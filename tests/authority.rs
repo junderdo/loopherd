@@ -99,7 +99,13 @@ fn serve(desktop: &Machine) -> (Served, String) {
     serve_on(desktop, "127.0.0.1:0")
 }
 
+/// Serves as `desktop`, the label its own CLI's device takes, unless its config names another.
 fn serve_on(desktop: &Machine, listen: &str) -> (Served, String) {
+    let config = desktop.config().join("config.toml");
+    if !config.exists() {
+        std::fs::create_dir_all(desktop.config()).unwrap();
+        std::fs::write(&config, "host = \"desktop\"\n").unwrap();
+    }
     let mut child = desktop
         .command(&["serve", "--listen", listen])
         .stdout(Stdio::null())
@@ -169,16 +175,24 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
 
     let (said, err, code) = desktop.run(&["devices"], "");
     assert_eq!(code, Some(0), "{err}");
-    let line = said.lines().next().unwrap_or_default();
-    assert!(line.starts_with("laptop  dana  paired 20"), "{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines.len() == 2
+            && lines[0].starts_with("desktop  dana  paired 20")
+            && lines[0].ends_with("  this machine")
+            && lines[1].starts_with("laptop  dana  paired 20")
+            && !lines[1].ends_with("this machine"),
+        "{said}"
+    );
 
     assert_eq!(
         desktop.run(&["revoke", "laptop"], ""),
         ("revoked laptop\n".into(), String::new(), Some(0))
     );
-    assert_eq!(
-        desktop.run(&["devices"], ""),
-        ("no paired devices\n".into(), String::new(), Some(0))
+    let (said, _, _) = desktop.run(&["devices"], "");
+    assert!(
+        said.lines().count() == 1 && said.starts_with("desktop  "),
+        "{said}"
     );
     let (_, err, code) = desktop.run(&["revoke", "laptop"], "");
     assert_eq!(code, Some(1));
@@ -219,7 +233,7 @@ fn pair_for_a_person_lists_them_with_their_role_github_login_and_devices() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(
         said,
-        "dana  owner  devices desk\nalice  owner  github alice-gh  devices alice-phone\n"
+        "dana  owner  devices desktop, desk\nalice  owner  github alice-gh  devices alice-phone\n"
     );
 }
 
@@ -234,7 +248,7 @@ fn serve_moves_devices_from_before_people_to_an_owner_named_from_user_once() {
     drop(serve(&desktop));
     let (said, err, code) = desktop.run(&["people"], "");
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(said, "dana  owner  devices laptop\n");
+    assert_eq!(said, "dana  owner  devices laptop, desktop\n");
 }
 
 #[test]

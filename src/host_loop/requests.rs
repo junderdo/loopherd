@@ -1149,6 +1149,7 @@ impl Desk<'_> {
                 ready_timeout_secs: ready_timeout,
                 // A request comes from another machine, so the human here is left where they are.
                 no_focus: true,
+                host: None,
             },
             Request::Retire {
                 member,
@@ -1338,6 +1339,7 @@ impl Desk<'_> {
             spawn_waiter: self.spawn_waiter,
             prs: self.prs,
             lfs: self.lfs,
+            elsewhere: None,
         };
         broker::run(&mut ctx, None, op, kept)
     }

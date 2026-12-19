@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::client::{Address, Certificate, Pairing, RemoteLog};
 use super::identity::hex;
-use super::trust::{is_device_name, write_private};
+use super::trust::{Trust, is_device_name, write_private};
 use crate::ledger::AgentRecord;
 
 pub struct Join<'a> {
@@ -151,13 +152,13 @@ struct Client {
 /// trusts and the key telling the authority apart.
 fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32])> {
     let path = config_dir.join("authority").join("client.json");
-    let again = || {
-        format!(
-            "read {}; run `loopherd authority join` again",
-            path.display()
-        )
-    };
-    let text = std::fs::read_to_string(&path).with_context(again)?;
+    client_in(&path, "run `loopherd authority join` again")
+}
+
+/// The pairing kept in `path`, `fix` saying what to do when it can't be read.
+fn client_in(path: &Path, fix: &str) -> Result<(Client, Certificate, [u8; 32])> {
+    let again = || format!("read {}; {fix}", path.display());
+    let text = std::fs::read_to_string(path).with_context(again)?;
     let client: Client = serde_json::from_str(&text).with_context(again)?;
     let (certificate, key) = match &client.pin {
         Some(pin) => {
@@ -180,6 +181,58 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
         log,
     })
 }
+
+/// The serving machine's own pairing with the `serve` it runs, which `serve`
+/// keeps in `authority/local.json` from its start.
+pub fn local(config_dir: &Path) -> Result<Joined> {
+    let path = config_dir.join("authority").join(LOCAL);
+    let (client, certificate, key) = client_in(&path, "start `loopherd authority serve`")?;
+    let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, client.token)?;
+    Ok(Joined {
+        url: client.url,
+        device: client.device,
+        key,
+        log,
+    })
+}
+
+/// Pairs the serving machine's own CLI with the `serve` listening at
+/// `address`, as `label`, and keeps the pairing in `dir`'s `local.json`.
+pub(super) fn pair_local(
+    trust: &Trust,
+    dir: &Path,
+    label: &str,
+    address: SocketAddr,
+    fingerprint: &[u8; 32],
+) -> Result<()> {
+    let (token, revoked) = trust.pair_local(label, std::time::SystemTime::now())?;
+    if revoked {
+        eprintln!(
+            "loopherd: revoked the device paired as {label}: that is this machine's own name, \
+             which its CLI's device takes; pair that device again under another"
+        );
+    }
+    let local = json!({
+        "url": format!("https://{address}"),
+        "device": label,
+        "token": token,
+        "pin": hex(fingerprint),
+    });
+    write_private(&dir.join(LOCAL), &serde_json::to_string_pretty(&local)?)
+}
+
+/// Unpairs the serving machine's own CLI, for a `serve` with no label to pair it as.
+pub(super) fn unpair_local(trust: &Trust, dir: &Path) -> Result<()> {
+    trust.unpair_local()?;
+    match std::fs::remove_file(dir.join(LOCAL)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", dir.join(LOCAL).display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+const LOCAL: &str = "local.json";
 
 /// [`Joined::key`] of `config_dir`'s pairing, read without looking the authority up.
 pub fn pairing_key(config_dir: &Path) -> Result<[u8; 32]> {

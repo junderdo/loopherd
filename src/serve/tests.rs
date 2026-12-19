@@ -753,7 +753,7 @@ fn serving_moves_devices_without_a_person_to_one_owner_person_once() {
         &[("laptop", TOKEN), ("phone", "tok-phone-0123456789")],
     );
     drop(start_on(dir.path()));
-    let first = devices_json(dir.path());
+    let first = paired_elsewhere(devices_json(dir.path()));
     let people = first["people"].as_array().unwrap();
     assert_eq!(people.len(), 1, "{first}");
     assert_eq!(people[0]["name"], super::trust::default_person_name());
@@ -768,7 +768,15 @@ fn serving_moves_devices_without_a_person_to_one_owner_person_once() {
     assert_eq!(carried, [owner, owner]);
 
     drop(start_on(dir.path()));
-    assert_eq!(devices_json(dir.path()), first);
+    assert_eq!(paired_elsewhere(devices_json(dir.path())), first);
+}
+
+/// `devices` without the serving machine's own device, which each start pairs anew.
+fn paired_elsewhere(mut devices: Value) -> Value {
+    if let Some(list) = devices["devices"].as_array_mut() {
+        list.retain(|d| d["local"] != true);
+    }
+    devices
 }
 
 fn start_on(dir: &Path) -> Running {
@@ -836,7 +844,8 @@ fn people_lists_each_person_with_their_paired_devices() {
     assert_eq!(alice.devices, ["phone"]);
     let owner = person(&people, &super::trust::default_person_name());
     assert_eq!(owner.person.role, Role::Owner);
-    assert_eq!(owner.devices, ["laptop"]);
+    let own = super::host_label(Some(dir.path())).unwrap();
+    assert_eq!(owner.devices, ["laptop".to_string(), own]);
 }
 
 #[test]
@@ -2199,4 +2208,338 @@ fn an_operators_hosting_follow_does_not_connect_its_device() {
         matches!(&refused, Err(LogError::HostNotConnected(host)) if host == "alices-laptop"),
         "{refused:?}"
     );
+}
+
+#[test]
+fn serve_pairs_its_own_cli_as_its_label_anew_at_each_start_revoking_a_device_so_named() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    write_devices(
+        dir.path(),
+        &[("laptop", TOKEN), ("desk", "tok-desk-paired")],
+    );
+
+    let first = start_on(dir.path());
+    let local = super::local(dir.path()).unwrap();
+    let read = local.log.herds();
+    let token = |dir: &Path| {
+        let text = std::fs::read_to_string(dir.join("authority/local.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first_token = token(dir.path());
+    drop(first);
+    let _second = start_on(dir.path());
+    let trust = trust(dir.path());
+
+    assert_eq!(local.device, "desk");
+    assert!(read.is_ok(), "{read:?}");
+    assert!(trust.authorize("tok-desk-paired").unwrap().is_none());
+    assert!(trust.authorize(&first_token).unwrap().is_none());
+    let holder = trust.authorize(&token(dir.path())).unwrap().unwrap();
+    assert_eq!((holder.device.as_str(), holder.role), ("desk", Role::Owner));
+    let own: Vec<String> = (trust.devices().unwrap().into_iter())
+        .filter(|d| d.local)
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(own, ["desk"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(dir.path().join("authority/local.json")).unwrap();
+        assert_eq!(file.permissions().mode() & 0o077, 0);
+    }
+}
+
+#[test]
+fn no_pairing_takes_the_authoritys_own_name_even_once_its_device_is_revoked() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+
+    let paired = refused_with(pair(&running, &code, "desk"));
+    assert!(trust(dir.path()).revoke("desk").unwrap());
+    let revoked = refused_with(pair(&running, &code, "desk"));
+
+    assert_eq!(
+        (paired.as_str(), revoked.as_str()),
+        ("device_exists", "device_exists")
+    );
+    assert!(pair(&running, &code, "desk-2").is_ok());
+}
+
+#[test]
+fn the_authoritys_own_device_may_send_a_request_but_never_answer_one() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let (log, _running) = served_log(dir.path());
+    let local = super::local(dir.path()).unwrap();
+    let resume = json!({"kind": "request", "verb": "resume"});
+    let sent = local.log.append("alpha", "desk-1", resume).unwrap();
+    let done = json!({"kind": "request.done", "request": 1, "code": 0, "message": "resumed"});
+
+    let answered = local.log.append("alpha", "desk-2", done);
+
+    assert_eq!(sent, Appended::New(1));
+    assert!(
+        matches!(&answered, Err(LogError::Transport(m)) if m.starts_with("forbidden: desk is the authority's own name")),
+        "{answered:?}"
+    );
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+const ADDRESSED_HERD: &str = r#"
+repo = "/src/app"
+workspace = "lap"
+
+[template.pr]
+params = ["number"]
+name = "pr-{number}"
+prompt = "You're {name} in {herd}. Review PR {number}."
+"#;
+
+/// What an operation printed, both streams in order.
+#[derive(Default)]
+struct Printed(Vec<String>);
+
+impl crate::broker::Sink for Printed {
+    fn out(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+
+    fn err(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+}
+
+#[test]
+fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_an_unconnected_host()
+ {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::addressed::Addressed;
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::broker::{Caller, Ctx, Op};
+    use crate::host_loop::requests::{Desk, People, Writer};
+    use crate::host_loop::{HostLoop, MembersHost};
+    use crate::joined::{Dirs, Members};
+    use crate::process::Procs;
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds().create("alpha", ADDRESSED_HERD, &[]).unwrap();
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk.clone(),
+            paths: &desk_paths,
+            herdr: &desk_herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+    let elsewhere = Addressed::serving(desk_dir.path().to_path_buf(), "desk".into());
+    let on_desk = |op: &Op| -> (i32, Vec<String>) {
+        let (mut authority, a) = (desk.clone(), desk.clone());
+        let mut ctx = Ctx {
+            herdr: &desk_herdr,
+            ledger: authority.ledger_mut(),
+            shepherd: a.shepherd(),
+            mailboxes: a.mailboxes(),
+            handoffs: a.handoffs(),
+            paused: a.paused(),
+            locks: a.locks(),
+            gates: a.gates(),
+            paths: &desk_paths,
+            procs: &crate::process::ProcFs,
+            claude_dir: None,
+            caller: Caller {
+                pane: None,
+                socket: None,
+                lineage: vec![],
+                workspace: None,
+                process,
+                lead: None,
+                requested: None,
+                requester: None,
+            },
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: Some(&elsewhere),
+        };
+        let mut printed = Printed::default();
+        let code = crate::broker::run(&mut ctx, None, op, &mut printed).unwrap();
+        (code, printed.0)
+    };
+    let add_on = |host: &str| Op::Add {
+        herd: "alpha".into(),
+        template: "pr".into(),
+        params: vec!["7".into()],
+        claude_args: vec![],
+        dry_run: false,
+        ready_timeout_secs: 5,
+        no_focus: false,
+        host: Some(host.into()),
+    };
+
+    let laptop_dir = TempDir::new().unwrap();
+    let (state, config) = (
+        laptop_dir.path().join("state"),
+        laptop_dir.path().join("config"),
+    );
+    let repo = laptop_dir.path().join("app");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n[repos]\nalpha = {repo:?}\n");
+    std::fs::write(config.join("config.toml"), joined).unwrap();
+    let key = running.fingerprint();
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: laptop_dir.path(),
+    };
+    let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
+    let hosting_log = client(&running, "tok-laptop");
+    let laptop_paths = crate::herd::Paths::under(laptop_dir.path());
+    let laptop = MembersHost {
+        log: Arc::new(client(&running, "tok-laptop")),
+        hosting: Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(hosting_log.follow_as_host(herd, cursor)) as Box<dyn Follow>
+        }),
+        key,
+        url: &url,
+        dirs,
+        desk: crate::test_fakes::desk(
+            EmbeddedAuthority::new(&state, Some(&config)),
+            &laptop_paths,
+            &laptop_herdr,
+            People::Remote,
+        ),
+        places: Some(state.join("places")),
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        poll: Duration::from_millis(10),
+    };
+    let on_laptop = || {
+        crate::joined::hosting(dirs, &key, &url, Members::Own)
+            .and_then(|a| a.ledger().entries())
+            .unwrap_or_default()
+            .remove("pr-7")
+    };
+
+    let (desk_stop, laptop_stopped) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let laptop_stop = &laptop_stopped;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (added, on_desk_after_add, retired, unconnected) = std::thread::scope(|scope| {
+        let stopping = desk_stop.clone();
+        scope.spawn(move || desktop.run(stopping));
+        let _stop_desk = StopOnDrop(&desk_stop);
+        scope.spawn(move || laptop.run(laptop_stop));
+        let _stop_laptop = StopOnDrop(laptop_stop);
+
+        let not_connected = |(code, lines): &(i32, Vec<String>)| {
+            *code == 2 && lines.iter().any(|l| l.ends_with("is not connected"))
+        };
+        let mut added = on_desk(&add_on("laptop"));
+        while not_connected(&added) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            added = on_desk(&add_on("laptop"));
+        }
+        let published = || desk.ledger().entries().unwrap().remove("pr-7");
+        while published().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let on_desk_after_add = published();
+        let retire = Op::Retire {
+            name: "pr-7".into(),
+            close: false,
+            force: true,
+            tab: None,
+        };
+        let retired = on_desk(&retire);
+        (added, on_desk_after_add, retired, on_desk(&add_on("C")))
+    });
+
+    assert_eq!(added.0, 0, "{added:?}");
+    let member = on_laptop().expect("pr-7 is on the laptop");
+    assert_eq!(member.host.as_deref(), Some("laptop"));
+    assert!(
+        crate::herdr::Herdr::agents(&laptop_herdr)
+            .unwrap()
+            .iter()
+            .any(|a| a.name.as_deref() == Some("pr-7"))
+    );
+    assert_eq!(desk_herdr.mutations(), 0);
+    let recorded = on_desk_after_add.expect("the laptop published pr-7 to the desk");
+    assert_eq!(recorded.host.as_deref(), Some("laptop"));
+    assert_eq!(retired.0, 0, "{retired:?}");
+    assert!(member_retired(on_laptop()), "{retired:?}");
+    assert_eq!(
+        unconnected,
+        (2, vec!["refused: host C is not connected".to_string()])
+    );
+    let requests: Vec<String> = served
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "request" && e.body["host"] == "laptop")
+        .map(|e| e.write_id)
+        .collect();
+    assert!(
+        !requests.is_empty() && requests.iter().all(|id| id.starts_with("desk-")),
+        "{requests:?}"
+    );
+}
+
+fn member_retired(record: Option<AgentRecord>) -> bool {
+    record.is_some_and(|r| r.retired)
+}
+
+#[test]
+fn unpairing_the_serving_machines_cli_stops_its_token_and_frees_no_name() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let (token, revoked) = trust.pair_local("desk", SystemTime::now()).unwrap();
+
+    trust.unpair_local().unwrap();
+
+    assert!(!revoked);
+    assert!(trust.authorize(&token).unwrap().is_none());
+    assert!(trust.devices().unwrap().iter().all(|d| !d.local));
 }

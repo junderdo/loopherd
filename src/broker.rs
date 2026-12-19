@@ -32,6 +32,7 @@ use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
 use crate::herd::{AddRequest, Paths};
 use crate::herdr::Herdr;
+use crate::host_loop::requests::{self, Done};
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
 #[cfg(windows)]
@@ -67,6 +68,9 @@ pub enum Op {
         /// Leaves focus where it is after starting an attended member.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_focus: bool,
+        /// The machine to start the member on, when that isn't this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Prompt {
         name: String,
@@ -154,6 +158,23 @@ pub struct Ctx<'a> {
     pub prs: &'a dyn PullRequests,
     /// Where a leaving member's Git LFS locks are freed (D299).
     pub lfs: &'a dyn crate::lfs_lock::LockServers,
+    /// How this machine reaches the hosts of members on other machines; `None` refuses them.
+    pub elsewhere: Option<&'a dyn Elsewhere>,
+}
+
+/// Has the machine that hosts a member run a request for it, through the
+/// authority this machine serves or joined.
+pub trait Elsewhere {
+    /// This machine's host label.
+    fn label(&self) -> &str;
+    /// Has `host` run `request` in `herd`, waiting up to `wait` for its answer.
+    fn send(
+        &self,
+        herd: &str,
+        host: &str,
+        request: &requests::Request,
+        wait: Duration,
+    ) -> Result<Done>;
 }
 
 /// The session a Claude session lives on in, after any continuations.
@@ -254,6 +275,122 @@ impl Op {
         }
     }
 
+    /// The herd, host and request that carry this operation out on another
+    /// machine, for a member that machine hosts or an add placed there;
+    /// `None` runs it on this one, labelled `here`.
+    fn elsewhere(
+        &self,
+        ctx: &Ctx,
+        here: &str,
+    ) -> Result<Option<(String, String, requests::Request)>> {
+        if let Op::Add {
+            herd,
+            template,
+            params,
+            claude_args,
+            dry_run,
+            ready_timeout_secs,
+            host: Some(host),
+            ..
+        } = self
+            && host != here
+        {
+            if !claude_args.is_empty() {
+                bail!(
+                    "refused: an add on {host} takes its command line from the herd file alone; \
+                     drop the Claude arguments"
+                );
+            }
+            let request = requests::Request::Add {
+                template: template.clone(),
+                params: params.clone(),
+                dry_run: *dry_run,
+                ready_timeout: *ready_timeout_secs,
+            };
+            return Ok(Some((herd.clone(), host.clone(), request)));
+        }
+        let (name, request) = match self {
+            Op::Tell { name, text } => (
+                name,
+                requests::Request::Tell {
+                    member: name.clone(),
+                    text: text.clone(),
+                },
+            ),
+            Op::Retire {
+                name, close, force, ..
+            } => (
+                name,
+                requests::Request::Retire {
+                    member: name.clone(),
+                    close: *close,
+                    force: *force,
+                },
+            ),
+            Op::Release {
+                name,
+                keep_branch,
+                drop_branch,
+            } => (
+                name,
+                requests::Request::Release {
+                    member: name.clone(),
+                    keep_branch: *keep_branch,
+                    drop_branch: *drop_branch,
+                },
+            ),
+            Op::Restart { name, force } => (
+                name,
+                requests::Request::Restart {
+                    member: name.clone(),
+                    force: *force,
+                },
+            ),
+            _ => return Ok(None),
+        };
+        let entries = ctx.ledger.entries()?;
+        let Some(record) = entries.get(name) else {
+            return Ok(None);
+        };
+        let Some(host) = record
+            .hosted_elsewhere(ctx.ledger.host())
+            .filter(|host| *host != here)
+        else {
+            return Ok(None);
+        };
+        if let Op::Retire { tab: Some(_), .. } = self {
+            bail!("refused: {name} runs on {host}, and --tab names a tab on this machine");
+        }
+        let herd = record.herd.clone().with_context(|| {
+            format!("refused: {name} runs on {host} in no herd, so no request reaches it")
+        })?;
+        Ok(Some((herd, host.to_string(), request)))
+    }
+
+    /// How long to wait for another machine to answer this operation: within
+    /// a lead's own wait in its broker, whose lane it holds meanwhile.
+    fn elsewhere_wait(&self, ctx: &Ctx) -> Duration {
+        let wait = match self {
+            Op::Add {
+                ready_timeout_secs, ..
+            } => ELSEWHERE_WAIT.max(Duration::from_secs(
+                (*ready_timeout_secs).min(MAX_READY_TIMEOUT_SECS) + 300,
+            )),
+            _ => ELSEWHERE_WAIT,
+        };
+        match &ctx.caller.lead {
+            Some(_) => {
+                let remote =
+                    crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
+                wait.min(
+                    self.answer_within(remote)
+                        .saturating_sub(Duration::from_secs(10)),
+                )
+            }
+            None => wait,
+        }
+    }
+
     /// How long a lead waits for its broker to answer, `remote` being the
     /// broker's git timeout.
     fn answer_within(&self, remote: Duration) -> Duration {
@@ -280,6 +417,31 @@ impl Op {
 
     /// Carries the operation out, returning its exit code.
     fn carry_out(&self, ctx: &mut Ctx, sink: &mut dyn Sink) -> Result<i32> {
+        if let (
+            Op::Add {
+                host: Some(host), ..
+            },
+            None,
+        ) = (self, ctx.elsewhere)
+        {
+            bail!("refused: --host {host}: this machine has no host label to reach {host} from");
+        }
+        if let Some(elsewhere) = ctx.elsewhere
+            && let Some((herd, host, request)) = self.elsewhere(ctx, elsewhere.label())?
+        {
+            if matches!(self, Op::Add { .. }) && ctx.caller.lead.is_some() {
+                bail!(
+                    "refused: a lead adds members on its herd's host alone, where its broker \
+                     checks their worktrees; the shepherd may add one on {host}"
+                );
+            }
+            let done = elsewhere.send(&herd, &host, &request, self.elsewhere_wait(ctx))?;
+            match done.code {
+                0 => sink.out(&done.message),
+                _ => sink.err(&done.message),
+            }
+            return Ok(done.code);
+        }
         match self {
             Op::Tell { name, text } => {
                 let told = crate::tell::tell(ctx.herdr, name, text, crate::tell::WORKING_TIMEOUT)?;
@@ -299,6 +461,7 @@ impl Op {
                 dry_run,
                 ready_timeout_secs,
                 no_focus,
+                ..
             } => {
                 let req = AddRequest {
                     herd: herd.clone(),
@@ -671,7 +834,9 @@ fn own_record(
 }
 
 /// The longest ready timeout a lead may ask for.
-const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
+pub(crate) const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
+/// How long another machine has to answer a request sent for one of its members.
+const ELSEWHERE_WAIT: Duration = Duration::from_secs(600);
 
 /// Long enough for `scripts/install` to build a release binary.
 const AFTER_MERGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -1168,6 +1333,7 @@ pub struct Host<'a> {
     /// The `PATH` the broker took on from its lead's launch record as it
     /// started. It pays off a restart owed for that `PATH`, or for none named.
     pub path: Option<String>,
+    pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -1812,6 +1978,7 @@ impl Broker<'_> {
             spawn_waiter: self.host.spawn_waiter,
             prs: self.host.prs,
             lfs: self.host.lfs,
+            elsewhere: self.host.elsewhere.map(|e| e as &dyn Elsewhere),
         };
         let mut kept = Kept::default();
         let carried = op.carry_out(&mut ctx, &mut kept);
@@ -4318,12 +4485,32 @@ mod tests {
             self.serve_spawning(herdr, poll, ledger, no_waiter)
         }
 
+        /// A broker reaching other machines' members through `elsewhere`.
+        fn serve_reaching(
+            &self,
+            herdr: FakeHerdr,
+            elsewhere: Arc<Sends>,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_with(herdr, POLL, self.ledger(), no_waiter, Some(elsewhere))
+        }
+
         fn serve_spawning<L: Ledger + Clone + Send + 'static>(
             &self,
             herdr: FakeHerdr,
             poll: Duration,
             ledger: L,
             spawn_waiter: SpawnWaiter,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_with(herdr, poll, ledger, spawn_waiter, None)
+        }
+
+        fn serve_with<L: Ledger + Clone + Send + 'static>(
+            &self,
+            herdr: FakeHerdr,
+            poll: Duration,
+            ledger: L,
+            spawn_waiter: SpawnWaiter,
+            elsewhere: Option<Arc<Sends>>,
         ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
@@ -4338,6 +4525,7 @@ mod tests {
                         gates: &gates,
                         spawn_waiter,
                         path: kept_path(&paths),
+                        elsewhere: elsewhere.as_deref().map(|e| e as &(dyn Elsewhere + Sync)),
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4446,6 +4634,7 @@ mod tests {
             follow: None,
             leash: None,
             path: None,
+            elsewhere: None,
         }
     }
 
@@ -4473,7 +4662,7 @@ mod tests {
         client: Option<&Client>,
         op: &Op,
     ) -> Result<(i32, Kept)> {
-        run_with_locks(herdr, world, client, op, &crate::lfs_lock::GitLfs)
+        run_with_locks(herdr, world, client, op, &crate::lfs_lock::GitLfs, None)
     }
 
     /// Like [`run_here`], with LFS locks on `lfs`.
@@ -4483,6 +4672,7 @@ mod tests {
         client: Option<&Client>,
         op: &Op,
         lfs: &dyn crate::lfs_lock::LockServers,
+        elsewhere: Option<&dyn Elsewhere>,
     ) -> Result<(i32, Kept)> {
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
@@ -4511,10 +4701,310 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs,
+            elsewhere,
         };
         let mut kept = Kept::default();
         let code = run(&mut ctx, client, op, &mut kept)?;
         Ok((code, kept))
+    }
+
+    /// A machine labelled `desk` that answers each request it is handed to send with `done`.
+    struct Sends {
+        done: requests::Done,
+        sent: Mutex<Vec<(String, String, requests::Request)>>,
+        waits: Mutex<Vec<Duration>>,
+    }
+
+    impl Sends {
+        fn answering(code: i32, message: &str) -> Self {
+            Sends {
+                done: requests::Done {
+                    code,
+                    message: message.into(),
+                },
+                sent: Mutex::default(),
+                waits: Mutex::default(),
+            }
+        }
+
+        fn waits(&self) -> Vec<Duration> {
+            self.waits.lock().unwrap().clone()
+        }
+
+        fn sent(&self) -> Vec<(String, String, requests::Request)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Elsewhere for Sends {
+        fn label(&self) -> &str {
+            "desk"
+        }
+
+        fn send(
+            &self,
+            herd: &str,
+            host: &str,
+            request: &requests::Request,
+            wait: Duration,
+        ) -> Result<Done> {
+            self.waits.lock().unwrap().push(wait);
+            let sent = (herd.into(), host.into(), request.clone());
+            self.sent.lock().unwrap().push(sent);
+            Ok(self.done.clone())
+        }
+    }
+
+    fn reaching(world: &World, elsewhere: &Sends, op: &Op) -> Result<(i32, Kept)> {
+        let herdr = FakeHerdr::new(&[]);
+        let lfs = &crate::lfs_lock::GitLfs;
+        run_with_locks(&herdr, world, None, op, lfs, Some(elsewhere))
+    }
+
+    fn on(host: &str, name: &str) -> AgentRecord {
+        let mut record = member(name, Some("h"));
+        record.host = Some(host.into());
+        record
+    }
+
+    #[test]
+    fn a_members_verbs_go_to_the_machine_hosting_it_and_its_answer_is_theirs() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(0, "told lh-1; it's working");
+        let ops = [
+            tell("lh-1", "rebase"),
+            retire_op("lh-1", true, false),
+            release_op("lh-1", false),
+            Op::Restart {
+                name: "lh-1".into(),
+                force: true,
+            },
+        ];
+
+        let ran: Vec<(i32, Vec<String>)> = ops
+            .iter()
+            .map(|op| reaching(&world, &laptop, op).map(|(code, kept)| (code, kept.out)))
+            .collect::<Result<_>>()
+            .unwrap();
+
+        let told = (0, vec!["told lh-1; it's working".to_string()]);
+        assert_eq!(ran, vec![told; 4]);
+        let member = || "lh-1".to_string();
+        let to_laptop = |request| ("h".to_string(), "laptop".to_string(), request);
+        assert_eq!(
+            laptop.sent(),
+            [
+                to_laptop(requests::Request::Tell {
+                    member: member(),
+                    text: "rebase".into(),
+                }),
+                to_laptop(requests::Request::Retire {
+                    member: member(),
+                    close: true,
+                    force: false,
+                }),
+                to_laptop(requests::Request::Release {
+                    member: member(),
+                    keep_branch: false,
+                    drop_branch: false,
+                }),
+                to_laptop(requests::Request::Restart {
+                    member: member(),
+                    force: true,
+                }),
+            ]
+        );
+        assert!(!world.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn a_leads_broker_sends_its_herds_member_elsewhere_and_refuses_anothers_and_an_add() {
+        let world = World::new();
+        world.herd("g");
+        world.add(on("laptop", "lh-1"));
+        let mut other = on("laptop", "lh-9");
+        other.herd = Some("g".into());
+        world.add(other);
+        let laptop = Arc::new(Sends::answering(0, "told lh-1; it's working"));
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some("laptop".into()),
+        };
+
+        let told = world.client().call(&tell("lh-1", "rebase")).unwrap();
+        let elsewhere = world.client().call(&tell("lh-9", "rebase")).unwrap_err();
+        let added = world.client().call(&add).unwrap_err();
+
+        assert_eq!(told.0, "told lh-1; it's working");
+        assert_eq!(
+            format!("{elsewhere:#}"),
+            "lead-h's broker refused tell: lh-9 is in herd g; lead-h reaches only herd h's workers"
+        );
+        assert!(
+            format!("{added:#}").contains("refused: a lead adds members on its herd's host alone"),
+            "{added:#}"
+        );
+        assert_eq!(laptop.sent().len(), 1);
+        // Within the 120s the lead waits for a tell, whose lane the broker holds meanwhile.
+        assert!(
+            laptop.waits()[0] < Duration::from_secs(120),
+            "{:?}",
+            laptop.waits()
+        );
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn an_add_placed_on_another_machine_this_one_cant_reach_is_refused_not_started_here() {
+        let world = World::new();
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some("laptop".into()),
+        };
+
+        let refused = run_here(&FakeHerdr::new(&[]), &world, None, &add)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "refused: --host laptop: this machine has no host label to reach laptop from"
+        );
+        assert!(!world.ledger().entries().unwrap().contains_key("pr-7"));
+    }
+
+    #[test]
+    fn a_refusal_from_the_members_host_is_printed_as_an_error_with_its_code() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(2, "refused: host laptop is not connected");
+
+        let (code, kept) = reaching(&world, &laptop, &tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!((code, kept.out), (2, vec![]));
+        assert_eq!(kept.err, ["refused: host laptop is not connected"]);
+    }
+
+    #[test]
+    fn a_member_on_this_machine_or_named_by_its_own_label_runs_here() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        world.add(on("desk", "lh-2"));
+        let desk = Sends::answering(0, "sent");
+
+        let ran: Vec<String> = ["lh-1", "lh-2"]
+            .iter()
+            .map(
+                |name| match reaching(&world, &desk, &tell(name, "rebase")) {
+                    Ok((_, kept)) => kept.out.join("\n"),
+                    Err(e) => format!("{e:#}"),
+                },
+            )
+            .collect();
+
+        assert_eq!(desk.sent(), []);
+        // This machine's herdr has neither, so each tell fails here rather than answering "sent".
+        assert!(ran.iter().all(|r| r != "sent" && !r.is_empty()), "{ran:?}");
+    }
+
+    #[test]
+    fn an_add_placed_on_another_machine_sends_its_template_and_takes_no_claude_arguments() {
+        let world = World::new();
+        let laptop = Sends::answering(0, "added pr-7");
+        let add = |host: &str, claude_args: Vec<String>| Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args,
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some(host.into()),
+        };
+
+        let mut slow = add("laptop", vec![]);
+        if let Op::Add {
+            ready_timeout_secs, ..
+        } = &mut slow
+        {
+            *ready_timeout_secs = 900;
+        }
+        let added = reaching(&world, &laptop, &add("laptop", vec![]));
+        reaching(&world, &laptop, &slow).unwrap();
+        let with_args = reaching(&world, &laptop, &add("laptop", vec!["--model".into()]));
+
+        assert_eq!(added.unwrap().1.out, ["added pr-7"]);
+        assert_eq!(
+            format!("{:#}", with_args.err().unwrap()),
+            "refused: an add on laptop takes its command line from the herd file alone; \
+             drop the Claude arguments"
+        );
+        assert_eq!(
+            laptop.sent()[0],
+            (
+                "h".to_string(),
+                "laptop".to_string(),
+                requests::Request::Add {
+                    template: "pr".into(),
+                    params: vec!["7".into()],
+                    dry_run: false,
+                    ready_timeout: 30,
+                }
+            )
+        );
+        assert_eq!(laptop.sent().len(), 2);
+        // Ten minutes, or its ready timeout with five minutes to spare.
+        assert_eq!(
+            laptop.waits(),
+            [Duration::from_secs(600), Duration::from_secs(1200)]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_in_no_herd_or_retired_with_a_tab_here_is_refused() {
+        let world = World::new();
+        let mut herdless = on("laptop", "lh-1");
+        herdless.herd = None;
+        world.add(herdless);
+        world.add(on("laptop", "lh-2"));
+        let laptop = Sends::answering(0, "sent");
+        let with_tab = Op::Retire {
+            name: "lh-2".into(),
+            close: true,
+            force: false,
+            tab: Some("w1:t1".into()),
+        };
+
+        let herdless = reaching(&world, &laptop, &tell("lh-1", "rebase"))
+            .err()
+            .unwrap();
+        let tabbed = reaching(&world, &laptop, &with_tab).err().unwrap();
+
+        assert_eq!(
+            format!("{herdless:#}"),
+            "refused: lh-1 runs on laptop in no herd, so no request reaches it"
+        );
+        assert_eq!(
+            format!("{tabbed:#}"),
+            "refused: lh-2 runs on laptop, and --tab names a tab on this machine"
+        );
+        assert_eq!(laptop.sent(), []);
     }
 
     fn member(name: &str, herd: Option<&str>) -> AgentRecord {
@@ -4684,6 +5174,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
         assert_eq!(
             format!("{:#}", world.client().call(&add).unwrap_err()),
@@ -4887,7 +5378,7 @@ mod tests {
         fn run(&self, op: &Op) -> Kept {
             let herdr = FakeHerdr::new(&[]);
             let me = self.server.as_user("me");
-            run_with_locks(&herdr, &self.world, None, op, &me)
+            run_with_locks(&herdr, &self.world, None, op, &me, None)
                 .unwrap()
                 .1
         }
@@ -5166,6 +5657,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
 
         let req = feed_request(&ctx, "h", false, 60).unwrap();
@@ -5213,6 +5705,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 
@@ -5259,6 +5752,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 
@@ -5317,6 +5811,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 
@@ -5381,6 +5876,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 
@@ -5441,6 +5937,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 
@@ -7765,6 +8262,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -7825,6 +8323,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
 
         let (out, _, code) = world.client().call(&add).unwrap();
@@ -7871,6 +8370,7 @@ mod tests {
             dry_run,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -7927,6 +8427,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
         let err = world.client().call(&same).unwrap_err();
         let lead_g = crate::worktree::worktree_path(&repo, "lead-g");
@@ -8158,6 +8659,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -8508,6 +9010,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
 
         let (_, _, fed) = client.call(&feed("h")).unwrap();
@@ -8611,6 +9114,7 @@ mod tests {
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
         };
         let mut kept = Kept::default();
 

@@ -2485,6 +2485,7 @@ fn settings_on(
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),
     }));
+    deny.extend(serving_authority(config).map(|dir| read_rule(&dir)));
     if cfg!(target_os = "linux") {
         // The Linux sandbox skips glob write denies (it expands only Read globs),
         // so these reach only the file tools.
@@ -2521,7 +2522,7 @@ fn settings_on(
             "allowWrite": allow_write.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "denyWrite": deny_write.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             // On Linux a file it can only read is still one it can flock.
-            "denyRead": [paths.locks_dir().display().to_string()],
+            "denyRead": unreadable(paths).iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         },
     });
     // loopherd's own commands that write past the sandbox run in the lead's broker (D98).
@@ -2788,6 +2789,26 @@ pub fn edit_rule(dir: &Path) -> String {
 
 pub fn file_rule(file: &Path) -> String {
     format!("Edit(/{})", rule_path(file))
+}
+
+pub fn read_rule(dir: &Path) -> String {
+    format!("Read(/{}/**)", rule_path(dir))
+}
+
+/// The serving machine's `<config>/authority`, kept from its members: its
+/// certificate's key, its trust files, and its own CLI's owner token. A
+/// joined machine's holds the pairing its members' own commands read.
+pub(crate) fn serving_authority(config: &Path) -> Option<PathBuf> {
+    let dir = config.join("authority");
+    (dir.is_dir() && !dir.join("client.json").exists()).then_some(dir)
+}
+
+/// What a sandboxed lead or worker may not read at all: the locks it would
+/// flock, and [`serving_authority`].
+pub(crate) fn unreadable(paths: &Paths) -> Vec<PathBuf> {
+    std::iter::once(paths.locks_dir())
+        .chain(serving_authority(paths.config_dir()))
+        .collect()
 }
 
 /// `path` as Claude Code matches it: a Windows drive path in POSIX form,
@@ -3604,6 +3625,37 @@ mod tests {
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         let local = format!("Edit(/{}/.claude/settings.local.json)", repo.display());
         assert!(deny.contains(&json!(local)), "{deny:?}");
+    }
+
+    #[test]
+    fn a_lead_on_the_serving_machine_cant_read_its_authority_dir_but_one_joined_still_can() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(root.path().join("main/.git/worktrees/app")).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/app");
+        let authority = paths.config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("local.json"), "{}").unwrap();
+        let hidden = |settings: &Value| {
+            let read = json!(format!("Read(/{}/**)", authority.display()));
+            let fs = &settings["sandbox"]["filesystem"]["denyRead"];
+            let denied = fs
+                .as_array()
+                .unwrap()
+                .contains(&json!(authority.display().to_string()));
+            let denied_to_tools = settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .contains(&read);
+            (denied, denied_to_tools)
+        };
+
+        let serving = settings(&paths, "lead-h", "h").unwrap();
+        std::fs::write(authority.join("client.json"), "{}").unwrap();
+        let joined = settings(&paths, "lead-h", "h").unwrap();
+
+        assert_eq!(hidden(&serving), (true, true));
+        assert_eq!(hidden(&joined), (false, false));
     }
 
     #[test]

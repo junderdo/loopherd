@@ -1,6 +1,7 @@
 // Tests gated to Unix leave some test helpers unused on Windows.
 #![cfg_attr(all(test, windows), allow(dead_code))]
 
+mod addressed;
 mod authority;
 mod awaiting;
 mod background;
@@ -1585,21 +1586,15 @@ const REQUEST_WAIT: Duration = Duration::from_secs(600);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
     let (authority, pairing) = joined_authority()?;
-    let herd = authority
-        .ledger()
-        .entries()?
-        .get(name)
-        .and_then(|record| record.herd.clone())
+    let record = authority.ledger().entries()?.remove(name);
+    let (herd, host) = record
+        .and_then(|record| Some((record.herd?, record.host)))
         .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
-    send_requests(
-        &authority,
-        &pairing,
-        &[herd],
-        &Request::Tell {
-            member: name.into(),
-            text,
-        },
-    )
+    let tell = Request::Tell {
+        member: name.into(),
+        text,
+    };
+    send_requests(&authority, &pairing, &[herd], &tell, host.as_deref())
 }
 
 /// Sends `request` to `herd`, or to every herd on the authority when `None`.
@@ -1612,7 +1607,7 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
         Some(herd) => vec![herd.clone()],
         None => authority.herds().names()?,
     };
-    send_requests(&authority, &pairing, &herds, request)
+    send_requests(&authority, &pairing, &herds, request, None)
 }
 
 /// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
@@ -1621,6 +1616,7 @@ fn send_requests(
     pairing: &serve::Joined,
     herds: &[String],
     request: &Request,
+    to: Option<&str>,
 ) -> Result<i32> {
     let mut ids = host_loop::requests::WriteIds::new(&pairing.device);
     let remote = pairing.log.clone();
@@ -1630,7 +1626,7 @@ fn send_requests(
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
-        let done = authority.send(&follow, herd, &id, request, None, REQUEST_WAIT)?;
+        let done = authority.send(&follow, herd, &id, request, to, REQUEST_WAIT)?;
         for line in done.message.lines() {
             match done.code {
                 0 => println!("{line}"),
@@ -2575,6 +2571,7 @@ fn run_op(
     op: &broker::Op,
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
+    let elsewhere = elsewhere();
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -2605,6 +2602,7 @@ fn run_op(
         spawn_waiter,
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
+        elsewhere: elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere),
     };
     broker::run(&mut ctx, client, op, &mut Printed)
 }
@@ -2853,6 +2851,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
+    let elsewhere = elsewhere();
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2875,6 +2874,9 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         }),
         leash: broker::leash(),
         path,
+        elsewhere: elsewhere
+            .as_ref()
+            .map(|e| e as &(dyn broker::Elsewhere + Sync)),
     };
     let served = broker::serve(
         &host,
@@ -4292,7 +4294,11 @@ fn run_authority(
                     .iter()
                     .find(|p| Some(&p.person.id) == device.person.as_ref())
                     .map_or("-", |p| p.person.name.as_str());
-                println!("{}  {owner}  paired {}", device.name, device.paired_at);
+                let this = if device.local { "  this machine" } else { "" };
+                println!(
+                    "{}  {owner}  paired {}{this}",
+                    device.name, device.paired_at
+                );
             }
             Ok(0)
         }
@@ -4802,12 +4808,30 @@ fn member_on_this_host(host: Option<&str>) -> Result<()> {
     let own = serve::host_label(herd::config_dir_from_env().as_deref());
     match host {
         Some(host) if Some(host) != own.as_deref() => bail!(
-            "--host {host}: this machine is {}, and placing a member on another machine \
-             isn't supported yet",
+            "--host {host}: this machine is {}, and a spawned member is in no herd, whose log \
+             would carry the request to {host}; `loopherd add --host {host}` starts a herd's",
             own.as_deref().unwrap_or("unlabelled")
         ),
         _ => Ok(()),
     }
+}
+
+/// How this machine has another run a request for a member it hosts: through
+/// the authority this machine joined or hosts on, else the one it serves.
+fn elsewhere() -> Option<addressed::Addressed> {
+    let config = herd::config_dir_from_env()?;
+    let label = serve::host_label(Some(&config))?;
+    let file = config.join("config.toml");
+    let paired = matches!(
+        config::read(&file).map(|f| f.authority),
+        Ok(Some(
+            config::AuthoritySetting::Joined(_) | config::AuthoritySetting::Hosts(_)
+        ))
+    );
+    Some(match paired {
+        true => addressed::Addressed::paired(config, label),
+        false => addressed::Addressed::serving(config, label),
+    })
 }
 
 const LEAD_OFF_HOST: &str = "a lead runs on its herd's host (D211)";
@@ -4870,7 +4894,6 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
 }
 
 fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
-    member_on_this_host(args.host.as_deref())?;
     let op = broker::Op::Add {
         herd: args.herd,
         template: args.template,
@@ -4879,6 +4902,7 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
         dry_run: args.dry_run,
         ready_timeout_secs: args.ready_timeout,
         no_focus: args.no_focus,
+        host: args.host,
     };
     run_routed(authority, &op)
 }

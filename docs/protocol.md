@@ -90,6 +90,15 @@ write IDs. Clients act on the desktop through `request` events (below).
   with `1011`.
 - Device names are unique among paired devices. Pairing with a name in use
   is refused with `device_exists`; revoke the old device first.
+- **The serving machine's own device.** At each start `serve` pairs its own
+  CLI as its host label under the owner person, with a new token, and keeps
+  `{"url", "device", "token", "pin"}` owner-only in
+  `<config>/authority/local.json`, its `url` the first `listen` address,
+  through loopback when it is unspecified. The earlier token stops working, and a device another
+  pairing gave that name is revoked. A pairing with the name is refused
+  with `device_exists`, even once that device is revoked. The device sends
+  requests as any owner's does, but a `request.done` from it is refused
+  with `forbidden`: only `serve` answers as its label.
 
 ## People and roles
 
@@ -382,6 +391,11 @@ line per line. Its write ID is `authority:done-<seq>`, or
   until its `request.done` comes, and exits with its `code`. With no
   answer in 10 minutes it stops waiting and fails, saying so; the request
   still runs once, and a `watch` wakes on its answer.
+- **Sent for a member elsewhere.** `tell`, `retire`, `release` and
+  `restart` on a member whose record names another host, and `add --host
+  <label>` for another machine, are sent as requests addressed to that
+  host. The serving machine sends through its own device, and fails when
+  `serve` isn't running; a joined machine sends through its pairing.
 
 ### Cursors
 
