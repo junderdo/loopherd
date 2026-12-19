@@ -989,31 +989,37 @@ impl Rearm {
     }
 }
 
-/// Why `record`, started in a clone, can't resume under `trust`: its
-/// sessions are kept in another config dir than the one its tab would get.
-/// Its transcript in that dir clears it: a pane inheriting the herdr server's
-/// `CLAUDE_CONFIG_DIR` kept it there whatever spawn recorded.
+/// Why `record`, started in a clone, can't resume under `trust`: its session
+/// isn't in the config dir its tab would get. Where the session is beats the
+/// record, since a pane may inherit the herdr server's `CLAUDE_CONFIG_DIR`.
 fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Option<anyhow::Error> {
     let started = record.claude_config_dir.as_ref()?;
     let here = trust.session_dir()?;
+    let session = record.session_id.as_deref()?;
     let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let kept_here = || {
-        record
-            .session_id
-            .as_ref()
-            .is_some_and(|s| crate::continuation::transcript_of(&here, s).is_some())
-    };
-    (resolved(started) != resolved(&here) && !kept_here()).then(|| {
-        anyhow!(
-            "{} keeps its sessions in {}, but this loopherd would start it with {}, \
+    let kept_in = |dir: &Path| crate::continuation::transcript_of(dir, session).is_some();
+    if resolved(started) == resolved(&here) || kept_in(&here) {
+        return None;
+    }
+    let name = &record.name;
+    if kept_in(started) {
+        return Some(anyhow!(
+            "{name} keeps its sessions in {}, but this loopherd would start it with {}, \
              where claude --resume finds no conversation; revive it with \
              CLAUDE_CONFIG_DIR={}",
-            record.name,
             started.display(),
             here.display(),
             started.display()
-        )
-    })
+        ));
+    }
+    Some(anyhow!(
+        "{name}'s session {session} is neither in {}, recorded at spawn, nor in {}, \
+         which this loopherd would start it with; its tab likely took CLAUDE_CONFIG_DIR \
+         from the herdr server's environment, so revive it with CLAUDE_CONFIG_DIR set \
+         to the dir whose projects/ holds that session",
+        started.display(),
+        here.display()
+    ))
 }
 
 enum Outcome {
@@ -1786,6 +1792,9 @@ mod tests {
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let herdr = herdr();
         let started_under = root.path().join("started-under");
+        let project = started_under.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-w1.jsonl"), "").unwrap();
         let config_dir = root.path().join("claude-config");
         let mut req = request();
         req.paths.claude_json = config_dir.join(".claude.json");
@@ -1801,8 +1810,44 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_ne!(code, 0, "{out}");
-        assert!(out.contains(started_under.to_str().unwrap()), "{out}");
+        let advice = format!("CLAUDE_CONFIG_DIR={}", started_under.display());
+        assert!(out.contains(&advice), "{out}");
         assert!(out.contains(config_dir.to_str().unwrap()), "{out}");
+        assert!(herdr.tabs().is_empty());
+        assert!(!req.paths.claude_json.exists());
+    }
+
+    #[test]
+    fn a_clone_worker_whose_session_is_in_neither_dir_is_refused_without_advising_the_recorded_one()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let recorded = root.path().join("home/.claude");
+        std::fs::create_dir_all(&recorded).unwrap();
+        let config_dir = root.path().join("claude-config");
+        let project = config_dir.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-other.jsonl"), "").unwrap();
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(recorded.clone()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("neither in"), "{out}");
+        assert!(out.contains("herdr server's environment"), "{out}");
+        let advice = format!("CLAUDE_CONFIG_DIR={}", recorded.display());
+        assert!(!out.contains(&advice), "{out}");
         assert!(herdr.tabs().is_empty());
         assert!(!req.paths.claude_json.exists());
     }
