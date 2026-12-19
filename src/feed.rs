@@ -1335,6 +1335,23 @@ mod shell_tests {
         assert_eq!(check("test -e missing"), Ok(false));
         assert_eq!(check("echo broke >&2; exit 2"), Err("exit 2: broke".into()));
     }
+
+    #[test]
+    fn a_check_hands_git_an_origin_ref_path_unconverted() {
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin_main_file(
+            repo.path(),
+            ".scratch/f/a.md",
+            "done\n",
+        );
+
+        let check = r#"test "$(git show origin/main:.scratch/f/a.md)" = done"#;
+
+        assert_eq!(
+            run_check(check, repo.path(), Duration::from_secs(20)),
+            Ok(true)
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
