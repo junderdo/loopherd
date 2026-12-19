@@ -62,8 +62,9 @@ none of the extras: it refreshes only the agent types and allow rules
 loopherd installed and prints the skills plugin's update command. `loopherd setup` still asks,
 on a terminal, about each group of settings that is still wholly unset,
 lead defaults aside.
-Enter at a handoff context limit saves the value shown, so once setup has
-asked them an update doesn't ask again. After it
+Enter at an unset `default_context_limit` saves the tokens shown, so once
+setup has asked them an update doesn't ask again; Enter at an unset
+`shepherd.context_limit` leaves the shepherd following that default. After it
 installs, or finds nothing new, it runs the installed binary's
 `loopherd herd upgrade`, which offers each herd what newer init writes;
 `--check` counts those instead. v0.2.1 is the first release with
