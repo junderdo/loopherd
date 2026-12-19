@@ -239,9 +239,10 @@ impl JoinedAuthority {
         herd: &str,
         write_id: &str,
         request: &Request,
+        to: Option<&str>,
         wait: Duration,
     ) -> Result<Done> {
-        let sent = requests::send(&*self.log, follow, herd, write_id, request, wait);
+        let sent = requests::send(&*self.log, follow, herd, write_id, request, to, wait);
         let refusal = sent
             .as_ref()
             .err()
@@ -1134,6 +1135,7 @@ pub fn watch(
 ) -> Result<Option<Wake>> {
     authority.sync()?;
     let place = authority.place().clone();
+    let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
         .states()
         .iter()
@@ -1186,7 +1188,11 @@ pub fn watch(
         };
         match next {
             Ok(Followed::Event(event)) => {
-                lines.extend(wake_lines(&herd, &event.body));
+                let counts = event.body["kind"] != "request.done"
+                    || requests::answers_its_request(&*log, &herd, &event)?;
+                if counts {
+                    lines.extend(wake_lines(&herd, &event.body));
+                }
                 read.insert(herd, event.seq);
             }
             Ok(Followed::CaughtUp(_)) => {
@@ -1500,6 +1506,25 @@ mod watch_tests {
             self.append(herd, body);
         }
 
+        /// Writes `request` as a device would, then `done` answering it under each `(write_id, actor)`.
+        fn requested(&self, herd: &str, request: Value, answers: &[(&str, Value)], done: Value) {
+            let n = self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = format!("phone-request-{n}");
+            let seq = match self.log.append(herd, &id, request).unwrap() {
+                crate::herd_log::Appended::New(seq) | crate::herd_log::Appended::Duplicate(seq) => {
+                    seq
+                }
+            };
+            for (write_id, actor) in answers {
+                let mut done = done.clone();
+                done["request"] = json!(seq);
+                done["actor"] = actor.clone();
+                self.log.append(herd, write_id, done).unwrap();
+            }
+        }
+
         fn mailbox(&self, herd: &str, member: &str, index: u64, entry: Value) {
             let body = json!({"kind": "mailbox.appended", "member": member, "index": index, "entry": entry});
             self.append(herd, body);
@@ -1562,8 +1587,10 @@ mod watch_tests {
         desktop.mailbox("alpha", "lh-1", 2, stop());
         desktop.pane("alpha", "lh-2", "blocked");
         desktop.pane("alpha", "lh-3", "gone");
-        desktop.append(
+        desktop.requested(
             "alpha",
+            json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "hi"}),
+            &[("authority:done-1", Value::Null)],
             json!({"kind": "request.done", "verb": "tell", "code": 0, "message": "told lh-1"}),
         );
 
@@ -1583,22 +1610,51 @@ mod watch_tests {
     }
 
     #[test]
+    fn an_addressed_requests_answer_wakes_a_watch_only_from_the_host_it_names() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let tell = json!({"kind": "request", "verb": "tell", "member": "pr-7", "text": "hi", "host": "laptop"});
+        let done =
+            json!({"kind": "request.done", "verb": "tell", "code": 0, "message": "told pr-7"});
+
+        let not_the_host = [
+            ("authority:done-1", Value::Null),
+            ("phone-done-1", json!({"device": "phone"})),
+        ];
+        desktop.requested("alpha", tell.clone(), &not_the_host, done.clone());
+        let unwoken = watched(&desktop, state.path(), &[]);
+        let the_host = [("laptop-done-1", json!({"device": "laptop"}))];
+        desktop.requested("alpha", tell, &the_host, done);
+
+        assert_eq!(unwoken, None);
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            ["request tell done (herd alpha): exit 0, told pr-7"]
+        );
+    }
+
+    #[test]
     fn a_host_verbs_answer_wakes_a_watch_only_when_it_failed() {
         let desktop = Desktop::new();
         desktop.pane("alpha", "lh-1", "working");
         let state = TempDir::new().unwrap();
         assert_eq!(watched(&desktop, state.path(), &[]), None);
 
+        let by_the_desk = [("authority:done-1", Value::Null)];
+        let appending = json!({"kind": "request", "verb": "mailbox_append", "member": "lh-1"});
         let applied =
             json!({"kind": "request.done", "verb": "mailbox_append", "code": 0, "message": ""});
-        desktop.append("alpha", applied);
+        desktop.requested("alpha", appending, &by_the_desk, applied);
         assert_eq!(watched(&desktop, state.path(), &[]), None);
 
+        let pane = json!({"kind": "request", "verb": "pane_state", "member": "lh-1"});
         let refused = json!({
             "kind": "request.done", "verb": "pane_state", "code": 2,
             "message": "refused: lh-1 runs on desktop, not laptop",
         });
-        desktop.append("alpha", refused);
+        desktop.requested("alpha", pane, &[("authority:done-2", Value::Null)], refused);
         assert_eq!(
             watched(&desktop, state.path(), &[]).unwrap(),
             [
@@ -1689,9 +1745,9 @@ mod status_tests {
         let wait = Duration::from_secs(10);
         let resume = crate::host_loop::requests::Request::Resume;
 
-        let refused = joined.send(&follow, "alpha", "laptop-1", &resume, wait);
+        let refused = joined.send(&follow, "alpha", "laptop-1", &resume, None, wait);
         let shown = refused_lines(&mut joined);
-        let answered = joined.send(&follow, "alpha", "laptop-2", &resume, wait);
+        let answered = joined.send(&follow, "alpha", "laptop-2", &resume, None, wait);
 
         assert!(refused.is_err());
         let [line] = &shown[..] else {
@@ -1755,6 +1811,7 @@ mod status_tests {
             "alpha",
             "laptop-1",
             &resume,
+            None,
             wait,
         );
 
@@ -1806,7 +1863,7 @@ mod status_tests {
         let resume = crate::host_loop::requests::Request::Resume;
         let wait = Duration::from_secs(10);
 
-        let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, wait);
+        let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, None, wait);
 
         assert!(sent.is_err());
         assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);

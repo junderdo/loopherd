@@ -20,8 +20,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::Authority;
 use crate::herd_log::HerdLog;
-use crate::herdr::{Agent, Herdr};
-use crate::joined::{Dirs, JoinedAuthority, Members};
+use crate::herdr::Agent;
+use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
 use crate::tui::watcher::{Signal, Watch};
 use mirror::Mirror;
@@ -79,15 +79,20 @@ impl HostLoop<'_> {
 
 /// The host loop of a machine joined to an authority, for its own members
 /// of the authority's herds: it keeps the herds' fold on disk for every
-/// other read, queues its members' pane states, and sends the outbox.
+/// other read, runs the requests addressed to this machine, queues its
+/// members' pane states, and sends the outbox.
 pub struct MembersHost<'a> {
     /// The authority this machine joined.
     pub log: Arc<dyn HerdLog>,
+    /// Follows a herd's log as this machine, a host of its members; while
+    /// one is open, the authority takes requests addressed to this machine.
+    pub hosting: Arc<Follows>,
     /// Tells the authority's places on this machine apart: its pin, or its URL's hash.
     pub key: [u8; 32],
     pub url: &'a str,
     pub dirs: Dirs<'a>,
-    pub herdr: &'a dyn Herdr,
+    /// What requests run with; each pass runs them on this machine's stores as they are then.
+    pub desk: Desk<'a>,
     /// herdr's pushes; pane states are queued only after one.
     pub watch: Watch,
     pub poll: Duration,
@@ -99,19 +104,34 @@ impl MembersHost<'_> {
     pub fn run(&self, stop: &AtomicBool) -> Result<()> {
         let _held = take_host_lock(self.dirs.state)?;
         let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
+        let label = Writer::Device(
+            self.desk
+                .authority
+                .ledger()
+                .host()
+                .unwrap_or_default()
+                .into(),
+        );
+        let places = self.dirs.state.join("authority").join("host");
+        let places = places.join(&crate::serve::hex(&self.key)[..16]);
+        let mut requests = Requests::addressed(label, Some(places));
+        let followed = Following::default();
+        let _stop_following = followed.stopping();
         let mut sent = BTreeMap::new();
         let mut said: Vec<String> = vec![];
         let mut herdr_changed = true;
         let mut herdrs_panes: Vec<String> = vec![];
         while !stop.load(Ordering::SeqCst) {
             let agents = match std::mem::take(&mut herdr_changed) {
-                true => self.herdr.agents().ok(),
+                true => self.desk.herdr.agents().ok(),
                 false => None,
             };
+            followed.open(&*self.log, &self.hosting, self.poll);
             if let Some(agents) = &agents {
                 herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
             }
-            let (mut panes, failed) = self.pass(&mut fold, agents.as_deref(), &mut sent);
+            let (mut panes, failed) =
+                self.pass(&mut fold, &mut requests, agents.as_deref(), &mut sent);
             for failure in failed.iter().filter(|f| !said.contains(f)) {
                 eprintln!("loopherd: {failure}");
             }
@@ -127,17 +147,32 @@ impl MembersHost<'_> {
         Ok(())
     }
 
-    /// Syncs the fold, queues what changed, and sends; returns the panes of
-    /// this machine's unretired members and what failed.
+    /// Syncs the fold, runs the requests addressed here, queues what
+    /// changed, and sends; returns the panes of this machine's unretired
+    /// members and what failed.
     fn pass(
         &self,
         fold: &mut JoinedAuthority,
+        requests: &mut Requests,
         agents: Option<&[Agent]>,
         sent: &mut BTreeMap<String, usize>,
     ) -> (Vec<String>, Vec<String>) {
         let mut failed = vec![];
         if let Err(e) = fold.sync() {
             failed.push(format!("sync the authority's herds: {e:#}"));
+        }
+        let ran = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Every).and_then(
+            |hosting| {
+                let paths = crate::herd::Paths {
+                    home: self.dirs.home.to_path_buf(),
+                    ..crate::herd::Paths::of(&hosting)?
+                };
+                Ok(requests.pass(&*self.log, &self.desk.on(hosting, &paths)))
+            },
+        );
+        match ran {
+            Ok(ran) => failed.extend(ran),
+            Err(e) => failed.push(format!("run the requests addressed here: {e:#}")),
         }
         let outbox = Outbox::in_state(self.dirs.state);
         let mut panes = vec![];
@@ -154,6 +189,48 @@ impl MembersHost<'_> {
         }
         failed.extend(outbox.send(&*self.log, sent));
         (panes, failed)
+    }
+}
+
+/// The herds [`MembersHost`] follows as their members' host, one thread
+/// each; the threads stop once this is dropped.
+#[derive(Default)]
+struct Following {
+    herds: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Following {
+    /// Follows each herd of `log` not followed yet, reopening a follow that fails after `poll`.
+    fn open(&self, log: &dyn HerdLog, hosting: &Arc<Follows>, poll: Duration) {
+        let Ok(herds) = log.herds() else {
+            return;
+        };
+        for herd in herds {
+            if !self.herds.borrow_mut().insert(herd.clone()) {
+                continue;
+            }
+            let (hosting, stop) = (hosting.clone(), self.stop.clone());
+            // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
+            std::thread::spawn(move || {
+                let mut follow = hosting(&herd, 0);
+                while !stop.load(Ordering::SeqCst) {
+                    if follow.next().is_err() {
+                        std::thread::sleep(poll);
+                    }
+                }
+            });
+        }
+    }
+
+    fn stopping(&self) -> impl Drop + use<> {
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        Stop(self.stop.clone())
     }
 }
 
@@ -325,8 +402,10 @@ mod tests {
         .unwrap();
         stores.ledger_mut().record(record).unwrap();
         let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("pr-7");
+        let paths = Paths::under(root.path());
         let host = || MembersHost {
             log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
             key: [3; 32],
             url: "https://desk:7443",
             dirs: Dirs {
@@ -334,7 +413,7 @@ mod tests {
                 config: &config,
                 home: root.path(),
             },
-            herdr: &herdr,
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
             watch: crate::tui::watcher::watch(FakeSubscriber::default()),
             poll: Duration::from_millis(10),
         };

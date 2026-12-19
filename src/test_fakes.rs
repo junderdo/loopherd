@@ -144,3 +144,44 @@ pub(crate) fn answered(_herd: &str, seq: u64) -> Box<dyn crate::herd_log::Follow
     }
     Box::new(Answered(seq))
 }
+
+/// A request desk on `authority` and `herdr`, with no pull requests and this process as the caller.
+pub(crate) fn desk<'a>(
+    authority: crate::authority::EmbeddedAuthority,
+    paths: &'a crate::herd::Paths,
+    herdr: &'a (dyn crate::herdr::Herdr + Sync),
+    people: crate::host_loop::requests::People,
+) -> crate::host_loop::requests::Desk<'a> {
+    use crate::process::Procs;
+    const NO_PRS: crate::github::fake::FakePrs =
+        crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    crate::host_loop::requests::Desk {
+        authority,
+        paths,
+        herdr,
+        procs: &crate::process::ProcFs,
+        process: crate::ledger::Process {
+            pid,
+            start: crate::process::ProcFs.start(pid).unwrap(),
+        },
+        claude_dir: None,
+        live: |session| session.to_string(),
+        spawn_waiter: |_, _| Ok(()),
+        prs: &NO_PRS,
+        lfs: &crate::lfs_lock::GitLfs,
+        people,
+    }
+}
+
+/// Follows that hear nothing, for a host loop whose log can't say who follows it.
+pub(crate) fn quiet_follows() -> std::sync::Arc<crate::joined::Follows> {
+    struct Quiet;
+    impl crate::herd_log::Follow for Quiet {
+        fn next(&mut self) -> Result<crate::herd_log::Followed, crate::herd_log::LogError> {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(crate::herd_log::Followed::CaughtUp(0))
+        }
+    }
+    std::sync::Arc::new(|_: &str, _: u64| Box::new(Quiet) as Box<dyn crate::herd_log::Follow>)
+}

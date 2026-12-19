@@ -1,7 +1,9 @@
 //! One log socket: a snapshot or a follow, then writes, per `docs/protocol.md` ("The log socket").
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpStream;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rustls::{ServerConnection, StreamOwned};
@@ -28,14 +30,66 @@ const INTERNAL: u16 = 1011;
 /// Who holds the socket's device now, or `None` once the device is revoked.
 pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 
+/// Which host labels a request may be addressed to in each herd: this
+/// machine's own, and each device with a socket following the herd as its host.
+pub struct Hosts {
+    label: Option<String>,
+    following: Mutex<BTreeMap<(String, String), usize>>,
+}
+
+impl Hosts {
+    pub fn new(label: Option<String>) -> Self {
+        Hosts {
+            label,
+            following: Mutex::default(),
+        }
+    }
+
+    fn connected(&self, host: &str, herd: &str) -> bool {
+        let key = (host.to_string(), herd.to_string());
+        self.label.as_deref() == Some(host) || self.following.lock().unwrap().contains_key(&key)
+    }
+
+    fn follow(&self, device: &str, herd: &str) -> Following<'_> {
+        let key = (device.to_string(), herd.to_string());
+        *self
+            .following
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default() += 1;
+        Following { hosts: self, key }
+    }
+}
+
+/// One socket following a herd as a device's host, for as long as it lives.
+struct Following<'a> {
+    hosts: &'a Hosts,
+    key: (String, String),
+}
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        let mut following = self.hosts.following.lock().unwrap();
+        if let Some(count) = following.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                following.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// `holder` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, holder: CurrentHolder) {
+pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, holder: CurrentHolder, hosts: &Hosts) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
     let mut session = Session {
         socket,
         herd,
         log,
         holder,
+        hosts,
+        hosting: None,
         follow: None,
         opened: false,
         heard: Instant::now(),
@@ -63,6 +117,9 @@ struct Session<'a> {
     herd: &'a str,
     log: &'a dyn HerdLog,
     holder: CurrentHolder<'a>,
+    hosts: &'a Hosts,
+    /// Held while the socket follows the herd as its device's host.
+    hosting: Option<Following<'a>>,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -152,6 +209,15 @@ impl Session<'_> {
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
         }
+        if body["kind"] == "request"
+            && let Some(host) = body["host"].as_str()
+            && !self.hosts.connected(host, self.herd)
+        {
+            let error = LogError::HostNotConnected(host.into());
+            let mut frame = error_frame(error.code(), &error.to_string(), Some(write_id));
+            frame["host"] = json!(host);
+            return self.reply(&frame);
+        }
         match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
                 let (seq, duplicate) = match outcome {
@@ -189,6 +255,13 @@ impl Session<'_> {
                     return Some(None);
                 };
                 self.follow = Some(last);
+                if message["host"] == true {
+                    let device = match self.current_holder() {
+                        Ok(holder) => holder.device,
+                        Err(end) => return Some(end),
+                    };
+                    self.hosting = Some(self.hosts.follow(&device, self.herd));
+                }
                 self.reply(&json!({"type": "caught_up", "cursor": last}))
             }
             Err(error) => self.refuse(&error, None),

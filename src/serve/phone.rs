@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::http::Failure;
 use super::trust::Holder;
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
-use crate::host_loop::requests::{answers, publisher_of};
+use crate::host_loop::requests::{Answerer, answers, publisher_of};
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
 const LONG_POLL: Duration = Duration::from_secs(25);
@@ -195,7 +195,7 @@ pub fn request(
 /// The authority's answer to request `seq`, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
 pub fn answer(log: &dyn HerdLog, herd: &str, seq: u64) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
-    let host = publisher_of(log, herd).map_err(log_failure)?;
+    let host = Answerer::Publisher(publisher_of(log, herd).map_err(log_failure)?);
     loop {
         let events = log.read_after(herd, seq).map_err(log_failure)?;
         if let Some(done) = events.iter().find(|e| answers(e, seq, &host)) {

@@ -320,6 +320,8 @@ fn publisher(write_id: &str) -> Option<&str> {
 /// or no other writer publishes, and runs each once, in `seq` order.
 pub struct Requests {
     writer: Writer,
+    /// Runs the requests addressed to no host too, as the herd's host does; a joined machine runs only its own.
+    unaddressed: bool,
     publishers: Publishers,
     /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
     store: Option<PathBuf>,
@@ -345,12 +347,22 @@ impl Requests {
     pub(super) fn new(writer: Writer, store: Option<PathBuf>) -> Self {
         Requests {
             writer,
+            unaddressed: true,
             publishers: Publishers::default(),
             store,
             stop: Arc::default(),
             read: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
+        }
+    }
+
+    /// Answers as `writer` only the requests addressed to this machine's
+    /// label, in every herd: a joined machine's, for its own members.
+    pub(super) fn addressed(writer: Writer, store: Option<PathBuf>) -> Self {
+        Requests {
+            unaddressed: false,
+            ..Requests::new(writer, store)
         }
     }
 
@@ -372,9 +384,9 @@ impl Requests {
         });
         let stop = self.stop.clone();
         for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
-            let theirs = match defined.contains(herd) {
-                true => Ok(false),
-                false => self.publishers.others(&self.writer, log, herd),
+            let theirs = match self.unaddressed && !defined.contains(herd) {
+                true => self.publishers.others(&self.writer, log, herd),
+                false => Ok(false),
             };
             let ran = theirs.and_then(|theirs| match theirs {
                 true => Ok(vec![]),
@@ -399,7 +411,7 @@ impl Requests {
     }
 
     fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
-        self.read_new(log, herd)?;
+        self.read_new(log, herd, desk.authority.ledger().host())?;
         let mut dropped = self.send_unsent(log, herd)?;
         while !self.stop.load(Ordering::SeqCst)
             && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
@@ -425,7 +437,9 @@ impl Requests {
         Ok(dropped)
     }
 
-    fn read_new(&mut self, log: &dyn HerdLog, herd: &str) -> Result<()> {
+    /// Reads `herd`'s new events, keeping as waiting each request this runner
+    /// runs: one addressed to `label`, or to no host when it runs those.
+    fn read_new(&mut self, log: &dyn HerdLog, herd: &str, label: Option<&str>) -> Result<()> {
         let cursor = self.read.get(herd).copied().unwrap_or(0);
         let events = match log.read_after(herd, cursor) {
             Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
@@ -435,9 +449,13 @@ impl Requests {
         let waiting = self.waiting.entry(herd.into()).or_default();
         let unsent = self.unsent.entry(herd.into()).or_default();
         for event in events {
-            if let Some(request) = answered(&event, &self.writer) {
+            let ours = match addressee(&event.body) {
+                Some(host) => Some(host) == label,
+                None => self.unaddressed,
+            };
+            if let Some(request) = answered(&event, &Answerer::Publisher(self.writer.clone())) {
                 waiting.remove(&request);
-            } else if event.body["kind"] == "request" && !unsent.contains_key(&event.seq) {
+            } else if event.body["kind"] == "request" && ours && !unsent.contains_key(&event.seq) {
                 waiting.insert(event.seq, event.body);
             }
             self.read.insert(herd.into(), event.seq);
@@ -495,21 +513,39 @@ impl Requests {
     }
 }
 
-/// Writes `request` to `herd`'s log as `write_id`, again under the same ID
-/// when the write may not have landed, and waits up to `wait` for the host's
-/// `request.done`. A request sent before under `write_id` isn't run again:
-/// its answer comes back.
+/// Writes `request` to `herd`'s log as `write_id`, addressed to the machine
+/// labelled `to` if given, again under the same ID when the write may not
+/// have landed, and waits up to `wait` for that machine's `request.done`, or
+/// the herd's host's. A request sent before under `write_id` isn't run
+/// again: its answer comes back.
 pub fn send(
     log: &dyn HerdLog,
     follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
     herd: &str,
     write_id: &str,
     request: &Request,
+    to: Option<&str>,
     wait: Duration,
 ) -> Result<Done> {
-    let seq = append_retrying(log, herd, write_id, request.body())?;
-    let host =
-        publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
+    let mut body = request.body();
+    if let Some(to) = to {
+        body["host"] = json!(to);
+    }
+    let seq = match append_retrying(log, herd, write_id, body) {
+        Err(e) if matches!(e.downcast_ref(), Some(LogError::HostNotConnected(_))) => {
+            return Ok(Done {
+                code: REFUSED,
+                message: format!("refused: {}", e.root_cause()),
+            });
+        }
+        sent => sent?,
+    };
+    let host = match to {
+        Some(to) => Answerer::Host(to.into()),
+        None => Answerer::Publisher(
+            publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?,
+        ),
+    };
     let deadline = Instant::now() + wait;
     let not_yet = || {
         anyhow!(
@@ -569,25 +605,57 @@ impl WriteIds {
     }
 }
 
+/// Whose `request.done` answers a request: the machine it is addressed to,
+/// whose device its authority stamps on the answer, else the herd's publisher.
+#[derive(Debug, Clone)]
+pub(crate) enum Answerer {
+    Host(String),
+    Publisher(Writer),
+}
+
 /// Whether `event` is the host's answer to request `seq`.
-pub(crate) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
+pub(crate) fn answers(event: &Event, seq: u64, host: &Answerer) -> bool {
     answered(event, host) == Some(seq)
 }
 
-/// The request `event` answers, if it is a `request.done` from `host`, the
-/// writer that publishes the herd: one another device wrote answers nothing.
-fn answered(event: &Event, host: &Writer) -> Option<u64> {
+/// The request `event` answers, if it is a `request.done` from `host`: one
+/// another device wrote answers nothing.
+fn answered(event: &Event, host: &Answerer) -> Option<u64> {
     let body = &event.body;
+    let device = &body["actor"]["device"];
     let by_host = match host {
-        Writer::Authority => event.write_id.starts_with("authority:"),
-        Writer::Device(device) => {
-            !event.write_id.starts_with("authority:") && body["actor"]["device"] == device.as_str()
+        Answerer::Host(label) => device == label.as_str(),
+        Answerer::Publisher(Writer::Authority) => event.write_id.starts_with("authority:"),
+        Answerer::Publisher(Writer::Device(publisher)) => {
+            !event.write_id.starts_with("authority:") && device == publisher.as_str()
         }
     };
     match body["kind"] == "request.done" && by_host {
         true => body["request"].as_u64(),
         false => None,
     }
+}
+
+/// Whether `done`, a `request.done` in `herd`'s log, answers its request:
+/// from the host the request is addressed to, else from the herd's publisher.
+/// One whose request is gone from the log, compacted or never written, doesn't.
+pub(crate) fn answers_its_request(log: &dyn HerdLog, herd: &str, done: &Event) -> Result<bool> {
+    let Some(seq) = done.body["request"].as_u64() else {
+        return Ok(false);
+    };
+    let events = match log.read_after(herd, seq.saturating_sub(1)) {
+        Err(LogError::CursorCompacted { .. }) => return Ok(false),
+        read => read.map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?,
+    };
+    let request = events.into_iter().next();
+    let Some(request) = request.filter(|e| e.seq == seq && e.body["kind"] == "request") else {
+        return Ok(false);
+    };
+    let by = match addressee(&request.body) {
+        Some(host) => Answerer::Host(host.into()),
+        None => Answerer::Publisher(publisher_of(log, herd).map_err(|e| anyhow!(e))?),
+    };
+    Ok(answers(done, seq, &by))
 }
 
 /// The writer that publishes `herd`, whose answers alone count: the last whose
@@ -647,14 +715,25 @@ fn may_not_have_landed(error: &LogError) -> bool {
     }
 }
 
+/// The host a request is addressed to, if any.
+fn addressee(request: &Value) -> Option<&str> {
+    request["host"].as_str()
+}
+
+/// An addressed request's answer names its host as `actor.device`, which
+/// readers check; an authority stamps the same over a device's own.
 fn done_body(seq: u64, request: &Value, done: &Done) -> Value {
-    json!({
+    let mut body = json!({
         "kind": "request.done",
         "request": seq,
         "verb": request["verb"],
         "code": done.code,
         "message": done.message,
-    })
+    });
+    if let Some(host) = addressee(request) {
+        body["actor"] = json!({"device": host});
+    }
+    body
 }
 
 /// An event a host verb with no file on this host adds to the log itself,
@@ -665,6 +744,23 @@ struct Logged {
 }
 
 impl Desk<'_> {
+    /// This desk's herdr, processes and credentials, on `authority`'s stores laid out as `paths`.
+    pub fn on<'b>(&'b self, authority: EmbeddedAuthority, paths: &'b Paths) -> Desk<'b> {
+        Desk {
+            authority,
+            paths,
+            herdr: self.herdr,
+            procs: self.procs,
+            process: self.process,
+            claude_dir: self.claude_dir.clone(),
+            live: self.live,
+            spawn_waiter: self.spawn_waiter,
+            prs: self.prs,
+            lfs: self.lfs,
+            people: self.people,
+        }
+    }
+
     /// Runs `body`, a request in `herd`'s log, on this host.
     fn run(&self, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         let request = match Request::parse(body) {
@@ -879,6 +975,13 @@ impl Desk<'_> {
                 .push(format!("refused: {member} isn't a member of herd {herd}"));
             return Ok(REFUSED);
         };
+        let here = self.authority.ledger().host();
+        if let Some(elsewhere) = record.hosted_elsewhere(here) {
+            let here = here.unwrap_or("this machine");
+            kept.0
+                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
+            return Ok(REFUSED);
+        }
         let people = self.people()?;
         if record.attended.is_some() && !actor.may_steer(record, &people) {
             let starter = starter_name(record, self.paths.config_dir());
@@ -1198,6 +1301,36 @@ mod tests {
         );
     }
 
+    fn tell_to(host: &str, text: &str) -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text, "host": host})
+    }
+
+    #[test]
+    fn the_runner_answers_a_request_addressed_to_its_own_label_and_leaves_another_hosts_alone() {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        host.send("alpha", "phone-1", tell_to("laptop", "for the laptop"));
+        host.send("alpha", "phone-2", tell_to("desk", "for the desk"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        host.pass(&mut requests);
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "for the desk".to_string())]
+        );
+        assert_eq!(
+            host.dones("alpha"),
+            [(
+                "authority:done-2".to_string(),
+                json!({
+                    "kind": "request.done", "request": 2, "verb": "tell",
+                    "code": 0, "message": "told lh-1; it's working",
+                    "actor": {"device": "desk"},
+                })
+            )]
+        );
+    }
+
     /// The one `request.done` of `herd`'s log, as `(code, message)`.
     fn done_of(host: &Host, herd: &str) -> (i64, String) {
         let dones = host.dones(herd);
@@ -1488,7 +1621,7 @@ mod tests {
             let follow = host.follows();
             let wait = std::time::Duration::from_secs(10);
             let answers: Vec<Done> = (0..2)
-                .map(|_| send(&*host.log, &follow, "alpha", "laptop-1", &tell, wait).unwrap())
+                .map(|_| send(&*host.log, &follow, "alpha", "laptop-1", &tell, None, wait).unwrap())
                 .collect();
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             answers
@@ -1502,6 +1635,39 @@ mod tests {
     }
 
     #[test]
+    fn an_addressed_requests_answer_counts_only_from_the_host_it_names() {
+        let host = Host::new();
+        let tell = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let answer = |write_id: &str, actor: Value, message: &str| {
+            let done = json!({
+                "kind": "request.done", "request": 1, "verb": "tell",
+                "code": 0, "message": message, "actor": actor,
+            });
+            host.send("alpha", write_id, done);
+        };
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while host.log.read_after("alpha", 0).unwrap().is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                answer("authority:done-1", Value::Null, "the desk's");
+                answer("phone-done-1", json!({"device": "phone"}), "the phone's");
+                answer("laptop-done-1", json!({"device": "laptop"}), "the laptop's");
+            });
+            let follow = host.follows();
+            let wait = std::time::Duration::from_secs(10);
+            let to = Some("laptop");
+            send(&*host.log, &follow, "alpha", "desk-1", &tell, to, wait).unwrap()
+        });
+        assert_eq!(done.message, "the laptop's");
+        let sent = &host.log.read_after("alpha", 0).unwrap()[0];
+        assert_eq!(sent.body["host"], "laptop");
+    }
+
+    #[test]
     fn a_laptop_gives_up_waiting_when_the_host_never_answers() {
         let host = Host::new();
         let follow = host.follows();
@@ -1512,6 +1678,7 @@ mod tests {
             "alpha",
             "laptop-1",
             &Request::Resume,
+            None,
             wait,
         )
         .unwrap_err()
@@ -1534,6 +1701,7 @@ mod tests {
             "alpha",
             "laptop-1",
             &Request::Resume,
+            None,
             wait,
         )
         .unwrap();
@@ -1566,6 +1734,7 @@ mod tests {
             "alpha",
             "laptop-1",
             &Request::Resume,
+            None,
             wait,
         )
         .unwrap_err();
@@ -1602,6 +1771,7 @@ mod tests {
             "alpha",
             "laptop-1",
             &Request::Resume,
+            None,
             wait,
         )
         .unwrap_err();
@@ -1629,6 +1799,7 @@ mod tests {
             "alpha",
             "laptop-1",
             &Request::Resume,
+            None,
             wait,
         )
         .unwrap_err();
@@ -1871,7 +2042,7 @@ mod tests {
             member: "lh-1".into(),
             text: "rebase".into(),
         };
-        let done = send(&remote, &follow, "alpha", "laptop-1", &request, wait).unwrap();
+        let done = send(&remote, &follow, "alpha", "laptop-1", &request, None, wait).unwrap();
         assert_eq!(done.message, "told lh-1; it's working");
     }
 
@@ -1963,7 +2134,7 @@ mod tests {
                 text: "rebase".into(),
             };
             let wait = std::time::Duration::from_secs(20);
-            let done = joined.send(&follow, "alpha", "laptop-1", &tell, wait);
+            let done = joined.send(&follow, "alpha", "laptop-1", &tell, None, wait);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             done
         });
