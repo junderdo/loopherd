@@ -17,9 +17,10 @@ const RESUBMITS: usize = 3;
 const TAKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Makes sure `text`, just sent to `name` in `pane`, was submitted: the
-/// agent went to work on it, or finished it when `done_before` is false, or
+/// agent went to work on it, or finished it when `not_idle_before` is false, or
 /// its input box is empty, once seen holding it or under Claude's echo of it.
-/// `done_before` is whether `name` read `done`, or may have, before the prompt.
+/// `not_idle_before` is whether `name` wasn't read `idle` before the prompt,
+/// so a `done` then may be its last turn's rather than the prompt's.
 /// herdr writes the paste and its Enter together, and a Claude that has only
 /// just started can take that Enter as part of the paste, so Enter is pressed
 /// again a few times, but only while the box visibly holds `text`: an Enter
@@ -29,12 +30,12 @@ pub fn ensure_submitted(
     name: &str,
     pane: &str,
     text: &str,
-    done_before: bool,
+    not_idle_before: bool,
 ) -> Result<()> {
     let mut seen_holding = false;
     let mut enters = 0;
     for check in 0..=RESUBMITS {
-        if started(herdr, name, done_before)? {
+        if started(herdr, name, not_idle_before)? {
             return Ok(());
         }
         let screen = herdr
@@ -159,8 +160,8 @@ pub fn delivered(
     }
 }
 
-fn started(herdr: &dyn Herdr, name: &str, done_before: bool) -> Result<bool> {
-    let started: &[AgentStatus] = if done_before {
+fn started(herdr: &dyn Herdr, name: &str, not_idle_before: bool) -> Result<bool> {
+    let started: &[AgentStatus] = if not_idle_before {
         &[AgentStatus::Working, AgentStatus::Blocked]
     } else {
         &[
@@ -222,8 +223,8 @@ pub fn prompt(
         record.prompt_sent = true;
         Ok(())
     })?;
-    let done_before = agent.status != AgentStatus::Idle;
-    ensure_submitted(herdr, name, &agent.pane_id, &text, done_before)
+    let not_idle_before = agent.status != AgentStatus::Idle;
+    ensure_submitted(herdr, name, &agent.pane_id, &text, not_idle_before)
 }
 
 #[cfg(test)]
@@ -618,7 +619,7 @@ mod tests {
     fn force_on_a_member_not_read_idle_doesnt_take_a_later_done_for_a_prompt_left_in_its_box() {
         for before in [AgentStatus::Working, AgentStatus::Unknown] {
             let herdr = FakeHerdr::new(&[]).with_agent_in("a", before);
-            herdr.set_done_on_prompt();
+            herdr.set_turn_ends_on_prompt();
             herdr.swallow_enters(1);
             let mut ledger = ledger_with(AgentRecord {
                 prompt_sent: true,

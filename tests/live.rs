@@ -3172,15 +3172,27 @@ impl IsolatedServer {
     }
 
     fn stop(&mut self) {
-        self.ok(&["server", "stop"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.server.try_wait().unwrap().is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "herdr server still running 10 s after `server stop`"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let status = self
+            .send_server_stop(deadline)
+            .expect("`herdr server stop` still running after 10 s");
+        assert!(status.success(), "herdr server stop: {status}");
+        assert!(
+            wait_until(&mut self.server, deadline).is_some(),
+            "herdr server still running 10 s after `server stop`"
+        );
+    }
+
+    fn send_server_stop(&self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
+        let mut cli = self
+            .herdr()
+            .args(["server", "stop"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(&mut cli, deadline)
     }
 
     fn herdr(&self) -> Command {
@@ -3268,9 +3280,28 @@ impl Drop for IsolatedServer {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         signal_all(libc::SIGKILL);
-        let _ = self.herdr().args(["server", "stop"]).output();
+        let _ =
+            self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
         let _ = self.server.wait();
+    }
+}
+
+/// Waits for `child` to exit by `deadline`; past it, kills and reaps it and returns `None`.
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -3765,6 +3796,12 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
         .collect();
     assert_ne!(after, before);
     assert_eq!(pids, [after]);
+    // The startup hook exits after the view opens, so a duplicate it starts late shows only here.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(pids, [after]);
+    }
 }
 
 #[test]
