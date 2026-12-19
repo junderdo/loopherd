@@ -304,7 +304,9 @@ described under [Host states](#host-states).
   `tell`, `retire`, `release` and `restart`. A wait whose host is connected
   means nothing; readers show only those whose host is disconnected.
 - **Readers.** `status`, on the serving machine from its own `serve` and on
-  a joined machine from its fold, shows a member on a disconnected host as
+  a joined machine from its fold, reads each member against its own herd's
+  `hosts`, since a herd left with no member on a host stops getting its
+  states. It shows a member on a disconnected host as
   `on <host>, unreachable since <T>`, and each wait under its herd as
   `waiting: <step> for <member>, <host> disconnected since <T>`; `--json`
   gives `unreachable_since` on the member and `waiting` on the herd. A

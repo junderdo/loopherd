@@ -6655,7 +6655,7 @@ mod tests {
             "h",
             None,
             &crate::watch::WatchLocks::in_state(&world.paths.state),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));

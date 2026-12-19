@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
-use crate::away::Away;
+use crate::away::HerdsAway;
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{
@@ -242,7 +242,7 @@ pub fn status(
     format: Format,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
-    away: &Away,
+    away: &HerdsAway,
 ) -> Result<Output> {
     status_of(
         herdr,
@@ -271,7 +271,7 @@ pub fn herd_status(
     herd: &str,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
-    away: &Away,
+    away: &HerdsAway,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
     status_of(
@@ -299,7 +299,7 @@ fn status_of(
     only: Option<&str>,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
-    away: &Away,
+    away: &HerdsAway,
 ) -> Result<Output> {
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
@@ -485,9 +485,12 @@ pub fn mark_reviews_in(
 
 /// Marks each herd stale when `away` was read offline, each member whose
 /// host it holds disconnected, and lists under its herd each step waiting for one.
-fn mark_away(view: &mut View, away: &Away) {
+fn mark_away(view: &mut View, away: &HerdsAway) {
     for herd in &mut view.herds {
         herd.stale_since = away.stale_since().map(str::to_string);
+        let Some(away) = away.herd(&herd.name) else {
+            continue;
+        };
         for member in &mut herd.members {
             let Some(host) = &member.host else {
                 continue;
@@ -927,7 +930,7 @@ mod tests {
                 PLAIN,
                 None,
                 &no_watches(),
-                &Away::default(),
+                &HerdsAway::default(),
             )
             .unwrap();
             assert!(out.stdout.starts_with(header), "{}", out.stdout);
@@ -956,7 +959,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -978,7 +981,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(json["herds"][1]["name"], "prs");
@@ -1001,7 +1004,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1024,7 +1027,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1049,7 +1052,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(
@@ -1073,7 +1076,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         );
         std::fs::set_permissions(&paused, std::fs::Permissions::from_mode(0o755)).ok();
         out.unwrap()
@@ -1145,7 +1148,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         );
         std::fs::set_permissions(&herds, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1177,7 +1180,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1204,7 +1207,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1231,7 +1234,7 @@ mod tests {
                 Format::Json,
                 None,
                 &no_watches(),
-                &Away::default(),
+                &HerdsAway::default(),
             )
             .unwrap();
             serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["herds"][0]["paused"]
@@ -1258,7 +1261,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1306,7 +1309,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = herd_status(
@@ -1319,7 +1322,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
 
@@ -1357,7 +1360,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1390,7 +1393,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1424,7 +1427,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1457,7 +1460,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1496,7 +1499,7 @@ prs
                 format,
                 None,
                 &no_watches(),
-                &Away::default(),
+                &HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -1537,7 +1540,7 @@ prs
                 format,
                 None,
                 &no_watches(),
-                &Away::default(),
+                &HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -1570,7 +1573,8 @@ prs
         let mut gone_home = entry("cloud-1", Some("prs"), "cloud-1");
         gone_home.host = Some("cloud".into());
         ledger.0.insert(gone_home.name.clone(), gone_home);
-        let away = Away::of(&serde_json::json!({
+        let mut away = HerdsAway::default();
+        let prs = crate::away::Away::of(&serde_json::json!({
             "hosts": {
                 "laptop": {"connected": false, "since": "2026-12-19T10:00:00Z"},
                 "cloud": {"connected": true, "since": "2026-12-19T09:00:00Z"},
@@ -1580,6 +1584,7 @@ prs
                 "cloud-1": {"step": "tell", "host": "cloud"},
             },
         }));
+        away.insert("prs", prs);
         let run = |format| {
             let out = status(
                 &herdr,
@@ -1630,6 +1635,54 @@ prs
     }
 
     #[test]
+    fn a_member_reads_unreachable_only_from_its_own_herds_hosts() {
+        let herdr = herdr();
+        let mut ledger = ledger();
+        for (name, herd) in [("lap-1", "prs"), ("lap-2", "docs")] {
+            let mut member = entry(name, Some(herd), name);
+            member.host = Some("laptop".into());
+            ledger.0.insert(member.name.clone(), member);
+        }
+        let fold = |connected: bool| {
+            crate::away::Away::of(&serde_json::json!({
+                "hosts": {"laptop": {"connected": connected, "since": "2026-12-19T10:00:00Z"}},
+            }))
+        };
+        let mut away = HerdsAway::default();
+        away.insert("prs", fold(true));
+        away.insert("docs", fold(false));
+
+        let out = status(
+            &herdr,
+            &ledger,
+            &not_paused(),
+            None,
+            Options::default(),
+            Format::Json,
+            None,
+            &no_watches(),
+            &away,
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&out.unwrap().stdout).unwrap();
+        let unreachable: Vec<(&str, &serde_json::Value)> = json["herds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["members"].as_array().unwrap())
+            .map(|m| (m["name"].as_str().unwrap(), &m["unreachable_since"]))
+            .filter(|(name, _)| name.starts_with("lap-"))
+            .collect();
+        assert_eq!(
+            unreachable,
+            [
+                ("lap-2", &serde_json::json!("2026-12-19T10:00:00Z")),
+                ("lap-1", &serde_json::Value::Null),
+            ]
+        );
+    }
+
+    #[test]
     fn an_attended_member_is_marked_attended_in_text_and_json() {
         let herdr =
             herdr().with_raw_agent(agent(Some("grill-1"), "w1:pgrill-1", AgentStatus::Idle));
@@ -1647,7 +1700,7 @@ prs
                 format,
                 None,
                 &no_watches(),
-                &Away::default(),
+                &HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -1678,7 +1731,7 @@ prs
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1716,7 +1769,7 @@ strays unknown (herdr unreachable)
             Format::Text { color: true },
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1756,7 +1809,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Text { color: false },
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = status(
@@ -1768,7 +1821,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1802,7 +1855,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = status(
@@ -1814,7 +1867,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1848,7 +1901,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1875,7 +1928,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert!(
@@ -1998,7 +2051,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             Some(&subagents),
             &WatchLocks::in_dir(m),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -2055,7 +2108,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&at(now)),
                 &WatchLocks::in_dir(m),
-                &crate::away::Away::default(),
+                &crate::away::HerdsAway::default(),
             )
             .unwrap();
             let line = out.stdout.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2137,7 +2190,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
-                &crate::away::Away::default(),
+                &crate::away::HerdsAway::default(),
             )
             .unwrap()
             .stdout
@@ -2161,7 +2214,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         );
         assert!(!out.unwrap().stdout.contains("stalled"));
         let json = status_at("2026-11-21T09:40:00Z", Format::Json);
@@ -2206,7 +2259,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -2258,7 +2311,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -2285,7 +2338,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             format,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         );
         out.unwrap().stdout
     }
@@ -2351,7 +2404,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2507,7 +2560,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
-                &crate::away::Away::default(),
+                &crate::away::HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -2550,7 +2603,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
-                &crate::away::Away::default(),
+                &crate::away::HerdsAway::default(),
             );
             let out = out.unwrap().stdout;
             let line = out.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2625,7 +2678,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
@@ -2669,7 +2722,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&default.stdout).unwrap();
@@ -2695,7 +2748,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                         format,
                         None,
                         &no_watches(),
-                        &Away::default(),
+                        &HerdsAway::default(),
                     )
                     .unwrap();
                     assert_eq!(herdr.mutations(), 0);
@@ -2793,7 +2846,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -2946,7 +2999,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2962,7 +3015,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
-            &Away::default(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -3049,7 +3102,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
-            &crate::away::Away::default(),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap()
     }

@@ -8,13 +8,20 @@ use serde_json::{Value, json};
 use crate::broker::Elsewhere;
 use crate::ledger::Ledger;
 
-/// The fold's `hosts` and `waiting`, and when it was read from the
-/// authority, when that wasn't just now.
+/// One herd's fold's `hosts` and `waiting`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Away {
     /// When each host the fold says is disconnected went.
     disconnected: BTreeMap<String, String>,
     waiting: BTreeMap<String, Wait>,
+}
+
+/// Each herd's [`Away`], and when they were read from the authority, when
+/// that wasn't just now. A herd's member reads only its own herd's, since
+/// serve stops publishing a host to a herd left with no member on it.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HerdsAway {
+    herds: BTreeMap<String, Away>,
     stale_since: Option<String>,
 }
 
@@ -46,20 +53,7 @@ impl Away {
         Away {
             disconnected,
             waiting,
-            stale_since: None,
         }
-    }
-
-    /// This, read from a fold last synced `since`, while the authority can't be reached.
-    pub fn stale(self, since: String) -> Away {
-        Away {
-            stale_since: Some(since),
-            ..self
-        }
-    }
-
-    pub fn stale_since(&self) -> Option<&str> {
-        self.stale_since.as_deref()
     }
 
     /// When `host` disconnected, while the fold says it is.
@@ -70,11 +64,27 @@ impl Away {
     pub fn waiting(&self, member: &str) -> Option<&Wait> {
         self.waiting.get(member)
     }
+}
 
-    /// Folds in `other`'s hosts and waits, as one herd's beside another's.
-    pub fn extend(&mut self, other: Away) {
-        self.disconnected.extend(other.disconnected);
-        self.waiting.extend(other.waiting);
+impl HerdsAway {
+    pub fn insert(&mut self, herd: &str, away: Away) {
+        self.herds.insert(herd.to_string(), away);
+    }
+
+    pub fn herd(&self, herd: &str) -> Option<&Away> {
+        self.herds.get(herd)
+    }
+
+    /// These, read from folds last synced `since`, while the authority can't be reached.
+    pub fn stale(self, since: String) -> HerdsAway {
+        HerdsAway {
+            stale_since: Some(since),
+            ..self
+        }
+    }
+
+    pub fn stale_since(&self) -> Option<&str> {
+        self.stale_since.as_deref()
     }
 }
 
@@ -100,8 +110,12 @@ pub fn wait_body(member: &str, wait: Option<&Wait>) -> Value {
 /// What the logs of the herds with an unretired member on another host hold
 /// of their hosts, `only` herd's when given. A log that can't be read holds
 /// no host disconnected, so its members read as they did before.
-pub fn read(elsewhere: Option<&dyn Elsewhere>, ledger: &dyn Ledger, only: Option<&str>) -> Away {
-    let mut away = Away::default();
+pub fn read(
+    elsewhere: Option<&dyn Elsewhere>,
+    ledger: &dyn Ledger,
+    only: Option<&str>,
+) -> HerdsAway {
+    let mut away = HerdsAway::default();
     let (Some(elsewhere), Ok(entries)) = (elsewhere, ledger.entries()) else {
         return away;
     };
@@ -115,7 +129,7 @@ pub fn read(elsewhere: Option<&dyn Elsewhere>, ledger: &dyn Ledger, only: Option
         .collect();
     for herd in herds {
         if let Ok(read) = elsewhere.away(herd) {
-            away.extend(read);
+            away.insert(herd, read);
         }
     }
     away

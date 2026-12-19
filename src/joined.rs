@@ -19,7 +19,7 @@ use crate::authority::{
     Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
     HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
 };
-use crate::away::Away;
+use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
 use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
@@ -321,10 +321,10 @@ impl JoinedAuthority {
     }
 
     /// What every herd's fold holds of its members' hosts.
-    fn away(&self) -> Away {
-        let mut away = Away::default();
-        for synced in self.herds.values() {
-            away.extend(Away::of(&synced.state));
+    fn away(&self) -> HerdsAway {
+        let mut away = HerdsAway::default();
+        for (herd, synced) in &self.herds {
+            away.insert(herd, Away::of(&synced.state));
         }
         away
     }
@@ -1154,7 +1154,7 @@ fn herds_status(
     authority: &JoinedAuthority,
     options: Options,
     format: Format,
-    away: Away,
+    away: HerdsAway,
 ) -> Result<Output> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
