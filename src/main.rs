@@ -1790,8 +1790,9 @@ fn paths_of(authority: &Result<EmbeddedAuthority>) -> Result<Paths> {
     }
 }
 
+/// For a command that holds no authority.
 fn config_path() -> Result<PathBuf> {
-    Ok(Paths::from_env()?.config_dir().join("config.toml"))
+    Ok(herd::config_file(&Paths::from_env()?))
 }
 
 fn run_config(action: ConfigAction) -> Result<i32> {
@@ -2024,19 +2025,23 @@ fn run_revive(
     }
     // After the members, so none waits on a typed view's pane reaching its prompt.
     if let Some(socket) = req.startup.as_deref().filter(|_| !dry_run) {
-        reopen_views(authority.local_paths().state, socket);
+        reopen_views(
+            authority.local_paths().state,
+            &herd::config_file(&paths),
+            socket,
+        );
     }
     Ok(revived?.1)
 }
 
 /// Reopens the views a restart of the herdr at `socket` killed; a live
 /// handoff leaves them running.
-fn reopen_views(state: &Path, socket: &Path) {
+fn reopen_views(state: &Path, config: &Path, socket: &Path) {
     let mut warnings = vec![];
     let Some(server) = platform::parent_id() else {
         return;
     };
-    let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
+    let layout = config::view_layout(config).0;
     let prompt = Duration::from_secs(10);
     let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
         revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
@@ -2153,10 +2158,10 @@ fn run_stats(
 
 fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32> {
     let subscriber = SocketSubscriber::new(CliHerdr.socket());
-    let (herds, state, config) = (
-        Paths::of(&authority)?,
+    let herds = Paths::of(&authority)?;
+    let (state, config) = (
         authority.local_paths().state.to_path_buf(),
-        config_path()?,
+        herd::config_file(&herds),
     );
     let view_pane = match own_pane() {
         // The split pane gets the herdr server's environment, so pin the
@@ -2262,7 +2267,9 @@ fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
         .ok()
         .filter(|p| !p.is_empty());
     // A malformed layout's warning is the opened view's to show.
-    let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
+    let layout = Paths::of(authority).map_or(Default::default(), |paths| {
+        config::view_layout(&herd::config_file(&paths)).0
+    });
     match view_pane::open(
         &CliHerdr,
         &process::ProcFs,
@@ -4687,7 +4694,7 @@ fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     })?;
     let (state, config) = (
         setup.authority.local_paths().state.to_path_buf(),
-        config_path()?,
+        herd::config_file(&setup.paths),
     );
     let tab = match std::env::var("HERDR_WORKSPACE_ID") {
         Ok(workspace) if !workspace.is_empty() => Some(start::TabAt {

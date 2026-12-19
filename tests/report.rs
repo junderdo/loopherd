@@ -672,6 +672,40 @@ fn reports_refuses_an_unknown_herd_by_name() {
 }
 
 #[test]
+fn reports_of_a_herd_with_no_config_dir_blames_the_config_dir_not_the_name() {
+    let state = tempfile::tempdir().unwrap();
+    write_herd_ledger(state.path());
+
+    let out = loopherd(state.path(), None, &["reports", "--herd", "nope", "--all"])
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("LOOPHERD_CONFIG_DIR")
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "loopherd reports: herd nope: no config dir (set HOME or XDG_CONFIG_HOME)\n"
+    );
+}
+
+#[test]
+fn reports_of_a_retired_herd_need_no_config_dir() {
+    let state = tempfile::tempdir().unwrap();
+    write_herd_ledger(state.path());
+
+    let out = loopherd(state.path(), None, &["reports", "--herd", "old", "--all"])
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("LOOPHERD_CONFIG_DIR")
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
 fn reports_of_a_herd_with_a_file_or_only_retired_records_are_empty_not_refused() {
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
