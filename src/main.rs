@@ -3973,6 +3973,8 @@ fn run_doctor(
                 setup.authority.ledger(),
                 running,
             ));
+            let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
+            checks.extend(doctor::refused_writes_checks(refused));
         }
         // The herd files and members `add` reads here, not the local herds folder.
         let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);

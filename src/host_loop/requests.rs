@@ -576,7 +576,7 @@ pub(crate) fn answers(event: &Event, seq: u64, host: &Writer) -> bool {
 
 /// The request `event` answers, if it is a `request.done` from `host`, the
 /// writer that publishes the herd: one another device wrote answers nothing.
-fn answered(event: &Event, host: &Writer) -> Option<u64> {
+pub(super) fn answered(event: &Event, host: &Writer) -> Option<u64> {
     let body = &event.body;
     let by_host = match host {
         Writer::Authority => event.write_id.starts_with("authority:"),
@@ -609,7 +609,7 @@ pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
 const UNSURE_RETRIES: u32 = 2;
 const RATE_LIMITED_RETRIES: u32 = 4;
 /// A missing `retry_after_ms` still waits the least; one over the most fails the command rather than hang it or resend early.
-const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
+pub(super) const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
 const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// Sends the write again under `write_id` while it may not have landed, and
