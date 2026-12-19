@@ -1194,11 +1194,13 @@ mod tests {
 
         let (path, mut settings) = started_settings(&herdr);
         let root = setup.root.display();
-        let by_platform = serde_json::Value::from(
-            settings["permissions"]["deny"]
-                .as_array_mut()
-                .unwrap()
-                .split_off(24),
+        let deny = settings["permissions"]["deny"].as_array_mut().unwrap();
+        let by_platform = serde_json::Value::from(deny.split_off(25));
+        assert_eq!(
+            deny.pop(),
+            Some(serde_json::json!(format!(
+                "Read(/{root}/config/authority/**)"
+            )))
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -1249,7 +1251,10 @@ mod tests {
                             format!("{root}/proj/worktrees/lead-h/.git/hooks"),
                             format!("{root}/proj/worktrees/lead-h/.git/config"),
                         ],
-                        "denyRead": [format!("{root}/state/locks")],
+                        "denyRead": [
+                            format!("{root}/state/locks"),
+                            format!("{root}/config/authority"),
+                        ],
                     },
                     "excludedCommands": ["loopherd watch", "loopherd watch *"],
                 },
@@ -2907,14 +2912,24 @@ mod tests {
             .unwrap()[..]
         );
         let locks = setup.paths().locks_dir().display().to_string();
-        assert_eq!(deny_read.last(), Some(&serde_json::json!(locks)));
+        let authority = setup.paths().config_dir().join("authority");
+        assert_eq!(
+            deny_read[deny_read.len() - 2..],
+            serde_json::json!([locks, authority.display().to_string()])
+                .as_array()
+                .unwrap()[..]
+        );
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         let reads: Vec<&serde_json::Value> = deny
             .iter()
             .filter(|rule| rule.as_str().is_some_and(|r| r.starts_with("Read(")))
             .collect();
         assert_eq!(
-            reads[..12],
+            reads[0],
+            &serde_json::json!(format!("Read(/{}/**)", authority.display()))
+        );
+        assert_eq!(
+            reads[1..13],
             serde_json::json!([
                 "Read(//home/me/.ssh/**)",
                 "Read(//home/me/.netrc)",
@@ -2995,13 +3010,21 @@ mod tests {
             let (_, settings) = started_settings(&herdr);
             assert_eq!(settings.get("env"), None, "{lead_table}");
             let locks = setup.paths().locks_dir().display().to_string();
+            let authority = setup.paths().config_dir().join("authority");
             assert_eq!(
                 settings["sandbox"]["filesystem"]["denyRead"],
-                serde_json::json!([locks]),
+                serde_json::json!([locks, authority.display().to_string()]),
                 "{lead_table}"
             );
-            let deny = settings["permissions"]["deny"].to_string();
-            assert!(!deny.contains("Read("), "{lead_table}: {deny}");
+            let reads: Vec<String> = settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|rule| rule.as_str().filter(|r| r.starts_with("Read(")))
+                .map(str::to_string)
+                .collect();
+            let authority = format!("Read(/{}/**)", authority.display());
+            assert_eq!(reads, [authority], "{lead_table}");
         }
     }
 

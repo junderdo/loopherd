@@ -4821,14 +4821,7 @@ fn member_on_this_host(host: Option<&str>) -> Result<()> {
 fn elsewhere() -> Option<addressed::Addressed> {
     let config = herd::config_dir_from_env()?;
     let label = serve::host_label(Some(&config))?;
-    let file = config.join("config.toml");
-    let paired = matches!(
-        config::read(&file).map(|f| f.authority),
-        Ok(Some(
-            config::AuthoritySetting::Joined(_) | config::AuthoritySetting::Hosts(_)
-        ))
-    );
-    Some(match paired {
+    Some(match config::paired(&config) {
         true => addressed::Addressed::paired(config, label),
         false => addressed::Addressed::serving(config, label),
     })

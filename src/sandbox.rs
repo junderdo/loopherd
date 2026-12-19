@@ -2795,12 +2795,20 @@ pub fn read_rule(dir: &Path) -> String {
     format!("Read(/{}/**)", rule_path(dir))
 }
 
-/// The serving machine's `<config>/authority`, kept from its members: its
-/// certificate's key, its trust files, and its own CLI's owner token. A
-/// joined machine's holds the pairing its members' own commands read.
+/// `<config>/authority` unless `config.toml` pairs this machine with an
+/// authority, kept from its members: the certificate's key, the trust files
+/// and the CLI's owner token `serve` keeps there. A paired machine's holds
+/// the pairing its members' own commands read.
 pub(crate) fn serving_authority(config: &Path) -> Option<PathBuf> {
+    if crate::config::paired(config) {
+        return None;
+    }
     let dir = config.join("authority");
-    (dir.is_dir() && !dir.join("client.json").exists()).then_some(dir)
+    // Made now, so the deny holds over the token `serve` writes there later.
+    if let Err(e) = crate::platform::create_private_dir_all(&dir) {
+        eprintln!("loopherd: warning: create {}: {e}", dir.display());
+    }
+    Some(dir)
 }
 
 /// What a sandboxed lead or worker may not read at all: the locks it would
@@ -3655,7 +3663,46 @@ mod tests {
         let joined = settings(&paths, "lead-h", "h").unwrap();
 
         assert_eq!(hidden(&serving), (true, true));
+        assert_eq!(hidden(&joined), (true, true));
+
+        std::fs::write(
+            paths.config_dir().join("config.toml"),
+            "authority = \"https://desk:7443\"\n",
+        )
+        .unwrap();
+        let joined = settings(&paths, "lead-h", "h").unwrap();
         assert_eq!(hidden(&joined), (false, false));
+    }
+
+    #[test]
+    fn a_lead_written_before_serve_first_runs_cant_read_the_authority_dir_it_makes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(root.path().join("main/.git/worktrees/app")).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/app");
+        let authority = paths.config_dir().join("authority");
+        assert!(!authority.exists());
+
+        let settings = settings(&paths, "lead-h", "h").unwrap();
+
+        assert!(authority.is_dir());
+        let read = json!(format!("Read(/{}/**)", authority.display()));
+        assert!(
+            settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .contains(&read)
+        );
+        let fs = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(
+            fs.contains(&json!(authority.display().to_string())),
+            "{fs:?}"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&authority).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
