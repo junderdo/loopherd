@@ -36,11 +36,9 @@ pub struct ConfigFile {
     pub host: Option<String>,
     /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
     #[serde(default)]
-    #[allow(dead_code)]
     pub repos: BTreeMap<String, String>,
     /// The `gh` login a herd's members use on this machine, by herd.
     #[serde(default)]
-    #[allow(dead_code)]
     pub gh_accounts: BTreeMap<String, String>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]

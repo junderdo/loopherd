@@ -389,13 +389,12 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 13] = [
+    let refused: [&[&str]; 12] = [
         &["spawn", "--name", "x"],
         &["add", "alpha", "pr", "7"],
         &["retire", "lh-1"],
         &["release", "lh-1"],
         &["revive"],
-        &["lead", "alpha"],
         &["restart", "lh-1"],
         &["view"],
         &["init"],
@@ -419,6 +418,15 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
             "{args:?}"
         );
     }
+    let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        (
+            "",
+            "loopherd lead: a lead runs on its herd's host (D211)\n",
+            Some(1)
+        )
+    );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
 
     let config = laptop.config().join("config.toml");

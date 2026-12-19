@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::authority::Herds;
+use crate::config::{AuthoritySetting, ConfigFile};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
 use crate::requester::Requester;
@@ -923,7 +924,21 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         let pane = a.return_pane.clone().unwrap_or_default();
         ("shepherd_pane".to_string(), pane)
     });
-    let gh_account = gh_account(paths, &req.herd, &checked.prompt)
+    // A broken config.toml doesn't stop an add; it leaves the herd's own repo and account.
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let joined = matches!(local.authority, Some(AuthoritySetting::Joined(_)));
+    let repo = local_repo(paths, &local, &req.herd, &herd.repo);
+    if joined && !repo.is_dir() {
+        let host = crate::serve::host_label(Some(paths.config_dir()))
+            .unwrap_or_else(|| "this machine".into());
+        bail!(
+            "{herd_name}'s repo {} isn't on {host}; clone it there or set [repos] {herd_name} in config.toml",
+            repo.display(),
+            herd_name = req.herd,
+        );
+    }
+    let host_account = local.gh_accounts.get(&req.herd).filter(|_| joined);
+    let gh_account = gh_account(paths, &req.herd, &checked.prompt, host_account)
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
     let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
     let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
@@ -944,7 +959,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     };
 
     Ok(SpawnRequest {
-        repo: expand_home(&herd.repo, &paths.home),
+        repo,
         name,
         worktree: checkout,
         workspace: herd.workspace.clone(),
@@ -1105,11 +1120,20 @@ pub fn template_attended(paths: &Paths, herd: &str, template: &str) -> Result<Op
         .map(|t| t.attended))
 }
 
-/// The repo a herd's file names, with a leading `~` expanded, even while a
-/// value in it is invalid (an unfilled queue source); a file that doesn't
+/// A herd's repo on this machine (`[repos]`, else its file's), even while a
+/// value in its file is invalid (an unfilled queue source); a file that doesn't
 /// parse is still an error.
 pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
-    Ok(expand_home(&load_unchecked(paths, herd)?.repo, &paths.home))
+    let file = load_unchecked(paths, herd)?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    Ok(local_repo(paths, &local, herd, &file.repo))
+}
+
+/// `herd`'s repo on this machine: `[repos] <herd>` in `config.toml`, else
+/// `repo`, the herd file's; a leading `~` expands to this machine's home.
+fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> PathBuf {
+    let repo = local.repos.get(herd).map_or(repo, String::as_str);
+    expand_home(repo, &paths.home)
 }
 
 /// A herd's file parsed without checking its values.
@@ -1843,12 +1867,21 @@ const GH_ACCOUNT: &str = "gh_account";
 /// The person who asked for the member, and their linked GitHub login (D278 item 5).
 const REQUESTED_BY: &str = "requested_by";
 
-/// `herd`'s recorded gh account, for a prompt that uses `{gh_account}`.
-fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(String, String)>> {
+/// The gh account for a prompt that uses `{gh_account}`: this host's own
+/// for `herd` when it names one, else the herd's recorded account.
+fn gh_account(
+    paths: &Paths,
+    herd: &str,
+    prompt: &Prompt,
+    host_account: Option<&String>,
+) -> Result<Option<(String, String)>> {
     if !Template::parse(&prompt.text)?.uses(GH_ACCOUNT) {
         return Ok(None);
     }
-    let Some(account) = crate::init::recorded_account(paths, herd) else {
+    let account = host_account
+        .cloned()
+        .or_else(|| crate::init::recorded_account(paths, herd));
+    let Some(account) = account else {
         bail!(
             "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
              `gh auth token --user <login>` in a template's merged check"
@@ -3331,6 +3364,74 @@ args = ["--model", "opus"]
              \x20 loopherd add h grill <key>\n\
              \x20 loopherd add h issue\n\
              \x20 gh account: snuedev"
+        );
+    }
+
+    /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
+    fn joined_laptop(config: &Config, rest: &str) {
+        let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");
+        fs::write(config.path().join("config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn a_joined_hosts_prompt_names_its_own_gh_account_for_the_herd() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        let repos = format!("[repos]\nh = {:?}\n", repo.path().display().to_string());
+        joined_laptop(&config, &format!("{repos}[gh_accounts]\nh = \"lapuser\"\n"));
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
+
+        assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as lapuser");
+    }
+
+    #[test]
+    fn a_machine_not_joined_keeps_the_herds_recorded_gh_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let text = "[gh_accounts]\nh = \"lapuser\"\n";
+        fs::write(config.path().join("config.toml"), text).unwrap();
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
+
+        assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as snuedev");
+    }
+
+    #[test]
+    fn a_hosts_repos_entry_overrides_the_herds_repo_with_its_own_home() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n",
+        )]);
+        let paths = config.paths();
+
+        let default = resolve(&paths, &request("h", "a", &[])).unwrap();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+        let overridden = resolve(&paths, &request("h", "a", &[])).unwrap();
+
+        assert_eq!(default.repo, PathBuf::from("/home/me/r"));
+        assert_eq!(overridden.repo, PathBuf::from("/home/me/src/r"));
+        assert_eq!(repo(&paths, "h").unwrap(), PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_joined_host_without_the_herds_repo_refuses_the_add() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"/no/such/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n",
+        )]);
+        joined_laptop(&config, "");
+
+        let err = add_err(&config, &request("h", "a", &[]));
+
+        assert!(
+            err.ends_with(
+                "h's repo /no/such/r isn't on laptop; clone it there or set [repos] h in config.toml"
+            ),
+            "{err}"
         );
     }
 

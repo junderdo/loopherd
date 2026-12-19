@@ -962,6 +962,9 @@ struct SpawnArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed through to claude.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1033,6 +1036,9 @@ struct LeadArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the lead runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after [lead].args, else the herd's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1053,6 +1059,9 @@ struct AddArgs {
     /// Leave focus where it is instead of moving to an attended member's pane.
     #[arg(long)]
     no_focus: bool,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after the herd's and the template's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1354,6 +1363,10 @@ fn joined_url() -> Option<JoinedUrl> {
 /// authority, the herd's host commands refuse, and hooks stay silent, since
 /// no member runs here.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    // A joined machine is never its herd's host.
+    if let Command::Lead(_) = command {
+        return Some(("lead", Err(anyhow!(LEAD_OFF_HOST))));
+    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -4480,7 +4493,23 @@ fn own_pane() -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
+/// Refuses a `--host` naming a machine other than this one.
+fn member_on_this_host(host: Option<&str>) -> Result<()> {
+    let own = serve::host_label(herd::config_dir_from_env().as_deref());
+    match host {
+        Some(host) if Some(host) != own.as_deref() => bail!(
+            "--host {host}: this machine is {}, and placing a member on another machine \
+             isn't supported yet",
+            own.as_deref().unwrap_or("unlabelled")
+        ),
+        _ => Ok(()),
+    }
+}
+
+const LEAD_OFF_HOST: &str = "a lead runs on its herd's host (D211)";
+
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
+    member_on_this_host(args.host.as_deref())?;
     let ledger = authority.ledger();
     broker::refuse_spawn(own_broker(authority).as_ref(), ledger)?;
     let prompt = match &args.prompt_file {
@@ -4533,6 +4562,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
 }
 
 fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
+    member_on_this_host(args.host.as_deref())?;
     let op = broker::Op::Add {
         herd: args.herd,
         template: args.template,
@@ -4546,6 +4576,9 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
 }
 
 fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
+    if member_on_this_host(args.host.as_deref()).is_err() {
+        bail!(LEAD_OFF_HOST);
+    }
     let paths = Paths::of(authority).context("herd")?;
     let req = LeadRequest {
         herd: args.herd,

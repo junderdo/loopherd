@@ -308,10 +308,28 @@ host, and refuse here, naming the host:
 loopherd spawn: `spawn` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
+They are `spawn`, `add`, `retire`, `release`, `revive`, `restart`,
 `view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
 refuses too: it shows a member's screen, which never leaves the host. No
-members run on a joined machine, so its Claude hooks do nothing.
+members run on a joined machine, so its Claude hooks do nothing. `lead`
+refuses with `a lead runs on its herd's host (D211)`.
+
+A machine's `config.toml` says where a herd's members find their repo and
+which gh account they act as on it ([D328](decisions/D328.md),
+[D350](decisions/D350.md)):
+
+```toml
+[repos]
+alpha = "~/src/alpha"   # else the herd's repo, ~ expanded on this machine
+
+[gh_accounts]
+alpha = "lapuser"       # a joined machine's {gh_account}; else the herd's recorded account
+```
+
+On a joined machine, `add` refuses when the repo isn't a directory there:
+`alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
+in config.toml`. `spawn`, `add` and `lead` take `--host <label>`; only this
+machine's label is accepted for now.
 
 ## 9. Steer from a phone
 
