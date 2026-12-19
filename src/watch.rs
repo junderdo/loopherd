@@ -1557,6 +1557,7 @@ impl Unled<'_> {
             each,
         };
         let mut events = vec![];
+        let mut attended = vec![];
         for herd in unwatched_led {
             let checks = match lead_checks(self.paths, &herd) {
                 Ok((checks, _)) => checks,
@@ -1569,23 +1570,7 @@ impl Unled<'_> {
             };
             self.failing.remove(&herd);
             let (streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
-            // The check can take seconds, and a lead's watch armed meanwhile prints these itself.
-            let leads: Vec<&AgentRecord> = (entries.values())
-                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd))
-                .collect();
-            if (leads.iter()).any(|l| self.watch_locks.running(&l.name).unwrap_or(true)) {
-                for lead in leads {
-                    self.unwatched
-                        .remove(&format!("{} since {}", lead.name, lead.created));
-                }
-                continue;
-            }
-            events.extend(streaks);
-            for event in merges {
-                if !self.lead_said(&entries, &herd, &event.key, warn) {
-                    events.push(event);
-                }
-            }
+            attended.push((herd, streaks, merges));
         }
         self.rounds.retain(|herd, _| unled.contains(herd));
         for herd in unled {
@@ -1604,6 +1589,25 @@ impl Unled<'_> {
             // Its retired leads' keys are handed over already.
             let none = |_: &str| Ok(false);
             events.extend(round.run(ledger, &mut self.fired, warned, &none, warn)?);
+        }
+        // Last, as the checks above take seconds, and a lead's watch armed meanwhile prints these.
+        for (herd, streaks, merges) in attended {
+            let leads: Vec<&AgentRecord> = (entries.values())
+                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd))
+                .collect();
+            if (leads.iter()).any(|l| self.watch_locks.running(&l.name).unwrap_or(true)) {
+                for lead in leads {
+                    self.unwatched
+                        .remove(&format!("{} since {}", lead.name, lead.created));
+                }
+                continue;
+            }
+            events.extend(streaks);
+            for event in merges {
+                if !self.lead_said(&entries, &herd, &event.key, warn) {
+                    events.push(event);
+                }
+            }
         }
         Ok(events
             .into_iter()
@@ -9131,6 +9135,56 @@ mod tests {
             recovered.contains(&"cards recovered  lh-1 merged".to_string()),
             "{recovered:?}"
         );
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_an_unled_herds_round_keeps_the_shepherd_from_printing_it() {
+        let world = Checked::new().attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.edit_herd(|h| {
+            h.replace(
+                "merged = \"test -f merged-{n}\"",
+                "merged = \"touch checked; test -f merged-{n}\"",
+            )
+        });
+        let ops = world.paths.herds_dir().join("ops.toml");
+        let cards = fs::read_to_string(world.paths.herds_dir().join("cards.toml")).unwrap();
+        let blocking = "source = \"if test -f checked; then touch checking; \
+                        until test -f armed; do sleep 0.01; done; fi\"";
+        fs::write(&ops, cards.replace("source = \"cat tasks\"", blocking)).unwrap();
+        assert_eq!(
+            world.shepherd_rounds(&[false]).unwrap(),
+            ["ops out of work"]
+        );
+        let lock = lead_lock_path(&world.reports(), "lead-cards");
+        let (repo, (release, released)) = (world.repo.path(), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let lock = &lock;
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !repo.join("checking").exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "ops' source never ran after the check"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _watch = Lock::try_take(File::create(lock).unwrap())
+                    .unwrap()
+                    .unwrap();
+                fs::write(repo.join("armed"), "").unwrap();
+                released.recv().unwrap();
+            });
+            let printed = world.shepherd_rounds(&[false, false]).unwrap_or_default();
+            let _ = release.send(());
+            assert!(
+                !printed.iter().any(|l| l.contains("lh-1 merged")),
+                "{printed:?}"
+            );
+        });
+        let printed = world.shepherd_rounds(&[false, false]).unwrap();
+        assert!(printed.contains(&"lh-1 merged".to_string()), "{printed:?}");
     }
 
     #[test]
