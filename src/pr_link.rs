@@ -317,6 +317,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("loopherd".into()),
+            shepherd: None,
             template: Some("impl".into()),
             params: None,
             socket: None,

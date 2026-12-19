@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Locks, Paused, ShepherdRecord};
-use crate::context::ShepherdHandoff;
+use crate::context::{SHEPHERD, ShepherdHandoff};
 use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
@@ -34,6 +34,9 @@ use crate::process::{Procs, live};
 use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Stop, member_of_own_pane};
 use crate::stall;
 use crate::status;
+
+mod scope;
+use scope::Scope;
 
 /// The kinds of line a watch prints after a member's name, besides report kinds.
 pub mod line {
@@ -169,10 +172,14 @@ pub struct Request<'a> {
     /// watch tags that herd's loop lines with them, and no watch here notifies for it.
     /// `None` keeps every herd here.
     pub kept_by: Option<&'a KeptBy<'a>>,
+    /// Resolves which shepherd a shepherd's watch runs as, asked only once
+    /// the watch is known to be no lead's; `None` is the default shepherd.
+    pub shepherd: Option<&'a ShepherdName<'a>>,
 }
 
 pub type NotifyOwn<'a> = &'a dyn Fn(&[Waiting]);
 pub type KeptBy<'a> = dyn Fn(&str) -> Option<String> + 'a;
+pub type ShepherdName<'a> = dyn Fn() -> Result<String> + 'a;
 
 /// How often a lead's watch runs its herd's checks, and the shepherd's its unled herds'.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -222,7 +229,7 @@ pub fn watch(
     clock: &mut dyn Clock,
     warn: &mut dyn FnMut(&str),
 ) -> Result<Option<Wake>> {
-    let reader = reader(ledger, req, warn)?;
+    let mut reader = reader(ledger, req, warn)?;
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
@@ -231,9 +238,9 @@ pub fn watch(
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
         Reader::Lead { name, .. } => {
-            crate::process::nearest_claude(req.procs, req.own_lineage).map(|c| (name, c))
+            crate::process::nearest_claude(req.procs, req.own_lineage).map(|c| (name.clone(), c))
         }
-        Reader::Shepherd => None,
+        Reader::Shepherd(_) => None,
     };
     let mut checks = match (&reader, req.herd_files) {
         (
@@ -260,15 +267,14 @@ pub fn watch(
         _ => None,
     };
     let mut unled = match (&reader, req.herd_files) {
-        (Reader::Shepherd, Some(paths)) => Some(Unled {
+        (Reader::Shepherd(scope), Some(paths)) => Some(Unled {
             paths,
             paused: req.paused,
             locks: req.locks,
             procs: req.procs,
             mailboxes,
-            herds: req.herds,
             check_timeout: req.check_timeout,
-            fired: Fired::shepherds(mailboxes),
+            fired: Fired::shepherds(mailboxes, &scope.name),
             next: Duration::ZERO,
             bad_timeout: None,
             failing: HashSet::new(),
@@ -308,13 +314,16 @@ pub fn watch(
     // A gone is recorded again every poll until it's written; say each failure once.
     let mut unrecorded: HashSet<String> = HashSet::new();
     loop {
-        if let Some((name, claude)) = own_claude
-            && live(req.procs, Some(claude)).is_none()
+        if let Some((name, claude)) = &own_claude
+            && live(req.procs, Some(*claude)).is_none()
         {
             bail!(
                 "{name}'s Claude (pid {}) is gone, so its watch ends",
                 claude.pid
             );
+        }
+        if let Reader::Shepherd(scope) = &mut reader {
+            scope.refresh(req.herd_files, warn);
         }
         let before = last.clone();
         let marks = notify::BlockMarks::read(mailboxes)?;
@@ -341,7 +350,7 @@ pub fn watch(
             .flatten()
             .map(|stray| stray.pane.clone())
             .collect();
-        let (members, own, led_members) = in_scope(read.view, req, &reader)?;
+        let (members, own, led_members) = in_scope(read.view, ledger, &reader)?;
         let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
         // The human is in an attended member's pane: only its `gone` and `done` wake the watch.
         let attended: HashSet<&str> = members
@@ -432,7 +441,7 @@ pub fn watch(
         if let Reader::Lead { name, .. } = &reader {
             report_names.push(crate::land::mailbox(name));
         }
-        report_names.extend(lock_mailboxes(ledger, req, &reader)?);
+        report_names.extend(lock_mailboxes(ledger, &reader)?);
         if !report_names.is_empty() {
             let (mut read, reports_read) = mailboxes.peek_reports(
                 ledger,
@@ -507,15 +516,19 @@ pub fn watch(
             let quiet = attended.contains(mailbox.name.as_str());
             herdr_wakes(mailbox, quiet, &mut lines, &mut waiting);
         }
+        let scope = match &reader {
+            Reader::Shepherd(scope) => Some(scope),
+            Reader::Lead { .. } => None,
+        };
         let mut unled_events = vec![];
-        if let Some(unled) = unled.as_mut() {
+        if let (Some(unled), Some(scope)) = (unled.as_mut(), scope) {
             for (lead, event) in no_broker(
                 &mut unled.fired,
                 &mut broker_down,
                 unled.paths,
                 mailboxes,
                 ledger,
-                req.herds,
+                scope,
                 here.as_deref(),
             )? {
                 lines.push(event.line.clone());
@@ -531,11 +544,11 @@ pub fn watch(
         }
         let no_starts = restarts.overdue(mailboxes, ledger, req, &leads, clock, warn)?;
         lines.extend(no_starts.iter().flat_map(NoStarts::lines));
-        if let Some(unled) = unled.as_mut() {
+        if let (Some(unled), Some(scope)) = (unled.as_mut(), scope) {
             let mut events = unled_events;
             // Not on a poll already waking it, so its commands don't hold those lines back.
             if lines.is_empty() && clock.elapsed() >= unled.next {
-                events = unled.run(ledger, lock_poll(clock.now()), warn)?;
+                events = unled.run(ledger, scope, lock_poll(clock.now()), warn)?;
                 let paths = unled.paths;
                 let read = RefCell::new(BTreeMap::new());
                 let after = |herd: &str| {
@@ -562,7 +575,7 @@ pub fn watch(
                 );
                 if agents_read {
                     let now = clock.now();
-                    events.extend(unled.saturation(ledger, mailboxes, &members, now)?);
+                    events.extend(unled.saturation(ledger, scope, mailboxes, &members, now)?);
                 }
                 unled.next = clock.elapsed() + CHECK_EVERY;
                 lines.extend(events.iter().map(|e| e.line.clone()));
@@ -677,7 +690,7 @@ pub fn watch(
                         .is_none_or(|h| kept_elsewhere(req, h).is_none())
                 });
             }
-            if let (Some(_), Reader::Shepherd) = (req.kept_by, &reader) {
+            if let (Some(_), Reader::Shepherd(_)) = (req.kept_by, &reader) {
                 let entries = ledger.entries()?;
                 lines = lines
                     .into_iter()
@@ -685,7 +698,7 @@ pub fn watch(
                     .collect();
             }
             // A lead relays its workers' questions as its own reports, which label its pane.
-            if let (true, Reader::Shepherd, Some(pane), Some(first)) =
+            if let (true, Reader::Shepherd(_), Some(pane), Some(first)) =
                 (req.pane_label, &reader, req.own_pane, waiting.first())
                 && member_of_own_pane(&ledger.entries()?, pane, req.own_lineage, req.own_socket)
                     .is_none()
@@ -1412,8 +1425,6 @@ struct Unled<'a> {
     procs: &'a dyn Procs,
     /// Where the leads' fired marks are.
     mailboxes: &'a dyn Mailboxes,
-    /// Only these herds; empty is every herd.
-    herds: &'a [String],
     check_timeout: fn() -> Result<Duration>,
     fired: Fired,
     next: Duration,
@@ -1454,6 +1465,7 @@ impl Unled<'_> {
     fn saturation(
         &mut self,
         ledger: &dyn Ledger,
+        scope: &Scope,
         mailboxes: &dyn Mailboxes,
         members: &[Member],
         now: SystemTime,
@@ -1470,9 +1482,7 @@ impl Unled<'_> {
             .collect();
         let mut events = vec![];
         for herd in herds {
-            if !(self.herds.is_empty() || self.herds.contains(&herd))
-                || open(&entries, &herd, |e| e.is_lead())
-            {
+            if !scope.herd(&herd) || open(&entries, &herd, |e| e.is_lead()) {
                 continue;
             }
             let own: Vec<Member> = marked
@@ -1500,6 +1510,7 @@ impl Unled<'_> {
     fn run(
         &mut self,
         ledger: &dyn Ledger,
+        scope: &Scope,
         lock_poll: LockPoll,
         warn: &mut dyn FnMut(&str),
     ) -> Result<Vec<Event>> {
@@ -1517,7 +1528,7 @@ impl Unled<'_> {
         for herd in names {
             let leads = (entries.values())
                 .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd));
-            let in_scope = self.herds.is_empty() || self.herds.contains(&herd);
+            let in_scope = scope.herd(&herd);
             let mut led = false;
             let mut unwatched_twice = true;
             for lead in leads {
@@ -1718,20 +1729,20 @@ impl Unled<'_> {
     }
 }
 
-/// Each unretired lead in `herds` (empty is every herd) on the herdr at `here`
+/// Each unretired lead in `scope` on the herdr at `here`
 /// whose broker isn't running on this poll and the last, as `down` holds
 /// them, with its `no broker` event, once per streak. `down` and the streak
 /// are keyed by the lead's spawn, so a re-created lead starts afresh, and
 /// `down` keeps only leads polled this round, so a revived one does too.
-/// A running broker ends its lead's streak whatever the filter, since every
-/// shepherd's watch shares `fired` and the next may cover that lead.
+/// A running broker ends its lead's streak whatever the scope, since a
+/// narrowed watch shares `fired` with its shepherd's next one.
 fn no_broker(
     fired: &mut Fired,
     down: &mut HashSet<String>,
     paths: &Paths,
     mailboxes: &dyn Mailboxes,
     ledger: &dyn Ledger,
-    herds: &[String],
+    scope: &Scope,
     here: Option<&Path>,
 ) -> Result<Vec<(String, Event)>> {
     let mut events = vec![];
@@ -1742,7 +1753,7 @@ fn no_broker(
         if running {
             fired.end(&key);
         }
-        let polled = (herds.is_empty() || lead.herd.as_ref().is_some_and(|h| herds.contains(h)))
+        let polled = lead.herd.as_deref().is_some_and(|h| scope.herd(h))
             && !crate::revive::elsewhere(here, &lead);
         if !polled {
             continue;
@@ -1967,9 +1978,10 @@ impl Fired {
         Fired::open(mailboxes, lead_member(lead), format!("lead {created}"))
     }
 
-    /// The shepherd's, called holding its watch lock.
-    fn shepherds(mailboxes: &dyn Mailboxes) -> Fired {
-        Fired::open(mailboxes, SHEPHERD.0.into(), SHEPHERD.1.into())
+    /// The shepherd `name`'s, called holding its watch lock.
+    fn shepherds(mailboxes: &dyn Mailboxes, name: &str) -> Fired {
+        let (member, header) = shepherd_fired(name);
+        Fired::open(mailboxes, member, header)
     }
 
     fn open(mailboxes: &dyn Mailboxes, member: String, header: String) -> Fired {
@@ -2073,11 +2085,19 @@ impl Fired {
         self.keys.extend(keys);
     }
 
-    /// Whether the shepherd's fired file holds `key`.
+    /// Whether any shepherd's fired file holds `key`: a herd's keys from
+    /// before a split stay in its earlier shepherd's.
     fn shepherd_holds(mailboxes: &dyn Mailboxes, key: &str) -> Result<bool> {
-        let text = mailboxes.marks().read(SHEPHERD.0, FIRED)?;
-        let keys = text.and_then(|text| keys_under(&text, SHEPHERD.1));
-        Ok(keys.is_some_and(|keys| keys.contains(key)))
+        for (member, header) in shepherds_fired(mailboxes)? {
+            let text = mailboxes.marks().read(&member, FIRED)?;
+            if text
+                .and_then(|text| keys_under(&text, &header))
+                .is_some_and(|k| k.contains(key))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The keys to append once `events` print. Warns first, so the save
@@ -2202,8 +2222,30 @@ fn stall_prefix(name: &str) -> String {
     format!("{name} {} since ", line::STALLED)
 }
 
-/// The shepherd's fired file's member and header.
-const SHEPHERD: (&str, &str) = ("watch", "shepherd");
+/// The default shepherd's fired file's member and header.
+const SHEPHERD_FIRED: (&str, &str) = ("watch", "shepherd");
+
+/// The member and header of the shepherd `name`'s fired file; a named
+/// shepherd's sits beside the leads' as `watch-shepherd-<name>`.
+fn shepherd_fired(name: &str) -> (String, String) {
+    match name == SHEPHERD {
+        true => (SHEPHERD_FIRED.0.into(), SHEPHERD_FIRED.1.into()),
+        false => (lead_member(name), name.into()),
+    }
+}
+
+/// Each shepherd's fired file there is, as its member and header.
+fn shepherds_fired(mailboxes: &dyn Mailboxes) -> Result<Vec<(String, String)>> {
+    let fired = mailboxes.marks().list(FIRED)?.into_iter();
+    Ok(fired
+        .filter_map(|(member, _)| match member.as_str() {
+            "watch" => Some(shepherd_fired(SHEPHERD)),
+            _ => (member.strip_prefix("watch-"))
+                .filter(|name| name.starts_with(crate::context::SHEPHERD_PREFIX))
+                .map(shepherd_fired),
+        })
+        .collect())
+}
 
 /// The mark a watch keeps its fired keys in.
 const FIRED: &str = "fired";
@@ -2271,10 +2313,10 @@ pub fn forget_claimable(
     )
 }
 
-/// Appends `to_shepherd` to the shepherd's fired file, which keeps keys from
-/// before a lead, and `to_lead` to the open lead's of `herd`, or with none to
-/// each retired lead's, whose keys the shepherd's watch takes over. A file
-/// that doesn't exist is skipped.
+/// Appends `to_shepherd` to each shepherd's fired file, which keeps keys
+/// from before a lead, and `to_lead` to the open lead's of `herd`, or with
+/// none to each retired lead's, whose keys the shepherd's watch takes over.
+/// A file that doesn't exist is skipped.
 fn forget(
     mailboxes: &dyn Mailboxes,
     entries: &BTreeMap<String, AgentRecord>,
@@ -2285,7 +2327,9 @@ fn forget(
     let leads: Vec<&AgentRecord> = (entries.values())
         .filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd))
         .collect();
-    append_if_fired(mailboxes, SHEPHERD.0, to_shepherd)?;
+    for (member, _) in shepherds_fired(mailboxes)? {
+        append_if_fired(mailboxes, &member, to_shepherd)?;
+    }
     let open = leads.iter().find(|e| !e.retired);
     for lead in open.map_or(leads.clone(), |open| vec![*open]) {
         append_if_fired(mailboxes, &lead_member(&lead.name), to_lead)?;
@@ -2393,9 +2437,9 @@ impl Gone {
 }
 
 /// Whose watch this is. Each member's events have exactly one reader: a
-/// lead reads its herd's workers, the shepherd reads the rest.
+/// lead reads its herd's workers, a shepherd the rest of its scope.
 enum Reader {
-    Shepherd,
+    Shepherd(Scope),
     Lead {
         name: String,
         herd: String,
@@ -2445,14 +2489,21 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
             Some(_) => {}
         }
     }
+    let shepherd = |warn: &mut dyn FnMut(&str)| {
+        let name = req
+            .shepherd
+            .map_or_else(|| Ok(SHEPHERD.into()), |resolve| resolve())?;
+        let scope = Scope::start(name, req.herds, req.herd_files, warn)?;
+        Ok(Reader::Shepherd(scope))
+    };
     let lead = match (member, routed) {
         (_, Some(lead)) => lead,
-        (Some(_), None) => return Ok(Reader::Shepherd),
+        (Some(_), None) => return shepherd(warn),
         (None, None) => {
             if let Some(stale) = on_other_socket() {
                 warn(&format!("warning: {stale}; running the shepherd's watch"));
             }
-            return Ok(Reader::Shepherd);
+            return shepherd(warn);
         }
     };
     let name = lead.name.clone();
@@ -2478,7 +2529,7 @@ fn shepherd_handoff(
     req: &Request,
     reader: &Reader,
 ) -> Option<ShepherdHandoff> {
-    if !matches!(reader, Reader::Shepherd) {
+    if !matches!(reader, Reader::Shepherd(_)) {
         return None;
     }
     let entries = ledger.entries().ok()?;
@@ -2549,15 +2600,24 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = match reader {
-        Reader::Shepherd => dir.join("watch.lock"),
-        Reader::Lead { name, .. } => lead_lock_path(dir, name),
+        Reader::Shepherd(scope) if scope.name == SHEPHERD => dir.join("watch.lock"),
+        Reader::Shepherd(Scope { name, .. }) | Reader::Lead { name, .. } => {
+            lead_lock_path(dir, name)
+        }
     };
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
     else {
         let holder =
             crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
-        bail!("another watch{holder} holds {}", path.display());
+        let held = format!("another watch{holder} holds {}", path.display());
+        match reader {
+            Reader::Shepherd(_) => bail!(
+                "{held}; to run a second shepherd, give its herds one with loopherd herd set \
+                 <herd> shepherd <name>"
+            ),
+            Reader::Lead { .. } => bail!("{held}"),
+        }
     };
     Ok(lock)
 }
@@ -2768,12 +2828,13 @@ fn herdr_wakes(
 }
 
 /// The herd mailboxes of LFS lock questions `reader` reads: a lead's own
-/// herd's, or for the shepherd each herd in `req.herds` (every herd when
-/// empty) the ledger names with no lead running, its members retired or not.
-fn lock_mailboxes(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result<Vec<String>> {
-    if let Reader::Lead { herd, .. } = reader {
-        return Ok(vec![crate::lfs_lock::mailbox(herd)]);
-    }
+/// herd's, or for a shepherd each herd in its scope the ledger names with
+/// no lead running, its members retired or not.
+fn lock_mailboxes(ledger: &dyn Ledger, reader: &Reader) -> Result<Vec<String>> {
+    let scope = match reader {
+        Reader::Lead { herd, .. } => return Ok(vec![crate::lfs_lock::mailbox(herd)]),
+        Reader::Shepherd(scope) => scope,
+    };
     let entries = ledger.entries()?;
     let herds: BTreeSet<&str> = entries.values().filter_map(|e| e.herd.as_deref()).collect();
     let led = |herd: &str| {
@@ -2781,47 +2842,52 @@ fn lock_mailboxes(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result
     };
     Ok(herds
         .into_iter()
-        .filter(|h| req.herds.is_empty() || req.herds.iter().any(|r| r == h))
+        .filter(|h| scope.herd(h))
         .filter(|h| !led(h))
         .map(crate::lfs_lock::mailbox)
         .collect())
 }
 
-/// The view's non-retired members `reader` owns, narrowed to `req.herds`,
-/// and for a lead's watch the lead itself. A herd with a lead, even a gone
+/// The view's non-retired members `reader` owns, and for a lead's watch the
+/// lead itself. A herd with a lead, even a gone
 /// one, is the lead's but for the lead itself. Fails once a lead reading is
 /// no longer its herd's lead.
 /// The third list holds the shepherd's led herds' non-lead members, which it
 /// doesn't read but whose flight may hold off `all drained`.
 fn in_scope(
     view: View,
-    req: &Request,
+    ledger: &dyn Ledger,
     reader: &Reader,
 ) -> Result<(Vec<Member>, Option<Member>, Vec<Member>)> {
-    if let Reader::Lead { name, herd, .. } = reader {
-        let own = view.herds.into_iter().find(|h| h.name == *herd);
-        let (leads, workers): (Vec<_>, Vec<_>) = own
-            .map(|h| h.members)
-            .unwrap_or_default()
-            .into_iter()
-            .partition(|m| m.lead);
-        let Some(lead) = leads.into_iter().find(|m| m.name == *name) else {
-            bail!("{name} was retired, so its watch ends");
-        };
-        return Ok((workers, Some(lead), vec![]));
-    }
+    let scope = match reader {
+        Reader::Shepherd(scope) => scope,
+        Reader::Lead { name, herd, .. } => {
+            let own = view.herds.into_iter().find(|h| h.name == *herd);
+            let (leads, workers): (Vec<_>, Vec<_>) = own
+                .map(|h| h.members)
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|m| m.lead);
+            let Some(lead) = leads.into_iter().find(|m| m.name == *name) else {
+                bail!("{name} was retired, so its watch ends");
+            };
+            return Ok((workers, Some(lead), vec![]));
+        }
+    };
     let mut members = vec![];
     let mut led_members = vec![];
     for herd in view.herds {
-        if req.herds.is_empty() || req.herds.contains(&herd.name) {
+        if scope.herd(&herd.name) {
             let led = herd.members.iter().any(|m| m.lead);
             let (read, unread) = (herd.members.into_iter()).partition(|m| m.lead || !led);
             members.extend::<Vec<_>>(read);
             led_members.extend::<Vec<_>>(unread);
         }
     }
-    if req.herds.is_empty() {
-        members.extend(view.ungrouped);
+    if !view.ungrouped.is_empty() {
+        let entries = ledger.entries()?;
+        let ours = |m: &Member| scope.ungrouped(entries.get(&m.name));
+        members.extend(view.ungrouped.into_iter().filter(|m| ours(m)));
     }
     Ok((members, None, led_members))
 }
@@ -2895,6 +2961,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(Into::into),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -2968,6 +3035,14 @@ mod tests {
         }
     }
 
+    fn default_scope() -> Scope {
+        Scope::start(SHEPHERD.into(), &[], None, &mut |_| {}).unwrap()
+    }
+
+    fn default_shepherd() -> Reader {
+        Reader::Shepherd(default_scope())
+    }
+
     const EVERY: Request = Request {
         lfs: &crate::lfs_lock::GitLfs,
         caller: None,
@@ -2988,6 +3063,7 @@ mod tests {
         pane_label: false,
         own_lineage: &[],
         kept_by: None,
+        shepherd: None,
     };
 
     fn run(
@@ -4036,6 +4112,7 @@ mod tests {
         pane_label: false,
         own_lineage: &[],
         kept_by: None,
+        shepherd: None,
     };
 
     /// One poll of a fresh watch.
@@ -4324,7 +4401,7 @@ mod tests {
     fn a_second_watch_on_the_same_mailboxes_is_refused_naming_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = working_pair();
-        let _first = only_watch(dir.path(), &Reader::Shepherd).unwrap();
+        let _first = only_watch(dir.path(), &default_shepherd()).unwrap();
 
         let Err(err) = watch(
             &herdr,
@@ -5544,7 +5621,7 @@ mod tests {
     fn a_leads_watch_and_the_shepherds_hold_their_own_locks() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = led_world(dir.path());
-        let _shepherd = only_watch(dir.path(), &Reader::Shepherd).unwrap();
+        let _shepherd = only_watch(dir.path(), &default_shepherd()).unwrap();
 
         assert!(
             run(
@@ -8771,7 +8848,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports), SHEPHERD);
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -8780,7 +8857,7 @@ mod tests {
                 &world.paths,
                 &FileMailboxes::at(&reports),
                 &world.ledger,
-                &[],
+                &default_scope(),
                 None,
             )
             .unwrap();
@@ -8797,7 +8874,7 @@ mod tests {
         let (mut world, _, _) = guarded("", vec![]);
         world.broker = None;
         let reports = world.reports();
-        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports));
+        let mut fired = Fired::shepherds(&FileMailboxes::at(&reports), SHEPHERD);
         let mut down = HashSet::new();
         let mut poll = |world: &Checked| {
             let events = no_broker(
@@ -8806,7 +8883,7 @@ mod tests {
                 &world.paths,
                 &FileMailboxes::at(&reports),
                 &world.ledger,
-                &[],
+                &default_scope(),
                 None,
             )
             .unwrap();
@@ -10795,7 +10872,7 @@ mod tests {
                 watching: &watching,
             }
             .events(
-                &mut Fired::shepherds(&mailboxes),
+                &mut Fired::shepherds(&mailboxes, SHEPHERD),
                 &world.ledger,
                 &members,
                 &|_| Duration::from_secs(30 * 60),
@@ -11090,5 +11167,258 @@ mod tests {
             .filter(|w| w.starts_with("warning: cards's lock waits: "))
             .collect();
         assert_eq!(lock_warnings.len(), 1, "{warned:?}");
+    }
+
+    /// Herd cards, the default shepherd's, and herd prs, whose file names
+    /// shepherd-prs, each with a working lead.
+    struct TwoShepherds {
+        config: tempfile::TempDir,
+        paths: crate::herd::Paths,
+        ledger: MemLedger,
+        herdr: FakeHerdr,
+    }
+
+    impl TwoShepherds {
+        fn new() -> TwoShepherds {
+            let config = tempfile::tempdir().unwrap();
+            let herds = config.path().join("herds");
+            fs::create_dir(&herds).unwrap();
+            fs::write(herds.join("cards.toml"), "repo = \"/src/cards\"\n").unwrap();
+            let prs = "shepherd = \"prs\"\nrepo = \"/src/prs\"\n";
+            fs::write(herds.join("prs.toml"), prs).unwrap();
+            let paths = crate::herd::Paths::under(config.path());
+            let ledger = ledger(vec![
+                lead("lead-cards", "w9:p0", "cards"),
+                lead("lead-prs", "w8:p0", "prs"),
+            ]);
+            let mut herdr = FakeHerdr::new(&[]);
+            for (name, pane) in [("lead-cards", "w9:p0"), ("lead-prs", "w8:p0")] {
+                herdr = herdr.with_live_agent(Some(name), None, pane);
+                herdr.set_status(name, AgentStatus::Working);
+            }
+            TwoShepherds {
+                config,
+                paths,
+                ledger,
+                herdr,
+            }
+        }
+
+        fn reports(&self) -> PathBuf {
+            self.config.path().join("reports")
+        }
+
+        fn ask(&self, member: &str, text: &str) {
+            send(&self.ledger, &self.reports(), member, Kind::Question, text);
+        }
+
+        /// One poll of `name`'s watch over `herds`.
+        fn watch_as(&self, name: &str, herds: &[String]) -> Result<Option<Wake>> {
+            self.watch_from(name, herds, None)
+        }
+
+        /// [`TwoShepherds::watch_as`] from `pane`, labelling it.
+        fn watch_from(
+            &self,
+            name: &str,
+            herds: &[String],
+            pane: Option<&str>,
+        ) -> Result<Option<Wake>> {
+            let resolved = || Ok(name.to_string());
+            let req = Request {
+                herds,
+                herd_files: Some(&self.paths),
+                shepherd: Some(&resolved),
+                own_pane: pane,
+                pane_label: pane.is_some(),
+                ..ONCE
+            };
+            let dir = self.reports();
+            watch(
+                &self.herdr,
+                &self.ledger,
+                &FileMailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
+                &req,
+                &mut steps(|_| {}),
+                &mut |_| {},
+            )
+        }
+    }
+
+    #[test]
+    fn two_shepherds_watch_side_by_side_each_reading_only_the_herds_naming_it() {
+        let world = TwoShepherds::new();
+        world.ask("lead-cards", "cards?");
+        world.ask("lead-prs", "prs?");
+
+        let default = world.watch_as("shepherd", &[]).unwrap().unwrap();
+        let prs = world.watch_as("shepherd-prs", &[]).unwrap().unwrap();
+
+        assert_eq!(
+            default.lines,
+            ["lead-cards question 2026-11-01 09:00 UTC cards?"]
+        );
+        assert_eq!(prs.lines, ["lead-prs question 2026-11-01 09:00 UTC prs?"]);
+    }
+
+    #[test]
+    fn a_second_watch_under_a_live_watchs_name_refuses_pointing_at_a_split() {
+        let world = TwoShepherds::new();
+        world.ask("lead-prs", "prs?");
+        let _first = world.watch_as("shepherd-prs", &[]).unwrap().unwrap();
+
+        let second = world.watch_as("shepherd-prs", &[]).err().unwrap();
+
+        let lock = world.reports().join("watch-shepherd-prs.lock");
+        let refusal = format!("{second:#}");
+        assert!(refusal.contains(&lock.display().to_string()), "{refusal}");
+        assert!(
+            refusal.ends_with(
+                "to run a second shepherd, give its herds one with loopherd herd set <herd> \
+                 shepherd <name>"
+            ),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_watch_narrowed_to_a_herd_outside_its_scope_names_that_herds_shepherd() {
+        let world = TwoShepherds::new();
+
+        let refused = world.watch_as("shepherd", &["prs".into()]).err().unwrap();
+        let narrowed = world.watch_as("shepherd-prs", &["prs".into()]);
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "herd prs is shepherd-prs's, so shepherd's watch can't read it"
+        );
+        assert!(narrowed.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_member_in_no_herd_is_read_by_the_shepherd_recorded_on_it_else_the_default() {
+        let mut world = TwoShepherds::new();
+        let recorded = AgentRecord {
+            shepherd: Some("shepherd-prs".into()),
+            ..member("solo-prs", "w8:p3", None)
+        };
+        for record in [member("solo", "w9:p3", None), recorded] {
+            world.herdr = std::mem::replace(&mut world.herdr, FakeHerdr::new(&[])).with_live_agent(
+                Some(&record.name),
+                None,
+                &record.pane_id,
+            );
+            world.herdr.set_status(&record.name, AgentStatus::Working);
+            world.ledger.0.insert(record.name.clone(), record);
+        }
+        world.ask("solo", "mine?");
+        world.ask("solo-prs", "prs?");
+
+        let default = world.watch_as("shepherd", &[]).unwrap().unwrap();
+        let prs = world.watch_as("shepherd-prs", &[]).unwrap().unwrap();
+
+        assert_eq!(default.lines, ["solo question 2026-11-01 09:00 UTC mine?"]);
+        assert_eq!(prs.lines, ["solo-prs question 2026-11-01 09:00 UTC prs?"]);
+    }
+
+    #[test]
+    fn each_shepherds_watch_labels_its_own_pane_and_notifies_once_for_its_own_herds_question() {
+        let world = TwoShepherds::new();
+        world.ask("lead-cards", "cards?");
+        world.ask("lead-prs", "prs?");
+        let notifier = Notifier::new(&world.reports());
+
+        for (name, pane) in [("shepherd", "w1:p7"), ("shepherd-prs", "w2:p7")] {
+            for _ in 0..2 {
+                if let Some(wake) = world.watch_from(name, &[], Some(pane)).unwrap() {
+                    notifier.send(&wake.waiting);
+                    printed(wake);
+                }
+            }
+        }
+
+        assert_eq!(
+            world.herdr.label("w1:p7").as_deref(),
+            Some("lead-cards asks: cards?")
+        );
+        assert_eq!(
+            world.herdr.label("w2:p7").as_deref(),
+            Some("lead-prs asks: prs?")
+        );
+        assert_eq!(
+            notifier.sent(),
+            [
+                ["n", "cards", "lead-cards", "question"],
+                ["n", "prs", "lead-prs", "question"],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_shepherds_watch_keeps_its_fired_keys_apart_from_the_defaults() {
+        let world = Checked::unled();
+        world.edit_herd(|h| format!("shepherd = \"cards\"\n{h}"));
+        let resolved = || Ok("shepherd-cards".to_string());
+        let named = Request {
+            shepherd: Some(&resolved),
+            ..world.shepherd_request()
+        };
+        let dir = world.reports();
+        let once = |req: &Request| run(&world.herdr, &world.ledger, &dir, req, &mut steps(|_| {}));
+
+        assert_eq!(once(&named).unwrap(), ["cards out of work"]);
+        assert_eq!(once(&named), None, "said once a streak");
+        assert_eq!(
+            once(&world.shepherd_request()),
+            None,
+            "not the default's herd"
+        );
+        let fired = fs::read_to_string(dir.join("watch-shepherd-cards.fired")).unwrap();
+        assert!(fired.starts_with("shepherd-cards\n"), "{fired}");
+    }
+
+    #[test]
+    fn a_herd_file_broken_mid_watch_keeps_its_last_shepherd_and_warns_once() {
+        let world = TwoShepherds::new();
+        let _broker = crate::broker::stand_in(&world.paths, "lead-prs");
+        let resolved = || Ok("shepherd-prs".to_string());
+        let req = Request {
+            timeout: Some(Duration::from_secs(10)),
+            herd_files: Some(&world.paths),
+            shepherd: Some(&resolved),
+            ..ONCE
+        };
+        let dir = world.reports();
+        let mut clock = steps(|poll| match poll {
+            1 => fs::write(world.paths.herds_dir().join("prs.toml"), "shepherd = [").unwrap(),
+            3 => world.ask("lead-prs", "prs?"),
+            _ => {}
+        });
+        let mut warnings = vec![];
+
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            &mut clock,
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap()
+        .map(printed);
+
+        assert_eq!(
+            woke.unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+        assert_eq!(
+            warnings,
+            [
+                "warning: herd prs's shepherd can't be read, so this watch keeps reading it as \
+              shepherd-prs's"
+            ]
+        );
     }
 }

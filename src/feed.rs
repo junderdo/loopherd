@@ -1602,6 +1602,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: herd.map(|_| "pr".to_string()),
             params: None,
             socket: None,

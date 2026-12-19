@@ -1770,6 +1770,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(Into::into),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
