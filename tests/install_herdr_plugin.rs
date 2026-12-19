@@ -703,6 +703,22 @@ fn without_a_terminal_or_the_flag_nothing_is_asked_or_installed() {
 }
 
 #[test]
+fn without_a_terminal_or_the_flag_an_older_plugin_is_not_updated() {
+    let sandbox = Sandbox::new();
+    sandbox.installed("0.2.9", "github");
+
+    let out = sandbox.install(&[]);
+
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(
+        out.contains(
+            "skipped loopherd's herdr plugin 0.2.9 (no terminal); add --with-herdr-plugin to update it"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
 fn no_extras_skips_the_plugin_question() {
     let sandbox = Sandbox::new();
 
