@@ -1,4 +1,5 @@
-//! `loopherd herds` through the binary, with a `herdr` on PATH that records any call.
+//! `loopherd herds` through the binary, with a `herdr` on PATH that records
+//! every call and lists no agents.
 
 mod fakes;
 
@@ -8,6 +9,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run_herds(config: &Path, bin: &Path) -> Output {
+    if !bin.join("herdr").exists() {
+        recording_herdr(bin);
+    }
     Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .arg("herds")
         .arg("--settings")
@@ -24,13 +28,18 @@ fn recording_herdr(bin: &Path) -> std::path::PathBuf {
     let shim = bin.join("herdr");
     executable(
         &shim,
-        format!("#!/bin/sh\necho \"$@\" >> {}\nexit 1\n", calls.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {}\n\
+             [ \"$1 $2\" = \"agent list\" ] && echo '{{\"result\":{{\"agents\":[]}}}}' && exit 0\n\
+             exit 1\n",
+            calls.display()
+        ),
     );
     calls
 }
 
 #[test]
-fn herds_lists_herd_files_flags_invalid_ones_and_never_calls_herdr() {
+fn herds_lists_herd_files_flags_invalid_ones_and_only_lists_herdrs_agents() {
     let config = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let calls = recording_herdr(bin.path());
@@ -45,7 +54,8 @@ fn herds_lists_herd_files_flags_invalid_ones_and_never_calls_herdr() {
     let ok = run_herds(config.path(), bin.path());
     assert_eq!(
         String::from_utf8_lossy(&ok.stdout),
-        "prs  repo /r  workspace (current)  paused no  stalled after 30m\n  loopherd add prs pr <number>\n"
+        "prs  repo /r  workspace (current)  paused no  stalled after 30m\n  \
+         shepherd shepherd, not live\n  loopherd add prs pr <number>\n"
     );
     assert_eq!(ok.status.code(), Some(0));
 
@@ -70,7 +80,8 @@ fn herds_lists_herd_files_flags_invalid_ones_and_never_calls_herdr() {
     );
     assert_eq!(typo.status.code(), Some(1));
 
-    assert!(!calls.exists(), "herdr was called");
+    let calls = fs::read_to_string(calls).unwrap();
+    assert!(calls.lines().all(|call| call == "agent list"), "{calls}");
 }
 
 #[test]
@@ -109,8 +120,8 @@ fn herds_shows_when_a_herd_was_paused() {
 
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "docs  repo /r  workspace (current)  paused no  stalled after 30m\n\
-         prs  repo /r  workspace (current)  paused since 2026-11-05T09:00:00Z  stalled after 30m\n"
+        "docs  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
+         prs  repo /r  workspace (current)  paused since 2026-11-05T09:00:00Z  stalled after 30m\n  shepherd shepherd, not live\n"
     );
     assert_eq!(out.status.code(), Some(0));
 }
@@ -154,7 +165,7 @@ fn herds_warns_of_a_missing_prompt_hook_in_the_settings_it_is_given_until_instal
     let out = run_herds(config.path(), bin.path());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "prs  repo /r  workspace (current)  paused no  stalled after 30m\n"
+        "prs  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n"
     );
     assert_eq!(out.status.code(), Some(0));
 }

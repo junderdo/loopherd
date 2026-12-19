@@ -145,6 +145,16 @@ impl std::fmt::Display for AgentBlocked {
 
 impl std::error::Error for AgentBlocked {}
 
+/// How herdr answered `agent rename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Renamed {
+    Done,
+    /// Another agent holds the name; herdr's message names its pane.
+    Taken(String),
+    /// The agent's managed start is still pending, which refuses every rename.
+    LaunchPending,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitOutcome {
     Reached,
@@ -230,6 +240,8 @@ pub trait Herdr {
     /// Shows `label` in place of the Claude's name in `pane_id`'s sidebar row,
     /// or clears it. Display-only: herdr's status for the pane is unchanged.
     fn label_pane(&self, pane_id: &str, label: Option<&str>) -> Result<()>;
+    /// Names the agent in `pane_id` `name`; renaming it to the name it has succeeds.
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<Renamed>;
     /// Opens the loopherd plugin's pane `entrypoint` at `placement` with `env`
     /// set for its process. A popup is refused while another herdr modal is open.
     fn open_plugin_pane(
@@ -1093,6 +1105,15 @@ impl Herdr for CliHerdr {
     fn focus_plugin_pane(&self, pane_id: &str) -> Result<()> {
         self.call_ok(&["plugin", "pane", "focus", pane_id])
             .map(drop)
+    }
+
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<Renamed> {
+        match self.call(&["agent", "rename", pane_id, name])? {
+            Ok(_) => Ok(Renamed::Done),
+            Err(e) if e.code == "agent_name_taken" => Ok(Renamed::Taken(e.message)),
+            Err(e) if e.code == "agent_launch_pending" => Ok(Renamed::LaunchPending),
+            Err(e) => bail!("herdr agent rename: {} ({})", e.message, e.code),
+        }
     }
 
     // herdr 0.9.5 reads `--source` as an unknown option unless the pane comes

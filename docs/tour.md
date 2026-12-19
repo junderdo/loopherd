@@ -10,9 +10,10 @@ walks a repo's setup.
 |---|---|
 | `setup` | Ask or set `config.toml`'s machine-wide settings (`--lead-defaults`, `--context`, `--revive-on-startup`, `--again`). |
 | `init` | Write a herd for the current repo; `--diff` shows what it would write now. |
-| `herds` | List herd files and their templates; exits 1 if any is invalid. |
+| `herds` | List herd files, each herd's shepherd and whether it is live, and their templates; exits 1 if any is invalid. |
 | `herd get\|set\|unset <herd> <key>` | Read or edit one value in a herd file, keeping its comments (`queue.max`, `lead.merge`). |
 | `herd remove <herd>` | Delete a finished herd's file, the prompt files it alone names in the herds dir, and every run of it in the ledger; a name holding another herd's run keeps that run and its files. |
+| `shepherd claim` | Run at a shepherd session's start, in its pane: resolve which shepherd the session is, check no live shepherd holds that name, and name the pane; exits 3 when it can't tell (asks for `--name <name>`), 4 when a live one holds it (offers `--split <herd>… [--name <name>]`), 5 when herdr gave the name to another agent meanwhile (D336, D351). |
 | `lead-defaults` | Show `config.toml`'s lead switches, on or off, for herds whose `[lead]` doesn't set them; `--set` writes them. |
 | `config get\|set\|unset <key>` | Read or edit `context_window`, `context_windows.<model>`, `default_context_limit`, `shepherd.context_limit`, `shepherd.self_restart`, `shepherd.self_restart_quiet`, `herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`, `view.theme` or `view.layout`. `doctor.release_check = false` stops doctor asking GitHub for the latest release. Token counts take `250k` or `1.5M`; the two limits also a percentage of the window (`65%`). |
 | `merge-guard <herd>` | Set up the split credentials of a herd whose lead has `merge_guard = "credentials"`: its deploy key and the rulesets, then how to make its token. |

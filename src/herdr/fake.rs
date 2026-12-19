@@ -131,6 +131,10 @@ struct State {
     /// What `pane process-info` reports by pane, in place of its default.
     foregrounds: Vec<(String, ForegroundProcess)>,
     label_calls: u32,
+    /// Panes whose pending agent `agent list` shows by the name its start gave it.
+    starting: Vec<String>,
+    /// Every `agent rename`, as pane and name.
+    renames: Vec<(String, String)>,
     /// Visible text by pane; a pane without one reads as empty.
     screens: Vec<(String, String)>,
     /// Replaces a pane's screen when its agent is next prompted.
@@ -752,6 +756,19 @@ impl FakeHerdr {
         self.state.lock().unwrap().malformed = malformed;
     }
 
+    /// Adds `name` in `pane_id` as `agent start` leaves it: pending, shown
+    /// by its name, until [`FakeHerdr::settle`] or `resume_settles_after`.
+    pub fn with_starting_agent(self, name: &str, pane_id: &str) -> Self {
+        self.push_agent(Some(name), None, pane_id, true);
+        self.state.lock().unwrap().starting.push(pane_id.into());
+        self
+    }
+
+    /// Every `agent rename`, as pane and name.
+    pub fn renames(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().renames.clone()
+    }
+
     /// Puts `name` back in `pane_id` as a restart's resume does, pending
     /// until [`FakeHerdr::settle`] or `resume_settles_after`.
     pub fn resume_agent(&self, name: &str, session: &str, pane_id: &str) {
@@ -821,17 +838,20 @@ impl FakeHerdr {
                 .iter_mut()
                 .for_each(|a| a.launch_pending = false);
         }
+        let starting = state.starting.clone();
         Ok(state
             .agents
             .iter()
-            .map(|a| match a.launch_pending {
-                true => Agent {
-                    name: None,
-                    session_id: None,
-                    ..a.clone()
+            .map(
+                |a| match a.launch_pending && !starting.contains(&a.pane_id) {
+                    true => Agent {
+                        name: None,
+                        session_id: None,
+                        ..a.clone()
+                    },
+                    false => a.clone(),
                 },
-                false => a.clone(),
-            })
+            )
             .collect())
     }
 }
@@ -1487,6 +1507,35 @@ impl Herdr for FakeHerdr {
             }
             _ => Landed::AsPlaced,
         })
+    }
+
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<crate::herdr::Renamed> {
+        use crate::herdr::Renamed;
+        self.called();
+        self.mutating();
+        if self.is_down() {
+            bail!("herdr server not running");
+        }
+        let mut state = self.state.lock().unwrap();
+        state.renames.push((pane_id.into(), name.into()));
+        let agents = &mut state.agents;
+        if let Some(holder) = agents
+            .iter()
+            .find(|a| a.name.as_deref() == Some(name) && a.pane_id != pane_id)
+        {
+            return Ok(Renamed::Taken(format!(
+                "agent name {name} is already used by pane {}",
+                holder.pane_id
+            )));
+        }
+        let Some(agent) = agents.iter_mut().find(|a| a.pane_id == pane_id) else {
+            bail!("herdr agent rename: agent {pane_id} not found (agent_not_found)");
+        };
+        if agent.launch_pending {
+            return Ok(Renamed::LaunchPending);
+        }
+        agent.name = Some(name.into());
+        Ok(Renamed::Done)
     }
 
     fn label_pane(&self, pane_id: &str, label: Option<&str>) -> Result<()> {
