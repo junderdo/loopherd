@@ -1294,6 +1294,9 @@ mod tests {
         fn forget(&self) -> Result<()> {
             unreachable!()
         }
+        fn of(&self, _: &str) -> Box<dyn ShepherdRecord> {
+            unreachable!()
+        }
         fn record(&self, _: &Place, _: Option<Process>, _: &str, _: SystemTime) -> Result<()> {
             unreachable!()
         }

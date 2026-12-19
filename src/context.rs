@@ -733,6 +733,20 @@ impl ShepherdHandoff {
         }
     }
 
+    /// [`ShepherdHandoff::new`] that records `place` for the resume.
+    #[cfg(test)]
+    pub fn resuming(
+        line: &str,
+        session: &str,
+        marker: PathBuf,
+        place: shepherd_resume::Place,
+    ) -> Self {
+        ShepherdHandoff {
+            resume: Some((place, Ok(Process { pid: 1, start: 1 }))),
+            ..ShepherdHandoff::new(line, session, marker)
+        }
+    }
+
     /// Records where the shepherd runs for its resume, warning on `warn` if
     /// that fails, then remembers the session was told, so no later watch
     /// tells it again.

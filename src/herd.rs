@@ -930,6 +930,10 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
     let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
     let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
+    let shepherd = (
+        SHEPHERD.to_string(),
+        crate::context::shepherd_named(herd.shepherd.as_deref()),
+    );
 
     let name = match &checked.name {
         Some(pattern) => pattern.render(&values)?,
@@ -964,7 +968,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
             template: Some(req.template.clone()),
             params,
             values: (shepherd_pane.into_iter().chain(gh_account))
-                .chain([requested_by])
+                .chain([requested_by, shepherd])
                 .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
@@ -1029,7 +1033,12 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     } else {
         &[]
     };
-    let prompt_keys = [&BUILT_INS[..], &[GH_ACCOUNT, REQUESTED_BY], attended_keys].concat();
+    let prompt_keys = [
+        &BUILT_INS[..],
+        &[GH_ACCOUNT, REQUESTED_BY, SHEPHERD],
+        attended_keys,
+    ]
+    .concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
     pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
     pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
@@ -1054,16 +1063,19 @@ pub struct LeadConfig {
     pub review_rounds: u32,
     /// `{gh_account}` and the herd's recorded account, when the prompt uses it.
     pub gh_account: Option<(String, String)>,
+    /// `shepherd`, or `shepherd-<name>` for a herd file naming one.
+    pub shepherd: String,
 }
 
 /// Placeholders a lead's prompt may use.
-pub const LEAD_KEYS: [&str; 6] = [
+pub const LEAD_KEYS: [&str; 7] = [
     "name",
     "herd",
     "worktree",
     "switches",
     "review_rounds",
     GH_ACCOUNT,
+    SHEPHERD,
 ];
 
 pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
@@ -1083,6 +1095,7 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         review_rounds: lead.switches().review_rounds_over(&defaults).0,
         args: lead.args.unwrap_or(file.args),
         gh_account,
+        shepherd: crate::context::shepherd_named(file.shepherd.as_deref()),
     })
 }
 
@@ -1957,6 +1970,8 @@ const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 const GH_ACCOUNT: &str = "gh_account";
 /// The person who asked for the member, and their linked GitHub login (D278 item 5).
 const REQUESTED_BY: &str = "requested_by";
+/// The herdr name of the member's shepherd, for a prompt that pings it (D336 item 7).
+const SHEPHERD: &str = "shepherd";
 
 /// `herd`'s recorded gh account, for a prompt that uses `{gh_account}`.
 fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(String, String)>> {
@@ -2219,7 +2234,7 @@ fn validate(template: &TemplateFile) -> Result<()> {
         bail!("set one of branch and worktree, not both");
     }
     for (i, param) in template.params.iter().enumerate() {
-        if BUILT_INS.contains(&param.as_str()) || param == GH_ACCOUNT {
+        if BUILT_INS.contains(&param.as_str()) || [GH_ACCOUNT, SHEPHERD].contains(&param.as_str()) {
             bail!("param {param} is a built-in placeholder");
         }
         if template.params[..i].contains(param) {
@@ -5756,6 +5771,40 @@ args = ["--model", "opus"]
         assert!(checks.merged.contains_key("grill"));
         let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
         assert!(report.contains("\n  gh account: snuedev"), "{report}");
+    }
+
+    #[test]
+    fn the_documented_grill_pings_its_herds_own_shepherd() {
+        for (key, close_out) in [
+            (
+                "shepherd = \"caelum\"\n",
+                "herdr agent prompt shepherd-caelum \"LH-345",
+            ),
+            ("", "herdr agent prompt shepherd \"LH-345"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = crate::worktree::testing::repo_with_origin(root.path());
+            let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
+                .replace("<gh-user>", "snuedev");
+            let herd = format!("repo = {:?}\n{key}{table}", repo.display().to_string());
+            let config = Config::with(&[("loopherd-core", &herd)]);
+            let prompt_dir = config.path().join("herds/docs/agents");
+            fs::create_dir_all(&prompt_dir).unwrap();
+            fs::write(
+                prompt_dir.join("grill-prompt.md"),
+                include_str!("../docs/agents/grill-prompt.md"),
+            )
+            .unwrap();
+            let req = AddRequest {
+                return_pane: Some("w1:p9".into()),
+                ..request("loopherd-core", "grill", &["345", "docs", "side-sessions"])
+            };
+
+            let (herdr, _, _) = add_ok(&config, &req);
+
+            let prompt = &herdr.prompts()[0].1;
+            assert!(prompt.contains(close_out), "{key}: {prompt}");
+        }
     }
 
     #[test]

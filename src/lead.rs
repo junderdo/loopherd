@@ -262,6 +262,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             values: [
                 ("switches".into(), config.switches.lines()),
                 ("review_rounds".into(), config.review_rounds.to_string()),
+                ("shepherd".into(), config.shepherd),
             ]
             .into_iter()
             .chain(config.gh_account)
@@ -296,6 +297,7 @@ pub fn rendered(paths: &Paths, herd: &str, name: &str, worktree: &Path) -> Resul
         ("worktree", worktree.as_str()),
         ("switches", switches.as_str()),
         ("review_rounds", review_rounds.as_str()),
+        ("shepherd", config.shepherd.as_str()),
     ];
     let gh_account = config.gh_account.as_ref();
     let gh_account = gh_account.map(|(key, account)| (key.as_str(), account.as_str()));
@@ -792,6 +794,33 @@ mod tests {
         assert_eq!(rec.template, None);
         assert_eq!(rec.worktree.as_deref(), Some(wt.as_path()));
         assert_eq!(rec.claude_args[..4], ["--model", "opus", "--effort", "max"]);
+    }
+
+    #[test]
+    fn a_leads_prompt_pings_its_herds_shepherd_at_start_and_after_a_restart() {
+        let setup = Setup::with_lead("prompt = \"ping {shepherd}\"");
+        let file = setup.root.join("config/herds/h.toml");
+        let herd = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("shepherd = \"caelum\"\n{herd}")).unwrap();
+        let herdr = herdr();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert!(herdr.prompts()[0].1.starts_with("ping shepherd-caelum\n"));
+        let again = rendered(&setup.paths(), "h", "lead-h", &setup.worktree()).unwrap();
+        assert!(
+            again.text.starts_with("ping shepherd-caelum\n"),
+            "{}",
+            again.text
+        );
     }
 
     fn trusted(paths: &Paths, dir: &Path) -> bool {
@@ -1437,6 +1466,37 @@ mod tests {
             deny,
             &state.join("shepherd-caelum.json.bak")
         ));
+    }
+
+    #[test]
+    fn a_lead_cant_write_the_handoff_of_a_shepherd_named_after_it_started() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let dir = paths.state_dir().join("handoffs/shepherd-late");
+        assert!(!dir.exists());
+        assert!(
+            denied_to_file_tools(deny, &dir.join("handoff.md")),
+            "{deny}"
+        );
+        assert!(denied_to_file_tools(deny, &dir.join("prev.md")), "{deny}");
+        let glob = paths.state_dir().join("handoffs/shepherd-*");
+        let rule = serde_json::Value::from(format!("Edit(/{}/**)", glob.display()));
+        let named = deny.as_array().unwrap().contains(&rule);
+        assert_eq!(named, !cfg!(target_os = "linux"), "{rule} {deny}");
     }
 
     #[test]

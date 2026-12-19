@@ -83,7 +83,8 @@ done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | g
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 # The member's first message. Besides params it takes {name}, {branch},
-# {worktree}, {pane} and {requested_by}, who asked for it (D325). `prompt_file = "<file>"`, beside the herd file,
+# {worktree}, {pane}, {requested_by}, who asked for it (D325), and {shepherd},
+# the herdr name of the herd's shepherd (D355). `prompt_file = "<file>"`, beside the herd file,
 # works too.
 prompt = '''
 You're {name}, working GitHub issue #{number} of my-org/my-app on branch
@@ -185,8 +186,9 @@ Edit a herd file with `loopherd herd set <herd> <key> <value>` (and
 ## The lead's prompt
 
 `my-app-lead.md`, beside the herd file. `{name}`, `{herd}`, `{worktree}`,
-`{switches}`, `{review_rounds}` and `{gh_account}` (the herd's recorded
-account, as for a template) are filled when the lead starts. Keep
+`{switches}`, `{review_rounds}`, `{gh_account}` (the herd's recorded
+account, as for a template) and `{shepherd}` (the herd's shepherd's herdr
+name) are filled when the lead starts. Keep
 the project's specifics here (its tracker, merge line, after-merge steps);
 the loopherd skill carries the loop itself.
 

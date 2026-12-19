@@ -174,7 +174,11 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    writes `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`
    (`~/.local/state` when it's unset), where `<you>` is the name
    `loopherd shepherd claim` gave you, `shepherd` or `shepherd-<name>`, and
-   stamps that name in its first line; it prints the path. No member may
+   stamps that name in its first line; it prints the path. If it says
+   your pane is not a member (no watch has recorded you yet, and herdr
+   left your pane unnamed), write the file yourself at
+   `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`, `<you>` being
+   `shepherd` unless `shepherd claim` named you otherwise. No member may
    take a shepherd's name. Write it in the outline above: what each
    member is doing and what you owe it (verifications running, PRs to
    check after merge, and whether each PR's minors and nits are gathered),

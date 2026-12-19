@@ -334,6 +334,8 @@ pub trait ShepherdRecord: Sync {
     fn name(&self) -> &str;
     /// The record of each named shepherd kept beside this one.
     fn named(&self) -> Vec<Box<dyn ShepherdRecord>>;
+    /// Shepherd `name`'s record, kept beside this one.
+    fn of(&self, name: &str) -> Box<dyn ShepherdRecord>;
     /// Removes the record, once its pane's session has taken another name.
     fn forget(&self) -> Result<()>;
     /// Replaces any earlier record with an unused one for `session` at
@@ -995,6 +997,11 @@ impl ShepherdRecord for MemShepherd {
 
     fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
         vec![]
+    }
+
+    /// A fresh record: this double keeps one shepherd's.
+    fn of(&self, _: &str) -> Box<dyn ShepherdRecord> {
+        Box::new(MemShepherd::default())
     }
 
     fn forget(&self) -> Result<()> {

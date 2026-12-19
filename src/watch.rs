@@ -203,11 +203,8 @@ pub struct Wake {
 }
 
 impl Wake {
-    /// The shepherd it tells to hand off, whose record [`Wake::mark_read`] is given.
-    pub fn handoff_shepherd(&self) -> Option<&str> {
-        self.handoff.as_ref().map(|(name, _)| name.as_str())
-    }
-
+    /// `shepherd` is any shepherd's record: a handoff line is recorded in the
+    /// one beside it of the shepherd the watch read as.
     pub fn mark_read(
         self,
         shepherd: &dyn ShepherdRecord,
@@ -218,7 +215,7 @@ impl Wake {
             fired.save(&mut |w| warn(w.to_string()));
         }
         self.handoff
-            .map_or(Ok(()), |(_, h)| h.mark(shepherd, warn))?;
+            .map_or(Ok(()), |(name, h)| h.mark(&*shepherd.of(&name), warn))?;
         self.no_starts.map_or(Ok(()), NoStarts::save)
     }
 }
@@ -11267,6 +11264,57 @@ mod tests {
             ["lead-cards question 2026-11-01 09:00 UTC cards?"]
         );
         assert_eq!(prs.lines, ["lead-prs question 2026-11-01 09:00 UTC prs?"]);
+    }
+
+    #[test]
+    fn a_named_shepherds_watch_records_its_handoff_line_in_that_shepherds_own_record() {
+        let world = TwoShepherds::new();
+        let state = tempfile::tempdir().unwrap();
+        let place = crate::shepherd_resume::Place {
+            pane: "w2:p1".into(),
+            socket: "/run/herdr.sock".into(),
+            process: crate::ledger::Process {
+                pid: 40,
+                start: 400,
+            },
+        };
+        let marker = state.path().join("told/s-prs");
+        let check = || {
+            Some(ShepherdHandoff::resuming(
+                TOLD,
+                "s-prs",
+                marker.clone(),
+                place.clone(),
+            ))
+        };
+        let resolved = || Ok("shepherd-prs".to_string());
+        let req = Request {
+            herds: &[],
+            herd_files: Some(&world.paths),
+            shepherd: Some(&resolved),
+            shepherd_handoff: Some(&check),
+            ..ONCE
+        };
+        let dir = world.reports();
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(woke.lines, [TOLD]);
+
+        let records = crate::shepherd_resume::FileShepherd::new(state.path());
+        woke.mark_read(&records, &mut |w| panic!("{w}")).unwrap();
+
+        let named = records.of("shepherd-prs");
+        assert_eq!(named.place().map(|(p, _)| p), Some(place));
+        assert!(!state.path().join("shepherd.json").exists());
     }
 
     #[test]

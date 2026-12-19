@@ -276,10 +276,11 @@ impl ShepherdRecord for FileShepherd {
     fn named(&self) -> Vec<Box<dyn ShepherdRecord>> {
         let names = recorded(&self.state).into_iter();
         let named = names.filter(|name| name != context::SHEPHERD);
-        let record = |name: String| FileShepherd::named(&self.state, &name);
-        named
-            .map(|name| Box::new(record(name)) as Box<dyn ShepherdRecord>)
-            .collect()
+        named.map(|name| self.of(&name)).collect()
+    }
+
+    fn of(&self, name: &str) -> Box<dyn ShepherdRecord> {
+        Box::new(FileShepherd::named(&self.state, name))
     }
 
     fn record(
