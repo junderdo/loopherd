@@ -196,7 +196,8 @@ enum Command {
     LeadDefaults {
         /// Write [lead_defaults] with these switches on and the rest off: a comma
         /// list such as `merge,install`, or `none`. Keeps config.toml's other
-        /// keys and comments.
+        /// keys and comments. Refuses, changing nothing, switches that would make
+        /// a valid herd invalid, naming each.
         #[arg(long, value_name = "SWITCHES")]
         set: Option<String>,
     },
@@ -2002,8 +2003,11 @@ fn run_merge_guard(herd: &str, authority: Result<EmbeddedAuthority>) -> Result<i
 }
 
 fn run_lead_defaults(set: Option<String>) -> Result<i32> {
-    let config = config_path()?;
+    let paths = Paths::from_env()?;
+    let config = herd::config_file(&paths);
     if let Some(list) = set {
+        let defaults = config::lead_defaults_after_set(&config, &list)?;
+        herd::refuse_breaking_lead_defaults(&paths, &defaults)?;
         config::set_lead_defaults(&config, &list)?;
     }
     if let Some(defaults) = config::lead_defaults(&config)?.filter(SwitchValues::sets_a_switch) {

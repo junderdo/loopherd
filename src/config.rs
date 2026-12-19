@@ -303,6 +303,16 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     )
 }
 
+/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave.
+pub fn lead_defaults_after_set(config: &Path, on: &str) -> Result<SwitchValues> {
+    let on = switch_list(on)?;
+    let mut defaults = lead_defaults(config)?.unwrap_or_default();
+    for name in SwitchValues::NAMES {
+        defaults.set(name, on.contains(&name));
+    }
+    Ok(defaults)
+}
+
 /// Sets each named switch in `[lead_defaults]`, leaving the others as they are.
 pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()> {
     edit(config, |doc| {
