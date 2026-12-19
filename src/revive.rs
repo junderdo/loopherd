@@ -3565,6 +3565,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_done_before_its_re_arm_doesnt_take_its_done_for_a_prompt_left_in_its_box() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.set_status("lead-h", AgentStatus::Done);
+        herdr.swallow_enters(1);
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.submits(), vec!["lead-h".to_string()]);
+    }
+
+    #[test]
     fn a_re_arm_prompt_that_opens_a_dialog_gets_no_enter() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
