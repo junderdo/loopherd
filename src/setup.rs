@@ -36,8 +36,8 @@ pub const SWITCH_HELP: [(&str, &str); 7] = [
     ("install", "run scripts/install and loopherd install-hook"),
     ("rebase", "have a member rebase and force-push"),
     (
-        "new_cards",
-        "create cards for minor or out-of-scope findings",
+        "new_tasks",
+        "create tasks for minor or out-of-scope findings",
     ),
     (
         "design_escalation",
@@ -93,6 +93,12 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         _ => None,
     };
     let mut lines = vec![];
+    if config::rename_new_cards(req.config)? {
+        lines.push(format!(
+            "renamed [lead_defaults] new_cards to new_tasks in {}",
+            req.config.display()
+        ));
+    }
     if let Some(Some(list)) = &req.lead_defaults {
         config::set_lead_defaults(req.config, list)?;
         lines.push(format!("set the lead defaults: {}", list.trim()));

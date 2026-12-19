@@ -1800,7 +1800,7 @@ mod tests {
         w.handed_off();
         fs::write(
             w.paths().config_dir().join("config.toml"),
-            "[lead_defaults]\nnew_cards = true\n",
+            "[lead_defaults]\nnew_tasks = true\n",
         )
         .unwrap();
         let (result, _) = w.restart_as(false, true, None, &|r| {
@@ -1811,7 +1811,7 @@ mod tests {
         let resume = &w.herdr.prompts()[1].1;
         assert!(
             resume.contains(
-                "Your switches: merge on, install off, rebase off, new_cards on, \
+                "Your switches: merge on, install off, rebase off, new_tasks on, \
                  design_escalation off, blocked_dialogs off, follow_ups_ready off. Your review-round limit: 5."
             ),
             "{resume}"
@@ -1844,7 +1844,7 @@ mod tests {
         let resume = &w.herdr.prompts()[1].1;
         let prompt = "lh-1 leads h in /src/worktrees/lead-h.\n\
                       Merge with GH_TOKEN=$(gh auth token --user me) gh pr merge.\n\
-                      merge on\ninstall off\nrebase off\nnew_cards off\n\
+                      merge on\ninstall off\nrebase off\nnew_tasks off\n\
                       design_escalation off\nblocked_dialogs off\nfollow_ups_ready off\n\n\
                       Your review-round limit: 5.";
         assert!(

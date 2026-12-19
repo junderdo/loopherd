@@ -25,10 +25,10 @@ prompt_file = "loopherd-core-lead.md"
 merge = false
 install = false
 rebase = false
-new_cards = false
+new_tasks = false
 design_escalation = false
 blocked_dialogs = false
-# With new_cards on too, file a review follow-up that qualifies under D116
+# With new_tasks on too, file a review follow-up that qualifies under D116
 # as ready-for-agent and blocked on its parent card, and say so in a note.
 follow_ups_ready = false
 # How many review rounds the lead runs on a PR before asking the human;

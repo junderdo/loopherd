@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use toml_edit::{Item, Key, TableLike};
 
 use crate::authority::Herds;
 use crate::config::ConfigFile;
@@ -74,7 +75,8 @@ struct LeadFile {
     merge: Option<bool>,
     install: Option<bool>,
     rebase: Option<bool>,
-    new_cards: Option<bool>,
+    #[serde(alias = "new_cards")]
+    new_tasks: Option<bool>,
     design_escalation: Option<bool>,
     blocked_dialogs: Option<bool>,
     follow_ups_ready: Option<bool>,
@@ -125,7 +127,7 @@ pub struct Switches {
     pub merge: bool,
     pub install: bool,
     pub rebase: bool,
-    pub new_cards: bool,
+    pub new_tasks: bool,
     pub design_escalation: bool,
     pub blocked_dialogs: bool,
     pub follow_ups_ready: bool,
@@ -153,12 +155,55 @@ impl Switches {
             ("merge", self.merge),
             ("install", self.install),
             ("rebase", self.rebase),
-            ("new_cards", self.new_cards),
+            ("new_tasks", self.new_tasks),
             ("design_escalation", self.design_escalation),
             ("blocked_dialogs", self.blocked_dialogs),
             ("follow_ups_ready", self.follow_ups_ready),
         ]
     }
+}
+
+/// `new_tasks`'s name before it was renamed, still read in its place.
+pub const NEW_CARDS: &str = "new_cards";
+
+/// Refuses `[<table>]` in TOML `text` setting both `new_tasks` and
+/// [`NEW_CARDS`]; text that isn't TOML is left for its parse to refuse.
+pub fn one_new_tasks(text: &str, table: &str) -> Result<()> {
+    let Ok(doc) = toml::from_str::<toml::Table>(text) else {
+        return Ok(());
+    };
+    let switches = doc.get(table).and_then(toml::Value::as_table);
+    if switches.is_some_and(|t| t.contains_key("new_tasks") && t.contains_key(NEW_CARDS)) {
+        bail!("{table}: set one of new_tasks and {NEW_CARDS}, its old name, not both");
+    }
+    Ok(())
+}
+
+/// Renames `table`'s [`NEW_CARDS`] to `new_tasks` where it stands, keeping
+/// its comments and value; false when it has none, or also has `new_tasks`,
+/// left for [`one_new_tasks`] to refuse.
+pub fn rename_new_cards(table: &mut dyn TableLike) -> bool {
+    if !table.contains_key(NEW_CARDS) || table.contains_key("new_tasks") {
+        return false;
+    }
+    let entries: Vec<(Key, Item)> = table
+        .iter()
+        .filter_map(|(name, _)| table.get_key_value(name))
+        .map(|(key, item)| match key.get() {
+            NEW_CARDS => (
+                Key::new("new_tasks")
+                    .with_leaf_decor(key.leaf_decor().clone())
+                    .with_dotted_decor(key.dotted_decor().clone()),
+                item.clone(),
+            ),
+            _ => (key.clone(), item.clone()),
+        })
+        .collect();
+    table.clear();
+    for (key, item) in entries {
+        table.entry_format(&key).or_insert(item);
+    }
+    true
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -174,7 +219,8 @@ pub struct SwitchValues {
     pub merge: Option<bool>,
     pub install: Option<bool>,
     pub rebase: Option<bool>,
-    pub new_cards: Option<bool>,
+    #[serde(alias = "new_cards")]
+    pub new_tasks: Option<bool>,
     pub design_escalation: Option<bool>,
     pub blocked_dialogs: Option<bool>,
     pub follow_ups_ready: Option<bool>,
@@ -192,7 +238,7 @@ impl SwitchValues {
         "merge",
         "install",
         "rebase",
-        "new_cards",
+        "new_tasks",
         "design_escalation",
         "blocked_dialogs",
         "follow_ups_ready",
@@ -218,7 +264,7 @@ impl SwitchValues {
             "merge" => &mut self.merge,
             "install" => &mut self.install,
             "rebase" => &mut self.rebase,
-            "new_cards" => &mut self.new_cards,
+            "new_tasks" => &mut self.new_tasks,
             "design_escalation" => &mut self.design_escalation,
             "blocked_dialogs" => &mut self.blocked_dialogs,
             "follow_ups_ready" => &mut self.follow_ups_ready,
@@ -232,7 +278,7 @@ impl SwitchValues {
             self.merge,
             self.install,
             self.rebase,
-            self.new_cards,
+            self.new_tasks,
             self.design_escalation,
             self.blocked_dialogs,
             self.follow_ups_ready,
@@ -246,7 +292,7 @@ impl SwitchValues {
             merge: on(self.merge, defaults.merge),
             install: on(self.install, defaults.install),
             rebase: on(self.rebase, defaults.rebase),
-            new_cards: on(self.new_cards, defaults.new_cards),
+            new_tasks: on(self.new_tasks, defaults.new_tasks),
             design_escalation: on(self.design_escalation, defaults.design_escalation),
             blocked_dialogs: on(self.blocked_dialogs, defaults.blocked_dialogs),
             follow_ups_ready: on(self.follow_ups_ready, defaults.follow_ups_ready),
@@ -1212,7 +1258,10 @@ fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> Path
 /// A herd's file parsed without checking its values.
 fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
-    toml::from_str(&herds.read(herd)?).with_context(|| shown(herds, herd))
+    let text = herds.read(herd)?;
+    one_new_tasks(&text, "lead")
+        .and_then(|()| Ok(toml::from_str(&text)?))
+        .with_context(|| shown(herds, herd))
 }
 
 /// A herd's lead's switches and sandbox mode, without reading its prompt.
@@ -1431,7 +1480,7 @@ impl LeadFile {
             merge: self.merge,
             install: self.install,
             rebase: self.rebase,
-            new_cards: self.new_cards,
+            new_tasks: self.new_tasks,
             design_escalation: self.design_escalation,
             blocked_dialogs: self.blocked_dialogs,
             follow_ups_ready: self.follow_ups_ready,
@@ -2240,6 +2289,7 @@ fn shown(herds: &dyn Herds, herd: &str) -> String {
 }
 
 fn parse(text: &str) -> Result<HerdFile> {
+    one_new_tasks(text, "lead")?;
     let parsed: HerdFile = toml::from_str(text)?;
     for (name, template) in &parsed.template {
         validate(template).with_context(|| format!("template {name}"))?;
@@ -5524,7 +5574,7 @@ args = ["--model", "opus"]
         assert_eq!(lead.args, ["--model", "opus"]);
         assert_eq!(
             lead.switches.lines(),
-            "merge on\ninstall off\nrebase off\nnew_cards off\n\
+            "merge on\ninstall off\nrebase off\nnew_tasks off\n\
              design_escalation off\nblocked_dialogs off\nfollow_ups_ready off"
         );
     }
@@ -5682,7 +5732,7 @@ args = ["--model", "opus"]
         assert!(
             report.contains(
                 "  loopherd lead h\n  switches: merge off (herd file), install on (lead_defaults), \
-                 rebase on (herd file), new_cards off (built-in), design_escalation off (built-in), \
+                 rebase on (herd file), new_tasks off (built-in), design_escalation off (built-in), \
                  blocked_dialogs off (built-in), follow_ups_ready on (lead_defaults)\n"
             ),
             "{report}"
@@ -6160,7 +6210,7 @@ args = ["--model", "opus"]
              \x20 loopherd add a t\n\
              \x20 loopherd lead a\n\
              \x20 switches: merge off (built-in), install off (built-in), rebase off (built-in), \
-             new_cards off (built-in), design_escalation off (built-in), blocked_dialogs off (built-in), \
+             new_tasks off (built-in), design_escalation off (built-in), blocked_dialogs off (built-in), \
              follow_ups_ready off (built-in)\n\
              \x20 review_rounds: 3 (built-in)\n\
              \x20 regate_rounds: 2 (built-in)\n\
@@ -6317,19 +6367,19 @@ args = ["--model", "opus"]
     fn every_switch_maps_to_its_own_line() {
         let herd = format!(
             "{LEAD_HERD}[lead]\nprompt = \"go\"\nmerge = true\ninstall = true\nrebase = true\n\
-             new_cards = true\ndesign_escalation = true\nblocked_dialogs = true\n\
+             new_tasks = true\ndesign_escalation = true\nblocked_dialogs = true\n\
              follow_ups_ready = true\n"
         );
         let config = Config::with(&[("h", &herd)]);
         assert_eq!(
             lead_config(&config.paths(), "h").unwrap().switches.lines(),
-            "merge on\ninstall on\nrebase on\nnew_cards on\n\
+            "merge on\ninstall on\nrebase on\nnew_tasks on\n\
              design_escalation on\nblocked_dialogs on\nfollow_ups_ready on"
         );
         for switch in [
             "install",
             "rebase",
-            "new_cards",
+            "new_tasks",
             "design_escalation",
             "blocked_dialogs",
             "follow_ups_ready",
@@ -6340,6 +6390,42 @@ args = ["--model", "opus"]
             let on: Vec<&str> = lines.lines().filter(|l| l.ends_with(" on")).collect();
             assert_eq!(on, [format!("{switch} on")], "{switch}");
         }
+    }
+
+    #[test]
+    fn a_lead_reads_new_cards_as_new_tasks_and_refuses_both() {
+        let lead = |switches: &str| {
+            let herd = format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n{switches}\n");
+            let config = Config::with(&[("h", &herd)]);
+            lead_config(&config.paths(), "h").map(|lead| lead.switches.new_tasks)
+        };
+        assert!(lead("new_cards = true").unwrap());
+        assert!(!lead("new_cards = false").unwrap());
+        let err = format!(
+            "{:#}",
+            lead("new_tasks = true\nnew_cards = true").unwrap_err()
+        );
+        assert!(
+            err.contains("lead: set one of new_tasks and new_cards, its old name, not both"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lead_defaults_read_new_cards_as_new_tasks() {
+        let herd = format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n");
+        let config = Config::with(&[("h", &herd)]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[lead_defaults]\nnew_cards = true\n",
+        )
+        .unwrap();
+        assert!(
+            lead_config(&config.paths(), "h")
+                .unwrap()
+                .switches
+                .new_tasks
+        );
     }
 
     fn record(herd: Option<&str>, template: Option<&str>, lead: bool) -> AgentRecord {
