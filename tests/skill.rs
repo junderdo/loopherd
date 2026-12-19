@@ -834,31 +834,30 @@ fn the_shepherd_runs_doctor_at_session_start_and_relays_failures() {
 }
 
 #[test]
-fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
+fn only_the_humans_shepherd_claims_its_name_at_session_start() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
     let start = flat_section(&printed, "\n## Shepherd\n", "\n### Setting up a project\n");
     let (_, naming) = start
         .split_once("The human's shepherd only, never a lead or member: ")
-        .expect("the rename is guarded to the human's shepherd");
+        .expect("the claim is guarded to the human's shepherd");
     for rule in [
-        "`herdr agent rename \"$HERDR_PANE_ID\" shepherd`",
-        "If herdr answers `agent_name_taken`, another shepherd already runs",
-        "If it answers `agent_launch_pending`, find your entry in `herdr agent list` \
-         (its `pane_id` is `$HERDR_PANE_ID`)",
-        "if its name is already `shepherd`, carry on without a warning",
-        "otherwise poll `herdr agent list` every few seconds for up to a minute \
-         until its `launch_pending` clears, then retry the rename",
-        "If the retry answers `agent_name_taken`, stop and tell the human, as for \
-         the first rename: another shepherd started while you waited",
-        "If the flag is still set after that minute, or the retry fails any other way, \
-         warn as for any other error",
-        "On any other error, carry on and tell the human that `s` can't find you",
+        "run `loopherd shepherd claim` in your herdr pane",
+        "a warning exits 0: tell the human what it says",
+        "Exit 3: it can't tell which shepherd you are and lists the choices; ask the human \
+         which, then run `loopherd shepherd claim --name <name>`",
+        "Exit 4: a live shepherd holds the name, in the pane and over the herds it prints; \
+         ask the human whether to make you `shepherd-<name>` over some of those herds, and \
+         which, or close you",
+        "run `loopherd shepherd claim --split <herd>... [--name <name>]` with the herds they \
+         name",
+        "Exit 5: another shepherd took the name while you started; stop and tell the human",
+        "Any other exit is an error it prints; relay it to the human",
     ] {
-        assert!(naming.contains(rule), "{naming}");
+        assert!(naming.contains(rule), "{rule}\n{naming}");
     }
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(flat.matches("herdr agent rename").count(), 1, "{flat}");
+    assert!(!flat.contains("herdr agent rename"), "{flat}");
 }
 
 #[test]

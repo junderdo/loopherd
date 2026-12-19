@@ -545,6 +545,9 @@ pub fn validate_name(name: &str) -> Result<()> {
     if name == SHEPHERD {
         bail!("{name} is reserved: the shepherd's handoff is handoffs/{SHEPHERD}/");
     }
+    if crate::context::is_shepherd(name) {
+        bail!("{name} is reserved: shepherd-<name> is a shepherd's name");
+    }
     Ok(())
 }
 
@@ -884,7 +887,18 @@ mod tests {
             "name: shepherd is reserved: the shepherd's handoff is handoffs/shepherd/"
         );
         assert!(herdr.tabs().is_empty());
-        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).is_ok());
+    }
+
+    #[test]
+    fn a_named_shepherds_name_is_reserved_as_the_shepherds_is() {
+        let herdr = herdr();
+        let err = run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: shepherd-2 is reserved: shepherd-<name> is a shepherd's name"
+        );
+        assert!(herdr.tabs().is_empty());
+        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherds")).is_ok());
     }
 
     #[test]
