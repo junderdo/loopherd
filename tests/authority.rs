@@ -391,10 +391,7 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 10] = [
-        &["retire", "lh-1"],
-        &["release", "lh-1"],
-        &["revive"],
+    let refused: [&[&str]; 7] = [
         &["restart", "lh-1"],
         &["view"],
         &["init"],
@@ -416,6 +413,17 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
             (out.as_str(), err.as_str(), code),
             ("", said.as_str(), Some(1)),
             "{args:?}"
+        );
+    }
+    // Synced, so the desktop's lh-1 is known here as another host's.
+    let (_, err, code) = laptop.run_loopherd(&["status"], "");
+    assert_eq!(code, Some(0), "{err}");
+    for verb in ["retire", "release"] {
+        let (out, err, code) = laptop.run_loopherd(&[verb, "lh-1"], "");
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{verb}: {err}");
+        assert!(
+            err.ends_with("lh-1 runs on 127.0.0.1; run it there\n"),
+            "{verb}: {err}"
         );
     }
     let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
@@ -520,6 +528,56 @@ fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
     let (out, err, code) = laptop.run_loopherd(&["feed", "gamma"], "");
     assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
     assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
+}
+
+/// The desktop's ledger record of `name` once `holds` is true of it, within twenty seconds.
+fn desktop_record_once(desktop: &Machine, name: &str, holds: impl Fn(&Value) -> bool) -> Value {
+    let start = Instant::now();
+    loop {
+        // Read again on a miss: serve replaces the file, which Windows may refuse mid-rename.
+        let text = std::fs::read_to_string(desktop.state().join("ledger.json"));
+        let ledger: Value = text
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if holds(&ledger[name]) {
+            return ledger[name].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{ledger}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_laptop_retires_its_own_worker_and_the_desktop_shows_it_once_loopherd_host_sends_it() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let worker = r#"{"pr-7": {"name": "pr-7", "pane_id": "w1:p1", "session_id": "s7",
+        "repo": "/laptop/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+        "host": "laptop"}}"#;
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), worker).unwrap();
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"status server\") echo '{\"status\": \"running\"}' ;;\n  \"agent list\") echo '{\"result\": {\"agents\": []}}' ;;\n  *) exit 1 ;;\nesac\n",
+    );
+    let hosting = laptop
+        .loopherd(&["host"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _hosting = Served(hosting);
+    desktop_record_once(&desktop, "pr-7", |r| r["host"] == "laptop");
+
+    let (out, err, code) = laptop.run_loopherd(&["retire", "pr-7"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let record = desktop_record_once(&desktop, "pr-7", |r| r["retired"] == true);
+    assert_eq!(record["host"], "laptop");
 }
 
 /// A certificate authority that a test's machines can trust, standing in for the public roots.

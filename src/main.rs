@@ -1517,6 +1517,10 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
 fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
         Command::Spawn(_) | Command::Add(_) => Some(joined::Members::Every),
+        // Every host's, so a member hosted elsewhere is refused by name, not unknown.
+        Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
+            Some(joined::Members::Every)
+        }
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
         _ if is_hook(command) => Some(joined::Members::Own),
         _ => None,
@@ -1546,9 +1550,6 @@ fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Retire { .. } => "retire",
-        Command::Release { .. } => "release",
-        Command::Revive { .. } => "revive",
         Command::Lead(_) => "lead",
         Command::Restart { .. } => "restart",
         Command::View { .. } => "view",
