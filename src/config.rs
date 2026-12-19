@@ -217,11 +217,12 @@ fn check_quiet(minutes: Option<u64>) -> Result<()> {
 }
 
 /// Whether doctor looks up the latest release; on unless set false, which
-/// holds even when another key keeps `config` from loading.
+/// holds even when another key keeps `config` from loading. Off when `config`
+/// can't be read or isn't TOML, since it may set it false.
 pub fn release_check(config: &Path) -> bool {
     let Ok(file) = read_text(config).and_then(|text| Ok(toml::from_str::<toml::Table>(&text)?))
     else {
-        return true;
+        return false;
     };
     let set = file.get("doctor").and_then(|d| d.get("release_check"));
     set.and_then(toml::Value::as_bool) != Some(false)
