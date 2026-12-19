@@ -173,8 +173,9 @@ shepherd`.
    gathered too. Gather from every round's review file, not only the last
    one, into one follow-up and one nit comment, each routed as below.
    First check for everything an earlier gathering can leave: a follow-up
-   citing PR <n>, a question to the human listing its follow-up minors, its minors in the
-   member's next PR's scope, and a nit comment on it; file only what's
+   citing PR <n>, a question to the human listing its follow-up minors, a
+   comment routing its minors into the member's next PR, and a nit comment
+   on PR <n>; file only what's
    missing, since a restart before the handoff leaves no record of a
    gathering.
    Later rounds don't repeat
@@ -203,7 +204,8 @@ shepherd`.
    hold the merge: they go to one follow-up task per PR (a lead with
    `new_cards` off lists the follow-up minors in a question to the human
    instead), or, when the member has a next PR in the same card's stack,
-   into that PR's scope. Nits go on the PR as a comment marked
+   into that PR's scope, recorded in a comment on the card naming PR <n>
+   (on PR <n> itself where the tracker has no comments). Nits go on the PR as a comment marked
    non-blocking and are not tasks; the PR doesn't wait on them.
 
    Triage each finding before it leaves the review file: sort it into
@@ -287,7 +289,10 @@ shepherd`.
    that PR's review, then `git worktree remove --force` each verify worktree
    under `<scratch>/pr<n>/`, then delete that directory. A shell left waiting
    on a file there never finishes and holds your stops open. Same for a PR
-   closed unmerged, except that it gathers nothing.
+   closed unmerged, except that it gathers nothing, and a follow-up already
+   gathered for it is closed with it: close its follow-up task, withdraw
+   its follow-up question to the human, or `loopherd tell` the member to
+   drop its minors from the next PR's scope.
 6. **Triage** a herd running low on ready work (D60, D116). A lead's
    triage arrives as its `question`: relay it to the human. In an unled
    herd, act when `status` shows claimable at or below `low_at` (as

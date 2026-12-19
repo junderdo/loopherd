@@ -34,8 +34,9 @@ verification to finish, so its minors are gathered too. Gather from
 every round's review file, not only the last one, into one follow-up
 and one PR comment marked non-blocking for the nits. First check for
 everything an earlier gathering can leave: a follow-up citing PR <n>, a
-question to the human listing its follow-up minors, its minors in the member's next PR's
-scope, and a nit comment on it; file only what's missing, since a restart
+question to the human listing its follow-up minors, a comment routing its
+minors into the member's next PR, and a nit comment on PR <n>; file only
+what's missing, since a restart
 before the handoff leaves no record of a gathering. The
 follow-up goes where Review rounds below says:
 one follow-up task per PR, or the member's next PR in the same card's
@@ -47,7 +48,12 @@ downgraded or dropped finding with its reason, unnumbered (`gh pr
 comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
 numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review
 rounds says, then `loopherd tell` the member to read it. Keep the files until the PR
-merges or closes.
+merges or closes. A PR closed unmerged gathers nothing, and a follow-up
+already gathered for it is closed with it: close its follow-up task,
+withdraw its follow-up question to the human, or `loopherd tell` the
+member to drop its minors from the next PR's scope. Then stop its
+review's shells and remove its worktrees and directory, as After merge in
+your core says.
 Before you merge a passing PR or ask to, run `loopherd land <n> <full
 head sha>` with the head your reviewer verified, then end your turn
 (D270). It answers at once; a
@@ -87,8 +93,9 @@ the triage below. Only blocking findings fail a round, and only they go
 back to the member while it fails, in a PR comment holding those, then
 each downgraded or dropped finding with its reason, unnumbered. Minor findings from any round never
 hold the merge: they go to one follow-up task per PR, or, when the
-member has a next PR in the same card's stack, into that PR's scope.
-With `new_cards` off, list the follow-up minors in a question to the
+member has a next PR in the same card's stack, into that PR's scope,
+recorded in a comment on the card naming PR <n> (on PR <n> itself where
+the tracker has no comments). With `new_cards` off, list the follow-up minors in a question to the
 human rather than creating a task. With `new_cards` and
 `follow_ups_ready` on, file a qualifying follow-up with `--label
 ready-for-agent --label blocked` and the line `blocked-by: <parent key>`
@@ -112,8 +119,8 @@ every round's review file, not only the last one, into one follow-up
 and one nit comment marked non-blocking; the follow-up is routed as
 above, and nits are not tasks. First check for everything an earlier
 gathering can leave: a follow-up citing PR <n>, a question to the human
-listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment
-on it; file only what's missing, since a restart before the handoff leaves no
+listing its follow-up minors, a comment routing its minors into the
+member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no
 record of a gathering. Later rounds don't repeat
 earlier rounds' minors and
 nits, so a failed round's live only in its file. Your handoff records

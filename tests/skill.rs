@@ -500,7 +500,7 @@ const GATHER_MINORS_ONCE: [&str; 7] = [
     "Gather minors and nits once, at the first of: the PR passes, you write its merge question, the human answers its round-limit question with merge as-is, or it merges",
     "when the human merges while a review is still running, wait for that post-merge verification to finish, so its minors are gathered too",
     "Gather from every round's review file, not only the last one, into one follow-up and one nit comment",
-    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment on it; file only what's missing, since a restart before the handoff leaves no record of a gathering",
+    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -606,6 +606,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "First check for a follow-up citing PR <n> and a nit comment on it",
         "merge or round-limit question",
         "a question to the human naming it",
+        "its minors in the member's next PR's scope",
     ] {
         assert!(!flat.contains(gone), "skill still says {gone:?}");
     }
@@ -728,6 +729,124 @@ fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir(
         &handoffs,
         "first gather a merged PR's minors and nits if not yet gathered, once any post-merge verification finishes",
         "remove its worktrees and the directory",
+    );
+}
+
+#[test]
+fn neither_round_limit_question_gathers() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text, limit) in [
+        ("Shepherd", &verify, "After round 3, start no other round"),
+        (
+            "Lead Review rounds",
+            &rounds,
+            "After your herd's review-round limit",
+        ),
+    ] {
+        let (_, bullet) = text
+            .split_once(limit)
+            .unwrap_or_else(|| panic!("{section} misses {limit:?}"));
+        assert!(
+            !bullet.to_lowercase().contains("gather"),
+            "{section}'s round-limit question gathers: {bullet}"
+        );
+    }
+}
+
+const CLOSED_PR_CLOSES_ITS_FOLLOW_UP: &str = "a follow-up already gathered for it is closed with it: close its follow-up task, withdraw its follow-up question to the human, or `loopherd tell` the member to drop its minors from the next PR's scope";
+
+#[test]
+fn a_pr_closed_unmerged_closes_the_follow_up_gathered_for_it() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let shepherd = flat_section(&printed, "5. **After merge** (confirm", "6. **Triage**");
+    assert!(
+        shepherd.contains(&format!(
+            "Same for a PR closed unmerged, except that it gathers nothing, and {CLOSED_PR_CLOSES_ITS_FOLLOW_UP}"
+        )),
+        "{shepherd}"
+    );
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
+    assert!(
+        brief.contains(&format!(
+            "Keep the files until the PR merges or closes. A PR closed unmerged gathers nothing, and {CLOSED_PR_CLOSES_ITS_FOLLOW_UP}"
+        )),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_lead_section_says_what_a_post_merge_verification_is() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let shepherd = flat_section(&printed, "5. **After merge** (confirm", "6. **Triage**");
+    assert!(
+        shepherd.contains("If the human merged before verification finished, point the verifier at the merge commit in a detached worktree under the PR's directory, since reaping removes the member's"),
+        "{shepherd}"
+    );
+    let brief = flat_section(&printed, "**Task life:**", "6. **Handoff:**");
+    let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
+    assert_gathers_before_deleting(
+        "Lead after merge",
+        &lead,
+        "If it merged mid-review, the post-merge verification reruns the verifier on the merge commit in a detached worktree under the PR's directory, since feed reaps the member's",
+        "gather the PR's minors and nits if not yet gathered",
+    );
+}
+
+const NEXT_PR_ROUTING_COMMENT: &str = "when the member has a next PR in the same card's stack, into that PR's scope, recorded in a comment on the card naming PR <n> (on PR <n> itself where the tracker has no comments)";
+
+#[test]
+fn minors_routed_into_the_next_pr_leave_a_comment_the_check_finds() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        assert!(
+            text.contains(NEXT_PR_ROUTING_COMMENT),
+            "{section} misses {NEXT_PR_ROUTING_COMMENT:?}"
+        );
+    }
+}
+
+#[test]
+fn a_handoff_lists_a_still_running_post_merge_verification_under_state() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
+    assert!(
+        handoffs.contains(
+            "once any post-merge verification finishes (if one is still running, skip that PR's cleanup and list its directory under State as needing that verification rerun), then stop"
+        ),
+        "{handoffs}"
+    );
+}
+
+#[test]
+fn d366_closes_a_closed_prs_follow_up_and_records_next_pr_routing_on_the_card() {
+    let decisions = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/decisions");
+    let d366 = fs::read_to_string(decisions.join("D366.md")).unwrap();
+    let d366 = d366.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "Amends D184",
+        "A PR closed unmerged closes its gathered follow-up",
+        "Next-PR routing is recorded on the card",
+        "## Why",
+    ] {
+        assert!(d366.contains(rule), "D366 misses {rule:?}");
+    }
+    let d184 = fs::read_to_string(decisions.join("D184.md")).unwrap();
+    assert!(d184.contains("Amended by D245, D366."), "{d184}");
+    let wayfinding =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wayfinding.md"))
+            .unwrap();
+    assert!(
+        wayfinding.lines().any(|line| line.starts_with("| [D366]")),
+        "no D366 row"
     );
 }
 
@@ -898,7 +1017,7 @@ fn a_lead_restarts_itself_after_its_handoff() {
     assert!(!lead.contains("The shepherd restarts you"), "{lead}");
     let whole = flat_section(&printed, "\n## Lead\n", "\n## NO SUCH SECTION\n");
     assert!(
-        whole.contains("report `--kind handoff`, run `loopherd restart --self`, and end your turn"),
+        whole.contains("your Stop hook asks you for a handoff like any member's: do step 6"),
         "{whole}"
     );
     assert!(!whole.contains("The shepherd restarts you"), "{whole}");
