@@ -379,9 +379,11 @@ tracker as that person, with their machine's credentials
    aren't supported: members push their branches to the herd's repo itself.
 4. **Sets up the herd's tracker credentials** on their machine, as their
    own, so claims and comments show as them; loopherd never copies them
-   between hosts. Where they go is the tracker's: a token file in the
-   config dir, an env var, or the tracker CLI's own login, as the herd's
-   repo documents.
+   between hosts, and the herd's host keeps its own. Where they go is the
+   tracker's: a token file in loopherd's config dir, an env var, or the
+   tracker CLI's own login. The herd's repo says which in its tracker doc,
+   such as `docs/agents/issue-tracker.md`. Without them, every claim and
+   comment a member makes on this machine fails.
 
 Every gh account in a template's prompt is written `{gh_account}`, which
 `add` fills with this machine's account. `loopherd herds` shows it as
