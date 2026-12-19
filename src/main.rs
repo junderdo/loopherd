@@ -206,6 +206,8 @@ enum Command {
     /// `shepherd.context_limit`, each a number of tokens (`250000`, `250k`,
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
+    /// `lead_defaults.regate_rounds`, how many times a land gates again on a
+    /// moved base (`0` skips the check),
     /// `shepherd.self_restart`, `herdr_plugin.revive_on_startup` or
     /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`,
     /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a

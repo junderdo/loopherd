@@ -266,7 +266,11 @@ refuses.
   rounds a lead runs on a PR before asking the human (a positive integer,
   default 3), resolves the same way: `lead.review_rounds` in the herd
   file, else `loopherd config set lead_defaults.review_rounds <n>`.
-  `loopherd herds` shows each lead's value and its source. Change them only
+  `regate_rounds`, how many times `land` gates a PR again when its base
+  moved while its gate ran (a whole number, default 2; `0` skips the
+  check), resolves so too, as `lead.regate_rounds` or
+  `lead_defaults.regate_rounds`.
+  `loopherd herds` shows each lead's values and their sources. Change them only
   when the human says so.
 - **When the human asks to pause or resume a herd**, run `loopherd pause
   <herd> [--reason <text>]` or `loopherd resume <herd>` (`--all` for every
