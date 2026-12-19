@@ -27,13 +27,17 @@ pub fn empty() -> Value {
 }
 
 /// How long a reservation holds its name with no `member_set` for it.
-pub const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// The host whose reservation holds `member`'s name at `now`, if one does.
 pub fn live_reservation<'a>(state: &'a Value, member: &str, now: SystemTime) -> Option<&'a str> {
     let reservation = &state["reservations"][member];
     let at = humantime::parse_rfc3339(reservation["at"].as_str()?).ok()?;
-    let live = now.duration_since(at).unwrap_or_default() < RESERVATION_LIFETIME;
+    let apart = match now.duration_since(at) {
+        Ok(apart) => apart,
+        Err(ahead) => ahead.duration(),
+    };
+    let live = apart < RESERVATION_LIFETIME;
     live.then(|| reservation["host"].as_str()).flatten()
 }
 
@@ -376,6 +380,20 @@ mod tests {
         );
         assert_eq!(
             live_reservation(&state, "pr-7", at("2026-12-19T10:30:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reservation_made_30_minutes_or_more_ahead_of_the_readers_clock_holds_nothing() {
+        let state = folded(vec![reservation("pr-7", "laptop", "2026-12-19T10:30:00Z")]);
+
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:00:01Z")),
+            Some("laptop")
+        );
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:00:00Z")),
             None
         );
     }

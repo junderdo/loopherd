@@ -1468,7 +1468,7 @@ impl Desk<'_> {
             return Ok((REFUSED, None));
         }
         let now = SystemTime::now();
-        if let Some(holder) = self.holder(log, herd, member, device, now)? {
+        if let Some(holder) = self.holder(log, herd, member, Some(device), now)? {
             kept.0.push(reserved_by(member, &holder));
             return Ok((REFUSED, None));
         }
@@ -1484,14 +1484,14 @@ impl Desk<'_> {
         ))
     }
 
-    /// The host holding `member`'s name from `device` at `now`: its
-    /// unretired record's, else another device's live reservation's.
+    /// The host holding `member`'s name at `now`: its unretired record's,
+    /// else a live reservation's other than `device`'s.
     fn holder(
         &self,
         log: &dyn HerdLog,
         herd: &str,
         member: &str,
-        device: &str,
+        device: Option<&str>,
         now: SystemTime,
     ) -> Result<Option<String>> {
         let ledger = self.authority.ledger();
@@ -1506,7 +1506,9 @@ impl Desk<'_> {
             Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
         };
         let reserved = crate::herd_state::live_reservation(&state, member, now);
-        Ok(reserved.filter(|host| *host != device).map(str::to_string))
+        Ok(reserved
+            .filter(|host| Some(*host) != device)
+            .map(str::to_string))
     }
 
     fn op(
@@ -1563,8 +1565,9 @@ pub(crate) fn holder_named(member: &str, message: &str) -> Option<String> {
 }
 
 /// Reserves for a feed this runner runs, which no reserve request can
-/// interleave with, so it checks the reservations and logs none: the
-/// member's record holds its name once it starts.
+/// interleave with, so it logs none: the member's record holds its name once
+/// it starts. This machine's own label's reservations hold too, as another of
+/// its feeds may be starting that name.
 struct Arbiter<'a> {
     desk: &'a Desk<'a>,
     log: &'a dyn HerdLog,
@@ -1572,16 +1575,9 @@ struct Arbiter<'a> {
 
 impl crate::feed::Reserve for Arbiter<'_> {
     fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<crate::feed::Reserved> {
-        let label = self
-            .desk
-            .authority
-            .ledger()
-            .host()
-            .unwrap_or_default()
-            .to_string();
         let held = self
             .desk
-            .holder(self.log, herd, member, &label, SystemTime::now())?;
+            .holder(self.log, herd, member, None, SystemTime::now())?;
         Ok(match held {
             Some(host) => crate::feed::Reserved::HeldBy(host),
             None => crate::feed::Reserved::Granted,
@@ -3805,7 +3801,7 @@ mod tests {
     }
 
     #[test]
-    fn a_feed_this_runner_runs_skips_a_name_another_device_holds_and_logs_no_reservation_of_its_own()
+    fn a_feed_this_runner_runs_skips_every_reserved_name_its_own_labels_included_and_logs_no_reservation()
      {
         let host = desk();
         let definition = format!(
@@ -3817,22 +3813,24 @@ mod tests {
         let authority = EmbeddedAuthority::at(host.state());
         authority.herds().create("gamma", &definition, &[]).unwrap();
         host.send("gamma", "laptop-1", reserve("pr-7", "laptop"));
+        host.send("gamma", "desk-1", reserve("pr-8", "desk"));
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
         host.send("gamma", "phone-1", from("p-alice", feed));
 
         host.pass(&mut Requests::new(Writer::Authority, None));
 
         let answers = answers(&host, "gamma");
-        assert_eq!(answers[1].0, 0, "{answers:?}");
-        let lines: Vec<&str> = answers[1].1.lines().collect();
+        assert_eq!(answers[2].0, 0, "{answers:?}");
+        let lines: Vec<&str> = answers[2].1.lines().collect();
         assert_eq!(lines[0], "skipped pr-7: reserved by laptop");
-        assert_eq!(lines[1], "added pr-8");
+        assert_eq!(lines[1], "skipped pr-8: reserved by desk");
+        assert!(host.herdr.prompts().is_empty());
         let events = host.log.read_after("gamma", 0).unwrap();
         let reserved: Vec<&Value> = events
             .iter()
             .filter(|e| e.body["kind"] == "reservation")
             .map(|e| &e.body["member"])
             .collect();
-        assert_eq!(reserved, [&json!("pr-7")]);
+        assert_eq!(reserved, [&json!("pr-7"), &json!("pr-8")]);
     }
 }
