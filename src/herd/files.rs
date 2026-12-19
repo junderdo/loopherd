@@ -474,6 +474,31 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_herd_file_backs_up_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let herds_dir = dir.path().join("herds");
+        fs::create_dir(&herds_dir).unwrap();
+        let original = herds_dir.join("h.toml");
+        fs::write(&original, "original\n").unwrap();
+        let writable = fs::metadata(&original).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&original, read_only).unwrap();
+        let now = humantime::parse_rfc3339("2026-11-24T10:00:00Z").unwrap();
+
+        herds
+            .back_up(Backed::Definition("h"), &mut Backups::new(now))
+            .unwrap();
+
+        let backup = herds_dir.join("h.toml.bak-2026-11-24T10-00-00Z");
+        assert!(fs::metadata(&backup).unwrap().permissions().readonly());
+        // Windows won't delete a read-only file, so the temp dir couldn't clean up.
+        fs::set_permissions(&original, writable.clone()).unwrap();
+        fs::set_permissions(&backup, writable).unwrap();
+    }
+
+    #[test]
     fn removing_a_prompt_that_no_longer_reads_as_written_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
         let herds = FileHerds::new(dir.path());

@@ -54,10 +54,9 @@ case "$1 $2" in
   "issue view") fixture=issue.json ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
-# gh's own --jq writes LF; a Windows jq writes CRLF. sh has no pipefail, so
-# jq's status goes through a file.
-{ jq -r "$filter" < "$dir/$fixture"; echo $? > "$dir/jq-status.$$"; } | tr -d '\r'
-status=$(cat "$dir/jq-status.$$"); rm -f "$dir/jq-status.$$"; exit "$status"
+# As gh's own --jq: a null result is a blank line, any jq error exits 1, and
+# lines end LF, which -b keeps a Windows jq to.
+jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || exit 1
 "#;
 
 const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
@@ -8009,10 +8008,13 @@ impl Fixture {
 }
 
 #[test]
-fn the_fake_gh_prints_blank_and_newline_ended_jq_results_as_jq_does_and_fails_with_it() {
+fn the_fake_gh_prints_jq_results_as_gh_does_and_exits_1_on_a_jq_error() {
     let fixture = Fixture::new(&["acme"]);
-    fixture.gh_json("issues.json", r#"[{"body": "line\n\n"}, {"body": ""}]"#);
-    // As loopherd runs gh: Git Bash crashed running the Windows fake as a lone `bash -c` command.
+    fixture.gh_json(
+        "issues.json",
+        r#"[{"body": "line\n\n"}, {"body": ""}, {"body": null}, {"body": "a\rb\r"}]"#,
+    );
+    // As loopherd runs gh: Git Bash crashes on an unquoted `[]` argument (docs/decisions/D248.md).
     let gh = |filter: &str| {
         Command::new("gh")
             .args(["issue", "list", "--jq", filter])
@@ -8023,9 +8025,9 @@ fn the_fake_gh_prints_blank_and_newline_ended_jq_results_as_jq_does_and_fails_wi
 
     let out = gh(".[].body");
     assert_ok(&out);
-    assert_eq!(text(&out.stdout), "line\n\n\n\n");
+    assert_eq!(text(&out.stdout), "line\n\n\n\n\na\rb\r\n");
 
-    assert!(!gh(".[] | error").status.success());
+    assert_eq!(gh(".[] | error").status.code(), Some(1));
 }
 
 #[test]
