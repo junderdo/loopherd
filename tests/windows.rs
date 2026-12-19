@@ -62,6 +62,7 @@ fn windows_command(profile: &Path) -> Command {
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("HERDR_PANE_ID")
+        .env_remove("LOOPHERD_BROKER_OF")
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
         .stdin(Stdio::null());
     command

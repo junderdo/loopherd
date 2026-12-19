@@ -560,11 +560,14 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses `name` while another host's member holds it, before anything is started.
+/// Refuses `name` while another host's member holds it, before anything is
+/// started. The herd's host may reuse a retired one, as its stores continue
+/// that name's history; a joined machine's would start over, so it may not.
 pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
     let entries = ledger.entries().context("ledger")?;
     match entries
         .get(name)
+        .filter(|r| !r.retired || ledger.joined())
         .and_then(|r| r.hosted_elsewhere(ledger.host()))
     {
         Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
@@ -973,6 +976,48 @@ mod tests {
     }
 
     #[test]
+    fn a_name_another_host_holds_is_refused_until_that_member_retires() {
+        let mut ledger = MemLedger::default();
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        ledger.0.get_mut("a").unwrap().host = Some("laptop".into());
+
+        let err = run(&herdr(), &mut ledger, &request("a")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: a runs on laptop; pick another name, or start it there"
+        );
+
+        ledger.0.get_mut("a").unwrap().retired = true;
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        assert_eq!(ledger.0["a"].host, None);
+        assert!(!ledger.0["a"].retired);
+    }
+
+    #[test]
+    fn a_joined_machine_never_reuses_a_name_another_host_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired: AgentRecord = serde_json::from_value(serde_json::json!({
+            "name": "a", "pane_id": "w1:p1", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "retired": true, "host": "desk",
+        }))
+        .unwrap();
+        let others = BTreeMap::from([("a".to_string(), retired)]);
+        let ledger = crate::ledger::FileLedger::beside(
+            dir.path().join("ledger.json"),
+            "laptop".into(),
+            others,
+        );
+
+        let err = ensure_name_here(&ledger, "a").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a runs on desk; pick another name, or start it there"
+        );
+    }
+
+    #[test]
     fn workspace_defaults_to_the_inherited_one() {
         let herdr = herdr();
         run(&herdr, &mut MemLedger::default(), &request("a")).unwrap();
@@ -1047,6 +1092,12 @@ mod tests {
         assert_eq!(
             inherited_under(&stranger, &ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
             Some("w1")
+        );
+        ledger.0.get_mut("lead-a").unwrap().host = Some("laptop".into());
+        assert_eq!(
+            inherited(&ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
+            Some("w1"),
+            "a member hosted elsewhere"
         );
     }
 

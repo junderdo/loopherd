@@ -312,6 +312,11 @@ pub trait Ledger {
     fn host(&self) -> Option<&str> {
         None
     }
+    /// Whether this machine hosts members of another machine's herds, whose
+    /// stores the authority keeps there.
+    fn joined(&self) -> bool {
+        false
+    }
 }
 
 /// The ledger entries `remove_herd` changed, by name.
@@ -440,6 +445,8 @@ impl FileLedger {
         }
     }
 
+    /// Fails while another host's member holds `name`, retired or not: the
+    /// authority's stores for it continue that member's history.
     fn refuse_others(&self, name: &str) -> Result<()> {
         let elsewhere = self.others.as_ref().and_then(|others| others.get(name));
         match elsewhere.and_then(|r| r.host.as_deref()) {
@@ -537,6 +544,10 @@ impl Ledger for FileLedger {
 
     fn host(&self) -> Option<&str> {
         self.host.as_deref()
+    }
+
+    fn joined(&self) -> bool {
+        self.others.is_some()
     }
 
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
@@ -826,6 +837,25 @@ mod tests {
         assert_eq!(entries["a"].host.as_deref(), Some("laptop"));
         let own = FileLedger::new(path).entries().unwrap();
         assert_eq!(own.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_name_another_host_retired_still_holds_on_a_joined_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = AgentRecord {
+            host: Some("desk".into()),
+            retired: true,
+            ..record("d", true)
+        };
+        let others = BTreeMap::from([("d".to_string(), retired)]);
+        let mut ledger =
+            FileLedger::beside(dir.path().join("ledger.json"), "laptop".into(), others);
+
+        let refused = ledger.record(record("d", false)).unwrap_err();
+
+        assert_eq!(format!("{refused:#}"), "d runs on desk; run it there");
+        assert!(ledger.joined());
+        assert!(!FileLedger::new(dir.path().join("own.json")).joined());
     }
 
     #[test]

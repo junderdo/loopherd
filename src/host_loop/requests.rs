@@ -90,6 +90,9 @@ pub enum Request {
         member: String,
         written_at: String,
     },
+    HandoffSetAside {
+        member: String,
+    },
     PaneState {
         member: String,
         state: String,
@@ -117,13 +120,14 @@ pub enum Request {
 }
 
 /// The verbs a member's host sends to write that member's stores here.
-pub const HOST_VERBS: [&str; 7] = [
+pub const HOST_VERBS: [&str; 8] = [
     "member_set",
     "member_removed",
     "mailbox_append",
     "mark_set",
     "mark_removed",
     "handoff_written",
+    "handoff_set_aside",
     "pane_state",
 ];
 
@@ -141,6 +145,7 @@ impl Request {
             Request::MarkSet { .. } => "mark_set",
             Request::MarkRemoved { .. } => "mark_removed",
             Request::HandoffWritten { .. } => "handoff_written",
+            Request::HandoffSetAside { .. } => "handoff_set_aside",
             Request::PaneState { .. } => "pane_state",
             Request::Add { .. } => "add",
             Request::Retire { .. } => "retire",
@@ -158,6 +163,7 @@ impl Request {
             | Request::MarkSet { member, .. }
             | Request::MarkRemoved { member, .. }
             | Request::HandoffWritten { member, .. }
+            | Request::HandoffSetAside { member }
             | Request::PaneState { member, .. } => Some(member),
             Request::Tell { .. }
             | Request::Feed { .. }
@@ -188,7 +194,7 @@ impl Request {
             Request::Pause { reason } => body["reason"] = json!(reason),
             Request::Resume | Request::MarkRead => {}
             Request::MemberSet { record, .. } => body["record"] = json!(record),
-            Request::MemberRemoved { .. } => {}
+            Request::MemberRemoved { .. } | Request::HandoffSetAside { .. } => {}
             Request::MailboxAppend { index, entry, .. } => {
                 body["index"] = json!(index);
                 body["entry"] = json!(entry);
@@ -294,6 +300,9 @@ impl Request {
             Some("handoff_written") => Ok(Request::HandoffWritten {
                 member: text("member")?,
                 written_at: text("written_at")?,
+            }),
+            Some("handoff_set_aside") => Ok(Request::HandoffSetAside {
+                member: text("member")?,
             }),
             Some("pane_state") => Ok(Request::PaneState {
                 member: text("member")?,
@@ -402,7 +411,7 @@ fn publisher(write_id: &str) -> Option<&str> {
         .or_else(|| numbered.strip_suffix("sync-"))
 }
 
-/// The verbs that start or end a member, an owner's alone (D366).
+/// The verbs that start or end a member, an owner's alone.
 const MEMBER_VERBS: [&str; 4] = ["add", "retire", "release", "restart"];
 
 /// The verbs a joined machine runs when addressed; the rest are the herd's host's.
@@ -1026,6 +1035,10 @@ impl Desk<'_> {
                 "handoff",
                 json!({"kind": "handoff.written", "member": member, "written_at": written_at, "actor": "host"}),
             ),
+            Request::HandoffSetAside { member } => event(
+                "handoff",
+                json!({"kind": "handoff.set_aside", "member": member, "actor": "host"}),
+            ),
             Request::PaneState { member, state } => event(
                 "pane",
                 json!({"kind": "pane.state", "member": member, "state": state, "actor": "host"}),
@@ -1203,6 +1216,13 @@ impl Desk<'_> {
         let Some(record) = self.hosted_here(herd, member, kept)? else {
             return Ok(REFUSED);
         };
+        let here = self.authority.ledger().host();
+        if let Some(elsewhere) = record.hosted_elsewhere(here) {
+            let here = here.unwrap_or("this machine");
+            kept.0
+                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
+            return Ok(REFUSED);
+        }
         let people = self.people()?;
         if record.attended.is_some() && !actor.may_steer(&record, &people) {
             let starter = starter_name(&record, self.paths.config_dir());
@@ -2781,6 +2801,31 @@ mod tests {
     }
 
     #[test]
+    fn a_laptops_handoff_set_aside_leaves_the_fold_and_again_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let at = "2026-12-17T10:00:00Z";
+        let written = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
+        let set_aside = host_verb("handoff_set_aside", "lt-1", json!({}));
+        host.send("alpha", "laptop-1", laptop(written));
+        host.send("alpha", "laptop-2", laptop(set_aside.clone()));
+        host.send("alpha", "laptop-3", laptop(set_aside));
+
+        for _ in 0..3 {
+            host.pass(&mut Requests::new(Writer::Authority, None));
+        }
+        publish(&host);
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, String::new()), (0, String::new()), (0, String::new())]
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["handoffs"].get("lt-1"), None, "{state}");
+    }
+
+    #[test]
     fn a_laptops_removals_apply_once_and_again_change_nothing() {
         let host = Host::new();
         serving_as_desktop(&host);
@@ -2839,6 +2884,45 @@ mod tests {
             serde_json::to_value(entries).unwrap(),
             json!([reported("first")])
         );
+    }
+
+    #[test]
+    fn a_laptop_may_take_the_name_of_no_desktop_member_retired_or_live() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let mut authority = EmbeddedAuthority::at(host.state());
+        let retired = AgentRecord {
+            retired: true,
+            created: "2026-11-01T00:00:00Z".into(),
+            ..member("lh-1", "alpha")
+        };
+        authority.ledger_mut().record(retired).unwrap();
+        authority
+            .ledger_mut()
+            .record(member("lh-2", "alpha"))
+            .unwrap();
+        let set = |name: &str| {
+            let record = AgentRecord {
+                created: "2026-12-19T00:00:00Z".into(),
+                ..laptops(name)
+            };
+            let record = serde_json::to_value(record).unwrap();
+            laptop(host_verb("member_set", name, json!({"record": record})))
+        };
+        host.send("alpha", "laptop-1", set("lh-1"));
+        host.send("alpha", "laptop-2", set("lh-2"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [2, 2]);
+        let entries = authority.ledger().entries().unwrap();
+        assert_eq!(
+            (entries["lh-1"].host.as_deref(), entries["lh-1"].retired),
+            (None, true)
+        );
+        assert_eq!(entries["lh-2"].host, None);
     }
 
     #[test]

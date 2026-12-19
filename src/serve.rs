@@ -29,8 +29,8 @@ pub(crate) use client::{Certificate, RemoteLog};
 use identity::Identity;
 pub use identity::hex;
 pub use join::{
-    Join, Joined, default_device_name, host_label, join, joined, live_herds, paired_device,
-    paired_url, pairing_key,
+    Join, Joined, default_device_name, host_label, join, joined, paired_device, paired_url,
+    pairing_key,
 };
 pub use journal::JournaledLog;
 pub use phone::{lan_ip, phone_url, qr};
