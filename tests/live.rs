@@ -4666,7 +4666,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             arm.display()
         ),
     ]);
-    // Failure messages only: a spawn error goes into the message rather than replacing it.
+    // A spawn error reads as the screen's text, so it lands in a failure message rather than replacing it.
     let screen = || match dev("herdr")
         .args([
             "pane", "read", &pane, "--source", "visible", "--format", "text",
@@ -4756,13 +4756,15 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if attempt == "restarted" {
             break;
         }
-        agent();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no self-restart: {record}\n{}\n{}",
-            last_agent_get(),
-            screen()
-        );
+        // Read once at the deadline: polling herdr while loopherd clears and resumes the agent adds nothing.
+        if std::time::Instant::now() >= deadline {
+            agent();
+            panic!(
+                "no self-restart: {record}\n{}\n{}",
+                last_agent_get(),
+                screen()
+            );
+        }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let record = shepherd_json(&state);
@@ -4780,9 +4782,11 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .collect();
         prompts.contains(&"❯ go") && prompts.last() == Some(&"❯")
     };
-    while !sent_go(&screen()) {
-        assert!(std::time::Instant::now() < deadline, "no go:\n{}", screen());
+    let mut seen = screen();
+    while !sent_go(&seen) {
+        assert!(std::time::Instant::now() < deadline, "no go:\n{seen}");
         std::thread::sleep(std::time::Duration::from_secs(1));
+        seen = screen();
     }
 }
 
