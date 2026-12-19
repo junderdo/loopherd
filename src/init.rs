@@ -3233,7 +3233,7 @@ fn github_path(url: &str) -> Option<&str> {
 /// Safe to put unquoted in the herd's shell commands and prompts, and not
 /// an option, a path step (`.` or `..`) or a `.git` suffix. A leading dot is
 /// allowed: GitHub repos like `<org>/.github` have one.
-fn is_github_name(name: &str) -> bool {
+pub(crate) fn is_github_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.starts_with('-')
         && !name.ends_with(".git")

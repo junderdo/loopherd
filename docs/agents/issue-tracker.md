@@ -209,3 +209,12 @@ the issue, which only the shepherd comments on.
 `scripts/trello` reads `TRELLO_API_KEY` and `TRELLO_TOKEN` from the
 environment or from `~/.config/loopherd/trello.env`. `scripts/trello setup-labels`
 creates or recolors the labels above and is safe to re-run.
+
+**Running loopherd-core's members on your own machine.** A machine joined
+to the herd's authority (`docs/authority.md`, "Joining a herd as another
+person") needs its own `~/.config/loopherd/trello.env` in loopherd's config
+dir, holding your own `TRELLO_API_KEY` and `TRELLO_TOKEN` for an account on
+the board. Its members' `scripts/trello` claims and comments then show as
+you. The herd's host keeps its own `trello.env`, and loopherd never copies it
+between machines (D350 item 8), so without yours every claim on that machine
+fails.

@@ -45,6 +45,13 @@ pub struct ConfigFile {
     _notify: Option<toml::Value>,
 }
 
+impl ConfigFile {
+    /// Whether this machine joined another machine's authority.
+    pub fn joined(&self) -> bool {
+        matches!(self.authority, Some(AuthoritySetting::Joined(_)))
+    }
+}
+
 /// `authority`: `"embedded"`, the `https://` URL of an authority this
 /// machine joined, or an `[authority]` table: one that `listen`s serves an
 /// authority, and one naming a `url` hosts its herds on that remote authority.

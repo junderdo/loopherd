@@ -371,6 +371,51 @@ On a joined machine, `add` refuses when the repo isn't a directory there:
 in config.toml`. `spawn`, `add` and `lead` take `--host <label>`; only this
 machine's label is accepted for now.
 
+### Joining a herd as another person
+
+A member on another person's machine pushes, opens PRs and comments on the
+tracker as that person, with their machine's credentials
+([D350](decisions/D350.md)). Before adding members there, that person:
+
+1. **Logs gh in** as the account the members act as: `gh auth login`.
+2. **Names that account** for the herd, unless it is the herd's recorded one,
+   and points the herd at their clone:
+
+   ```toml
+   [gh_accounts]
+   <herd> = "<login>"
+
+   [repos]
+   <herd> = "~/src/<repo>"
+   ```
+
+3. **Gets push access** to the herd's GitHub repo as a collaborator. Forks
+   aren't supported: members push their branches to the herd's repo itself.
+4. **Sets up the herd's tracker credentials** on their machine, as their
+   own, so claims and comments show as them; loopherd never copies them
+   between hosts, and the herd's host keeps its own. Where they go is the
+   tracker's: a token file in loopherd's config dir, an env var, or the
+   tracker CLI's own login. The herd's repo says which in its tracker doc,
+   such as `docs/agents/issue-tracker.md`. Without them, every claim and
+   comment a member makes on this machine fails.
+
+Every gh account in a template's prompt is written `{gh_account}`, which
+`add` fills with this machine's account. `loopherd herds` shows it as
+`gh account: <login> (this host)`. `add` refuses, before the member starts:
+
+- when gh holds no token for the account:
+  `<login> isn't logged in to gh on <host>; run gh auth login, or set
+  [gh_accounts] <herd> in config.toml`;
+- a template whose prompt runs `gh auth token --user <X>` or assigns
+  `--assignee <X>` for another login: `template <t>'s prompt names <X>;
+  write {gh_account} so it pushes as <login> on <host>`. `@me` and
+  placeholders such as `{requested_by}` are fine.
+
+`doctor` on a joined machine checks each herd set up there (a `[repos]` or
+`[gh_accounts]` entry, or a live member) whose prompts use `{gh_account}`.
+`herd <herd> gh account` fails when gh lacks the account. It warns when
+GitHub says the account can't push to the repo, or when it couldn't ask.
+
 ## 9. Steer from a phone
 
 `serve` also serves a phone page at `https://<host>:<port>/phone`, on the

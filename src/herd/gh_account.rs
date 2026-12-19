@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::{Paths, load, read_prompt};
+use crate::config::ConfigFile;
 
 /// What `add` fills with the account the herd's prompts run gh as (D308).
 pub const PLACEHOLDER: &str = "{gh_account}";
@@ -41,6 +42,50 @@ pub fn with_placeholder(prompt: &str, login: &str) -> String {
         out = replaced_after(&out, &format!("{before}{login}"), before);
     }
     out
+}
+
+/// The account `herd`'s prompts act as on this machine: a joined host's
+/// `[gh_accounts]` entry, else the herd's recorded account.
+pub fn on_this_host(paths: &Paths, local: &ConfigFile, herd: &str) -> Option<String> {
+    let entry = local.gh_accounts.get(herd).filter(|_| local.joined());
+    entry
+        .cloned()
+        .or_else(|| crate::init::recorded_account(paths, herd))
+}
+
+/// The first login `prompt` runs gh as or assigns literally that isn't
+/// `account`; `@me` and placeholders such as `{requested_by}` aren't logins.
+/// gh finds a token by the exact login, while GitHub assigns in any case.
+pub fn other_login<'a>(prompt: &'a str, account: &str) -> Option<&'a str> {
+    let logins_after = |before: &'a str| {
+        prompt.split(before).skip(1).filter_map(|after| {
+            let mut word = after.split(|c: char| c == ')' || c == '`' || c.is_whitespace());
+            let word = word.next()?.trim_matches([',', '.', ';', ':', '"', '\'']);
+            crate::init::is_github_name(word).then_some(word)
+        })
+    };
+    let runs_as = logins_after(TOKEN).filter(|login| *login != account);
+    let assigns = logins_after("--assignee ").filter(|login| !login.eq_ignore_ascii_case(account));
+    runs_as.chain(assigns).next()
+}
+
+/// Why a member of `herd` can't act as `account` on `host`, whose gh holds no token for it.
+pub fn not_logged_in(account: &str, host: &str, herd: &str) -> String {
+    format!(
+        "{account} isn't logged in to gh on {host}; run gh auth login, \
+         or set [gh_accounts] {herd} in config.toml"
+    )
+}
+
+/// Whether any of `herd`'s template prompts writes `{gh_account}`.
+pub fn used_by_a_prompt(paths: &Paths, herd: &str) -> bool {
+    let Ok(file) = load(paths, herd) else {
+        return false;
+    };
+    file.template.values().any(|template| {
+        read_prompt(&template.prompt, &template.prompt_file, paths)
+            .is_ok_and(|prompt| prompt.text.contains(PLACEHOLDER))
+    })
 }
 
 /// `herd`'s recorded account and each template whose prompt names it
