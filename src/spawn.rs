@@ -33,7 +33,7 @@ const SESSION_LATER: &str = "the Stop hook records it at the member's first stop
 /// How long a new tab's shell gets to run its rc files, apart from `ready_timeout`.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const PROMPT_KEYS: [&str; 4] = ["name", "branch", "worktree", "pane"];
+const PROMPT_KEYS: [&str; 5] = ["name", "branch", "worktree", "pane", "shepherd"];
 
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
@@ -529,6 +529,9 @@ fn render_prompt(
         ("worktree", worktree.as_str()),
         ("pane", tab.pane_id.as_str()),
     ]);
+    // A herd member's shepherd comes with its herd's values; a member in no herd is its adder's.
+    let adder = req.shepherd.as_deref().unwrap_or(crate::context::SHEPHERD);
+    values.entry("shepherd").or_insert(adder);
     let text = template.render(&values)?;
     if let Some(Prompt { source, .. }) = &req.prompt
         && text.trim().is_empty()
@@ -1636,6 +1639,24 @@ mod tests {
         };
         run(&herdr, &mut ledger, &req).unwrap();
         assert_eq!(ledger.0["a"].prompt.as_deref(), Some("I am a in w1:p1"));
+    }
+
+    #[test]
+    fn a_member_in_no_herd_pings_the_shepherd_that_spawned_it_else_the_default() {
+        for (adder, pinged) in [
+            (Some("shepherd-caelum"), "ping shepherd-caelum"),
+            (None, "ping shepherd"),
+        ] {
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let req = SpawnRequest {
+                prompt: Some("ping {shepherd}".into()),
+                shepherd: adder.map(str::to_string),
+                ..request("a")
+            };
+            run(&herdr, &mut ledger, &req).unwrap();
+            assert_eq!(herdr.prompts()[0].1, pinged);
+        }
     }
 
     #[test]

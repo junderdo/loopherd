@@ -99,7 +99,7 @@ On CLOSED, tell the human the PR closed unmerged and close nothing out. On
 MERGED:
 1. `scripts/trello move LH-{card} Done`, then `scripts/trello unblock`.
 2. Send the shepherd one line:
-   `herdr agent prompt shepherd "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
+   `herdr agent prompt {shepherd} "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
    If that fails, tell the human to relay the line.
 3. If the close-out followed the human's word in this pane (they said it
    merged, or asked you to merge), tell them it's closed out, then run
