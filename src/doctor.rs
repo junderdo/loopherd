@@ -5157,12 +5157,12 @@ mod tests {
         let mut m = machine(&ALL);
         let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
         std::fs::write(&lock, b"300\n\xff\xfe\n").unwrap();
-        m.install.broker_move_grace = Duration::from_secs(5);
+        m.install.broker_move_grace = Duration::from_secs(30);
 
         let started = std::time::Instant::now();
         let brokers = broker_problems(&m);
 
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(
             brokers[0].contains("a build its unreadable lock record doesn't name")
@@ -5170,6 +5170,24 @@ mod tests {
             "{}",
             brokers[0]
         );
+    }
+
+    #[test]
+    fn a_broker_record_read_torn_mid_character_is_read_again_until_it_names_a_build() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(30);
+        let rewriting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            runs_another_build(&lock);
+        });
+
+        let brokers = broker_problems(&m);
+
+        rewriting.join().unwrap();
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(brokers[0].contains("/old/loopherd"), "{}", brokers[0]);
     }
 
     #[test]

@@ -3536,7 +3536,7 @@ fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
 pub enum Recorded {
     /// Empty, as from a broker just started or exiting.
     Unwritten,
-    /// Not text, or gone by the time it was read, so it will never name a build.
+    /// Still not text once reads give up settling, or gone, so it will never name a build.
     Unreadable,
     /// Written by a broker that predates recording its build.
     NoBuild,
@@ -3591,7 +3591,7 @@ fn read_record(lock: &Path) -> Option<String> {
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
 /// it saw empty in small pieces, and a clear landing between them cut the record.
-fn read_at_once(lock: &Path) -> Option<String> {
+fn read_at_once(lock: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(lock).ok()?;
     let mut bytes = vec![0; RECORD_READ_SIZE];
@@ -3608,26 +3608,29 @@ fn read_at_once(lock: &Path) -> Option<String> {
         }
     }
     bytes.truncate(len);
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
 /// Far past any record, so a whole one comes from a single `read`.
 const RECORD_READ_SIZE: usize = 64 * 1024;
 
-/// Reads until two reads agree on whole lines. Past [`RECORD_SETTLES_WITHIN`]
-/// two agreeing back-to-back reads suffice, whole or not, with a millisecond
-/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked.
-fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
+/// Reads until two reads agree on whole lines of text. Past [`RECORD_SETTLES_WITHIN`]
+/// two agreeing back-to-back reads of text suffice, whole or not, with a millisecond
+/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked, and
+/// is `None` if it isn't UTF-8.
+fn read_until_settled(mut read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
     let started = Instant::now();
     let mut text = read()?;
     loop {
         let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
-        let whole = again.ends_with('\n') || !again.contains('\n');
+        let whole = again.ends_with(b"\n") || !again.contains(&b'\n');
+        // A read torn inside a multibyte character, as of a non-ASCII path.
+        let utf8 = std::str::from_utf8(&again).is_ok();
         let waited = started.elapsed();
-        let agree = again == text;
+        let agree = again == text && utf8;
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
-            return Some(again);
+            return String::from_utf8(again).ok();
         }
         text = if waited >= RECORD_SETTLES_WITHIN {
             std::thread::sleep(Duration::from_millis(1));
@@ -8789,14 +8792,47 @@ mod tests {
             }
         });
 
-        let fragments: Vec<String> = (0..100_000)
+        let fragments: Vec<Vec<u8>> = (0..100_000)
             .filter_map(|_| read_at_once(&lock))
-            .filter(|text| !text.is_empty() && text != record)
+            .filter(|text| !text.is_empty() && text != record.as_bytes())
             .collect();
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         broker.join().unwrap();
-        assert_eq!(fragments, Vec::<String>::new());
+        assert_eq!(fragments, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_read_torn_mid_character_is_read_again_until_it_settles() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(match reads.get() {
+                1 => b"30\nbinary /zo\xc3".to_vec(),
+                _ => "30\nbinary /zo\u{eb}\n".into(),
+            })
+        };
+
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nbinary /zo\u{eb}\n")
+        );
+    }
+
+    #[test]
+    fn a_read_torn_mid_character_past_the_settle_bound_is_still_read_again() {
+        let started = Instant::now();
+        let read = || {
+            Some(match started.elapsed() < RECORD_SETTLES_WITHIN * 2 {
+                true => b"30\nbinary /zo\xc3".to_vec(),
+                false => "30\nbinary /zo\u{eb}\n".into(),
+            })
+        };
+
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nbinary /zo\u{eb}\n")
+        );
     }
 
     #[test]
@@ -8805,12 +8841,12 @@ mod tests {
         let read = || {
             reads.set(reads.get() + 1);
             Some(match reads.get() {
-                1 => "30\nfailed 1 2\n".to_string(),
+                1 => "30\nfailed 1 2\n".into(),
                 2 => {
                     std::thread::sleep(RECORD_SETTLES_WITHIN + Duration::from_millis(10));
-                    "30\nfailed 1 3".to_string()
+                    "30\nfailed 1 3".into()
                 }
-                _ => "30\nfailed 1 345\n".to_string(),
+                _ => "30\nfailed 1 345\n".into(),
             })
         };
 
@@ -8836,7 +8872,7 @@ mod tests {
             changed.set((version, Instant::now()));
             let text = format!("30\nfailed 1 {version}");
             reads.borrow_mut().push(text.clone());
-            Some(text)
+            Some(text.into_bytes())
         };
 
         let settled = read_until_settled(read);
