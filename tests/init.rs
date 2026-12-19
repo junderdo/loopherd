@@ -9050,6 +9050,16 @@ fn grill_batch(fixture: &Fixture) -> toml::Table {
         .clone()
 }
 
+/// The herd file's comment lines, their `#` dropped and joined on single spaces.
+fn herd_comment_text(fixture: &Fixture) -> String {
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    herd.lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn grill_batch_prompt(fixture: &Fixture) -> String {
     fs::read_to_string(fixture.herds().join("widgets-grill-batch.md")).unwrap()
 }
@@ -9633,7 +9643,7 @@ fn the_local_grill_batch_prompt_posts_its_batch_as_a_commit_on_its_own_branch() 
             "\"{id}: batch posted in {path} on {branch}, waiting on your answer\"",
             "then set {path}'s `Status:` line to `needs-info grilling grill:batch`, commit, and push the branch as acme: `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper=",
             "opening no pull request (if it fails, report that instead). That lets the herd reap you",
-            "relays that answer checks out `origin/{branch}` detached in its own worktree, appends the answer under your batch in {path}, sets its `Status:` line back to `grilling grill:batch`, commits, pushes with `git push origin HEAD:{branch}`",
+            "relays that answer checks out `origin/{branch}` detached in its own worktree, appends the answer under your batch in {path}, sets its `Status:` line back to `grilling grill:batch`, commits, pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs",
             "The next feed fast-forwards {branch} to origin's",
             "`loopherd release --keep-branch {name}`",
         ],
@@ -9872,13 +9882,62 @@ fn with_grill_batch_a_local_herds_docs_and_lead_say_who_records_the_answer_and_r
                 "checks out `origin/<branch>` detached",
                 "appends the answer under the batch",
                 "back to `grilling grill:batch`",
-                "`git push origin HEAD:<branch>`",
+                "pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:<branch>` and switches back",
                 "`loopherd release --keep-branch <member>`",
                 "fast-forwards the kept branch to origin's",
             ],
         );
     }
     assert!(!lead.contains("drops needs-info"), "{lead}");
+    assert_has(
+        &herd_comment_text(&fixture),
+        &[
+            "pushes as acme with `GH_TOKEN=$(gh auth token --user acme) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:<branch>` and switches back, then runs `loopherd release --keep-branch <member>`",
+        ],
+    );
+}
+
+#[test]
+fn with_grill_batch_a_local_herd_without_github_relays_with_a_plain_push_and_switches_back() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.commit_local_issues_under_github_origin(LOCAL_ISSUES);
+    fixture.fail_gh();
+    let mut args = vec![
+        "init",
+        "--tracker",
+        "local",
+        "--no-github",
+        "--with",
+        "grill-batch",
+    ];
+    args.extend(Fixture::CHECKS);
+
+    assert_ok(&fixture.loopherd_with(&env, &args));
+
+    let tracker_doc = repo_file(&fixture, "docs/agents/issue-tracker.md");
+    let section = &tracker_doc[tracker_doc
+        .find("## Batch grills")
+        .expect("a ## Batch grills section")..];
+    let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (text, branch) in [
+        (one_line(section), "<branch>"),
+        (
+            one_line(&repo_file(&fixture, "docs/agents/loopherd.md")),
+            "<branch>",
+        ),
+        (one_line(&lead), "<branch>"),
+        (herd_comment_text(&fixture), "<branch>"),
+        (one_line(&grill_batch_prompt(&fixture)), "{branch}"),
+    ] {
+        assert_has(
+            &text,
+            &[&format!(
+                "pushes with `git push origin HEAD:{branch}` and switches back, then runs"
+            )],
+        );
+        assert!(!text.contains("gh auth token"), "{text}");
+    }
 }
 
 #[test]

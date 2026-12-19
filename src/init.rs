@@ -162,7 +162,7 @@ const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batc
    shepherd or lead who relays that answer checks out `origin/{branch}`
    detached in its own worktree, appends the answer under your batch in
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
-   pushes with `git push origin HEAD:{branch}`, then runs
+   @RELAY_PUSH@ and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
    {branch} to origin's and starts a fresh member on it.";
 const BATCH_TABLE_RELEASE: &str =
@@ -172,7 +172,7 @@ const LOCAL_BATCH_TABLE_RELEASE: &str =
     "# so feed reaps it. The shepherd or lead who relays the human's answer checks
 # out origin/<branch> detached in its own worktree, appends the answer under
 # the batch, sets that Status: line back to `grilling grill:batch`, commits,
-# pushes with `git push origin HEAD:<branch>`, then runs
+# @RELAY_PUSH@ and switches back, then runs
 # `loopherd release --keep-branch <member>`; feed fast-forwards the kept branch
 # to origin's and starts a fresh one to finish.";
 const OTHER_BATCH_POST: &str = "comment it on task {number}. (fill in)";
@@ -194,8 +194,8 @@ your question. Whoever relays that answer, you or the shepherd, does it in
 their own worktree, never the member's: checks out `origin/<branch>` detached
 (`git fetch origin <branch>`, then `git switch --detach origin/<branch>`),
 appends the answer under the batch in the issue file, sets that Status: line
-back to `grilling grill:batch`, commits, pushes with
-`git push origin HEAD:<branch>` and switches back, then runs
+back to `grilling grill:batch`, commits, @RELAY_PUSH@
+and switches back, then runs
 `loopherd release --keep-branch <member>`. Your next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
 decision.";
@@ -978,11 +978,21 @@ fn settle(
             repo.display()
         );
     }
+    let relay = relay_push(
+        github.as_ref().map(|github| {
+            (
+                github.account.as_str(),
+                gh_token(&github.account, merge_guard),
+            )
+        }),
+        "<branch>",
+    );
     let sections = sections(
         tracker.kind,
         wayfinding,
         grill_batch,
         &tracker.labels.needs_info,
+        &relay,
     );
     let tracker_docs = tracker
         .writes
@@ -1498,16 +1508,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         Some(_) => github_text,
         None => otherwise,
     };
-    // A credentials lead can't read the human's gh login, so its own GH_TOKEN wins; a
-    // human shell without one still runs as the account.
     let credentials = herd.merge_guard == Some(MergeGuard::Credentials);
-    let token = match credentials {
-        true => format!("GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {account})}}"),
-        false => format!("GH_TOKEN=$(gh auth token --user {account})"),
-    };
+    let token = gh_token(account, herd.merge_guard);
     let gh = format!("{token} gh");
-    // Checks and worker prompts are templates, which take {{ and }} for braces.
-    let member_token = token.replace('{', "{{").replace('}', "}}");
+    let member_token = template_text(&token);
     let switches = match herd.merge_guard {
         Some(MergeGuard::Credentials) => format!(
             "{}\nmerge_guard = \"credentials\"\n\n[worker]\n\
@@ -1669,7 +1673,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         false => fill(LOCAL_READY, &values),
     };
     let lead_grilling = match herd.grill_batch {
-        true => lead_grill_batch(tracker.kind, &needs_info),
+        true => lead_grill_batch(herd),
         false => LEAD_GRILLING.to_string(),
     };
     values.extend([
@@ -1968,7 +1972,7 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
                 "Not changed: the lead's prompt ([lead]'s prompt or prompt_file). \
                  Init writes this in place of {LEAD_GRILLING:?}:"
             ),
-            lead_grill_batch(herd.tracker.kind, needs_info),
+            lead_grill_batch(herd),
         ));
     }
     elsewhere.push((
@@ -1977,9 +1981,15 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
              Init writes this section in each:",
             tracker::TRACKER_DOC
         ),
-        sections(herd.tracker.kind, false, true, needs_info)
-            .trim()
-            .to_string(),
+        sections(
+            herd.tracker.kind,
+            false,
+            true,
+            needs_info,
+            &relay_push(push_account(herd), "<branch>"),
+        )
+        .trim()
+        .to_string(),
     ));
     if let Some(github) = &herd.github
         && herd.tracker.kind == tracker::Kind::GitHub
@@ -2005,13 +2015,64 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
     elsewhere
 }
 
+/// The prefix that runs a command as `account`. A credentials lead can't read the
+/// human's gh login, so its own GH_TOKEN wins; a human shell without one still runs
+/// as the account.
+fn gh_token(account: &str, merge_guard: Option<MergeGuard>) -> String {
+    match merge_guard {
+        Some(MergeGuard::Credentials) => {
+            format!("GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {account})}}")
+        }
+        _ => format!("GH_TOKEN=$(gh auth token --user {account})"),
+    }
+}
+
+/// `text` for a template (checks, worker and lead prompts), which takes `{{` and
+/// `}}` for braces.
+fn template_text(text: &str) -> String {
+    text.replace('{', "{{").replace('}', "}}")
+}
+
+/// The herd's GitHub account and the prefix that runs a command as it.
+fn push_account(herd: &Herd) -> Option<(&str, String)> {
+    let github = herd.github.as_ref()?;
+    Some((
+        github.account.as_str(),
+        gh_token(&github.account, herd.merge_guard),
+    ))
+}
+
+/// [`push_account`] for a template.
+fn template_account(herd: &Herd) -> Option<(&str, String)> {
+    push_account(herd).map(|(account, token)| (account, template_text(&token)))
+}
+
+/// How whoever relays a local batch grill's answer pushes it to `branch`: as the
+/// account, with its token prefix, when the herd is on GitHub.
+fn relay_push(as_account: Option<(&str, String)>, branch: &str) -> String {
+    match as_account {
+        Some((account, token)) => format!(
+            "pushes as {account} with `{token} git -c credential.helper= \
+             -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}`"
+        ),
+        None => format!("pushes with `git push origin HEAD:{branch}`"),
+    }
+}
+
 /// The lead prompt's word on batch grills, in place of [`LEAD_GRILLING`].
-fn lead_grill_batch(kind: tracker::Kind, needs_info: &str) -> String {
-    let text = match kind {
+fn lead_grill_batch(herd: &Herd) -> String {
+    let text = match herd.tracker.kind {
         tracker::Kind::Local => LOCAL_LEAD_GRILL_BATCH,
         tracker::Kind::GitHub | tracker::Kind::Other => LEAD_GRILL_BATCH,
     };
-    fill(text, &[("NEEDS_INFO", needs_info)])
+    let push = relay_push(template_account(herd), "<branch>");
+    fill(
+        text,
+        &[
+            ("NEEDS_INFO", &herd.tracker.labels.needs_info),
+            ("RELAY_PUSH", &push),
+        ],
+    )
 }
 
 fn prompt_name(paths: &Paths, herd: &str, prompt: HerdPrompt) -> String {
@@ -2186,8 +2247,17 @@ fn grill_batch(
             BATCH_TABLE_RELEASE,
         ),
     };
-    let [hold, release, table_release] =
-        [hold, release, table_release].map(|text| fill(text, values));
+    let release_push = relay_push(template_account(herd), "{branch}");
+    let table_push = relay_push(push_account(herd), "<branch>");
+    let hold = fill(hold, values);
+    let release = fill(
+        release,
+        &[values, &[("RELAY_PUSH", &release_push)]].concat(),
+    );
+    let table_release = fill(
+        table_release,
+        &[values, &[("RELAY_PUSH", &table_push)]].concat(),
+    );
     let (key, task_word, done, post, wait) = match herd.tracker.kind {
         tracker::Kind::GitHub => (
             "number",
@@ -2275,7 +2345,13 @@ fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> Stri
 
 /// The tracker doc's and `docs/agents/loopherd.md`'s word on the herd's routed
 /// templates: wayfinding tasks and batch grills, each only when the herd has it.
-fn sections(kind: tracker::Kind, wayfinding: bool, grill_batch: bool, needs_info: &str) -> String {
+fn sections(
+    kind: tracker::Kind,
+    wayfinding: bool,
+    grill_batch: bool,
+    needs_info: &str,
+    relay_push: &str,
+) -> String {
     let (wayfinding_section, batch_section) = match kind {
         tracker::Kind::GitHub => (GITHUB_WAYFINDING_SECTION, GITHUB_BATCH_SECTION),
         tracker::Kind::Local => (LOCAL_WAYFINDING_SECTION, LOCAL_BATCH_SECTION),
@@ -2286,7 +2362,10 @@ fn sections(kind: tracker::Kind, wayfinding: bool, grill_batch: bool, needs_info
         text.push_str(wayfinding_section);
     }
     if grill_batch {
-        text.push_str(&fill(batch_section, &[("NEEDS_INFO", needs_info)]));
+        text.push_str(&fill(
+            batch_section,
+            &[("NEEDS_INFO", needs_info), ("RELAY_PUSH", relay_push)],
+        ));
     }
     text
 }
@@ -2351,7 +2430,7 @@ lead's question. The shepherd or lead who relays that answer does it in its
 own worktree, never the member's: it checks out `origin/<branch>` detached,
 appends the answer under the batch in the issue file, sets that copy's
 `Status:` back to `grilling grill:batch` so the waiting check no longer passes,
-commits, pushes with `git push origin HEAD:<branch>`, then runs
+commits, @RELAY_PUSH@ and switches back, then runs
 `loopherd release --keep-branch <member>`. The next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
 decision and files its issues. A `grilling` issue without `grill:batch` waits for a live
