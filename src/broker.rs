@@ -3764,6 +3764,8 @@ impl HeldNotes {
     }
 
     fn hold(&self, id: &str, why: &str) {
+        // Keep this a plain delegation: the lock test drives hold_with, so a write
+        // inlined here would escape it.
         self.hold_with(id, why, write_replacing);
     }
 
