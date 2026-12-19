@@ -1761,6 +1761,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         Done {
             code: 0,
             message: "told lh-1; it's working".into(),
+            unreached: false,
         }
     );
     assert_eq!(
@@ -2466,9 +2467,60 @@ impl crate::broker::Sink for Printed {
     }
 }
 
-#[test]
-fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_an_unconnected_host()
- {
+/// The desktop, serving herd `alpha`, and a laptop joined to it, as a test
+/// drives them while both run.
+struct Pair<'a> {
+    desk: &'a crate::authority::EmbeddedAuthority,
+    desk_herdr: &'a crate::herdr::fake::FakeHerdr,
+    laptop_herdr: &'a crate::herdr::fake::FakeHerdr,
+    served: &'a dyn HerdLog,
+    /// Runs an operation on the desktop as its CLI does, with what it printed.
+    on_desk: &'a dyn Fn(&crate::broker::Op) -> (i32, Vec<String>),
+    /// pr-7's record in the laptop's own ledger.
+    on_laptop: &'a dyn Fn() -> Option<AgentRecord>,
+}
+
+impl Pair<'_> {
+    /// Adds pr-7 on the laptop from the desktop, once the laptop is connected,
+    /// and waits for the laptop to publish it; returns the add's answer.
+    fn add_on_laptop(&self, deadline: Instant) -> (i32, Vec<String>) {
+        let not_connected = |(code, lines): &(i32, Vec<String>)| {
+            *code == 2 && lines.iter().any(|l| l.ends_with("is not connected"))
+        };
+        let mut added = (self.on_desk)(&add_on("laptop"));
+        while not_connected(&added) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            added = (self.on_desk)(&add_on("laptop"));
+        }
+        while self.on_desk_record().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        added
+    }
+
+    /// pr-7's record in the desktop's ledger.
+    fn on_desk_record(&self) -> Option<AgentRecord> {
+        use crate::authority::Authority;
+        self.desk.ledger().entries().unwrap().remove("pr-7")
+    }
+}
+
+fn add_on(host: &str) -> crate::broker::Op {
+    crate::broker::Op::Add {
+        herd: "alpha".into(),
+        template: "pr".into(),
+        params: vec!["7".into()],
+        claude_args: vec![],
+        dry_run: false,
+        ready_timeout_secs: 5,
+        no_focus: false,
+        host: Some(host.into()),
+    }
+}
+
+/// Runs `drive` with the desktop serving herd `alpha`, defined as
+/// `definition`, and a laptop joined to it, both running.
+fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
     use std::sync::atomic::AtomicBool;
 
     use crate::addressed::Addressed;
@@ -2482,7 +2534,7 @@ fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds().create("alpha", ADDRESSED_HERD, &[]).unwrap();
+    desk.herds().create("alpha", definition, &[]).unwrap();
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -2555,17 +2607,6 @@ fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_
         let code = crate::broker::run(&mut ctx, None, op, &mut printed).unwrap();
         (code, printed.0)
     };
-    let add_on = |host: &str| Op::Add {
-        herd: "alpha".into(),
-        template: "pr".into(),
-        params: vec!["7".into()],
-        claude_args: vec![],
-        dry_run: false,
-        ready_timeout_secs: 5,
-        no_focus: false,
-        host: Some(host.into()),
-    };
-
     let laptop_dir = TempDir::new().unwrap();
     let (state, config) = (
         laptop_dir.path().join("state"),
@@ -2613,66 +2654,102 @@ fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_
 
     let (desk_stop, laptop_stopped) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
     let laptop_stop = &laptop_stopped;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (added, on_desk_after_add, retired, unconnected) = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let stopping = desk_stop.clone();
         scope.spawn(move || desktop.run(stopping));
         let _stop_desk = StopOnDrop(&desk_stop);
         scope.spawn(move || laptop.run(laptop_stop));
         let _stop_laptop = StopOnDrop(laptop_stop);
+        drive(&Pair {
+            desk: &desk,
+            desk_herdr: &desk_herdr,
+            laptop_herdr: &laptop_herdr,
+            served: &*served,
+            on_desk: &on_desk,
+            on_laptop: &on_laptop,
+        });
+    });
+}
 
-        let not_connected = |(code, lines): &(i32, Vec<String>)| {
-            *code == 2 && lines.iter().any(|l| l.ends_with("is not connected"))
-        };
-        let mut added = on_desk(&add_on("laptop"));
-        while not_connected(&added) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            added = on_desk(&add_on("laptop"));
-        }
-        let published = || desk.ledger().entries().unwrap().remove("pr-7");
-        while published().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let on_desk_after_add = published();
+#[test]
+fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_an_unconnected_host()
+ {
+    use crate::broker::Op;
+
+    desk_and_laptop(ADDRESSED_HERD, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        let on_desk_after_add = pair.on_desk_record();
         let retire = Op::Retire {
             name: "pr-7".into(),
             close: false,
             force: true,
             tab: None,
         };
-        let retired = on_desk(&retire);
-        (added, on_desk_after_add, retired, on_desk(&add_on("C")))
-    });
+        let retired = (pair.on_desk)(&retire);
+        let unconnected = (pair.on_desk)(&add_on("C"));
 
-    assert_eq!(added.0, 0, "{added:?}");
-    let member = on_laptop().expect("pr-7 is on the laptop");
-    assert_eq!(member.host.as_deref(), Some("laptop"));
-    assert!(
-        crate::herdr::Herdr::agents(&laptop_herdr)
+        assert_eq!(added.0, 0, "{added:?}");
+        let member = (pair.on_laptop)().expect("pr-7 is on the laptop");
+        assert_eq!(member.host.as_deref(), Some("laptop"));
+        assert!(
+            crate::herdr::Herdr::agents(pair.laptop_herdr)
+                .unwrap()
+                .iter()
+                .any(|a| a.name.as_deref() == Some("pr-7"))
+        );
+        assert_eq!(pair.desk_herdr.mutations(), 0);
+        let recorded = on_desk_after_add.expect("the laptop published pr-7 to the desk");
+        assert_eq!(recorded.host.as_deref(), Some("laptop"));
+        assert_eq!(retired.0, 0, "{retired:?}");
+        assert!(member_retired((pair.on_laptop)()), "{retired:?}");
+        assert_eq!(
+            unconnected,
+            (2, vec!["refused: host C is not connected".to_string()])
+        );
+        let requests: Vec<String> = pair
+            .served
+            .read_after("alpha", 0)
             .unwrap()
-            .iter()
-            .any(|a| a.name.as_deref() == Some("pr-7"))
-    );
-    assert_eq!(desk_herdr.mutations(), 0);
-    let recorded = on_desk_after_add.expect("the laptop published pr-7 to the desk");
-    assert_eq!(recorded.host.as_deref(), Some("laptop"));
-    assert_eq!(retired.0, 0, "{retired:?}");
-    assert!(member_retired(on_laptop()), "{retired:?}");
-    assert_eq!(
-        unconnected,
-        (2, vec!["refused: host C is not connected".to_string()])
-    );
-    let requests: Vec<String> = served
-        .read_after("alpha", 0)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.body["kind"] == "request" && e.body["host"] == "laptop")
-        .map(|e| e.write_id)
-        .collect();
-    assert!(
-        !requests.is_empty() && requests.iter().all(|id| id.starts_with("desk-")),
-        "{requests:?}"
-    );
+            .into_iter()
+            .filter(|e| e.body["kind"] == "request" && e.body["host"] == "laptop")
+            .map(|e| e.write_id)
+            .collect();
+        assert!(
+            !requests.is_empty() && requests.iter().all(|id| id.starts_with("desk-")),
+            "{requests:?}"
+        );
+    });
+}
+
+#[test]
+fn feed_on_the_desktop_reaps_a_merged_member_on_the_laptop_there() {
+    let repo = TempDir::new().unwrap();
+    let definition = ADDRESSED_HERD.replace("\"/src/app\"", &format!("{:?}", repo.path()))
+        + "done = \"true\"\nmerged = \"true\"\n\
+           [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n";
+
+    desk_and_laptop(&definition, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        assert_eq!(added.0, 0, "{added:?}");
+        let feed = crate::broker::Op::Feed {
+            herd: "alpha".into(),
+            dry_run: false,
+            ready_timeout_secs: 5,
+        };
+        let (code, lines) = (pair.on_desk)(&feed);
+        while !member_retired(pair.on_desk_record()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(code, 0, "{lines:?}");
+        assert!(lines[0].starts_with("retired pr-7"), "{lines:?}");
+        let member = (pair.on_laptop)().expect("pr-7 is on the laptop");
+        assert_eq!(member.outcome, Some(crate::ledger::Outcome::Merged));
+        assert!(member_retired(pair.on_desk_record()));
+        assert_eq!(pair.desk_herdr.mutations(), 0);
+    });
 }
 
 fn member_retired(record: Option<AgentRecord>) -> bool {

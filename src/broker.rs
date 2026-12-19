@@ -167,6 +167,8 @@ pub struct Ctx<'a> {
 pub trait Elsewhere {
     /// This machine's host label.
     fn label(&self) -> &str;
+    /// Whether this machine serves the authority, rather than reaching a remote one.
+    fn serves(&self) -> bool;
     /// Whether this machine is joined to its authority, where `retire`,
     /// `release` and `restart` steer its own members alone.
     fn joined(&self) -> bool {
@@ -863,7 +865,7 @@ fn own_record(
 /// The longest ready timeout a lead may ask for.
 pub(crate) const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
 /// How long another machine has to answer a request sent for one of its members.
-const ELSEWHERE_WAIT: Duration = Duration::from_secs(600);
+pub(crate) const ELSEWHERE_WAIT: Duration = Duration::from_secs(600);
 
 /// Long enough for `scripts/install` to build a release binary.
 const AFTER_MERGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -899,6 +901,8 @@ fn feed_request<'a>(
         sandbox: crate::sandbox::probe,
         lfs: ctx.lfs,
         requester: caller.requester.clone(),
+        // Only an authority this machine serves takes its ledger writes for another host's member.
+        elsewhere: ctx.elsewhere.filter(|e| e.serves()),
     })
 }
 
@@ -917,6 +921,7 @@ fn feed(
         let mut fed =
             crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
         drop(lock);
+        crate::feed::send_elsewhere(&req, &mut fed);
         for line in &fed.lines {
             sink.out(line);
         }
@@ -4800,6 +4805,7 @@ mod tests {
                 done: requests::Done {
                     code,
                     message: message.into(),
+                    unreached: false,
                 },
                 sent: Mutex::default(),
                 waits: Mutex::default(),
@@ -4819,6 +4825,10 @@ mod tests {
     impl Elsewhere for Sends {
         fn label(&self) -> &str {
             "desk"
+        }
+
+        fn serves(&self) -> bool {
+            true
         }
 
         fn joined(&self) -> bool {

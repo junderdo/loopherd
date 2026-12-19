@@ -294,6 +294,8 @@ stores and credentials, and appends a `request.done` answering it.
 | `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
 | `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
 | `restart` | `member`; `force`, a boolean | `loopherd restart <member>`, with `--force` as given |
+| `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
+| `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
 | `member_removed` | `member` | removes `member`'s ledger record |
 | `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
@@ -303,8 +305,12 @@ stores and credentials, and appends a `request.done` answering it.
 | `handoff_set_aside` | `member` | appends `handoff.set_aside` |
 | `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
 
-`add`, `retire`, `release` and `restart` are **member verbs** (D367), an
-owner's alone, which a member's host runs as its own CLI would.
+`add`, `retire`, `release`, `restart`, `note` and `reap` are **member
+verbs** (D367), an owner's alone, which a member's host runs as its own CLI
+would. Feed on the herd's host sends `note` and `reap` for a member on
+another host: the note feed would append to its mailbox, and its retire
+once its `done` check passes. A `reap` answers its retire's lines, joined
+by `; `, and again for a member already retired answers `code` 0.
 
 The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
@@ -330,9 +336,10 @@ line per line. Its write ID is `authority:done-<seq>`, or
   without a `request.done`, in `seq` order, one at a time; on a restart it
   reads the log again and runs only the requests still unanswered.
 - **Refused.** A `verb` not in the table, a request missing a field, a
-  `tell`, `retire`, `release` or `restart` naming no member of the herd,
+  `tell` or member verb naming no member of the herd, a `reap` whose
+  `outcome` is neither `merged` nor `closed`,
   a `tell` to an attended member from an operator who didn't start it,
-  or an `add`, `retire`, `release` or `restart` not stamped an owner's
+  or a member verb not stamped an owner's
   is answered with `code` 2 and a `message` starting `refused:`, and
   nothing runs.
 - **Host verbs, refused.** Each is refused the same way when it has no
@@ -374,8 +381,8 @@ line per line. Its write ID is `authority:done-<seq>`, or
   under its own write ID, `authority:done-<seq>` from `serve` and
   `<device>-done-<seq>` from a joined machine, and the answer's `actor` has
   that machine's label as `device`: the authority stamps a device's, and
-  `serve` writes its own. A joined machine runs `tell`, `add`, `retire`,
-  `release` and `restart` of the verbs addressed to it, refusing the rest
+  `serve` writes its own. A joined machine runs `tell` and the member
+  verbs of the verbs addressed to it, refusing the rest
   with code 2; the herd's host runs every verb. A request naming a member whose record has another `host`
   is refused `<member> runs on <host>, not <label>`.
 - **Addressed, refused at once.** An authority takes a `request` with a
@@ -404,7 +411,11 @@ line per line. Its write ID is `authority:done-<seq>`, or
   `restart` on a member whose record names another host, and `add --host
   <label>` for another machine, are sent as requests addressed to that
   host. The serving machine sends through its own device, and fails when
-  `serve` isn't running; a joined machine sends through its pairing.
+  `serve` isn't running; a joined machine sends through its pairing. Feed
+  sends `note` and `reap` only from the serving machine; a feed from a
+  request, or on a machine hosting its herds on a remote authority, leaves
+  members on other hosts, printing `left <member>: it runs on <host>, which
+  this feed doesn't reach`.
 
 ### Cursors
 
