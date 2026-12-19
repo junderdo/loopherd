@@ -94,6 +94,26 @@ pub enum Request {
         member: String,
         state: String,
     },
+    Add {
+        template: String,
+        params: Vec<String>,
+        dry_run: bool,
+        ready_timeout: u64,
+    },
+    Retire {
+        member: String,
+        close: bool,
+        force: bool,
+    },
+    Release {
+        member: String,
+        keep_branch: bool,
+        drop_branch: bool,
+    },
+    Restart {
+        member: String,
+        force: bool,
+    },
 }
 
 /// The verbs a member's host sends to write that member's stores here.
@@ -122,6 +142,10 @@ impl Request {
             Request::MarkRemoved { .. } => "mark_removed",
             Request::HandoffWritten { .. } => "handoff_written",
             Request::PaneState { .. } => "pane_state",
+            Request::Add { .. } => "add",
+            Request::Retire { .. } => "retire",
+            Request::Release { .. } => "release",
+            Request::Restart { .. } => "restart",
         }
     }
 
@@ -139,7 +163,11 @@ impl Request {
             | Request::Feed { .. }
             | Request::Pause { .. }
             | Request::Resume
-            | Request::MarkRead => None,
+            | Request::MarkRead
+            | Request::Add { .. }
+            | Request::Retire { .. }
+            | Request::Release { .. }
+            | Request::Restart { .. } => None,
         }
     }
 
@@ -172,6 +200,39 @@ impl Request {
             Request::MarkRemoved { mark, .. } => body["mark"] = json!(mark),
             Request::HandoffWritten { written_at, .. } => body["written_at"] = json!(written_at),
             Request::PaneState { state, .. } => body["state"] = json!(state),
+            Request::Add {
+                template,
+                params,
+                dry_run,
+                ready_timeout,
+            } => {
+                body["template"] = json!(template);
+                body["params"] = json!(params);
+                body["dry_run"] = json!(dry_run);
+                body["ready_timeout"] = json!(ready_timeout);
+            }
+            Request::Retire {
+                member,
+                close,
+                force,
+            } => {
+                body["member"] = json!(member);
+                body["close"] = json!(close);
+                body["force"] = json!(force);
+            }
+            Request::Release {
+                member,
+                keep_branch,
+                drop_branch,
+            } => {
+                body["member"] = json!(member);
+                body["keep_branch"] = json!(keep_branch);
+                body["drop_branch"] = json!(drop_branch);
+            }
+            Request::Restart { member, force } => {
+                body["member"] = json!(member);
+                body["force"] = json!(force);
+            }
         }
         if let Some(member) = self.host_member() {
             body["member"] = json!(member);
@@ -191,6 +252,7 @@ impl Request {
             serde_json::from_value(body[key].clone())
                 .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
         }
+        let flag = |key: &str| body[key].as_bool().unwrap_or(false);
         match body["verb"].as_str() {
             Some("tell") => Ok(Request::Tell {
                 member: text("member")?,
@@ -237,9 +299,33 @@ impl Request {
                 member: text("member")?,
                 state: text("state")?,
             }),
+            Some("add") => Ok(Request::Add {
+                template: text("template")?,
+                params: match body["params"].is_null() {
+                    true => vec![],
+                    false => parsed(body, "params")?,
+                },
+                dry_run: flag("dry_run"),
+                ready_timeout: body["ready_timeout"].as_u64().unwrap_or(60),
+            }),
+            Some("retire") => Ok(Request::Retire {
+                member: text("member")?,
+                close: flag("close"),
+                force: flag("force"),
+            }),
+            Some("release") => Ok(Request::Release {
+                member: text("member")?,
+                keep_branch: flag("keep_branch"),
+                drop_branch: flag("drop_branch"),
+            }),
+            Some("restart") => Ok(Request::Restart {
+                member: text("member")?,
+                force: flag("force"),
+            }),
             _ => Err(format!(
-                "refused: the host runs only tell, feed, pause, resume, mark_read and the host verbs \
-                 {}, not {}",
+                "refused: the host runs only tell, feed, pause, resume, mark_read, the member verbs \
+                 {} and the host verbs {}, not {}",
+                MEMBER_VERBS.join(", "),
                 HOST_VERBS.join(", "),
                 body["verb"]
             )),
@@ -316,11 +402,14 @@ fn publisher(write_id: &str) -> Option<&str> {
         .or_else(|| numbered.strip_suffix("sync-"))
 }
 
+/// The verbs that start or end a member, an owner's alone (D366).
+const MEMBER_VERBS: [&str; 4] = ["add", "retire", "release", "restart"];
+
+/// The verbs a joined machine runs when addressed; the rest are the herd's host's.
+const MEMBER_HOST_VERBS: [&str; 5] = ["tell", "add", "retire", "release", "restart"];
+
 /// Finds the requests with no `request.done` yet of each herd defined here
 /// or no other writer publishes, and runs each once, in `seq` order.
-/// The verbs a joined machine runs when addressed; the rest are the herd's host's.
-const MEMBER_HOST_VERBS: [&str; 1] = ["tell"];
-
 pub struct Requests {
     writer: Writer,
     /// Runs the requests addressed to no host too, as the herd's host does; a joined machine runs only its own.
@@ -848,6 +937,10 @@ impl Desk<'_> {
                 );
                 Ok(0)
             }
+            member_verb @ (Request::Add { .. }
+            | Request::Retire { .. }
+            | Request::Release { .. }
+            | Request::Restart { .. }) => self.member_verb(herd, member_verb, &actor, &mut kept),
             host_verb => self
                 .host_verb(herd, host_verb, &actor, &mut kept)
                 .map(|(code, event)| {
@@ -999,6 +1092,101 @@ impl Desk<'_> {
         None
     }
 
+    /// Runs `request`, which starts or ends a member, for an owner alone.
+    fn member_verb(
+        &self,
+        herd: &str,
+        request: Request,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<i32> {
+        if actor.role != Role::Owner {
+            kept.0
+                .push(format!("refused: only an owner may {}", request.verb()));
+            return Ok(REFUSED);
+        }
+        let member = match &request {
+            Request::Retire { member, .. }
+            | Request::Release { member, .. }
+            | Request::Restart { member, .. } => Some(member),
+            _ => None,
+        };
+        if let Some(member) = member
+            && self.hosted_here(herd, member, kept)?.is_none()
+        {
+            return Ok(REFUSED);
+        }
+        let op = match request {
+            Request::Add {
+                template,
+                params,
+                dry_run,
+                ready_timeout,
+            } => broker::Op::Add {
+                herd: herd.into(),
+                template,
+                params,
+                claude_args: vec![],
+                dry_run,
+                ready_timeout_secs: ready_timeout,
+                // A request comes from another machine, so the human here is left where they are.
+                no_focus: true,
+            },
+            Request::Retire {
+                member,
+                close,
+                force,
+            } => broker::Op::Retire {
+                name: member,
+                close,
+                force,
+                tab: None,
+            },
+            Request::Release {
+                member,
+                keep_branch,
+                drop_branch,
+            } => broker::Op::Release {
+                name: member,
+                keep_branch,
+                drop_branch,
+            },
+            Request::Restart { member, force } => broker::Op::Restart {
+                name: member,
+                force,
+            },
+            other => bail!("{} isn't a member verb", other.verb()),
+        };
+        self.op(&op, Some(actor.requester.clone()), kept)
+    }
+
+    /// `member`'s record when it is of `herd` and runs on this machine; else
+    /// `None`, with the refusal kept.
+    fn hosted_here(
+        &self,
+        herd: &str,
+        member: &str,
+        kept: &mut Kept,
+    ) -> Result<Option<AgentRecord>> {
+        let entries = self.authority.ledger().entries()?;
+        let Some(record) = entries
+            .get(member)
+            .filter(|record| record.herd.as_deref() == Some(herd))
+        else {
+            kept.0
+                .push(format!("refused: {member} isn't a member of herd {herd}"));
+            return Ok(None);
+        };
+        let here = self.authority.ledger().host();
+        if let Some(elsewhere) = record.hosted_elsewhere(here) {
+            let here = here.unwrap_or("this machine");
+            kept.0
+                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
+            return Ok(None);
+        }
+        Ok(Some(record.clone()))
+    }
+
     fn tell(
         &self,
         herd: &str,
@@ -1007,25 +1195,12 @@ impl Desk<'_> {
         actor: &Actor,
         kept: &mut Kept,
     ) -> Result<i32> {
-        let entries = self.authority.ledger().entries()?;
-        let Some(record) = entries
-            .get(member)
-            .filter(|record| record.herd.as_deref() == Some(herd))
-        else {
-            kept.0
-                .push(format!("refused: {member} isn't a member of herd {herd}"));
+        let Some(record) = self.hosted_here(herd, member, kept)? else {
             return Ok(REFUSED);
         };
-        let here = self.authority.ledger().host();
-        if let Some(elsewhere) = record.hosted_elsewhere(here) {
-            let here = here.unwrap_or("this machine");
-            kept.0
-                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
-            return Ok(REFUSED);
-        }
         let people = self.people()?;
-        if record.attended.is_some() && !actor.may_steer(record, &people) {
-            let starter = starter_name(record, self.paths.config_dir());
+        if record.attended.is_some() && !actor.may_steer(&record, &people) {
+            let starter = starter_name(&record, self.paths.config_dir());
             kept.0.push(format!(
                 "refused: {member} is attended by {starter}; only {starter} or an owner may tell it"
             ));
@@ -1452,7 +1627,7 @@ mod tests {
         host.send(
             "alpha",
             "laptop-1",
-            json!({"kind": "request", "verb": "retire", "member": "lh-1"}),
+            json!({"kind": "request", "verb": "revive", "member": "lh-1"}),
         );
         host.pass(&mut Requests::new(Writer::Authority, None));
         let (code, message) = done_of(&host, "alpha");
@@ -2043,6 +2218,127 @@ mod tests {
                 .is_none()
         );
         assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    /// A request addressed to `laptop`, from an owner's device in `role`.
+    fn to_laptop_as(role: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": "p-olive", "device": "phone", "role": role});
+        request["host"] = json!("laptop");
+        request
+    }
+
+    fn joined_as_laptop(host: &Host) -> Requests {
+        std::fs::write(host.state().join("config.toml"), "host = \"laptop\"\n").unwrap();
+        Requests::addressed(Writer::Device("laptop".into()), None)
+    }
+
+    fn codes(host: &Host, herd: &str) -> Vec<(i64, String)> {
+        let dones = host.dones(herd);
+        let code = |d: &Value| d["code"].as_i64().unwrap();
+        let message = |d: &Value| d["message"].as_str().unwrap().to_string();
+        dones.iter().map(|(_, d)| (code(d), message(d))).collect()
+    }
+
+    #[test]
+    fn a_joined_host_adds_restarts_retires_and_releases_its_own_member_when_addressed() {
+        let host = Host::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n",
+            repo.path().to_str().unwrap()
+        );
+        host.desk()
+            .authority
+            .herds()
+            .create("gamma", &definition, &[])
+            .unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let mut pass = |id: &str, request: Value| {
+            host.send("gamma", id, to_laptop_as("owner", request));
+            let failed = requests.pass(&*host.log, &remote_desk(&host));
+            assert!(failed.is_empty(), "{failed:?}");
+        };
+        let entry = || {
+            host.desk()
+                .authority
+                .ledger()
+                .entries()
+                .unwrap()
+                .remove("pr-7")
+        };
+
+        pass(
+            "phone-1",
+            json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": 5}),
+        );
+        assert!(
+            entry().is_some_and(|r| !r.retired),
+            "{:?}",
+            codes(&host, "gamma")
+        );
+        pass(
+            "phone-restart",
+            json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": true}),
+        );
+        pass(
+            "phone-2",
+            json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": true}),
+        );
+        assert!(
+            entry().is_some_and(|r| r.retired),
+            "{:?}",
+            codes(&host, "gamma")
+        );
+        pass(
+            "phone-3",
+            json!({"kind": "request", "verb": "release", "member": "pr-7"}),
+        );
+
+        let released = entry().and_then(|r| r.outcome);
+        assert_eq!(released, Some(crate::ledger::Outcome::Released));
+        let answers = codes(&host, "gamma");
+        let answered: Vec<i64> = answers.iter().map(|(c, _)| *c).collect();
+        assert_eq!(answered, [0, 1, 0, 0], "{answers:?}");
+        // The restart ran here, as `loopherd restart` would, as far as the handoff it needs.
+        assert!(
+            answers[1].1.starts_with("pr-7 has no handoff"),
+            "{answers:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_verb_from_an_operator_or_for_a_member_hosted_elsewhere_is_refused() {
+        let host = Host::new();
+        let mut desktops = member("lh-2", "alpha");
+        desktops.host = Some("desktop".into());
+        host.desk().authority.ledger_mut().record(desktops).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let retire = |member: &str| json!({"kind": "request", "verb": "retire", "member": member, "force": true});
+        host.send("alpha", "phone-1", to_laptop_as("operator", retire("lh-1")));
+        host.send("alpha", "phone-2", to_laptop_as("owner", retire("lh-2")));
+        host.send(
+            "alpha",
+            "phone-3",
+            to_laptop_as(
+                "operator",
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"]}),
+            ),
+        );
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        assert_eq!(
+            codes(&host, "alpha"),
+            [
+                (2, "refused: only an owner may retire".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (2, "refused: only an owner may add".into()),
+            ]
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert!(!entries["lh-1"].retired && !entries["lh-2"].retired);
+        assert!(!entries.contains_key("pr-7"));
+        assert_eq!(host.herdr.mutations(), 0);
     }
 
     #[test]
@@ -2681,6 +2977,26 @@ mod tests {
                 member: "lt-1".into(),
                 state: "idle".into(),
             },
+            Request::Add {
+                template: "pr".into(),
+                params: vec!["7".into()],
+                dry_run: false,
+                ready_timeout: 60,
+            },
+            Request::Retire {
+                member: "pr-7".into(),
+                close: true,
+                force: false,
+            },
+            Request::Release {
+                member: "pr-7".into(),
+                keep_branch: false,
+                drop_branch: true,
+            },
+            Request::Restart {
+                member: "pr-7".into(),
+                force: false,
+            },
         ]
         .map(|request| {
             assert_eq!(Request::parse(&request.body()), Ok(request.clone()));
@@ -2698,6 +3014,10 @@ mod tests {
                 json!({"kind": "request", "verb": "mark_removed", "member": "lt-1", "mark": "pr"}),
                 json!({"kind": "request", "verb": "handoff_written", "member": "lt-1", "written_at": "2026-12-17T10:00:00Z"}),
                 json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 60}),
+                json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
+                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
             ]
         );
     }
