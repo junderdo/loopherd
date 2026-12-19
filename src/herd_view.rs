@@ -401,7 +401,11 @@ pub(crate) fn member(
         name: record.name.clone(),
         status: live.map_or(AgentStatus::Unknown, |a| a.status),
         gone: !record.retired && agents.is_some() && live.is_none(),
-        branch: branch(record),
+        // Its worktree path is another machine's, so git can't be asked of it here.
+        branch: match host {
+            Some(_) => record.branch.clone(),
+            None => branch(record),
+        },
         worktree: record.worktree.as_ref().map(|dir| {
             dir.file_name()
                 .map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into())
@@ -696,6 +700,29 @@ mod tests {
         looked_up.borrow_mut().clear();
         view(&entries, Some(&[]), None, ALL, counting);
         assert_eq!(*looked_up.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_shows_its_recorded_branch_without_a_lookup() {
+        let away = AgentRecord {
+            host: Some("laptop".into()),
+            branch: Some("feat/x".into()),
+            ..entry("away", Some("prs"))
+        };
+        let entries = ledger(vec![away, entry("home", Some("prs"))]);
+        let looked_up = std::cell::RefCell::new(vec![]);
+        let counting = |r: &AgentRecord| {
+            looked_up.borrow_mut().push(r.name.clone());
+            Some("main".to_string())
+        };
+
+        let view = view(&entries, Some(&[]), None, Options::default(), counting);
+
+        assert_eq!(*looked_up.borrow(), ["home"]);
+        let branches: Vec<_> = (view.herds[0].members.iter())
+            .map(|m| (m.name.as_str(), m.branch.as_deref()))
+            .collect();
+        assert_eq!(branches, [("away", Some("feat/x")), ("home", Some("main"))]);
     }
 
     #[test]
