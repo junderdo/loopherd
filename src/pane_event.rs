@@ -342,7 +342,7 @@ pub fn note_block_reason(
 /// Whether `name`'s marked block has a `blocked` entry with no reason, made
 /// under [`DIALOG_GRACE`] before `now`.
 fn just_recorded_bare(mailboxes: &dyn Mailboxes, name: &str, now: SystemTime) -> bool {
-    if !block_recorded(mailboxes, name) {
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) {
         return false;
     }
     let Ok((entries, _)) = mailboxes.history(name) else {
@@ -358,11 +358,6 @@ fn just_recorded_bare(mailboxes: &dyn Mailboxes, name: &str, now: SystemTime) ->
 fn fresh(entry: &Entry, now: SystemTime) -> bool {
     humantime::parse_rfc3339(&entry.at)
         .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < DIALOG_GRACE)
-}
-
-/// Whether `name`'s current block already has its `blocked` entry.
-pub fn block_recorded(mailboxes: &dyn Mailboxes, name: &str) -> bool {
-    mailboxes.marks().exists(name, BLOCK_RECORDED)
 }
 
 /// Whether `name` has a readable reason noted and not yet taken, however
@@ -391,7 +386,7 @@ pub fn block_reason<'a>(
     entries: &'a [Entry],
 ) -> Option<&'a str> {
     // A note beside the mark is a request made after the marked block.
-    if !block_recorded(mailboxes, name) || block_noted(mailboxes, name) {
+    if !mailboxes.marks().exists(name, BLOCK_RECORDED) || block_noted(mailboxes, name) {
         return None;
     }
     entries.iter().rev().find_map(|e| match &e.body {
