@@ -2778,25 +2778,51 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// a broker already serves `lead`, and waits until it serves. Fails, naming
 /// the holder, when the lock stays held with nothing recorded in it.
 pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
-    let exe = runnable_exe().with_context(|| {
+    start_from(
+        paths,
+        lead,
+        std::env::current_exe(),
+        &|path| path.exists(),
+        &mut |exe| spawn(paths, lead, exe).map(|_| ()),
+    )
+}
+
+fn start_from(
+    paths: &Paths,
+    lead: &str,
+    current_exe: std::io::Result<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+    spawn: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<bool> {
+    let exe = runnable_from(current_exe, exists).with_context(|| {
         format!("{lead}'s broker can't start; run loopherd revive --name {lead} to try again")
     })?;
     start_with(paths, lead, &process::ProcFs, START_TIMEOUT, &mut || {
-        spawn(paths, lead, &exe).map(|_| ())
+        spawn(&exe)
     })
 }
 
-/// This binary, or `loopherd` on PATH once a reinstall has moved a new one over it.
+/// This binary, or once a reinstall has moved a new one over it, the file now at its
+/// path, or `loopherd` on PATH when that is gone too.
 pub fn runnable_exe() -> Result<PathBuf> {
+    runnable_from(std::env::current_exe(), &|path| path.exists())
+}
+
+fn runnable_from(
+    current_exe: std::io::Result<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf> {
     Ok(runnable(
-        std::env::current_exe().context("find the loopherd binary")?,
+        current_exe.context("find the loopherd binary")?,
+        exists,
     ))
 }
 
-fn runnable(exe: PathBuf) -> PathBuf {
-    match exe.to_string_lossy().ends_with(DELETED) {
-        true => PathBuf::from("loopherd"),
-        false => exe,
+fn runnable(exe: PathBuf, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    match exe.to_string_lossy().strip_suffix(DELETED) {
+        Some(path) if exists(Path::new(path)) => path.into(),
+        Some(_) => PathBuf::from("loopherd"),
+        None => exe,
     }
 }
 
@@ -4231,11 +4257,36 @@ mod tests {
 
     #[test]
     fn a_binary_a_reinstall_replaced_runs_as_loopherd_on_path() {
-        let gone = PathBuf::from("/home/u/.local/bin/loopherd (deleted)");
+        let replaced = PathBuf::from("/home/u/.local/bin/loopherd (deleted)");
         let here = PathBuf::from("/home/u/.local/bin/loopherd");
+        let installed = |path: &Path| path == Path::new("/home/u/.local/bin/loopherd");
+        let nothing = |_: &Path| false;
 
-        assert_eq!(runnable(gone), PathBuf::from("loopherd"));
-        assert_eq!(runnable(here.clone()), here);
+        assert_eq!(runnable(replaced.clone(), &installed), here);
+        assert_eq!(runnable(replaced, &nothing), PathBuf::from("loopherd"));
+        assert_eq!(runnable(here.clone(), &nothing), here);
+    }
+
+    #[test]
+    fn a_start_from_a_replaced_binary_spawns_the_reinstalled_file() {
+        let world = World::new();
+        let replaced = PathBuf::from("/repo/target/release/loopherd (deleted)");
+        let installed = |path: &Path| path == Path::new("/repo/target/release/loopherd");
+        let mut spawned = Vec::new();
+
+        let started = start_from(
+            &world.paths,
+            "lead-h",
+            Ok(replaced),
+            &installed,
+            &mut |exe| {
+                spawned.push(exe.to_path_buf());
+                Ok(())
+            },
+        );
+
+        assert!(started.unwrap());
+        assert_eq!(spawned, [PathBuf::from("/repo/target/release/loopherd")]);
     }
 
     #[test]
