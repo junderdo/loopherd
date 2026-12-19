@@ -3091,9 +3091,12 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let authority = authority?;
     let ledger = authority.ledger();
     let state = authority.local_paths().state;
-    let name = match own_broker(&authority) {
-        Some(broker) => broker.lead().to_string(),
-        None => {
+    // A shepherd's pane may carry a dead member's old id after a herdr restart, so its record goes first.
+    let shepherd = || own_shepherd(&authority, own_pane().as_deref()).map(|(s, _)| s);
+    let name = match (own_broker(&authority), shepherd()) {
+        (Some(broker), _) => broker.lead().to_string(),
+        (None, Some(shepherd)) => return write_shepherds_handoff(state, &shepherd, &text),
+        (None, None) => {
             let own_pane = own_pane();
             let own_socket = socket_from_env();
             let who = Reporter {
@@ -3104,19 +3107,20 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             };
             match report::reporter(ledger, &who) {
                 Ok(member) => member,
-                Err(e) => {
-                    let Some(shepherd) = pane_shepherd(&authority) else {
-                        return Err(e);
-                    };
-                    let name = shepherd.shepherd().name();
-                    let written = handoff::write_shepherds(state, name, &text)?;
-                    println!("wrote {}", written.display());
-                    return Ok(0);
-                }
+                Err(e) => match pane_shepherd(&authority) {
+                    Some(shepherd) => return write_shepherds_handoff(state, &shepherd, &text),
+                    None => return Err(e),
+                },
             }
         }
     };
     let written = handoff::write(state, &name, &text)?;
+    println!("wrote {}", written.display());
+    Ok(0)
+}
+
+fn write_shepherds_handoff(state: &Path, shepherd: &EmbeddedAuthority, text: &str) -> Result<i32> {
+    let written = handoff::write_shepherds(state, shepherd.shepherd().name(), text)?;
     println!("wrote {}", written.display());
     Ok(0)
 }
@@ -3327,7 +3331,10 @@ fn run_watch(
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
     notify_waiting(&wake.waiting, &config, mailboxes);
-    let shepherd = pane_shepherd(authority).unwrap_or_else(|| authority.clone());
+    let shepherd = match wake.asks_shepherd_handoff() {
+        true => pane_shepherd(authority).unwrap_or_else(|| authority.clone()),
+        false => authority.clone(),
+    };
     wake.mark_read(shepherd.shepherd(), &mut |warning| {
         eprintln!("loopherd watch: warning: {warning}")
     })?;
@@ -3613,9 +3620,14 @@ fn shepherd_resume(
         return Ok(None);
     };
     for named in shepherd.named() {
-        let resume = named.session_started(&place, input, &live_session)?;
-        if resume.is_some() {
-            return Ok(resume);
+        match named.session_started(&place, input, &live_session) {
+            Ok(None) => {}
+            Ok(resume) => return Ok(resume),
+            // Another shepherd's broken record mustn't keep this one from resuming.
+            Err(e) => eprintln!(
+                "loopherd session-hook: warning: {}'s resume: {e:#}",
+                named.name()
+            ),
         }
     }
     shepherd.session_started(&place, input, &live_session)

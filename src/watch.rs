@@ -195,6 +195,11 @@ pub struct Wake {
 }
 
 impl Wake {
+    /// Whether it tells the shepherd to hand off, so [`Wake::mark_read`] records its resume.
+    pub fn asks_shepherd_handoff(&self) -> bool {
+        self.handoff.is_some()
+    }
+
     pub fn mark_read(
         self,
         shepherd: &dyn ShepherdRecord,

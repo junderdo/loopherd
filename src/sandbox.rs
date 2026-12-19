@@ -2491,8 +2491,9 @@ fn settings_on(
         deny.push(file_rule(&state.join("broker/*")));
         deny.push(file_rule(&state.join("handoffs/*")));
     } else {
-        // The shepherd's resume still reads this, which may not exist to be listed below.
+        // Each shepherd's resume still reads these, which may not exist to be listed below.
         deny.push(file_rule(&handoff::flat(state, crate::context::SHEPHERD)));
+        deny.push(file_rule(&handoff::flat(state, "shepherd-*")));
     }
     // On Linux the globs cover the file tools, and a named path that later goes
     // missing would get the sandbox's empty placeholder, which may read as a handoff.

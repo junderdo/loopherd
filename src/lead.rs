@@ -1467,6 +1467,8 @@ mod tests {
         assert!(dir.is_dir(), "made now, so a deny names it without a glob");
         let handoff = dir.join("handoff.md");
         assert!(denied_to_file_tools(deny, &handoff), "{deny}");
+        let flat = paths.state_dir().join("handoffs/shepherd-caelum.md");
+        assert!(denied_to_file_tools(deny, &flat), "{deny}");
         assert_eq!(
             denied_to_sandbox(deny, &handoff),
             !cfg!(target_os = "linux"),

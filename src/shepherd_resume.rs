@@ -253,8 +253,8 @@ impl FileShepherd {
 }
 
 /// The shepherds with a record in `state`, each named one before the
-/// default: a record naming a pane the default's also names was taken later,
-/// since a session takes a name only by claiming it.
+/// default. A claim retires other names' records of its pane, so two
+/// records name one pane only until its session's next claim.
 pub fn recorded(state: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(state) else {
         return vec![];
@@ -290,6 +290,17 @@ impl ShepherdRecord for FileShepherd {
         at: SystemTime,
     ) -> Result<()> {
         record(self, place, shell, session, at)
+    }
+
+    fn forget(&self) -> Result<()> {
+        let _lock = lock(self)?;
+        let path = self.record_path();
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn update_with(&self, place: &Place, change: &mut dyn FnMut(&mut Recorded)) -> Result<bool> {
