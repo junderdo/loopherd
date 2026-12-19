@@ -1037,9 +1037,14 @@ impl HerdRound<'_> {
             let merged = run_member_check(&checks.merged, &checks, &worker, budget);
             for (kind, check) in [("done", &done), ("merged", &merged)] {
                 let what = format!("{} {kind}", worker.name);
+                // Keyed as the shepherd's watch keys an attended member's merged check.
+                let keyed = match kind == "merged" && worker.attended.is_some() {
+                    true => format!("{what} since {}", worker.created),
+                    false => what.clone(),
+                };
                 match check {
-                    Some(Ok(_)) => passing.push(what),
-                    Some(Err(Unchecked::Failed(why))) => failing.push((what, why.clone())),
+                    Some(Ok(_)) => passing.push((what, keyed)),
+                    Some(Err(Unchecked::Failed(why))) => failing.push((what, keyed, why.clone())),
                     Some(Err(Unchecked::OutOfTime)) | None => {}
                 }
             }
@@ -1103,7 +1108,7 @@ impl HerdRound<'_> {
         if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
-                    passing.push("source".into());
+                    passing.push(("source".into(), "source".into()));
                     let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
                     let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
                     // Read again: a feed may have opened a worker while the source ran.
@@ -1118,7 +1123,7 @@ impl HerdRound<'_> {
                     {
                         match run_in_repo(backlog, &queue.repo, timeout) {
                             Ok((unready, _)) => {
-                                passing.push("backlog".into());
+                                passing.push(("backlog".into(), "backlog".into()));
                                 let unready = unready.lines().filter(|l| !l.trim().is_empty());
                                 let unready = unready.count();
                                 low = self.running_low(
@@ -1135,9 +1140,11 @@ impl HerdRound<'_> {
                                 );
                             }
                             Err(_) if budget.cut(timeout) => {}
-                            Err(e) => {
-                                failing.push(("backlog".into(), why(backlog, &format!("{e:#}"))))
-                            }
+                            Err(e) => failing.push((
+                                "backlog".into(),
+                                "backlog".into(),
+                                why(backlog, &format!("{e:#}")),
+                            )),
                         }
                     }
                     // A running feed may be spawning these before it records them.
@@ -1151,23 +1158,27 @@ impl HerdRound<'_> {
                     }
                 }
                 Err(_) if budget.cut(timeout) => {}
-                Err(e) => failing.push(("source".into(), why(&queue.source, &format!("{e:#}")))),
+                Err(e) => failing.push((
+                    "source".into(),
+                    "source".into(),
+                    why(&queue.source, &format!("{e:#}")),
+                )),
             }
         }
-        let failed = failing.into_iter().map(|(what, why)| Event {
-            key: format!("{herd} {} {what}", line::FAILING),
+        let failed = failing.into_iter().map(|(what, keyed, why)| Event {
+            key: format!("{herd} {} {keyed}", line::FAILING),
             line: format!("{herd} {}  {what} {why}", line::FAILING),
             covers: None,
             waiting: None,
         });
         let recovered = passing
             .into_iter()
-            .filter(|what| {
-                let key = format!("{herd} {} {what}", line::FAILING);
+            .filter(|(_, keyed)| {
+                let key = format!("{herd} {} {keyed}", line::FAILING);
                 fired.keys.contains(&key)
             })
-            .map(|what| Event {
-                key: format!("{herd} {} {what}", line::RECOVERED),
+            .map(|(what, keyed)| Event {
+                key: format!("{herd} {} {keyed}", line::RECOVERED),
                 line: format!("{herd} {}  {what}", line::RECOVERED),
                 covers: None,
                 waiting: None,
@@ -1557,7 +1568,20 @@ impl Unled<'_> {
                 }
             };
             self.failing.remove(&herd);
-            for event in self.attended_merges(&entries, &herd, &checks, &budget) {
+            let (streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            // The check can take seconds, and a lead's watch armed meanwhile prints these itself.
+            let leads: Vec<&AgentRecord> = (entries.values())
+                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd))
+                .collect();
+            if (leads.iter()).any(|l| self.watch_locks.running(&l.name).unwrap_or(true)) {
+                for lead in leads {
+                    self.unwatched
+                        .remove(&format!("{} since {}", lead.name, lead.created));
+                }
+                continue;
+            }
+            events.extend(streaks);
+            for event in merges {
                 if !self.lead_said(&entries, &herd, &event.key, warn) {
                     events.push(event);
                 }
@@ -1636,18 +1660,19 @@ impl Unled<'_> {
         said
     }
 
-    /// Each open attended member's `merged` event once its check passes, done
-    /// or not, since its stops wake nothing; and that check's `failing` or
-    /// `recovered` event. Keyed by the member's spawn, so a later member of the
-    /// same name starts afresh.
+    /// Each open attended member's merged check's `failing` or `recovered`
+    /// event, then each one's `merged` event once its check passes, done or
+    /// not, since its stops wake nothing. Keyed by the member's spawn, so a
+    /// later member of the same name starts afresh. The streak is this
+    /// watch's own: it can't end one a lead's fired file holds.
     fn attended_merges(
         &self,
         entries: &BTreeMap<String, AgentRecord>,
         herd: &str,
         checks: &MemberChecks,
         budget: &Budget,
-    ) -> Vec<Event> {
-        let mut events = vec![];
+    ) -> (Vec<Event>, Vec<Event>) {
+        let (mut streaks, mut merges) = (vec![], vec![]);
         let attended = entries
             .values()
             .filter(|e| !e.retired && e.attended.is_some() && e.herd.as_deref() == Some(herd));
@@ -1656,7 +1681,7 @@ impl Unled<'_> {
             let since = format!("{what} since {}", member.created);
             let failing = format!("{herd} {} {since}", line::FAILING);
             match run_member_check(&checks.merged, checks, member, budget) {
-                Some(Err(Unchecked::Failed(why))) => events.push(Event {
+                Some(Err(Unchecked::Failed(why))) => streaks.push(Event {
                     key: failing,
                     line: format!("{herd} {}  {what} {why}", line::FAILING),
                     covers: None,
@@ -1665,7 +1690,7 @@ impl Unled<'_> {
                 Some(Err(Unchecked::OutOfTime)) | None => {}
                 Some(Ok(merged)) => {
                     if self.fired.keys.contains(&failing) {
-                        events.push(Event {
+                        streaks.push(Event {
                             key: format!("{herd} {} {since}", line::RECOVERED),
                             line: format!("{herd} {}  {what}", line::RECOVERED),
                             covers: None,
@@ -1673,7 +1698,7 @@ impl Unled<'_> {
                         });
                     }
                     if merged {
-                        events.push(Event {
+                        merges.push(Event {
                             key: since,
                             line: what,
                             covers: None,
@@ -1683,7 +1708,7 @@ impl Unled<'_> {
                 }
             }
         }
-        events
+        (streaks, merges)
     }
 }
 
@@ -9052,6 +9077,97 @@ mod tests {
         assert_eq!(
             world.shepherd().unwrap(),
             ["cards recovered  lh-1 merged", "lh-1 merged"]
+        );
+    }
+
+    #[test]
+    fn the_shepherd_keeps_its_own_failing_streak_for_an_attended_merged_check_its_lead_said() {
+        let world =
+            Checked::with_template("merged = \"test ! -f broken || exit 3\"\n").attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        let failing = |printed: Option<Vec<String>>| {
+            let printed = printed.unwrap();
+            assert!(
+                printed
+                    .iter()
+                    .any(|l| l.starts_with("cards failing  lh-1 merged ")),
+                "{printed:?}"
+            );
+        };
+        world.touch("broken", "");
+        failing(world.once("w9:p0"));
+        failing(world.shepherd_rounds(&[false, false]));
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+
+        fs::remove_file(world.repo.path().join("broken")).unwrap();
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["cards recovered  lh-1 merged", "lh-1 merged"]
+        );
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+        world.touch("broken", "");
+        failing(world.shepherd_rounds(&[false, false]));
+    }
+
+    #[test]
+    fn an_attended_merged_checks_failing_streak_carries_over_when_its_herd_loses_its_lead() {
+        let mut world =
+            Checked::with_template("merged = \"test ! -f broken || exit 3\"\n").attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("broken", "");
+        let led = world.shepherd_rounds(&[false, false]).unwrap();
+        assert!(
+            led.iter()
+                .any(|l| l.starts_with("cards failing  lh-1 merged ")),
+            "{led:?}"
+        );
+        world.retire("lead-cards");
+        let unled = world.shepherd().unwrap_or_default();
+        assert!(!unled.iter().any(|l| l.contains("failing")), "{unled:?}");
+
+        fs::remove_file(world.repo.path().join("broken")).unwrap();
+        let recovered = world.shepherd().unwrap();
+        assert!(
+            recovered.contains(&"cards recovered  lh-1 merged".to_string()),
+            "{recovered:?}"
+        );
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_the_merged_check_keeps_the_shepherd_from_printing_it() {
+        let world = Checked::new().attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.edit_herd(|h| {
+            h.replace(
+                "merged = \"test -f merged-{n}\"",
+                "merged = \"touch checking; until test -f armed; do sleep 0.01; done; test -f merged-{n}\"",
+            )
+        });
+        let lock = lead_lock_path(&world.reports(), "lead-cards");
+        let (repo, (release, released)) = (world.repo.path(), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let lock = &lock;
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !repo.join("checking").exists() {
+                    assert!(Instant::now() < deadline, "the merged check never ran");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _watch = Lock::try_take(File::create(lock).unwrap())
+                    .unwrap()
+                    .unwrap();
+                fs::write(repo.join("armed"), "").unwrap();
+                released.recv().unwrap();
+            });
+            let printed = world.shepherd_rounds(&[false, false]);
+            let _ = release.send(());
+            assert_eq!(printed, None, "its lead's watch prints it");
+        });
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["lh-1 merged"],
+            "dropped, not marked fired"
         );
     }
 
