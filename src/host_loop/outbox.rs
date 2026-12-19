@@ -89,15 +89,42 @@ impl Outbox {
         let _held = self.lock()?;
         let queued = self.herds_with(".queued").unwrap_or_default();
         for (herd, synced) in folds {
-            let fold = &synced.state;
-            let mut known = own_members(fold, label);
-            super::mirror::add_panes(&mut known, fold, None, Some(label));
+            let mut fold = synced.state.clone();
+            for body in self.in_flight(herd)? {
+                let event = Event {
+                    seq: 0,
+                    write_id: String::new(),
+                    body,
+                };
+                herd_state::fold(&mut fold, &event);
+            }
+            let mut known = own_members(&fold, label);
+            super::mirror::add_panes(&mut known, &fold, None, Some(label));
             let shadow = self.dir.join(format!("{herd}.queued"));
             if queued.contains(herd) || known != herd_state::empty() {
                 write_replacing(&shadow, &serde_json::to_string(&known)?)?;
             }
         }
         Ok(())
+    }
+
+    /// The events of `herd`'s queued writes that may not be on the authority yet.
+    fn in_flight(&self, herd: &str) -> Result<Vec<Value>> {
+        let path = self.dir.join(format!("{herd}.jsonl"));
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            read => read.with_context(|| format!("read {}", path.display()))?,
+        };
+        let lines = complete_lines(&text);
+        let sent = Sent::load(&self.dir.join(format!("{herd}.sent")))?;
+        let first = match sent.sent_from(&lines) {
+            true => sent.first_in_flight(),
+            false => 0,
+        };
+        let queued = lines[first.min(lines.len())..]
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Queued>(line).ok());
+        Ok(queued.filter_map(|q| host_event(q.body)).collect())
     }
 
     fn lock(&self) -> Result<Lock> {
@@ -109,62 +136,90 @@ impl Outbox {
 
     /// Sends each herd's queued writes after its `<herd>.sent` cursor, one at
     /// a time and in order, advancing the cursor on each ack; a duplicate
-    /// counts as sent. A write that fails stops its herd until the next call;
-    /// returns why, one line per herd.
+    /// counts as sent. A write that fails stops its herd until the next call.
+    /// Returns what failed and each write dropped, one line each.
     pub fn send(&self, log: &dyn HerdLog, now: SystemTime) -> Vec<String> {
-        let herds = match self.herds_with(".jsonl") {
+        match self.herds_with(".jsonl") {
             Err(_) if !self.dir.exists() => vec![],
-            Err(e) => return vec![format!("{e:#}")],
-            Ok(herds) => herds,
-        };
-        let mut failed = vec![];
-        for herd in herds {
-            match self.send_herd(log, &herd, now) {
-                Ok(dropped) => failed.extend(dropped),
-                Err(e) => failed.push(format!("send {herd}'s queued writes: {e:#}")),
-            }
+            Err(e) => vec![format!("{e:#}")],
+            Ok(herds) => herds
+                .iter()
+                .flat_map(|herd| self.send_herd(log, herd, now))
+                .collect(),
         }
-        failed
     }
 
-    fn send_herd(&self, log: &dyn HerdLog, herd: &str, now: SystemTime) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Queued {
-            write_id: String,
-            body: Value,
-        }
+    fn send_herd(&self, log: &dyn HerdLog, herd: &str, now: SystemTime) -> Vec<String> {
+        let failed = |e: anyhow::Error| vec![format!("send {herd}'s queued writes: {e:#}")];
         let path = self.dir.join(format!("{herd}.jsonl"));
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => return failed(anyhow!(e).context(format!("read {}", path.display()))),
+        };
+        let lines = complete_lines(&text);
         let cursor = self.dir.join(format!("{herd}.sent"));
-        let mut sent = Sent::load(&cursor)?;
-        let mut dropped = vec![];
+        let mut sent = match Sent::load(&cursor) {
+            Ok(sent) => sent,
+            Err(e) => return failed(e),
+        };
+        if !sent.sent_from(&lines) {
+            sent = Sent {
+                awaiting: std::mem::take(&mut sent.awaiting),
+                answers_read: sent.answers_read,
+                ..Sent::default()
+            };
+        }
+        let mut said = match self.send_lines(log, herd, &lines, &mut sent, now) {
+            Ok(dropped) => dropped,
+            Err(e) => failed(e),
+        };
         match self.refusals_answered(log, herd, &mut sent, now) {
             Ok(refusals) => {
                 for refused in refusals {
-                    dropped.push(refused.line());
-                    self.keep_refused(herd, &refused)?;
+                    match self.keep_refused(herd, &refused) {
+                        Ok(true) => said.push(refused.line()),
+                        Ok(false) => {}
+                        Err(e) => said.extend(failed(e)),
+                    }
                 }
-                sent.save(&cursor)?;
             }
-            // Sending goes on; the answers are read again next pass.
-            Err(e) => dropped.push(format!("{e:#}")),
+            // The answers are read again next pass.
+            Err(e) => said.push(format!("{e:#}")),
         }
+        if let Err(e) = sent.save(&cursor) {
+            said.extend(failed(e));
+        }
+        said
+    }
+
+    /// Sends `lines` after `sent`'s cursor, saving it after each; returns the
+    /// writes refused for good, which are dropped.
+    fn send_lines(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        lines: &[&str],
+        sent: &mut Sent,
+        now: SystemTime,
+    ) -> Result<Vec<String>> {
         if let Some(held) = sent.held.as_ref().filter(|held| held.waits_at(now)) {
             bail!("{}", held.why);
         }
-        // A line still being written has no newline yet.
-        let lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
-        for line in lines.skip(sent.lines) {
-            let Queued { write_id, body } = serde_json::from_str(line)
-                .with_context(|| format!("parse line {} of {}", sent.lines + 1, path.display()))?;
+        let cursor = self.dir.join(format!("{herd}.sent"));
+        let mut dropped = vec![];
+        for (line, text) in lines.iter().enumerate().skip(sent.lines) {
+            let Queued { write_id, body } = serde_json::from_str(text)
+                .with_context(|| format!("parse line {} of {herd}'s outbox", line + 1))?;
             let verb = body["verb"].as_str().unwrap_or_default().to_string();
             match log.append(herd, &write_id, body) {
-                Ok(appended) => {
+                Ok(Appended::New(seq) | Appended::Duplicate(seq)) => {
                     sent.held = None;
-                    // A duplicate was awaited when it was first sent.
-                    if let Appended::New(seq) = appended {
-                        sent.awaiting.insert(seq, Awaited { write_id, verb });
-                    }
+                    let awaited = Awaited {
+                        write_id: write_id.clone(),
+                        verb,
+                        line,
+                    };
+                    sent.await_answer(seq, awaited);
                 }
                 Err(e @ (LogError::Transport(_) | LogError::Internal(_))) => {
                     return Err(anyhow!(e).context(format!("write {write_id}")));
@@ -177,14 +232,17 @@ impl Outbox {
                         bail!("{why}");
                     }
                     None => {
+                        sent.held = None;
                         let (code, message) = (refusal.code(), refusal.to_string());
                         let refused = Refused::new(herd, &write_id, &verb, code, &message, now);
-                        dropped.push(refused.line());
-                        self.keep_refused(herd, &refused)?;
+                        if self.keep_refused(herd, &refused)? {
+                            dropped.push(refused.line());
+                        }
                     }
                 },
             }
-            sent.lines += 1;
+            sent.lines = line + 1;
+            sent.last = Some(write_id);
             sent.save(&cursor)?;
         }
         Ok(dropped)
@@ -204,6 +262,12 @@ impl Outbox {
         }
         let events = match log.read_after(herd, sent.answers_read) {
             Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            // Another history's: none of the writes awaited are in it.
+            Err(LogError::CursorAhead { .. }) => {
+                sent.awaiting.clear();
+                sent.answers_read = 0;
+                return Ok(vec![]);
+            }
             read => read,
         }
         .with_context(|| format!("read {herd}'s answers"))?;
@@ -220,7 +284,7 @@ impl Outbox {
                 let Some(request) = answered(answer, &host) else {
                     continue;
                 };
-                let Some(Awaited { write_id, verb }) = sent.awaiting.remove(&request) else {
+                let Some(Awaited { write_id, verb, .. }) = sent.awaiting.remove(&request) else {
                     continue;
                 };
                 if answer.body["code"] == 2 {
@@ -257,15 +321,26 @@ impl Outbox {
             .collect()
     }
 
-    fn keep_refused(&self, herd: &str, refused: &Refused) -> Result<()> {
+    /// Appends `refused` to `<herd>.refused` unless that write is there
+    /// already; returns whether it was new.
+    fn keep_refused(&self, herd: &str, refused: &Refused) -> Result<bool> {
         let path = self.dir.join(format!("{herd}.refused"));
+        let kept = fs::read_to_string(&path).unwrap_or_default();
+        let listed = kept
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Refused>(line).ok())
+            .any(|kept| kept.write_id == refused.write_id);
+        if listed {
+            return Ok(false);
+        }
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
         writeln!(file, "{}", serde_json::to_string(refused)?)
-            .with_context(|| format!("write {}", path.display()))
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(true)
     }
 
     fn herds_with(&self, suffix: &str) -> Result<Vec<String>> {
@@ -358,6 +433,9 @@ impl Refused {
 struct Sent {
     /// The outbox's lines the authority has acked or refused for good, from its start.
     lines: usize,
+    /// The write ID of the last of them, so an outbox lost under the cursor is sent from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<String>,
     /// Why the next line waits, while the authority refuses it for now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<Held>,
@@ -373,6 +451,21 @@ struct Sent {
 struct Awaited {
     write_id: String,
     verb: String,
+    /// Its line in the outbox, from 0.
+    line: usize,
+}
+
+#[derive(Deserialize)]
+struct Queued {
+    write_id: String,
+    body: Value,
+}
+
+/// `text`'s lines with their newline: a line still being written has none yet.
+fn complete_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -422,14 +515,36 @@ fn unix_ms(at: SystemTime) -> u64 {
 }
 
 impl Sent {
+    /// A cursor that doesn't parse sends the outbox again, which applies nothing twice.
     fn load(path: &Path) -> Result<Sent> {
         match fs::read_to_string(path) {
-            Ok(text) => {
-                serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
-            }
+            Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sent::default()),
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
+    }
+
+    /// Whether the cursor counts into `lines`: its last write is where it says.
+    fn sent_from(&self, lines: &[&str]) -> bool {
+        let Some(last) = self.lines.checked_sub(1) else {
+            return true;
+        };
+        let queued = lines
+            .get(last)
+            .and_then(|l| serde_json::from_str::<Queued>(l).ok());
+        queued.is_some_and(|q| self.last.as_ref().is_none_or(|id| *id == q.write_id))
+    }
+
+    fn await_answer(&mut self, seq: u64, awaited: Awaited) {
+        // A duplicate's answer may be behind what was read.
+        self.answers_read = self.answers_read.min(seq - 1);
+        self.awaiting.insert(seq, awaited);
+    }
+
+    /// The first line that may not be on the authority yet: unsent, or sent and unanswered.
+    fn first_in_flight(&self) -> usize {
+        let awaited = self.awaiting.values().map(|a| a.line);
+        awaited.chain([self.lines]).min().unwrap_or(self.lines)
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -437,22 +552,34 @@ impl Sent {
     }
 }
 
+/// Each event family a member's host writes, and the host verb that writes it.
+const HOST_VERBS: [(&str, &str); 7] = [
+    ("ledger.member_set", "member_set"),
+    ("ledger.member_removed", "member_removed"),
+    ("mailbox.appended", "mailbox_append"),
+    ("marks.set", "mark_set"),
+    ("marks.removed", "mark_removed"),
+    ("handoff.written", "handoff_written"),
+    ("pane.state", "pane_state"),
+];
+
 /// The request writing the change `event` folds in, for an event a member's
 /// host writes; `None` for the rest, which the herd's host writes.
 fn host_verb(mut event: Value) -> Option<Value> {
-    let verb = match event["kind"].as_str()? {
-        "ledger.member_set" => "member_set",
-        "ledger.member_removed" => "member_removed",
-        "mailbox.appended" => "mailbox_append",
-        "marks.set" => "mark_set",
-        "marks.removed" => "mark_removed",
-        "handoff.written" => "handoff_written",
-        "pane.state" => "pane_state",
-        _ => return None,
-    };
+    let kind = event["kind"].as_str()?;
+    let (_, verb) = HOST_VERBS.iter().find(|(k, _)| *k == kind)?;
     event["kind"] = json!("request");
     event["verb"] = json!(verb);
     Some(event)
+}
+
+/// The event a host verb's `request` folds in once applied.
+fn host_event(mut request: Value) -> Option<Value> {
+    let verb = request["verb"].as_str()?;
+    let (kind, _) = HOST_VERBS.iter().find(|(_, v)| *v == verb)?;
+    request["kind"] = json!(kind);
+    request.as_object_mut()?.remove("verb");
+    Some(request)
 }
 
 /// This install's write IDs, `<device>-<random part>-<counter>`, the random
@@ -695,6 +822,123 @@ mod tests {
         assert!(answered[0].contains("names another host"), "{answered:?}");
         assert!(again.is_empty(), "{again:?}");
         assert_eq!(outbox.refused(), answered);
+    }
+
+    #[test]
+    fn an_outbox_lost_under_its_cursor_is_sent_from_its_new_start() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        assert!(outbox.send(&log, NOW).is_empty());
+        fs::remove_file(root.path().join("authority/outbox/alpha.jsonl")).unwrap();
+
+        let authority = hosting(root.path());
+        let entry = mailbox_entry("rebased");
+        authority.mailboxes().append("pr-7", &entry).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let sent = outbox.send(&log, NOW);
+
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_write_whose_ack_was_lost_is_still_listed_once_when_its_host_refuses_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        assert!(outbox.send(&log, NOW).is_empty());
+        // As a crash before the cursor was saved leaves it.
+        let cursor = root.path().join("authority/outbox/alpha.sent");
+        fs::remove_file(&cursor).unwrap();
+        log.inner
+            .append("alpha", "authority:done-1", done(1, 2, "desk"))
+            .unwrap();
+
+        let resent = outbox.send(&log, NOW);
+        fs::remove_file(&cursor).unwrap();
+        let replayed = outbox.send(&log, NOW);
+
+        assert_eq!(resent.len(), 1, "{resent:?}");
+        assert!(resent[0].contains("names another host"), "{resent:?}");
+        assert!(replayed.is_empty(), "{replayed:?}");
+        assert_eq!(outbox.refused(), resent);
+    }
+
+    #[test]
+    fn a_rebase_keeps_the_writes_still_unsent_or_unanswered_and_queues_what_the_host_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let authority = hosting(root.path());
+        let lost = BTreeMap::from([(
+            "alpha".to_string(),
+            Synced {
+                cursor: 0,
+                state: herd_state::empty(),
+            },
+        )]);
+        let queued_lines = || queued_verbs(root.path()).len();
+        let unreachable = LogError::Transport("timed out".into());
+        let log = crate::test_fakes::RefusingLog::new([unreachable]);
+
+        outbox.send(&log, NOW);
+        outbox.rebase(&lost, "laptop").unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let while_unsent = queued_lines();
+        outbox.send(&log, NOW);
+        outbox.rebase(&lost, "laptop").unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let while_unanswered = queued_lines();
+        log.inner
+            .append("alpha", "authority:done-1", done(1, 0, "desk"))
+            .unwrap();
+        log.inner
+            .append("alpha", "authority:done-2", done(2, 0, "desk"))
+            .unwrap();
+        outbox.send(&log, NOW);
+        outbox.rebase(&lost, "laptop").unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        assert_eq!((while_unsent, while_unanswered), (2, 2));
+        let verbs: Vec<String> = queued_verbs(root.path())
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(verbs[2..], ["\"member_set\"", "\"mailbox_append\""]);
+    }
+
+    #[test]
+    fn a_held_write_later_refused_for_good_is_no_longer_shown_as_held() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let over = LogError::QuotaExceeded {
+            write_id: "laptop-x-1".into(),
+            message: "capped".into(),
+        };
+        let reused = LogError::WriteIdReused("laptop-x-1".into());
+        let unreachable = LogError::Transport("timed out".into());
+        let log = crate::test_fakes::RefusingLog::new([over, reused, unreachable]);
+
+        outbox.send(&log, NOW);
+        outbox.send(&log, NOW);
+
+        assert!(outbox.held().is_empty(), "{:?}", outbox.held());
+        assert_eq!(outbox.refused().len(), 1);
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_parse_replays_the_outbox() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        assert!(outbox.send(&log, NOW).is_empty());
+        fs::write(root.path().join("authority/outbox/alpha.sent"), "{\"lin").unwrap();
+
+        let replayed = outbox.send(&log, NOW);
+
+        assert!(replayed.is_empty(), "{replayed:?}");
+        assert_eq!(log.tried_ids().len(), 4);
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
     }
 
     #[test]
