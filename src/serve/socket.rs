@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpStream;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{Value, json};
@@ -31,17 +31,34 @@ const INTERNAL: u16 = 1011;
 pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 
 /// Which host labels a request may be addressed to in each herd: this
-/// machine's own, and each device with a socket following the herd as its host.
+/// machine's own, and each device with a socket following the herd as its
+/// host. Each device's link to a herd is kept once it drops, with when it
+/// last changed, and every change is signalled.
 pub struct Hosts {
     pub(super) label: Option<String>,
-    following: Mutex<BTreeMap<(String, String), usize>>,
+    links: Mutex<Links>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Links {
+    by_device_and_herd: BTreeMap<(String, String), Link>,
+    /// Counts changes and wakes, so a waiter sees one made while it wasn't waiting.
+    changes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    sockets: usize,
+    since: SystemTime,
 }
 
 impl Hosts {
     pub fn new(label: Option<String>) -> Self {
         Hosts {
             label,
-            following: Mutex::default(),
+            links: Mutex::default(),
+            changed: Condvar::new(),
         }
     }
 
@@ -50,19 +67,60 @@ impl Hosts {
     }
 
     fn connected(&self, host: &str, herd: &str) -> bool {
+        self.is_own(host)
+            || self
+                .link(host, herd)
+                .is_some_and(|(connected, _)| connected)
+    }
+
+    /// Whether `host` follows `herd` as its host, and since when; `None`
+    /// when it hasn't since this `serve` started.
+    pub(super) fn link(&self, host: &str, herd: &str) -> Option<(bool, SystemTime)> {
         let key = (host.to_string(), herd.to_string());
-        self.is_own(host) || self.following.lock().unwrap().contains_key(&key)
+        let links = self.links.lock().unwrap();
+        let link = links.by_device_and_herd.get(&key);
+        link.map(|link| (link.sockets > 0, link.since))
+    }
+
+    /// How many changes and wakes there have been, to pass to [`Hosts::wait_for_change`].
+    pub(super) fn changes(&self) -> u64 {
+        self.links.lock().unwrap().changes
+    }
+
+    /// Blocks until a link changes or a wake comes after `seen` [`Hosts::changes`],
+    /// or `timeout` passes.
+    pub(super) fn wait_for_change(&self, seen: u64, timeout: Duration) {
+        let links = self.links.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(links, timeout, |links| links.changes == seen);
+    }
+
+    /// Wakes every [`Hosts::wait_for_change`].
+    pub(super) fn wake(&self) {
+        self.links.lock().unwrap().changes += 1;
+        self.changed.notify_all();
     }
 
     fn follow(&self, device: &str, herd: &str) -> Following<'_> {
         let key = (device.to_string(), herd.to_string());
-        *self
-            .following
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default() += 1;
+        self.relink(&key, 1);
         Following { hosts: self, key }
+    }
+
+    fn relink(&self, key: &(String, String), by: isize) {
+        let mut links = self.links.lock().unwrap();
+        let link = links.by_device_and_herd.entry(key.clone()).or_insert(Link {
+            sockets: 0,
+            since: SystemTime::now(),
+        });
+        let was = link.sockets > 0;
+        link.sockets = link.sockets.saturating_add_signed(by);
+        if was != (link.sockets > 0) {
+            link.since = SystemTime::now();
+            links.changes += 1;
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -74,13 +132,7 @@ struct Following<'a> {
 
 impl Drop for Following<'_> {
     fn drop(&mut self) {
-        let mut following = self.hosts.following.lock().unwrap();
-        if let Some(count) = following.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                following.remove(&self.key);
-            }
-        }
+        self.hosts.relink(&self.key, -1);
     }
 }
 
