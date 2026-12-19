@@ -2609,8 +2609,8 @@ fn c() {}
         ("install_allows.rs", "record_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
-        // The host loop's place in each remote herd log, kept under this host's state dir.
-        ("main.rs", "run_host"),
+        // A host loop's place in each remote herd log, kept under this host's state dir.
+        ("main.rs", "host_places"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
         ("main.rs", "run_doctor"),

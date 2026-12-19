@@ -246,7 +246,7 @@ fn each_verb_the_page_sends_becomes_a_request_stamped_with_the_phones_actor() {
         let event = served.log.read_after("alpha", seq - 1).unwrap().remove(0);
         let mut expected = request.clone();
         expected["kind"] = json!("request");
-        expected["actor"] = json!({"person": person, "device": "phone"});
+        expected["actor"] = json!({"person": person, "device": "phone", "role": "owner"});
         assert_eq!(event.body, expected);
         assert_eq!(event.write_id, format!("phone-{n}"));
     }
@@ -281,6 +281,11 @@ fn a_verb_or_write_id_the_page_may_not_send_is_refused_and_appends_nothing() {
         ),
         ("phone-2", json!({"verb": "mark_read"}), "bad_message"),
         ("phone-3", json!("resume"), "bad_message"),
+        (
+            "phone-5",
+            json!({"verb": "resume", "host": "laptop"}),
+            "bad_message",
+        ),
         (
             "authority:done-1",
             json!({"verb": "resume"}),

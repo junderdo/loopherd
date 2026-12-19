@@ -78,7 +78,8 @@ impl Holder {
             Some("request.done") => {}
             _ => return Ok(()),
         }
-        body["actor"] = serde_json::json!({"person": self.person, "device": self.device});
+        body["actor"] =
+            serde_json::json!({"person": self.person, "device": self.device, "role": self.role});
         Ok(())
     }
 }

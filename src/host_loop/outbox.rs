@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::requests::{RATE_LIMITED_MIN_WAIT, answered, publisher_of};
+use super::requests::{Answerer, RATE_LIMITED_MIN_WAIT, answered, publisher_of};
 use crate::authority::Authority;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
@@ -280,6 +280,7 @@ impl Outbox {
         let mut refused = vec![];
         if !answers.is_empty() {
             let host = publisher_of(log, herd).with_context(|| format!("read {herd}'s host"))?;
+            let host = Answerer::Publisher(host);
             for answer in answers {
                 let Some(request) = answered(answer, &host) else {
                     continue;

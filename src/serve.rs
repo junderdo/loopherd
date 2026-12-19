@@ -61,10 +61,12 @@ pub struct Running {
 
 pub fn start(config: Config) -> Result<Running> {
     let identity = Identity::load_or_create(&config.dir)?;
+    let label = host_label(config.dir.parent());
     let trust = Trust::at(config.dir);
     trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
+        hosts: socket::Hosts::new(label),
         trust,
         log: config.log,
         head_timeout: config.head_timeout,
@@ -153,6 +155,7 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
 
 struct Shared {
     tls: Arc<ServerConfig>,
+    hosts: socket::Hosts,
     trust: Trust,
     log: Arc<dyn HerdLog>,
     head_timeout: Duration,
@@ -179,7 +182,13 @@ impl Shared {
                     None,
                 );
                 let holder = || self.trust.authorize(&upgrade.token);
-                socket::run(socket, &upgrade.herd, self.log.as_ref(), &holder);
+                socket::run(
+                    socket,
+                    &upgrade.herd,
+                    self.log.as_ref(),
+                    &holder,
+                    &self.hosts,
+                );
             }
             Err(failure) => failure.send(&mut stream),
         }
