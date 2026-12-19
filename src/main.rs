@@ -4,6 +4,7 @@
 mod addressed;
 mod authority;
 mod awaiting;
+mod away;
 mod background;
 mod brief_lock;
 mod broker;
@@ -2229,6 +2230,8 @@ fn run_status(
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
+    let elsewhere = elsewhere();
+    let elsewhere = elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere);
     let out = status::status(
         &CliHerdr,
         ledger,
@@ -2238,6 +2241,7 @@ fn run_status(
         format,
         Some(&subagents),
         &authority.watch_locks(),
+        &away::read(elsewhere, ledger, None),
     )?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {

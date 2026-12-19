@@ -439,6 +439,21 @@ feed's notes and retire as `note` and `reap`; with
 `lead` take only this machine's label: a spawned member is in no herd, and
 a lead starts on the machine that runs `lead`.
 
+While a machine hosting members is disconnected, the herd's host waits for
+it ([D382](decisions/D382.md)). Feed leaves a member's `after_merge` and
+retire for its next run, and a lead's `tell`, `retire`, `release` or
+`restart` on one exits 6, running nothing; the member keeps its slot.
+`status`, on any machine, says so:
+
+```text
+alpha
+  pr-7  on laptop, unreachable since 2026-12-19T10:00:00Z  ...
+  waiting: after_merge for pr-7, laptop disconnected since 2026-12-19T10:00:00Z
+```
+
+A command you run for such a member is refused at once: `refused: host
+laptop is not connected`.
+
 ### Joining a herd as another person
 
 A member on another person's machine pushes, opens PRs and comments on the
@@ -568,10 +583,11 @@ Other machines `join` the same authority as in step 5.
 
 Joined machines reach the herd only through the host's `serve`. When the
 host sleeps, shuts down, loses its network, or `serve` stops, every
-connection to it drops. Then `herds`, `status`, `reports` and `watch` on a
+connection to it drops. Then `herds`, `reports` and `watch` on a
 joined machine, and `join`, fail with the authority unreachable and the
 reason, such as `Connection refused` (nothing listens at that port) or
-`Connection timed out`:
+`Connection timed out`. `status` says the same, then shows the herds as
+this machine last synced them, each marked `stale since <T>`, and exits 1:
 
 ```text
 loopherd status: list the authority's herds: the authority is unreachable: Connection refused (os error 111)

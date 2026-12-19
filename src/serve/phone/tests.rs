@@ -259,14 +259,22 @@ fn a_request_sent_twice_under_one_write_id_is_appended_once() {
     let resume = json!({"verb": "resume"});
     let first = post_request(&served, "alpha", "phone-1", resume.clone()).json();
     let again = post_request(&served, "alpha", "phone-1", resume).json();
+    let seq = first["seq"].as_u64().unwrap();
     assert_eq!(
-        (first["seq"].clone(), first["duplicate"].clone()),
-        (json!(11), json!(false))
+        (
+            first["duplicate"].clone(),
+            again["seq"].clone(),
+            again["duplicate"].clone()
+        ),
+        (json!(false), json!(seq), json!(true))
     );
-    assert_eq!(
-        (again["seq"].clone(), again["duplicate"].clone()),
-        (json!(11), json!(true))
-    );
+    let requests = served.log.read_after("alpha", 0).unwrap();
+    let requests: Vec<u64> = requests
+        .iter()
+        .filter(|e| e.body["kind"] == "request")
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(requests, [seq]);
 }
 
 #[test]
@@ -304,7 +312,10 @@ fn a_verb_or_write_id_the_page_may_not_send_is_refused_and_appends_nothing() {
         (reply.status, reply.json()["code"].clone()),
         (404, json!("unknown_herd"))
     );
-    assert_eq!(served.log.read_after("alpha", 0).unwrap().len(), 10);
+    assert_eq!(
+        super::super::tests::written(served.log.as_ref(), "alpha"),
+        10
+    );
     assert_eq!(served.log.herds().unwrap(), ["alpha"]);
 }
 
@@ -388,7 +399,10 @@ fn an_unpaired_or_revoked_browser_gets_no_data_and_no_verbs() {
         &oversized,
     );
     assert_eq!(reply.status, 401, "{}", reply.body);
-    assert_eq!(served.log.read_after("alpha", 0).unwrap().len(), 12);
+    assert_eq!(
+        super::super::tests::written(served.log.as_ref(), "alpha"),
+        12
+    );
 }
 
 #[test]

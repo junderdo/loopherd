@@ -44,6 +44,9 @@ pub struct Member {
     /// The machine it runs on, when that isn't this one; nothing here reads its pane.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// When its host disconnected, while it is; filled by the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable_since: Option<String>,
     /// Why this lead runs without its sandbox, guarded by its tool hook alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<String>,
@@ -193,6 +196,29 @@ pub struct Herd {
     /// Filled by the caller, since counting runs the queue's commands.
     #[serde(flatten)]
     pub tasks: QueueTasks,
+    /// The steps waiting for a member's disconnected host; filled by the caller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<HostWait>,
+    /// When the fold it was read from was last synced, while the authority
+    /// can't be reached; filled by the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_since: Option<String>,
+}
+
+/// A step the herd's host left for a member until its host comes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostWait {
+    pub member: String,
+    pub step: String,
+    pub host: String,
+    /// When the host disconnected.
+    pub since: String,
+}
+
+impl HostWait {
+    pub fn text(&self) -> String {
+        crate::away::waiting_line(&self.step, &self.member, &self.host, &self.since)
+    }
 }
 
 /// A queue's task counts, set only for a herd whose queue has a `backlog`.
@@ -308,6 +334,8 @@ pub fn view(
                 slots: slots.get(name).copied().unwrap_or(0),
                 lead_wait: None,
                 tasks: QueueTasks::default(),
+                waiting: vec![],
+                stale_since: None,
             })
             .collect(),
         ungrouped: sorted(ungrouped),
@@ -417,6 +445,7 @@ pub(crate) fn member(
         attended: record.attended.is_some(),
         started_by: record.started_by.clone(),
         host: host.map(str::to_string),
+        unreachable_since: None,
         unsandboxed: record.unsandboxed.clone(),
         sockets_unblocked: record.sockets_unblocked.clone(),
         template: record.template.clone(),
