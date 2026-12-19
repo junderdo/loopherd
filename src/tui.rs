@@ -4239,6 +4239,32 @@ max = 3
         );
     }
 
+    #[test]
+    fn a_long_pause_reason_widens_the_list_but_never_stacks_the_detail() {
+        let now = Instant::now();
+        let reason = "hold every merge until the release branch is cut, tagged, \
+                      published and announced, then resume the herd";
+        let app = paused_app(
+            &format!(r#"{{"since": "2026-11-05T09:00:00Z", "reason": "{reason}"}}"#),
+            now,
+        );
+
+        // The unpaused threshold holds: 39 columns go through the 6-column branch.
+        let beside = render_at(&app, now, 81, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 40, "{:#?}", lines(&beside));
+        let narrow = render_at(&app, now, 80, 20);
+        assert_eq!(pos(&narrow, "╭ b ").0, 1, "stacked: {:#?}", lines(&narrow));
+
+        // All the room goes to the list, leaving the detail its 40 columns.
+        let wide = render_at(&app, now, 140, 20);
+        assert_eq!(pos(&wide, "╭ b ").0, 99, "{:#?}", lines(&wide));
+        assert!(
+            title_row(&wide, "prs").starts_with("│╭ prs  ⏸ hold every merge until the release"),
+            "the reason shows until the list's edge cuts it: {:#?}",
+            lines(&wide)
+        );
+    }
+
     /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
     /// list needs 71 columns whole and 41 to show the columns through
     /// `feat/LH-`, and `b`'s detail selected.
