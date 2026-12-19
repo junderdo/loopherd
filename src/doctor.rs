@@ -173,14 +173,12 @@ pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
 }
 
 /// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. Skipped on native Windows, where `update` can't run.
+/// doctor stays clean. Skipped on native Windows, where `update` can't run,
+/// and when config.toml can't be found, since it may opt out.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
-    let config = setup
-        .as_ref()
-        .ok()
-        .map(|s| crate::herd::config_file(&s.paths));
-    if install.native_windows || config.is_some_and(|c| !crate::config::release_check(&c)) {
+    let config = crate::herd::config_file(&setup.as_ref().ok()?.paths);
+    if install.native_windows || !crate::config::release_check(&config) {
         return None;
     }
     let latest = lookup().ok()?;
@@ -3889,6 +3887,24 @@ mod tests {
             assert_eq!(asked, 0, "{rest}");
             assert_eq!(release_line(&checks), None);
         }
+    }
+
+    #[test]
+    fn a_config_toml_that_doesnt_parse_skips_the_lookup_since_it_may_opt_out() {
+        let mut m = machine(&ALL);
+        std::fs::write(m.config(), "[doctor\nrelease_check = false\n").unwrap();
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
+    fn config_and_state_that_cannot_be_found_skip_the_lookup_since_config_may_opt_out() {
+        let mut m = machine(&ALL);
+        m.setup = Err(crate::dirs::Unset::Home.into());
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
     }
 
     #[test]

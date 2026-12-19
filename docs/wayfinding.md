@@ -352,6 +352,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D344](decisions/D344.md) | From LH-999, amends D258: a shepherd `s` start that judges its prompt delivered only from a block after a failed prompt reports it unprompted with the line to send, keeping the handoff used; `agent prompt`'s `agent_not_ready` is confirmed to type nothing. |
 | [D345](decisions/D345.md) | From LH-1057, amends D243, D140: the shepherd counts a led herd's two unwatched rounds per run of its watch, not across runs, so a run that wakes before its second round every time never covers that herd's attended `merged`; the grill's close-out prompt announces it, and nothing does for a grill that can't prompt. |
 | [D346](decisions/D346.md) | Amends D306: doctor waits its broker move grace only on a lock record read empty; one it can't read (not UTF-8, or gone mid-read) is warned about without that wait, and `broker::Recorded` keeps it apart from `Unwritten`; a read that isn't UTF-8 may be torn, so the settle loop reads it again until `RECORD_GIVEN_UP` (LH-941). |
+| [D347](decisions/D347.md) | From LH-1010, amends D259: doctor's `release` lookup is also skipped when config and state can't be found or `config.toml` can't be read or isn't valid TOML, since either may hide `doctor.release_check = false`. |
 
 ## Emerging model
 
