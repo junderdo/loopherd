@@ -160,13 +160,11 @@ Init never launches an agent.
 
 A herd is **unled** when its shepherd does the lead's job: you feed it,
 your watch runs its lead round, and you verify and clean up after its
-workers. When you start running a herd that way, tell the human the herd
-runs unled and that you're doing its lead's job. Never skip, decline or
-retire a lead on your own to save cost; whether a herd has a lead is the
-human's call (D275).
+workers. When you take one on, tell the human the herd runs unled.
+Never skip, decline or retire a lead on your own to save cost; whether a
+herd has a lead is the human's call (D275).
 
-For a herd you run unled, offer `loopherd lead <herd>` (or, when its herd
-file has no `[lead]` table, `loopherd init` to add one) when:
+For a herd you run unled, offer `loopherd lead <herd>` when:
 
 1. two or more workers are open and a PR waits for review;
 2. the human says they're stepping away;
@@ -176,6 +174,9 @@ file has no `[lead]` table, `loopherd init` to add one) when:
 Offer once per trigger per session. Each offer states its cost, another
 Claude session's tokens, and what it buys: the routine loop runs without
 the human, though merges still need the human unless `merge` is on.
+
+Without a `[lead]` table, the human adds one by hand or with `loopherd
+init` on a terminal; off one, init adds none, so never run it.
 
 ### Several herds on one tracker
 
