@@ -733,9 +733,8 @@ mod tests {
     #[cfg(unix)]
     fn the_files_store_helpers_name_are_the_humans_credentials() {
         let home = Path::new("/home/me");
-        // A non-absolute helper whose first word holds a `/` runs only if
-        // git's working directory holds `git-credential-<word>`, so it isn't followed.
-        let helpers = "\
+        let helpers = concat!(
+            "\
 store --file=/srv/tokens
 cache --timeout=3600
 store --file ~/.my-credentials
@@ -769,13 +768,18 @@ store --file=/srv/cleared --no-file
 store --file=/srv/cleared-abbreviated --no-f
 store --file=/srv/cleared-shortest --n
 store --no-file --file=/srv/set-after-clearing
+",
+            // A non-absolute helper whose first word holds a `/` runs from git's working
+            // directory. That isn't denied: a planted file runs as the human anyway (D194).
+            "\
 ~/bin/git credential-store --file=/srv/tilde-git-runs-from-the-working-dir
 $HOME/bin/git credential-store --file=/srv/home-git-runs-from-the-working-dir
 \"/usr/bin/git\" credential-store --file=/srv/quoted-git-runs-from-the-working-dir
 ~/bin/git-credential-store --file=/srv/tilde-store-runs-from-the-working-dir
 git-credential-store --file=/srv/bare-store-gets-credential-prefixed
 !~/bin/git credential-store --file=/srv/bang-tilde-git
-";
+"
+        );
 
         let found = human_credentials(home, &|_| None, helpers);
 
