@@ -113,6 +113,24 @@ impl Drop for Broker {
     }
 }
 
+/// Processes other than this test with `path` open.
+#[cfg(target_os = "linux")] // /proc
+#[allow(dead_code)] // Not every test file that starts a broker looks for a claim's holders.
+pub fn holders_of(path: &Path) -> Vec<u32> {
+    let path = path.canonicalize().unwrap();
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+        .filter(|pid| {
+            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.filter_map(Result::ok)
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+            })
+        })
+        .collect()
+}
+
 /// Whether another process holds `file`'s lock.
 pub fn held(file: &File) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
