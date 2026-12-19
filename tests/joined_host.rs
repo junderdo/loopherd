@@ -16,6 +16,8 @@ const HERDR: &str = r#"#!/bin/sh
 case "$1 $2" in
   "status server") echo '{"status": "running", "socket": "/run/laptop/herdr.sock"}' ;;
   "agent list") echo '{"result": {"agents": []}}' ;;
+  "pane list") echo '{"result": {"panes": []}}' ;;
+  "tab list") echo '{"result": {"tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ws"}]}}' ;;
   "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
   "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
   "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
@@ -217,6 +219,48 @@ fn a_joined_machine_adds_a_worker_in_its_own_herdr_and_queues_its_writes() {
 }
 
 #[test]
+fn a_joined_machine_retires_and_releases_its_own_worker_and_queues_its_writes() {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let added = laptop.outbox().len();
+
+    succeeded(&laptop.run(&["retire", "pr-7"], ""));
+
+    assert_eq!(laptop.ledger()["pr-7"]["retired"], true);
+    let queued = laptop.outbox();
+    assert_eq!(verbs(&queued[added..]), [("member_set", "pr-7")]);
+    assert_eq!(queued[added]["body"]["record"]["retired"], true);
+
+    succeeded(&laptop.run(&["release", "pr-7"], ""));
+
+    assert_eq!(laptop.ledger()["pr-7"]["outcome"], "released");
+    let queued = laptop.outbox();
+    assert_eq!(verbs(&queued[added + 1..])[0], ("member_set", "pr-7"));
+    assert_eq!(queued[added + 1]["body"]["record"]["outcome"], "released");
+}
+
+#[test]
+fn retire_release_and_revive_of_a_desktop_member_refuse_naming_its_host() {
+    let laptop = Laptop::new(desktop_member("pr-1"));
+
+    for args in [
+        &["retire", "pr-1"][..],
+        &["release", "pr-1"],
+        &["revive", "--name", "pr-1"],
+    ] {
+        let out = laptop.run(args, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("pr-1 runs on desktop.lan; run it there"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!laptop.state().join("ledger.json").exists());
+    assert_eq!(laptop.outbox(), Vec::<Value>::new());
+}
+
+#[test]
 fn a_desktop_member_from_the_fold_holds_its_slot_and_its_name() {
     let laptop = Laptop::new(desktop_member("pr-1"));
 
@@ -351,4 +395,21 @@ fn loopherd_host_refuses_a_host_label_other_than_the_paired_device() {
         err.contains("config.toml's host is tablet, but this machine is paired as laptop"),
         "{err}"
     );
+}
+
+#[test]
+fn a_joined_machine_revives_its_own_worker_and_queues_its_writes() {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let added = laptop.outbox().len();
+
+    let out = laptop.run(&["revive", "--name", "pr-7"], "");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "OUT {said} ERR {err}");
+
+    assert!(said.contains("resumed pr-7 w1:p1"), "{said}");
+    let queued = laptop.outbox();
+    assert_eq!(verbs(&queued[added..]), [("mailbox_append", "pr-7")]);
+    assert_eq!(queued[added]["body"]["entry"]["resumed"], true);
 }

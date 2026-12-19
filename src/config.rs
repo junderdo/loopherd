@@ -137,6 +137,17 @@ pub fn read(config: &Path) -> Result<ConfigFile> {
     check(&read_text(config)?).with_context(|| config.display().to_string())
 }
 
+/// Whether `config_dir`'s `config.toml` joins an authority or hosts its
+/// herds on a remote one, so this machine reaches it through a pairing.
+pub fn paired(config_dir: &Path) -> bool {
+    matches!(
+        read(&config_dir.join("config.toml")).map(|f| f.authority),
+        Ok(Some(
+            AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_)
+        ))
+    )
+}
+
 /// The addresses `[authority] listen` names, none when `config` has no such table.
 pub fn authority_listen(config: &Path) -> Result<Vec<SocketAddr>> {
     match read(config)?.authority {
@@ -303,6 +314,16 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     )
 }
 
+/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave.
+pub fn lead_defaults_after_set(config: &Path, on: &str) -> Result<SwitchValues> {
+    let on = switch_list(on)?;
+    let mut defaults = lead_defaults(config)?.unwrap_or_default();
+    for name in SwitchValues::NAMES {
+        defaults.set(name, on.contains(&name));
+    }
+    Ok(defaults)
+}
+
 /// Sets each named switch in `[lead_defaults]`, leaving the others as they are.
 pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()> {
     edit(config, |doc| {
@@ -319,7 +340,7 @@ pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()>
 }
 
 /// The keys `config get`, `set` and `unset` take.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "context_window",
     "default_context_limit",
     "shepherd.context_limit",
@@ -328,6 +349,7 @@ pub const KEYS: [&str; 10] = [
     "herdr_plugin.revive_on_startup",
     "doctor.release_check",
     "lead_defaults.review_rounds",
+    "lead_defaults.regate_rounds",
     "view.theme",
     "view.layout",
 ];
@@ -365,6 +387,10 @@ pub fn get(config: &Path, key: &str) -> Result<Option<String>> {
                 .map(|on| on.to_string()));
         }
         "context_window" => file.context_window,
+        "lead_defaults.regate_rounds" => file
+            .lead_defaults
+            .and_then(|d| d.regate_rounds)
+            .map(u64::from),
         key if let Some(model) = model_of(key) => file.context_windows.get(model).copied(),
         _ => file
             .lead_defaults
@@ -774,6 +800,7 @@ mod tests {
             blocked_dialogs: Some(false),
             follow_ups_ready: Some(false),
             review_rounds: None,
+            regate_rounds: None,
         }
     }
 
@@ -1141,6 +1168,24 @@ mod key_tests {
         assert!(unset(&path, key).unwrap());
         assert_eq!(get(&path, key).unwrap(), None);
         assert_eq!(lead_defaults(&path).unwrap().unwrap().merge, Some(true));
+    }
+
+    #[test]
+    fn lead_regate_rounds_take_zero_and_round_trip_through_set_get_and_unset() {
+        let (_dir, path) = config_with("[lead_defaults]\nmerge = true\n");
+        let key = "lead_defaults.regate_rounds";
+        set(&path, key, "0").unwrap();
+        assert_eq!(get(&path, key).unwrap().as_deref(), Some("0"));
+        assert_eq!(
+            lead_defaults(&path).unwrap().unwrap().regate_rounds,
+            Some(0)
+        );
+        assert!(unset(&path, key).unwrap());
+        assert_eq!(get(&path, key).unwrap(), None);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nmerge = true\n"
+        );
     }
 
     #[test]

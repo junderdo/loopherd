@@ -69,13 +69,18 @@ loopherd authority pair
 
 ```text
 pairing code A7YV-MRK9-JZXP-TFS6 for dana (owner), good once for 10 minutes
-certificate sha256 fd730dea…f631bd
+on a laptop, run: loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 on a phone, open https://192.168.1.20:7443/phone#code=A7YV-MRK9-JZXP-TFS6, or scan:
 <a QR code of that link>
 ```
 
-A laptop types the code into `join` (below); a phone scans the QR
-([Steer from a phone](#9-steer-from-a-phone)).
+A laptop runs that `join` command and types the code at its prompt
+(below); a phone scans the QR ([Steer from a phone](#9-steer-from-a-phone)).
+The `--pin` is the host's certificate fingerprint. The code stays out of
+the command, so it never lands in shell history. With no address to put
+in the command (no `[authority] listen` and no `--url`), `pair` prints
+`https://<host>:<port>` in its place for you to fill in, beside the hint
+on setting one.
 
 The code is a one-time password for one machine. It is good for one
 pairing and for 10 minutes, and a new `pair` replaces it. A running
@@ -96,47 +101,62 @@ name already in use picks that person. See
 
 ## 5. Join: `join` on the other machine
 
-On the machine that joins, give the host's address: its LAN IP or a name
-this machine can resolve, with the port, as `https://<host>:<port>`.
+On the machine that joins, run the command `pair` printed. It names the
+host's address, its LAN IP or a name this machine can resolve with the
+port, and the host's certificate fingerprint as `--pin`
+([D370](decisions/D370.md)):
 
 ```bash
-loopherd authority join https://192.168.1.20:7443
+loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 ```
 
-`join` connects first and prints the fingerprint of the certificate the
-host showed it:
+`join` connects first and checks the certificate the host showed against
+the pin, then asks for the code:
 
 ```text
-https://192.168.1.20:7443 shows certificate sha256 fd730dea…f631bd
-check it matches what `loopherd authority pair` printed there before typing the code
+https://192.168.1.20:7443's certificate matches --pin
 pairing code:
 ```
 
-**Compare the two fingerprints before typing the code.** If they match,
-you are talking to your host. If they differ, something else answered at
-that address: press Ctrl-C and don't type the code. Then type the code
-(case and dashes don't matter) and press Enter:
+Type the code (case and dashes don't matter) and press Enter:
 
 ```text
 joined https://192.168.1.20:7443 as laptop
 ```
 
-`join` then keeps the certificate's fingerprint and this machine's token in
-the config dir's `authority/client.json`, and sets
-`authority = "https://192.168.1.20:7443"` and `host = "<device name>"` in
-its `config.toml`. Every
-later connection to the host refuses any other certificate. A later `join`
-doesn't use the kept one: it trusts no earlier fingerprint, so compare the
-fingerprints again on every `join`, re-pairing included.
+If the certificate isn't the pinned one, something else answered at that
+address: `join` refuses before asking for the code, so the code isn't
+sent. `--pin` takes exactly 64 hex digits, in either case.
 
-An authority whose certificate chains to a root this machine trusts, such
-as a cloud one, has no fingerprint to compare. `join` says so instead and
-keeps no pin; later connections accept any certificate for that host that
-chains to a trusted root, so the authority can renew it:
+`join` then keeps the pin and this machine's token in the config dir's
+`authority/client.json`, and sets `authority = "https://192.168.1.20:7443"`
+and `host = "<device name>"` in its `config.toml`. Every later connection
+to the host refuses any other certificate. A later `join` doesn't use the
+kept pin; it checks only the `--pin` it is given.
+
+Without `--pin`, `join` accepts only a certificate that chains to a root
+this machine trusts and names the URL's host, such as a cloud authority's.
+It keeps no pin; later connections accept any certificate for that host
+that chains to a trusted root, so the authority can renew it:
 
 ```text
 https://<host>:<port>'s certificate chains to a root this machine trusts
 pairing code:
+```
+
+Any other certificate, such as `serve`'s self-signed one, is refused
+before the code prompt, with the reason it didn't chain and a pointer to
+`loopherd authority pair` and its `join … --pin …` command. The refusal
+never shows the fingerprint the server presented: only the host's own
+`pair` output is worth pinning. A certificate that chains to a trusted
+root is still pinned when you pass `--pin`.
+
+A re-join to the same URL that changes how the certificate is trusted
+says so, then goes on:
+
+```text
+https://192.168.1.20:7443 was pinned to fd730dea…f631bd; now trusted through this machine's roots
+https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730dea…f631bd
 ```
 
 - **The device name** is how the host lists this machine. It defaults to
@@ -151,7 +171,8 @@ pairing code:
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
-  `--device`, or `revoke` the old one first.
+  `--device`, or `revoke` the old one first. The name of another person's
+  revoked device fails with `device_name_taken`; pick another.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -346,15 +367,24 @@ It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
 members of its own while no `loopherd host` runs.
 
-Commands that stop or change members or herd files run only on the host,
-and refuse here, naming the host:
+`retire`, `release` and `revive` run here for this machine's own members,
+offline too, and queue their writes for `loopherd host` to send
+([D372](decisions/D372.md)). On a member hosted elsewhere they refuse,
+naming its host:
 
 ```text
-loopherd retire: `retire` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+loopherd retire: refused: lh-1 runs on 192.168.1.20; run it there
 ```
 
-They are `retire`, `release`, `revive`, `restart`, `view`, `init` and
-`herd set`, `unset`, `upgrade` and `remove`. `read` refuses too: it shows
+Commands that change herd files, and `restart`, run only on the host, and
+refuse here, naming the host:
+
+```text
+loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+```
+
+They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
+`remove`. `read` refuses too: it shows
 a member's screen, which never leaves the host. `lead` refuses with `a lead
 runs on its herd's host (D211)`.
 
@@ -408,6 +438,11 @@ tracker as that person, with their machine's credentials
    such as `docs/agents/issue-tracker.md`. Without them, every claim and
    comment a member makes on this machine fails.
 
+Their machine hosts members without being promoted: an operator's device
+writes its own members' stores on the herd's host, and nothing else
+([D369](decisions/D369.md) item 8). Adding, retiring, releasing or
+restarting a member there from another machine is still an owner's.
+
 Every gh account in a template's prompt is written `{gh_account}`, which
 `add` fills with this machine's account. `loopherd herds` shows it as
 `gh account: <login> (this host)`. `add` refuses, before the member starts:
@@ -439,7 +474,7 @@ machine's commands do. It never shows a member's screen.
    someone else's phone) and scan the QR with the phone's camera.
 2. The browser warns that the certificate isn't trusted, since it is
    self-signed. Open its details and check the SHA-256 fingerprint matches
-   what `pair` printed, then go on.
+   the `--pin` in the `join` command `pair` printed, then go on.
 3. Name the phone (letters, digits, `-`, `_` and `.`) and tap **Pair**.
 
 The phone keeps its token in the browser's storage for that page. List it
@@ -472,6 +507,10 @@ sets `[authority] url` in config.toml instead of joining:
 ```sh
 loopherd authority join https://<authority>:<port> --host
 ```
+
+`--host` checks the certificate the same way: pass the `--pin` that
+`pair` printed for a self-signed authority, and none for one that chains
+to a trusted root.
 
 Then keep the host loop running, as you would `serve`:
 
@@ -581,14 +620,15 @@ which lets every port in. Prefer the one-port rule above.
 
 ### Check it from the joining machine
 
-With `serve` running in WSL, run `join` from the other machine against
-the host's Windows LAN address:
+With `serve` running in WSL, run `pair` there with
+`--url https://<Windows LAN address>:<port>`, then run the `join` command
+it prints from the other machine:
 
 ```bash
-loopherd authority join https://192.168.1.20:7443
+loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 ```
 
-- **It prints the certificate's fingerprint:** the LAN reaches `serve`.
+- **It says the certificate matches `--pin`:** the LAN reaches `serve`.
   Go on with the code, or press Ctrl-C at the prompt to stop there; a code
   is spent only by a pairing that succeeds.
 - **`Connection refused` at once:** the host answered, but nothing listens

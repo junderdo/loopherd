@@ -27,7 +27,8 @@ window (`context_limit = "65%"`). `loopherd setup --context` sets
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
 `shepherd.self_restart`, `shepherd.self_restart_quiet`,
-`herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`, `view.theme`, `view.layout` or
+`herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`,
+`lead_defaults.regate_rounds`, `view.theme`, `view.layout` or
 `context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once

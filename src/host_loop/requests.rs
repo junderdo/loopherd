@@ -1121,7 +1121,7 @@ impl Desk<'_> {
     }
 
     /// Why `request`, a host verb, may not write here: only the device a
-    /// member runs on writes it, as an owner, and never as this machine.
+    /// member runs on writes it, whoever's device that is, and never as this machine.
     fn refusal(
         &self,
         herd: &str,
@@ -1136,9 +1136,6 @@ impl Desk<'_> {
                 "a {verb} request must come from a member's host device"
             ));
         };
-        if actor.role != Role::Owner {
-            return Some(format!("only an owner's device may send {verb}"));
-        }
         let here = self.authority.ledger().host();
         if Some(device) == here {
             return Some(format!(
@@ -3302,7 +3299,6 @@ mod tests {
                 )),
             ),
             ("another device", on("phone", "p-olive", mark.clone())),
-            ("an operator", on("laptop", "p-bob", mark.clone())),
             ("no device", from_person_alone("p-olive", mark.clone())),
             (
                 "the desktop's own label",
@@ -3383,6 +3379,65 @@ mod tests {
             authority.mailboxes().marks().kinds("lh-1").unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn an_operators_device_writes_its_own_members_stores_and_no_other_hosts() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        EmbeddedAuthority::at(host.state())
+            .ledger_mut()
+            .record(member("lh-1", "alpha"))
+            .unwrap();
+        let bobs = |request: Value| on("laptop", "p-bob", request);
+        let record = laptops("lt-1");
+        let elsewhere = AgentRecord {
+            host: Some("phone".into()),
+            ..laptops("lt-2")
+        };
+        let set = |record: &AgentRecord| {
+            host_verb(
+                "member_set",
+                &record.name,
+                json!({"record": serde_json::to_value(record).unwrap()}),
+            )
+        };
+        let requests = [
+            bobs(set(&record)),
+            bobs(host_verb(
+                "mark_set",
+                "lt-1",
+                json!({"mark": "pr", "text": "#12"}),
+            )),
+            bobs(host_verb(
+                "mark_set",
+                "lh-1",
+                json!({"mark": "pr", "text": "#1"}),
+            )),
+            bobs(set(&elsewhere)),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), request);
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, String::new()),
+                (0, String::new()),
+                (2, "refused: lh-1 runs on desktop, not laptop".into()),
+                (2, "refused: lt-2's record runs on phone, not laptop".into()),
+            ]
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        let entries = authority.ledger().entries().unwrap();
+        assert_eq!(entries["lt-1"], record);
+        assert!(!entries.contains_key("lt-2"), "{entries:?}");
+        let marks = authority.mailboxes().marks();
+        assert_eq!(marks.read("lt-1", "pr").unwrap().as_deref(), Some("#12"));
+        assert_eq!(marks.kinds("lh-1").unwrap(), Vec::<String>::new());
     }
 
     fn from_person_alone(person: &str, mut request: Value) -> Value {

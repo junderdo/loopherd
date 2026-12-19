@@ -5,6 +5,8 @@
 mod brokers;
 mod fakes;
 
+#[cfg(target_os = "linux")]
+use brokers::holders_of;
 use brokers::{Broker, LEASH_ENV, held, leashed};
 #[cfg(unix)]
 use fakes::copied;
@@ -1314,23 +1316,6 @@ fn zombies_of(pid: u32) -> Vec<u32> {
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter(|child| {
             state_and_parent(*child).is_some_and(|(state, parent)| state == "Z" && parent == pid)
-        })
-        .collect()
-}
-
-#[cfg(target_os = "linux")] // /proc
-/// Processes other than this test with `path` open.
-fn holders_of(path: &Path) -> Vec<u32> {
-    let path = path.canonicalize().unwrap();
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid != std::process::id())
-        .filter(|pid| {
-            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
-                fds.filter_map(Result::ok)
-                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
-            })
         })
         .collect()
 }

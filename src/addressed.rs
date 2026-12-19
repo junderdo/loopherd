@@ -17,6 +17,7 @@ pub struct Addressed {
     /// What to do when the authority can't be reached.
     unreached: &'static str,
     serves: bool,
+    joined: bool,
 }
 
 impl Addressed {
@@ -31,6 +32,7 @@ impl Addressed {
             pairing,
             unreached,
             serves,
+            joined: false,
         }
     }
 
@@ -47,6 +49,14 @@ impl Addressed {
         let pairing = Box::new(move || serve::joined(&config));
         Addressed::new(label, pairing, "check the authority is up", false)
     }
+
+    /// A machine joined to an authority, which hosts no herd of its own.
+    pub fn joined(config: PathBuf, label: String) -> Self {
+        Addressed {
+            joined: true,
+            ..Addressed::paired(config, label)
+        }
+    }
 }
 
 impl Elsewhere for Addressed {
@@ -56,6 +66,10 @@ impl Elsewhere for Addressed {
 
     fn serves(&self) -> bool {
         self.serves
+    }
+
+    fn joined(&self) -> bool {
+        self.joined
     }
 
     fn send(&self, herd: &str, host: &str, request: &Request, wait: Duration) -> Result<Done> {

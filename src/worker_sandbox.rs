@@ -2227,7 +2227,8 @@ mod tests {
         ];
         assert_eq!(deny_read[..12], hidden);
         let locks = h.paths.locks_dir().display().to_string();
-        assert_eq!(deny_read.last(), Some(&locks));
+        let authority = h.paths.config_dir().join("authority").display().to_string();
+        assert_eq!(deny_read[deny_read.len() - 2..], [locks, authority]);
         let deny = strings(&settings["permissions"]["deny"]);
         for rule in [
             "Read(//home/me/.ssh/**)",
@@ -2534,11 +2535,12 @@ mod tests {
             let settings = read_json(&settings_file(&h.paths, "w1"));
             assert_eq!(settings.get("env"), None, "{lead}");
             assert_eq!(settings["sandbox"]["filesystem"].get("allowRead"), None);
-            assert!(
-                !settings["permissions"]["deny"]
-                    .to_string()
-                    .contains("Read(")
-            );
+            let authority = h.paths.config_dir().join("authority");
+            let reads: Vec<String> = strings(&settings["permissions"]["deny"])
+                .into_iter()
+                .filter(|rule| rule.starts_with("Read("))
+                .collect();
+            assert_eq!(reads, [format!("Read(/{}/**)", authority.display())]);
         }
     }
 

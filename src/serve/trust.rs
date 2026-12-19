@@ -166,6 +166,8 @@ pub enum Refused {
     DeviceExists,
     /// The name is the serving machine's own, which only its loopback device takes.
     OwnName,
+    /// A revoked device of another person's had the name; whoever took it would host its members.
+    NameOfAnother,
 }
 
 impl Trust {
@@ -265,6 +267,13 @@ impl Trust {
             Some(id) if store.people.iter().any(|p| p.id == id) => id,
             _ => store.owner_or_new(&self.owner_name).id.clone(),
         };
+        if store
+            .devices
+            .iter()
+            .any(|d| d.name == device && d.person.as_deref() != Some(person.as_str()))
+        {
+            return Ok(Err(Refused::NameOfAnother));
+        }
         if let Some(back) = store.people.iter_mut().find(|p| p.id == person) {
             back.removed_at = None;
         }
@@ -562,9 +571,12 @@ const OPERATOR_VERBS: [&str; 5] = ["tell", "feed", "pause", "resume", "mark_read
 
 impl Role {
     /// Whether a person with this role may send a request with `verb`; any verb an operator
-    /// doesn't hold is an owner's.
+    /// doesn't hold is an owner's. A host verb is anyone's here, since the runner checks the
+    /// sending device hosts the member it writes (D369 item 8).
     pub fn may(self, verb: &str) -> bool {
-        self == Role::Owner || OPERATOR_VERBS.contains(&verb)
+        self == Role::Owner
+            || OPERATOR_VERBS.contains(&verb)
+            || crate::host_loop::requests::HOST_VERBS.contains(&verb)
     }
 }
 
