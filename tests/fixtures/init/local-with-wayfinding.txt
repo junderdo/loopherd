@@ -431,7 +431,7 @@ options you see under `## Comments`, commit and push the branch, then
 
 [template.wayfinding]
 params = ["id", "type", "skill", "slug", "path"]
-name = "{herd}-research-{id}"
+name = "{herd}-{id}-research"
 branch = "docs/{id}-{slug}"
 # Done once origin/main has the issue's Status: line resolved, closed or done, and
 # not done while the file is missing there. Braces are doubled, as loopherd

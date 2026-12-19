@@ -27,7 +27,8 @@ pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
 pub use remove::{Records, Removal, remove};
 pub use upgrade::{
-    NewTemplate, RoutedQueue, SQUASH_MERGE, Upgrade, add_declined, new_features, pending, upgrade,
+    NewTemplate, OnApply, RoutedQueue, SQUASH_MERGE, Upgrade, add_declined, new_features, pending,
+    upgrade,
 };
 
 #[derive(Debug, Deserialize)]
