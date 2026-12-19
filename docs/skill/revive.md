@@ -49,16 +49,16 @@ revive on, this follows every herdr restart without anyone running
 
 ## A lead getting ready for a revive
 
-Keep your watch armed and keep working
-until the human quits your Claude: a quit Claude ends its watch and
-frees its lock, and `loopherd revive` has no check that a running shell
-fails. Stopping every background shell and Monitor you started, your
-watch among them, applies only before `restart --self`, whose stop must
-read finished; your After merge step still stops a merged PR's review shells. Any
-handoff you write,
-for any reason, is followed by `loopherd report --kind handoff`, never a
-plain `note`: the revive's start makes a plain `loopherd restart` refuse
-you anyway, so the report is what the shepherd or human checks in
-`loopherd reports --all <name>` before `loopherd restart <name> --force`,
-which the human runs only after you handed off on `<herd> drained`, and
-only when you show no work since the revive.
+Keep your watch armed and keep working until the human quits your
+Claude: a quit Claude ends its watch and frees its lock, and `loopherd
+revive` has no check that a running shell fails. Stopping every
+background shell and Monitor you started, your watch among them,
+applies only before `restart --self` or on `<herd> drained`, where your
+stop must read finished; your After merge step still stops a merged
+PR's review shells. Any handoff you write, for any reason, is followed
+by `loopherd report --kind handoff`, never a plain `note`: the revive's
+start makes a plain `loopherd restart` refuse you anyway, so the report
+is what the shepherd or human checks in `loopherd reports --all <name>`
+before `loopherd restart <name> --force`, which the human runs only
+after you handed off on `<herd> drained`, and only when you show no
+work since the revive.
