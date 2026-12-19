@@ -82,6 +82,9 @@ pub fn to_resume(paths: &Paths, record: &AgentRecord) -> Result<Option<Member>> 
     let (Some(herd), Some(template)) = (&record.herd, &record.template) else {
         return Ok(None);
     };
+    if !record.may_be_lead() {
+        refuse_unsandboxed_in_credentials_herd(paths, &record.name, herd)?;
+    }
     let on = herd::worker(paths, herd).is_ok_and(|w| w.sandbox != WorkerSandbox::Off);
     Ok((on && !record.may_be_lead()).then(|| Member {
         herd: herd.clone(),
@@ -200,14 +203,7 @@ pub fn prepare(
 ) -> Result<Launch> {
     let worker = herd_worker(paths, name, &member.herd)?;
     if worker.sandbox == WorkerSandbox::Off {
-        // A credentials lead started before its herd's sandbox was turned off still feeds.
-        if herd::guards_by_credentials(paths, &member.herd)? {
-            let why = herd::credentials_with_workers_unrequired(&member.herd, worker.sandbox);
-            return Err(NotStarted(format!(
-                "{name} can't start with merge_guard = \"credentials\": {why}"
-            ))
-            .into());
-        }
+        refuse_unsandboxed_in_credentials_herd(paths, name, &member.herd)?;
         return Ok(Launch::Off);
     }
     let Judged {
@@ -361,6 +357,23 @@ fn refuse_lead_name(name: &str, herd: &str, template: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses worker `name` of herd `herd` when the herd guards its lead by
+/// credentials with its workers' sandbox off, so it would hold the human's gh.
+fn refuse_unsandboxed_in_credentials_herd(paths: &Paths, name: &str, herd: &str) -> Result<()> {
+    // An unreadable herd file fails where each caller reads it.
+    let Ok(worker) = herd::worker(paths, herd) else {
+        return Ok(());
+    };
+    if worker.sandbox == WorkerSandbox::Off && herd::guards_by_credentials(paths, herd)? {
+        let why = herd::credentials_with_workers_unrequired(herd, worker.sandbox);
+        return Err(NotStarted(format!(
+            "{name} can't start with merge_guard = \"credentials\": {why}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Why `add` or `feed` would see herd member `req` refused by its sandbox
 /// before checking out its worktree, if they would. Writes nothing.
 pub fn refusal(
@@ -376,7 +389,9 @@ pub fn refusal(
     else {
         return Ok(None);
     };
-    if let Err(e) = refuse_lead_name(&req.name, herd, template) {
+    let refused = refuse_lead_name(&req.name, herd, template)
+        .and_then(|()| refuse_unsandboxed_in_credentials_herd(paths, &req.name, herd));
+    if let Err(e) = refused {
         return Ok(Some(e.to_string()));
     }
     let worker = herd::worker(paths, herd)?;
@@ -617,6 +632,7 @@ pub fn spawn(
     }) = &req.member_of
     {
         refuse_lead_name(&req.name, herd, template)?;
+        refuse_unsandboxed_in_credentials_herd(paths, &req.name, herd)?;
     }
     let sandbox_off =
         |herd: &str| herd::worker(paths, herd).is_ok_and(|w| w.sandbox == WorkerSandbox::Off);
@@ -815,6 +831,13 @@ pub fn running_unsandboxed(
 /// warnings; refuses what `prepare` would.
 pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<String>, Vec<String>)> {
     let name = &record.name;
+    let herd = match Member::kept(paths, name)? {
+        Some(member) => Some(member.herd),
+        None => record.herd.clone().filter(|_| !record.may_be_lead()),
+    };
+    if let Some(herd) = &herd {
+        refuse_unsandboxed_in_credentials_herd(paths, name, herd)?;
+    }
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let mcp_unlocked = !record
         .claude_args

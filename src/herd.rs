@@ -2615,6 +2615,48 @@ args = ["--model", "opus"]
         assert!(ledger.0.is_empty());
     }
 
+    #[test]
+    fn add_refuses_a_credentials_herds_worker_with_its_sandbox_off_before_its_worktree() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let (config, root) = worker_config(&format!(
+                "{worker}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\""
+            ));
+            let repo = root.path().join("proj/proj");
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let paths = config.paths();
+
+            let err = add(
+                &herdr,
+                &mut ledger,
+                &paths.locks(),
+                &crate::report::FileMailboxes::in_state(paths.state_dir()),
+                &paths,
+                &request("prs", "pr", &["1050"]),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert!(
+                err.downcast_ref::<crate::worker_sandbox::NotStarted>()
+                    .is_some(),
+                "{err:#}"
+            );
+            assert_eq!(
+                format!("{err:#}"),
+                "zpr-1050 can't start with merge_guard = \"credentials\": its workers must run \
+                 sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set prs worker.sandbox \
+                 '\"require\"', or loopherd herd set prs lead.merge_guard '\"hook\"'",
+                "{worker}"
+            );
+            let worktree = crate::worktree::planned_worktree(&repo, "feature/existing").unwrap();
+            assert!(!worktree.exists(), "{worker}");
+            assert!(herdr.started().is_empty(), "{worker}");
+            assert!(ledger.0.is_empty(), "{worker}");
+        }
+    }
+
     /// `worker_config`'s herd with a home whose Claude settings allow Write.
     fn loosening_home(config: &Config, root: &Path) -> Paths {
         let mut paths = config.paths();

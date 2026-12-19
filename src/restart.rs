@@ -2117,6 +2117,28 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_restarted() {
+        let w = World::new();
+        w.handed_off();
+        let worker = as_worker(
+            &w,
+            "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
+            false,
+        );
+
+        let (result, _) = w.restart_as(false, true, None, &worker);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "sandbox: lh-1 can't start with merge_guard = \"credentials\": its workers must run \
+             sandboxed, or it could have one merge or force-push as you, and [worker] sandbox \
+             is \"off\", not \"require\"; run loopherd herd set h worker.sandbox '\"require\"', \
+             or loopherd herd set h lead.merge_guard '\"hook\"'"
+        );
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn a_lead_running_in_its_sandbox_is_restarted() {
         let w = World::new();
         w.handed_off();
