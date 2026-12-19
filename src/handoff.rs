@@ -339,12 +339,15 @@ mod tests {
         let target = state.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
         fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
-        std::os::unix::fs::symlink(&target, state.path().join("handoffs/lh-1/.handoff.md.part"))
-            .unwrap();
+        let part = state.path().join("handoffs/lh-1/.handoff.md.part");
+        std::os::unix::fs::symlink(&target, &part).unwrap();
 
         let err = write(state.path(), "lh-1", "the next step").unwrap_err();
 
-        assert!(format!("{err:#}").contains(".handoff.md.part"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains(&part.display().to_string()),
+            "{err:#}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
@@ -355,11 +358,15 @@ mod tests {
         let target = state.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
         fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
-        std::os::unix::fs::symlink(&target, state.path().join("handoffs/lh-1/handoff.md")).unwrap();
+        let handoff = state.path().join("handoffs/lh-1/handoff.md");
+        std::os::unix::fs::symlink(&target, &handoff).unwrap();
 
         let err = write(state.path(), "lh-1", "the next step").unwrap_err();
 
-        assert!(format!("{err:#}").contains("handoff.md"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains(&handoff.display().to_string()),
+            "{err:#}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
@@ -368,13 +375,36 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let target = state.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
-        fs::create_dir_all(state.path().join("handoffs/lh-1")).unwrap();
-        fs::hard_link(&target, state.path().join("handoffs/lh-1/.handoff.md.part")).unwrap();
+        fs::create_dir_all(dir(state.path(), "lh-1")).unwrap();
+        let part = dir(state.path(), "lh-1").join(".handoff.md.part");
+        fs::hard_link(&target, &part).unwrap();
 
         let err = write(state.path(), "lh-1", "the next step").unwrap_err();
 
-        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", part.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
+    }
+
+    #[test]
+    fn a_handoff_write_refuses_a_hard_linked_handoff_naming_it() {
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("settings.json");
+        fs::write(&target, "the human's settings").unwrap();
+        fs::create_dir_all(dir(state.path(), "lh-1")).unwrap();
+        let handoff = path(state.path(), "lh-1");
+        fs::hard_link(&target, &handoff).unwrap();
+
+        let err = write(state.path(), "lh-1", "the next step").unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", handoff.display())),
+            "{err}"
+        );
     }
 
     #[test]
