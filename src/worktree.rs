@@ -3404,7 +3404,8 @@ const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
 
 /// Fails, with `refusal`, when `git_dir`'s `config.worktree` sets anything
 /// but sparse checkout, isn't a plain file, or is past [`CONFIG_WORKTREE_MAX`].
-/// git reads a copy, so a FIFO swapped in after the check can't block it.
+/// The check's git reads a copy, so a FIFO swapped in can't block the check;
+/// the git run after it reads the real file and still blocks (LH-1257).
 fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
     let file = git_dir.join("config.worktree");
     let mut text = Vec::new();
@@ -8111,6 +8112,40 @@ mod tests {
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("too big to check"), "{err}");
         assert!(wt.exists());
+    }
+
+    /// A sparse-checkout `config.worktree` padded with a comment to `len` bytes.
+    fn sparse_config_worktree_of(len: usize) -> String {
+        let setting = "[core]\n\tsparseCheckout = true\n";
+        let comment = "#".repeat(len - setting.len() - 1);
+        format!("{setting}{comment}\n")
+    }
+
+    #[test]
+    fn a_config_worktree_of_exactly_a_mebibyte_is_checked_and_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        linked_worktree(&repo, "feat/x");
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let admin = repo.join(".git/worktrees/feat-x/config.worktree");
+        std::fs::write(&admin, sparse_config_worktree_of(1 << 20)).unwrap();
+        assert_eq!(std::fs::metadata(&admin).unwrap().len(), 1 << 20);
+
+        PinnedGit::new(&repo).unwrap();
+    }
+
+    #[test]
+    fn a_config_worktree_one_byte_past_a_mebibyte_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        linked_worktree(&repo, "feat/x");
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let admin = repo.join(".git/worktrees/feat-x/config.worktree");
+        std::fs::write(&admin, sparse_config_worktree_of((1 << 20) + 1)).unwrap();
+
+        let err = format!("{:#}", PinnedGit::new(&repo).err().unwrap());
+
+        assert!(err.contains("too big to check"), "{err}");
     }
 
     #[test]
