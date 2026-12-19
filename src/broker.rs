@@ -4478,6 +4478,38 @@ pub mod testing {
     }
 }
 
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lead-h.lock");
+        let record = "300\nmarks\nversion 0.2.10 (981c45fc)\nbinary /usr/local/bin/loopherd\nfile 2080 123456\n";
+        std::fs::write(&lock, "").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broker = std::thread::spawn({
+            let (stop, lock) = (stop.clone(), lock.clone());
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&lock, record).unwrap();
+                    std::fs::write(&lock, "").unwrap();
+                }
+            }
+        });
+
+        let fragments: Vec<Vec<u8>> = (0..100_000)
+            .filter_map(|_| read_at_once(&lock))
+            .filter(|text| !text.is_empty() && text != record.as_bytes())
+            .collect();
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        broker.join().unwrap();
+        assert_eq!(fragments, Vec::<Vec<u8>>::new());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use crate::report::FileMailboxes;
@@ -9757,33 +9789,6 @@ mod tests {
             *tried.lock().unwrap(),
             vec![(installed.clone(), "lead-h".to_string(), true)]
         );
-    }
-
-    #[test]
-    fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("lead-h.lock");
-        let record = "300\nmarks\nversion 0.2.10 (981c45fc)\nbinary /usr/local/bin/loopherd\nfile 2080 123456\n";
-        std::fs::write(&lock, "").unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let broker = std::thread::spawn({
-            let (stop, lock) = (stop.clone(), lock.clone());
-            move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::fs::write(&lock, record).unwrap();
-                    std::fs::write(&lock, "").unwrap();
-                }
-            }
-        });
-
-        let fragments: Vec<Vec<u8>> = (0..100_000)
-            .filter_map(|_| read_at_once(&lock))
-            .filter(|text| !text.is_empty() && text != record.as_bytes())
-            .collect();
-
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        broker.join().unwrap();
-        assert_eq!(fragments, Vec::<Vec<u8>>::new());
     }
 
     #[test]
