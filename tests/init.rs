@@ -9118,6 +9118,39 @@ fn herd_upgrade_skips_wayfinding_over_a_source_the_human_edited() {
     );
 }
 
+/// The route line init wrote before it ordered the wayfinding labels.
+const API_ORDER_ROUTE: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
+
+#[test]
+fn herd_upgrade_moves_a_github_herds_wayfinding_route_off_the_apis_label_order() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.gh_json(
+        "issues.json",
+        r#"[{"number": 1, "title": "a", "labels": [{"name": "ready-for-agent"}, {"name": "wayfinding:prototype"}, {"name": "wayfinding:research"}]}]"#,
+    );
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+    let today = fixture.herd_get("queue.source");
+    let herd_file = fixture.herds().join("widgets.toml");
+    let herd = fs::read_to_string(&herd_file).unwrap();
+    let route = herd.lines().find(|l| l.contains("as $wayfinding")).unwrap();
+    let (_, ordered) = route.split_once("| ").unwrap();
+    let ordered = ordered.trim_end_matches(" as $wayfinding");
+    fs::write(&herd_file, herd.replacen(ordered, API_ORDER_ROUTE, 1)).unwrap();
+    assert_eq!(fixture.github_tasks(), "wayfinding 1 docs prototype a\n");
+
+    // Takes the route and declines the grill-batch offered after it.
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("wayfinding-order — "), "{shown}");
+    assert_eq!(fixture.herd_get("queue.source"), today, "{shown}");
+    assert_eq!(fixture.github_tasks(), "wayfinding 1 docs research a\n");
+    assert!(!shown.contains("Not applied: [queue]'s source"), "{shown}");
+}
+
 const GRILL_BATCH_ISSUES: &str = r#"[
   {"number": 7, "title": "Add the frobnicator!", "labels": [{"name": "ready-for-agent"}]},
   {"number": 21, "title": "Pick a queue model", "labels": [{"name": "grilling"}, {"name": "Grill:Batch"}]},

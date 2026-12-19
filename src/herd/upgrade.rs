@@ -99,7 +99,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 10] = [
+static MIGRATIONS: [Migration; 11] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -148,6 +148,13 @@ static MIGRATIONS: [Migration; 10] = [
                       and :prototype tasks to it, resolved with that skill on a docs/ branch.",
         lead_reads_at_start: false,
         state: wayfinding,
+    },
+    Migration {
+        id: "wayfinding-order",
+        explanation: "Routes a GitHub issue with several wayfinding labels by research, then domain,\n\
+                      then prototype, as a local tracker does, rather than by gh's label order.",
+        lead_reads_at_start: false,
+        state: wayfinding_order,
     },
     Migration {
         id: "grill-batch",
@@ -295,6 +302,57 @@ fn wayfinding(herd: &Herd) -> State {
         _ if member_name_fits(herd, "research") => template(herd, "wayfinding"),
         _ => State::Current,
     }
+}
+
+/// The skill init's GitHub source took from the first wayfinding label in gh's order.
+const API_ORDER_WAYFINDING_SKILL: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
+
+fn wayfinding_order(herd: &Herd) -> State {
+    let source = herd.doc.get("queue").and_then(|q| q.get("source"));
+    let Some(source) = source.and_then(Item::as_value) else {
+        return State::Current;
+    };
+    if !source
+        .as_str()
+        .is_some_and(|s| s.contains(API_ORDER_WAYFINDING_SKILL))
+    {
+        return State::Current;
+    }
+    let Some(ordered) = ordered_wayfinding(source) else {
+        return State::Tailored {
+            reason: "its quoting can't hold the change".into(),
+            place: "[queue]'s source".into(),
+            snippet: format!(
+                "{} in place of {API_ORDER_WAYFINDING_SKILL}",
+                crate::init::GITHUB_WAYFINDING_SKILL
+            ),
+        };
+    };
+    State::Pending(vec![Change::Herd(Box::new(move |doc| {
+        if let Some(queue) = doc.get_mut("queue").and_then(Item::as_table_like_mut) {
+            queue.insert("source", Item::Value(ordered.clone()));
+        }
+    }))])
+}
+
+/// `source` with init's ordered wayfinding pick in place of the API-order
+/// one, in its own quoting; none when that quoting escapes the old pick.
+fn ordered_wayfinding(source: &Value) -> Option<Value> {
+    let Value::String(formatted) = source else {
+        return None;
+    };
+    let raw = formatted.as_repr()?.as_raw().as_str()?;
+    if raw.matches(API_ORDER_WAYFINDING_SKILL).count() != 1 {
+        return None;
+    }
+    let raw = raw.replacen(
+        API_ORDER_WAYFINDING_SKILL,
+        crate::init::GITHUB_WAYFINDING_SKILL,
+        1,
+    );
+    let mut new: Value = raw.parse().ok()?;
+    *new.decor_mut() = source.decor().clone();
+    Some(new)
 }
 
 fn local_tracker(herd: &Herd) -> Option<bool> {

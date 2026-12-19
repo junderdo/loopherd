@@ -61,9 +61,9 @@ const GITHUB_ROUTING_NOTE: &str = "
 # A wayfinding:research, wayfinding:domain or wayfinding:prototype label
 # routes the issue to the wayfinding template, as type docs with the research,
 # domain-modeling or prototype skill; any other issue goes to issue.";
-/// A list, not an object: the first label in it wins, and gh's jq sorts object keys.
-const GITHUB_ROUTE: &str = r#"  | ([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0]) as $wayfinding
-"#;
+/// The skill of a GitHub issue's wayfinding label. A list, not an object: the
+/// first label in it wins, and gh's jq sorts object keys.
+pub(crate) const GITHUB_WAYFINDING_SKILL: &str = r#"([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0])"#;
 const GITHUB_TASK_HEAD: &str = r"\(.number) \($type) \($skill)";
 const GITHUB_ROUTED_TASK: &str = r#""issue \(.number) \($type) \($skill)""#;
 const GITHUB_WAYFINDING_TASK: &str = r#""wayfinding \(.number) docs \($wayfinding)""#;
@@ -1671,6 +1671,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         }
         false => GITHUB_TASK_HEAD.to_string(),
     };
+    let github_route = match herd.wayfinding {
+        true => format!("  | {GITHUB_WAYFINDING_SKILL} as $wayfinding\n"),
+        false => String::new(),
+    };
     let local_print = match routed {
         true => local_routed_print(herd.wayfinding, herd.grill_batch),
         false => LOCAL_PRINT.to_string(),
@@ -1686,7 +1690,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     values.extend([
         ("SOURCE_PRINTS", source_prints.as_str()),
         ("ROUTING_NOTE", &routing_note),
-        ("ROUTE", if herd.wayfinding { GITHUB_ROUTE } else { "" }),
+        ("ROUTE", &github_route),
         ("TASK_HEAD", &task_head),
         ("QUEUE_TEMPLATE", &queue_template),
         ("READY_LABEL", &ready_label),
