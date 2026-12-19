@@ -377,14 +377,20 @@ fn lock_file(file: &Path) -> Result<Lock> {
     Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
 }
 
-/// The trust dialog's yes option in each wording Claude Code has shown it;
-/// a longer one such as `… this folder and its repository` starts with one.
-const TRUST_OPTIONS: [&str; 4] = [
+/// The trust dialog's yes option in each wording Claude Code 2.1 has shown
+/// it; a longer one such as `… this folder and its repository` starts with one.
+const TRUST_OPTIONS: [&str; 3] = [
     "Yes, I trust this folder",
     "Yes, I trust this repository",
     "Yes, trust every listed worktree",
-    "Yes, proceed",
 ];
+
+/// The yes option of Claude Code 1.0.x's trust dialog, matched only whole:
+/// a question or prompt may offer a longer one.
+const OLD_TRUST_OPTION: &str = "Yes, proceed";
+
+/// How the trust dialog's no option starts, besides a whole `No, exit`.
+const NO_CONTINUING: &str = "No, continue without";
 
 /// What the trust dialog shows in place of yes in a pane too short for it.
 const TOO_SHORT: &str = "To trust this folder, first make the window taller";
@@ -404,7 +410,9 @@ pub fn dialog_showing(screen: &str) -> bool {
     // A pane too short for the whole dialog scrolls it, its path last.
     let scrolled = (options.iter().rposition(|o| o.starts_with("Trusting: ")))
         .is_some_and(|i| options[i..].iter().all(|o| !o.is_empty()));
-    let options_shown = shown(&TRUST_OPTIONS) && options.iter().any(|o| o.starts_with("No, "));
+    let trusts = shown(&TRUST_OPTIONS) || options.contains(&OLD_TRUST_OPTION);
+    let declines = options.contains(&"No, exit") || shown(&[NO_CONTINUING]);
+    let options_shown = trusts && declines;
     options_shown || scrolled || shown(&[TOO_SHORT])
 }
 
@@ -1209,6 +1217,20 @@ mod tests {
                  2. No, exit Claude Code\n"
             ),
             format!("{rule}\n \u{276f} 1. No, exit\n  2. Yes, I accept\n"),
+            format!(
+                "{rule}\n Ship it?\n \u{276f} 1. Yes, proceed\n   2. No, cancel\n   3. Type something.\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes, proceed with the release\n   2. No, wait\n"),
+            format!(
+                "{rule}\n Bash command\n  cat <<'EOF'\n  Yes, proceed\n  EOF\n Do you want to proceed?\n\
+                 \u{276f} 1. Yes\n  2. Yes, and don't ask again\n  \
+                 3. No, and tell Claude what to do differently (esc)\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes,\n    proceed\n   2. No, thanks\n"),
+            format!(
+                "{rule}\n \u{276f} 1. Yes, I trust this folder\n   2. No, and tell Claude what to do \
+                 differently (esc)\n"
+            ),
         ] {
             assert!(!dialog_showing(&screen), "{screen}");
         }
