@@ -9222,6 +9222,24 @@ mod tests {
         assert_eq!(done.shepherd(), None, "a done worker's merge");
     }
 
+    #[test]
+    fn the_shepherd_says_an_attended_member_merged_done_beside_an_open_worker_merged_done() {
+        let mut world = Checked::lead_retired();
+        let grill = AgentRecord {
+            template: Some("card".into()),
+            params: Some([("n".to_string(), "9".to_string())].into()),
+            attended: Some(Default::default()),
+            ..member("lh-9", "w9:p9", Some("cards"))
+        };
+        world.add(grill, AgentStatus::Working);
+        for file in ["merged-1", "done-1", "merged-9", "done-9"] {
+            world.touch(file, "");
+        }
+
+        assert_eq!(world.shepherd().unwrap(), ["lh-9 merged"]);
+        assert_eq!(world.shepherd(), None, "said it twice");
+    }
+
     impl Checked {
         /// One poll of a fresh shepherd's watch, with what it warned.
         fn shepherd_warned(&self) -> (Option<Vec<String>>, Vec<String>) {
