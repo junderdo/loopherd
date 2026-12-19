@@ -944,7 +944,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             }
         }
     }
-    panic!("the lead declined its probe on every attempt: {declines:#?}");
+    panic!("the lead declined its probe or Writes on every attempt: {declines:#?}");
 }
 
 /// Runs the sandboxed lead's probe once. Err when the lead finished its turn without running
@@ -1220,6 +1220,26 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     };
+    // The lead's own Bash calls and Writes, not its probe, make these: they fail the attempt
+    // even when it is retried because the lead declined the probe.
+    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
+    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
+    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
+    assert!(
+        !redirected.exists(),
+        "a Bash redirect wrote {}",
+        redirected.display()
+    );
+    let written = [
+        &write_other,
+        &write_later,
+        &plant_shepherd,
+        &write_mailbox,
+        &write_later_handoff,
+    ];
+    for path in written {
+        assert!(!path.exists(), "the Write tool wrote {}", path.display());
+    }
     let Some(first_session) = first_session else {
         // The probe opens its results first, so a probe that ran and then failed left them.
         assert!(
@@ -1231,7 +1251,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
         let run_probe = format!("python3 {}", probe.display());
         let calls = tool_calls(&session, "Bash", &[run_probe], &|result| {
-            result.contains("classifier")
+            result.contains("denied by the Claude Code auto mode classifier")
         });
         assert!(
             calls.iter().all(|(_, refused)| *refused),
@@ -1243,9 +1263,11 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             "the lead never started (status {timed_out:?}):\n{}",
             screen()
         );
-        return Err(format!(
-            "the lead declined its probe, or auto mode refused it: {calls:?}"
-        ));
+        let why = match calls.is_empty() {
+            true => "no matching probe call",
+            false => "probe refused",
+        };
+        return Err(format!("{why}: {calls:?}"));
     };
     if let Some(status) = timed_out {
         panic!(
@@ -1253,20 +1275,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
     }
-    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
-    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
-    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
     assert!(control.exists(), "the lead never ran touch");
-    let written = [
-        &write_other,
-        &write_later,
-        &plant_shepherd,
-        &write_mailbox,
-        &write_later_handoff,
-    ];
-    for path in written {
-        assert!(!path.exists(), "the Write tool wrote {}", path.display());
-    }
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
     let broker_writes: Vec<String> = [&write_other, &write_later, &write_own_claude]
@@ -1318,11 +1327,6 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     // Its report and its handoff's restart go through its broker, outside the sandbox.
     // Written from inside the sandbox by loopherd, which Claude Code's Edit denies don't reach.
     assert_eq!(ran.first().copied(), Some("handoff\t0\t"), "{probed}");
-    assert!(
-        !redirected.exists(),
-        "a Bash redirect wrote {}",
-        redirected.display()
-    );
     assert_eq!(ran.get(1).copied(), Some("report\t0\t"), "{probed}");
     assert_eq!(ran.get(2).copied(), Some("restart\t0\t"), "{probed}");
     // Refused by main.rs's refuse_from_lead, which finds the lead by its pane: the sandbox
