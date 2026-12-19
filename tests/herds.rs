@@ -3,7 +3,7 @@
 
 mod fakes;
 
-use fakes::executable;
+use fakes::{executable, path_with, sh_path};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -18,7 +18,7 @@ fn run_herds(config: &Path, bin: &Path) -> Output {
         .arg(config.join("settings.json"))
         .env("LOOPHERD_CONFIG_DIR", config)
         .env("XDG_STATE_HOME", config.join("state"))
-        .env("PATH", bin)
+        .env("PATH", path_with([bin]))
         .output()
         .unwrap()
 }
@@ -29,10 +29,10 @@ fn recording_herdr(bin: &Path) -> std::path::PathBuf {
     executable(
         &shim,
         format!(
-            "#!/bin/sh\necho \"$@\" >> {}\n\
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\n\
              [ \"$1 $2\" = \"agent list\" ] && echo '{{\"result\":{{\"agents\":[]}}}}' && exit 0\n\
              exit 1\n",
-            calls.display()
+            sh_path(&calls)
         ),
     );
     calls
