@@ -139,7 +139,10 @@ beside the devices:
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
   D325, D334, D367). A host that can't read the authority's people runs a
-  request in the stamped `role`, an owner's when it has none. The events
+  request in the stamped `role`, an operator's when the `actor` has none it
+  knows, and as no person of its own, so its own people never widen what
+  a request may steer. Only a request with no `actor`, written on the
+  host itself, runs as the host's owner. The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
 
@@ -333,7 +336,7 @@ line per line. Its write ID is `authority:done-<seq>`, or
   only a crash during a run may run it again. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
   behind it. The host can't read the authority's people, so each request
-  runs as the host's own person, in the role stamped on its `actor`.
+  runs under the host's name, in the role stamped on its `actor` (above).
 - **Addressed requests.** The herd's host runs only the requests
   addressed to no host or to its own label (its `config.toml`'s `host`,
   else its hostname). A machine joined to the authority runs, in its

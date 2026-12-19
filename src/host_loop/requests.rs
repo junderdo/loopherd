@@ -1048,17 +1048,29 @@ impl Desk<'_> {
     }
 
     /// Who sent `body`: the `actor` `serve` stamped on it from the token. A
-    /// request with none was written on the host, and one through a remote
-    /// authority names people this host can't read: each is the host's own
-    /// person, in the role its authority stamped, an owner's when none was.
+    /// request with none was written on the host, as its own person, an
+    /// owner. One through a remote authority names a person this host can't
+    /// read: it runs in the role its authority stamped, an operator's when
+    /// that isn't one this host knows, and under the host's name but no
+    /// person of the host's, so only that role decides what it may steer.
     fn actor(&self, body: &Value) -> Result<Actor> {
         let id = body["actor"]["person"].as_str();
         let device = body["actor"]["device"].as_str().map(str::to_string);
+        if body["actor"].is_null() {
+            return Ok(Actor {
+                requester: Requester::host(self.paths.config_dir()),
+                role: Role::Owner,
+                device,
+            });
+        }
         let Some(id) = id.filter(|_| self.people == People::Local) else {
             let role = serde_json::from_value(body["actor"]["role"].clone());
             return Ok(Actor {
-                requester: Requester::host(self.paths.config_dir()),
-                role: role.unwrap_or(Role::Owner),
+                requester: Requester {
+                    person: None,
+                    ..Requester::host(self.paths.config_dir())
+                },
+                role: role.unwrap_or(Role::Operator),
                 device,
             });
         };
@@ -1950,6 +1962,57 @@ mod tests {
         assert_eq!(dones[0].1["code"], 2, "{dones:?}");
         assert_eq!(dones[1].1["code"], 0, "{dones:?}");
         assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_stamp_without_an_owners_role_tells_no_attended_member_the_hosts_own_owner_started() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        let stamped = |actor: Value| {
+            let mut tell = tell_grill();
+            tell["actor"] = actor;
+            tell
+        };
+        let operator = json!({"person": "p-remote", "device": "phone", "role": "operator"});
+        let no_role = json!({"person": "p-remote", "device": "phone"});
+        let unknown_role = json!({"person": "p-remote", "device": "phone", "role": "viewer"});
+        for (n, actor) in [operator, no_role, unknown_role].into_iter().enumerate() {
+            host.send("alpha", &format!("phone-{n}"), stamped(actor));
+        }
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let codes: Vec<i64> = host
+            .dones("alpha")
+            .iter()
+            .map(|(_, d)| d["code"].as_i64().unwrap())
+            .collect();
+        assert_eq!(codes, [2, 2, 2]);
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn a_stamped_operator_tells_no_attended_member_without_a_starter() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        let mut ledger = EmbeddedAuthority::at(host.state());
+        ledger
+            .ledger_mut()
+            .update("grill-1", &mut |r| {
+                r.started_by = None;
+                Ok(())
+            })
+            .unwrap();
+        let mut tell = tell_grill();
+        tell["actor"] = json!({"person": "p-remote", "device": "phone", "role": "operator"});
+        host.send("alpha", "phone-1", tell);
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        assert_eq!(done_of(&host, "alpha").0, 2);
+        assert_eq!(host.herdr.prompts(), []);
     }
 
     #[test]
