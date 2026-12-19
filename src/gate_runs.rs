@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::authority::{Gates, Stored};
 use crate::lock::Lock;
 
-/// The live file moves aside to `<herd>.1.jsonl` past this, replacing the one
+/// The live file moves aside to `<herd>.jsonl.1` past this, replacing the one
 /// there, so a herd keeps at most two files' worth of runs.
 const ROTATE_AT: u64 = 1 << 20;
 
@@ -60,8 +60,9 @@ impl FileGates {
         self.dir.join(format!("{herd}.jsonl"))
     }
 
+    /// No herd's live file can be named this, as `<herd>.1.jsonl` would be herd `<herd>.1`'s.
     fn rotated(&self, herd: &str) -> PathBuf {
-        self.dir.join(format!("{herd}.1.jsonl"))
+        self.dir.join(format!("{herd}.jsonl.1"))
     }
 
     fn lock(&self, herd: &str) -> PathBuf {
@@ -221,23 +222,82 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
+    fn heads(runs: &[GateRun]) -> Vec<&str> {
+        runs.iter().map(|r| r.head.as_str()).collect()
+    }
+
+    /// Records runs into `herd` until its live file reaches [`ROTATE_AT`],
+    /// returning their heads.
+    fn fill(gates: &FileGates, herd: &str) -> Vec<String> {
+        let mut heads = vec![];
+        while fs::metadata(gates.live(herd)).map_or(0, |m| m.len()) < ROTATE_AT {
+            let head = format!("{herd}-{:06}", heads.len());
+            gates.record(herd, &run(&head)).unwrap();
+            heads.push(head);
+        }
+        heads
+    }
+
     #[test]
-    fn a_record_waits_while_another_writer_holds_the_herd_s_gates() {
+    fn a_herd_named_like_another_s_rotation_keeps_its_runs_apart() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("gates")).unwrap();
-        let held = Lock::try_take(File::create(FileGates::new(dir.path()).lock("h")).unwrap())
+        let gates = FileGates::new(dir.path());
+        let dotted = fill(&gates, "x.1");
+        fill(&gates, "x");
+        gates.record("x", &run("rotates-x")).unwrap();
+
+        let (runs, warnings) = gates.read("x.1");
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(heads(&runs), dotted);
+
+        for stored in gates.stored("x").unwrap() {
+            gates.delete(&stored).unwrap();
+        }
+        assert_eq!(gates.read("x"), (vec![], vec![]));
+        assert_eq!(heads(&gates.read("x.1").0), dotted);
+    }
+
+    #[test]
+    fn a_record_rotates_and_appends_only_once_it_holds_the_herd_s_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let gates = FileGates::new(dir.path());
+        let mut seeded = fill(&gates, "h");
+        let held = Lock::try_take(crate::lock::open(&gates.lock("h")).unwrap())
             .unwrap()
             .unwrap();
-        let state = dir.path().to_path_buf();
+        let (started, writer_started) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let gates = gates.clone();
+            move || {
+                started.send(()).unwrap();
+                gates.record("h", &run("new"))
+            }
+        });
 
-        let writer = std::thread::spawn(move || FileGates::new(&state).record("h", &run("a")));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let while_held = FileGates::new(dir.path()).read("h").0.len();
+        writer_started.recv().unwrap();
+        // Only gives the writer time to block; a rotation outside the lock
+        // would move the seeded runs before the holder's append.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut holders = serde_json::to_vec(&run("holder")).unwrap();
+        holders.push(b'\n');
+        let mut live = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(gates.live("h"))
+            .unwrap();
+        live.write_all(&holders).unwrap();
         drop(held);
         writer.join().unwrap().unwrap();
 
-        assert_eq!(while_held, 0);
-        assert_eq!(FileGates::new(dir.path()).read("h").0.len(), 1);
+        seeded.push("holder".into());
+        let runs_in = |path: PathBuf| -> Vec<GateRun> {
+            let text = fs::read_to_string(path).unwrap();
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        assert_eq!(heads(&runs_in(gates.rotated("h"))), seeded);
+        assert_eq!(heads(&runs_in(gates.live("h"))), ["new"]);
     }
 
     #[test]
