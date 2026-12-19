@@ -317,6 +317,10 @@ impl FileMailboxes {
             dir: dir.to_path_buf(),
         }
     }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
 impl Mailboxes for FileMailboxes {
