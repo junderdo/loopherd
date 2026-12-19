@@ -1319,6 +1319,9 @@ pub fn lead_regate_rounds(paths: &Paths, herd: &str) -> Result<u32> {
     let lead = file
         .lead
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
+    if let Some(rounds) = lead.regate_rounds {
+        return Ok(rounds);
+    }
     Ok(lead.switches().regate_rounds_over(&lead_defaults(paths)?).0)
 }
 

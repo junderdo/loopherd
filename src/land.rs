@@ -557,7 +557,7 @@ impl Github for GhCli {
     }
 
     fn tip(&self, branch: &str) -> Result<String> {
-        parse_ref(&self.api(&format!("git/ref/heads/{branch}"))?)
+        parse_ref(&self.api(&format!("git/ref/heads/{}", path_escaped(branch)))?)
     }
 
     fn merge(&self, pr: u64, sha: &str) -> Result<()> {
@@ -719,6 +719,20 @@ fn check(entry: RollupJson) -> Check {
         false => entry.name,
     };
     Check { name, state }
+}
+
+/// `branch` with every byte a URL path can't hold as is percent-encoded,
+/// its `/` kept, so a `#` or `%` in it reaches GitHub.
+fn path_escaped(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn parse_ref(json: &str) -> Result<String> {
@@ -1672,9 +1686,11 @@ esac
         );
 
         assert_eq!(gh.tip("stack/base").unwrap(), "abc");
+        gh.tip("fix#12 100%").unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("args")).unwrap(),
-            "api repos/o/r/git/ref/heads/stack/base\n"
+            "api repos/o/r/git/ref/heads/stack/base\n\
+             api repos/o/r/git/ref/heads/fix%2312%20100%25\n"
         );
     }
 

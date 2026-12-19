@@ -278,6 +278,12 @@ merge = false
         assert_eq!(get(&paths, "h", "lead.regate_rounds").unwrap(), "0");
         assert_eq!(rounds(), 0);
 
+        let config = crate::herd::config_file(&paths);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "[lead_defaults\n").unwrap();
+        assert_eq!(rounds(), 0, "the herd file's own value, config.toml broken");
+        fs::remove_file(&config).unwrap();
+
         assert!(unset(&paths, "h", "lead.regate_rounds").unwrap());
         assert_eq!(rounds(), crate::herd::DEFAULT_REGATE_ROUNDS);
         let err = set(&paths, "h", "lead.regate_rounds", "-1").unwrap_err();
