@@ -1315,6 +1315,8 @@ fn fed(mut command: Command, args: &[&str], input: Vec<u8>) -> Result<std::proce
     Ok(out)
 }
 
+#[cfg(any(windows, test))]
+mod held;
 #[cfg(windows)]
 mod removal;
 
@@ -8900,11 +8902,12 @@ mod windows_tests {
         let Removal::Kept(reason) = removal else {
             panic!("removed a held clone");
         };
-        assert!(reason.starts_with("still in use after 6 tries"), "{reason}");
+        let (holders, said) = reason.split_once("; Windows said ").expect(&reason);
         assert!(
-            reason.contains(&format!("(pid {})", std::process::id())),
+            holders.contains(&format!("(pid {})", std::process::id())),
             "{reason}"
         );
+        assert!(said.ends_with(" after 6 tries"), "{reason}");
         assert_eq!(current_branch(&wt), "feat/x");
         let siblings = std::fs::read_dir(wt.parent().unwrap()).unwrap().count();
         assert_eq!(siblings, 1, "a removal left something beside the clone");

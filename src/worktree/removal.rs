@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::Held;
+use super::held::{is_sharing_violation, named_holders};
 
 /// The waits between tries, while what holds a clone lets go.
 const BACKOFF: [Duration; 5] = [
@@ -159,10 +160,7 @@ fn holders_message(
         .chain(working.named.iter().map(|p| format!("{p} works inside it")))
         .collect();
     if !named.is_empty() {
-        return format!(
-            "still in use after {tries} tries ({e}): {}",
-            named.join(", ")
-        );
+        return named_holders(e, &named, tries);
     }
     let mut unasked = vec![];
     if file_holders.is_none() || !all_asked {
@@ -193,13 +191,6 @@ fn holders_message(
     } else {
         format!("{e}, after {tries} tries: {who}")
     }
-}
-
-fn is_sharing_violation(e: &std::io::Error) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-    e.raw_os_error().is_some_and(|code| {
-        [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].contains(&(code as u32))
-    })
 }
 
 /// Up to `cap` files under `dir`, nearest first, following no links.
@@ -340,6 +331,15 @@ mod tests {
             !message.contains("no process holds a file in it"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn windows_sharing_and_lock_violations_count_as_sharing_violations() {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let e = std::io::Error::from_raw_os_error(code as i32);
+            assert!(is_sharing_violation(&e), "{code}");
+        }
     }
 
     #[test]
