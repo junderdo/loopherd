@@ -7,6 +7,10 @@ unattended as `grill-batch`, never here (D298). Tell the human in this pane
 that LH-{card} is a batch card and the shepherd should retire this grill,
 then end your turn.
 
+If that show says the card has left Backlog, carries a `herd:` label other
+than `herd:{herd}`, or carries two `herd:` labels, don't claim it: run
+`loopherd report --kind question "<what changed>"` and stop.
+
 Otherwise claim the card first, so the herd's feed never starts a batch grill
 on it beside you: `scripts/trello move LH-{card} "In Progress"`, then comment
 `claimed by {name}`.
