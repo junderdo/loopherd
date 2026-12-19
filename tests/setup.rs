@@ -687,3 +687,38 @@ fn setup_names_the_package_when_claude_code_has_no_seccomp_filter_and_installs_n
         "setup installed the package"
     );
 }
+
+#[test]
+fn setup_renames_lead_defaults_new_cards_to_new_tasks_in_place() {
+    let config = Config::new(Some(
+        "[lead_defaults]\nmerge = true\nnew_cards = true # file follow-ups\n",
+    ));
+
+    let out = succeeded(&config.setup(&["--revive-on-startup", "false"]));
+
+    assert!(
+        out.contains("renamed [lead_defaults] new_cards to new_tasks"),
+        "{out}"
+    );
+    assert!(
+        config
+            .text()
+            .unwrap()
+            .starts_with("[lead_defaults]\nmerge = true\nnew_tasks = true # file follow-ups\n"),
+        "{:?}",
+        config.text()
+    );
+    let again = succeeded(&config.setup(&["--revive-on-startup", "false"]));
+    assert!(!again.contains("renamed"), "{again}");
+}
+
+#[test]
+fn setup_refused_on_a_bad_flag_leaves_new_cards_unrenamed() {
+    let text = "[lead_defaults]\nnew_cards = true\n";
+    let config = Config::new(Some(text));
+
+    let out = config.setup(&["--context", "window=abc"]);
+
+    assert!(!out.status.success());
+    assert_eq!(config.text().unwrap(), text);
+}

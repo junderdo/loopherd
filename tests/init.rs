@@ -60,7 +60,7 @@ jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || ex
 "#;
 
 const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
-    rebase = false\nnew_cards = false\ndesign_escalation = false\nblocked_dialogs = false\n\
+    rebase = false\nnew_tasks = false\ndesign_escalation = false\nblocked_dialogs = false\n\
     follow_ups_ready = false\n";
 
 struct Fixture {
@@ -484,7 +484,7 @@ fn the_lead_takes_its_switches_from_lead_defaults_and_a_prompt_file_beside_the_h
     assert!(
         herds.contains(
             "switches: merge on (herd file), install off (herd file), rebase on (herd file), \
-             new_cards off (herd file), design_escalation off (herd file), \
+             new_tasks off (herd file), design_escalation off (herd file), \
              blocked_dialogs off (herd file), follow_ups_ready off (herd file)"
         ),
         "{herds}"
@@ -11936,13 +11936,13 @@ fn on_a_terminal_a_yes_to_a_lead_asks_each_lead_default_and_writes_the_answers()
     assert!(
         shown.contains(
             "sets the lead defaults in config.toml: merge = true, \
-             install = false, rebase = true, new_cards = false"
+             install = false, rebase = true, new_tasks = false"
         ),
         "{shown}"
     );
     assert_eq!(
         fs::read_to_string(fixture.config().join("config.toml")).unwrap(),
-        "[lead_defaults]\nmerge = true\ninstall = false\nrebase = true\nnew_cards = false\n\
+        "[lead_defaults]\nmerge = true\ninstall = false\nrebase = true\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
     let herds = text(&fixture.loopherd(&["herds"]).stdout);
@@ -11981,7 +11981,7 @@ fn on_a_terminal_a_lead_asks_only_the_lead_defaults_config_toml_leaves_unset() {
     );
     assert_eq!(
         fs::read_to_string(&config).unwrap(),
-        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\ninstall = true\nnew_cards = false\n\
+        "# mine\n[lead_defaults]\nmerge = false\nrebase = true\ninstall = true\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
 }
@@ -12063,7 +12063,7 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_the_unset_lead_defaults_and_writes_t
     assert!(!shown.contains("How is it kept from merging?"), "{shown}");
     assert_eq!(
         fs::read_to_string(&config).unwrap(),
-        "[lead_defaults]\nrebase = false\nmerge = true\ninstall = false\nnew_cards = false\n\
+        "[lead_defaults]\nrebase = false\nmerge = true\ninstall = false\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
     assert_eq!(herd_toml(&fixture)["lead"]["merge"].as_bool(), Some(true));

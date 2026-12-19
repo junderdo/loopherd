@@ -14,7 +14,7 @@ use crate::broker::{self, LiveSession, SpawnWaiter};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
-use crate::ledger::{AgentRecord, Process};
+use crate::ledger::{AgentRecord, Outcome, Process};
 use crate::pause;
 use crate::process::Procs;
 use crate::report::Entry;
@@ -117,6 +117,14 @@ pub enum Request {
         member: String,
         force: bool,
     },
+    Note {
+        member: String,
+        text: String,
+    },
+    Reap {
+        member: String,
+        outcome: Outcome,
+    },
 }
 
 /// The verbs a member's host sends to write that member's stores here.
@@ -151,6 +159,8 @@ impl Request {
             Request::Retire { .. } => "retire",
             Request::Release { .. } => "release",
             Request::Restart { .. } => "restart",
+            Request::Note { .. } => "note",
+            Request::Reap { .. } => "reap",
         }
     }
 
@@ -173,7 +183,9 @@ impl Request {
             | Request::Add { .. }
             | Request::Retire { .. }
             | Request::Release { .. }
-            | Request::Restart { .. } => None,
+            | Request::Restart { .. }
+            | Request::Note { .. }
+            | Request::Reap { .. } => None,
         }
     }
 
@@ -238,6 +250,14 @@ impl Request {
             Request::Restart { member, force } => {
                 body["member"] = json!(member);
                 body["force"] = json!(force);
+            }
+            Request::Note { member, text } => {
+                body["member"] = json!(member);
+                body["text"] = json!(text);
+            }
+            Request::Reap { member, outcome } => {
+                body["member"] = json!(member);
+                body["outcome"] = json!(outcome);
             }
         }
         if let Some(member) = self.host_member() {
@@ -340,6 +360,23 @@ impl Request {
                 member: text("member")?,
                 force: flag("force"),
             }),
+            Some("note") => Ok(Request::Note {
+                member: text("member")?,
+                text: text("text")?,
+            }),
+            Some("reap") => Ok(Request::Reap {
+                member: text("member")?,
+                outcome: match body["outcome"].as_str() {
+                    Some("merged") => Outcome::Merged,
+                    Some("closed") => Outcome::Closed,
+                    _ => {
+                        return Err(format!(
+                            "refused: a reap request's outcome is merged or closed, not {}",
+                            body["outcome"]
+                        ));
+                    }
+                },
+            }),
             _ => Err(format!(
                 "refused: the host runs only tell, feed, pause, resume, mark_read, the member verbs \
                  {} and the host verbs {}, not {}",
@@ -356,6 +393,19 @@ impl Request {
 pub struct Done {
     pub code: i32,
     pub message: String,
+    /// The authority refused the request at once, as its host wasn't connected, so nothing ran.
+    pub unreached: bool,
+}
+
+impl Done {
+    /// The answer to a request the authority refused because `host` isn't connected.
+    pub fn not_connected(host: &str) -> Done {
+        Done {
+            code: REFUSED,
+            message: format!("refused: {}", LogError::HostNotConnected(host.into())),
+            unreached: true,
+        }
+    }
 }
 
 /// Who writes a host's events, as their write IDs show: `serve`, which is
@@ -421,10 +471,12 @@ fn publisher(write_id: &str) -> Option<&str> {
 }
 
 /// The verbs that start or end a member, an owner's alone.
-const MEMBER_VERBS: [&str; 4] = ["add", "retire", "release", "restart"];
+const MEMBER_VERBS: [&str; 6] = ["add", "retire", "release", "restart", "note", "reap"];
 
 /// The verbs a joined machine runs when addressed; the rest are the herd's host's.
-const MEMBER_HOST_VERBS: [&str; 5] = ["tell", "add", "retire", "release", "restart"];
+const MEMBER_HOST_VERBS: [&str; 7] = [
+    "tell", "add", "retire", "release", "restart", "note", "reap",
+];
 
 /// Finds the requests with no `request.done` yet of each herd defined here
 /// or no other writer publishes, and runs each once, in `seq` order.
@@ -548,6 +600,7 @@ impl Requests {
                             "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
                             MEMBER_HOST_VERBS.join(", ")
                         ),
+                        unreached: false,
                     };
                     (refused, None)
                 }
@@ -558,6 +611,7 @@ impl Requests {
                     done = Done {
                         code: 1,
                         message: format!("append {id}: {e}"),
+                        unreached: false,
                     };
                 }
             }
@@ -667,13 +721,11 @@ pub fn send(
         body["host"] = json!(to);
     }
     let seq = match append_retrying(log, herd, write_id, body) {
-        Err(e) if matches!(e.downcast_ref(), Some(LogError::HostNotConnected(_))) => {
-            return Ok(Done {
-                code: REFUSED,
-                message: format!("refused: {}", e.root_cause()),
-            });
-        }
-        sent => sent?,
+        Err(e) => match e.downcast_ref() {
+            Some(LogError::HostNotConnected(host)) => return Ok(Done::not_connected(host)),
+            _ => return Err(e),
+        },
+        Ok(seq) => seq,
     };
     let host = match to {
         Some(to) => Answerer::Host(to.into()),
@@ -709,6 +761,7 @@ pub fn send(
                 return Ok(Done {
                     code: event.body["code"].as_i64().unwrap_or(1) as i32,
                     message: event.body["message"].as_str().unwrap_or_default().into(),
+                    unreached: false,
                 });
             }
             Ok(Ok(_)) => {}
@@ -922,6 +975,7 @@ impl Desk<'_> {
                 let done = Done {
                     code: REFUSED,
                     message: why,
+                    unreached: false,
                 };
                 return (done, None);
             }
@@ -933,6 +987,7 @@ impl Desk<'_> {
                 let done = Done {
                     code: 1,
                     message: format!("{e:#}"),
+                    unreached: false,
                 };
                 return (done, None);
             }
@@ -963,7 +1018,9 @@ impl Desk<'_> {
             member_verb @ (Request::Add { .. }
             | Request::Retire { .. }
             | Request::Release { .. }
-            | Request::Restart { .. }) => self.member_verb(herd, member_verb, &actor, &mut kept),
+            | Request::Restart { .. }
+            | Request::Note { .. }
+            | Request::Reap { .. }) => self.member_verb(herd, member_verb, &actor, &mut kept),
             host_verb => self
                 .host_verb(herd, host_verb, &actor, &mut kept)
                 .map(|(code, event)| {
@@ -978,6 +1035,7 @@ impl Desk<'_> {
         let done = Done {
             code,
             message: kept.0.join("\n"),
+            unreached: false,
         };
         (done, logged)
     }
@@ -1004,7 +1062,12 @@ impl Desk<'_> {
                 let ledger = authority.ledger_mut();
                 match entries.contains_key(&member) {
                     true => drop(ledger.update(&member, &mut |r| {
+                        // Feed records after_merge here, which the member's host never reads.
+                        let same_run = r.created == record.created;
+                        let kept = r.after_merge.take().filter(|_| same_run);
+                        let after_merge = record.after_merge.clone().or(kept);
                         *r = (*record).clone();
+                        r.after_merge = after_merge;
                         Ok(())
                     })?),
                     false => ledger.record(*record)?,
@@ -1132,15 +1195,30 @@ impl Desk<'_> {
         let member = match &request {
             Request::Retire { member, .. }
             | Request::Release { member, .. }
-            | Request::Restart { member, .. } => Some(member),
+            | Request::Restart { member, .. }
+            | Request::Note { member, .. }
+            | Request::Reap { member, .. } => Some(member),
             _ => None,
         };
-        if let Some(member) = member
-            && self.hosted_here(herd, member, kept)?.is_none()
-        {
-            return Ok(REFUSED);
-        }
-        let op = match request {
+        let record = match member {
+            Some(member) => match self.hosted_here(herd, member, kept)? {
+                Some(record) => Some(record),
+                None => return Ok(REFUSED),
+            },
+            None => None,
+        };
+        let op = match (request, record) {
+            (Request::Note { member, text }, _) => {
+                let entry = Entry::new(SystemTime::now(), crate::report::Body::Note { text });
+                self.authority.mailboxes().append(&member, &entry)?;
+                return Ok(0);
+            }
+            (Request::Reap { outcome, .. }, Some(record)) => {
+                return Ok(self.reap(&record, outcome, kept));
+            }
+            (request, _) => request,
+        };
+        let op = match op {
             Request::Add {
                 template,
                 params,
@@ -1183,6 +1261,38 @@ impl Desk<'_> {
             other => bail!("{} isn't a member verb", other.verb()),
         };
         self.op(&op, Some(actor.requester.clone()), kept)
+    }
+
+    /// Retires `record`, which feed on the herd's host found finished as
+    /// `outcome`, as that feed retires its own members.
+    fn reap(&self, record: &AgentRecord, outcome: Outcome, kept: &mut Kept) -> i32 {
+        let mut authority = self.authority.clone();
+        let a = &self.authority;
+        let reaping = crate::feed::Reaping {
+            herdr: self.herdr,
+            procs: self.procs,
+            shepherd: a.shepherd(),
+            mailboxes: a.mailboxes(),
+            claude_dir: self.claude_dir.as_deref(),
+            lfs: self.lfs,
+            paths: self.paths,
+            guard: &crate::sandbox::Guard::new(self.paths.clone(), None),
+            own_pane: None,
+        };
+        let mut out = vec![];
+        let ledger = authority.ledger_mut();
+        let (retired, freed) =
+            crate::feed::retire_finished(&reaping, ledger, record, outcome, &mut out);
+        let code = match retired {
+            Ok(()) => 0,
+            Err(e) => {
+                out.push(format!("error: {e:#}"));
+                1
+            }
+        };
+        out.extend(freed);
+        kept.0.push(out.join("; "));
+        code
     }
 
     /// `member`'s record when it is of `herd` and runs on this machine; else
@@ -1892,6 +2002,7 @@ mod tests {
         let told = Done {
             code: 0,
             message: "told lh-1; it's working".into(),
+            unreached: false,
         };
         assert_eq!(answers, [told.clone(), told]);
         assert_eq!(host.herdr.prompts().len(), 1);
@@ -2343,6 +2454,74 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_host_notes_and_reaps_its_own_member_for_an_owner_alone() {
+        let host = Host::new();
+        let mut desktops = member("lh-2", "alpha");
+        desktops.host = Some("desktop".into());
+        host.desk().authority.ledger_mut().record(desktops).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let note = |member: &str| json!({"kind": "request", "verb": "note", "member": member, "text": "after_merge ok"});
+        let reap = |member: &str| json!({"kind": "request", "verb": "reap", "member": member, "outcome": "merged"});
+        for (n, (role, request)) in [
+            ("operator", note("lh-1")),
+            ("operator", reap("lh-1")),
+            ("owner", note("lh-2")),
+            ("owner", reap("lh-2")),
+            ("owner", note("lh-1")),
+            ("owner", reap("lh-1")),
+            ("owner", reap("lh-1")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("alpha", &format!("desk-{n}"), to_laptop_as(role, request));
+        }
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answered = codes(&host, "alpha");
+        assert_eq!(
+            answered[..5],
+            [
+                (2, "refused: only an owner may note".into()),
+                (2, "refused: only an owner may reap".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (0, String::new()),
+            ]
+        );
+        let (code, reaped) = &answered[5];
+        assert!(
+            *code == 0 && reaped.starts_with("retired lh-1; "),
+            "{answered:?}"
+        );
+        let (code, again) = &answered[6];
+        assert!(
+            *code == 0 && again.starts_with("lh-1 is already retired"),
+            "{answered:?}"
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert_eq!(entries["lh-1"].outcome, Some(Outcome::Merged));
+        assert!(!entries["lh-2"].retired);
+        let (mailbox, _) = host.desk().authority.mailboxes().history("lh-1").unwrap();
+        let notes: Vec<&Body> = mailbox.iter().map(|e| &e.body).collect();
+        assert_eq!(
+            notes,
+            [&Body::Note {
+                text: "after_merge ok".into()
+            }]
+        );
+        assert!(
+            host.desk()
+                .authority
+                .mailboxes()
+                .history("lh-2")
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_member_verb_from_an_operator_or_for_a_member_hosted_elsewhere_is_refused() {
         let host = Host::new();
         let mut desktops = member("lh-2", "alpha");
@@ -2731,6 +2910,7 @@ mod tests {
             Done {
                 code: 0,
                 message: "told lh-1; it's working".into(),
+                unreached: false,
             }
         );
         assert_eq!(
@@ -2809,6 +2989,69 @@ mod tests {
             .filter(|e| e.body["member"] == member && e.body["kind"] != "request")
             .map(|e| e.body["kind"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_laptops_member_set_keeps_the_after_merge_the_desktop_recorded() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lt-1", &mut |r| {
+                r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                Ok(())
+            })
+            .unwrap();
+        let retired = AgentRecord {
+            retired: true,
+            ..laptops("lt-1")
+        };
+        let record = json!({"record": serde_json::to_value(&retired).unwrap()});
+        host.send(
+            "alpha",
+            "laptop-1",
+            laptop(host_verb("member_set", "lt-1", record)),
+        );
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(answers(&host, "alpha"), [(0, String::new())]);
+        let stored = &authority.ledger().entries().unwrap()["lt-1"];
+        assert!(stored.retired);
+        assert_eq!(stored.after_merge, Some(crate::ledger::AfterMerge::Noted));
+    }
+
+    #[test]
+    fn a_laptops_member_set_for_a_new_run_under_the_name_drops_the_old_runs_after_merge() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lt-1", &mut |r| {
+                r.retired = true;
+                r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                Ok(())
+            })
+            .unwrap();
+        let readded = AgentRecord {
+            created: "2026-12-18T00:00:00Z".into(),
+            ..laptops("lt-1")
+        };
+        let record = json!({"record": serde_json::to_value(&readded).unwrap()});
+        host.send(
+            "alpha",
+            "laptop-1",
+            laptop(host_verb("member_set", "lt-1", record)),
+        );
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(answers(&host, "alpha"), [(0, String::new())]);
+        assert_eq!(authority.ledger().entries().unwrap()["lt-1"], readded);
     }
 
     #[test]
@@ -3253,6 +3496,18 @@ mod tests {
                 member: "pr-7".into(),
                 force: false,
             },
+            Request::Note {
+                member: "pr-7".into(),
+                text: "after_merge ok".into(),
+            },
+            Request::Reap {
+                member: "pr-7".into(),
+                outcome: Outcome::Merged,
+            },
+            Request::Reap {
+                member: "pr-7".into(),
+                outcome: Outcome::Closed,
+            },
         ]
         .map(|request| {
             assert_eq!(Request::parse(&request.body()), Ok(request.clone()));
@@ -3274,7 +3529,24 @@ mod tests {
                 json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
                 json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
+                json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),
             ]
         );
+    }
+
+    #[test]
+    fn a_reap_for_an_outcome_but_merged_or_closed_is_refused() {
+        for outcome in [json!("retired"), json!(null)] {
+            let body =
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": outcome});
+            assert_eq!(
+                Request::parse(&body),
+                Err(format!(
+                    "refused: a reap request's outcome is merged or closed, not {outcome}"
+                ))
+            );
+        }
     }
 }

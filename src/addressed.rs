@@ -16,6 +16,7 @@ pub struct Addressed {
     pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
     /// What to do when the authority can't be reached.
     unreached: &'static str,
+    serves: bool,
     joined: bool,
 }
 
@@ -24,11 +25,13 @@ impl Addressed {
         label: String,
         pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
         unreached: &'static str,
+        serves: bool,
     ) -> Self {
         Addressed {
             label,
             pairing,
             unreached,
+            serves,
             joined: false,
         }
     }
@@ -38,13 +41,13 @@ impl Addressed {
         let pairing = Box::new(move || serve::local(&config));
         let unreached =
             "start `loopherd authority serve`, or restart it to pair this machine's CLI anew";
-        Addressed::new(label, pairing, unreached)
+        Addressed::new(label, pairing, unreached, true)
     }
 
     /// A machine paired with a remote authority, through its pairing.
     pub fn paired(config: PathBuf, label: String) -> Self {
         let pairing = Box::new(move || serve::joined(&config));
-        Addressed::new(label, pairing, "check the authority is up")
+        Addressed::new(label, pairing, "check the authority is up", false)
     }
 
     /// A machine joined to an authority, which hosts no herd of its own.
@@ -59,6 +62,10 @@ impl Addressed {
 impl Elsewhere for Addressed {
     fn label(&self) -> &str {
         &self.label
+    }
+
+    fn serves(&self) -> bool {
+        self.serves
     }
 
     fn joined(&self) -> bool {

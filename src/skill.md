@@ -168,7 +168,7 @@ For an unled herd, offer `loopherd lead <herd>` when:
 
 1. two or more workers are open and a PR waits for review;
 2. the human says they're stepping away;
-3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);
+3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);
 4. a second herd runs.
 
 Offer once per trigger per session. Each offer states its cost, another
@@ -372,10 +372,10 @@ What differs from the shepherd:
   | `merge` | merge a verified PR |
   | `install` | install loopherd and its hooks while feeding |
   | `rebase` | have a member rebase and force-push |
-  | `new_cards` | create follow-up tasks for minor or out-of-scope findings |
+  | `new_tasks` | create follow-up tasks for minor or out-of-scope findings |
   | `design_escalation` | settle a design question a member raises |
   | `blocked_dialogs` | answer a member's blocking dialog |
-  | `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_cards` on |
+  | `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_tasks` on |
 
   When `merge`, `install` or `rebase` is off, the PreToolUse hook also
   blocks the commands that need it, and with `merge` off your watch tells
@@ -430,7 +430,7 @@ What differs from the shepherd:
   After the `no workers open` form, the question says the herd has no
   work running. Never mark a task ready yourself; the shepherd does it
   once the human approves. The one exception is a qualifying review
-  follow-up with `new_cards` and `follow_ups_ready` on (see Review
+  follow-up with `new_tasks` and `follow_ups_ready` on (see Review
   rounds).
 - **Herd labels.** When herds share your tracker, split by `herd:<name>`
   labels (D280), every task you file, follow-ups included, carries your

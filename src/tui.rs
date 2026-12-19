@@ -2021,7 +2021,7 @@ max = 3
         let terminal = render_at(&app, now, 250, 30);
         assert!(
             title_row(&terminal, "loopherd-ui").starts_with(
-                "│╭ loopherd-ui  ⏸ freeze  merge install rebase cards design dialogs ready ╮╭ b "
+                "│╭ loopherd-ui  ⏸ freeze  merge install rebase tasks design dialogs ready ╮╭ b "
             ),
             "{:#?}",
             lines(&terminal)
@@ -2040,7 +2040,7 @@ max = 3
         let terminal = render_tall(&app, now);
         assert!(
             title_row(&terminal, "prs")
-                .starts_with("│╭ prs  merge install rebase cards design dialogs ready ─"),
+                .starts_with("│╭ prs  merge install rebase tasks design dialogs ready ─"),
             "{:#?}",
             lines(&terminal)
         );
@@ -2056,7 +2056,7 @@ max = 3
         assert!(on("install"), "from lead_defaults");
         assert!(dim("rebase"), "the herd file over lead_defaults");
         assert!(
-            dim("cards") && dim("design") && dim("dialogs") && dim("ready"),
+            dim("tasks") && dim("design") && dim("dialogs") && dim("ready"),
             "off when neither sets it"
         );
     }

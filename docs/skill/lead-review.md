@@ -40,7 +40,7 @@ what's missing, since a restart
 before the handoff leaves no record of a gathering. The
 follow-up goes where Review rounds below says:
 one follow-up task per PR, or the member's next PR in the same card's
-stack; with `new_cards` off, a question to the human. Later rounds don't
+stack; with `new_tasks` off, a question to the human. Later rounds don't
 repeat earlier rounds' minors and nits, so a failed round's live only in
 its file. Members can't read your scratch dir: forward only a failing
 round's blocking findings, in a PR comment holding those, then each
@@ -97,8 +97,8 @@ each downgraded or dropped finding with its reason, unnumbered. Minor findings f
 hold the merge: they go to one follow-up task per PR, or, when the
 member has a next PR in the same card's stack, into that PR's scope,
 recorded in a comment on the card naming PR <n> (on PR <n> itself where
-the tracker has no comments). With `new_cards` off, list the follow-up minors in a question to the
-human rather than creating a task. With `new_cards` and
+the tracker has no comments). With `new_tasks` off, list the follow-up minors in a question to the
+human rather than creating a task. With `new_tasks` and
 `follow_ups_ready` on, file a qualifying follow-up with `--label
 ready-for-agent --label blocked` and the line `blocked-by: <parent key>`
 in its description, in your tracker's key form, so it becomes claimable

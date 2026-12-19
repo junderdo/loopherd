@@ -11,7 +11,7 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, RawString, Table, TableLike, Value};
 
 use crate::context::{self, Limit, check_limit, check_tokens};
-use crate::herd::SwitchValues;
+use crate::herd::{self, SwitchValues};
 use crate::line_ending;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
@@ -332,11 +332,35 @@ pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()>
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_like_mut()
             .context("lead_defaults is not a table")?;
+        herd::rename_new_cards(table);
         for &(name, on) in switches {
             replace_value(table, name, Value::from(on));
         }
         Ok(())
     })
+}
+
+/// Renames `[lead_defaults]`'s `new_cards` to `new_tasks` where it stands,
+/// keeping its comments; false, writing nothing, when it has none. Refuses
+/// a table that also sets `new_tasks`.
+pub fn rename_new_cards(config: &Path) -> Result<bool> {
+    let doc: DocumentMut = read_text(config)?
+        .parse()
+        .with_context(|| config.display().to_string())?;
+    let has = (doc.get("lead_defaults").and_then(Item::as_table_like))
+        .is_some_and(|table| table.contains_key(herd::NEW_CARDS));
+    if has {
+        edit(config, |doc| {
+            if let Some(table) = doc
+                .get_mut("lead_defaults")
+                .and_then(Item::as_table_like_mut)
+            {
+                herd::rename_new_cards(table);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(has)
 }
 
 /// The keys `config get`, `set` and `unset` take.
@@ -764,6 +788,7 @@ fn read_text(config: &Path) -> Result<String> {
 }
 
 fn check(text: &str) -> Result<ConfigFile> {
+    herd::one_new_tasks(text, "lead_defaults")?;
     let file: ConfigFile = toml::from_str(text)?;
     let shepherd = file.shepherd.as_ref().and_then(|s| s.context_limit);
     check_limit("default_context_limit", file.default_context_limit)?;
@@ -795,7 +820,7 @@ mod tests {
             merge: Some(merge),
             install: Some(install),
             rebase: Some(false),
-            new_cards: Some(false),
+            new_tasks: Some(false),
             design_escalation: Some(false),
             blocked_dialogs: Some(false),
             follow_ups_ready: Some(false),
@@ -969,7 +994,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "# mine\r\ncontext_window = 1000000\r\n\r\n[lead_defaults]\r\n\
-             merge = true\r\ninstall = false\r\nrebase = false\r\nnew_cards = false\r\n\
+             merge = true\r\ninstall = false\r\nrebase = false\r\nnew_tasks = false\r\n\
              design_escalation = false\r\nblocked_dialogs = false\r\nfollow_ups_ready = false\r\n"
         );
     }
@@ -995,6 +1020,66 @@ mod tests {
         let err = format!("{:#}", set_lead_defaults(&path, "merge").unwrap_err());
         assert!(err.contains("context_window"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "context_window = 1\n");
+    }
+
+    #[test]
+    fn lead_defaults_setting_new_tasks_and_new_cards_are_refused_naming_both() {
+        let (_dir, path) = config_with(Some(
+            "[lead_defaults]\nnew_tasks = true\nnew_cards = false\n",
+        ));
+        let err = format!("{:#}", read(&path).unwrap_err());
+        assert!(
+            err.contains(
+                "lead_defaults: set one of new_tasks and new_cards, its old name, not both"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn writing_lead_defaults_renames_new_cards_in_place_keeping_its_comments() {
+        let (_dir, path) = config_with(Some(
+            "[lead_defaults]\nmerge = true\n# file follow-ups\nnew_cards = true # mine\nrebase = true\n",
+        ));
+        set_lead_switches(&path, &[("merge", false)]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nmerge = false\n# file follow-ups\nnew_tasks = true # mine\nrebase = true\n"
+        );
+        set_lead_switches(&path, &[("new_tasks", false)]).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\nnew_tasks = false # mine\n")
+        );
+    }
+
+    #[test]
+    fn renaming_new_cards_beside_new_tasks_is_refused_and_keeps_both() {
+        let both = "[lead_defaults]\nnew_tasks = false\nnew_cards = true # mine\n";
+        let (_dir, path) = config_with(Some(both));
+        let err = format!("{:#}", rename_new_cards(&path).unwrap_err());
+        assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        let err = format!(
+            "{:#}",
+            set_lead_switches(&path, &[("merge", true)]).unwrap_err()
+        );
+        assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), both);
+    }
+
+    #[test]
+    fn renaming_new_cards_reports_whether_there_was_one() {
+        let (_dir, path) = config_with(Some("[lead_defaults]\nnew_cards = false\n"));
+        assert!(rename_new_cards(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nnew_tasks = false\n"
+        );
+        assert!(!rename_new_cards(&path).unwrap());
+        let (_dir, missing) = config_with(None);
+        assert!(!rename_new_cards(&missing).unwrap());
+        assert!(!missing.exists());
     }
 }
 
