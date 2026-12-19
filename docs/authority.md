@@ -171,7 +171,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
-  `--device`, or `revoke` the old one first.
+  `--device`, or `revoke` the old one first. The name of another person's
+  revoked device fails with `device_name_taken`; pick another.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -427,6 +428,11 @@ tracker as that person, with their machine's credentials
    tracker CLI's own login. The herd's repo says which in its tracker doc,
    such as `docs/agents/issue-tracker.md`. Without them, every claim and
    comment a member makes on this machine fails.
+
+Their machine hosts members without being promoted: an operator's device
+writes its own members' stores on the herd's host, and nothing else
+([D369](decisions/D369.md) item 8). Adding, retiring, releasing or
+restarting a member there from another machine is still an owner's.
 
 Every gh account in a template's prompt is written `{gh_account}`, which
 `add` fills with this machine's account. `loopherd herds` shows it as
