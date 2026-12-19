@@ -434,7 +434,10 @@ handoff and its file are there. Otherwise the lead is working; leave it,
 or `loopherd tell` it to re-arm if its watch is down (`loopherd revive --name
 lead-loopherd-core` if its Claude is gone, which prompts it to re-arm). A lead whose prompt predates D188
 stops on `drained` with no handoff in its reports; `loopherd tell` that one
-to re-arm instead.
+to re-arm instead. Never ask for `--force` after a revive on a worker or on a
+lead outside a drain: tell a worker to rewrite its handoff and report `--kind
+handoff`, then plain-restart it; leave such a lead, or tell it to re-arm
+(`loopherd docs revive`, D207).
 
 ## GitHub issues
 
