@@ -453,8 +453,8 @@ fn resume_from_moved_handoff(
          (`docs/agents/shepherd.md` unless that repo's AGENTS.md says otherwise), and \
          continue from the handoff's next steps, each by \
          the procedure in the runbook of the step's repo (the repo its work is in), \
-         else in the runbook of the repo you run in, else the handoff's method; where a \
-         runbook and the handoff disagree, that runbook wins.{warning}",
+         else in the runbook of the repo you run in, else the handoff's method; where the \
+         runbook it falls to and the handoff disagree, that runbook wins.{warning}",
         s.name,
         read.display(),
         humantime::format_rfc3339_seconds(written),

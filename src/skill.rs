@@ -955,12 +955,14 @@ pub(crate) mod tests {
         assert!(read < write, "reading reports comes after writing: {own}");
     }
 
-    /// The step's repo's runbook, then the one the shepherd runs beside, then the handoff (D216).
+    /// The step's repo's runbook, then the one the shepherd runs beside, then the handoff, and
+    /// the runbook the chain picked wins (D216).
     pub(crate) fn assert_fallback_chain(text: &str) {
         let chain = [
             "the procedure in the runbook of the step's repo (the repo its work is in)",
             "else in the runbook of the repo you run in",
             "else the handoff's method",
+            "where the runbook it falls to and the handoff disagree, that runbook wins",
         ];
         let at: Vec<usize> = chain
             .iter()
