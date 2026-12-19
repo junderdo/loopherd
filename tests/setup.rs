@@ -152,14 +152,14 @@ fn a_first_setup_asks_the_lead_switches_then_the_limits_but_not_the_window() {
     assert_eq!(on(&values, "blocked_dialogs"), Some(false));
     assert_eq!(int(&values, "context_window"), None);
     assert_eq!(int(&values, "default_context_limit"), Some(500_000));
-    assert_eq!(int(&values, "shepherd.context_limit"), Some(500_000));
-    assert!(out.contains("set shepherd.context_limit = 500000"), "{out}");
+    assert_eq!(int(&values, "shepherd.context_limit"), None);
+    assert!(!out.contains("set shepherd.context_limit"), "{out}");
     let text = config.text().unwrap();
     assert!(text.starts_with("# mine\n"), "{text}");
 }
 
 #[test]
-fn enter_saves_each_unset_limit_shown_but_not_the_window() {
+fn enter_saves_an_unset_default_limit_but_leaves_the_shepherd_following_it() {
     let text = "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n";
     let config = Config::new(Some(text));
 
@@ -174,20 +174,17 @@ fn enter_saves_each_unset_limit_shown_but_not_the_window() {
             && out.contains("= 250,000 tokens"),
         "{out}"
     );
-    assert!(
-        out.contains("set default_context_limit = 250000")
-            && out.contains("set shepherd.context_limit = 250000"),
-        "{out}"
-    );
+    assert!(out.contains("set default_context_limit = 250000"), "{out}");
+    assert!(!out.contains("set shepherd.context_limit"), "{out}");
     let values = config.values();
     assert_eq!(int(&values, "context_window"), None);
     assert_eq!(int(&values, "default_context_limit"), Some(250_000));
-    assert_eq!(int(&values, "shepherd.context_limit"), Some(250_000));
+    assert_eq!(int(&values, "shepherd.context_limit"), None);
     assert_eq!(on(&values, "merge"), Some(true));
 }
 
 #[test]
-fn enter_keeps_a_limit_already_set_and_saves_only_the_unset_one() {
+fn enter_keeps_a_limit_already_set_and_writes_no_shepherd_limit() {
     let text = "default_context_limit = 300000\n\n[lead_defaults]\nmerge = true\n\n\
                 [herdr_plugin]\nrevive_on_startup = false\n";
     let config = Config::new(Some(text));
@@ -196,35 +193,41 @@ fn enter_keeps_a_limit_already_set_and_saves_only_the_unset_one() {
         return;
     };
 
-    assert!(!out.contains("set default_context_limit"), "{out}");
-    assert!(out.contains("set shepherd.context_limit = 300000"), "{out}");
-    let values = config.values();
-    assert_eq!(int(&values, "context_window"), None);
-    assert_eq!(int(&values, "default_context_limit"), Some(300_000));
-    assert_eq!(int(&values, "shepherd.context_limit"), Some(300_000));
+    assert!(
+        out.contains("shepherd.context_limit: ") && out.contains("[300000]"),
+        "{out}"
+    );
+    assert!(!out.contains("set "), "{out}");
+    assert_eq!(config.text().unwrap(), text);
 }
 
 #[test]
-fn enter_saves_the_tokens_it_echoed_when_the_percentage_shown_rounds_down() {
-    let config = Config::new(Some("context_window = 400000\n"));
+fn enter_on_an_unset_limit_shows_and_saves_tokens_at_a_set_window() {
+    for (window, tokens, shown) in [
+        (400_000, 250_000, "[250000]"),
+        (1_000_000, 250_000, "[250000]"),
+        (200_000, 160_000, "[160000]"),
+    ] {
+        let config = Config::new(Some(&format!("context_window = {window}\n")));
 
-    let Some(out) = config.setup_on_terminal(&["--context"], "\n\n\n") else {
-        return;
-    };
+        let Some(out) = config.setup_on_terminal(&["--context"], "\n\n\n") else {
+            return;
+        };
 
-    assert!(
-        out.contains("[62%]") && out.contains("= 250,000 tokens"),
-        "{out}"
-    );
-    assert!(
-        out.contains("set default_context_limit = 250000")
-            && out.contains("set shepherd.context_limit = 250000"),
-        "{out}"
-    );
-    let values = config.values();
-    assert_eq!(int(&values, "context_window"), Some(400_000));
-    assert_eq!(int(&values, "default_context_limit"), Some(250_000));
-    assert_eq!(int(&values, "shepherd.context_limit"), Some(250_000));
+        assert!(
+            out.contains("default_context_limit: ") && out.contains(shown),
+            "{out}"
+        );
+        assert!(!out.contains("%]"), "{out}");
+        assert!(
+            out.contains(&format!("set default_context_limit = {tokens}")),
+            "{out}"
+        );
+        let values = config.values();
+        assert_eq!(int(&values, "context_window"), Some(window));
+        assert_eq!(int(&values, "default_context_limit"), Some(tokens));
+        assert_eq!(int(&values, "shepherd.context_limit"), None);
+    }
 }
 
 #[test]
@@ -267,17 +270,15 @@ fn once_every_group_is_set_setup_asks_nothing_until_again() {
         out.contains("merge: merge a PR its reviewer verified? [Y/n]"),
         "{out}"
     );
-    assert!(out.contains("[1000000]") && out.contains("[25%]"), "{out}");
+    assert!(
+        out.contains("[1000000]") && out.contains("[250000]"),
+        "{out}"
+    );
     let values = config.values();
     assert_eq!(on(&values, "merge"), Some(true));
     assert_eq!(on(&values, "rebase"), Some(true));
     assert_eq!(int(&values, "context_window"), Some(1_000_000));
-    assert_eq!(
-        values
-            .get("default_context_limit")
-            .and_then(toml::Value::as_str),
-        Some("25%")
-    );
+    assert_eq!(int(&values, "default_context_limit"), Some(250_000));
     assert_eq!(int(&values, "shepherd.context_limit"), Some(300_000));
 }
 
@@ -370,10 +371,7 @@ fn a_bare_group_flag_asks_just_that_group() {
     assert!(!out.contains("merge a PR"), "{out}");
     assert!(out.contains("over the cap of 800000"), "{out}");
     let values = config.values();
-    assert_eq!(
-        values.keys().collect::<Vec<_>>(),
-        ["default_context_limit", "shepherd"]
-    );
+    assert_eq!(values.keys().collect::<Vec<_>>(), ["default_context_limit"]);
 }
 
 #[test]
@@ -494,6 +492,51 @@ fn a_smaller_window_is_refused_when_a_limit_already_set_goes_over_its_cap() {
     assert_eq!(
         config.values()["default_context_limit"].as_integer(),
         Some(200000)
+    );
+}
+
+#[test]
+fn a_stored_percentage_over_80_does_not_block_a_new_window() {
+    let text = "default_context_limit = \"90%\"\n[shepherd]\ncontext_limit = \"100%\"\n";
+    let config = Config::new(Some(text));
+
+    succeeded(&config.setup(&["--context", "window=2M"]));
+
+    let values = config.values();
+    assert_eq!(int(&values, "context_window"), Some(2_000_000));
+    assert_eq!(values["default_context_limit"].as_str(), Some("90%"));
+    assert_eq!(int(&values, "shepherd.context_limit"), None);
+    assert_eq!(values["shepherd"]["context_limit"].as_str(), Some("100%"));
+}
+
+#[test]
+fn at_a_window_whose_cap_is_under_the_floor_a_percentage_is_over_it_only_past_80() {
+    let config = Config::new(None);
+
+    succeeded(&config.setup(&["--context", "window=10000,limit=50%"]));
+    assert_eq!(
+        config.values()["default_context_limit"].as_str(),
+        Some("50%")
+    );
+
+    let out = config.setup(&["--context", "window=12499,limit=81%"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("81% is over the cap of 9996"), "{err}");
+}
+
+#[test]
+fn a_percentage_answer_floored_over_the_cap_echoes_the_cap() {
+    let config = Config::new(Some("context_window = 10000\n"));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "\n50%\n\n") else {
+        return;
+    };
+
+    assert!(out.contains("= 8,000 tokens (50% of 10,000)"), "{out}");
+    assert_eq!(
+        config.values()["default_context_limit"].as_str(),
+        Some("50%")
     );
 }
 

@@ -348,6 +348,7 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
     let (out, err, code) = laptop.run_loopherd(&["herds"], "");
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.starts_with("alpha  repo /r"), "{out}");
+    assert!(out.contains("\n  shepherd shepherd\n"), "{out}");
 
     let (out, err, code) = laptop.run_loopherd(&["reports"], "");
     assert_eq!(code, Some(0), "{err}");
@@ -426,6 +427,15 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
         )
     );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
+    let (out, err, code) = laptop.run_loopherd(&["shepherd", "claim", "--split", "alpha"], "");
+    let said = format!(
+        "loopherd shepherd claim: `shepherd claim --split` writes herd files, which stay on the \
+         herd's host; this machine is joined to {url} (D277)\n"
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        ("", said.as_str(), Some(1))
+    );
 
     let config = laptop.config().join("config.toml");
     let joined = std::fs::read_to_string(&config).unwrap();

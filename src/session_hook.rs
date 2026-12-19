@@ -133,6 +133,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: socket.map(PathBuf::from),

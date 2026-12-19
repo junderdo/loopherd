@@ -33,7 +33,7 @@ const SESSION_LATER: &str = "the Stop hook records it at the member's first stop
 /// How long a new tab's shell gets to run its rc files, apart from `ready_timeout`.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const PROMPT_KEYS: [&str; 4] = ["name", "branch", "worktree", "pane"];
+const PROMPT_KEYS: [&str; 5] = ["name", "branch", "worktree", "pane", "shepherd"];
 
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
@@ -47,6 +47,9 @@ pub struct SpawnRequest {
     pub shell_timeout: Duration,
     pub claude_args: Vec<String>,
     pub member_of: Option<MemberOf>,
+    /// The named shepherd whose pane runs the spawn, recorded on a member
+    /// in no herd so that shepherd's watch reads it.
+    pub shepherd: Option<String>,
 }
 
 /// What the agent's worktree has checked out.
@@ -345,6 +348,7 @@ pub fn spawn(
         outcome: None,
         released_at: None,
         herd: req.member_of.as_ref().map(|m| m.herd.clone()),
+        shepherd: req.shepherd.clone().filter(|_| req.member_of.is_none()),
         template: req.member_of.as_ref().and_then(|m| m.template.clone()),
         params: req
             .member_of
@@ -527,6 +531,9 @@ fn render_prompt(
         ("worktree", worktree.as_str()),
         ("pane", tab.pane_id.as_str()),
     ]);
+    // A herd member's shepherd comes with its herd's values; a member in no herd is its adder's.
+    let adder = req.shepherd.as_deref().unwrap_or(crate::context::SHEPHERD);
+    values.entry("shepherd").or_insert(adder);
     let text = template.render(&values)?;
     if let Some(Prompt { source, .. }) = &req.prompt
         && text.trim().is_empty()
@@ -546,6 +553,9 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
     if name == SHEPHERD {
         bail!("{name} is reserved: the shepherd's handoff is handoffs/{SHEPHERD}/");
+    }
+    if crate::context::is_shepherd(name) {
+        bail!("{name} is reserved: shepherd-<name> is a shepherd's name");
     }
     Ok(())
 }
@@ -704,6 +714,7 @@ mod tests {
             shell_timeout: SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         }
     }
 
@@ -898,7 +909,18 @@ mod tests {
             "name: shepherd is reserved: the shepherd's handoff is handoffs/shepherd/"
         );
         assert!(herdr.tabs().is_empty());
-        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).is_ok());
+    }
+
+    #[test]
+    fn a_named_shepherds_name_is_reserved_as_the_shepherds_is() {
+        let herdr = herdr();
+        let err = run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: shepherd-2 is reserved: shepherd-<name> is a shepherd's name"
+        );
+        assert!(herdr.tabs().is_empty());
+        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherds")).is_ok());
     }
 
     #[test]
@@ -1634,6 +1656,24 @@ mod tests {
     }
 
     #[test]
+    fn a_member_in_no_herd_pings_the_shepherd_that_spawned_it_else_the_default() {
+        for (adder, pinged) in [
+            (Some("shepherd-caelum"), "ping shepherd-caelum"),
+            (None, "ping shepherd"),
+        ] {
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let req = SpawnRequest {
+                prompt: Some("ping {shepherd}".into()),
+                shepherd: adder.map(str::to_string),
+                ..request("a")
+            };
+            run(&herdr, &mut ledger, &req).unwrap();
+            assert_eq!(herdr.prompts()[0].1, pinged);
+        }
+    }
+
+    #[test]
     fn spawn_records_no_herd_or_template() {
         let mut ledger = MemLedger::default();
         run(&herdr(), &mut ledger, &request("a")).unwrap();
@@ -1668,6 +1708,24 @@ mod tests {
         assert_eq!(herdr.prompts()[0].1, "a prs 1050");
         assert_eq!(ledger.0["a"].herd.as_deref(), Some("prs"));
         assert_eq!(ledger.0["a"].template.as_deref(), Some("pr"));
+    }
+
+    #[test]
+    fn a_named_shepherds_spawn_records_it_on_a_member_in_no_herd_only() {
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        let by = |name: &str, member_of: Option<MemberOf>| SpawnRequest {
+            shepherd: Some("shepherd-prs".into()),
+            member_of,
+            ..request(name)
+        };
+        run(&herdr, &mut ledger, &by("solo", None)).unwrap();
+        run(&herdr, &mut ledger, &by("a", Some(member_of()))).unwrap();
+        run(&herdr, &mut ledger, &request("plain")).unwrap();
+
+        assert_eq!(ledger.0["solo"].shepherd.as_deref(), Some("shepherd-prs"));
+        assert_eq!(ledger.0["a"].shepherd, None, "its herd names its shepherd");
+        assert_eq!(ledger.0["plain"].shepherd, None);
     }
 
     #[test]

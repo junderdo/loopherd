@@ -271,7 +271,7 @@ pub fn stats(
                 .flatten()
                 .rev()
                 .find_map(|(_, e)| match &e.body {
-                    Body::Done { text } => crate::github::last_pr_link(text),
+                    Body::Done { text } => crate::github::first_pr_link(text),
                     _ => None,
                 });
             let merged_at = retired_at.filter(|_| record.outcome == Some(Outcome::Merged));

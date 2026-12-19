@@ -289,6 +289,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("prs".into()),
+            shepherd: None,
             template: Some("pr".into()),
             params: None,
             socket: None,

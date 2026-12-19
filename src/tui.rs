@@ -68,6 +68,9 @@ const HEADINGS: [&str; 6] = ["NAME", "STATUS", "", "PR", "BRANCH", "PANE"];
 const GAUGE: usize = 3;
 /// The branch's leading characters the list must show for the detail to go beside it.
 const BRANCH_SHOWN: usize = 8;
+
+/// A member's STATUS suffix while a lead's reviewer checks its PR.
+const REVIEWER_RUNNING: &str = " · reviewer running";
 /// The narrowest detail that goes beside the list.
 const DETAIL_BESIDE_MIN_WIDTH: u16 = 40;
 
@@ -557,10 +560,18 @@ impl App {
         ])
         .areas(inner);
         frame.render_widget(self.banner(banner.width), banner);
-        let panels = self.panels(now);
-        let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
-        let least = panels.iter().map(|p| p.least).max().unwrap_or(0);
         let room = body.width.saturating_sub(DETAIL_BESIDE_MIN_WIDTH);
+        let least = |panels: &[Panel]| panels.iter().map(|p| p.least).max().unwrap_or(0);
+        let mut panels = self.panels(now, true);
+        // A reviewer starting shouldn't push the detail under the list.
+        if least(&panels) > room {
+            let unmarked = self.panels(now, false);
+            if least(&unmarked) <= room {
+                panels = unmarked;
+            }
+        }
+        let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
+        let least = least(&panels);
         match self.detail(now) {
             Some(detail) if panels.iter().any(|p| p.table) && least <= room => {
                 let [list, side] =
@@ -934,7 +945,9 @@ impl App {
         notes
     }
 
-    fn panels(&self, now: Instant) -> Vec<Panel> {
+    /// The herd tables and strays; `marked` adds [`REVIEWER_RUNNING`] to
+    /// each STATUS a lead's reviewer checks.
+    fn panels(&self, now: Instant, marked: bool) -> Vec<Panel> {
         let Some(read) = &self.read else {
             return vec![];
         };
@@ -972,10 +985,10 @@ impl App {
                         if let Some(gate) = self.gates.status(m) {
                             cells[1] = format!("{} · {gate}", cells[1]);
                         }
-                        if reviews.values().any(|name| *name == m.name) {
-                            cells[1] = format!("{} · reviewer running", cells[1]);
+                        if marked && reviews.values().any(|name| *name == m.name) {
+                            cells[1].push_str(REVIEWER_RUNNING);
                         }
-                        let pr = self.mail.pr(&m.name);
+                        let pr = self.mail.pr(m);
                         cells.insert(
                             2,
                             pr.map(|pr| format!("#{}", pr.number)).unwrap_or_default(),
@@ -1216,7 +1229,7 @@ type Reviews<'a> = BTreeMap<&'a str, &'a str>;
 fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
     let mut prs: BTreeMap<u64, Option<&str>> = BTreeMap::new();
     for m in members {
-        if let Some(pr) = mail.pr(&m.name) {
+        if let Some(pr) = mail.pr(m) {
             prs.entry(pr.number)
                 .and_modify(|shared| *shared = None)
                 .or_insert(Some(m.name.as_str()));
@@ -1652,6 +1665,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1786,10 +1800,21 @@ max = 3
 
     /// The app after one read with herd files and pauses under `root`.
     fn app_in(root: &std::path::Path, herdr: &FakeHerdr, ledger: &MemLedger, now: Instant) -> App {
+        let mail = quiet_mail(ledger).path().to_path_buf();
+        app_in_with_mail(root, herdr, ledger, &mail, now)
+    }
+
+    fn app_in_with_mail(
+        root: &std::path::Path,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        mail: &std::path::Path,
+        now: Instant,
+    ) -> App {
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         let dirs = Dirs {
-            local_mailboxes: quiet_mail(ledger).path().into(),
+            local_mailboxes: mail.into(),
             herds: herd::Paths::under(root),
             config: root.join("config.toml"),
             ..nowhere()
@@ -2627,15 +2652,18 @@ max = 3
     }
 
     #[test]
-    fn a_members_pr_comes_from_its_latest_done_report_in_a_column_before_branch() {
+    fn a_members_pr_is_the_first_link_in_its_newest_linked_done_in_a_column_before_branch() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);
         post(mail.path(), "b", done("https://github.com/o/r/pull/9 old"));
         post(
             mail.path(),
             "b",
-            done("on https://github.com/o/r/pull/600, opened https://github.com/o/r/pull/630."),
+            done(
+                "Opened https://github.com/o/r/pull/630 (stacked on https://github.com/o/r/pull/600).",
+            ),
         );
+        post(mail.path(), "b", done("fixed the blockers"));
         post(mail.path(), "a", done("no link here"));
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
@@ -2780,7 +2808,10 @@ max = 3
         let mut lead = entry("lead", Some("prs"));
         lead.role = Some(crate::ledger::Role::Lead);
         ledger.0.insert(lead.name.clone(), lead);
-        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        ledger.0.insert("d".into(), entry("d", Some("prs")));
+        let herdr = herdr()
+            .with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("d"), "w1:pd", AgentStatus::Idle));
         let now = Instant::now();
         let mail = quiet_mail(&ledger);
         post(mail.path(), "b", done("https://github.com/o/r/pull/630"));
@@ -2804,7 +2835,7 @@ max = 3
         post(mail.path(), "lead", reviewer("r4", "Recheck (PR#630)"));
         post(mail.path(), "lead", reviewer("r5", "Review PR 5"));
         post(mail.path(), "a", done("https://github.com/o/r/pull/5"));
-        post(mail.path(), "lead", done("https://github.com/o/r/pull/5"));
+        post(mail.path(), "d", done("https://github.com/o/r/pull/5"));
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let rows = text(&render_at(&app, now, 120, 30));
@@ -2842,6 +2873,98 @@ max = 3
         );
         assert!(row("✓ c").contains(" in review "), "{rows:#?}");
         assert!(!row("✓ c").contains("reviewer running"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_leads_done_quoting_a_workers_pr_leaves_the_pr_and_its_reviewer_to_the_worker() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        post(
+            mail.path(),
+            "lead",
+            done("a's https://github.com/o/r/pull/630 is ready"),
+        );
+        post(
+            mail.path(),
+            "lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 630".into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            }),
+        );
+
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 120, 30);
+        let rows = text(&terminal);
+
+        let row = |start: &str| {
+            rows.iter()
+                .find(|r| r.starts_with(start))
+                .unwrap_or_else(|| panic!("{start} in {rows:#?}"))
+        };
+        assert!(
+            row("↳ reviewer").starts_with("↳ reviewer  Review PR 630 → a  0s"),
+            "{rows:#?}"
+        );
+        assert!(row("⠋ a").contains(" · reviewer running "), "{rows:#?}");
+        assert!(row("⠋ a").contains("#630"), "{rows:#?}");
+        assert!(!row("○ lead").contains("#630"), "{rows:#?}");
+        while !selected(&render_at(&app, now, 120, 30)).starts_with("○ lead") {
+            app.press(KeyCode::Down, now);
+        }
+        let shown = pane_text(&render_at(&app, now, 120, 30), "lead");
+        assert!(!shown.iter().any(|l| l.starts_with("pr ")), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_reviewers_sub_row_and_its_members_mark_go_once_its_subagent_stop_lands() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        let reviewer = report::Subagent {
+            id: "r1".into(),
+            agent_type: "reviewer".into(),
+            description: Some("Review PR 630".into()),
+            session: Some("sess-lead".into()),
+            meta: None,
+        };
+        post(mail.path(), "lead", Body::SubagentStart(reviewer.clone()));
+        let rows = |mail: &std::path::Path| {
+            text(&render_at(
+                &app_with_mail(&herdr, &ledger, mail, now),
+                now,
+                120,
+                30,
+            ))
+        };
+        let running = rows(mail.path());
+        assert!(
+            running.iter().any(|r| r.contains("Review PR 630 → a")),
+            "{running:#?}"
+        );
+
+        post(mail.path(), "lead", Body::SubagentStop(reviewer));
+        let stopped = rows(mail.path());
+
+        assert!(!stopped.iter().any(|r| r.contains("→ a")), "{stopped:#?}");
+        assert!(
+            !stopped.iter().any(|r| r.contains("reviewer running")),
+            "{stopped:#?}"
+        );
     }
 
     #[test]
@@ -4163,6 +4286,58 @@ max = 3
             "the branch keeps its head: {:#?}",
             lines(&terminal)
         );
+    }
+
+    #[test]
+    fn a_reviewer_running_mark_that_would_stack_the_detail_drops_and_keeps_the_pr_and_branch() {
+        let now = Instant::now();
+        let mut ledger = ledger();
+        let worktree = on("feat/LH-533-a-long-branch");
+        let a = ledger.0.get_mut("a").unwrap();
+        a.repo = worktree.path().into();
+        a.worktree = Some(worktree.path().into());
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        post(
+            mail.path(),
+            "lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 630".into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            }),
+        );
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+
+        // 92 columns keep the unmarked list's columns through `feat/LH-` beside the detail.
+        let narrow = lines(&render_at(&app, now, 92, 20));
+        assert!(narrow[2].contains("╮╭"), "{narrow:#?}");
+        assert!(
+            narrow
+                .iter()
+                .any(|r| r.contains("⠋ a            working           #630  feat/LH-││")),
+            "{narrow:#?}"
+        );
+        assert!(
+            narrow.iter().any(|r| r.contains("Review PR 630 → a")),
+            "{narrow:#?}"
+        );
+        assert!(
+            !narrow.iter().any(|r| r.contains("reviewer running")),
+            "{narrow:#?}"
+        );
+
+        let wide = lines(&render_at(&app, now, 160, 20));
+        assert!(wide[2].contains("╮╭"), "{wide:#?}");
+        let a = wide.iter().find(|r| r.contains("⠋ a ")).unwrap();
+        assert!(a.contains(" working · reviewer running "), "{wide:#?}");
+        assert!(a.contains(" #630  feat/LH-533-a-long-branch "), "{wide:#?}");
     }
 
     #[test]
@@ -5774,6 +5949,16 @@ max = 3
         fn app(&self, herdr: &FakeHerdr, now: Instant) -> App {
             app_in(self.root.path(), herdr, &self.ledger, now)
         }
+
+        /// The app with each worker started and then reporting done.
+        fn app_reviewing(&self, herdr: &FakeHerdr, now: Instant) -> App {
+            let mail = tempfile::tempdir().unwrap();
+            for name in ["lh-1", "lh-2"] {
+                post(mail.path(), name, Body::Start { resumed: false });
+                post(mail.path(), name, done("PR open"));
+            }
+            app_in_with_mail(self.root.path(), herdr, &self.ledger, mail.path(), now)
+        }
     }
 
     fn gate_herdr(lead: AgentStatus, workers: AgentStatus) -> FakeHerdr {
@@ -5848,12 +6033,44 @@ max = 3
     }
 
     #[test]
+    fn a_workers_reviewer_running_mark_follows_its_gate_text() {
+        let world = gate_world();
+        busy_lane(&world);
+        let now = Instant::now();
+        let mail = tempfile::tempdir().unwrap();
+        post(mail.path(), "lh-1", done("https://github.com/o/r/pull/7"));
+        post(
+            mail.path(),
+            "prs-lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 7".into()),
+                session: Some("sess-prs-lead".into()),
+                meta: None,
+            }),
+        );
+        let herdr = gate_herdr(AgentStatus::Idle, AgentStatus::Done);
+
+        let app = app_in_with_mail(world.root.path(), &herdr, &world.ledger, mail.path(), now);
+
+        let terminal = render_at(&app, now, 220, 30);
+        let rows = lines(&terminal);
+        assert!(
+            rows.iter()
+                .any(|r| r
+                    .contains(" lh-1             in review · gate running 2m · reviewer running ")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
     fn a_herd_whose_members_all_wait_while_gates_are_open_says_it_waits_on_gates() {
         let world = gate_world();
         busy_lane(&world);
         let now = Instant::now();
 
-        let waiting = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let waiting = world.app_reviewing(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
         let working = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Working), now);
 
         let terminal = render_tall(&waiting, now);

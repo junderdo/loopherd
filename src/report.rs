@@ -983,9 +983,12 @@ pub fn member_in<'a>(
     pane: &str,
     socket: Option<&Path>,
 ) -> Option<&'a AgentRecord> {
-    entries
-        .values()
-        .find(|e| !e.retired && e.pane_id == pane && e.socket.as_deref() == socket)
+    entries.values().find(|e| {
+        !e.retired
+            && e.pane_id == pane
+            && e.socket.is_some() == socket.is_some()
+            && e.on_herdr(socket)
+    })
 }
 
 pub fn reporter(ledger: &dyn Ledger, who: &Reporter) -> Result<String> {
@@ -1771,6 +1774,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(Into::into),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,

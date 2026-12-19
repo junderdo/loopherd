@@ -537,7 +537,7 @@ mod tests {
         let mut desk = Desk::new();
         let gates = desk.dir.path().join("gates");
         let rotate =
-            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.1.jsonl")).unwrap();
+            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.jsonl.1")).unwrap();
         desk.after(|a| {
             for head in ["a", "b"] {
                 a.gates().record("alpha", &gate_run(head)).unwrap();

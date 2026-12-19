@@ -36,8 +36,9 @@ pub fn refuse_own_lead(
     };
     let in_pane = pane.is_some_and(|pane| {
         pane.socket.is_some()
+            && entry.socket.is_some()
             && entry.is_own_pane(pane.id, pane.lineage)
-            && entry.socket.as_deref() == pane.socket
+            && entry.on_herdr(pane.socket)
     });
     if in_pane {
         bail!(
@@ -739,7 +740,7 @@ fn own_panes(
     std::iter::once(record)
         .chain(others.values())
         .filter(|e| own_pane.is_some_and(|p| e.is_own_pane(p.id, p.lineage)))
-        .filter(|e| e.socket == socket)
+        .filter(|e| e.socket.is_some() == socket.is_some() && e.on_herdr(socket.as_deref()))
         .map(|e| e.pane_id.clone())
         .chain(own_pane.map(|p| p.id.to_string()))
         .collect()
@@ -972,6 +973,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1229,6 +1231,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1271,6 +1274,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1343,6 +1347,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             herdr,
@@ -1685,11 +1690,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
         assert!(has_branch(&wt, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
@@ -1746,11 +1747,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
     }
 
     #[test]
@@ -1766,7 +1763,7 @@ mod tests {
         kept_line(
             &out,
             &wt,
-            "its detached HEAD has commits neither the main checkout nor origin holds",
+            "its detached HEAD's changes aren't all in origin/main",
         );
     }
 
@@ -2061,6 +2058,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2113,6 +2111,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2157,6 +2156,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2300,6 +2300,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2452,6 +2453,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -4398,6 +4400,67 @@ mod tests {
         std::os::unix::fs::symlink(run, run.join("link")).unwrap();
         herdr.socket = Some(socket);
         ledger.0.get_mut("a").unwrap().socket = Some(run.join("link/herdr.sock"));
+    }
+
+    #[test]
+    fn a_lead_on_another_spelling_of_this_herdrs_socket_retiring_itself_is_refused_by_its_pane() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run.path(), run.path().join("link")).unwrap();
+        let mut ledger = lead_running_as(30, 300);
+        let lead = ledger.0.get_mut("lead-k").unwrap();
+        lead.process = None;
+        lead.socket = Some(run.path().join("link/herdr.sock"));
+        let pane = OwnPane {
+            id: "w1:p1",
+            socket: Some(&socket),
+            lineage: &[],
+        };
+
+        let err = refuse_own_lead(
+            &ledger,
+            "lead-k",
+            Some(&pane),
+            &loopherd_under_the_pane_claude(),
+            LOOPHERD,
+        )
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("lead-k is the lead in this pane"));
+    }
+
+    #[test]
+    fn close_keeps_the_tab_a_moved_member_on_another_spelling_of_the_socket_runs_this_command_in() {
+        let cwd = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let mut herdr = two_workspaces();
+        let (mut ledger, _, tab_id) = in_w2(&herdr, cwd.path(), true);
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+
+        let out = close_as(&herdr, &mut ledger, "w1:p7");
+
+        let kept = format!("kept tab {tab_id}: it is running this command");
+        assert_eq!(out, ["retired a".to_string(), kept]);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_keeps_a_reused_pane_another_entry_recorded_on_another_spelling_of_the_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, true);
+        let mut b = record("b");
+        b.pane_id = pane;
+        b.socket = Some(run.path().join("link/herdr.sock"));
+        ledger.0.insert("b".into(), b);
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(out[1], "kept tab w1:t2: pane belongs to b");
     }
 
     #[test]

@@ -930,6 +930,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("h".into()),
+            shepherd: None,
             template: None,
             params: None,
             socket: Some(PathBuf::from(SOCKET)),

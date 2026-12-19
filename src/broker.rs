@@ -1911,6 +1911,9 @@ impl Broker<'_> {
         if target == SHEPHERD {
             return Ok(Some(format!("{target} is the shepherd; {reach}")));
         }
+        if crate::context::is_shepherd(target) {
+            return Ok(Some(format!("{target} is a shepherd; {reach}")));
+        }
         if target == lead {
             let hint = match op {
                 Op::Restart { .. } => "; it restarts itself with loopherd restart --self",
@@ -2836,7 +2839,8 @@ fn start_with(
         }
         if Instant::now() >= given_up {
             let recorded = serving_pid(paths, lead);
-            let pid = recorded.filter(|&pid| is_broker(procs, pid, lead));
+            let cmdline = recorded.and_then(|pid| procs.cmdline(pid));
+            let pid = recorded.filter(|_| cmdline.as_deref().is_some_and(|a| is_broker(a, lead)));
             let (holder, fix) = match pid {
                 Some(pid) => (
                     format!("pid {pid}"),
@@ -2845,7 +2849,7 @@ fn start_with(
                 None => (
                     format!(
                         "a process that recorded no pid{}",
-                        not_a_broker(recorded, lead)
+                        not_a_broker(recorded, cmdline.is_some(), lead)
                     ),
                     format!(
                         "stop it yourself (pgrep -f 'loopherd broker {lead}' finds it), then run \
@@ -3256,7 +3260,10 @@ fn restart_broker_with(
             return Ok(());
         }
         let recorded = serving_pid(paths, lead);
-        if let Some(pid) = recorded.filter(|&pid| is_broker(procs, pid, lead)) {
+        let cmdline = recorded.and_then(|pid| procs.cmdline(pid));
+        if let Some(pid) =
+            recorded.filter(|_| cmdline.as_deref().is_some_and(|a| is_broker(a, lead)))
+        {
             break pid;
         }
         if Instant::now() >= given_up {
@@ -3266,7 +3273,7 @@ fn restart_broker_with(
                  loopherd that holds it locked. Stop such a broker yourself (pgrep -f 'loopherd \
                  broker {lead}' finds it); with none to find, the lock is the lead's, so run \
                  loopherd broker-restart {lead} again once its loopherd command ends",
-                not_a_broker(recorded, lead)
+                not_a_broker(recorded, cmdline.is_some(), lead)
             );
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -3407,19 +3414,26 @@ fn serving_pid(paths: &Paths, lead: &str) -> Option<u32> {
     alive(pid).then_some(pid)
 }
 
-/// Whether `pid` runs as `lead`'s broker: a killed broker's pid file outlives it, and the
-/// kernel may hand its pid to any process.
-fn is_broker(procs: &dyn Procs, pid: u32, lead: &str) -> bool {
-    procs
-        .cmdline(pid)
-        .is_some_and(|args| args.windows(2).any(|w| w[0] == "broker" && w[1] == lead))
+/// Whether a recorded pid's `args` are `lead`'s broker's: a killed broker's pid file outlives
+/// it, and the kernel may hand its pid to any process. A `--check` probe isn't the broker.
+fn is_broker(args: &[String], lead: &str) -> bool {
+    matches!(args, [_, verb, name] if verb == "broker" && name == lead)
 }
 
 /// Notes a `recorded` pid that isn't `lead`'s broker, so a holder said to record none doesn't
 /// contradict the pid file.
-fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
+fn not_a_broker(recorded: Option<u32>, readable: bool, lead: &str) -> String {
     recorded
-        .map(|pid| format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})"))
+        .map(|pid| {
+            if readable {
+                format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})")
+            } else {
+                format!(
+                    " (its pid file names pid {pid}, but couldn't read pid {pid}'s command \
+                     line, so can't tell whether it is loopherd broker {lead})"
+                )
+            }
+        })
         .unwrap_or_default()
 }
 
@@ -4525,6 +4539,10 @@ mod tests {
 
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             (
@@ -4914,6 +4932,10 @@ mod tests {
         let reach = "lead-h reaches only herd h's workers";
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             ("lead-x", format!("lead-x is a lead; {reach}")),
@@ -7445,6 +7467,63 @@ mod tests {
         assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
     }
 
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_broker_runs_as_exactly_loopherd_broker_and_its_lead() {
+        assert!(is_broker(
+            &argv(&["/any/path/loopherd", "broker", "lead-h"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["sh", "-c", "sleep 3", "broker", "lead-h"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["loopherd", "broker", "lead-h", "--check"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["loopherd", "broker", "lead-x"]),
+            "lead-h"
+        ));
+    }
+
+    #[test]
+    fn a_lock_held_past_the_wait_with_an_unreadable_pid_recorded_says_it_cant_tell() {
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &crate::process::FakeProcs::default(),
+            Duration::from_millis(50),
+            &mut || Ok(()),
+        );
+
+        let error = started.unwrap_err();
+        let held = error.downcast_ref::<LockHeld>().expect("a LockHeld");
+        assert_eq!(held.pid, None);
+        let why = format!("{error:#}");
+        assert!(
+            why.contains(&format!(
+                "couldn't read pid {0}'s command line, so can't tell whether it is loopherd \
+                 broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("isn't loopherd broker"), "{why}");
+    }
+
     #[test]
     fn a_lock_held_with_no_record_or_pid_past_the_wait_says_how_to_find_its_holder() {
         let world = World::new();
@@ -9145,6 +9224,41 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+        assert!(!stop_file(&world.paths, "lead-h").exists());
+    }
+
+    #[test]
+    fn a_broker_restart_whose_pid_file_names_an_unreadable_pid_asks_it_nothing_and_says_why() {
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let err = restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &crate::process::FakeProcs::default(),
+            Duration::from_millis(50),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || panic!("no new broker starts while the lock is held"),
+        )
+        .unwrap_err();
+
+        let why = format!("{err:#}");
+        assert!(
+            why.contains(&format!(
+                "couldn't read pid {}'s command line, so can't tell whether it is loopherd \
+                 broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("isn't loopherd broker"), "{why}");
         assert!(!stop_file(&world.paths, "lead-h").exists());
     }
 

@@ -105,8 +105,9 @@ pub fn revive(
     let _only_revive = req.locks.revive(req.lock_timeout)?;
     let began = SystemTime::now();
     let mut agents = settled_agents(herdr, req).context("settle")?;
-    // Shared, so leads herdr hasn't resumed for want of a client wait it out once.
-    let ready_by = Instant::now() + req.settle_timeout;
+    // Shared, so leads herdr hasn't resumed for want of a client wait it out once;
+    // started at the first wait, so entries before it don't spend it.
+    let unstarted_by = std::cell::OnceCell::new();
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
         agent.session_id = agent.session_id.take().map(|s| live(&s));
@@ -279,7 +280,7 @@ pub fn revive(
                 req,
                 &record,
                 handoff.as_ref(),
-                ready_by,
+                &unstarted_by,
                 waiting,
                 &mut outcome,
             ),
@@ -528,7 +529,7 @@ fn rearm_lead(
     req: &ReviveRequest,
     record: &AgentRecord,
     handoff: Option<&Handoff>,
-    ready_by: Instant,
+    unstarted_by: &std::cell::OnceCell<Instant>,
     waiting: Option<bool>,
     outcome: &mut Outcome,
 ) -> Vec<String> {
@@ -581,11 +582,8 @@ fn rearm_lead(
         && !handoff_waiting(&mut warnings)
     {
         // A dry run only looks: it doesn't wait.
-        let by = if req.dry_run {
-            Instant::now()
-        } else {
-            ready_by
-        };
+        let looked = std::cell::OnceCell::from(Instant::now());
+        let by = if req.dry_run { &looked } else { unstarted_by };
         if let Err(error) = started_pane(herdr, req, pane, by) {
             *rearm = match req.dry_run {
                 true => Rearm::Unchecked(error),
@@ -672,7 +670,7 @@ fn rearm_lead(
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match prompt_when_ready(herdr, req, name, ready_by).and_then(|()| match pane {
+            Ok(_) => match prompt_when_ready(herdr, req, name).and_then(|()| match pane {
                 // A live lead's status before the re-arm isn't read, so it may be done.
                 Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
                 None => Ok(()),
@@ -694,14 +692,18 @@ fn rearm_lead(
     warnings
 }
 
-/// Waits until `by` for herdr to start `pane`. After a restart herdr lists
-/// an agent it will resume with its session, but starts its pane only once a
-/// client attaches, answering `pane_not_found` for it until then.
-fn started_pane(herdr: &dyn Herdr, req: &ReviveRequest, pane: &str, by: Instant) -> Result<()> {
+/// Waits until `by`, set `settle_timeout` away by the first wait, for herdr to start
+/// `pane`: after a restart it answers `pane_not_found` until a client attaches.
+fn started_pane(
+    herdr: &dyn Herdr,
+    req: &ReviveRequest,
+    pane: &str,
+    by: &std::cell::OnceCell<Instant>,
+) -> Result<()> {
     loop {
         match herdr.shell_pid(pane) {
             Err(error) if error.is::<PaneNotFound>() && herdr.pane(pane).is_ok() => {
-                if Instant::now() >= by {
+                if Instant::now() >= *by.get_or_init(|| Instant::now() + req.settle_timeout) {
                     let waited = match req.dry_run {
                         true => "yet".to_string(),
                         false => {
@@ -720,14 +722,10 @@ fn started_pane(herdr: &dyn Herdr, req: &ReviveRequest, pane: &str, by: Instant)
     }
 }
 
-/// Prompts `name`, waiting until `by` while herdr refuses it as not running,
-/// as while a resumed Claude boots in a pane herdr has just started.
-fn prompt_when_ready(
-    herdr: &dyn Herdr,
-    req: &ReviveRequest,
-    name: &str,
-    by: Instant,
-) -> Result<()> {
+/// Prompts `name`, waiting up to `settle_timeout` while herdr refuses it as
+/// not running, as while a resumed Claude boots in a pane herdr has just started.
+fn prompt_when_ready(herdr: &dyn Herdr, req: &ReviveRequest, name: &str) -> Result<()> {
+    let by = Instant::now() + req.settle_timeout;
     loop {
         match herdr.prompt(name, REARM_PROMPT) {
             Err(error) if error.is::<AgentNotReady>() && Instant::now() < by => {
@@ -1607,6 +1605,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -6452,6 +6451,100 @@ mod tests {
 
         assert_eq!(out, "alive lead-h w1:p1 (prompted to re-arm its watch)");
         assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_late_named_lead_still_waits_for_herdr_to_start_its_pane() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = dev_herdr();
+        for lead in ["lead-a", "lead-b"] {
+            let pane = herdr.add_tab("w1", lead, Path::new("/tmp"), false);
+            herdr = herdr.with_live_agent(Some(lead), Some(&format!("sess-{lead}")), &pane);
+        }
+        herdr.resume_pending("w1:p2", Some(3), 0);
+        let mut ledger = ledger([
+            dev(lead("lead-a", cwd.path())),
+            dev(lead("lead-b", cwd.path())),
+        ]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(50),
+            broker: |_, _| {
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(true)
+            },
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-a w1:p1 (prompted to re-arm its watch)\n\
+                 alive lead-b w1:p2 (prompted to re-arm its watch)",
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_starts_late_in_the_wait_still_has_time_to_boot() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", Some(12), 12);
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(200),
+            poll_interval: Duration::from_millis(10),
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_lead_whose_claude_never_boots_fails_its_re_arm_once_its_boot_wait_ends() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", Some(0), u32::MAX);
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(20),
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (re-arm failed: agent w1:p1 is no longer the pane \
+                 foreground process: the agent isn't running in its pane yet; \
+                 run loopherd revive --name lead-h)",
+                1
+            )
+        );
     }
 
     #[test]

@@ -2641,6 +2641,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("h".into()),
+            shepherd: None,
             template: Some("t".into()),
             params: None,
             socket: None,

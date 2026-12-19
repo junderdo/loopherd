@@ -211,6 +211,7 @@ fn settled(
         wayfinding: recorded.wayfinding,
         grill_batch: recorded.grill_batch,
         default: recorded.default,
+        literal_account: recorded.literal_account,
         tracker,
     })
 }

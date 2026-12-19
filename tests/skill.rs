@@ -834,31 +834,30 @@ fn the_shepherd_runs_doctor_at_session_start_and_relays_failures() {
 }
 
 #[test]
-fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
+fn only_the_humans_shepherd_claims_its_name_at_session_start() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
     let start = flat_section(&printed, "\n## Shepherd\n", "\n### Setting up a project\n");
     let (_, naming) = start
         .split_once("The human's shepherd only, never a lead or member: ")
-        .expect("the rename is guarded to the human's shepherd");
+        .expect("the claim is guarded to the human's shepherd");
     for rule in [
-        "`herdr agent rename \"$HERDR_PANE_ID\" shepherd`",
-        "If herdr answers `agent_name_taken`, another shepherd already runs",
-        "If it answers `agent_launch_pending`, find your entry in `herdr agent list` \
-         (its `pane_id` is `$HERDR_PANE_ID`)",
-        "if its name is already `shepherd`, carry on without a warning",
-        "otherwise poll `herdr agent list` every few seconds for up to a minute \
-         until its `launch_pending` clears, then retry the rename",
-        "If the retry answers `agent_name_taken`, stop and tell the human, as for \
-         the first rename: another shepherd started while you waited",
-        "If the flag is still set after that minute, or the retry fails any other way, \
-         warn as for any other error",
-        "On any other error, carry on and tell the human that `s` can't find you",
+        "run `loopherd shepherd claim` in your herdr pane",
+        "a warning exits 0: tell the human what it says",
+        "Exit 3: it can't tell which shepherd you are and lists the choices; ask the human \
+         which, then run `loopherd shepherd claim --name <name>`",
+        "Exit 4: a live shepherd holds the name, in the pane and over the herds it prints; \
+         ask the human whether to make you `shepherd-<name>` over some of those herds, and \
+         which, or close you",
+        "run `loopherd shepherd claim --split <herd>... [--name <name>]` with the herds they \
+         name",
+        "Exit 5: another shepherd took the name while you started; stop and tell the human",
+        "Any other exit is an error it prints; relay it to the human",
     ] {
-        assert!(naming.contains(rule), "{naming}");
+        assert!(naming.contains(rule), "{rule}\n{naming}");
     }
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(flat.matches("herdr agent rename").count(), 1, "{flat}");
+    assert!(!flat.contains("herdr agent rename"), "{flat}");
 }
 
 #[test]
@@ -1266,7 +1265,8 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         revive.contains(
             "the revive's start makes a plain `loopherd restart` refuse you anyway, so the report \
              is what the shepherd or human checks in `loopherd reports --all <name>` before \
-             `loopherd restart <name> --force`"
+             `loopherd restart <name> --force`, which the human runs only after you handed off on \
+             `<herd> drained`"
         ),
         "{revive}"
     );
@@ -1274,12 +1274,25 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         !revive.contains("hasn't handed off since it started"),
         "{revive}"
     );
+    let body = flat_section(
+        &printed,
+        "### Detail on demand\n",
+        "\n### Talking to members\n",
+    );
+    assert!(
+        body.contains(
+            "Reviving after a herdr restart, and when `loopherd restart --force` is the human's \
+             (only for a lead that handed off on drained): `loopherd docs revive`."
+        ),
+        "{body}"
+    );
 
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n# Notifying the human\n");
     for rule in [
         "A lead getting ready for a revive keeps its watch armed, so its handoff gets no \
          `finished` and no `start`: its stops read `paused` while the watch runs. Don't \
-         restart it; after the revive, the human forces its restart only as `loopherd docs revive` says.",
+         restart it; after the revive it is left or told to re-arm, since only a lead that handed \
+         off on `<herd> drained` is forced (`loopherd docs revive`).",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
          forcing it is the human's, only as `loopherd docs revive` says.",
@@ -1287,27 +1300,36 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
          stopping every background shell and Monitor it started, it runs `loopherd restart --self`",
-        "The human runs `loopherd restart <name> --force` only for one that shows no work \
-         since the revive, checked right before forcing: `loopherd reports --all <name>` shows \
-         its `handoff` before the revive's `start`, and after that `start` only stops, each a \
-         bare `finished` (not `error …; finished`), with no report of its own; its handoff file \
-         is still there; and `loopherd status` shows it idle or done.",
         "After a herdr restart, revive doesn't prompt a member whose handoff is waiting (its \
          handoff file is there and its stop after the `handoff` reads `finished` with nothing in \
          flight): its line reads `<name> handed off, so not prompted: loopherd restart <name>`, \
          adding `once its herd resumes` for a lead. Its resumed `start` doesn't make restart \
          refuse while the member has done nothing since, so run that plain restart",
-        "A lead the revive prompted also needs `resume` to have said its watch isn't \
-         running, and, checked right before forcing, at least one such stop and no worker of \
-         its herd started since: `loopherd reports --all --herd <herd> --since '<the revive's \
-         start time, as printed>'` shows no worker `start`. `--since` keeps the whole printed \
-         minute, so a `start` printed in the revive's minute may predate it; count it anyway.",
+        "Only a lead that handed off on `<herd> drained` may then be forced:",
+        "A worker or other non-lead member is never forced: the revive doesn't prompt it, so \
+         nothing in its pane marks the revive. `loopherd tell` it to rewrite its handoff and \
+         report `--kind handoff`; once its next stop reads `finished`, a plain `loopherd restart \
+         <name>` works.",
+        "A lead outside a drain (its herd isn't paused, say a herdr restart cut its `restart \
+         --self` waiter) is never forced: `resume` can't say its watch isn't running, and the \
+         revive's `start` for each worker it resumed fails the check below. Leave it, or \
+         `loopherd tell` it to re-arm if its watch is down.",
+        "For a drained lead, the human runs `loopherd restart <name> --force` only when it shows \
+         no work since the revive, checked right before forcing: `resume` said its watch isn't \
+         running; `loopherd reports --all <name>` shows its `handoff` before the revive's \
+         `start`, and after that `start` at least one stop and nothing else, each a bare \
+         `finished` (not `error …; finished`), with no report of its own; `loopherd reports \
+         --all --herd <herd> --since '<the revive's start time, as printed>'` shows no worker \
+         `start` (its drained herd had no open worker for the revive to resume); its handoff \
+         file is still there; and `loopherd status` shows it idle or done. `--since` keeps the \
+         whole printed minute, so a `start` printed in the revive's minute may predate it; count \
+         it anyway.",
         "These can't see a merge or a `tell` it sent, so read its pane (`loopherd read <name> \
-         --lines 1000`, the most `read` shows) for either since the revive. For a lead the \
-         revive's prompt marks that point: the read must hold `You were revived after a \
-         restart` and no merge or `tell` after its first occurrence; a read without that text doesn't reach the \
-         revive, so leave the lead. One that fails any of these is working on its old context: \
-         leave it.",
+         --lines 1000`, the most `read` shows) for either since the revive, which the revive's \
+         prompt marks: the read must hold `You were revived after a restart` and no merge or \
+         `tell` after its first occurrence; a read without that text doesn't reach the revive, so \
+         leave the lead. A drained lead that fails any of these is working on its old context: \
+         leave it, or `loopherd tell` it to re-arm if its watch is down.",
     ] {
         assert!(
             handoffs.contains(rule),

@@ -69,20 +69,23 @@ then `herdr plugin update loopherd`, and restart any open `loopherd view`;
 don't run them yourself (D259).
 
 The human's shepherd only, never a lead or member: also at the start of
-each session, name your herdr agent so the herd view's `s` focuses you
-instead of starting a second shepherd: `herdr agent rename
-"$HERDR_PANE_ID" shepherd`. If herdr answers `agent_name_taken`, another
-shepherd already runs in the pane it names; stop and tell the human. If
-it answers `agent_launch_pending`, find your entry in `herdr agent list`
-(its `pane_id` is `$HERDR_PANE_ID`): if its name is already `shepherd`,
-carry on without a warning, since `s` started you under that name;
-otherwise poll `herdr agent list` every few seconds for up to a minute
-until its `launch_pending` clears, then retry the rename. If the retry
-answers `agent_name_taken`, stop and tell the human, as for the first
-rename: another shepherd started while you waited. If the flag is still set
-after that minute, or the retry fails any other way, warn as for any other
-error. On any other error, carry on and tell the human that
-`s` can't find you (D88, D146).
+each session, run `loopherd shepherd claim` in your herdr pane. It works
+out which shepherd you are, `shepherd` or the `shepherd-<name>` that
+herd files name with `shepherd = "<name>"`, names your herdr agent so the
+herd view's `s` finds you, and prints your name and herds; a warning
+exits 0: tell the human what it says (D336, D351).
+
+- Exit 3: it can't tell which shepherd you are and lists the choices; ask
+  the human which, then run `loopherd shepherd claim --name <name>`.
+- Exit 4: a live shepherd holds the name, in the pane and over the herds
+  it prints; ask the human whether to make you `shepherd-<name>` over
+  some of those herds, and which, or close you. For a split, run
+  `loopherd shepherd claim --split <herd>... [--name <name>]` with the
+  herds they name; it shows each herd-file change and claims the new
+  name. Otherwise stop.
+- Exit 5: another shepherd took the name while you started; stop and
+  tell the human (D88).
+- Any other exit is an error it prints; relay it to the human.
 
 When the human asks you directly for a docs change or another change too
 small for a task and a member, don't edit the files yourself: create a
@@ -218,7 +221,8 @@ Read each when its event comes:
 - Handoffs, a member's and your own (on `shepherd handoff`, and when
   resuming from one), and restarting members: `loopherd docs handoffs`.
 - Reviving after a herdr restart, and when `loopherd restart --force` is
-  the human's: `loopherd docs revive`.
+  the human's (only for a lead that handed off on drained): `loopherd docs
+  revive`.
 - Telling the human outside your pane (`[notify]`): `loopherd docs
   notifying`.
 - Keeping a lead with `merge` off from merging: `loopherd docs
