@@ -8659,6 +8659,115 @@ fn on_a_terminal_a_herd_name_too_long_for_a_research_name_isnt_offered_wayfindin
     assert!(shown.contains("  wayfinding no\r\n"), "{shown}");
 }
 
+/// Inits `herd`, then appends a `[template.<name>]` to its herd file, as a
+/// hand edit or an older init that allowed the name would have left it.
+fn init_with_recorded_template(fixture: &Fixture, herd: &str, name: &str) {
+    assert_ok(&fixture.init(&["--herd", herd]));
+    let herd_file = fixture.herds().join(format!("{herd}.toml"));
+    let mut text = fs::read_to_string(&herd_file).unwrap();
+    text.push_str(&format!("\n[template.{name}]\nprompt = \"x\"\n"));
+    fs::write(&herd_file, text).unwrap();
+}
+
+#[test]
+fn diff_notes_on_stderr_why_it_drops_a_groom_template_a_too_long_herd_name_has_no_room_for() {
+    let fixture = Fixture::new(&["acme"]);
+    init_with_recorded_template(&fixture, "widgets-platform-0123456789", "groom");
+
+    let out = fixture.init(&["--diff", "--herd", "widgets-platform-0123456789"]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("\n-[template.groom]\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(
+        text(&out.stderr).contains(
+            "note: dropping [template.groom] from the diff: the herd name \
+             widgets-platform-0123456789 leaves no room for its groom member's name, \
+             groom-widgets-platform-0123456789, in 32 characters; a herd with groom takes a \
+             name of at most 26\n"
+        ),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        !text(&out.stdout).contains("note:"),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn diff_notes_on_stderr_why_it_drops_a_wayfinding_template_a_too_long_herd_name_has_no_room_for() {
+    let fixture = Fixture::new(&["acme"]);
+    init_with_recorded_template(&fixture, "widgets-platforms", "wayfinding");
+
+    let out = fixture.init(&["--diff", "--herd", "widgets-platforms"]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("\n-[template.wayfinding]\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(
+        text(&out.stderr).contains(
+            "note: dropping [template.wayfinding] from the diff: the herd name \
+             widgets-platforms leaves no room for wayfinding members' names, \
+             widgets-platforms-research-<number>, in 32 characters; a herd with wayfinding \
+             takes a name of at most 16\n"
+        ),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn diff_notes_on_stderr_why_it_drops_a_grill_batch_template_a_too_long_herd_name_has_no_room_for() {
+    let fixture = Fixture::new(&["acme"]);
+    init_with_recorded_template(&fixture, "widgets-batchy", "grill-batch");
+
+    let out = fixture.init(&["--diff", "--herd", "widgets-batchy"]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(
+            "note: dropping [template.grill-batch] from the diff: the herd name \
+             widgets-batchy leaves no room for grill-batch members' names, \
+             widgets-batchy-grill-batch-<number>, in 32 characters; a herd with grill-batch \
+             takes a name of at most 13\n"
+        ),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn diff_notes_nothing_for_templates_a_fitting_herd_name_keeps() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[
+        "--herd",
+        "widgets",
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+
+    let out = fixture.init(&["--diff", "--herd", "widgets"]);
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stderr).contains("note:"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 #[test]
 fn with_wayfinding_another_trackers_next_steps_name_the_wayfinding_done_check() {
     let fixture = Fixture::new(&["acme"]);

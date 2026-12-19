@@ -453,6 +453,8 @@ struct Herd {
     wayfinding: bool,
     /// Routes the queue's batch grills to their own template.
     grill_batch: bool,
+    /// Each recorded template the herd's name leaves no room for, with why.
+    dropped: Vec<(&'static str, String)>,
     /// Whether unlabeled issues feed it (D280); `None` for a herd init wrote
     /// before herd labels, which it renders as it was.
     default: Option<bool>,
@@ -516,6 +518,9 @@ pub fn diff(paths: &Paths, req: Request) -> Result<Option<String>> {
     let ask = ask::Asker { terminal: false };
     let repo = ask_repo(req.dir, &ask)?;
     let herd = settle(paths, repo, req, &ask, Mode::Diff)?;
+    for (template, why) in &herd.dropped {
+        eprintln!("note: dropping [template.{template}] from the diff: {why}");
+    }
     let mut files = rendered(paths, &herd)?.files;
     for doc in &herd.docs {
         let path = herd.repo.join(doc.path);
@@ -886,6 +891,10 @@ fn settle(
     if ask.terminal && !groom_name_fits {
         eprintln!("No groom template: {no_groom_room}.");
     }
+    let mut dropped = Vec::new();
+    if !groom_name_fits && recorded.as_ref().is_some_and(|r| r.groom) {
+        dropped.push(("groom", no_groom_room));
+    }
     let groom = groom_name_fits
         && ask.yes(
             "Add a groom template, to triage unready tasks when the herd runs low?",
@@ -907,6 +916,9 @@ fn settle(
     }
     if ask.terminal && !research_name_fits {
         eprintln!("No wayfinding template: {no_room}.");
+    }
+    if !research_name_fits && recorded.as_ref().is_some_and(|r| r.wayfinding) {
+        dropped.push(("wayfinding", no_room));
     }
     let wayfinding = research_name_fits
         && ask.yes(
@@ -932,6 +944,9 @@ fn settle(
         }
         if ask.terminal {
             eprintln!("No grill-batch template: {why}.");
+        }
+        if recorded.as_ref().is_some_and(|r| r.grill_batch) {
+            dropped.push(("grill-batch", why.clone()));
         }
     }
     let grill_batch = no_grill_batch.is_none()
@@ -1058,6 +1073,7 @@ fn settle(
         grill: true,
         wayfinding,
         grill_batch,
+        dropped,
         default,
         literal_account: recorded.as_ref().is_some_and(|r| r.literal_account),
     })
