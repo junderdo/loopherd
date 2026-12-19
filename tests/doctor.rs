@@ -424,11 +424,18 @@ fn settings_given_doctor_runs_without_home_or_a_config_dir() {
         "warning config and state: not checked: HOME is not set; fix: set HOME\n"
     };
     let checks = stdout(&out);
-    assert!(checks.starts_with(warning), "{checks}");
-    assert!(
-        checks.ends_with(" ok, 1 warnings, 0 failures\n") && checks.lines().count() == 2,
-        "{checks}"
-    );
+    if cfg!(windows) {
+        assert!(checks.starts_with(warning), "{checks}");
+        assert!(
+            checks.ends_with(" ok, 1 warnings, 0 failures\n") && checks.lines().count() == 2,
+            "{checks}"
+        );
+    } else {
+        assert_eq!(
+            checks,
+            format!("{warning}doctor: 16 ok, 1 warnings, 0 failures\n")
+        );
+    }
     assert_eq!(out.status.code(), Some(0));
 }
 
