@@ -1475,6 +1475,49 @@ mod tests {
         assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
     }
 
+    const SLOW_HERDR: &str = "LOOPHERD_TEST_SLOW_HERDR";
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_herdr_whose_server_doesnt_answer_guesses_no_socket_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let herdr = bin.join("herdr");
+        std::fs::write(&herdr, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_server_in_child",
+            ])
+            .env(SLOW_HERDR, "1")
+            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+            .env("HOME", home.path())
+            .env("HERDR_SESSION", "dev")
+            .env_remove("HERDR_BIN_PATH")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let server = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("server=").map(str::to_string));
+        let unasked = format!("{:?}", Server::NoAnswer { socket: None });
+        assert_eq!(server.as_deref(), Some(unasked.as_str()), "{out:?}");
+    }
+
+    #[test]
+    fn print_cli_herdrs_server_in_child() {
+        if std::env::var_os(SLOW_HERDR).is_some() {
+            let server = CliHerdr.server(Duration::from_millis(200)).unwrap();
+            println!("server={server:?}");
+        }
+    }
+
     const REFUSING_HERDR: &str = "LOOPHERD_TEST_REFUSING_HERDR";
 
     #[cfg(unix)]
