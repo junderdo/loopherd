@@ -991,10 +991,19 @@ impl Rearm {
 
 /// Why `record`, started in a clone, can't resume under `trust`: its
 /// sessions are kept in another config dir than the one its tab would get.
+/// Its transcript in that dir clears it: a pane inheriting the herdr server's
+/// `CLAUDE_CONFIG_DIR` kept it there whatever spawn recorded.
 fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Option<anyhow::Error> {
     let started = record.claude_config_dir.as_ref()?;
     let here = trust.session_dir()?;
-    (*started != here).then(|| {
+    let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let kept_here = || {
+        record
+            .session_id
+            .as_ref()
+            .is_some_and(|s| crate::continuation::transcript_of(&here, s).is_some())
+    };
+    (resolved(started) != resolved(&here) && !kept_here()).then(|| {
         anyhow!(
             "{} keeps its sessions in {}, but this loopherd would start it with {}, \
              where claude --resume finds no conversation; revive it with \
@@ -1820,6 +1829,63 @@ mod tests {
 
         assert_eq!(code, 0, "{out}");
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_clone_worker_whose_session_lives_in_loopherds_config_dir_resumes_whatever_was_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let config_dir = root.path().join("claude-config");
+        let project = config_dir.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-w1.jsonl"), "").unwrap();
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(root.path().join("home/.claude")),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_clone_worker_started_under_loopherds_config_dir_spelled_another_way_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let config_dir = root.path().join("claude-config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&config_dir, &link).unwrap();
+        let dotted = root.path().join("claude-config/../claude-config");
+        for started_under in [link, dotted] {
+            let herdr = herdr();
+            let mut req = request();
+            req.paths.claude_json = config_dir.join(".claude.json");
+            req.paths.claude_config_dir = Some(config_dir.clone());
+            let worker = AgentRecord {
+                repo: repo.clone(),
+                worktree: Some(clone.clone()),
+                claude_config_dir: Some(started_under.clone()),
+                ..record("w1", &clone)
+            };
+            let mut ledger = ledger([worker]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 0, "{}: {out}", started_under.display());
+            assert_eq!(herdr.tabs().len(), 1);
+        }
     }
 
     #[test]
