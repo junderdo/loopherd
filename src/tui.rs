@@ -1294,15 +1294,55 @@ fn catch_stop_signals() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn exit_on_hangup() -> Result<()> {
-    Ok(())
+fn exit_on_hangup() -> Result<impl FnOnce()> {
+    Ok(|| {})
+}
+
+/// How long an error waits for the hangup that may have caused it.
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+
+/// Sets [`STOP_SIGNAL`] to SIGHUP if `tty` hangs up within [`HANGUP_GRACE`],
+/// returning early if a stop signal lands first.
+#[cfg(unix)]
+fn await_hangup(tty: std::os::fd::RawFd) {
+    let deadline = Instant::now() + HANGUP_GRACE;
+    while STOP_SIGNAL.load(Ordering::Relaxed) == 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if hung_up(tty, left) {
+            STOP_SIGNAL.store(libc::SIGHUP, Ordering::Relaxed);
+            return;
+        }
+        // macOS can wake on unread input.
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+/// Whether `fd` reports a hangup within `timeout`; a signal ends the wait early.
+#[cfg(unix)]
+fn hung_up(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
+    // macOS watches only the bits in `events`; Linux ignores POLLHUP there
+    // and reports it regardless.
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: pollfd is a valid, live pollfd for the duration of the call.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+    ready > 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Exits the process 128 + SIGHUP once the terminal hangs up. crossterm's
 /// reader spins on a hung-up tty and never returns to the loop, and a dead
-/// terminal has nothing to restore.
+/// terminal has nothing to restore. Returns [`await_hangup`] on the watched
+/// tty, whose fd stays open for the life of the process.
 #[cfg(unix)]
-fn exit_on_hangup() -> Result<()> {
+fn exit_on_hangup() -> Result<impl FnOnce()> {
     use std::io::IsTerminal;
     use std::os::fd::AsRawFd;
 
@@ -1316,27 +1356,14 @@ fn exit_on_hangup() -> Result<()> {
         .map_or(std::io::stdin().as_raw_fd(), |f| f.as_raw_fd());
     std::thread::spawn(move || {
         let _tty = tty;
-        // macOS watches only the bits in `events`; Linux ignores POLLHUP there
-        // and reports it regardless.
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLHUP,
-            revents: 0,
-        };
-        let hung_up = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
-        loop {
-            // SAFETY: pollfd is a valid, live pollfd for the duration of the call.
-            let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
-            if ready > 0 && pollfd.revents & hung_up != 0 {
-                break;
-            }
+        while !hung_up(fd, Duration::MAX) {
             // macOS can wake on unread input; crossterm drains it meanwhile.
             std::thread::sleep(TICK);
         }
         // SAFETY: _exit takes no pointers.
         unsafe { libc::_exit(128 + libc::SIGHUP) };
     });
-    Ok(())
+    Ok(move || await_hangup(fd))
 }
 
 /// Runs the TUI until `q`, Ctrl+C, SIGTERM or SIGHUP, reading again on each
@@ -1357,7 +1384,7 @@ where
     A: Authority + Send + 'static,
 {
     catch_stop_signals()?;
-    exit_on_hangup()?;
+    let await_hangup = exit_on_hangup()?;
     let config = dirs.config.clone();
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
@@ -1372,13 +1399,28 @@ where
         &config,
     );
     let restored = ratatui::try_restore();
-    // A stop signal wins over a terminal error: herdr going down hangs the tty up.
-    let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+    // A hung read keeps the reader thread blocked; exiting the process ends it.
+    settle(result, restored, &STOP_SIGNAL, await_hangup)
+}
+
+/// The loop's exit once the terminal is restored. A stop signal wins over an
+/// error from the loop or the restore: herdr going down hangs the tty up, which
+/// can fail a draw before SIGHUP lands, so an error first awaits the hangup.
+fn settle(
+    result: Result<i32>,
+    restored: std::io::Result<()>,
+    stop: &AtomicI32,
+    await_hangup: impl FnOnce(),
+) -> Result<i32> {
+    let failed = result.is_err() || restored.is_err();
+    if failed && stop.load(Ordering::Relaxed) == 0 {
+        await_hangup();
+    }
+    let signal = stop.load(Ordering::Relaxed);
     if signal != 0 {
         return Ok(128 + signal);
     }
     restored?;
-    // A hung read keeps the reader thread blocked; exiting the process ends it.
     result
 }
 
@@ -3737,6 +3779,83 @@ max = 3
             run_scripted(herdr, vec![], libc::SIGTERM),
             Some(128 + libc::SIGTERM)
         );
+    }
+
+    #[test]
+    fn a_stop_signal_wins_over_an_error_from_the_loop_or_the_restore() {
+        let restore_failed = || Err(std::io::Error::other("restore failed"));
+        for (result, restored) in [
+            (Err(anyhow!("draw: EIO")), Ok(())),
+            (Ok(0), restore_failed()),
+            (Err(anyhow!("draw: EIO")), restore_failed()),
+        ] {
+            let stop = AtomicI32::new(libc::SIGHUP);
+            let code = settle(result, restored, &stop, || {});
+            assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
+        }
+    }
+
+    #[test]
+    fn an_error_waits_for_a_hangup_that_lands_after_it() {
+        let restore_failed = || Err(std::io::Error::other("restore failed"));
+        for (result, restored) in [
+            (Err(anyhow!("draw: EIO")), Ok(())),
+            (Ok(0), restore_failed()),
+        ] {
+            let stop = AtomicI32::new(0);
+            let late_sighup = || stop.store(libc::SIGHUP, Ordering::Relaxed);
+            let code = settle(result, restored, &stop, late_sighup);
+            assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
+        }
+    }
+
+    #[test]
+    fn an_error_with_no_hangup_is_the_exit() {
+        let stop = AtomicI32::new(0);
+        let code = settle(Err(anyhow!("draw: EIO")), Ok(()), &stop, || {});
+        assert_eq!(format!("{:#}", code.unwrap_err()), "draw: EIO");
+        let code = settle(
+            Ok(0),
+            Err(std::io::Error::other("restore failed")),
+            &stop,
+            || {},
+        );
+        assert_eq!(format!("{:#}", code.unwrap_err()), "restore failed");
+    }
+
+    #[test]
+    fn a_clean_exit_does_not_wait_for_a_hangup() {
+        let stop = AtomicI32::new(0);
+        let code = settle(Ok(0), Ok(()), &stop, || panic!("waited for a hangup"));
+        assert_eq!(code.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_tty_reports_a_hangup_once_its_other_end_closes() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        // SAFETY: posix_openpt returns a new fd or -1, checked before it is owned.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: master is a valid fd that nothing else owns.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: grantpt, unlockpt and ptsname take the open master's fd;
+        // ptsname's buffer is copied before any other call can reuse it.
+        let name = unsafe {
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+            std::ffi::CStr::from_ptr(libc::ptsname(master.as_raw_fd())).to_owned()
+        };
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name.to_str().unwrap())
+            .unwrap();
+
+        assert!(!hung_up(tty.as_raw_fd(), Duration::from_millis(20)));
+        drop(master);
+        assert!(hung_up(tty.as_raw_fd(), Duration::from_secs(5)));
     }
 
     #[test]
