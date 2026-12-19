@@ -138,7 +138,7 @@ beside the devices:
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
-  D325, D334, D365). A host that can't read the authority's people runs a
+  D325, D334, D366). A host that can't read the authority's people runs a
   request in the stamped `role`, an owner's when it has none. The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
