@@ -356,15 +356,31 @@ impl Outbox {
         Ok(herds)
     }
 
+    /// Appends `lines` after the last whole line: a crash mid-append left
+    /// any part line before `<herd>.queued` moved, so it is queued again.
     fn append(&self, herd: &str, lines: &str) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
         let path = self.dir.join(format!("{herd}.jsonl"));
+        // Not append mode: Windows refuses to truncate through an append-only handle.
         let mut file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
-        file.write_all(lines.as_bytes())
-            .and_then(|()| file.sync_all())
+        let mut held = vec![];
+        let whole = file.read_to_end(&mut held).map(|_| {
+            let end = held.iter().rposition(|&b| b == b'\n');
+            end.map_or(0, |at| at + 1) as u64
+        });
+        whole
+            .and_then(|whole| {
+                file.set_len(whole)?;
+                file.seek(SeekFrom::Start(whole))?;
+                file.write_all(lines.as_bytes())?;
+                file.sync_all()
+            })
             .with_context(|| format!("write {}", path.display()))
     }
 }
@@ -1001,5 +1017,26 @@ mod tests {
                 "\"handoff_set_aside\""
             ]
         );
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_is_dropped_before_the_next_append() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        let outbox = Outbox::in_state(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        fs::create_dir_all(root.path().join("authority/outbox")).unwrap();
+        fs::write(
+            root.path().join("authority/outbox/alpha.jsonl"),
+            r#"{"write_id": "laptop-0-1", "bo"#,
+        )
+        .unwrap();
+
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let set = ("\"member_set\"".to_string(), "\"pr-7\"".to_string());
+        assert_eq!(queued_verbs(root.path()), [set]);
+        assert!(outbox.send(&log, NOW).is_empty());
     }
 }
