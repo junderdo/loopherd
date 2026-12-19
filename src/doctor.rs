@@ -132,6 +132,7 @@ pub fn checks(
                 procs,
                 here: here.as_deref(),
                 agents: listed.as_ref().and_then(|l| l.as_deref().ok()),
+                herdr,
             };
             checks.extend(herd_checks(&setup.paths, herd, &runs));
             checks.extend(upgrade_checks(&setup.paths, herd));
@@ -172,14 +173,12 @@ pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
 }
 
 /// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. Skipped on native Windows, where `update` can't run.
+/// doctor stays clean. Skipped on native Windows, where `update` can't run,
+/// and when config.toml can't be found, since it may opt out.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
-    let config = setup
-        .as_ref()
-        .ok()
-        .map(|s| crate::herd::config_file(&s.paths));
-    if install.native_windows || config.is_some_and(|c| !crate::config::release_check(&c)) {
+    let config = crate::herd::config_file(&setup.as_ref().ok()?.paths);
+    if install.native_windows || !crate::config::release_check(&config) {
         return None;
     }
     let latest = lookup().ok()?;
@@ -1218,6 +1217,7 @@ struct Runs<'a> {
     here: Option<&'a Path>,
     /// `None` when herdr didn't list them.
     agents: Option<&'a [Agent]>,
+    herdr: &'a dyn Herdr,
 }
 
 /// Whether a lead's Claude runs under the settings its file pins.
@@ -1248,11 +1248,21 @@ impl Runs<'_> {
         match self.agents {
             Some(agents) if !elsewhere(self.here, lead) => {
                 match crate::matching::live_agent(lead, agents) {
-                    Some(_) => LeadRun::Sandboxed,
-                    None => LeadRun::NotSandboxed,
+                    Some(agent) if self.may_run_unseen(lead, agent) => LeadRun::Sandboxed,
+                    _ => LeadRun::NotSandboxed,
                 }
             }
             _ => LeadRun::Unknown,
+        }
+    }
+
+    /// Whether `lead`'s Claude, not live here, may still run in `agent`'s pane.
+    fn may_run_unseen(&self, lead: &AgentRecord, agent: &Agent) -> bool {
+        match self.herdr.shell_pid(&agent.pane_id) {
+            // herdr lists a restored agent before its pane has a runtime to run it in.
+            Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => false,
+            Ok(Some(shell)) if lead.process.is_some() => self.procs.start(shell).is_none(),
+            _ => true,
         }
     }
 }
@@ -3875,6 +3885,24 @@ mod tests {
     }
 
     #[test]
+    fn a_config_toml_that_doesnt_parse_skips_the_lookup_since_it_may_opt_out() {
+        let mut m = machine(&ALL);
+        std::fs::write(m.config(), "[doctor\nrelease_check = false\n").unwrap();
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
+    fn config_and_state_that_cannot_be_found_skip_the_lookup_since_config_may_opt_out() {
+        let mut m = machine(&ALL);
+        m.setup = Err(crate::dirs::Unset::Home.into());
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
     fn native_windows_makes_no_lookup_since_update_cant_run_there() {
         let mut m = machine(&ALL);
         m.install.native_windows = true;
@@ -6326,6 +6354,43 @@ mod tests {
         let found = problems(&m, &silent);
         assert!(!found.contains(&exposed), "{found:?}");
         assert!(!pin_warned(&found), "{found:?}");
+    }
+
+    #[test]
+    fn a_lead_herdr_still_lists_is_dead_where_its_pane_shows_no_claude() {
+        let mut m = machine(&ALL);
+        let (mut lead, exposed) = pinned_lead(&mut m, Path::new("/srv/elsewhere"));
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+        let running = herdr();
+        lead.pane_id = running.add_tab("w1", "lead-h", m.dir.path(), false);
+        let running = running.with_live_agent(Some("lead-h"), None, &lead.pane_id);
+        lead.process = Some(crate::ledger::Process {
+            pid: 77,
+            start: 700,
+        });
+        m.ledger(std::slice::from_ref(&lead));
+
+        // After a herdr restart, before a client attaches: the agent is listed, its pane has no runtime.
+        running.resume_pending(&lead.pane_id, None, 0);
+        let found = problems(&m, &running);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // A pane shell this process sees puts the claimed Claude in its sight too.
+        let restored = herdr();
+        let pane = restored.add_tab("w1", "lead-h", m.dir.path(), false);
+        assert_eq!(pane, lead.pane_id);
+        restored.set_shell_pid(&pane, Some(20));
+        let restored = restored.with_live_agent(Some("lead-h"), None, &pane);
+        let found = problems(&m, &restored);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // A pane shell hidden from it, as in a sandbox's own pid namespace, hides its Claude too.
+        restored.set_shell_pid(&pane, Some(88));
+        let found = problems(&m, &restored);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
     }
 
     #[test]

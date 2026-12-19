@@ -871,6 +871,32 @@ fn an_unreachable_release_lookup_leaves_doctor_clean() {
     assert!(s.curl_log().contains("/latest"), "{}", s.curl_log());
 }
 
+#[cfg(unix)] // Windows skips the release check: `update` can't run there.
+#[test]
+fn with_only_wget_the_lookup_bounds_each_phase_to_a_third_of_5s_and_one_try() {
+    let s = sandbox(Some("0.9.5"));
+    let only = s.dir.path().join("wget-only");
+    fs::create_dir_all(&only).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", only.join("sh")).unwrap();
+    executable(
+        &only.join("wget"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 4\n",
+            s.dir.path().join("wget.log").display()
+        ),
+    );
+    let settings = s.settings.to_str().unwrap();
+    s.command(&["doctor", "--settings", settings])
+        .env("PATH", &only)
+        .env("LOOPHERD_RELEASE_BASE", "https://releases.test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(s.dir.path().join("wget.log")).unwrap(),
+        "-S --spider --max-redirect=0 --timeout=1.7 --tries=1 https://releases.test/latest\n"
+    );
+}
+
 #[test]
 fn doctor_offline_and_release_check_false_make_no_lookup() {
     let s = sandbox(Some("0.9.5"));

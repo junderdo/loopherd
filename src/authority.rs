@@ -376,6 +376,7 @@ impl dyn ShepherdRecord + '_ {
 /// the herd definitions, under loopherd's config dir.
 #[derive(Clone)]
 pub struct EmbeddedAuthority {
+    config: Option<PathBuf>,
     ledger: FileLedger,
     shepherd: FileShepherd,
     mailboxes: FileMailboxes,
@@ -396,6 +397,7 @@ impl EmbeddedAuthority {
     /// no `config`, every herd read fails with [`NoConfigDir`].
     pub fn new(state: &Path, config: Option<&Path>) -> Self {
         EmbeddedAuthority {
+            config: config.map(Path::to_path_buf),
             ledger: FileLedger::new(state.join("ledger.json")),
             shepherd: FileShepherd::new(state),
             mailboxes: FileMailboxes::in_state(state),
@@ -443,6 +445,7 @@ impl EmbeddedAuthority {
     pub fn local_paths(&self) -> LocalPaths<'_> {
         LocalPaths {
             state: self.shepherd.state(),
+            config: self.config.as_deref(),
             definitions: self.herds.local_dir(),
         }
     }
@@ -453,6 +456,8 @@ impl EmbeddedAuthority {
 pub struct LocalPaths<'a> {
     /// The state dir.
     pub state: &'a Path,
+    /// loopherd's config dir, holding `config.toml`; `None` with none set.
+    pub config: Option<&'a Path>,
     /// The herd definitions' folder, which a sandboxed lead may read; `None`
     /// with no config dir.
     pub definitions: Option<&'a Path>,
@@ -2261,8 +2266,7 @@ fn c() {}
         // The view panes revive reopens, each pinned to this state dir.
         ("main.rs", "run_revive"),
         // Restart claims, liveness locks kept on this host.
-        ("main.rs", "arm_shepherd"),
-        ("main.rs", "arm_shepherd_at_stop"),
+        ("main.rs", "shepherd_arming"),
         ("main.rs", "run_restart_wait"),
         // Land claims, liveness locks kept on this host.
         ("main.rs", "run_land_wait"),
@@ -2391,8 +2395,9 @@ fn c() {}
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
+        ("restart.rs", "revive_mark"),
         // The view panes open on this host, for revive to reopen.
-        ("view_pane/restore.rs", "dir"),
+        ("view_pane/restore.rs", "views_dir"),
         // Those views' panes, which revive must not resume a member in.
         ("revive.rs", "view_panes"),
         // Which of this host's Claude sessions were asked to hand off or
@@ -2415,6 +2420,7 @@ fn c() {}
         ("broker.rs", "requests_dir"),
         // The restart claims revive holds while it prompts a lead.
         ("revive.rs", "restart_lock"),
+        ("revive.rs", "waiter_lock"),
         // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
         ("watch.rs", "in_state"),

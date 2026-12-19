@@ -188,6 +188,7 @@ pub struct Wake {
     pub waiting: Vec<Waiting>,
     pending: Vec<Pending>,
     fired: Option<Fired>,
+    no_starts: Option<NoStarts>,
     handoff: Option<ShepherdHandoff>,
     /// Held until marked read, so an overlapping watch can't print it too.
     _only: Lock,
@@ -203,7 +204,8 @@ impl Wake {
         if let Some(fired) = self.fired {
             fired.save(&mut |w| warn(w.to_string()));
         }
-        self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))
+        self.handoff.map_or(Ok(()), |h| h.mark(shepherd, warn))?;
+        self.no_starts.map_or(Ok(()), NoStarts::save)
     }
 }
 
@@ -297,6 +299,7 @@ pub fn watch(
     let mut code = 0;
     let mut own_questions_seen = HashSet::new();
     let mut own_no_broker = false;
+    let mut restarts = Restarts::default();
     // A broker is briefly down while a lead starts or its broker restarts.
     let mut own_broker_down = false;
     let mut broker_down: HashSet<String> = HashSet::new();
@@ -378,19 +381,22 @@ pub fn watch(
                 seen_live.insert(member.name.clone());
             }
             let was = last.get(&member.name).copied();
-            // On change, or with a dialog noted at any age: one blocked at
-            // start would re-wake every re-armed watch.
+            // On change, at the trust dialog, or with a dialog noted at any age:
+            // any other block at start would re-wake every re-armed watch.
             let now = SystemTime::now();
+            // Claude holds its hooks back at this dialog, so no hook gives the reason.
+            let at_trust = || at_trust_dialog(herdr, &member.pane);
+            let record_at_trust =
+                || record_blocked_with(mailboxes, &member.name, status::TRUST_DIALOG, now);
             let recorded = match was {
                 _ if member.status != AgentStatus::Blocked => Ok(false),
                 Some(w) => match w != AgentStatus::Blocked {
-                    // Claude holds its hooks back at this dialog, so no hook gives the reason.
-                    true if at_trust_dialog(herdr, &member.pane) => {
-                        record_blocked_with(mailboxes, &member.name, status::TRUST_DIALOG, now)
-                    }
+                    true if at_trust() => record_at_trust(),
                     true => record_blocked(mailboxes, &member.name, now),
                     false => Ok(false),
                 },
+                // A block the plugin recorded bare before the watch gets its reason too.
+                None if at_trust() => record_at_trust(),
                 None if block_noted(mailboxes, &member.name) => {
                     record_blocked_at_start(mailboxes, &member.name, now)
                 }
@@ -460,25 +466,12 @@ pub fn watch(
             }));
             pending.push(reports_read);
         }
-        let watched: Vec<&str> = members
-            .iter()
-            .filter(|m| m.lead && lead_watching(&m.name))
-            .map(|m| m.name.as_str())
-            .collect();
-        let stopped = wakes.iter().filter(|m| !attended.contains(m.name.as_str()));
-        lines.extend(stopped.flat_map(|m| stop_wakes(m, watched.contains(&m.name.as_str()))));
         let leads: Vec<&str> = members
             .iter()
             .filter(|m| m.lead)
             .map(|m| m.name.as_str())
             .collect();
-        lines.extend(restart_overdue(
-            mailboxes,
-            ledger,
-            req,
-            &leads,
-            clock.now(),
-        )?);
+        lines.extend(stop_lines(&wakes, &attended, &leads, &lead_watching));
         let mut fired = None;
         if let Some(checks) = checks.as_mut().filter(|c| clock.elapsed() >= c.next) {
             let mut events = checks.run(ledger, lock_poll(clock.now()), warn)?;
@@ -513,8 +506,8 @@ pub fn watch(
             let quiet = attended.contains(mailbox.name.as_str());
             herdr_wakes(mailbox, quiet, &mut lines, &mut waiting);
         }
+        let mut unled_events = vec![];
         if let Some(unled) = unled.as_mut() {
-            let mut events = vec![];
             for (lead, event) in no_broker(
                 &mut unled.fired,
                 &mut broker_down,
@@ -532,8 +525,13 @@ pub fn watch(
                     text: String::new(),
                     at: None,
                 });
-                events.push(event);
+                unled_events.push(event);
             }
+        }
+        let no_starts = restarts.overdue(mailboxes, ledger, req, &leads, clock, warn)?;
+        lines.extend(no_starts.iter().flat_map(NoStarts::lines));
+        if let Some(unled) = unled.as_mut() {
+            let mut events = unled_events;
             // Not on a poll already waking it, so its commands don't hold those lines back.
             if lines.is_empty() && clock.elapsed() >= unled.next {
                 events = unled.run(ledger, lock_poll(clock.now()), warn)?;
@@ -698,6 +696,7 @@ pub fn watch(
                 waiting,
                 pending,
                 fired,
+                no_starts,
                 handoff,
                 _only: only,
             }));
@@ -1037,9 +1036,14 @@ impl HerdRound<'_> {
             let merged = run_member_check(&checks.merged, &checks, &worker, budget);
             for (kind, check) in [("done", &done), ("merged", &merged)] {
                 let what = format!("{} {kind}", worker.name);
+                // Keyed as the shepherd's watch keys an attended member's merged check.
+                let keyed = match kind == "merged" && worker.attended.is_some() {
+                    true => format!("{what} since {}", worker.created),
+                    false => what.clone(),
+                };
                 match check {
-                    Some(Ok(_)) => passing.push(what),
-                    Some(Err(Unchecked::Failed(why))) => failing.push((what, why.clone())),
+                    Some(Ok(_)) => passing.push((what, keyed)),
+                    Some(Err(Unchecked::Failed(why))) => failing.push((what, keyed, why.clone())),
                     Some(Err(Unchecked::OutOfTime)) | None => {}
                 }
             }
@@ -1103,7 +1107,7 @@ impl HerdRound<'_> {
         if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
-                    passing.push("source".into());
+                    passing.push(("source".into(), "source".into()));
                     let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
                     let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
                     // Read again: a feed may have opened a worker while the source ran.
@@ -1118,7 +1122,7 @@ impl HerdRound<'_> {
                     {
                         match run_in_repo(backlog, &queue.repo, timeout) {
                             Ok((unready, _)) => {
-                                passing.push("backlog".into());
+                                passing.push(("backlog".into(), "backlog".into()));
                                 let unready = unready.lines().filter(|l| !l.trim().is_empty());
                                 let unready = unready.count();
                                 low = self.running_low(
@@ -1135,9 +1139,11 @@ impl HerdRound<'_> {
                                 );
                             }
                             Err(_) if budget.cut(timeout) => {}
-                            Err(e) => {
-                                failing.push(("backlog".into(), why(backlog, &format!("{e:#}"))))
-                            }
+                            Err(e) => failing.push((
+                                "backlog".into(),
+                                "backlog".into(),
+                                why(backlog, &format!("{e:#}")),
+                            )),
                         }
                     }
                     // A running feed may be spawning these before it records them.
@@ -1151,23 +1157,27 @@ impl HerdRound<'_> {
                     }
                 }
                 Err(_) if budget.cut(timeout) => {}
-                Err(e) => failing.push(("source".into(), why(&queue.source, &format!("{e:#}")))),
+                Err(e) => failing.push((
+                    "source".into(),
+                    "source".into(),
+                    why(&queue.source, &format!("{e:#}")),
+                )),
             }
         }
-        let failed = failing.into_iter().map(|(what, why)| Event {
-            key: format!("{herd} {} {what}", line::FAILING),
+        let failed = failing.into_iter().map(|(what, keyed, why)| Event {
+            key: format!("{herd} {} {keyed}", line::FAILING),
             line: format!("{herd} {}  {what} {why}", line::FAILING),
             covers: None,
             waiting: None,
         });
         let recovered = passing
             .into_iter()
-            .filter(|what| {
-                let key = format!("{herd} {} {what}", line::FAILING);
+            .filter(|(_, keyed)| {
+                let key = format!("{herd} {} {keyed}", line::FAILING);
                 fired.keys.contains(&key)
             })
-            .map(|what| Event {
-                key: format!("{herd} {} {what}", line::RECOVERED),
+            .map(|(what, keyed)| Event {
+                key: format!("{herd} {} {keyed}", line::RECOVERED),
                 line: format!("{herd} {}  {what}", line::RECOVERED),
                 covers: None,
                 waiting: None,
@@ -1421,7 +1431,8 @@ struct Unled<'a> {
     watch_locks: &'a WatchLocks,
     /// The shepherd's herdr, whose leads' watch locks are on this host.
     here: Option<PathBuf>,
-    /// The open leads, by spawn, whose watch lock was free on the last round.
+    /// The open leads, by spawn, whose watch lock was free on this run's last
+    /// round; a new run starts empty, so two free rounds are counted per run.
     unwatched: HashSet<String>,
 }
 
@@ -1546,6 +1557,7 @@ impl Unled<'_> {
             each,
         };
         let mut events = vec![];
+        let mut attended = vec![];
         for herd in unwatched_led {
             let checks = match lead_checks(self.paths, &herd) {
                 Ok((checks, _)) => checks,
@@ -1557,11 +1569,8 @@ impl Unled<'_> {
                 }
             };
             self.failing.remove(&herd);
-            for event in self.attended_merges(&entries, &herd, &checks, &budget) {
-                if !self.lead_said(&entries, &herd, &event.key, warn) {
-                    events.push(event);
-                }
-            }
+            let (streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            attended.push((herd, streaks, merges));
         }
         self.rounds.retain(|herd, _| unled.contains(herd));
         for herd in unled {
@@ -1580,6 +1589,25 @@ impl Unled<'_> {
             // Its retired leads' keys are handed over already.
             let none = |_: &str| Ok(false);
             events.extend(round.run(ledger, &mut self.fired, warned, &none, warn)?);
+        }
+        // Last, as the checks above take seconds, and a lead's watch armed meanwhile prints these.
+        for (herd, streaks, merges) in attended {
+            let leads: Vec<&AgentRecord> = (entries.values())
+                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd))
+                .collect();
+            if (leads.iter()).any(|l| self.watch_locks.running(&l.name).unwrap_or(true)) {
+                for lead in leads {
+                    self.unwatched
+                        .remove(&format!("{} since {}", lead.name, lead.created));
+                }
+                continue;
+            }
+            events.extend(streaks);
+            for event in merges {
+                if !self.lead_said(&entries, &herd, &event.key, warn) {
+                    events.push(event);
+                }
+            }
         }
         Ok(events
             .into_iter()
@@ -1636,18 +1664,19 @@ impl Unled<'_> {
         said
     }
 
-    /// Each open attended member's `merged` event once its check passes, done
-    /// or not, since its stops wake nothing; and that check's `failing` or
-    /// `recovered` event. Keyed by the member's spawn, so a later member of the
-    /// same name starts afresh.
+    /// Each open attended member's merged check's `failing` or `recovered`
+    /// event, then each one's `merged` event once its check passes, done or
+    /// not, since its stops wake nothing. Keyed by the member's spawn, so a
+    /// later member of the same name starts afresh. The streak is this
+    /// watch's own: it can't end one a lead's fired file holds.
     fn attended_merges(
         &self,
         entries: &BTreeMap<String, AgentRecord>,
         herd: &str,
         checks: &MemberChecks,
         budget: &Budget,
-    ) -> Vec<Event> {
-        let mut events = vec![];
+    ) -> (Vec<Event>, Vec<Event>) {
+        let (mut streaks, mut merges) = (vec![], vec![]);
         let attended = entries
             .values()
             .filter(|e| !e.retired && e.attended.is_some() && e.herd.as_deref() == Some(herd));
@@ -1656,7 +1685,7 @@ impl Unled<'_> {
             let since = format!("{what} since {}", member.created);
             let failing = format!("{herd} {} {since}", line::FAILING);
             match run_member_check(&checks.merged, checks, member, budget) {
-                Some(Err(Unchecked::Failed(why))) => events.push(Event {
+                Some(Err(Unchecked::Failed(why))) => streaks.push(Event {
                     key: failing,
                     line: format!("{herd} {}  {what} {why}", line::FAILING),
                     covers: None,
@@ -1665,7 +1694,7 @@ impl Unled<'_> {
                 Some(Err(Unchecked::OutOfTime)) | None => {}
                 Some(Ok(merged)) => {
                     if self.fired.keys.contains(&failing) {
-                        events.push(Event {
+                        streaks.push(Event {
                             key: format!("{herd} {} {since}", line::RECOVERED),
                             line: format!("{herd} {}  {what}", line::RECOVERED),
                             covers: None,
@@ -1673,7 +1702,7 @@ impl Unled<'_> {
                         });
                     }
                     if merged {
-                        events.push(Event {
+                        merges.push(Event {
                             key: since,
                             line: what,
                             covers: None,
@@ -1683,7 +1712,7 @@ impl Unled<'_> {
                 }
             }
         }
-        events
+        (streaks, merges)
     }
 }
 
@@ -2531,6 +2560,24 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     Ok(lock)
 }
 
+/// The wake lines of each unread stop in `wakes`, but an attended member's. A
+/// lead's own watch is probed only for a lead with stops to judge, since the
+/// probe briefly takes the lock that watch arms with.
+fn stop_lines(
+    wakes: &[Mailbox],
+    attended: &HashSet<&str>,
+    leads: &[&str],
+    watching: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let stopped = wakes.iter().filter(|m| !attended.contains(m.name.as_str()));
+    stopped
+        .flat_map(|m| {
+            let name = m.name.as_str();
+            stop_wakes(m, leads.contains(&name) && watching(name))
+        })
+        .collect()
+}
+
 /// A wake line for each unread stop that changes the member's state:
 /// paused from not paused, finished, or failed. The rest of the mailbox
 /// says what the state was and whether a report came since the last finish.
@@ -2583,47 +2630,91 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
     wakes
 }
 
-/// A `no start after handoff` line for each lead whose last handoff has no
-/// `start` after it past the grace, asked once per handoff. A lead's watch
-/// may already be stopped by then, so this doesn't depend on its lock. Leads
-/// of a paused herd are left to their pause.
-fn restart_overdue(
-    mailboxes: &dyn Mailboxes,
-    ledger: &dyn Ledger,
-    req: &Request,
-    leads: &[&str],
-    now: SystemTime,
-) -> Result<Vec<String>> {
-    let entries = ledger.entries()?;
-    let marks = mailboxes.marks();
-    let mut lines = vec![];
-    for lead in leads {
-        let Some(herd) = entries.get(*lead).and_then(|e| e.herd.as_deref()) else {
-            continue;
-        };
-        if matches!(req.paused.read(herd), pause::Reading::Paused(_)) {
-            continue;
+/// The check, every [`CHECK_EVERY`], for leads whose last handoff has no
+/// `start` after it past the grace. A lead's watch may already be stopped by
+/// then, so this doesn't depend on its lock. Leads of a paused herd are left
+/// to their pause.
+#[derive(Default)]
+struct Restarts {
+    next: Duration,
+    /// Each `(lead, handoff time)` already warned unreadable.
+    warned: HashSet<(String, String)>,
+}
+
+impl Restarts {
+    /// The overdue handoffs not yet asked about, once a check is due.
+    fn overdue(
+        &mut self,
+        mailboxes: &dyn Mailboxes,
+        ledger: &dyn Ledger,
+        req: &Request,
+        leads: &[&str],
+        clock: &dyn Clock,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Option<NoStarts>> {
+        if leads.is_empty() || clock.elapsed() < self.next {
+            return Ok(None);
         }
-        let (history, _) = mailboxes.history(lead)?;
-        let last = history
-            .iter()
-            .rev()
-            .find(|e| matches!(e.body, Body::Handoff { .. } | Body::Start { .. }));
-        let Some(handoff) = last.filter(|e| matches!(e.body, Body::Handoff { .. })) else {
-            continue;
-        };
-        let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
-            continue;
-        };
-        if now < handed_off + RESTART_GRACE
-            || marks.read(lead, "no-start")?.as_deref() == Some(handoff.at.as_str())
-        {
-            continue;
+        self.next = clock.elapsed() + CHECK_EVERY;
+        let entries = ledger.entries()?;
+        let marks = mailboxes.marks();
+        let mut handoffs = vec![];
+        for lead in leads {
+            let Some(herd) = entries.get(*lead).and_then(|e| e.herd.as_deref()) else {
+                continue;
+            };
+            if matches!(req.paused.read(herd), pause::Reading::Paused(_)) {
+                continue;
+            }
+            let (history, _) = mailboxes.history(lead)?;
+            let last = history
+                .iter()
+                .rev()
+                .find(|e| matches!(e.body, Body::Handoff { .. } | Body::Start { .. }));
+            let Some(handoff) = last.filter(|e| matches!(e.body, Body::Handoff { .. })) else {
+                continue;
+            };
+            let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
+                if self.warned.insert((lead.to_string(), handoff.at.clone())) {
+                    warn(&format!(
+                        "warning: {lead}'s handoff at {:?} isn't a time, so its restart goes unchecked",
+                        handoff.at
+                    ));
+                }
+                continue;
+            };
+            if clock.now() < handed_off + RESTART_GRACE
+                || marks.read(lead, NO_START_MARK)?.as_deref() == Some(handoff.at.as_str())
+            {
+                continue;
+            }
+            handoffs.push((lead.to_string(), handoff.at.clone()));
         }
-        marks.write(lead, "no-start", &handoff.at)?;
-        lines.push(format!("{lead} {}", line::NO_START));
+        Ok((!handoffs.is_empty()).then(|| NoStarts {
+            mailboxes: mailboxes.shared(),
+            handoffs,
+        }))
     }
-    Ok(lines)
+}
+
+const NO_START_MARK: &str = "no-start";
+
+/// The handoffs a wake asks about, each `(lead, handoff time)`, marked asked
+/// only once the wake is marked read.
+struct NoStarts {
+    mailboxes: std::sync::Arc<dyn Mailboxes>,
+    handoffs: Vec<(String, String)>,
+}
+
+impl NoStarts {
+    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        (self.handoffs.iter()).map(|(lead, _)| format!("{lead} {}", line::NO_START))
+    }
+
+    fn save(self) -> Result<()> {
+        let marks = self.mailboxes.marks();
+        (self.handoffs.iter()).try_for_each(|(lead, at)| marks.write(lead, NO_START_MARK, at))
+    }
 }
 
 fn at_trust_dialog(herdr: &dyn Herdr, pane: &str) -> bool {
@@ -2995,6 +3086,84 @@ mod tests {
     }
 
     #[test]
+    fn a_member_already_at_the_trust_dialog_when_first_seen_wakes_it_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+    }
+
+    #[test]
+    fn a_member_at_the_trust_dialog_wakes_only_the_first_watch_to_see_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+        assert!(run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})).is_some());
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trust_dialog_block_recorded_bare_before_the_watch_wakes_it_once_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        record_blocked(&FileMailboxes::at(dir.path()), "lh-1", SystemTime::now()).unwrap();
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stale_noted_reason_gives_way_to_the_trust_dialog_at_first_sight() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Blocked);
+        herdr.set_screen("w9:p1", " \u{276f} No, exit\n   Yes, I trust this folder\n");
+        let days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        crate::pane_event::note_block_reason(
+            &FileMailboxes::at(dir.path()),
+            "lh-1",
+            "permission: Bash ls",
+            days_ago,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {})).unwrap(),
+            ["lh-1 blocked  stopped at trust dialog"]
+        );
+    }
+
+    #[test]
     fn a_trust_dialog_block_the_plugin_recorded_first_wakes_it_once_saying_so() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
@@ -3254,7 +3423,7 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_with_an_unreadable_time_neither_stops_the_watch_nor_asks_for_a_restart() {
+    fn a_handoff_with_an_unreadable_time_warns_once_and_asks_for_no_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
         FileMailboxes::at(dir.path())
@@ -3274,16 +3443,129 @@ mod tests {
             timeout: Some(RESTART_GRACE * 2),
             ..ONCE
         };
+        let mut warnings = vec![];
+        let woke = watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &every_check,
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap();
+        assert!(woke.is_none());
         assert_eq!(
+            warnings,
+            [
+                "warning: lead-cards's handoff at \"not a time\" isn't a time, \
+                 so its restart goes unchecked"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_no_start_line_lost_before_it_is_marked_read_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..ONCE
+        };
+        let lost = watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &every_check,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lost.lines, ["lead-cards no start after handoff"]);
+        drop(lost);
+        let again = || {
             run(
                 &herdr,
                 &ledger,
                 dir.path(),
                 &every_check,
-                &mut steps(|_| {})
-            ),
-            None
+                &mut steps(|_| {}),
+            )
+        };
+        assert_eq!(again().unwrap(), ["lead-cards no start after handoff"]);
+        assert_eq!(again(), None, "asked once it was marked read");
+    }
+
+    #[test]
+    fn a_no_start_line_prints_after_a_blocked_line_of_the_same_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..ONCE
+        };
+        let mut clock = steps(|poll| {
+            if poll == 3 {
+                herdr.set_status("lead-cards", AgentStatus::Blocked);
+                blocked_hook(&ledger, dir.path(), "w9:p0");
+            }
+        });
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &every_check, &mut clock).unwrap(),
+            ["lead-cards blocked", "lead-cards no start after handoff"]
         );
+    }
+
+    #[test]
+    fn a_leads_restart_is_checked_once_a_minute_not_on_every_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+        let every_poll = Request {
+            timeout: Some(RESTART_GRACE * 2),
+            ..ONCE
+        };
+        // The grace ends 30s after a check, so the next check, at 180s, asks.
+        let mut clock = steps_from("2026-11-01T09:00:30Z", |_| {});
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &every_poll, &mut clock).unwrap(),
+            ["lead-cards no start after handoff"]
+        );
+        assert_eq!(clock.elapsed, CHECK_EVERY * 3);
+    }
+
+    #[test]
+    fn a_leads_own_watch_is_probed_only_for_a_lead_with_stops_to_judge() {
+        let paused = |name: &str| Mailbox {
+            name: name.into(),
+            entries: vec![Entry {
+                at: "2026-11-01T09:00:00Z".into(),
+                body: stop(1, 0),
+            }],
+            unread: 0,
+        };
+        let probed = RefCell::new(vec![]);
+        let watching = |lead: &str| {
+            probed.borrow_mut().push(lead.to_string());
+            true
+        };
+        let lines = stop_lines(
+            &[paused("lead-cards"), paused("lh-1")],
+            &HashSet::new(),
+            &["lead-cards", "lead-prs"],
+            &watching,
+        );
+        assert_eq!(lines, ["lh-1 paused  1 shell"]);
+        assert_eq!(*probed.borrow(), ["lead-cards"]);
     }
 
     #[test]
@@ -3345,6 +3627,42 @@ mod tests {
         let drained = Checked::drained();
         let _watch = hold_lead_watch(&drained.reports(), "lead-cards");
         assert_eq!(drained.shepherd().unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_no_start_line_prints_after_a_no_broker_line_of_the_same_poll() {
+        let (mut world, notifier, _) = guarded("", vec![]);
+        let reports = world.reports();
+        send(
+            &world.ledger,
+            &reports,
+            "lead-cards",
+            Kind::Handoff,
+            "step 3",
+        );
+        assert!(world.shepherd_polls(&notifier, &[true]).is_some());
+        world.broker = None;
+        // The first poll is inside the grace; the second, a check later, is past it.
+        let mut clock = steps_from("2026-11-01T09:02:30Z", broker_on(&world.paths, &DOWN));
+        let req = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(CHECK_EVERY),
+            ..world.shepherd_request()
+        };
+        let wake = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&reports),
+            &WatchLocks::in_dir(&reports),
+            &req,
+            &mut clock,
+            &mut |_| {},
+        );
+        drop(clock);
+        assert_eq!(
+            printed(wake.unwrap().unwrap()),
+            ["lead-cards no broker", "lead-cards no start after handoff"]
+        );
     }
 
     #[test]
@@ -9056,6 +9374,147 @@ mod tests {
     }
 
     #[test]
+    fn the_shepherd_keeps_its_own_failing_streak_for_an_attended_merged_check_its_lead_said() {
+        let world =
+            Checked::with_template("merged = \"test ! -f broken || exit 3\"\n").attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        let failing = |printed: Option<Vec<String>>| {
+            let printed = printed.unwrap();
+            assert!(
+                printed
+                    .iter()
+                    .any(|l| l.starts_with("cards failing  lh-1 merged ")),
+                "{printed:?}"
+            );
+        };
+        world.touch("broken", "");
+        failing(world.once("w9:p0"));
+        failing(world.shepherd_rounds(&[false, false]));
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+
+        fs::remove_file(world.repo.path().join("broken")).unwrap();
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["cards recovered  lh-1 merged", "lh-1 merged"]
+        );
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+        world.touch("broken", "");
+        failing(world.shepherd_rounds(&[false, false]));
+    }
+
+    #[test]
+    fn an_attended_merged_checks_failing_streak_carries_over_when_its_herd_loses_its_lead() {
+        let mut world =
+            Checked::with_template("merged = \"test ! -f broken || exit 3\"\n").attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("broken", "");
+        let led = world.shepherd_rounds(&[false, false]).unwrap();
+        assert!(
+            led.iter()
+                .any(|l| l.starts_with("cards failing  lh-1 merged ")),
+            "{led:?}"
+        );
+        world.retire("lead-cards");
+        let unled = world.shepherd().unwrap_or_default();
+        assert!(!unled.iter().any(|l| l.contains("failing")), "{unled:?}");
+
+        fs::remove_file(world.repo.path().join("broken")).unwrap();
+        let recovered = world.shepherd().unwrap();
+        assert!(
+            recovered.contains(&"cards recovered  lh-1 merged".to_string()),
+            "{recovered:?}"
+        );
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_an_unled_herds_round_keeps_the_shepherd_from_printing_it() {
+        let world = Checked::new().attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.edit_herd(|h| {
+            h.replace(
+                "merged = \"test -f merged-{n}\"",
+                "merged = \"touch checked; test -f merged-{n}\"",
+            )
+        });
+        let ops = world.paths.herds_dir().join("ops.toml");
+        let cards = fs::read_to_string(world.paths.herds_dir().join("cards.toml")).unwrap();
+        let blocking = "source = \"if test -f checked; then touch checking; \
+                        until test -f armed; do sleep 0.01; done; fi\"";
+        fs::write(&ops, cards.replace("source = \"cat tasks\"", blocking)).unwrap();
+        assert_eq!(
+            world.shepherd_rounds(&[false]).unwrap(),
+            ["ops out of work"]
+        );
+        let lock = lead_lock_path(&world.reports(), "lead-cards");
+        let (repo, (release, released)) = (world.repo.path(), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let lock = &lock;
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !repo.join("checking").exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "ops' source never ran after the check"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _watch = Lock::try_take(File::create(lock).unwrap())
+                    .unwrap()
+                    .unwrap();
+                fs::write(repo.join("armed"), "").unwrap();
+                released.recv().unwrap();
+            });
+            let printed = world.shepherd_rounds(&[false, false]).unwrap_or_default();
+            let _ = release.send(());
+            assert!(
+                !printed.iter().any(|l| l.contains("lh-1 merged")),
+                "{printed:?}"
+            );
+        });
+        let printed = world.shepherd_rounds(&[false, false]).unwrap();
+        assert!(printed.contains(&"lh-1 merged".to_string()), "{printed:?}");
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_the_merged_check_keeps_the_shepherd_from_printing_it() {
+        let world = Checked::new().attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        world.touch("merged-1", "");
+        world.edit_herd(|h| {
+            h.replace(
+                "merged = \"test -f merged-{n}\"",
+                "merged = \"touch checking; until test -f armed; do sleep 0.01; done; test -f merged-{n}\"",
+            )
+        });
+        let lock = lead_lock_path(&world.reports(), "lead-cards");
+        let (repo, (release, released)) = (world.repo.path(), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let lock = &lock;
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !repo.join("checking").exists() {
+                    assert!(Instant::now() < deadline, "the merged check never ran");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _watch = Lock::try_take(File::create(lock).unwrap())
+                    .unwrap()
+                    .unwrap();
+                fs::write(repo.join("armed"), "").unwrap();
+                released.recv().unwrap();
+            });
+            let printed = world.shepherd_rounds(&[false, false]);
+            let _ = release.send(());
+            assert_eq!(printed, None, "its lead's watch prints it");
+        });
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["lh-1 merged"],
+            "dropped, not marked fired"
+        );
+    }
+
+    #[test]
     fn a_pending_blocked_line_wakes_the_shepherd_before_its_queue_commands_run() {
         let mut world = Checked::unled();
         world.add(member("solo", "w9:p3", None), AgentStatus::Idle);
@@ -9279,7 +9738,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_at_the_shepherds_fired_mark_warns_once_and_the_lead_still_says_merged() {
+    fn a_link_at_the_shepherds_fired_mark_warns_once_over_rounds_and_the_lead_says_merged() {
         let mut world = Checked::new().attended(true);
         let grill = AgentRecord {
             attended: Some(Default::default()),
@@ -9316,6 +9775,28 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("watch.fired"), "{warnings:?}");
+
+        let req = Request {
+            timeout: Some(Duration::from_secs(70)),
+            ..world.request("w9:p0")
+        };
+        let mut later = vec![];
+        let mut polls = 0;
+        let woke = watch(
+            &world.herdr,
+            &world.ledger,
+            &FileMailboxes::at(&dir),
+            &WatchLocks::in_dir(&dir),
+            &req,
+            // Check rounds run at 0s and 60s; a poll is 2s.
+            &mut steps(|poll| polls = poll),
+            &mut |w| later.push(w.to_string()),
+        );
+
+        assert!(woke.unwrap().is_none());
+        assert!(polls > 30, "{polls} polls end before the 60s round");
+        assert!(dir.join("watch.fired").is_symlink());
+        assert_eq!(later, Vec::<String>::new());
     }
 
     #[cfg(unix)]

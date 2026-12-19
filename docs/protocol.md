@@ -155,7 +155,9 @@ An event is one JSON object:
 - `write_id` comes from the client that wrote the event, or from the
   authority for events it wrote itself (below).
 - `body` is the change itself, any JSON value. The log orders and stores
-  bodies without reading them. A served herd's bodies are objects with a
+  bodies without reading them. An authority may refuse a body holding a
+  number it can't store exactly, with `bad_message` naming the
+  `write_id`; the cloud authority refuses one above 2^53 (D342). A served herd's bodies are objects with a
   `kind`, listed under [Herd state](#herd-state) below; `request` and
   `request.done` under [Requests](#requests).
 - A herd's log exists from its first event. A served herd's first events
@@ -539,7 +541,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction, at the start or once compaction passes an open follow's next unsent event; carries `cursor` and `compacted` |
-| `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
+| `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |

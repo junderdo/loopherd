@@ -233,7 +233,7 @@ pub fn revive(
         let restarting = match &mut claim {
             Claim::Running => Some(Restarting::Running),
             // Taken only now, so a waiter can restart a waiting handoff while revive resumes the lead.
-            Claim::Waiter { held } => match restart_lock(req, &record.name, "restart") {
+            Claim::Waiter { held } => match restart_lock(req, &record.name) {
                 Ok(None) => Some(Restarting::Running),
                 Ok(Some(lock)) => {
                     *held = (!req.dry_run).then_some(lock);
@@ -368,10 +368,10 @@ enum Claim {
 }
 
 fn claim_restart(req: &ReviveRequest, name: &str) -> Result<Claim> {
-    if restart_lock(req, name, "waiter")?.is_none() {
+    if waiter_lock(req, name)?.is_none() {
         return Ok(Claim::Waiter { held: None });
     }
-    Ok(match restart_lock(req, name, "restart")? {
+    Ok(match restart_lock(req, name)? {
         None => Claim::Running,
         // A dry run only looks, so it leaves a real restart free to run.
         Some(_) if req.dry_run => Claim::Free { _held: None },
@@ -379,8 +379,15 @@ fn claim_restart(req: &ReviveRequest, name: &str) -> Result<Claim> {
     })
 }
 
-fn restart_lock(req: &ReviveRequest, name: &str, kind: &str) -> Result<Option<Lock>> {
-    restart::take(&req.paths.state, name, kind)
+fn waiter_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
+    restart::take(&req.paths.state, name, "waiter")
+}
+
+fn restart_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
+    match req.dry_run {
+        true => restart::take(&req.paths.state, name, "restart"),
+        false => restart::take_for_revive(&req.paths.state, name),
+    }
 }
 
 fn restarted(
@@ -2819,6 +2826,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn never_resumes_a_member_in_a_pane_a_view_recorded_on_its_socket_by_another_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        let link = run_dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some(link);
+        let (_, member) = view_beside_member(&herdr, cwd.path(), socket.to_str().unwrap());
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(out, format!("resumed a {member}"));
+    }
+
+    #[test]
     fn a_view_recorded_on_another_socket_leaves_its_pane_number_reusable() {
         let cwd = tempfile::tempdir().unwrap();
         let mut herdr = herdr();
@@ -3243,6 +3269,33 @@ mod tests {
         run(&herdr, &mut ledger, &req);
 
         assert_eq!(*free.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn revive_marks_the_restart_lock_it_held_as_a_revives_for_a_waiter() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = request();
+        hand_off(&req, "lead-h", Some("overloaded"));
+        let _waiter = restart::take(&req.paths.state, "lead-h", "waiter")
+            .unwrap()
+            .unwrap();
+
+        run(&herdr, &mut ledger, &req);
+
+        assert!(req.paths.state.join("restarts/lead-h.revive").is_file());
+    }
+
+    #[test]
+    fn a_dry_run_leaves_no_revive_mark_on_the_restart_lock() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = ReviveRequest {
+            dry_run: true,
+            ..request()
+        };
+
+        run(&herdr, &mut ledger, &req);
+
+        assert!(!req.paths.state.join("restarts/lead-h.revive").exists());
     }
 
     #[test]

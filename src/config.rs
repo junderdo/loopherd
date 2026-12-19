@@ -12,7 +12,7 @@ use toml_edit::{DocumentMut, Item, RawString, Table, TableLike, Value};
 
 use crate::context::{self, Limit, check_limit, check_tokens};
 use crate::herd::SwitchValues;
-use crate::line_ending::LineEnding;
+use crate::line_ending;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -217,11 +217,12 @@ fn check_quiet(minutes: Option<u64>) -> Result<()> {
 }
 
 /// Whether doctor looks up the latest release; on unless set false, which
-/// holds even when another key keeps `config` from loading.
+/// holds even when another key keeps `config` from loading. Off when `config`
+/// can't be read or isn't TOML, since it may set it false.
 pub fn release_check(config: &Path) -> bool {
     let Ok(file) = read_text(config).and_then(|text| Ok(toml::from_str::<toml::Table>(&text)?))
     else {
-        return true;
+        return false;
     };
     let set = file.get("doctor").and_then(|d| d.get("release_check"));
     set.and_then(toml::Value::as_bool) != Some(false)
@@ -649,7 +650,7 @@ fn edit(config: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> R
         doc.decor_mut().set_prefix(comments);
     }
     change(&mut doc)?;
-    let text = LineEnding::of(&original).apply(&doc.to_string());
+    let text = line_ending::restore(&original, &doc.to_string());
     check(&text).with_context(|| format!("refused, {} is unchanged", config.display()))?;
     let written = || format!("write {}", config.display());
     let dir = config.parent().context("config.toml has no directory")?;
