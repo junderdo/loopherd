@@ -633,6 +633,10 @@ impl Mailboxes for CopiedMailboxes {
         self.0.peek_reports(ledger, filter)
     }
 
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)> {
+        self.0.peek_dones(names)
+    }
+
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
         self.0.unread_wakes(names)
     }

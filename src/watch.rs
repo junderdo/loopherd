@@ -31,7 +31,7 @@ use crate::pane_event::{
 };
 use crate::pause;
 use crate::process::{Procs, live};
-use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Stop, member_of_own_pane};
+use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Read, Stop, member_of_own_pane};
 use crate::stall;
 use crate::status;
 
@@ -455,8 +455,13 @@ pub fn watch(
             report_names.push(crate::land::mailbox(name));
         }
         report_names.extend(lock_mailboxes(ledger, &reader)?);
+        // Only an attended member's `done` is the watch's; the rest stay unread for `reports`.
+        let (done_names, report_names): (Vec<String>, Vec<String>) = report_names
+            .into_iter()
+            .partition(|name| attended.contains(name.as_str()));
+        let mut reads = vec![];
         if !report_names.is_empty() {
-            let (mut read, reports_read) = mailboxes.peek_reports(
+            reads.push(mailboxes.peek_reports(
                 ledger,
                 &Filter {
                     names: &report_names,
@@ -465,10 +470,19 @@ pub fn watch(
                     since: None,
                     tail: None,
                 },
-            )?;
-            read.retain(|name, entry| {
-                !attended.contains(name) || matches!(entry.body, Body::Done { .. })
-            });
+            )?);
+        }
+        if !done_names.is_empty() {
+            reads.push(mailboxes.peek_dones(&done_names)?);
+        }
+        if !reads.is_empty() {
+            let mut read = Read::default();
+            for (part, part_read) in reads {
+                read.lines.extend(part.lines);
+                read.warnings.extend(part.warnings);
+                read.entries.extend(part.entries);
+                pending.push(part_read);
+            }
             for w in read.warnings.iter().filter(|w| !warned.contains(*w)) {
                 warn(&format!("warning: {w}"));
             }
@@ -486,7 +500,6 @@ pub fn watch(
                     at: Some(entry.at),
                 })
             }));
-            pending.push(reports_read);
         }
         let leads: Vec<&str> = members
             .iter()
@@ -4091,6 +4104,91 @@ mod tests {
 
         assert!(waiting(&wake).is_empty(), "{:?}", waiting(&wake));
         assert_eq!(printed(wake), ["grill-1 gone"]);
+    }
+
+    fn unread_reports(ledger: &dyn Ledger, dir: &Path) -> Vec<String> {
+        let filter = Filter {
+            names: &[],
+            herd: None,
+            all: false,
+            since: None,
+            tail: None,
+        };
+        FileMailboxes::at(dir)
+            .reports(ledger, &filter)
+            .unwrap()
+            .lines
+    }
+
+    #[test]
+    fn the_watch_prints_an_attended_members_done_once_and_leaves_its_other_reports_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grill = member("grill-1", "w9:p1", None);
+        grill.attended = Some(Default::default());
+        let ledger = ledger(vec![grill]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("grill-1"), None, "w9:p1");
+        herdr.set_status("grill-1", AgentStatus::Working);
+        send(&ledger, dir.path(), "grill-1", Kind::Note, "starting");
+        send(&ledger, dir.path(), "grill-1", Kind::Done, "PR 7");
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+
+        let first = run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {}));
+        let again = run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {}));
+
+        assert_eq!(first.unwrap(), ["grill-1 done 2026-11-01 09:00 UTC PR 7"]);
+        assert_eq!(again, None, "printed the done twice");
+        assert_eq!(
+            unread_reports(&ledger, dir.path()),
+            [
+                "grill-1 note 2026-11-01 09:00 UTC starting",
+                "grill-1 done 2026-11-01 09:00 UTC PR 7",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_watch_skips_an_attended_members_done_that_reports_already_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grill = member("grill-1", "w9:p1", None);
+        grill.attended = Some(Default::default());
+        let ledger = ledger(vec![grill]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("grill-1"), None, "w9:p1");
+        herdr.set_status("grill-1", AgentStatus::Working);
+        send(&ledger, dir.path(), "grill-1", Kind::Done, "PR 7");
+        unread_reports(&ledger, dir.path());
+        let quiet = Request {
+            timeout: Some(Duration::ZERO),
+            ..EVERY
+        };
+
+        assert_eq!(
+            run(&herdr, &ledger, dir.path(), &quiet, &mut steps(|_| {})),
+            None
+        );
+    }
+
+    #[test]
+    fn the_watch_prints_and_consumes_an_unattended_members_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w9:p1", None)]);
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("lh-1"), None, "w9:p1");
+        herdr.set_status("lh-1", AgentStatus::Working);
+        send(&ledger, dir.path(), "lh-1", Kind::Note, "starting");
+        send(&ledger, dir.path(), "lh-1", Kind::Done, "PR 7");
+
+        let woke = run(&herdr, &ledger, dir.path(), &EVERY, &mut steps(|_| {}));
+
+        assert_eq!(
+            woke.unwrap(),
+            [
+                "lh-1 note 2026-11-01 09:00 UTC starting",
+                "lh-1 done 2026-11-01 09:00 UTC PR 7",
+            ]
+        );
+        assert!(unread_reports(&ledger, dir.path()).is_empty());
     }
 
     fn put(dir: &Path, name: &str, body: Body) {
