@@ -966,7 +966,8 @@ fn request(verb: &str) -> Value {
 }
 
 #[test]
-fn a_request_whose_verb_the_persons_role_does_not_allow_is_refused_and_appends_nothing() {
+fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_appending_nothing()
+{
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
     let operator = client(
@@ -974,19 +975,35 @@ fn a_request_whose_verb_the_persons_role_does_not_allow_is_refused_and_appends_n
         &paired(&running, dir.path(), Some("alice"), "phone"),
     );
     let owner = client(&running, TOKEN);
-    for verb in ["tell", "feed", "pause", "resume", "mark_read"] {
+    let host_verbs = [
+        "member_set",
+        "member_removed",
+        "mailbox_append",
+        "mark_set",
+        "mark_removed",
+        "handoff_written",
+        "handoff_set_aside",
+        "pane_state",
+    ];
+    for verb in ["tell", "feed", "pause", "resume", "mark_read"]
+        .into_iter()
+        .chain(host_verbs)
+    {
         let write_id = format!("op-{verb}");
         assert!(
             operator.append("alpha", &write_id, request(verb)).is_ok(),
             "{verb}"
         );
     }
-    let refused = operator.append("alpha", "op-stub", request("stub_shape"));
-    assert!(
-        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
-        "{refused:?}"
-    );
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 5);
+    for verb in ["stub_shape", "add", "retire"] {
+        let write_id = format!("op-{verb}");
+        let refused = operator.append("alpha", &write_id, request(verb));
+        assert!(
+            matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+            "{verb}: {refused:?}"
+        );
+    }
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 13);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))

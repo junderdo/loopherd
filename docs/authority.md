@@ -399,6 +399,11 @@ tracker as that person, with their machine's credentials
    such as `docs/agents/issue-tracker.md`. Without them, every claim and
    comment a member makes on this machine fails.
 
+Their machine hosts members without being promoted: an operator's device
+writes its own members' stores on the herd's host, and nothing else
+([D369](decisions/D369.md) item 8). Adding, retiring, releasing or
+restarting a member there from another machine is still an owner's.
+
 Every gh account in a template's prompt is written `{gh_account}`, which
 `add` fills with this machine's account. `loopherd herds` shows it as
 `gh account: <login> (this host)`. `add` refuses, before the member starts:

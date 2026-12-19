@@ -128,8 +128,9 @@ beside the devices:
   can't be made an operator or removed, and a herd's `keeper` can't be
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
-  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`.
-  Every other verb is an owner's. A write whose body is
+  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`,
+  and the eight host verbs, which the runner limits to the sending device's
+  own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
@@ -317,8 +318,7 @@ line per line. Its write ID is `authority:done-<seq>`, or
   is answered with `code` 2 and a `message` starting `refused:`, and
   nothing runs.
 - **Host verbs, refused.** Each is refused the same way when it has no
-  `actor.device`, comes from an operator, or comes from the desktop's own
-  label; when its member's record has a `host` other than `actor.device`,
+  `actor.device` or comes from the desktop's own label; when its member's record has a `host` other than `actor.device`,
   or isn't of the herd; when it names a member the ledger hasn't, except
   `member_set` and `member_removed`; and when a `member_set`'s `record`
   has another name, another herd or a `host` other than `actor.device`,

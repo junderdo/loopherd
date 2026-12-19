@@ -510,9 +510,12 @@ const OPERATOR_VERBS: [&str; 5] = ["tell", "feed", "pause", "resume", "mark_read
 
 impl Role {
     /// Whether a person with this role may send a request with `verb`; any verb an operator
-    /// doesn't hold is an owner's.
+    /// doesn't hold is an owner's. A host verb is anyone's here, since the runner checks the
+    /// sending device hosts the member it writes (D369 item 8).
     pub fn may(self, verb: &str) -> bool {
-        self == Role::Owner || OPERATOR_VERBS.contains(&verb)
+        self == Role::Owner
+            || OPERATOR_VERBS.contains(&verb)
+            || crate::host_loop::requests::HOST_VERBS.contains(&verb)
     }
 }
 
