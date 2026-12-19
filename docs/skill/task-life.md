@@ -202,7 +202,7 @@ shepherd`.
    findings fail a round, and only they go back to the member while it
    fails, in the PR comment above. Minor findings from any round never
    hold the merge: they go to one follow-up task per PR (a lead with
-   `new_cards` off lists the follow-up minors in a question to the human
+   `new_tasks` off lists the follow-up minors in a question to the human
    instead), or, when the member has a next PR in the same card's stack,
    into that PR's scope, recorded in a comment on the card naming PR <n>
    (on PR <n> itself where the tracker has no comments). Nits go on the PR as a comment marked

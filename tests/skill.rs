@@ -550,7 +550,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "Gather from every round's review file, not only the last one, into one follow-up and one PR comment marked non-blocking for the nits",
         GATHER_MINORS_ONCE[3],
         "one follow-up task per PR, or the member's next PR in the same card's stack",
-        "with `new_cards` off, a question to the human",
+        "with `new_tasks` off, a question to the human",
         "Later rounds don't repeat earlier rounds' minors and nits",
     ]) {
         assert!(brief.contains(rule), "Task life misses {rule:?}");
@@ -1067,13 +1067,13 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     let lead = flat_section(&printed, "\n## Lead\n", "\n## ");
     for rule in [
         "Your prompt lists seven",
-        "| `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_cards` on |",
+        "| `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_tasks` on |",
     ] {
         assert!(lead.contains(rule), "Lead misses {rule:?}");
     }
     let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for rule in [
-        "With `new_cards` and `follow_ups_ready` on, file a qualifying follow-up with `--label ready-for-agent --label blocked` and the line `blocked-by: <parent key>` in its description, in your tracker's key form",
+        "With `new_tasks` and `follow_ups_ready` on, file a qualifying follow-up with `--label ready-for-agent --label blocked` and the line `blocked-by: <parent key>` in its description, in your tracker's key form",
         "File it before the parent merges, so the after-merge unblock frees it; if the parent is already Done, unblock in the tracker right after filing",
         "Comment `filed ready: follow-up of PR <n>` on it",
         "`loopherd report --kind note` naming it",
@@ -1096,7 +1096,7 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     assert!(
         low.contains(
             "Never mark a task ready yourself; the shepherd does it once the human approves. \
-             The one exception is a qualifying review follow-up with `new_cards` and \
+             The one exception is a qualifying review follow-up with `new_tasks` and \
              `follow_ups_ready` on (see Review rounds)"
         ),
         "{low}"
@@ -1568,7 +1568,7 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
         "Never run init for one: off a terminal it adds none",
         "1. two or more workers are open and a PR waits for review;",
         "2. the human says they're stepping away;",
-        "3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);",
+        "3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);",
         "4. a second herd runs.",
         "Offer once per trigger per session",
         "its cost, another Claude session's tokens",

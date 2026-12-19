@@ -144,7 +144,7 @@ fn succeeded(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-const ALL_OFF: &str = "merge = false\ninstall = false\nrebase = false\nnew_cards = false\n\
+const ALL_OFF: &str = "merge = false\ninstall = false\nrebase = false\nnew_tasks = false\n\
                        design_escalation = false\nblocked_dialogs = false\n\
                        follow_ups_ready = false\n";
 
@@ -201,7 +201,7 @@ fn lead_defaults_alone_asks_again_with_the_current_values_as_defaults() {
     assert!(!out.contains("agent types"), "{out}");
     assert_eq!(
         sandbox.read_config().unwrap(),
-        "[lead_defaults]\nmerge = true\nrebase = false\ninstall = false\nnew_cards = false\n\
+        "[lead_defaults]\nmerge = true\nrebase = false\ninstall = false\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
 }
@@ -213,7 +213,7 @@ fn a_lead_defaults_list_sets_those_on_and_the_rest_off_without_asking() {
     succeeded(&sandbox.install(&["--lead-defaults", "merge,install"]));
     assert_eq!(
         sandbox.read_config().unwrap(),
-        "[lead_defaults]\nmerge = true\ninstall = true\nrebase = false\nnew_cards = false\n\
+        "[lead_defaults]\nmerge = true\ninstall = true\nrebase = false\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
 

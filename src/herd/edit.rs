@@ -6,15 +6,19 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{CredentialsRefusal, Fix, HerdFile, Paths, check, lead_defaults_or_off, one_default};
+use super::{
+    CredentialsRefusal, Fix, HerdFile, NEW_CARDS, Paths, check, lead_defaults_or_off, one_default,
+    one_new_tasks, rename_new_cards,
+};
 use crate::authority::{Backed, Backups};
 use crate::line_ending;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
 pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
     let herds = &*paths.definitions;
-    let doc = parse(&herds.read(herd)?, &herds.location(herd)?)?;
+    let mut doc = parse(&herds.read(herd)?, &herds.location(herd)?)?;
     let keys = parse_key(key)?;
+    as_new_tasks(&mut doc, &keys)?;
     let mut item = doc.as_item();
     for k in &keys {
         item = match item.as_table_like().and_then(|t| t.get(k.get())) {
@@ -50,6 +54,7 @@ pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
         }
     };
     edit(paths, herd, None, |doc| {
+        as_new_tasks(doc, &keys)?;
         let mut table = doc.as_table_mut() as &mut dyn TableLike;
         for k in parents {
             let item = table.entry_format(k).or_insert_with(|| {
@@ -82,6 +87,7 @@ pub fn unset(paths: &Paths, herd: &str, key: &str) -> Result<bool> {
     let keys = parse_key(key)?;
     let (last, parents) = keys.split_last().context("empty key")?;
     edit(paths, herd, None, |doc| {
+        as_new_tasks(doc, &keys)?;
         let mut table = Some(doc.as_table_mut() as &mut dyn TableLike);
         for k in parents {
             table = table
@@ -172,8 +178,30 @@ fn parse(text: &str, file: &Path) -> Result<DocumentMut> {
         .with_context(|| file.display().to_string())
 }
 
+/// For `lead.new_tasks`, renames `doc`'s `lead.new_cards` first, so the
+/// edit lands on the one switch rather than beside it; refuses a `[lead]`
+/// that sets both.
+fn as_new_tasks(doc: &mut DocumentMut, keys: &[Key]) -> Result<()> {
+    if !matches!(keys, [lead, switch] if lead.get() == "lead" && switch.get() == "new_tasks") {
+        return Ok(());
+    }
+    one_new_tasks(&doc.to_string(), "lead")?;
+    if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+        rename_new_cards(lead);
+    }
+    Ok(())
+}
+
+/// Dotted `key`, with `lead.new_cards` read as `lead.new_tasks`.
 fn parse_key(key: &str) -> Result<Vec<Key>> {
-    Key::parse(key).with_context(|| format!("{key:?} is not a dotted key"))
+    let mut keys = Key::parse(key).with_context(|| format!("{key:?} is not a dotted key"))?;
+    if let [lead, switch] = keys.as_mut_slice()
+        && lead.get() == "lead"
+        && switch.get() == NEW_CARDS
+    {
+        *switch = Key::new("new_tasks");
+    }
+    Ok(keys)
 }
 
 #[cfg(all(test, unix))]
@@ -261,6 +289,48 @@ merge = false
                 .replace("merge = false", "merge = true")
                 .replace(r#""opus""#, r#""sonnet""#)
         );
+    }
+
+    #[test]
+    fn new_cards_and_new_tasks_name_one_lead_switch_written_as_new_tasks() {
+        let (_dir, paths) = herds(HERD);
+        set(&paths, "h", "lead.new_cards", "true").unwrap();
+        assert_eq!(
+            text(&paths),
+            HERD.replace("merge = false", "merge = false\nnew_tasks = true")
+        );
+        assert_eq!(get(&paths, "h", "lead.new_cards").unwrap(), "true");
+        assert!(unset(&paths, "h", "lead.new_cards").unwrap());
+        assert_eq!(text(&paths), HERD);
+
+        let old = HERD.replace("merge = false", "new_cards = false # mine\nmerge = false");
+        let (_dir, paths) = herds(&old);
+        assert_eq!(get(&paths, "h", "lead.new_tasks").unwrap(), "false");
+        set(&paths, "h", "lead.new_tasks", "true").unwrap();
+        assert_eq!(
+            text(&paths),
+            old.replace("new_cards = false", "new_tasks = true")
+        );
+
+        let (_dir, paths) = herds(&old);
+        assert!(unset(&paths, "h", "lead.new_tasks").unwrap());
+        assert_eq!(text(&paths), HERD);
+    }
+
+    #[test]
+    fn a_lead_setting_new_tasks_and_new_cards_refuses_their_edit_and_keeps_both() {
+        let both = HERD.replace(
+            "merge = false",
+            "new_tasks = false\nnew_cards = true\nmerge = false",
+        );
+        let (_dir, paths) = herds(&both);
+        for key in ["lead.new_tasks", "lead.new_cards"] {
+            let err = format!("{:#}", set(&paths, "h", key, "true").unwrap_err());
+            assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+            let err = format!("{:#}", unset(&paths, "h", key).unwrap_err());
+            assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        }
+        assert_eq!(text(&paths), both);
     }
 
     #[test]

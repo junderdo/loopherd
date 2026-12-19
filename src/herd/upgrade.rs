@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::edit;
-use super::{Paths, SwitchValues, expand_home, lead_defaults, load};
+use super::{NEW_CARDS, Paths, SwitchValues, expand_home, lead_defaults, load, rename_new_cards};
 use crate::authority::{Backed, Backups};
 use prompt::{Anchored, Place, Placed, PromptEdit};
 
@@ -109,7 +109,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 11] = [
+static MIGRATIONS: [Migration; 12] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -186,6 +186,13 @@ static MIGRATIONS: [Migration; 11] = [
                       as the account of the host that runs it. Checks and the queue keep the login.",
         lead_reads_at_start: true,
         state: gh_account_prompts,
+    },
+    Migration {
+        id: "lead-new-tasks",
+        explanation: "Renames the lead's new_cards switch to new_tasks, its name now,\n\
+                      keeping its value; loopherd still reads new_cards.",
+        lead_reads_at_start: true,
+        state: new_tasks,
     },
 ];
 
@@ -634,6 +641,19 @@ fn follow_ups_ready(herd: &Herd) -> State {
             State::Pending(vec![Change::Herd(Box::new(move |doc| {
                 if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
                     lead.insert("follow_ups_ready", value(on));
+                }
+            }))])
+        }
+        _ => State::Current,
+    }
+}
+
+fn new_tasks(herd: &Herd) -> State {
+    match herd.doc.get("lead").and_then(Item::as_table_like) {
+        Some(lead) if lead.contains_key(NEW_CARDS) => {
+            State::Pending(vec![Change::Herd(Box::new(|doc| {
+                if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+                    rename_new_cards(lead);
                 }
             }))])
         }
@@ -1368,6 +1388,54 @@ merge = false # the human merges
             ),
             "{printed}"
         );
+    }
+
+    /// LED with follow_ups_ready, so only lead-new-tasks is pending, and `new_cards`.
+    fn with_new_cards() -> String {
+        LED.replace(
+            "merge = false # the human merges\n",
+            "merge = false # the human merges\nfollow_ups_ready = false\n\
+             # Files follow-ups.\nnew_cards = true # mine\n",
+        )
+    }
+
+    #[test]
+    fn a_yes_renames_new_cards_to_new_tasks_keeping_its_value_and_comments() {
+        let (_dir, paths) = herds(&with_new_cards());
+        let file = paths.herds_dir().join("h.toml").display().to_string();
+        let printed = answered(&paths, Some("h"), "y\n", &["h"]);
+        assert_eq!(
+            text(&paths),
+            with_new_cards().replace("new_cards = true", "new_tasks = true")
+        );
+        assert!(
+            printed.starts_with(&format!(
+                "lead-new-tasks — Renames the lead's new_cards switch to new_tasks, its name now,\n\
+                 keeping its value; loopherd still reads new_cards.\n\
+                 lead-h is running; it reads this at its next restart or revive.\n\
+                 --- {file}\n"
+            )),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("-new_cards = true # mine\n+new_tasks = true # mine\n"),
+            "{printed}"
+        );
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn a_lead_without_new_cards_has_nothing_to_rename() {
+        let current = with_new_cards().replace("new_cards", "new_tasks");
+        let (_dir, paths) = herds(&current);
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+        assert_eq!(text(&paths), current);
     }
 
     const MERGED_BY_HAND: &str = "merged = \"GH_TOKEN=$(gh auth token --user me) gh pr list --head {branch} --state merged --json number --jq length | grep -qx 1\"\n";

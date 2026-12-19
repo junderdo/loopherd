@@ -137,10 +137,10 @@ prompt_file = "my-app-lead.md"
 merge = false              # merge a verified PR
 install = false            # install loopherd and its hooks while feeding
 rebase = false             # have a member rebase and force-push
-new_cards = false          # create follow-up tasks for minor or out-of-scope findings
+new_tasks = false          # create follow-up tasks for minor or out-of-scope findings (was new_cards, still read)
 design_escalation = false  # settle a design question a member raises
 blocked_dialogs = false    # answer a member's blocking dialog
-follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_cards
+follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_tasks
 # Review rounds on one PR before it asks the human; default 3.
 review_rounds = 3
 # How many times `loopherd land` gates a PR again when its base moved while
