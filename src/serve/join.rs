@@ -181,8 +181,8 @@ pub fn paired_url(config_dir: &Path) -> Option<String> {
 /// paired as, else its hostname; `None` when none of them reads.
 pub fn host_label(config_dir: Option<&Path>) -> Option<String> {
     let configured = config_dir.and_then(|dir| {
-        let file = crate::config::read(&dir.join("config.toml")).ok()?;
-        file.host.or_else(|| paired_device(dir))
+        let file = crate::config::read(&dir.join("config.toml")).ok();
+        file.and_then(|f| f.host).or_else(|| paired_device(dir))
     });
     configured.or_else(|| default_device_name().ok())
 }
@@ -312,6 +312,8 @@ mod tests {
         assert_eq!(host_label(Some(dir.path())).as_deref(), Some("laptop-2"));
         std::fs::write(dir.path().join("config.toml"), "host = \"laptop-3\"\n").unwrap();
         assert_eq!(host_label(Some(dir.path())).as_deref(), Some("laptop-3"));
+        std::fs::write(dir.path().join("config.toml"), "host = [\n").unwrap();
+        assert_eq!(host_label(Some(dir.path())).as_deref(), Some("laptop-2"));
     }
 
     #[test]

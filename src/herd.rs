@@ -935,8 +935,15 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         let pane = a.return_pane.clone().unwrap_or_default();
         ("shepherd_pane".to_string(), pane)
     });
-    // A broken config.toml doesn't stop an add; it leaves the herd's own repo and account.
-    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    // A broken config.toml leaves the herd's own repo and account, except on a
+    // paired machine, which runs as joined and must not miss its own.
+    let local = match crate::config::read(&config_file(paths)) {
+        Ok(local) => local,
+        Err(e) if crate::serve::paired_url(paths.config_dir()).is_some() => {
+            bail!("{e:#}; this machine holds a pairing, so add needs it readable")
+        }
+        Err(_) => ConfigFile::default(),
+    };
     let joined = local.joined();
     let repo = local_repo(paths, &local, &req.herd, &herd.repo);
     let host = || {
@@ -3733,6 +3740,31 @@ args = ["--model", "opus"]
     fn joined_with_repo(config: &Config, repo: &Path, rest: &str) {
         let repos = format!("[repos]\nh = {:?}\n", repo.display().to_string());
         joined_laptop(config, &format!("{repos}{rest}"));
+    }
+
+    #[test]
+    fn a_paired_machine_whose_config_toml_is_unreadable_refuses_the_add_naming_it() {
+        let config = Config::with(&[("h", &account_herd())]);
+        fs::write(config.path().join("config.toml"), "authority = [\n").unwrap();
+        let paths = config.paths();
+
+        add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap();
+
+        fs::create_dir_all(config.path().join("authority")).unwrap();
+        fs::write(
+            config.path().join("authority/client.json"),
+            r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#,
+        )
+        .unwrap();
+        let err = add_with(&paths, &request("h", "grill", &["lh-2"])).unwrap_err();
+
+        let shown = config.path().join("config.toml").display().to_string();
+        let err = format!("{err:#}");
+        assert!(err.starts_with(&shown), "{err}");
+        assert!(
+            err.ends_with("this machine holds a pairing, so add needs it readable"),
+            "{err}"
+        );
     }
 
     #[test]
