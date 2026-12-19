@@ -4,8 +4,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -457,9 +458,7 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     let mut child = command
         .spawn()
         .with_context(|| format!("run the installer with {shell}"))?;
-    let said = child.stderr.take().map(tee_to_stderr).unwrap_or_default();
-    let status = child
-        .wait()
+    let (status, said) = wait_teeing_stderr(&mut child)
         .with_context(|| format!("run the installer with {shell}"))?;
     if !status.success() {
         if refused_by_execution_policy(&said) {
@@ -476,7 +475,9 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
                  unpack it into {root}\\{tag}, run `cmd /c rmdir bin` then \
                  `cmd /c mklink /J bin {tag}` in {root}, then `loopherd install-hook`. \
                  This leaves the install record on the earlier release, so loopherd update \
-                 will offer {tag} again"
+                 will offer {tag} again, and skips the refresh of agent types and skills \
+                 and `loopherd setup`; the one-line install is the route that keeps \
+                 loopherd update working"
             );
         }
         // The installer may have recorded the tag before failing, so a plain update would call it current.
@@ -490,22 +491,43 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
 
 const WINDOWS_ZIP: &str = "loopherd-x86_64-pc-windows-msvc.zip";
 
-/// Copies `from` to this process's stderr as it arrives, returning all of it.
-fn tee_to_stderr(mut from: impl Read) -> String {
+/// Waits for `child`, copying its stderr to ours as it arrives, and returns
+/// what it said. A process the installer started, such as git's fsmonitor or an
+/// autostarted herdr server, can hold the pipe open long after it exits.
+fn wait_teeing_stderr(child: &mut Child) -> std::io::Result<(ExitStatus, String)> {
+    let Some(stderr) = child.stderr.take() else {
+        return Ok((child.wait()?, String::new()));
+    };
+    let (chunks, received) = mpsc::channel();
+    std::thread::spawn(move || tee_to_stderr(stderr, &chunks));
+    let status = child.wait()?;
+    let deadline = Instant::now() + STDERR_AFTER_EXIT;
     let mut said = Vec::new();
+    while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        said.extend(chunk);
+    }
+    Ok((status, String::from_utf8_lossy(&said).into_owned()))
+}
+
+const STDERR_AFTER_EXIT: Duration = Duration::from_secs(1);
+
+/// Copies `from` to this process's stderr as it arrives, sending each piece on.
+fn tee_to_stderr(mut from: impl Read, to: &mpsc::Sender<Vec<u8>>) {
     let mut buf = [0; 4096];
     loop {
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 let _ = std::io::stderr().write_all(&buf[..n]);
-                said.extend_from_slice(&buf[..n]);
+                if to.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&said).into_owned()
 }
 
 /// PowerShell's refusal names the help topic and error id in every language.
@@ -651,5 +673,38 @@ impl Fetch {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_on_the_installer_stops_reading_stderr_soon_after_it_exits() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf refused >&2; sleep 20 & exit 3"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        let (status, said) = wait_teeing_stderr(&mut child).unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(said, "refused");
+    }
+
+    #[test]
+    fn waiting_on_an_installer_with_stderr_unpiped_returns_as_it_exits() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+
+        let started = Instant::now();
+        let (status, said) = wait_teeing_stderr(&mut child).unwrap();
+
+        assert!(started.elapsed() < STDERR_AFTER_EXIT);
+        assert!(status.success());
+        assert_eq!(said, "");
     }
 }

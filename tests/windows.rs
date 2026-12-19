@@ -255,6 +255,8 @@ fn update_refused_by_execution_policy_says_why_and_how_to_install_by_hand() {
         "Get-FileHash".to_string(),
         "unpack".to_string(),
         "loopherd install-hook".to_string(),
+        "skips the refresh of agent types and skills and `loopherd setup`".to_string(),
+        "the one-line install is the route that keeps loopherd update working".to_string(),
     ] {
         assert!(stderr.contains(&said), "no {said:?} in:\n{stderr}");
     }
