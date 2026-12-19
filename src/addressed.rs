@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
+use crate::away::{Away, Wait, wait_body};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
 use crate::feed::{Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog};
@@ -75,6 +76,23 @@ impl Elsewhere for Addressed {
 
     fn send(&self, herd: &str, host: &str, request: &Request, wait: Duration) -> Result<Done> {
         self.request(herd, Some(host), request, wait)
+    }
+
+    fn away(&self, herd: &str) -> Result<Away> {
+        let pairing = (self.pairing)()?;
+        match pairing.log.snapshot(herd) {
+            Ok(snapshot) => Ok(Away::of(&snapshot.state)),
+            Err(e) => bail!("read {herd} from {}: {e}; {}", pairing.url, self.unreached),
+        }
+    }
+
+    fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+        let pairing = (self.pairing)()?;
+        let id = WriteIds::new(&pairing.device).next_id();
+        if let Err(e) = pairing.log.append(herd, &id, wait_body(member, wait)) {
+            bail!("write {herd} to {}: {e}", pairing.url);
+        }
+        Ok(())
     }
 }
 

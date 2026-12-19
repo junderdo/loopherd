@@ -521,7 +521,10 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     assert_ne!(code, Some(0));
 
     let (out, err, code) = laptop.run_loopherd(&["status"], "");
-    assert_eq!((out.as_str(), code), ("", Some(1)));
+    assert_eq!(code, Some(1));
+    // What it last synced, marked stale.
+    assert!(out.starts_with("alpha  stale since "), "{out}");
+    assert!(out.contains("lh-1"), "{out}");
     let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
     assert!(err.starts_with(unreachable), "{err}");
 }
