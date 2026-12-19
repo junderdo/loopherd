@@ -2215,13 +2215,12 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         authority.local_paths().state.to_path_buf(),
         herd::config_file(&herds),
     );
-    let cwd = workspace_cwd()?;
     let view_pane = match own_pane() {
         // The split pane gets the herdr server's environment, so pin the
         // roots this view resolved, set in its own environment or not.
         Some(pane) => Some(shepherd_pane::ViewPane {
             pane,
-            cwd: cwd.clone(),
+            cwd: workspace_cwd()?,
             env: vec![
                 ("XDG_STATE_HOME".into(), env_path(state.parent())?),
                 ("LOOPHERD_CONFIG_DIR".into(), env_path(config.parent())?),
@@ -2234,8 +2233,12 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         herds,
         local_mailboxes: report::local::dir(&state),
         config,
+        // A popup with no readable cwd still opens, its `s` taking the default.
+        cwd: match &view_pane {
+            Some(view) => view.cwd.clone(),
+            None => workspace_cwd().unwrap_or_default(),
+        },
         view_pane,
-        cwd,
     };
     let forget = || {
         if let Some(view) = recorded
