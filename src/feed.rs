@@ -2587,6 +2587,47 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_fed_nor_said_to_be() {
+        for dry_run in [false, true] {
+            let setup = worker_setup(
+                "printf '1\\n'",
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
+            );
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+
+            let fed = feed(
+                &herdr,
+                &mut ledger,
+                &setup.paths(),
+                &setup.request(dry_run, None),
+                Some("w1"),
+            )
+            .unwrap();
+
+            let verb = if dry_run {
+                "would not start"
+            } else {
+                "not started"
+            };
+            assert_eq!(
+                fed.lines[0],
+                format!(
+                    "{verb}: 1: zpr-1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set prs worker.sandbox '\"require\"', or loopherd herd set prs \
+                     lead.merge_guard '\"hook\"'"
+                ),
+                "{dry_run}"
+            );
+            assert_eq!(fed.code, 1, "{dry_run}");
+            assert!(ledger.0.is_empty(), "{dry_run}");
+            assert!(herdr.tabs().is_empty(), "{dry_run}");
+        }
+    }
+
+    #[test]
     fn a_dry_run_says_a_required_worker_its_sandbox_refuses_would_not_start() {
         let setup = worker_setup("printf '1\\n'", "sandbox = \"require\"");
         let herdr = herdr();
