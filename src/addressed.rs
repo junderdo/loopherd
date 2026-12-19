@@ -1,0 +1,80 @@
+//! The requests this machine addresses to another that hosts a member,
+//! through the authority it serves or joined (D367).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use crate::broker::Elsewhere;
+use crate::herd_log::{Follow, HerdLog};
+use crate::host_loop::requests::{self, Done, Request, WriteIds};
+use crate::serve;
+
+pub struct Addressed {
+    label: String,
+    pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
+    /// What to do when the authority can't be reached.
+    unreached: &'static str,
+    joined: bool,
+}
+
+impl Addressed {
+    pub fn new(
+        label: String,
+        pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
+        unreached: &'static str,
+    ) -> Self {
+        Addressed {
+            label,
+            pairing,
+            unreached,
+            joined: false,
+        }
+    }
+
+    /// A machine serving its own authority, through the device `serve` pairs for its CLI.
+    pub fn serving(config: PathBuf, label: String) -> Self {
+        let pairing = Box::new(move || serve::local(&config));
+        let unreached =
+            "start `loopherd authority serve`, or restart it to pair this machine's CLI anew";
+        Addressed::new(label, pairing, unreached)
+    }
+
+    /// A machine paired with a remote authority, through its pairing.
+    pub fn paired(config: PathBuf, label: String) -> Self {
+        let pairing = Box::new(move || serve::joined(&config));
+        Addressed::new(label, pairing, "check the authority is up")
+    }
+
+    /// A machine joined to an authority, which hosts no herd of its own.
+    pub fn joined(config: PathBuf, label: String) -> Self {
+        Addressed {
+            joined: true,
+            ..Addressed::paired(config, label)
+        }
+    }
+}
+
+impl Elsewhere for Addressed {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn joined(&self) -> bool {
+        self.joined
+    }
+
+    fn send(&self, herd: &str, host: &str, request: &Request, wait: Duration) -> Result<Done> {
+        let pairing = (self.pairing)()?;
+        // One quick try, as a write the authority may not have taken is retried for seconds.
+        if let Err(e) = pairing.log.herds() {
+            bail!("reach {}: {e}; {}", pairing.url, self.unreached);
+        }
+        let log = &pairing.log;
+        let follow =
+            |herd: &str, cursor: u64| Box::new(log.follow(herd, cursor)) as Box<dyn Follow>;
+        let id = WriteIds::new(&pairing.device).next_id();
+        requests::send(log, &follow, herd, &id, request, Some(host), wait)
+    }
+}

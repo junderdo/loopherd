@@ -29,7 +29,7 @@ pub(crate) use client::{Certificate, RemoteLog};
 use identity::Identity;
 pub use identity::hex;
 pub use join::{
-    Join, Joined, default_device_name, host_label, join, joined, paired_device, paired_url,
+    Join, Joined, default_device_name, host_label, join, joined, local, paired_device, paired_url,
     pairing_key,
 };
 pub use journal::JournaledLog;
@@ -62,7 +62,7 @@ pub struct Running {
 pub fn start(config: Config) -> Result<Running> {
     let identity = Identity::load_or_create(&config.dir)?;
     let label = host_label(config.dir.parent());
-    let trust = Trust::at(config.dir);
+    let trust = Trust::at(config.dir.clone());
     trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
@@ -80,6 +80,17 @@ pub fn start(config: Config) -> Result<Running> {
         .iter()
         .map(TcpListener::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
+    match (&shared.hosts.label, addrs.first()) {
+        (Some(label), Some(addr)) => join::pair_local(
+            &shared.trust,
+            &config.dir,
+            label,
+            wake_address(*addr),
+            &identity.fingerprint,
+        ),
+        _ => join::unpair_local(&shared.trust, &config.dir),
+    }
+    .context("pair this machine's own CLI")?;
     let stop = Arc::new(AtomicBool::new(false));
     let accepting = listeners
         .into_iter()
@@ -289,6 +300,11 @@ impl Shared {
                 409,
                 "device_exists",
                 format!("a device named {device} is already paired; revoke it first"),
+            )),
+            Ok(Err(Refused::OwnName)) => Err(http::Failure::new(
+                409,
+                "device_exists",
+                format!("{device} is the authority's own name; pair under another"),
             )),
             Ok(Err(Refused::NameOfAnother)) => Err(http::Failure::new(
                 409,
