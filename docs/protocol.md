@@ -89,7 +89,10 @@ write IDs. Clients act on the desktop through `request` events (below).
   can't check its token, because the devices file can't be read, closes
   with `1011`.
 - Device names are unique among paired devices. Pairing with a name in use
-  is refused with `device_exists`; revoke the old device first.
+  is refused with `device_exists`; revoke the old device first. A revoked
+  device's name pairs again only for its own person, since a member's
+  `host` names its device; anyone else's pairing with it is refused with
+  `device_name_taken`.
 
 ## People and roles
 
@@ -611,6 +614,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
+| `device_name_taken` | 409 | | Pairing with the name of another person's revoked device |
 | `bad_herd_name` | 400 | | The path's herd isn't a herd name |
 | `not_found` | 404 | | No such path |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |

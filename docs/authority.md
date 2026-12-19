@@ -151,7 +151,8 @@ pairing code:
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
-  `--device`, or `revoke` the old one first.
+  `--device`, or `revoke` the old one first. The name of another person's
+  revoked device fails with `device_name_taken`; pick another.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no

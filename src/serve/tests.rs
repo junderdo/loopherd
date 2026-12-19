@@ -375,6 +375,28 @@ fn a_device_name_in_use_is_refused_and_the_code_stays_good_for_another() {
 }
 
 #[test]
+fn a_revoked_devices_name_pairs_again_only_for_its_own_person_so_no_one_inherits_its_members() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    assert!(trust(dir.path()).revoke("laptop").unwrap());
+    let bobs = trust(dir.path())
+        .issue(SystemTime::now(), Some("bob"))
+        .unwrap()
+        .code;
+
+    assert_eq!(
+        refused_with(pair(&running, &bobs, "laptop")),
+        "device_name_taken"
+    );
+    assert!(pair(&running, &bobs, "bobs-laptop").is_ok());
+    let owners = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    assert!(pair(&running, &owners, "laptop").is_ok());
+}
+
+#[test]
 fn a_device_name_outside_the_rules_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());

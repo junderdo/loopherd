@@ -161,6 +161,8 @@ pub enum Refused {
     BadDeviceName,
     BadCode,
     DeviceExists,
+    /// A revoked device of another person's had the name; whoever took it would host its members.
+    NameOfAnother,
 }
 
 impl Trust {
@@ -257,6 +259,13 @@ impl Trust {
             Some(id) if store.people.iter().any(|p| p.id == id) => id,
             _ => store.owner_or_new(&self.owner_name).id.clone(),
         };
+        if store
+            .devices
+            .iter()
+            .any(|d| d.name == device && d.person.as_deref() != Some(person.as_str()))
+        {
+            return Ok(Err(Refused::NameOfAnother));
+        }
         if let Some(back) = store.people.iter_mut().find(|p| p.id == person) {
             back.removed_at = None;
         }
