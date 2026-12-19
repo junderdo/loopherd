@@ -103,6 +103,7 @@ pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
         fix: RECORD_ONE.to_string(),
     });
     let logins = crate::init::check_logins(paths, herd);
+    let recorded = crate::init::recorded_account(paths, herd);
     let differ = logins.iter().any(|(_, login)| *login != logins[0].1);
     let mixed = differ.then(|| {
         let each: Vec<String> = (logins.iter())
@@ -113,7 +114,7 @@ pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
             what: format!(
                 "templates' checks run gh as different logins: {}, so herd {herd} records {}",
                 each.join(", "),
-                logins[0].1
+                recorded.as_deref().unwrap_or("none")
             ),
             fix: "run every template's done and merged as one login".into(),
         }

@@ -3868,6 +3868,25 @@ args = ["--model", "opus"]
         assert_eq!(code, 0);
     }
 
+    #[test]
+    fn herds_warns_of_one_template_whose_checks_run_gh_as_two_logins() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                    merged = \"GH_TOKEN=$(gh auth token --user bob) gh pr view\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  warning: templates' checks run gh as different logins: issue as acme, \
+                 issue as bob, so herd h records acme; run every template's done and merged \
+                 as one login"
+            ),
+            "{report}"
+        );
+    }
+
     /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
     fn joined_laptop(config: &Config, rest: &str) {
         let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");
