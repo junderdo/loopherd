@@ -86,11 +86,6 @@ impl Drop for Polled {
             let Stream::UdSocket(socket) = &self.0;
             let _ = socket.inner().shutdown(std::net::Shutdown::Both);
         }
-        #[cfg(windows)]
-        {
-            let Stream::NamedPipe(pipe) = &self.0;
-            pipe.inner().assume_flushed();
-        }
     }
 }
 
