@@ -6005,6 +6005,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_clone_at_a_force_pushed_prs_old_head_a_main_checkout_branch_holds_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "pr-review-7").unwrap();
+        detach_at_open_pr(&repo, &wt);
+        let reviewed = head(&wt);
+        git_in(
+            &repo,
+            &["fetch", "--quiet", "origin", "feat/pr:refs/heads/pr-7"],
+        );
+        let pr = worktree_path(&repo, "feat/pr");
+        git_in(&pr, &["reset", "--quiet", "--hard", "origin/main"]);
+        commit_file(&pr, "rewritten.txt", "round two\n");
+        git_in(
+            &pr,
+            &["push", "--quiet", "--force", "origin", "HEAD:feat/pr"],
+        );
+
+        ensure_detached_clone(&repo, "pr-review-7").unwrap();
+
+        assert_eq!(head(&wt), head_of(&repo, "origin/main"));
+        assert_eq!(head_of(&repo, "pr-7"), reviewed);
+    }
+
+    #[test]
     fn a_detached_clone_at_the_head_of_a_branch_since_deleted_from_origin_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
