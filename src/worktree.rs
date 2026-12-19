@@ -9046,6 +9046,12 @@ mod windows_tests {
         std::fs::write(seed.join("asset.bin"), "a large asset\n").unwrap();
         git(&seed, &["add", "."]).unwrap();
         commit(&seed, "asset");
+        assert!(
+            git(&seed, &["cat-file", "-p", "HEAD:asset.bin"])
+                .unwrap()
+                .starts_with("version https://git-lfs"),
+            "git-lfs filter not installed on this runner"
+        );
         git(&seed, &["remote", "add", "origin", s(&origin)]).unwrap();
         git(&seed, &["push", "--quiet", "origin", "main"]).unwrap();
         // Where git-lfs reads a local origin's objects; set by hand, since
