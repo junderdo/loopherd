@@ -92,6 +92,10 @@ All commands return JSON over the socket API.
 Gotchas from the bundled skill (`herdr --skill`):
 - `agent prompt` refuses a `blocked` agent (`agent_blocked`); `--wait` can
   return `agent_prompt_stalled` if no activity appears within 5 s.
+- `agent prompt` also refuses a not-yet-running agent (`agent_not_ready`),
+  undocumented for `prompt`, and types nothing then: checked 2026-12-18,
+  herdr 0.9.5, by prompting a numbered marker in a loop during `agent
+  start`; only the first accepted marker reached the pane ([D341](../decisions/D341.md)).
 - `idle`/`done` don't prove an unrecognized dialog isn't showing.
 - A pane moved between workspaces gets a new ID — track agents by name.
 - Remote connection failures don't prove a mutation wasn't applied.

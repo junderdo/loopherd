@@ -347,6 +347,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D338](decisions/D338.md) | From LH-1171, follows LH-997: while the shepherd's `watch.fired` is refused (a planted link or FIFO), each re-armed watch repeats its still-true wakes and warns once; no second key store or time-based hold, since either moves the target or hides real wakes; a good read of the mark clears a kept link or FIFO write refusal, so a re-plant warns again, while a mode refusal stays until a write succeeds. |
 | [D339](decisions/D339.md) | From LH-1145, a PR #910 follow-up: a file opened as plain that has no name left (`nlink == 0`) is refused as missing ("was removed as it was opened"), so readers see it as absent and writers name the removal; more than one name is still "isn't a plain file". |
 | [D340](decisions/D340.md) | From LH-1155, amends D176: an edit keeps each untouched line's own ending byte for byte, `\r\r\n` included, and ends the lines it writes as most of the file's lines are (LF on a tie), not as its first line is. |
+| [D341](decisions/D341.md) | From LH-999, amends D258: a shepherd `s` start that judges its prompt delivered only from a block after a failed prompt reports it unprompted with the line to send, keeping the handoff used; `agent prompt`'s `agent_not_ready` is confirmed to type nothing. |
 
 ## Emerging model
 
