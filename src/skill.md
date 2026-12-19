@@ -221,7 +221,8 @@ Read each when its event comes:
 - Handoffs, a member's and your own (on `shepherd handoff`, and when
   resuming from one), and restarting members: `loopherd docs handoffs`.
 - Reviving after a herdr restart, and when `loopherd restart --force` is
-  the human's: `loopherd docs revive`.
+  the human's (only for a lead that handed off on drained): `loopherd docs
+  revive`.
 - Telling the human outside your pane (`[notify]`): `loopherd docs
   notifying`.
 - Keeping a lead with `merge` off from merging: `loopherd docs
