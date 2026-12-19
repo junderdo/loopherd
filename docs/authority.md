@@ -388,7 +388,7 @@ They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
 a member's screen, which never leaves the host.
 
 A joined machine may run its own lead of a herd, beside the host's
-([D369](decisions/D369.md), [D381](decisions/D381.md)):
+([D369](decisions/D369.md), [D382](decisions/D382.md)):
 
 ```sh
 loopherd lead <herd>    # starts lead-<herd>-<host> here
