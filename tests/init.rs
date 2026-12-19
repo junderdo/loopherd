@@ -8228,7 +8228,7 @@ fn the_local_wayfinding_template_names_its_member_by_id_and_resolves_the_issue_f
     let template = wayfinding(&fixture);
     let issue = herd_toml(&fixture)["template"]["issue"].clone();
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-research-{id}"));
+    assert_eq!(template["name"].as_str(), Some("{herd}-{id}-research"));
     assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
     assert_eq!(template["done"], issue["done"]);
     assert!(!template.contains_key("args"));
@@ -8471,12 +8471,41 @@ fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_i
     assert!(lines[0].starts_with("wayfinding queue-ro_"), "{shown}");
     assert!(research_id.ends_with("-03"), "{shown}");
     assert!(
-        "widgets-research-".len() + research_id.len() <= 32,
+        "widgets-".len() + research_id.len() + "-research".len() <= 32,
         "{research_id}"
     );
     assert_eq!(
         lines[1],
         "issue queue-routing-04 feat tdd build .scratch/queue-routing/issues/04-build.md"
+    );
+}
+
+#[test]
+fn a_local_wayfinding_member_never_takes_a_plain_issues_name() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.push_local_issues_to_plain_origin(&[
+        (
+            ".scratch/queue/issues/01-survey.md",
+            "Status: ready-for-agent wayfinding:research\n",
+        ),
+        (
+            ".scratch/research-queue/issues/01-build.md",
+            "Status: ready-for-agent\n",
+        ),
+    ]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding", "--max", "4"]));
+
+    let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+
+    assert_ok(&feed);
+    let fed = text(&feed.stdout);
+    assert!(
+        fed.contains("would add widgets-research-queue-01 (template issue)"),
+        "{fed}"
+    );
+    assert!(
+        fed.contains("would add widgets-queue-01-research (template wayfinding)"),
+        "{fed}"
     );
 }
 

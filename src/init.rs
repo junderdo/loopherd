@@ -2354,19 +2354,24 @@ fn grill_batch(
 }
 
 /// The `[template.wayfinding]`: the rendered `issue` template's settings on a
-/// `docs/` branch and a `-research-` name, with the tracker's wayfinding prompt.
+/// `docs/` branch and a `research` name, with the tracker's wayfinding prompt.
 fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> String {
     let prompt = match kind {
         tracker::Kind::GitHub => GITHUB_WAYFINDING,
         tracker::Kind::Local => LOCAL_WAYFINDING,
         tracker::Kind::Other => OTHER_WAYFINDING,
     };
+    let (issue_name, name) = match kind {
+        // A plain local id ends in its issue's number, so no plain name ends in -research.
+        tracker::Kind::Local => ("name = \"{herd}-{id}\"", "name = \"{herd}-{id}-research\""),
+        _ => ("name = \"{herd}-", "name = \"{herd}-research-"),
+    };
     let (settings, _) = issue
         .split_once("prompt = '''")
         .expect("the issue template has a prompt");
     let settings = settings
         .replacen("[template.issue]", "[template.wayfinding]", 1)
-        .replacen("name = \"{herd}-", "name = \"{herd}-research-", 1)
+        .replacen(issue_name, name, 1)
         .replacen("branch = \"{type}/", "branch = \"docs/", 1);
     format!("{settings}{}", fill(prompt, values))
 }
