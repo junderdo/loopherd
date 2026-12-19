@@ -3331,7 +3331,7 @@ mod tests {
             "2026-11-01T10:00:00Z",
         );
         let names = ["lh-1".to_string()];
-        let mut read = || {
+        let read = || {
             let (read, pending) = unread_dones(dir.path(), &names).unwrap();
             pending.save().unwrap();
             read.lines
