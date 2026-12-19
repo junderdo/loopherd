@@ -277,6 +277,57 @@ fn a_shepherd_wait_without_the_claim_leaves_the_running_waiters_restart_pending(
     }
 }
 
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn a_shepherd_wait_whose_handoff_record_is_gone_leaves_its_claim_to_no_notify_run() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let state = tempfile::tempdir().unwrap();
+    let ran = state.path().join("notify-ran");
+    fs::create_dir_all(state.path().join("config")).unwrap();
+    fs::write(
+        state.path().join("config/config.toml"),
+        format!(
+            "[notify]\nenabled = true\nherdr = false\n\
+             command = ['/bin/sh', '-c', ': > \"$0\"; exec /bin/sleep 5', '{}']\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    let claim = state.path().join("loopherd/restarts/shepherd.waiter.lock");
+    fs::create_dir_all(claim.parent().unwrap()).unwrap();
+    let handed = File::create(&claim).unwrap();
+    let fd = handed.as_raw_fd();
+    let mut wait = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+    wait.args(["restart-wait", "shepherd"])
+        .env("XDG_STATE_HOME", state.path())
+        .env("LOOPHERD_CONFIG_DIR", state.path().join("config"))
+        .env("LOOPHERD_RESTART_WAITER_FD", fd.to_string())
+        .env("PATH", "");
+    // Inherited as `restart --self` hands it down, but only by this child, not
+    // by what other tests in this binary spawn meanwhile.
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        wait.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+    let out = wait.output().unwrap();
+    drop(handed);
+
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the shepherd's handoff record is gone"),
+        "{out:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ran.exists() {
+        assert!(Instant::now() < deadline, "the notify command never ran");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(brokers::holders_of(&claim), Vec::<u32>::new());
+}
+
 #[test]
 fn the_shepherds_restart_is_refused_with_the_switch_set_off() {
     let state = tempfile::tempdir().unwrap();

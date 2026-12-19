@@ -3043,6 +3043,8 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
+    // Before any notify: adopting sets close-on-exec, so no notify-run inherits the claim.
+    let adopted = restart::adopt_claim(state, name, fd);
     let Some((place, _)) = recorded.clone() else {
         let why = "the shepherd's handoff record is gone";
         notify(&format!("self-restart gave up: {why}"));
@@ -3072,7 +3074,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         enabled: &enabled,
         quiet: Duration::from_secs(quiet * 60),
     };
-    let _claim = match restart::adopt_claim(state, name, fd) {
+    let _claim = match adopted {
         Ok(claim) => claim,
         Err(e) => {
             if let Err(unsaid) = shepherd_restart::refused(&waiter, &format!("{e:#}"), &mut notify)
