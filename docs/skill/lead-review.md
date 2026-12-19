@@ -64,7 +64,7 @@ all, then squash-merges pinned to the sha with `merge` on, or with
 `<member> merged` line. It wakes you with a `land` line only on a failed
 check, gate or merge, a conflict, a moved head, or a base that kept
 moving while it gated (it gates again on a moved base up to
-`regate_rounds` times, D368): send a failure or conflict back to the
+`regate_rounds` times, D371): send a failure or conflict back to the
 member, land a fixed PR's new head after its next round passes, and land
 the same head again for a moved base. One land runs per PR, so a second for it is refused;
 it stops without merging if you retire. Where it refuses (on Windows), run `loopherd gate
