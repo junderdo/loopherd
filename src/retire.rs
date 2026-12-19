@@ -807,7 +807,9 @@ fn confirmed(
             if pane.id == pane_id {
                 continue;
             }
-            if let Some(other) = member_in(others, &pane.id, socket.as_deref()) {
+            // A member is retired only on its own host, so its host names here.
+            let here = record.host.as_deref();
+            if let Some(other) = member_in(others, &pane.id, socket.as_deref(), here) {
                 let why = format!("pane {} belongs to {}", pane.id, other.name);
                 return Err(not_its(&tab_id, &why));
             }
@@ -895,7 +897,12 @@ fn pane_use(
     others: &BTreeMap<String, AgentRecord>,
 ) -> Result<PaneUse> {
     let pane_id = pane.id.as_str();
-    if let Some(other) = member_in(others, pane_id, herdr.socket().as_deref()) {
+    if let Some(other) = member_in(
+        others,
+        pane_id,
+        herdr.socket().as_deref(),
+        record.host.as_deref(),
+    ) {
         return Ok(PaneUse::Held(format!("pane belongs to {}", other.name)));
     }
     if let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id) {

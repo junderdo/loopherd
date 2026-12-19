@@ -5010,6 +5010,7 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
         own_pane().as_deref(),
         &own_lineage(),
         socket_from_env().as_deref(),
+        ledger.host(),
         env,
     ))
 }

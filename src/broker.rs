@@ -982,6 +982,7 @@ impl Ctx<'_> {
             caller.pane.as_deref(),
             &caller.lineage,
             caller.socket.as_deref(),
+            self.ledger.host(),
             caller.workspace.clone(),
         ))
     }

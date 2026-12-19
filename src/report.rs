@@ -964,27 +964,33 @@ fn ends_in_newline(file: &mut fs::File) -> std::io::Result<bool> {
 /// The non-retired member of the herdr at `socket` that a process with
 /// `$HERDR_PANE_ID` set to `own_pane` and `lineage` as itself and its ancestors runs in. Pane ids repeat across herdr sessions,
 /// so an entry recorded without a socket matches only a caller that has none
-/// either.
+/// either, and one hosted on a machine other than `here` matches none.
 pub fn member_of_own_pane<'a>(
     entries: &'a BTreeMap<String, AgentRecord>,
     own_pane: &str,
     lineage: &[Process],
     socket: Option<&Path>,
+    here: Option<&str>,
 ) -> Option<&'a AgentRecord> {
-    entries
-        .values()
-        .find(|e| !e.retired && e.is_own_pane(own_pane, lineage) && e.socket.as_deref() == socket)
+    entries.values().find(|e| {
+        !e.retired
+            && e.hosted_elsewhere(here).is_none()
+            && e.is_own_pane(own_pane, lineage)
+            && e.socket.as_deref() == socket
+    })
 }
 
-/// The non-retired member of the herdr at `socket` in the pane herdr now
-/// calls `pane`, which a move to another workspace changes.
+/// The non-retired member of the herdr at `socket`, hosted `here`, in the
+/// pane herdr now calls `pane`, which a move to another workspace changes.
 pub fn member_in<'a>(
     entries: &'a BTreeMap<String, AgentRecord>,
     pane: &str,
     socket: Option<&Path>,
+    here: Option<&str>,
 ) -> Option<&'a AgentRecord> {
     entries.values().find(|e| {
         !e.retired
+            && e.hosted_elsewhere(here).is_none()
             && e.pane_id == pane
             && e.socket.is_some() == socket.is_some()
             && e.on_herdr(socket)
@@ -1003,12 +1009,18 @@ pub fn reporter(ledger: &dyn Ledger, who: &Reporter) -> Result<String> {
         return Ok(entry.name.clone());
     }
     let pane = who.own_pane.context("no HERDR_PANE_ID; pass --as <name>")?;
-    member_of_own_pane(&entries, pane, who.own_lineage, who.own_socket)
-        .map(|e| e.name.clone())
-        .ok_or_else(|| match who.own_socket {
-            Some(socket) => anyhow!("pane {pane} of {} is not a member", socket.display()),
-            None => anyhow!("pane {pane} is not a member"),
-        })
+    member_of_own_pane(
+        &entries,
+        pane,
+        who.own_lineage,
+        who.own_socket,
+        ledger.host(),
+    )
+    .map(|e| e.name.clone())
+    .ok_or_else(|| match who.own_socket {
+        Some(socket) => anyhow!("pane {pane} of {} is not a member", socket.display()),
+        None => anyhow!("pane {pane} is not a member"),
+    })
 }
 
 #[derive(Default)]
@@ -3845,5 +3857,35 @@ mod tests {
             at("2026-11-01T09:00:00Z"),
         );
         assert_eq!(name.unwrap(), "zzz-live");
+    }
+
+    #[test]
+    fn a_report_skips_a_member_hosted_elsewhere_in_the_same_pane_and_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_herdr = |mut m: AgentRecord| {
+            m.socket = Some("/run/herdr.sock".into());
+            m
+        };
+        let mut away = on_herdr(member("aaa-away", "w1:p3", None, false));
+        away.host = Some("laptop".into());
+        let ledger = ledger(vec![
+            away,
+            on_herdr(member("zzz-here", "w1:p3", None, false)),
+        ]);
+        let who = Reporter {
+            own_pane: Some("w1:p3"),
+            own_socket: Some(Path::new("/run/herdr.sock")),
+            as_name: None,
+            own_lineage: &[],
+        };
+        let name = report(
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &who,
+            Kind::Note,
+            "hi",
+            at("2026-11-01T09:00:00Z"),
+        );
+        assert_eq!(name.unwrap(), "zzz-here");
     }
 }

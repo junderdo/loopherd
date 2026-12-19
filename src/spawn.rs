@@ -592,11 +592,12 @@ pub fn inherited_workspace(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     socket: Option<&Path>,
+    here: Option<&str>,
     env_workspace: Option<String>,
 ) -> Option<String> {
     let moved = |m: &&AgentRecord| own_pane != Some(m.pane_id.as_str());
     own_pane
-        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket))
+        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket, here))
         .filter(moved)
         .map(|member| member.workspace.clone())
         .or(env_workspace)
@@ -998,6 +999,7 @@ mod tests {
                     Some(pane),
                     lineage,
                     Some(Path::new(socket)),
+                    None,
                     Some(env.into()),
                 )
             };

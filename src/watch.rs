@@ -700,8 +700,14 @@ pub fn watch(
             // A lead relays its workers' questions as its own reports, which label its pane.
             if let (true, Reader::Shepherd(_), Some(pane), Some(first)) =
                 (req.pane_label, &reader, req.own_pane, waiting.first())
-                && member_of_own_pane(&ledger.entries()?, pane, req.own_lineage, req.own_socket)
-                    .is_none()
+                && member_of_own_pane(
+                    &ledger.entries()?,
+                    pane,
+                    req.own_lineage,
+                    req.own_socket,
+                    ledger.host(),
+                )
+                .is_none()
                 && let Err(e) = crate::pane_label::set(herdr, mailboxes, pane, first)
             {
                 warn(&format!("warning: label pane {pane}: {e:#}"));
@@ -2452,9 +2458,15 @@ enum Reader {
 /// may only name its own herd.
 fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Result<Reader> {
     let entries = ledger.entries()?;
-    let member = req
-        .own_pane
-        .and_then(|pane| member_of_own_pane(&entries, pane, req.own_lineage, req.own_socket));
+    let member = req.own_pane.and_then(|pane| {
+        member_of_own_pane(
+            &entries,
+            pane,
+            req.own_lineage,
+            req.own_socket,
+            ledger.host(),
+        )
+    });
     let routed = member.filter(|entry| entry.is_lead());
     // Pane ids repeat across herdrs, but this may be a lead whose recorded socket is stale.
     let on_other_socket = || {
@@ -2534,7 +2546,14 @@ fn shepherd_handoff(
     }
     let entries = ledger.entries().ok()?;
     if req.own_pane.is_some_and(|pane| {
-        member_of_own_pane(&entries, pane, req.own_lineage, req.own_socket).is_some()
+        member_of_own_pane(
+            &entries,
+            pane,
+            req.own_lineage,
+            req.own_socket,
+            ledger.host(),
+        )
+        .is_some()
     }) {
         return None;
     }

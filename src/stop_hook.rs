@@ -59,7 +59,9 @@ pub fn stop_hook(
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<Stopped>> {
     let entries = ledger.entries()?;
-    let Some(member) = member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket) else {
+    let Some(member) =
+        member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket, ledger.host())
+    else {
         return Ok(None);
     };
     let member = match follow_recorded(ledger, &entries, member, live) {
@@ -1295,5 +1297,27 @@ mod tests {
             !filed.contains("context") && !filed.contains("limit"),
             "{filed}"
         );
+    }
+
+    #[test]
+    fn a_stop_is_filed_for_the_member_here_not_one_hosted_elsewhere_in_the_same_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut away = member("lh-0", "w1:p1", Some(SOCKET));
+        away.host = Some("laptop".into());
+        let mut ledger = ledger(vec![away, member("lh-1", "w1:p1", Some(SOCKET))]);
+
+        let filed = run_as(
+            &mut ledger,
+            &FakeProcs::pane(),
+            None,
+            dir.path(),
+            "w1:p1",
+            Some(SOCKET),
+            r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[]}"#,
+            &mut |_| {},
+        );
+
+        assert_eq!(filed.as_deref(), Some("lh-1"));
+        assert_eq!(mailbox(dir.path(), "lh-0"), "");
     }
 }
