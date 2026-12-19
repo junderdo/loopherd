@@ -229,7 +229,7 @@ GH_TOKEN=$(gh auth token --user acme) gh issue list --repo acme/widgets --state 
   | any($labels[]; . == "grilling") as $grilling
   | ([$labels[] | $types[.] | values][0] // "feat") as $type
   | ([$labels[] | select(startswith("skill:")) | ltrimstr("skill:") | select(test("^[a-z0-9._:-]+$"))][0] // "tdd") as $skill
-  | ([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0]) as $wayfinding
+  | ([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0]) as $wayfinding
   | ([.title | ascii_downcase | scan("[a-z0-9]+")][:5] | join("-")) as $slug
   | "\(if $grilling then "grill-batch \(.number) docs grilling" elif $wayfinding then "wayfinding \(.number) docs \($wayfinding)" else "issue \(.number) \($type) \($skill)" end) \(if $slug == "" then "issue" else $slug end)"'
 '''
