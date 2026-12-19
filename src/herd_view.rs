@@ -986,6 +986,12 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_with_no_slot_holder_is_never_saturated() {
+        assert!(!lead_wait(&[], None, now()).saturated);
+        assert!(!lead_wait(&[], Some(0), now()).saturated);
+    }
+
+    #[test]
     fn the_wait_text_counts_whole_minutes_of_the_oldest_wait() {
         let wait = LeadWait {
             waiting: 2,
