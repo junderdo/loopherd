@@ -3524,27 +3524,32 @@ impl FileId {
 }
 
 /// The binary `lead`'s broker recorded; `None` from one that predates recording it.
-pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
+fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
     match recorded(paths, lead) {
         Recorded::Binary(binary) => Some(binary),
-        Recorded::Unwritten | Recorded::NoBuild => None,
+        Recorded::Unwritten | Recorded::Unreadable | Recorded::NoBuild => None,
     }
 }
 
 /// What `lead`'s broker lock record says of its build, from one read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
-    /// Missing or empty, as from a broker just started or exiting.
+    /// Empty, as from a broker just started or exiting.
     Unwritten,
+    /// Not text, or gone by the time it was read, so it will never name a build.
+    Unreadable,
     /// Written by a broker that predates recording its build.
     NoBuild,
     Binary(Binary),
 }
 
 pub fn recorded(paths: &Paths, lead: &str) -> Recorded {
-    let Some(text) = read_record(&lock_file(paths, lead)).filter(|t| !t.trim().is_empty()) else {
-        return Recorded::Unwritten;
+    let Some(text) = read_record(&lock_file(paths, lead)) else {
+        return Recorded::Unreadable;
     };
+    if text.trim().is_empty() {
+        return Recorded::Unwritten;
+    }
     let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
     let binary = || {
         let (dev, ino) = field(FILE)?.split_once(' ')?;

@@ -1948,7 +1948,7 @@ fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::
         let waits = match &recorded {
             Recorded::Binary(r) => !own.runs(r) && own.followed_by(r),
             Recorded::Unwritten => own.on_path,
-            Recorded::NoBuild => false,
+            Recorded::Unreadable | Recorded::NoBuild => false,
         };
         let moved_by = own
             .moved_by
@@ -1984,8 +1984,10 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
     let moving = || {
         !failed
-            && crate::broker::recorded_binary(paths, lead)
-                .is_some_and(|r| !own.runs(&r) && own.followed_by(&r))
+            && matches!(
+                crate::broker::recorded(paths, lead),
+                crate::broker::Recorded::Binary(r) if !own.runs(&r) && own.followed_by(&r)
+            )
     };
     if own.in_broker_of.as_deref() == Some(lead) && moving() {
         return Some(ok(
@@ -2015,6 +2017,9 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         }
         Recorded::Unwritten => {
             format!("a build it hasn't recorded yet, as it is starting or exiting, maybe not {own}")
+        }
+        Recorded::Unreadable => {
+            format!("a build its unreadable lock record doesn't name, maybe not {own}")
         }
     };
     if failed {
@@ -5141,6 +5146,26 @@ mod tests {
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(
             brokers[0].contains("a build it hasn't recorded yet, as it is starting or exiting")
+                && !brokers[0].contains("before brokers recorded their build"),
+            "{}",
+            brokers[0]
+        );
+    }
+
+    #[test]
+    fn a_broker_whose_record_cant_be_read_is_warned_about_without_a_wait() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, b"300\n\xff\xfe\n").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(5);
+
+        let started = std::time::Instant::now();
+        let brokers = broker_problems(&m);
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].contains("a build its unreadable lock record doesn't name")
                 && !brokers[0].contains("before brokers recorded their build"),
             "{}",
             brokers[0]
