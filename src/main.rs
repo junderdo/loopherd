@@ -23,6 +23,7 @@ mod herd_state;
 mod herd_view;
 mod herdr;
 mod herdr_keys;
+mod host_loop;
 mod init;
 mod install_allows;
 mod install_hook;
@@ -110,12 +111,13 @@ use crate::herd::{Paths, SwitchValues, herds};
 use crate::herd_view::Options;
 use crate::herdr::events::SocketSubscriber;
 use crate::herdr::{CliHerdr, Herdr, socket_from_env};
+use crate::host_loop::HostLoop;
+use crate::host_loop::requests::{Desk, People, Request, Writer};
 use crate::lead::LeadRequest;
 use crate::ledger::{Ledger, Process, Role};
 use crate::process::Procs;
 use crate::report::{Filter, Kind, Reporter, report};
 use crate::revive::{ReviveRequest, revive};
-use crate::serve::requests::Request;
 use crate::spawn::{Checkout, Prompt, SHELL_TIMEOUT, SpawnRequest, spawn};
 use crate::status::{Format, Queues};
 use crate::worktree::{REMOTE_TIMEOUT, remote_timeout, repo_root};
@@ -1520,7 +1522,7 @@ fn send_requests(
     herds: &[String],
     request: &Request,
 ) -> Result<i32> {
-    let mut ids = serve::requests::WriteIds::new(&pairing.device);
+    let mut ids = host_loop::requests::WriteIds::new(&pairing.device);
     let remote = pairing.log.clone();
     let follow = move |herd: &str, cursor: u64| {
         Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
@@ -4131,19 +4133,12 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         head_timeout: serve::HEAD_TIMEOUT,
         log: log.clone(),
     })?;
-    let requests_log = log.clone();
     std::thread::spawn(move || {
-        let requests = serve::requests::Requests::default();
-        let people = serve::requests::People::Local;
-        let never = AtomicBool::new(false);
-        run_requests(&*requests_log, requests, people, REQUEST_POLL, &never);
-    });
-    let authority = EmbeddedAuthority::from_env()?;
-    let home = paths.home.clone();
-    std::thread::spawn(move || {
-        let never = AtomicBool::new(false);
-        let writer = serve::requests::Writer::Authority;
-        mirror_until(&authority, &*log, &home, writer, &never)
+        let never = Arc::new(AtomicBool::new(false));
+        let (label, people) = (Writer::Authority, People::Local);
+        if let Err(e) = run_host_loop(&*log, label, None, people, REQUEST_POLL, never) {
+            eprintln!("loopherd: no request will run and nothing is published: {e:#}");
+        }
     });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
@@ -4173,8 +4168,7 @@ fn run_host() -> Result<i32> {
             pairing.url
         );
     }
-    let log = pairing.log.clone();
-    let writer = serve::requests::Writer::Device(pairing.device.clone());
+    let label = Writer::Device(pairing.device.clone());
     let places = paths
         .state
         .join("authority")
@@ -4182,35 +4176,20 @@ fn run_host() -> Result<i32> {
         .join(&serve::hex(&pairing.key)[..16]);
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
-    let requests = serve::requests::Requests::stored(writer.clone(), places).stopping(stop.clone());
-    let runner_stop = stop.clone();
-    let runner = std::thread::spawn(move || {
-        let people = serve::requests::People::Remote;
-        run_requests(&log, requests, people, HOST_POLL, &runner_stop)
-    });
-    let authority = EmbeddedAuthority::from_env()?;
     eprintln!(
         "hosting this machine's herds on {url} as {}",
         pairing.device
     );
-    mirror_until(&authority, &pairing.log, &paths.home, writer, &stop);
-    // A request running when the stop came finishes and is answered first.
-    let _ = runner.join();
+    run_host_loop(
+        &pairing.log,
+        label,
+        Some(places),
+        People::Remote,
+        HOST_POLL,
+        stop,
+    )?;
     eprintln!("stopped hosting on {url}");
     Ok(0)
-}
-
-/// Keeps `log` in step with this machine's state files and herdr panes until `stop` is set.
-fn mirror_until(
-    authority: &EmbeddedAuthority,
-    log: &dyn herd_log::HerdLog,
-    home: &Path,
-    writer: serve::requests::Writer,
-    stop: &AtomicBool,
-) {
-    let mirror = serve::Mirror::new(authority, log, home, writer);
-    let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
-    serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, stop);
 }
 
 /// How often `serve` looks for requests to run.
@@ -4218,45 +4197,40 @@ const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
 
-/// Runs the requests clients send, once each, on this host, until `stop` is set.
-fn run_requests(
+/// Runs the host loop for `log` as `label`, on this machine's stores, herdr and credentials, until `stop` is set.
+fn run_host_loop(
     log: &dyn herd_log::HerdLog,
-    mut requests: serve::requests::Requests,
-    people: serve::requests::People,
-    poll: Duration,
-    stop: &AtomicBool,
-) {
-    let desk = || -> Result<(EmbeddedAuthority, Paths, Process)> {
-        let authority = EmbeddedAuthority::from_env()?;
-        let paths = Paths::of(&authority)?;
-        Ok((authority, paths, own_process()?))
+    label: Writer,
+    places: Option<PathBuf>,
+    people: People,
+    request_poll: Duration,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let authority = EmbeddedAuthority::from_env()?;
+    let paths = Paths::of(&authority)?;
+    let prs = github::GhCli::default();
+    let host = HostLoop {
+        log,
+        label,
+        desk: Desk {
+            authority,
+            paths: &paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            process: own_process()?,
+            claude_dir: install_hook::claude_dir().ok(),
+            live: live_session,
+            spawn_waiter,
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people,
+        },
+        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        places,
+        request_poll,
     };
-    let (authority, paths, process) = match desk() {
-        Ok(desk) => desk,
-        Err(e) => {
-            eprintln!("loopherd: no request will run: {e:#}");
-            return;
-        }
-    };
-    let desk = serve::requests::Desk {
-        authority,
-        paths: &paths,
-        herdr: &CliHerdr,
-        procs: &process::ProcFs,
-        process,
-        claude_dir: install_hook::claude_dir().ok(),
-        live: live_session,
-        spawn_waiter,
-        prs: &github::GhCli::default(),
-        lfs: &crate::lfs_lock::GitLfs,
-        people,
-    };
-    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        for failure in requests.pass(log, &desk) {
-            eprintln!("loopherd: {failure}");
-        }
-        std::thread::sleep(poll);
-    }
+    host.run(stop);
+    Ok(())
 }
 
 fn run_docs(topic: Option<String>) -> Result<i32> {
