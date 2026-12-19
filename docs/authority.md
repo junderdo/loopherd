@@ -323,7 +323,7 @@ loopherd host
 Each second, and at once when herdr shows a change, it reads the host's
 herds into this machine's copy, queues its members' pane states from this
 machine's herdr, and sends each herd's queued writes in order, one at a
-time ([D362](decisions/D362.md)):
+time ([D363](decisions/D363.md)):
 
 - **Offline.** Commands and hooks only queue, so they never wait on the
   network. A write that can't reach the host holds up the rest of its herd
