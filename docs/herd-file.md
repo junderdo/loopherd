@@ -185,7 +185,8 @@ Edit a herd file with `loopherd herd set <herd> <key> <value>` (and
 ## The lead's prompt
 
 `my-app-lead.md`, beside the herd file. `{name}`, `{herd}`, `{worktree}`,
-`{switches}` and `{review_rounds}` are filled when the lead starts. Keep
+`{switches}`, `{review_rounds}` and `{gh_account}` (the herd's recorded
+account, as for a template) are filled when the lead starts. Keep
 the project's specifics here (its tracker, merge line, after-merge steps);
 the loopherd skill carries the loop itself.
 

@@ -76,7 +76,8 @@ waiter. A note naming a revive's start is the exception: after a revive,
 forcing it is the human's, only as `loopherd docs revive` says. A lead getting ready for a revive
 keeps its watch armed, so its handoff gets no `finished` and no `start`: its
 stops read `paused` while the watch runs. Don't restart it; after the
-revive, the human forces its restart only as `loopherd docs revive` says. For anyone else, wait for its `finished` line, then `loopherd
+revive it is left or told to re-arm, since only a lead that handed off on
+`<herd> drained` is forced (`loopherd docs revive`). For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no
