@@ -147,9 +147,26 @@ pub(super) fn edit(
 fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<String> {
     let text = line_ending::restore(original, text);
     check_edit(paths, herd, original, &text)
-        .and_then(|parsed| one_default(paths, herd, &parsed))
+        .and_then(|parsed| introduces_no_second_default(paths, herd, original, &parsed))
         .with_context(|| format!("refused, {} is unchanged", file.display()))?;
     Ok(text)
+}
+
+/// Refuses an edit that leaves `herd` a second default on its repo, unless
+/// `original` was one already: that conflict isn't the edit's to block.
+fn introduces_no_second_default(
+    paths: &Paths,
+    herd: &str,
+    original: &str,
+    edited: &HerdFile,
+) -> Result<()> {
+    let refused = one_default(paths, herd, edited);
+    let already = toml::from_str::<HerdFile>(original)
+        .is_ok_and(|was| one_default(paths, herd, &was).is_err());
+    match already {
+        true => Ok(()),
+        false => refused,
+    }
 }
 
 /// `check` of `text`, an edit of `original`. A credentials refusal says what
@@ -420,6 +437,17 @@ merge = false
         )
         .unwrap();
         set(&paths, "h", "default", "false").unwrap();
+    }
+
+    #[test]
+    fn set_of_another_key_on_a_herd_already_a_second_default_goes_through() {
+        let (_dir, paths) = herds(&format!("default = true\n{HERD}"));
+        let other = "default = true\nrepo = \"/src/repo\"\n";
+        fs::write(paths.herds_dir().join("other.toml"), other).unwrap();
+
+        set(&paths, "h", "queue.max", "3").unwrap();
+
+        assert!(text(&paths).contains("max = 3"), "{}", text(&paths));
     }
 
     #[test]

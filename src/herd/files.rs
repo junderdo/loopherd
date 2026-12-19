@@ -102,7 +102,9 @@ impl Herds for FileHerds {
         let file = self.location(herd)?;
         // Renaming over a symlink would replace it, so edit its target.
         let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-        let _lock = self.definitions_lock()?;
+        let _all = self.definitions_lock()?;
+        // A target symlinked from another config dir is outside that dir's folder lock.
+        let _file = lock_beside(&file)?;
         let original =
             fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
         match change(&original, &file)? {
@@ -370,6 +372,12 @@ fn replace(file: &Path, text: &str) -> Result<()> {
         .with_context(written)?;
     temp.persist(&file).with_context(written)?;
     Ok(())
+}
+
+/// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
+fn lock_beside(file: &Path) -> Result<Lock> {
+    let name = file.file_name().context("file has no name")?;
+    wait_for(&file.with_file_name(format!(".{}.lock", name.to_string_lossy())))
 }
 
 fn wait_for(path: &Path) -> Result<Lock> {
