@@ -7876,15 +7876,53 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_attended_member_leaves_its_leads_saturation_check_running() {
+    fn an_unled_herds_own_unknown_member_holds_its_saturation_streak() {
         let mut world = Checked::waiting_one_of_two();
-        let mut attended = AgentRecord {
-            template: Some("card".into()),
-            params: Some([("n".to_string(), "9".to_string())].into()),
-            ..member("lh-9", "w9:p9", Some("cards"))
-        };
-        attended.attended = Some(Default::default());
-        world.add(attended, AgentStatus::Unknown);
+        world.retire("lead-cards");
+        world.shepherd();
+        let started = saturation_lines(world.shepherd());
+        assert!(
+            started
+                .first()
+                .is_some_and(|l| l.starts_with("cards lead saturated  waiting on lead: 1, oldest ")),
+            "{started:?}"
+        );
+
+        world.herdr.set_status("lh-2", AgentStatus::Unknown);
+        world.herdr.set_status("lh-1", AgentStatus::Working);
+        assert_eq!(saturation_lines(world.shepherd()), Vec::<String>::new());
+
+        world.herdr.set_status("lh-2", AgentStatus::Working);
+        assert_eq!(
+            saturation_lines(world.shepherd()),
+            ["cards lead no longer saturated"]
+        );
+    }
+
+    impl Checked {
+        /// Adds cards members that hold no slot, both `unknown`: attended
+        /// lh-9 and `slot = false` lh-8.
+        fn add_unknown_slotless(&mut self) {
+            for (n, attended) in [("9", true), ("8", false)] {
+                let mut record = AgentRecord {
+                    template: Some("card".into()),
+                    params: Some([("n".to_string(), n.to_string())].into()),
+                    ..member(&format!("lh-{n}"), &format!("w9:p{n}"), Some("cards"))
+                };
+                if attended {
+                    record.attended = Some(Default::default());
+                } else {
+                    record.no_slot = true;
+                }
+                self.add(record, AgentStatus::Unknown);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_members_without_a_slot_leave_their_leads_saturation_check_running() {
+        let mut world = Checked::waiting_one_of_two();
+        world.add_unknown_slotless();
 
         let started = saturation_lines(world.once("w9:p0"));
         assert!(
@@ -7896,17 +7934,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_member_an_unled_herd_does_not_count_leaves_its_saturation_check_running() {
+    fn unknown_members_an_unled_herd_does_not_count_leave_its_saturation_check_running() {
         let mut world = Checked::waiting_one_of_two();
         world.retire("lead-cards");
         world.add(member("lh-42", "w9:p42", None), AgentStatus::Unknown);
-        let mut attended = AgentRecord {
-            template: Some("card".into()),
-            params: Some([("n".to_string(), "9".to_string())].into()),
-            ..member("lh-9", "w9:p9", Some("cards"))
-        };
-        attended.attended = Some(Default::default());
-        world.add(attended, AgentStatus::Unknown);
+        world.add_unknown_slotless();
 
         world.shepherd();
         let started = saturation_lines(world.shepherd());
