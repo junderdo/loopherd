@@ -751,12 +751,21 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
-    let checks = MemberChecks {
+    Ok((checks_in(&file, paths)?, queue_in(&file, paths, herd)?))
+}
+
+/// `herd`'s members' checks alone, which a second default herd on its
+/// repo doesn't fail as it fails the queue.
+pub fn member_checks(paths: &Paths, herd: &str) -> Result<MemberChecks> {
+    checks_in(&load(paths, herd).context("herd")?, paths)
+}
+
+fn checks_in(file: &HerdFile, paths: &Paths) -> Result<MemberChecks> {
+    Ok(MemberChecks {
         repo: expand_home(&file.repo, &paths.home),
-        done: checks_of(&file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
-    };
-    Ok((checks, queue_in(&file, paths, herd)?))
+        done: checks_of(file, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+    })
 }
 
 /// Each template's `done` and `merged` checks, and the repo they run in.
@@ -770,6 +779,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     let Some(queue) = &file.queue else {
         return Ok(None);
     };
+    one_default(paths, herd, file).with_context(|| shown(&*paths.definitions, herd))?;
     let mut templates = BTreeMap::new();
     let mut attended = BTreeSet::new();
     let mut slotless = BTreeSet::new();
@@ -2244,9 +2254,7 @@ pub use crate::herd_log::is_name;
 
 fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
-    let file = parse(&herds.read(herd)?).with_context(|| shown(herds, herd))?;
-    one_default(paths, herd, &file).with_context(|| shown(herds, herd))?;
-    Ok(file)
+    parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
 /// Fails when another herd file on `file`'s repo also sets `default` (D280).
@@ -5451,8 +5459,9 @@ args = ["--model", "opus"]
 
     #[test]
     fn a_watchs_lead_checks_report_a_second_default_herd_on_the_repo() {
+        let queued = "default = true\n[queue]\ntemplate = \"t\"\nsource = \"true\"\nmax = 1";
         let config = Config::with(&[
-            ("a", &herd_on("/r", "default = true")),
+            ("a", &herd_on("/r", queued)),
             ("b", &herd_on("/r", "default = true")),
         ]);
 

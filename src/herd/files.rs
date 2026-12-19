@@ -44,6 +44,12 @@ impl FileHerds {
     fn prompts_lock(&self) -> Result<Lock> {
         wait_for(&self.dir()?.join(".prompts.lock"))
     }
+
+    /// Waits for the one lock every definition write takes, so a check
+    /// across herd files, such as one default per repo, sees no write half done.
+    fn definitions_lock(&self) -> Result<Lock> {
+        wait_for(&self.dir()?.join(".herds.lock"))
+    }
 }
 
 impl Herds for FileHerds {
@@ -96,7 +102,7 @@ impl Herds for FileHerds {
         let file = self.location(herd)?;
         // Renaming over a symlink would replace it, so edit its target.
         let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-        let _lock = lock_beside(&file)?;
+        let _lock = self.definitions_lock()?;
         let original =
             fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
         match change(&original, &file)? {
@@ -366,12 +372,6 @@ fn replace(file: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
-fn lock_beside(file: &Path) -> Result<Lock> {
-    let name = file.file_name().context("file has no name")?;
-    wait_for(&file.with_file_name(format!(".{}.lock", name.to_string_lossy())))
-}
-
 fn wait_for(path: &Path) -> Result<Lock> {
     let opened = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
@@ -410,6 +410,45 @@ fn herd_files(dir: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_of_one_herd_waits_for_an_update_of_another_and_reads_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = std::sync::Arc::new(FileHerds::new(dir.path()));
+        let folder = dir.path().join("herds");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.toml"), "a\n").unwrap();
+        fs::write(folder.join("b.toml"), "b\n").unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+
+        let writing_a = {
+            let herds = herds.clone();
+            std::thread::spawn(move || {
+                herds.update(
+                    "a",
+                    Box::new(move |_, _| {
+                        inside.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        Ok(Some("a, default\n".into()))
+                    }),
+                )
+            })
+        };
+        entered.recv().unwrap();
+        let mut seen = String::new();
+        herds
+            .update(
+                "b",
+                Box::new(|_, file| {
+                    seen = fs::read_to_string(file.with_file_name("a.toml"))?;
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+
+        assert!(writing_a.join().unwrap().unwrap());
+        assert_eq!(seen, "a, default\n");
+    }
 
     #[test]
     fn a_prompt_update_waits_for_the_prompt_lock_and_reads_after_it() {

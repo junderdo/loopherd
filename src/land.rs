@@ -832,9 +832,8 @@ impl Herd for BrokerHerd<'_> {
                 && r.herd.as_deref() == Some(self.herd)
                 && r.branch.as_deref() == Some(branch)
         })?;
-        let merged = crate::herd::lead_checks(self.paths, self.herd)
+        let merged = crate::herd::member_checks(self.paths, self.herd)
             .ok()?
-            .0
             .merged;
         Some(Owner {
             attended: record.attended.is_some(),

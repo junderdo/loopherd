@@ -79,7 +79,7 @@ fn herd_gets_sets_and_unsets_one_value() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    assert_eq!(left, [".h.toml.lock", "h.toml"], "a temp file was left");
+    assert_eq!(left, [".herds.lock", "h.toml"], "a temp file was left");
 }
 
 /// `loopherd herd` with a stub `herdr` first on PATH: one that answers empty
