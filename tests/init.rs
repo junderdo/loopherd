@@ -2092,16 +2092,155 @@ fn a_tracker_other_than_github_takes_labels_no_shell_command_runs() {
     write_docs(
         &fixture,
         Some("# Issue tracker: Jira\n"),
-        "| `needs-info` | `Needs {more} info` | x |\n",
+        "| `needs-info` | `Needs{more}info` | x |\n",
     );
 
     assert_ok(&fixture.init(&[]));
 
     let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
     assert!(
-        herd.contains("mark\ntask {number} Needs {{more}} info (fill in)"),
+        herd.contains("mark\ntask {number} Needs{{more}}info (fill in)"),
         "{herd}"
     );
+}
+
+/// A Trello repo's triage labels, whose cells say how the board marks a role.
+const PROSE_LABELS: &str = "| Role | On the board |\n|---|---|\n\
+    | `needs-info` | A `QUESTION:` comment on the card |\n\
+    | `ready-for-agent` | Ready list |\n";
+
+const PROSE_NOTES: [&str; 2] = [
+    "note: docs/agents/triage-labels.md maps needs-info to \"A `QUESTION:` comment on the \
+     card\", which isn't one label, so init writes (fill in) where that label goes",
+    "note: docs/agents/triage-labels.md maps ready-for-agent to \"Ready list\", which isn't \
+     one label, so init writes (fill in) where that label goes",
+];
+
+/// `text` with no prose cell of [`PROSE_LABELS`] nor the label init would
+/// default the role to, and with the `(fill in)` that stands for them.
+fn assert_no_prose_label(what: &str, text: &str) {
+    for absent in ["QUESTION:", "Ready list", "needs-info"] {
+        assert!(!text.contains(absent), "{absent:?} in {what}:\n{text}");
+    }
+    assert!(
+        text.contains("(fill in)"),
+        "no (fill in) in {what}:\n{text}"
+    );
+}
+
+#[test]
+fn another_tracker_writes_fill_in_for_a_prose_triage_label_from_init() {
+    let fixture = Fixture::new(&["acme"]);
+    write_docs(&fixture, Some("# Issue tracker: Trello\n"), PROSE_LABELS);
+
+    let out = fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]);
+
+    assert_ok(&out);
+    for note in PROSE_NOTES {
+        assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
+    }
+    for file in ["widgets.toml", "widgets-grill-batch.md", "widgets-lead.md"] {
+        let written = fs::read_to_string(fixture.herds().join(file)).unwrap();
+        assert_no_prose_label(file, &written);
+    }
+    let loopherd_doc = repo_file(&fixture, "docs/agents/loopherd.md");
+    assert!(loopherd_doc.contains("## Batch grills"), "{loopherd_doc}");
+    assert_no_prose_label("loopherd.md", &loopherd_doc);
+}
+
+#[test]
+fn herd_upgrade_offers_fill_in_for_another_trackers_prose_triage_label() {
+    let fixture = Fixture::new(&["acme"]);
+    write_docs(&fixture, Some("# Issue tracker: Trello\n"), PROSE_LABELS);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fill_in_the_source(&fixture);
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"\n".repeat(8))
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    for note in PROSE_NOTES {
+        assert!(shown.contains(note), "{shown}");
+    }
+    for expected in [
+        "grill-batch — Adds [template.grill-batch]",
+        "wayfinding — ",
+        "Init writes this in place of",
+        "## Batch grills",
+    ] {
+        assert!(
+            shown.contains(expected),
+            "{expected:?} missing from:\n{shown}"
+        );
+    }
+    let offers: String = shown
+        .lines()
+        .filter(|line| !line.starts_with("note: "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_no_prose_label("the offers", &offers);
+    assert_no_prose_label(
+        "the herd file",
+        &fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
+    );
+    assert_no_prose_label("the grill-batch prompt", &grill_batch_prompt(&fixture));
+}
+
+#[test]
+fn a_github_or_local_tracker_refuses_a_prose_triage_label_and_changes_nothing() {
+    for (tracker, named) in [
+        (None, "GitHub"),
+        (Some("# Issue tracker: Local Markdown\n"), "local"),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        write_docs(&fixture, tracker, PROSE_LABELS);
+
+        assert_refused(
+            &fixture,
+            &fixture.init(&[]),
+            &format!(
+                "loopherd init: docs/agents/triage-labels.md maps needs-info to \"A \
+                 `QUESTION:` comment on the card\", which isn't one label, and a {named} \
+                 tracker's commands need its label; name one label there\n"
+            ),
+        );
+        assert_eq!(fixture.gh_calls(), "");
+        assert_eq!(
+            fixture.repo().join("docs/agents/issue-tracker.md").exists(),
+            tracker.is_some()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn herd_upgrade_on_a_github_tracker_refuses_a_prose_triage_label_and_changes_nothing() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    write_docs(&fixture, None, PROSE_LABELS);
+    let before = fixture.config_listing();
+    let docs = || repo_file(&fixture, "docs/agents/loopherd.md");
+    let doc_before = docs();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"\n".repeat(8))
+    else {
+        return;
+    };
+
+    let shown = text(&out.stdout).replace('\r', "");
+    assert!(
+        shown.contains(
+            "docs/agents/triage-labels.md maps needs-info to \"A `QUESTION:` comment on the \
+             card\", which isn't one label, and a GitHub tracker's commands need its label; \
+             name one label there"
+        ),
+        "{shown}"
+    );
+    assert_eq!(without_backups(fixture.config_listing()), before, "{shown}");
+    assert_eq!(docs(), doc_before);
 }
 
 #[test]
