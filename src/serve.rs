@@ -220,6 +220,7 @@ impl Shared {
         }
     }
 
+    /// Every path but pairing and the phone page's files needs a paired device's token, checked before any route answers.
     fn dispatch(
         &self,
         stream: &mut Conn,
@@ -227,47 +228,45 @@ impl Shared {
     ) -> Result<Option<Upgrade>, http::Failure> {
         let (path, query) = head.path.split_once('?').unwrap_or((&head.path, ""));
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        match (head.method.as_str(), segments.as_slice()) {
-            ("POST", ["v1", "pair"]) => {
-                let paired = self.pair(stream, head)?;
-                http::reply_json(stream, 200, &paired);
-                return Ok(None);
-            }
+        let method = head.method.as_str();
+        if let ("POST", ["v1", "pair"]) = (method, segments.as_slice()) {
+            let paired = self.pair(stream, head)?;
+            http::reply_json(stream, 200, &paired);
+            return Ok(None);
+        }
+        if let ("GET", Some(asset)) = (method, phone::asset(path)) {
+            http::reply_asset(stream, asset.content_type, asset.body);
+            return Ok(None);
+        }
+        let (token, holder) = self.authorize(head)?;
+        match (method, segments.as_slice()) {
             ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
-                let (_, holder) = self.authorize(head)?;
                 let sent = http::read_body(stream, head)
                     .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
                 let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &holder, &sent)?;
                 http::reply_json(stream, 200, &sent);
-                return Ok(None);
+                Ok(None)
             }
-            ("GET", _) => {}
-            _ => {
-                return Err(http::Failure::new(
-                    405,
-                    "method_not_allowed",
-                    "the authority reads over GET, and pairs and takes the phone's requests over POST",
-                ));
-            }
-        }
-        match segments.as_slice() {
-            ["v1", "herds"] => {
-                self.authorize(head)?;
+            ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
                 http::reply_json(stream, 200, &json!({ "herds": herds }));
                 Ok(None)
             }
-            ["v1", "herds", raw, "log"] => self.upgrade(head, raw).map(Some),
-            ["v1", "phone", "state"] => {
-                self.authorize(head)?;
+            ("GET", ["v1", "herds", raw, "log"]) => {
+                let herd = herd_name(raw)?;
+                let key = http::websocket_key(head).ok_or_else(|| {
+                    http::Failure::new(426, "bad_message", "the log is a WebSocket")
+                })?;
+                Ok(Some(Upgrade { herd, key, token }))
+            }
+            ("GET", ["v1", "phone", "state"]) => {
                 let since = http::query_value(query, "since");
                 let state = phone::state(self.log.as_ref(), since.as_deref())?;
                 self.authorize(head)?;
                 http::reply_json(stream, 200, &state);
                 Ok(None)
             }
-            ["v1", "phone", "herds", raw, "requests", seq] => {
-                self.authorize(head)?;
+            ("GET", ["v1", "phone", "herds", raw, "requests", seq]) => {
                 let seq = seq
                     .parse()
                     .map_err(|_| http::Failure::new(404, "not_found", "no such path"))?;
@@ -276,13 +275,12 @@ impl Shared {
                 http::reply_json(stream, 200, &answer);
                 Ok(None)
             }
-            _ => match phone::asset(path) {
-                Some(asset) => {
-                    http::reply_asset(stream, asset.content_type, asset.body);
-                    Ok(None)
-                }
-                None => Err(http::Failure::new(404, "not_found", "no such path")),
-            },
+            ("GET", _) => Err(http::Failure::new(404, "not_found", "no such path")),
+            _ => Err(http::Failure::new(
+                405,
+                "method_not_allowed",
+                "the authority reads over GET, and pairs and takes the phone's requests over POST",
+            )),
         }
     }
 
@@ -330,14 +328,6 @@ impl Shared {
         }
     }
 
-    fn upgrade(&self, head: &http::Head, raw: &str) -> Result<Upgrade, http::Failure> {
-        let (token, _) = self.authorize(head)?;
-        let herd = herd_name(raw)?;
-        let key = http::websocket_key(head)
-            .ok_or_else(|| http::Failure::new(426, "bad_message", "the log is a WebSocket"))?;
-        Ok(Upgrade { herd, key, token })
-    }
-
     /// The request's bearer token and who holds it, if a paired device does.
     fn authorize(&self, head: &http::Head) -> Result<(String, Holder), http::Failure> {
         let token = http::bearer_token(head).ok_or_else(|| {
@@ -362,11 +352,17 @@ struct Upgrade {
 
 type Conn = StreamOwned<ServerConnection, TcpStream>;
 
-/// A herd named by one percent-encoded path segment.
+/// A herd named by one percent-encoded path segment, under the journal's stricter rule whatever log is served.
 fn herd_name(raw: &str) -> Result<String, http::Failure> {
     http::percent_decode(raw)
-        .filter(|herd| crate::herd::is_name(herd))
-        .ok_or_else(|| http::Failure::new(400, "bad_herd_name", "that is not a herd name"))
+        .filter(|herd| crate::herd::is_name(herd) && journal::is_journal_name(herd))
+        .ok_or_else(|| {
+            http::Failure::new(
+                400,
+                "bad_herd_name",
+                "a herd name is not empty, doesn't start with '.', has no control character or any of \\/:*?\"<>|, and is at most 200 bytes once its journal name is escaped",
+            )
+        })
 }
 
 fn internal(error: impl std::fmt::Display) -> http::Failure {

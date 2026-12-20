@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -29,8 +29,15 @@ impl Identity {
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         platform::create_private_dir_all(dir)
             .with_context(|| format!("create {}", dir.display()))?;
-        if !dir.join(CERT).exists() || !dir.join(KEY).exists() {
-            make(dir)?;
+        match (dir.join(CERT).exists(), dir.join(KEY).exists()) {
+            (true, true) => {}
+            (false, false) => make(dir)?,
+            (has_cert, _) => bail!(
+                "{} holds {} but not {}; restore it, or remove both for a new certificate, which every paired device must pin again",
+                dir.display(),
+                if has_cert { CERT } else { KEY },
+                if has_cert { KEY } else { CERT },
+            ),
         }
         let cert = CertificateDer::from_pem_file(dir.join(CERT)).context("read the certificate")?;
         let key = PrivateKeyDer::from_pem_file(dir.join(KEY)).context("read the key")?;
@@ -54,16 +61,33 @@ fn make(dir: &Path) -> Result<()> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_string()])?;
     write_owner_only(&dir.join(KEY), signing_key.serialize_pem().as_bytes())?;
-    write_owner_only(&dir.join(CERT), cert.pem().as_bytes())
+    write_owner_only(&dir.join(CERT), cert.pem().as_bytes())?;
+    sync_dir(dir)
 }
 
+/// The renames are durable only once the directory holding them is synced.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_dir(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Written under a temporary name and renamed, so a crash never leaves a partial file under `path`.
 fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    let temp = path.with_extension("pem.tmp");
     let mut options = OpenOptions::new();
     options.write(true).truncate(true);
-    let mut file = platform::open_with_mode(&mut options, path, 0o600, Create::IfMissing)
-        .with_context(|| format!("create {}", path.display()))?;
+    let mut file = platform::open_with_mode(&mut options, &temp, 0o600, Create::IfMissing)
+        .with_context(|| format!("create {}", temp.display()))?;
+    platform::set_mode(&temp, 0o600)?;
     file.write_all(bytes)?;
-    platform::set_mode(path, 0o600)?;
-    Ok(())
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path).with_context(|| format!("create {}", path.display()))
 }

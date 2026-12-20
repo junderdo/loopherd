@@ -22,6 +22,104 @@ const TOKEN: &str = "tok-laptop-0123456789";
 
 herd_log_conformance!(served);
 
+/// A journaled log in a dir kept as long as the log is.
+struct Journaled {
+    log: JournaledLog,
+    _dir: TempDir,
+}
+
+impl HerdLog for Journaled {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.log.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.log.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.log.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.log.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.log.compact(herd, through)
+    }
+}
+
+fn journaled(fold: Fold) -> Box<dyn HerdLog> {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), fold).unwrap();
+    Box::new(Journaled { log, _dir: dir })
+}
+
+/// A journaled log that restarts from its journals before every read, so each read sees only what replay folds back.
+struct Restarting {
+    log: std::sync::Mutex<Option<JournaledLog>>,
+    fold: Fold,
+    dir: TempDir,
+}
+
+impl Restarting {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<JournaledLog>> {
+        self.log.lock().unwrap()
+    }
+
+    fn restarted(&self) -> std::sync::MutexGuard<'_, Option<JournaledLog>> {
+        let mut log = self.held();
+        drop(log.take());
+        *log = Some(JournaledLog::open(self.dir.path(), self.fold).unwrap());
+        log
+    }
+}
+
+impl HerdLog for Restarting {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.held().as_ref().unwrap().append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.restarted().as_ref().unwrap().read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.restarted().as_ref().unwrap().snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.restarted().as_ref().unwrap().herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.held().as_ref().unwrap().compact(herd, through)
+    }
+}
+
+fn restarting(fold: Fold) -> Box<dyn HerdLog> {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), fold).unwrap();
+    Box::new(Restarting {
+        log: std::sync::Mutex::new(Some(log)),
+        fold,
+        dir,
+    })
+}
+
+mod journaled_conformance {
+    use crate::herd_log::herd_log_conformance;
+
+    herd_log_conformance!(super::journaled);
+}
+
+mod journaled_across_restarts_conformance {
+    use crate::herd_log::herd_log_conformance;
+
+    herd_log_conformance!(super::restarting);
+}
+
 /// A log reached only through a pinned TLS socket; compaction goes to the served log, which the socket doesn't carry.
 struct Placement {
     remote: RemoteLog,
@@ -207,23 +305,325 @@ fn a_herd_name_no_file_can_hold_is_refused_and_the_journal_keeps_writing() {
     assert_eq!(log.append("alpha", "a1", json!(2)), Ok(Appended::New(1)));
 }
 
+fn case_twin(herd: &str, held: &str) -> Result<Appended, LogError> {
+    Err(LogError::CaseTwin {
+        herd: herd.into(),
+        held: held.into(),
+    })
+}
+
 #[test]
 fn a_herd_named_like_a_held_one_in_another_case_is_refused_even_after_a_restart() {
+    for (first, second) in [("web", "Web"), ("Web", "web")] {
+        let dir = TempDir::new().unwrap();
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        assert_eq!(log.append(first, "w1", json!(1)), Ok(Appended::New(1)));
+        assert_eq!(log.append(second, "w1", json!(2)), case_twin(second, first));
+        assert_eq!(log.herds().unwrap(), vec![first.to_string()]);
+        drop(log);
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        assert_eq!(
+            log.compact(second, 0),
+            Err(LogError::CaseTwin {
+                herd: second.into(),
+                held: first.into()
+            })
+        );
+        assert_eq!(log.append(first, "w2", json!(3)), Ok(Appended::New(2)));
+    }
+}
+
+#[test]
+fn a_remote_client_hears_a_case_twin_refusal_as_one() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> =
+        Arc::new(JournaledLog::open(&dir.path().join("log"), bodies).unwrap());
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let remote = client(&running, TOKEN);
+    assert_eq!(remote.append("web", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(
+        remote.append("Web", "w1", json!(2)),
+        case_twin("Web", "web")
+    );
+}
+
+#[test]
+fn the_case_twin_refusal_says_so() {
+    let refusal = LogError::CaseTwin {
+        herd: "Web".into(),
+        held: "web".into(),
+    };
+    assert_eq!(refusal.code(), "bad_herd_name");
+    assert_eq!(
+        refusal.to_string(),
+        r#""Web" differs only in case from the herd "web", which this authority holds"#
+    );
+}
+
+fn journal_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| {
+            let extension = Path::new(name).extension();
+            extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn herds_one_filesystem_could_fold_together_keep_files_of_their_own_across_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let herds = [
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "stra\u{df}e",
+        "strasse",
+        "\u{17f}t",
+        "st",
+        "\u{131}d",
+        "id",
+    ];
+    {
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        for (n, herd) in herds.iter().enumerate() {
+            assert_eq!(
+                log.append(herd, "w1", json!(n)),
+                Ok(Appended::New(1)),
+                "{herd}"
+            );
+        }
+    }
+    let files = journal_files(dir.path());
+    assert_eq!(files.len(), herds.len(), "{files:?}");
+    assert!(files.iter().all(|name| name.is_ascii()), "{files:?}");
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    for (n, herd) in herds.iter().enumerate() {
+        assert_eq!(log.snapshot(herd).unwrap().state, json!([n]), "{herd}");
+    }
+}
+
+#[test]
+fn a_herd_named_as_a_windows_device_journals_under_a_name_windows_takes() {
+    let dir = TempDir::new().unwrap();
+    let herds = [
+        "con",
+        "nul.txt",
+        "aux",
+        "prn",
+        "com1",
+        "lpt9.log",
+        "trailing.",
+    ];
+    {
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        for herd in herds {
+            assert_eq!(log.append(herd, "w1", json!(herd)), Ok(Appended::New(1)));
+        }
+    }
+    let devices = ["con", "prn", "aux", "nul", "com1", "lpt9"];
+    for name in journal_files(dir.path()) {
+        let base = name.split('.').next().unwrap().to_lowercase();
+        assert!(!devices.contains(&base.as_str()), "{name}");
+        let stem = Path::new(&name).file_stem().unwrap().to_str().unwrap();
+        assert!(!stem.ends_with('.'), "{name}");
+    }
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let mut held = log.herds().unwrap();
+    held.sort();
+    let mut expected: Vec<String> = herds.iter().map(|herd| herd.to_string()).collect();
+    expected.sort();
+    assert_eq!(held, expected);
+}
+
+#[test]
+fn backslash_and_colon_names_are_refused_on_every_platform() {
     let dir = TempDir::new().unwrap();
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
-    assert_eq!(log.append("web", "w1", json!(1)), Ok(Appended::New(1)));
-    assert_eq!(
-        log.append("Web", "w1", json!(2)),
-        Err(LogError::BadHerdName("Web".into()))
-    );
-    assert_eq!(log.herds().unwrap(), vec!["web".to_string()]);
-    drop(log);
+    for herd in ["a\\b", "c:d", "e*f"] {
+        assert_eq!(
+            log.append(herd, "w1", json!(1)),
+            Err(LogError::BadHerdName(herd.into()))
+        );
+    }
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+}
+
+fn line(write_id: &str, body: Value) -> String {
+    format!("{}\n", json!({"write_id": write_id, "body": body}))
+}
+
+#[test]
+fn twins_journaled_on_a_case_sensitive_filesystem_both_keep_writing_to_their_own_files() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("Web.jsonl"), line("u1", json!("upper"))).unwrap();
+    std::fs::write(dir.path().join("web.jsonl"), line("l1", json!("lower"))).unwrap();
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
     assert_eq!(
-        log.compact("Web", 0),
-        Err(LogError::BadHerdName("Web".into()))
+        log.append("Web", "u2", json!("upper")),
+        Ok(Appended::New(2))
     );
-    assert_eq!(log.append("web", "w2", json!(3)), Ok(Appended::New(2)));
+    assert_eq!(
+        log.append("web", "l2", json!("lower")),
+        Ok(Appended::New(2))
+    );
+    assert!(matches!(
+        log.append("WEB", "w1", json!(1)),
+        Err(LogError::CaseTwin { .. })
+    ));
+    assert_eq!(journal_files(dir.path()), ["Web.jsonl", "web.jsonl"]);
+    let upper = std::fs::read_to_string(dir.path().join("Web.jsonl")).unwrap();
+    assert_eq!(
+        upper,
+        line("u1", json!("upper")) + &line("u2", json!("upper"))
+    );
+}
+
+#[test]
+fn two_files_journaling_one_herd_refuse_start_naming_both() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("Web.jsonl"), line("a", json!(1))).unwrap();
+    std::fs::write(dir.path().join("%57eb.journal"), line("b", json!(2))).unwrap();
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.contains("Web.jsonl") && refused.contains("%57eb.journal"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_journal_from_before_escaping_names_its_herd_literally_and_keeps_taking_its_writes() {
+    let dir = TempDir::new().unwrap();
+    let long = "\u{732b}".repeat(23);
+    for herd in ["a%41", "loopherd-core", long.as_str()] {
+        let path = dir.path().join(format!("{herd}.{}", "jsonl"));
+        std::fs::write(path, line("w1", json!(herd))).unwrap();
+    }
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    for herd in ["a%41", "loopherd-core", long.as_str()] {
+        assert_eq!(
+            log.append(herd, "w2", json!(herd)),
+            Ok(Appended::New(2)),
+            "{herd}"
+        );
+    }
+    assert_eq!(log.append("aA", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(journal_files(dir.path()).len(), 4);
+}
+
+#[test]
+fn a_new_herd_whose_journal_name_would_be_too_long_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let long = "\u{732b}".repeat(27);
+    assert_eq!(
+        log.append(&long, "w1", json!(1)),
+        Err(LogError::BadHerdName(long.clone()))
+    );
+    assert_eq!(journal_files(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn an_escaped_journal_name_this_authority_never_writes_refuses_start() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("web%zz.journal"), line("a", json!(1))).unwrap();
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("web%zz.journal"), "{refused}");
+}
+
+#[test]
+fn an_empty_journal_left_by_a_crash_is_removed_and_blocks_no_twin() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("%46ull.journal"), "").unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+    assert_eq!(log.append("full", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(journal_files(dir.path()), ["full.journal"]);
+}
+
+#[test]
+fn two_spellings_of_one_dir_are_one_authority() {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join("log");
+    let _first = JournaledLog::open(&journal, bodies).unwrap();
+    let refused = JournaledLog::open(&journal.join("."), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("another authority"), "{refused}");
+}
+
+#[test]
+fn a_journal_that_cannot_open_fails_only_its_write_and_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.append("alpha", "a1", json!(1)), Ok(Appended::New(1)));
+    std::fs::create_dir(dir.path().join("beta.journal")).unwrap();
+    assert!(matches!(
+        log.append("beta", "b1", json!(1)),
+        Err(LogError::Internal(_))
+    ));
+    assert_eq!(log.herds().unwrap(), vec!["alpha".to_string()]);
+    assert_eq!(log.append("alpha", "a2", json!(2)), Ok(Appended::New(2)));
+    std::fs::remove_dir(dir.path().join("beta.journal")).unwrap();
+    assert_eq!(log.append("beta", "b1", json!(1)), Ok(Appended::New(1)));
+}
+
+#[test]
+fn a_first_write_memory_refuses_leaves_no_journal_behind() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert!(matches!(
+        log.append("Web", "", json!(1)),
+        Err(LogError::BadWriteId(_))
+    ));
+    assert_eq!(journal_files(dir.path()), Vec::<String>::new());
+    assert_eq!(log.append("web", "w1", json!(1)), Ok(Appended::New(1)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_journal_write_refuses_every_herd_until_restart() {
+    let dir = TempDir::new().unwrap();
+    let full = dir.path().join(format!("full.{}", "jsonl"));
+    std::fs::write(&full, line("f0", json!(0))).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.append("alpha", "a1", json!(1)), Ok(Appended::New(1)));
+    std::fs::remove_file(&full).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+    assert!(matches!(
+        log.append("full", "f1", json!(1)),
+        Err(LogError::Internal(_))
+    ));
+    let broken = LogError::Internal("a journal write failed; restart the authority".into());
+    assert_eq!(log.append("alpha", "a2", json!(2)), Err(broken.clone()));
+    assert_eq!(log.herds(), Err(broken));
+}
+
+#[test]
+fn a_whole_last_line_that_is_no_journal_line_refuses_start_with_or_without_its_newline() {
+    for ending in ["", "\n"] {
+        let dir = TempDir::new().unwrap();
+        let text = line("a1", json!(1)) + r#"{"neither": 1}"# + ending;
+        std::fs::write(dir.path().join("alpha.jsonl"), &text).unwrap();
+        let refused = JournaledLog::open(dir.path(), bodies)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("alpha.jsonl:2"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("alpha.jsonl")).unwrap(),
+            text
+        );
+    }
 }
 
 #[test]
@@ -232,6 +632,74 @@ fn a_second_authority_on_the_same_dir_is_refused() {
     let _first = JournaledLog::open(dir.path(), bodies).unwrap();
     let second = JournaledLog::open(dir.path(), bodies);
     assert!(second.is_err());
+}
+
+const LOCK_CHILD: &str = "serve::tests::lock_child";
+
+/// Not a check: the other process the lock tests spawn, which opens `LOOPHERD_TEST_LOCK_DIR`'s journal and says how it went.
+#[test]
+#[ignore = "run by the lock tests as their second process"]
+fn lock_child() {
+    let Some(dir) = std::env::var_os("LOOPHERD_TEST_LOCK_DIR") else {
+        return;
+    };
+    match JournaledLog::open(Path::new(&dir), bodies) {
+        Ok(_log) => {
+            println!("LOCK taken");
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        }
+        Err(e) => println!("LOCK refused: {e:#}"),
+    }
+}
+
+fn spawn_lock_child(dir: &Path) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([LOCK_CHILD, "--exact", "--ignored", "--nocapture"])
+        .env("LOOPHERD_TEST_LOCK_DIR", dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The child's `LOCK …` line, read as soon as it is printed.
+fn lock_line(child: &mut std::process::Child) -> String {
+    use std::io::BufRead;
+    let stdout = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+    stdout
+        .lines()
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("LOCK "))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_journal_another_process_serves_is_refused_until_it_exits() {
+    let dir = TempDir::new().unwrap();
+    let mut child = spawn_lock_child(dir.path());
+    assert_eq!(lock_line(&mut child), "LOCK taken");
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("another authority"), "{refused}");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(JournaledLog::open(dir.path(), bodies).is_ok());
+}
+
+#[test]
+fn a_journal_this_process_serves_is_refused_to_another_process() {
+    let dir = TempDir::new().unwrap();
+    let _log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let mut child = spawn_lock_child(dir.path());
+    let said = lock_line(&mut child);
+    child.wait().unwrap();
+    assert!(
+        said.starts_with("LOCK refused: another authority"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -245,6 +713,7 @@ fn a_dropped_authority_frees_its_dir_while_other_threads_spawn_processes() {
                 for _ in 0..150 {
                     std::process::Command::new(&program)
                         .arg("--list")
+                        .stdout(std::process::Stdio::null())
                         .status()
                         .unwrap();
                 }
@@ -267,7 +736,7 @@ fn a_last_line_cut_short_by_a_crash_is_dropped_on_restart() {
         log.append("alpha", "a1", json!(1)).unwrap();
         log.append("alpha", "a2", json!(2)).unwrap();
     }
-    let journal = dir.path().join("alpha.jsonl");
+    let journal = dir.path().join("alpha.journal");
     let mut text = std::fs::read_to_string(&journal).unwrap();
     text.push_str(r#"{"write_id":"a3","bo"#);
     std::fs::write(&journal, text).unwrap();
@@ -447,6 +916,151 @@ fn a_request_with_no_token_is_unauthorized() {
         (status, reply["code"].as_str()),
         (401, Some("unauthorized"))
     );
+}
+
+const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+/// `request` (a method and path) with `headers`, and the status and JSON body it is refused with.
+fn refusal(running: &Running, request: &str, headers: &str) -> (u16, String) {
+    let mut stream = client(running, TOKEN).tls_stream().unwrap();
+    let request =
+        format!("{request} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n");
+    let (status, reply) = exchange(&mut stream, &request).unwrap();
+    (
+        status,
+        reply["code"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+fn bearer(token: &str) -> String {
+    format!("Authorization: Bearer {token}\r\n")
+}
+
+#[test]
+fn a_request_with_no_token_is_unauthorized_before_any_route_answers() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    for request in [
+        "GET /v1/nowhere",
+        "DELETE /v1/herds",
+        "GET /v1/pair",
+        "GET /v1/herds/a%3Ab/log",
+        "GET /v1/herds/alpha/log",
+    ] {
+        assert_eq!(
+            refusal(&running, request, ""),
+            (401, "unauthorized".into()),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn the_log_upgrade_with_a_missing_or_unpaired_token_is_unauthorized() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let unpaired = bearer("not-a-paired-token") + UPGRADE;
+    for headers in [UPGRADE.to_string(), unpaired] {
+        assert_eq!(
+            refusal(&running, "GET /v1/herds/alpha/log", &headers),
+            (401, "unauthorized".into())
+        );
+    }
+}
+
+#[test]
+fn each_refusal_before_an_upgrade_has_its_status() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let token = bearer(TOKEN);
+    let upgrade = token.clone() + UPGRADE;
+    let refused = [
+        ("GET /v1/herds/a%3Ab/log", &upgrade, 400, "bad_herd_name"),
+        ("GET /v1/herds/a%5Cb/log", &upgrade, 400, "bad_herd_name"),
+        (
+            "GET /v1/herds/%2Ehidden/log",
+            &upgrade,
+            400,
+            "bad_herd_name",
+        ),
+        ("GET /v1/nowhere", &token, 404, "not_found"),
+        ("DELETE /v1/herds", &token, 405, "method_not_allowed"),
+        ("GET /v1/herds/alpha/log", &token, 426, "bad_message"),
+    ];
+    for (request, headers, status, code) in refused {
+        assert_eq!(
+            refusal(&running, request, headers),
+            (status, code.to_string()),
+            "{request}"
+        );
+    }
+}
+
+/// A log that fails every call.
+struct Failing;
+
+impl HerdLog for Failing {
+    fn append(&self, _: &str, _: &str, _: Value) -> Result<Appended, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+}
+
+#[test]
+fn a_failing_log_answers_500_internal() {
+    let dir = TempDir::new().unwrap();
+    let running = serve_with_token(dir.path(), Arc::new(Failing), TOKEN);
+    assert_eq!(
+        refusal(&running, "GET /v1/herds", &bearer(TOKEN)),
+        (500, "internal".into())
+    );
+}
+
+#[test]
+fn the_identity_is_written_whole_under_its_own_names() {
+    let dir = TempDir::new().unwrap();
+    Identity::load_or_create(dir.path()).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["cert.pem", "key.pem"]);
+}
+
+#[test]
+fn a_lone_certificate_or_key_refuses_start_and_is_left_as_it_was() {
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        let dir = TempDir::new().unwrap();
+        Identity::load_or_create(dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join(lost)).unwrap();
+        let before = std::fs::read(dir.path().join(kept)).unwrap();
+        let refused = Identity::load_or_create(dir.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            refused.contains(kept) && refused.contains(lost),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), before);
+        assert!(!dir.path().join(lost).exists());
+    }
 }
 
 #[test]

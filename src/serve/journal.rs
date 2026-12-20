@@ -1,11 +1,16 @@
-//! A log held in memory and journaled to `<dir>/<herd>.jsonl`, one line per event or compaction, so a restart folds the same log back.
+//! A log held in memory and journaled to `<dir>/<stem>.journal`, one line per event or compaction, so a restart folds the same log back.
+//!
+//! A journal's stem is its herd's name with every byte but `a-z 0-9 - _ .` written `%XX` (uppercase hex),
+//! so no two herds share a file whatever the filesystem folds, and no stem is a name Windows reserves.
+//! A `<herd>.jsonl` from before escaping names its herd literally, and that herd keeps writing to it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -14,9 +19,24 @@ use serde_json::Value;
 use crate::herd_log::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot};
 use crate::platform::{self, Create};
 
-type Journals = BTreeMap<String, File>;
+const MAX_HERD_NAME: usize = 200;
+const MAX_STEM: usize = 240;
+const ESCAPED: &str = "journal";
+const LITERAL: &str = "jsonl";
+const WINDOWS_DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
 
-const MAX_JOURNAL_NAME: usize = 200;
+/// The herds that have a journal file, each by the path its writes go to.
+#[derive(Default)]
+struct Journals {
+    held: BTreeMap<String, Journal>,
+    /// Each held herd's lowercase spelling, so a new herd differing only in case is refused.
+    folded: BTreeMap<String, String>,
+}
+
+struct Journal {
+    path: PathBuf,
+    file: Option<File>,
+}
 
 pub struct JournaledLog {
     dir: PathBuf,
@@ -46,16 +66,31 @@ impl JournaledLog {
             broken: AtomicBool::new(false),
             _lock: lock,
         };
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            let herd = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".jsonl"));
-            if let Some(herd) = herd {
-                log.replay(herd, &path)?;
+        let mut journals = Journals::default();
+        let listed = fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+        for entry in listed {
+            let path = entry
+                .with_context(|| format!("list {}", dir.display()))?
+                .path();
+            let Some(herd) = herd_of(&path)? else {
+                continue;
+            };
+            if let Some(other) = journals.held.get(&herd) {
+                bail!(
+                    "{} and {} both journal the herd {herd:?}; keep one",
+                    other.path.display(),
+                    path.display()
+                );
             }
+            log.replay(&herd, &path)?;
+            // A crash between opening a new herd's journal and its first line leaves it empty, naming a herd memory never held.
+            if fs::metadata(&path)?.len() == 0 {
+                fs::remove_file(&path).with_context(|| path.display().to_string())?;
+                continue;
+            }
+            journals.hold(herd, path, None);
         }
+        *log.journals.lock().unwrap() = journals;
         Ok(log)
     }
 
@@ -77,6 +112,9 @@ impl JournaledLog {
                             .write_all(b"\n")?;
                     }
                     kept += raw.len();
+                }
+                (Err(e), false) if serde_json::from_str::<Value>(raw).is_ok() => {
+                    return Err(anyhow!("{}:{}: {e}", path.display(), number + 1));
                 }
                 (Err(_), false) => {
                     OpenOptions::new()
@@ -106,27 +144,55 @@ impl JournaledLog {
         }
     }
 
-    fn write_line(&self, journals: &mut Journals, herd: &str, line: &Line) -> Result<(), LogError> {
-        if !journals.contains_key(herd) {
-            let file = self.open_journal(herd).map_err(storage)?;
-            journals.insert(herd.to_string(), file);
+    /// Opens `herd`'s journal before memory is touched, so a failure here changes nothing; says whether the herd is new.
+    fn open_journal(&self, journals: &mut Journals, herd: &str) -> Result<bool, LogError> {
+        if let Some(Journal { file: Some(_), .. }) = journals.held.get(herd) {
+            return Ok(false);
         }
-        let mut text = serde_json::to_string(line).map_err(storage)?;
-        text.push('\n');
-        let file = journals.get_mut(herd).expect("inserted above");
-        file.write_all(text.as_bytes()).map_err(storage)?;
-        file.sync_data().map_err(storage)
-    }
-
-    fn open_journal(&self, herd: &str) -> std::io::Result<File> {
+        let (path, create) = match journals.held.get(herd) {
+            Some(journal) => (journal.path.clone(), Create::Never),
+            None => {
+                let stem = file_stem(herd);
+                if stem.len() > MAX_STEM {
+                    return Err(LogError::BadHerdName(herd.into()));
+                }
+                (self.dir.join(format!("{stem}.{ESCAPED}")), Create::New)
+            }
+        };
         let mut options = OpenOptions::new();
         options.append(true);
-        platform::open_with_mode(
-            &mut options,
-            &self.dir.join(format!("{herd}.jsonl")),
-            0o600,
-            Create::IfMissing,
-        )
+        let file = platform::open_with_mode(&mut options, &path, 0o600, create)
+            .map_err(|e| storage(format!("open {}: {e}", path.display())))?;
+        let new = create == Create::New;
+        journals.hold(herd.to_string(), path, Some(file));
+        Ok(new)
+    }
+
+    /// Runs `change` on memory once the journal is open; a new herd's empty journal goes again if memory refuses.
+    fn change<T>(
+        &self,
+        journals: &mut Journals,
+        herd: &str,
+        change: impl FnOnce() -> Result<T, LogError>,
+    ) -> Result<T, LogError> {
+        let new = self.open_journal(journals, herd)?;
+        change().inspect_err(|_| {
+            if new {
+                journals.forget(herd);
+            }
+        })
+    }
+
+    fn write_line(journals: &mut Journals, herd: &str, line: &Line) -> Result<(), LogError> {
+        let mut text = serde_json::to_string(line).map_err(storage)?;
+        text.push('\n');
+        let file = journals
+            .held
+            .get_mut(herd)
+            .and_then(|journal| journal.file.as_mut())
+            .ok_or_else(|| storage(format!("{herd}'s journal is not open")))?;
+        file.write_all(text.as_bytes()).map_err(storage)?;
+        file.sync_data().map_err(storage)
     }
 
     /// Holds the journals for one operation, so no reader sees an event before its journal line is down.
@@ -146,35 +212,127 @@ impl JournaledLog {
         }
     }
 
-    /// On a case-insensitive filesystem `Web` and `web` share one journal file, so a second spelling is refused.
-    fn refuse_case_twin(&self, journals: &Journals, herd: &str) -> Result<(), LogError> {
-        if journals.contains_key(herd) {
-            return Ok(());
-        }
-        let folded = herd.to_lowercase();
-        let entries = fs::read_dir(&self.dir).map_err(storage)?;
-        let twin = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter_map(|name| name.strip_suffix(".jsonl").map(str::to_string))
-            .any(|stem| stem != herd && stem.to_lowercase() == folded);
-        match twin {
-            true => Err(LogError::BadHerdName(herd.into())),
-            false => Ok(()),
-        }
-    }
-
     fn journal(&self, journals: &mut Journals, herd: &str, line: &Line) -> Result<(), LogError> {
-        self.write_line(journals, herd, line)
+        Self::write_line(journals, herd, line)
             .inspect_err(|_| self.broken.store(true, Ordering::SeqCst))
     }
 }
 
+impl Journals {
+    fn hold(&mut self, herd: String, path: PathBuf, file: Option<File>) {
+        self.folded
+            .entry(herd.to_lowercase())
+            .or_insert_with(|| herd.clone());
+        self.held.insert(herd, Journal { path, file });
+    }
+
+    fn forget(&mut self, herd: &str) {
+        if let Some(journal) = self.held.remove(herd) {
+            drop(journal.file);
+            let _ = fs::remove_file(&journal.path);
+        }
+        if self.folded.get(&herd.to_lowercase()).map(String::as_str) == Some(herd) {
+            self.folded.remove(&herd.to_lowercase());
+        }
+    }
+
+    /// A herd whose name differs only in case from a held one's is refused, though their files differ, on every platform.
+    fn refuse_case_twin(&self, herd: &str) -> Result<(), LogError> {
+        if self.held.contains_key(herd) {
+            return Ok(());
+        }
+        match self.folded.get(&herd.to_lowercase()) {
+            Some(held) => Err(LogError::CaseTwin {
+                herd: herd.into(),
+                held: held.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `herd`'s journal file name, less `.jsonl`.
+fn file_stem(herd: &str) -> String {
+    let mut stem = String::with_capacity(herd.len());
+    for byte in herd.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => stem.push(byte as char),
+            _ => write!(stem, "%{byte:02X}").expect("a String takes any write"),
+        }
+    }
+    // Windows drops a trailing dot, and reserves a device's name whatever extension follows it.
+    if stem.ends_with('.') {
+        stem.pop();
+        stem.push_str("%2E");
+    }
+    let base = stem.split('.').next().unwrap_or_default();
+    if windows_device(base) {
+        let first = stem.remove(0);
+        stem.insert_str(0, &format!("%{:02X}", first as u8));
+    }
+    stem
+}
+
+fn windows_device(base: &str) -> bool {
+    let numbered = |prefix: &str| {
+        base.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    WINDOWS_DEVICES.contains(&base) || numbered("com") || numbered("lpt")
+}
+
+/// The herd the journal at `path` holds, or `None` for a file that is no journal.
+fn herd_of(path: &Path) -> Result<Option<String>> {
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    if extension != Some(ESCAPED) && extension != Some(LITERAL) {
+        return Ok(None);
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        bail!(
+            "{} is not a UTF-8 name, so it names no herd",
+            path.display()
+        );
+    };
+    if extension == Some(LITERAL) {
+        return Ok(Some(stem.to_string()));
+    }
+    match super::http::percent_decode(stem) {
+        Some(herd) if file_stem(&herd) == stem => Ok(Some(herd)),
+        _ => bail!(
+            "{} is not a journal name this authority writes; move it aside",
+            path.display()
+        ),
+    }
+}
+
 /// Directories this process serves. An `fcntl` lock belongs to the process, so this set refuses a second authority in it.
-static SERVING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static SERVING: Mutex<BTreeSet<DirKey>> = Mutex::new(BTreeSet::new());
+
+/// A directory's device and inode, so two spellings of one directory, as a case-insensitive filesystem allows, are one key.
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DirKey(u64, u64);
+
+/// Windows' lock is per handle, so a second open in this process is refused by the lock itself whatever this key.
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DirKey(PathBuf);
+
+#[cfg(unix)]
+fn dir_key(dir: &Path) -> std::io::Result<DirKey> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(dir)?;
+    Ok(DirKey(meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn dir_key(dir: &Path) -> std::io::Result<DirKey> {
+    fs::canonicalize(dir).map(DirKey)
+}
 
 /// An exclusive lock on a directory, released when dropped.
 struct DirLock {
-    dir: PathBuf,
+    key: DirKey,
     file: Option<File>,
 }
 
@@ -182,17 +340,20 @@ impl Drop for DirLock {
     fn drop(&mut self) {
         // Closing the file releases this process's `fcntl` lock, so it closes before the directory leaves SERVING.
         drop(self.file.take());
-        SERVING.lock().unwrap().remove(&self.dir);
+        SERVING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
 fn lock_dir(dir: &Path) -> Result<DirLock> {
-    let dir = fs::canonicalize(dir)?;
-    if !SERVING.lock().unwrap().insert(dir.clone()) {
+    let key = dir_key(dir).with_context(|| format!("read {}", dir.display()))?;
+    if !SERVING.lock().unwrap().insert(key.clone()) {
         bail!("another authority is serving {}", dir.display());
     }
-    let mut lock = DirLock { dir, file: None };
-    lock.file = Some(acquire(&lock.dir)?);
+    let mut lock = DirLock { key, file: None };
+    lock.file = Some(acquire(dir)?);
     Ok(lock)
 }
 
@@ -236,9 +397,9 @@ fn try_lock_file(file: &File) -> std::io::Result<bool> {
     }
 }
 
-/// Whether a herd's name can name its journal file on every platform.
-fn journal_name(herd: &str) -> bool {
-    herd.len() <= MAX_JOURNAL_NAME
+/// Whether a herd's name can name its herd file on every platform; a new herd's escaped journal name is also capped at open.
+pub fn is_journal_name(herd: &str) -> bool {
+    herd.len() <= MAX_HERD_NAME
         && herd
             .chars()
             .all(|c| !c.is_control() && !"\\/:*?\"<>|".contains(c))
@@ -250,12 +411,14 @@ fn storage(e: impl std::fmt::Display) -> LogError {
 
 impl HerdLog for JournaledLog {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        if !journal_name(herd) {
+        if !is_journal_name(herd) {
             return Err(LogError::BadHerdName(herd.into()));
         }
         let mut journals = self.guard()?;
-        self.refuse_case_twin(&journals, herd)?;
-        let outcome = self.memory.append(herd, write_id, body.clone())?;
+        journals.refuse_case_twin(herd)?;
+        let outcome = self.change(&mut journals, herd, || {
+            self.memory.append(herd, write_id, body.clone())
+        })?;
         if let Appended::New(_) = outcome {
             let line = Line::Event {
                 write_id: write_id.to_string(),
@@ -282,12 +445,12 @@ impl HerdLog for JournaledLog {
     }
 
     fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
-        if !journal_name(herd) {
+        if !is_journal_name(herd) {
             return Err(LogError::BadHerdName(herd.into()));
         }
         let mut journals = self.guard()?;
-        self.refuse_case_twin(&journals, herd)?;
-        self.memory.compact(herd, through)?;
+        journals.refuse_case_twin(herd)?;
+        self.change(&mut journals, herd, || self.memory.compact(herd, through))?;
         self.journal(&mut journals, herd, &Line::Compact { compact: through })
     }
 }

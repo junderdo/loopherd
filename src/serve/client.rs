@@ -532,7 +532,13 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
     let message = frame["message"].as_str().unwrap_or_default().to_string();
     let write_id = write_id.unwrap_or_default().to_string();
     match frame["code"].as_str().unwrap_or_default() {
-        "bad_herd_name" => LogError::BadHerdName(herd.to_string()),
+        "bad_herd_name" => match frame["held"].as_str() {
+            Some(held) => LogError::CaseTwin {
+                herd: herd.to_string(),
+                held: held.to_string(),
+            },
+            None => LogError::BadHerdName(herd.to_string()),
+        },
         "unknown_herd" => LogError::UnknownHerd(herd.to_string()),
         "bad_write_id" => LogError::BadWriteId(write_id),
         "write_id_reused" => LogError::WriteIdReused(write_id),
