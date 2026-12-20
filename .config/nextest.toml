@@ -1,0 +1,3 @@
+[profile.default]
+# Reports a test still running after each minute; never kills it.
+slow-timeout = "60s"
