@@ -290,7 +290,7 @@ pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) ->
     None
 }
 
-/// Whether a non-resumed start after `before`, entries in time order,
+/// Whether a non-resumed start after `before`, entries in mailbox order,
 /// restarted the run spawned at `spawned` (its ledger `created`) from a
 /// handoff: its latest report other than a note is a handoff from that run.
 /// A respawn after release can follow an earlier run's handoff too.

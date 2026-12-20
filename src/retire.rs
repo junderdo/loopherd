@@ -147,11 +147,9 @@ pub fn refuse_unfinished(
             agent.status.as_str()
         );
     }
-    let (mut entries, _) = mailboxes
+    let (entries, _) = mailboxes
         .history(name)
         .map_err(|e| e.context(format!("can't read {name}'s reports{force}")))?;
-    // An older release may still append to the flat file, which reads first.
-    entries.sort_by(|a, b| a.at.cmp(&b.at));
     // A revive resumes the same conversation, and a handoff's restart the same run.
     let reported = entries
         .iter()
