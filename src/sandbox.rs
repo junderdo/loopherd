@@ -3406,31 +3406,57 @@ mod tests {
     }
 
     #[test]
-    fn a_private_dir_falls_back_to_the_target_dir_without_runtime_dir_or_home() {
-        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    fn a_private_dir_falls_back_to_the_running_tests_target_dir_then_the_packages() {
+        let package_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let exe = Path::new("/elsewhere/target/debug/deps/loopherd-0123");
+        let runtime_and_home = |var: &str| match var {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1".into()),
+            "HOME" => Some("/home/u".into()),
+            _ => None,
+        };
 
-        assert_eq!(private_dir_parents(|_| None), [target]);
         assert_eq!(
-            private_dir_parents(|var| (var == "CARGO_TARGET_DIR").then(|| "/t".into())),
-            [PathBuf::from("/t")]
+            private_dir_parents(|_| None, Some(exe)),
+            [
+                PathBuf::from("/elsewhere/target/debug/deps"),
+                package_target.clone()
+            ]
+        );
+        assert_eq!(
+            private_dir_parents(|_| None, None),
+            std::slice::from_ref(&package_target)
+        );
+        assert_eq!(
+            private_dir_parents(runtime_and_home, Some(exe)),
+            [
+                PathBuf::from("/run/user/1"),
+                PathBuf::from("/home/u"),
+                PathBuf::from("/elsewhere/target/debug/deps"),
+                package_target,
+            ]
         );
     }
 
-    fn private_dir_parents(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-        let target = var("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    /// Where to look for a private dir. The running test sits in
+    /// `<target>/<profile>/deps/`, so its dir is the target dir however cargo
+    /// was told it.
+    fn private_dir_parents(
+        var: impl Fn(&str) -> Option<OsString>,
+        exe: Option<&Path>,
+    ) -> Vec<PathBuf> {
         ["XDG_RUNTIME_DIR", "HOME"]
             .into_iter()
             .filter_map(&var)
             .map(PathBuf::from)
-            .chain([target])
+            .chain(exe.and_then(Path::parent).map(Path::to_path_buf))
+            .chain([PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")])
             .collect()
     }
 
     /// A dir no world-writable dir holds, unlike the temp dir.
     fn private_dir() -> tempfile::TempDir {
-        for parent in private_dir_parents(|var| std::env::var_os(var)) {
+        let exe = std::env::current_exe().ok();
+        for parent in private_dir_parents(|var| std::env::var_os(var), exe.as_deref()) {
             let Ok(dir) = tempfile::tempdir_in(&parent) else {
                 continue;
             };
