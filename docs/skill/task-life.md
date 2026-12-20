@@ -136,7 +136,7 @@ shepherd`.
    taking over what a retired lead of the herd already printed so it isn't
    said twice. A herd whose `loopherd lead` is still starting, whose lead's
    role is from another loopherd version, or whose retired lead's watch is
-   still armed counts as led and gets no round (D395). You act
+   still armed counts as led and gets no round (D396). You act
    on it as a lead would: after-merge steps then feed on `merged`, feed on
    `claimable`, triage or tell the human on `running low`, fix the cause or
    tell the human on `failing`, feed again on `interrupted`.
