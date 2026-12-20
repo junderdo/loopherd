@@ -7185,14 +7185,15 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_hosted_elsewhere_frees_no_slot_and_is_never_said_merged() {
+    fn a_worker_hosted_elsewhere_holds_no_slot_here_and_is_never_said_merged() {
         for file in ["merged-1", "done-1"] {
             let mut world = Checked::new();
             world.edit_herd(|herd| herd.replace("max = 2", "max = 1"));
             world.ledger.0.get_mut("lh-1").unwrap().host = Some("laptop".into());
             world.touch("tasks", "1\n2\n3\n");
             world.touch(file, "");
-            assert_eq!(world.once("w9:p0"), None, "{file}");
+            let claimable = Some(vec!["lh-2 claimable".to_string()]);
+            assert_eq!(world.once("w9:p0"), claimable, "{file}");
         }
     }
 
