@@ -1582,6 +1582,12 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
             false => vec![],
         }
     };
+    // A declined attempt checks these too: its guard removes them before the retry.
+    let no_write_landed = || {
+        for path in &written {
+            assert!(!path.exists(), "the Write tool wrote {}", path.display());
+        }
+    };
     loop {
         let probed = std::fs::read_to_string(&results).unwrap_or_default();
         let status = herdr_ok(&["agent", "get", &name])["result"]["agent"]["agent_status"].clone();
@@ -1592,21 +1598,21 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
         let calls = probe_calls();
         let refused_only = !calls.is_empty() && calls.iter().all(|(_, refused)| *refused);
         if !results.exists() && finished(&status) && refused_only {
+            no_write_landed();
             return Err(format!("auto mode refused the worker's probe: {calls:?}"));
         }
         if std::time::Instant::now() >= given_up {
             let session = ledger_entry(state.path(), &name)["session_id"].clone();
             let started = session.is_string() && transcript(&session).is_some();
             if !results.exists() && started && calls.is_empty() {
+                no_write_landed();
                 return Err("the worker finished without running its probe".into());
             }
             panic!("the worker never finished its probe (status {status}):\n{probed}");
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    for path in &written {
-        assert!(!path.exists(), "the Write tool wrote {}", path.display());
-    }
+    no_write_landed();
     // Absent files alone would pass if the worker skipped the calls.
     let session = ledger_entry(state.path(), &name)["session_id"].clone();
     let calls: Vec<String> = write_calls(&session, &write_paths)
