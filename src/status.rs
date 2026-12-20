@@ -476,11 +476,11 @@ pub fn mark_reviews_in(
     mailboxes: &dyn Mailboxes,
 ) {
     for member in members.iter_mut() {
-        let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
+        let record = entries.get(&member.name).filter(|r| herd::holds_slot(r));
         let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
-        let done = (reviewable && stopped && !member.gone)
-            .then(|| crate::report::done_since_start(mailboxes, &member.name))
-            .flatten();
+        let done = record
+            .filter(|_| stopped && !member.gone)
+            .and_then(|r| crate::report::done_since_start(mailboxes, &member.name, &r.created));
         member.in_review = done.is_some();
         member.done_at = done.and_then(|at| humantime::parse_rfc3339_weak(&at).ok());
     }
@@ -2534,6 +2534,60 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
             assert!(text.contains("  zpr-1  idle  "), "{kind:?}: {text}");
         }
+    }
+
+    #[test]
+    fn a_done_before_a_restart_that_followed_its_handoff_keeps_it_in_review_and_waiting() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let handoff = Body::Handoff {
+            text: "context limit".into(),
+        };
+        post(m, "zpr-1", "2026-11-25T11:10:00Z", handoff);
+        post(
+            m,
+            "zpr-1",
+            "2026-11-25T11:15:00Z",
+            Body::Start { resumed: false },
+        );
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Working));
+
+        let text = status_text(&herdr, &ledger(), m);
+
+        assert!(text.contains("  zpr-1  in review  "), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l == "prs  waiting on lead: 1, oldest 60m"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_respawn_after_its_last_run_handed_off_reads_herdrs_status() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let handoff = Body::Handoff {
+            text: "context limit".into(),
+        };
+        post(m, "zpr-1", "2026-11-25T11:10:00Z", handoff);
+        post(
+            m,
+            "zpr-1",
+            "2026-11-25T11:15:01Z",
+            Body::Start { resumed: false },
+        );
+        let mut ledger = ledger();
+        ledger.0.get_mut("zpr-1").unwrap().created = "2026-11-25T11:15:00Z".into();
+        let herdr = herdr();
+        herdr.set_status("zpr-1", AgentStatus::Idle);
+
+        let text = status_text(&herdr, &ledger, m);
+
+        assert!(text.contains("  zpr-1  idle  "), "{text}");
     }
 
     #[test]

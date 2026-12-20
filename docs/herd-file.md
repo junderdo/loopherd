@@ -83,6 +83,9 @@ branch = "{type}/{number}-{slug}"
 # Exits 0 once the member's task is finished, so feed retires it and frees
 # its slot. Placeholder values arrive shell-quoted.
 done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | grep -qx CLOSED"
+# A task whose PR never merges, such as a throwaway prototype, is done once
+# that PR is open as a draft instead (or, on a board, once its card is in Review):
+# done = "gh pr list --repo my-org/my-app --head {branch} --draft --json number --jq 'length > 0' | grep -qx true"
 # Exits 0 once its work is merged; the lead's watch wakes on it. A
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
