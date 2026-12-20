@@ -1464,7 +1464,7 @@ mod tests {
         assert!(
             msg.ends_with(&format!(
                 "herdr tab close w1:t1  # a: not confirmed closed: no matching tab: \
-                 workspace before not found, but pane {pane} is in workspace loopherd; \
+                 workspace w9 (before) not found, but pane {pane} is in workspace loopherd; \
                  if that tab isn't a's, label it otherwise: herdr tab rename w1:t1 <label>"
             )),
             "{msg}"
