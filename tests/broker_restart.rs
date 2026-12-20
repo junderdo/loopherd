@@ -10,7 +10,7 @@ use brokers::holders_of;
 use brokers::{Broker, LEASH_ENV, held, leashed};
 #[cfg(unix)]
 use fakes::copied;
-use fakes::{executable, own_start, path_with, sh_path};
+use fakes::{executable, path_with, sh_path, start_of};
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Read};
@@ -32,11 +32,21 @@ struct World {
     root: tempfile::TempDir,
     /// lead-k's Claude as the ledger records it, as JSON.
     process: String,
+    /// The process standing in for lead-k's live Claude, if it has one.
+    claude: Option<Child>,
 }
 
 impl World {
     fn new() -> World {
-        World::with_lead_process(alive())
+        let claude = idle_child();
+        let process = format!(
+            r#"{{"pid": {}, "start": {}}}"#,
+            claude.id(),
+            start_of(claude.id())
+        );
+        let mut world = World::with_lead_process(process);
+        world.claude = Some(claude);
+        world
     }
 
     fn with_lead_process(process: String) -> World {
@@ -62,7 +72,11 @@ impl World {
                 sh_path(&root.path().join("hold"))
             ),
         );
-        World { root, process }
+        World {
+            root,
+            process,
+            claude: None,
+        }
     }
 
     fn broker(&self) -> Broker {
@@ -116,6 +130,10 @@ impl Drop for World {
         while self.serving() && Instant::now() < given_up {
             std::thread::sleep(Duration::from_millis(20));
         }
+        if let Some(claude) = &mut self.claude {
+            let _ = claude.kill();
+            let _ = claude.wait();
+        }
     }
 }
 
@@ -133,13 +151,21 @@ fn ledger(retired: bool, process: &str) -> String {
     )
 }
 
-/// This test process, as the ledger records a live lead's Claude.
-fn alive() -> String {
-    format!(
-        r#"{{"pid": {}, "start": {}}}"#,
-        std::process::id(),
-        own_start()
-    )
+/// A child that waits on its stdin, standing in for a lead's live Claude: not
+/// this test, which would make every loopherd it runs that lead's own.
+fn idle_child() -> Child {
+    #[cfg(unix)]
+    let mut idle = Command::new("/bin/sh");
+    #[cfg(unix)]
+    idle.args(["-c", "read line"]);
+    #[cfg(windows)]
+    let mut idle = Command::new("cmd");
+    #[cfg(windows)]
+    idle.args(["/c", "set /p line="]);
+    idle.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// This test's pid with a start it never had: a lead's Claude that exited.

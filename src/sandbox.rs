@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::handoff;
 use crate::herd::{self, MergeGuard, Paths};
-use crate::ledger::{AgentRecord, Ledger};
+use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::process::Procs;
 use crate::spawn::SpawnRequest;
 use crate::worker_sandbox::WorkerSandbox;
@@ -395,12 +395,23 @@ fn lead_worktrees(paths: &Paths) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The lead whose sandboxed Claude started process `me`: an ancestor run with
-/// `--settings` naming that lead's settings file. A lead can't change its own
-/// Claude's command line, as it can its ledger entry. Errs when an ancestor
-/// runs a lead from another config dir, which this loopherd can't vouch for.
-pub fn calling_lead(paths: &Paths, procs: &dyn Procs, me: u32) -> Result<Option<String>> {
+/// The lead whose Claude started process `me`: an ancestor run with
+/// `--settings` naming that lead's settings file, or one the ledger claims as
+/// a kept lead's process, so a lead relaunched without its settings is still
+/// one. Errs when an ancestor runs a lead from another config dir, which this
+/// loopherd can't vouch for.
+pub fn calling_lead(
+    paths: &Paths,
+    ledger: &dyn Ledger,
+    procs: &dyn Procs,
+    me: u32,
+) -> Result<Option<String>> {
     let dir = paths.config_dir().join("sandbox");
+    // Unreadable, it leaves the command line to tell.
+    let claimed: Vec<(String, Process)> = (ledger.entries().into_iter().flatten())
+        .filter(|(name, lead)| !lead.retired && lead.is_lead() && lead_file(paths, name).is_file())
+        .filter_map(|(name, lead)| Some((name, lead.process?)))
+        .collect();
     let mut pid = procs.parent(me);
     while let Some(p) = pid.filter(|&p| p > 1) {
         let settings = procs.cmdline(p).into_iter().flat_map(|args| {
@@ -428,6 +439,13 @@ pub fn calling_lead(paths: &Paths, procs: &dyn Procs, me: u32) -> Result<Option<
                     paths.config_dir().display()
                 );
             }
+        }
+        let started = procs.start(p);
+        if let Some((name, _)) = claimed
+            .iter()
+            .find(|(_, process)| process.pid == p && Some(process.start) == started)
+        {
+            return Ok(Some(name.clone()));
         }
         pid = procs.parent(p);
     }
@@ -2124,6 +2142,32 @@ pub fn launched_with_settings(paths: &Paths, name: &str, claude_args: &[String])
         .any(|pair| pair[0] == "--settings" && pair[1] == file)
 }
 
+/// The flags loopherd's launch passes lead `name` that `args`, a command line,
+/// lack or pass with another file.
+pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<String> {
+    let mcp = mcp_file(paths, name).display().to_string();
+    let mut missing = vec![];
+    if !launched_with_settings(paths, name, args) {
+        missing.push(format!(
+            "--settings {}",
+            settings_file(paths, name).display()
+        ));
+    }
+    if !args.iter().any(|a| a == "--strict-mcp-config") {
+        missing.push("--strict-mcp-config".into());
+    }
+    // It takes every value up to the next flag.
+    let mut mcp_values = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--mcp-config")
+        .flat_map(|(at, _)| args[at + 1..].iter().take_while(|a| !a.starts_with('-')));
+    if !mcp_values.any(|value| *value == mcp) {
+        missing.push(format!("--mcp-config {mcp}"));
+    }
+    missing
+}
+
 /// `args` without `--settings` and the MCP flags, which loopherd adds to each lead's launch.
 pub fn without_launch_flags(args: &[String]) -> Vec<String> {
     let mut kept = vec![];
@@ -2143,18 +2187,22 @@ pub fn without_launch_flags(args: &[String]) -> Vec<String> {
     kept
 }
 
-/// Checks a running lead was launched with its settings, as `claude_args`
-/// record, that they match its herd's current switches, and what the human's
-/// own settings loosen, and that its args are allowlisted. Under `require` one
+/// Checks running lead `lead` of `herd` was launched with its settings, as
+/// its live Claude's command line shows, else as its `claude_args` record,
+/// that they match its herd's current switches, and what the human's own
+/// settings loosen, and that its args are allowlisted. Under `require` one
 /// launched without them, loosened, with other args, or with Unix sockets
-/// open, as `sockets_unblocked` records, is refused.
+/// open, as its `sockets_unblocked` records, is refused.
 pub fn check_running(
     paths: &Paths,
-    name: &str,
+    procs: &dyn Procs,
+    lead: &AgentRecord,
     herd: &str,
-    claude_args: &[String],
-    sockets_unblocked: Option<&str>,
 ) -> Result<Running> {
+    let name = lead.name.as_str();
+    let sockets_unblocked = lead.sockets_unblocked.as_deref();
+    let live = crate::process::live(procs, lead.process).and_then(|p| procs.cmdline(p.pid));
+    let claude_args = live.as_deref().unwrap_or(&lead.claude_args);
     let (_, mode) = herd::lead_sandbox(paths, herd)?;
     refuse_on_windows(paths, name, herd)?;
     let file = settings_file(paths, name);
@@ -3166,7 +3214,10 @@ mod tests {
         procs.set_cmdline(30, &["claude", "--settings", &settings]);
         procs.add(40, "/usr/bin/loopherd", 30, 400);
 
-        assert_eq!(calling_lead(&paths, &procs, 40).unwrap(), None);
+        assert_eq!(
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 40).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -3283,13 +3334,95 @@ mod tests {
         procs.add(50, "/usr/bin/loopherd", 40, 500);
 
         assert_eq!(
-            calling_lead(&paths, &procs, 50).unwrap(),
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap(),
             Some("lead-h".into())
         );
 
         let elsewhere = root.path().join("lead-h.json").display().to_string();
         procs.set_cmdline(30, &["claude", "--settings", &elsewhere]);
-        assert_eq!(calling_lead(&paths, &procs, 50).unwrap(), None);
+        assert_eq!(
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap(),
+            None
+        );
+    }
+
+    /// A ledger holding lead `name`, kept in `paths`' config dir, whose claimed Claude is `process`.
+    fn ledger_with_lead(paths: &Paths, name: &str, process: Process) -> crate::ledger::MemLedger {
+        let kept = lead_file(paths, name);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, r#"{"herd": "h", "args": []}"#).unwrap();
+        let lead = AgentRecord {
+            process: Some(process),
+            retired: false,
+            ..entry(name, Some(Role::Lead))
+        };
+        crate::ledger::MemLedger([(name.to_string(), lead)].into(), vec![])
+    }
+
+    #[test]
+    fn a_lead_relaunched_without_its_settings_is_still_the_calling_lead_by_its_claimed_process() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let ledger = ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        let mut procs = crate::process::FakeProcs::pane();
+        procs.set_cmdline(
+            30,
+            &[r"C:\Users\u\.local\bin\claude.exe", "--resume", "abc"],
+        );
+        procs.add(40, r"C:\Program Files\Git\bin\bash.exe", 30, 400);
+        procs.add(50, r"C:\Users\u\.local\bin\loopherd.exe", 40, 500);
+
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 50).unwrap(),
+            Some("lead-h".into())
+        );
+
+        procs.add(30, crate::process::CLAUDE, 20, 999);
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 50).unwrap(),
+            None,
+            "a reused pid is not the lead's Claude"
+        );
+    }
+
+    #[test]
+    fn a_claimed_process_names_only_a_lead_loopherd_keeps() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let mut ledger = ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        let mut procs = crate::process::FakeProcs::pane();
+        procs.add(40, "/usr/bin/loopherd", 30, 400);
+        std::fs::remove_file(lead_file(&paths, "lead-h")).unwrap();
+        assert_eq!(calling_lead(&paths, &ledger, &procs, 40).unwrap(), None);
+
+        ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        ledger.0.get_mut("lead-h").unwrap().role = None;
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 40).unwrap(),
+            None,
+            "a worker's claimed process is no lead's"
+        );
     }
 
     #[test]
@@ -3924,7 +4057,8 @@ mod tests {
         procs.set_cmdline(30, &["claude", "--settings", &settings]);
         procs.add(50, "/usr/bin/loopherd", 30, 500);
 
-        let err = calling_lead(&paths, &procs, 50).unwrap_err();
+        let err =
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
@@ -4372,7 +4506,12 @@ mod windows_tests {
             parent: claude.id(),
         };
 
-        let found = calling_lead(&paths, &procs, u32::MAX);
+        let found = calling_lead(
+            &paths,
+            &crate::ledger::MemLedger::default(),
+            &procs,
+            u32::MAX,
+        );
 
         claude.kill().unwrap();
         claude.wait().unwrap();

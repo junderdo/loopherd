@@ -13,6 +13,7 @@ use crate::herdr::{AgentStatus, Herdr};
 use crate::lead::{LeadPrompt, rendered};
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
+use crate::process::Procs;
 use crate::report::{Body, Entry, Mailboxes, SinceHandoff, member_of_own_pane};
 use crate::sandbox::{self, Running};
 use crate::shell::quote;
@@ -36,6 +37,8 @@ pub struct RestartRequest<'a> {
     pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
+    /// Reads a lead's live Claude, to judge the flags it runs with.
+    pub procs: &'a dyn Procs,
     /// The lead whose sandboxed Claude runs this loopherd, if one does: it
     /// may restart only its own herd's members.
     pub caller: Option<&'a str>,
@@ -144,14 +147,8 @@ pub fn restart(
             let worktree = record.worktree.as_ref().unwrap_or(&record.repo);
             let prompt = rendered(req.paths, herd, name, worktree)
                 .with_context(|| format!("{name}'s prompt, from herd {herd}"))?;
-            let running = sandbox::check_running(
-                req.paths,
-                name,
-                herd,
-                &record.claude_args,
-                record.sockets_unblocked.as_deref(),
-            )
-            .context("sandbox")?;
+            let running =
+                sandbox::check_running(req.paths, req.procs, &record, herd).context("sandbox")?;
             (Some(prompt), Some(running))
         }
     };
@@ -875,6 +872,7 @@ mod tests {
         /// Whether the ledger refuses every update, as a read-only ledger.json does.
         fails_update: bool,
         native_windows: bool,
+        procs: crate::process::FakeProcs,
     }
 
     impl World {
@@ -894,6 +892,7 @@ mod tests {
                 caller: None,
                 fails_update: false,
                 native_windows: false,
+                procs: crate::process::FakeProcs::pane(),
             }
         }
 
@@ -1001,6 +1000,7 @@ mod tests {
                 mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
+                procs: &self.procs,
                 caller: self.caller,
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
@@ -1100,6 +1100,7 @@ mod tests {
                 mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
+                procs: &self.procs,
                 caller: None,
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
@@ -2546,6 +2547,52 @@ mod tests {
              sandbox = \"prefer\" in herd h to run it guarded by its tool hook alone"
         );
         assert!(w.herdr.prompts().is_empty());
+    }
+
+    /// lh-1 as a lead whose ledger records its sandboxed launch, claiming the
+    /// Claude `FakeProcs::pane` runs as pid 30.
+    fn claimed_lead(r: &mut AgentRecord) {
+        as_lead(r);
+        r.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+    }
+
+    #[test]
+    fn a_lead_relaunched_without_its_settings_is_not_cleared_under_require_whatever_its_ledger_says()
+     {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        w.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "sandbox: lh-1 can't run sandboxed: it was started without its sandbox; quit its \
+             Claude and run loopherd revive --name lh-1 to resume it sandboxed, or set [lead] \
+             sandbox = \"prefer\" in herd h to run it guarded by its tool hook alone"
+        );
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_live_claude_runs_with_its_launch_flags_is_restarted() {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        let args = w.sandboxed_args();
+        let live: Vec<&str> = ["claude"]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        w.procs.set_cmdline(30, &live);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        assert!(!result.unwrap().contains("warning"));
     }
 
     #[test]
