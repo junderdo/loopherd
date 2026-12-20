@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
@@ -2029,11 +2029,20 @@ impl Broker<'_> {
             return false;
         }
         let started = replies.join(format!("{id}.started"));
-        if let Err(e) = std::fs::write(&started, start_mark(op)) {
-            let why = format!(
-                "the broker couldn't mark {} started, so it didn't run it: {e}",
-                op.command()
-            );
+        let marked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&started)
+            .and_then(|mut file| file.write_all(&start_mark(op)));
+        if let Err(e) = marked {
+            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                interrupted_by_a_dead_broker(self.lead, op)
+            } else {
+                format!(
+                    "the broker couldn't mark {} started, so it didn't run it: {e}",
+                    op.command()
+                )
+            };
             write_reply(replies, id, &Reply::Failed(why));
             requests.remove(name);
             return true;
@@ -2785,7 +2794,7 @@ pub enum Declined {
     /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
     Busy(String),
     Refused(String),
-    /// It ran and erred.
+    /// It ran and erred, or may have partly run before its broker stopped.
     Failed(String),
 }
 
@@ -2904,6 +2913,19 @@ impl Client {
                 };
             }
             if stopped {
+                // The lock again after the mark: a broker revived meanwhile, which takes the
+                // lock before marking, may have marked it itself and will answer it.
+                let marked = self.replies.join(format!("{id}.started")).exists();
+                if held(&self.lock) || live_stop(&self.stop, &self.restart).is_some() {
+                    continue;
+                }
+                if marked {
+                    return Err(Declined::Failed(format!(
+                        "{}; the shepherd's loopherd revive --name {lead} starts the broker again",
+                        interrupted_by_a_dead_broker(lead, op)
+                    ))
+                    .into());
+                }
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -4069,7 +4091,9 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(".started"))
-            .is_some_and(|id| in_flight.contains_key(&format!("{id}.json")));
+            .map(|id| format!("{id}.json"))
+            // A listed request keeps its mark, so a dead broker's request is never run again.
+            .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -4269,6 +4293,16 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
         gates.insert(id, gate);
     }
     gates.into_values().collect()
+}
+
+/// Why `op`, which a broker of `lead` marked started and then stopped without
+/// answering, is answered failed rather than run again: it may have partly run.
+fn interrupted_by_a_dead_broker(lead: &str, op: &Op) -> String {
+    format!(
+        "{lead}'s request to {} was marked started by a broker that stopped before \
+         answering it, so it may have partly run and is not run again",
+        op.command()
+    )
 }
 
 /// What a request's start mark holds: a gate's rev, which the lane reads
@@ -7919,6 +7953,51 @@ mod tests {
     }
 
     #[test]
+    fn a_request_a_dead_broker_marked_started_is_answered_failed_and_not_run_again() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let op = tell("lh-1", "hi");
+        hand_over(&world, "0-001", &op);
+        std::fs::write(replies.join("0-001.started"), start_mark(&op)).unwrap();
+        let serving = world.serve(telling_herdr());
+
+        let answer = answer_to(&world, "0-001");
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(
+            matches!(&answer, Reply::Failed(why) if why.contains("broker that stopped")),
+            "{answer:?}"
+        );
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn an_old_start_mark_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.started", "0-002.started"] {
+            let mark = std::fs::File::create(replies.path().join(name)).unwrap();
+            mark.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.started").exists());
+        assert!(!replies.path().join("0-002.started").exists());
+    }
+
+    #[test]
     fn an_old_reply_is_kept_while_its_request_is_still_listed() {
         let replies = tempfile::tempdir().unwrap();
         let long_ago = SystemTime::now() - REPLY_KEPT * 2;
@@ -11273,6 +11352,84 @@ mod tests {
             "{failed:?}"
         );
         broker.join().unwrap();
+    }
+
+    /// A broker that takes the first request handed over, marks it started
+    /// when `marks`, and dies without answering it.
+    fn dying_broker(world: &World, marks: bool) -> JoinHandle<()> {
+        let held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        std::thread::spawn(move || {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            let name = loop {
+                let name = std::fs::read_dir(&requests)
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .find(|n| n.ends_with(".json"));
+                match name {
+                    Some(name) => break name,
+                    None => {
+                        assert!(Instant::now() < given_up, "no request was handed over");
+                        std::thread::sleep(POLL);
+                    }
+                }
+            };
+            if marks {
+                let id = name.trim_end_matches(".json");
+                std::fs::write(replies.join(format!("{id}.started")), "").unwrap();
+            }
+            drop(held);
+        })
+    }
+
+    fn gate_through_broker(world: &World, head: &str) -> Result<crate::land::Gated> {
+        use crate::land::Herd;
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        }
+        .gate(head, "main")
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_after_starting_it_reads_as_interrupted() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, true);
+
+        let gated = gate_through_broker(&world, &head).unwrap();
+
+        dying.join().unwrap();
+        assert!(
+            matches!(&gated, crate::land::Gated::Interrupted(why)
+                if why.contains("a broker that stopped") && why.contains("revive --name lead-h")),
+            "{gated:?}"
+        );
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_before_starting_it_is_asked_again() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, false);
+
+        let gated = gate_through_broker(&world, &head);
+
+        dying.join().unwrap();
+        let err = format!("{:#}", gated.unwrap_err());
+        assert!(
+            err.contains("broker stopped before answering gate"),
+            "{err}"
+        );
     }
 
     #[test]

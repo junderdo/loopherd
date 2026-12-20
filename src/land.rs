@@ -797,7 +797,8 @@ pub struct BrokerHerd<'a> {
 
 impl BrokerHerd<'_> {
     /// `op`'s answer from the lead's broker, or why it refused or failed
-    /// it; a busy, stopped or unreachable broker errs, to be asked again.
+    /// it; a busy or unreachable broker, or one that stopped before starting
+    /// it, errs, to be asked again.
     fn call(&self, op: &Op) -> Result<Result<(String, String, i32), Declined>> {
         match Client::for_lead(self.paths, self.lead).call(op) {
             Ok(answer) => Ok(Ok(answer)),
