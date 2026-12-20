@@ -1649,6 +1649,12 @@ pub fn herds(
                 )));
                 lines.extend(usages);
                 lines.extend(gh_account_line(paths, &herd));
+                let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+                lines.extend(
+                    gh_account::faults(paths, &local, &herd)
+                        .into_iter()
+                        .map(|fault| format!("  warning: {}; {}", fault.what, fault.fix)),
+                );
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -2216,8 +2222,8 @@ fn gh_account(
         .or_else(|| crate::init::recorded_account(paths, herd));
     let Some(account) = account else {
         bail!(
-            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
-             `gh auth token --user <login>` in a template's merged check"
+            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
+            gh_account::RECORD_ONE
         );
     };
     Ok(Some((GH_ACCOUNT.to_string(), account)))
@@ -3817,6 +3823,67 @@ args = ["--model", "opus"]
              \x20 loopherd add h grill <key>\n\
              \x20 loopherd add h issue\n\
              \x20 gh account: snuedev"
+        );
+    }
+
+    #[test]
+    fn herds_warns_of_a_prompt_writing_gh_account_on_a_herd_that_records_none() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    [template.grill]\nparams = [\"key\"]\nprompt = \"push as {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(
+            report,
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
+             \x20 loopherd add h grill <key>\n\
+             \x20 loopherd add h issue\n\
+             \x20 warning: template grill's prompt writes {gh_account}, but herd h records no gh \
+             account; name it with `gh auth token --user <login>` in a template's merged check"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_templates_whose_checks_run_gh_as_different_logins() {
+        let herd = format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.groom]\nparams = []\nprompt = \"go\"\n\
+             done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n\
+             [template.chat]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user snuedev) gh pr list\"\n"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  gh account: snuedev\n  warning: templates' checks run gh as different \
+                 logins: issue as snuedev, chat as snuedev, groom as bob, so herd h records \
+                 snuedev; run every template's done and merged as one login"
+            ),
+            "{report}"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_one_template_whose_checks_run_gh_as_two_logins() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                    merged = \"GH_TOKEN=$(gh auth token --user bob) gh pr view\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  warning: templates' checks run gh as different logins: issue as acme, \
+                 issue as bob, so herd h records acme; run every template's done and merged \
+                 as one login"
+            ),
+            "{report}"
         );
     }
 
