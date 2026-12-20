@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustls::crypto::CryptoProvider;
 use sha2::{Digest, Sha256};
 
-/// The ring provider as the default, but without rustls' post-quantum hybrid groups, which this pin doesn't need.
+/// The ring provider, which has no post-quantum hybrid groups; this pin doesn't need them.
 #[allow(deprecated)]
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())

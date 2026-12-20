@@ -12393,3 +12393,58 @@ fn a_rerun_moves_the_account_named_in_prompts_written_before_gh_account() {
     let merged = &herd_toml(&fixture)["template"]["issue"]["merged"];
     assert!(merged.as_str().unwrap().contains("--user bob)"), "{merged}");
 }
+
+/// `tests/fixtures/init/v0.2.11/` holds what v0.2.11's `init` wrote: that
+/// tag's own fixtures, with the grill prompt they leave out.
+fn write_v0_2_herd(fixture: &Fixture, golden: &str) {
+    fs::create_dir_all(fixture.herds()).unwrap();
+    fixture.write_herd_fixture(&format!("v0.2.11/{golden}"));
+}
+
+#[test]
+fn a_github_herd_v0_2_init_wrote_still_loads_and_feeds() {
+    for golden in [
+        "github-with-wayfinding.txt",
+        "github-without-wayfinding.txt",
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json("issues.json", ISSUES);
+        write_v0_2_herd(&fixture, golden);
+
+        assert_ok(&fixture.loopherd(&["herds"]));
+        let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+        assert_ok(&feed);
+        assert_eq!(
+            text(&feed.stdout),
+            "would add widgets-7 (template issue)\n\
+             would add widgets-8 (template issue)\n\
+             would add widgets-12 (template issue)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+            "{golden}"
+        );
+    }
+}
+
+#[test]
+fn a_local_herd_v0_2_init_wrote_still_loads_and_feeds() {
+    for golden in ["local-with-wayfinding.txt", "local-without-wayfinding.txt"] {
+        let fixture = Fixture::new(&["acme"]);
+        let env = fixture.push_local_issues(LOCAL_ISSUES);
+        write_v0_2_herd(&fixture, golden);
+
+        assert_ok(&fixture.loopherd(&["herds"]));
+        let feed = fixture.loopherd_with(&env, &["feed", "widgets", "--dry-run"]);
+        assert_ok(&feed);
+        assert_eq!(
+            text(&feed.stdout),
+            "source: skipped .scratch/auth/issues/09-audit-log.md: its Blocked by item \
+             \"the login form\" names no issue number\n\
+             would add widgets-auth-01 (template issue)\n\
+             would add widgets-auth-05 (template issue)\n\
+             would add widgets-auth-07 (template issue)\n\
+             skipped: no slot widgets-billing-01\n\
+             widgets: 0 would retire, 3 would add, 1 skipped, 0 errors\n",
+            "{golden}"
+        );
+    }
+}
