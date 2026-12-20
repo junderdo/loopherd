@@ -86,6 +86,11 @@ jobs:
           }
       - if: matrix.shard == 'rest'
         run: ./target/debug/loopherd.exe --version
+      - name: DIAGNOSTIC (temporary) why a build after init's tests is stale
+        if: matrix.shard == 'init'
+        env:
+          CARGO_LOG: cargo::core::compiler::fingerprint=info
+        run: cargo build --locked --bins 2>&1 | Select-String -Pattern 'stale|dirty|Compiling|Finished|changed'
       - name: Live smoke test against herdr's Windows build
         if: matrix.shard == 'rest'
         shell: pwsh
@@ -93,7 +98,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HERDR_SESSION: loopherd-ci
           LOOPHERD_LIVE: "1"
-          CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: |
           $zip = Join-Path $env:RUNNER_TEMP herdr-windows-x86_64.zip
           $dir = Join-Path $env:RUNNER_TEMP herdr
