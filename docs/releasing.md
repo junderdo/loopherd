@@ -14,13 +14,16 @@ supported with migrations.
 
 ## Cutting a release
 
-1. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
+1. Check that `README.md` and `docs/install.md`, `docs/setup.md` and
+   `docs/tour.md` cover the release's user-facing changes; fix any gap in
+   its own PR first.
+2. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
    it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
    and `herdr-plugin-windows/herdr-plugin.toml`. Write the release's notes
    in `docs/release-notes/v<version>.md`, starting from
    `docs/release-notes-template.md` and deleting its instruction comments and
    any section that doesn't apply. Merge it.
-2. Tag the merge commit and push the tag:
+3. Tag the merge commit and push the tag:
 
    ```bash
    git fetch origin
@@ -28,7 +31,7 @@ supported with migrations.
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
+4. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
    the gate (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
    scripts/install.sh`), builds `loopherd` for x86_64 and aarch64 Linux
    (static musl) and macOS, and publishes a GitHub Release with:
@@ -47,7 +50,7 @@ supported with migrations.
    `scripts/stamp-release` writes `SHA256SUMS` and stamps the installers,
    for `publish` and `install-test` alike.
 
-4. Before `publish`, `install-test` (D275) installs those exact files on
+5. Before `publish`, `install-test` (D275) installs those exact files on
    machines with nothing installed. Each job serves `dist/` over local HTTP
    and runs `scripts/install-test`, which runs the stamped installer with
    `LOOPHERD_RELEASE_BASE` pointing there: `install.sh` (`curl | sh`) in fresh
@@ -74,7 +77,7 @@ supported with migrations.
    installer and its offers need (`curl`, `jq`, `bash`, and `script` on
    alpine).
 
-5. Its last job, `site`, sends junderdo.dev a `loopherd-release`
+6. Its last job, `site`, sends junderdo.dev a `loopherd-release`
    repository_dispatch, and the site redeploys against the new release. It
    authenticates with the `SITE_DISPATCH_TOKEN` Actions secret. If it fails,
    the Release is already published and stays; fix the cause (usually an

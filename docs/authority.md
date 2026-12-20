@@ -10,15 +10,19 @@ runs the herd, such as a desktop
 This page covers what ships today: starting the server on the host, pairing
 another machine with it, listing and removing paired machines, the people
 they belong to, reading and steering the host's herds from the joined
-machine, and a phone page for the same from a phone on the LAN.
+machine, running members and a lead of its own there with `loopherd host`,
+publishing to a remote authority, and a phone page for steering from a
+phone on the LAN.
 
 Commands run on the host unless a step says otherwise. Every command here
 also answers `--help`.
 
 ## 1. Pick the host
 
-The host is the machine whose herdr runs the herd's members: the one with
-the repo, the credentials and the herd files. It must stay on and awake
+The host is the machine with the herd files, the repo, the credentials and
+the herd's main lead. Joined machines can run members and a lead of their
+own ([Read the host's herds](#8-read-the-hosts-herds-from-the-joined-machine)),
+but every herd file change, and the herd's state, stay on the host. It must stay on and awake
 while other machines use it (see [Keep the host up](#keep-the-host-up)).
 
 A machine either hosts an authority or joins one, never both.

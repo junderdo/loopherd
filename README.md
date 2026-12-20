@@ -32,6 +32,11 @@ for yourself. The herds run themselves in between.
 - **Revival and handoff**: a ledger of each member's task and Claude
   session, so a reboot or closed tab loses nothing, and a member near its
   context limit hands off to a fresh session.
+- **Across machines**: a herd can span machines through an
+  [authority](docs/authority.md). The herd's host serves it, a laptop
+  pairs with `loopherd authority pair` and `join --pin`, then runs members
+  and its own lead from the herd's one queue, and a phone page steers it
+  on the LAN.
 - **One view** of every member across repos, sorted by what needs you,
   with each member's PR, gates, subagents, and why it's blocked.
 
@@ -183,6 +188,8 @@ by hand.
   `setup`, uninstalling, the herdr plugin.
 - [docs/setup.md](docs/setup.md): setting up a repo, the lead's sandbox,
   hand-written herd files.
+- [docs/authority.md](docs/authority.md): a herd across machines, pairing
+  and joining its authority, people and roles, the phone page.
 - [docs/tour.md](docs/tour.md): every command, grouped by what it's for.
   `loopherd --help` and `loopherd <command> --help` give every flag.
 - `loopherd --skill`: the guide the shepherd and leads follow.
