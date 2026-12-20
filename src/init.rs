@@ -1829,24 +1829,59 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 /// The gh account the herd's checks run as, from the first `--user <login>`
 /// in a template's `done` or `merged`, `[template.issue]`'s first (D308).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
-    let templates = herd.get("template")?.as_table()?;
-    let issue_first = (templates.get("issue").into_iter()).chain(
-        templates
-            .iter()
-            .filter(|(name, _)| *name != "issue")
-            .map(|(_, t)| t),
-    );
-    issue_first
-        .flat_map(|template| ["done", "merged"].map(|key| template.get(key)))
-        .filter_map(|check| check?.as_str())
-        .find_map(|check| {
-            let (_, after) = check.split_once("gh auth token --user ")?;
-            let login = after
-                .split(|c: char| c == ')' || c.is_whitespace())
-                .next()?;
-            is_github_name(login).then(|| login.to_string())
+    checks_issue_first(paths, herd)
+        .into_iter()
+        .find_map(|(_, check)| {
+            let (_, after) = check.split_once(TOKEN_FOR)?;
+            login_starting(after).map(str::to_string)
         })
+}
+
+/// Each template and every login its `done` and `merged` run gh as, once
+/// per template, in [`recorded_account`]'s order.
+pub(crate) fn check_logins(paths: &Paths, herd: &str) -> Vec<(String, String)> {
+    let mut logins: Vec<(String, String)> = vec![];
+    for (template, check) in checks_issue_first(paths, herd) {
+        for login in check.split(TOKEN_FOR).skip(1).filter_map(login_starting) {
+            let pair = (template.clone(), login.to_string());
+            if !logins.contains(&pair) {
+                logins.push(pair);
+            }
+        }
+    }
+    logins
+}
+
+const TOKEN_FOR: &str = "gh auth token --user ";
+
+/// Each template's `done` then `merged`, with its name, `[template.issue]`
+/// first and the rest by name; none when the herd file doesn't parse.
+fn checks_issue_first(paths: &Paths, herd: &str) -> Vec<(String, String)> {
+    let Some(herd) =
+        (paths.definitions.read(herd).ok()).and_then(|text| text.parse::<toml::Table>().ok())
+    else {
+        return vec![];
+    };
+    let Some(templates) = herd.get("template").and_then(|t| t.as_table()) else {
+        return vec![];
+    };
+    let issue_first = (templates.get_key_value("issue").into_iter())
+        .chain(templates.iter().filter(|(name, _)| *name != "issue"));
+    issue_first
+        .flat_map(|(name, template)| {
+            ["done", "merged"]
+                .into_iter()
+                .filter_map(|key| Some((name.clone(), template.get(key)?.as_str()?.to_string())))
+        })
+        .collect()
+}
+
+/// The GitHub login `after` starts with, ending at `)` or whitespace.
+fn login_starting(after: &str) -> Option<&str> {
+    let login = after
+        .split(|c: char| c == ')' || c.is_whitespace())
+        .next()?;
+    is_github_name(login).then_some(login)
 }
 
 struct Rendered {
