@@ -409,6 +409,21 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   host runs.
 - **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
   runs.
+- **Merging.** Its `gate` and `land` run here, and `land` merges as this
+  machine's account for the herd: `[gh_accounts] <herd>`, else the herd's
+  recorded one, with that account's `gh auth token`. Without it, `land`
+  reports `<login> isn't logged in to gh on <host>` and merges nothing. Its
+  prompt's `{gh_account}` fills the same way ([D387](decisions/D387.md)).
+- **Checks.** A template's `done` and `merged` may write `{gh_account}`,
+  filled on the machine that runs the check: this machine's account here,
+  the recorded one on the herd's host.
+- **`after_merge` and `install`** run here, for this machine's own members.
+  The herd's host's feed leaves a member to its host's lead: `left <name>:
+  <lead> reaps it on <host>`.
+- **Credentials guard.** `lead` refuses a herd whose `[lead]` has
+  `merge_guard = "credentials"` and `merge` off: `a lead on <host> can't
+  merge for a credentials-guarded herd (D114); its token stays on <herd
+  host>`.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),
