@@ -86,9 +86,10 @@ shepherd`.
    oldest first within a member; then a lead's `failing` and `recovered`,
    then its `running low` (either form) and `out of work`, then its
    `interrupted` and `merged`, by member in name order, then its
-   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's own `out of
-   work` lines for unled herds, and a `drained` line, print only on a poll
-   nothing else woke, alone but for a due `shepherd handoff`. The first
+   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's whole round
+   for unled herds (`merged`, `claimable`, `failing`, `interrupted`, `out of
+   work` and the rest), and a `drained` line, print only on a poll nothing
+   else woke, alone but for a due `shepherd handoff`. The first
    watch after an install, or over members a herd-scoped watch skipped,
    prints every unread stop change since; judge each against `reports
    --all`. A line ending `(keeper: <name>)` is another person's herd
@@ -133,7 +134,9 @@ shepherd`.
 
    For an unled herd, your watch runs its lead's round every 60s (D275),
    taking over what a retired lead of the herd already printed so it isn't
-   said twice, and you act
+   said twice. A herd whose `loopherd lead` is still starting on your machine, whose lead's
+   role is from another loopherd version, or whose retired lead's watch is
+   still armed counts as led and gets no round (D396). You act
    on it as a lead would: after-merge steps then feed on `merged`, feed on
    `claimable`, triage or tell the human on `running low`, fix the cause or
    tell the human on `failing`, feed again on `interrupted`.

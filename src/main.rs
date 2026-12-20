@@ -5105,6 +5105,14 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
+    // Held past the lead's ledger record, so the shepherd's watch counts the herd led meanwhile.
+    let _starting = match args.dry_run {
+        true => None,
+        false => Some(
+            (authority.watch_locks().hold_lead_start(&req.herd))
+                .with_context(|| format!("another loopherd lead {} may be starting", req.herd))?,
+        ),
+    };
     let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
