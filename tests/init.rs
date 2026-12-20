@@ -105,11 +105,13 @@ fn copy_tree(from: &Path, to: &Path) {
         for entry in fs::read_dir(from.join(&dir)).unwrap() {
             let entry = entry.unwrap();
             let relative = dir.join(entry.file_name());
-            if junction::exists(entry.path()).unwrap() {
+            let kind = entry.file_type().unwrap();
+            // A junction reads as a symlink.
+            if kind.is_symlink() {
                 let target = dunce::canonicalize(entry.path()).unwrap();
                 let inside = target.strip_prefix(&from_real).unwrap();
                 junction::create(to.join(inside), to.join(&relative)).unwrap();
-            } else if entry.file_type().unwrap().is_dir() {
+            } else if kind.is_dir() {
                 dirs.push(relative);
             } else {
                 fs::copy(entry.path(), to.join(&relative)).unwrap();
