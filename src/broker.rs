@@ -1262,7 +1262,7 @@ impl Ctx<'_> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
     Done {
@@ -1319,7 +1319,7 @@ pub fn leash() -> Option<u32> {
 /// Requests bigger than this are refused unread.
 const MAX_REQUEST: u64 = 1 << 20;
 /// A reply nobody read by now belongs to a client that gave up.
-const REPLY_KEPT: Duration = Duration::from_secs(600);
+pub const REPLY_KEPT: Duration = Duration::from_secs(600);
 
 /// Runs `op` through the lead's broker when `client` is set, else in
 /// `ctx`, returning its exit code.
@@ -1601,7 +1601,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     let requests = Arc::new(requests);
                     // A request a relaunch let through is left for the relaunch's broker.
                     let retired = || unleashed || retirement(ledger, lead).unwrap_or(true);
-                    for name in requests.names() {
+                    for name in requests.names().unwrap_or_default() {
                         if !in_flight.contains_key(&name) {
                             broker.job(&requests, &name, &replies, &retired);
                         }
@@ -1638,14 +1638,15 @@ pub fn serve<A: Authority + Clone + Send>(
                 record.failed(failed);
             }
             // Reopened each round: the lead can replace any folder on the way.
-            let mut listed = vec![];
-            if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"]) {
+            let mut listed = None;
+            if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"])
+                && let Ok(names) = requests.names()
+            {
                 let requests = Arc::new(requests);
                 // Read per request, after listing: a retire or relaunch just before it was written decides it.
                 // A failed reread keeps the round's read rather than undo a retirement it saw.
                 let retired = || unleashed || retirement(ledger, lead).unwrap_or(stopping);
-                listed = requests.names();
-                for name in &listed {
+                for name in listed.insert(names).iter() {
                     if in_flight.contains_key(name) {
                         continue;
                     }
@@ -1667,7 +1668,10 @@ pub fn serve<A: Authority + Clone + Send>(
             if read.is_ok() {
                 notes.sweep(round, &in_flight);
             }
-            prune(&replies, &in_flight, &listed);
+            // Unlisted, an answered request's old reply looks unneeded, and pruning it would run the request again.
+            if let Some(listed) = &listed {
+                prune(&replies, &in_flight, listed);
+            }
             std::thread::sleep(poll);
         }
     })
@@ -2340,13 +2344,13 @@ impl Dir {
     }
 
     /// Entries ready to answer, oldest name first; dotfiles are still being written.
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = windows_dir::list(&self.0)
+    fn names(&self) -> std::io::Result<Vec<String>> {
+        let mut names: Vec<String> = windows_dir::list(&self.0)?
             .into_iter()
             .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
-        names
+        Ok(names)
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op,
@@ -2420,9 +2424,9 @@ mod windows_dir {
         NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_DELETE_PENDING, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING,
-        UNICODE_STRING,
+        ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2504,7 +2508,7 @@ mod windows_dir {
     }
 
     /// The names in `dir`, from the start; a name that isn't UTF-8 is left out.
-    pub fn list(dir: &File) -> Vec<String> {
+    pub fn list(dir: &File) -> io::Result<Vec<String>> {
         let mut names = vec![];
         // u64s, so each entry lands aligned as FILE_FULL_DIR_INFO needs.
         let mut buf = vec![0u64; 8192];
@@ -2520,7 +2524,11 @@ mod windows_dir {
                 )
             };
             if ok == 0 {
-                return names;
+                let e = io::Error::last_os_error();
+                let ended = [ERROR_NO_MORE_FILES, ERROR_FILE_NOT_FOUND]
+                    .map(|code| Some(code as i32))
+                    .contains(&e.raw_os_error());
+                return if ended { Ok(names) } else { Err(e) };
             }
             class = FileFullDirectoryInfo;
             let mut offset = 0usize;
@@ -2679,26 +2687,37 @@ impl Dir {
     }
 
     /// Entries ready to answer, oldest name first; dotfiles are still being written.
-    fn names(&self) -> Vec<String> {
+    fn names(&self) -> std::io::Result<Vec<String>> {
         let mut names = vec![];
         // SAFETY: fdopendir takes ownership of the dup, which closedir closes;
         // each entry is read before the next readdir.
         unsafe {
             let fd = libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
             if fd < 0 {
-                return names;
+                return Err(std::io::Error::last_os_error());
             }
             let dir = libc::fdopendir(fd);
             if dir.is_null() {
+                let e = std::io::Error::last_os_error();
                 libc::close(fd);
-                return names;
+                return Err(e);
             }
             // The dup shares the descriptor's offset, which an earlier listing moved.
             libc::rewinddir(dir);
             loop {
+                // readdir returns NULL both at the end and on an error, which only errno tells apart.
+                *errno() = 0;
                 let entry = libc::readdir(dir);
                 if entry.is_null() {
-                    break;
+                    let e = std::io::Error::last_os_error();
+                    libc::closedir(dir);
+                    return match e.raw_os_error() {
+                        Some(0) => {
+                            names.sort();
+                            Ok(names)
+                        }
+                        _ => Err(e),
+                    };
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 if let Ok(name) = name.to_str()
@@ -2707,10 +2726,7 @@ impl Dir {
                     names.push(name.to_string());
                 }
             }
-            libc::closedir(dir);
         }
-        names.sort();
-        names
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op.
@@ -2772,6 +2788,18 @@ impl Dir {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__error() }
 }
 
 const MALFORMED: &str = "malformed request";
@@ -4094,17 +4122,32 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
             .map(|id| format!("{id}.json"))
             // A listed request keeps its mark, so a dead broker's request is never run again.
             .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|age| age > REPLY_KEPT);
+        let old = past_kept(entry.metadata());
         let answers_listed = listed.iter().any(|name| entry.file_name() == name.as_str());
         if old && !running && !answers_listed {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+fn past_kept(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    meta.and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .is_some_and(|age| age > REPLY_KEPT)
+}
+
+/// The requests `lead`'s broker answered over [`REPLY_KEPT`] ago that are still
+/// there, as one stays whose removal keeps failing, oldest first.
+pub fn stuck_requests(paths: &Paths, lead: &str) -> Vec<PathBuf> {
+    let replies = replies_dir(paths, lead);
+    let mut stuck: Vec<_> = files(&requests_dir(paths, lead), ".json")
+        .into_iter()
+        .filter(|(id, _)| past_kept(std::fs::metadata(replies.join(format!("{id}.json")))))
+        .map(|(_, path)| path)
+        .collect();
+    stuck.sort();
+    stuck
 }
 
 /// The notes of requests lanes left queued on a failed ledger read, and the
@@ -7953,6 +7996,105 @@ mod tests {
     }
 
     #[test]
+    fn a_request_whose_removal_stays_pending_through_a_retire_and_a_restart_runs_once() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        std::fs::create_dir_all(&requests).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o555);
+        let first = world.serve(telling_herdr());
+        let answer = answer_to(&world, "0-001");
+        world.retire("lead-h");
+        let (served, ran_first) = first.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(requests.join("0-001.json").exists());
+        let reply = std::fs::File::options()
+            .write(true)
+            .open(replies.join("0-001.json"))
+            .unwrap();
+        reply
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        world
+            .ledger()
+            .update("lead-h", &mut |r| {
+                r.retired = false;
+                Ok(())
+            })
+            .unwrap();
+
+        let second = world.serve(telling_herdr());
+        std::thread::sleep(POLL * 20);
+        let kept = reply_to(&world, "0-001");
+        mode(0o755);
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(matches!(&answer, Reply::Done { code: 0, .. }), "{answer:?}");
+        assert_eq!(kept, Some(answer));
+        world.retire("lead-h");
+        let (served, ran_second) = second.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert_eq!(ran_first.prompts().len() + ran_second.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_round_that_cant_list_requests_keeps_the_old_reply_of_one_still_waiting() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        let unlistable = requests.with_extension("unlistable");
+        std::fs::create_dir_all(&unlistable).unwrap();
+        std::os::unix::fs::symlink(&unlistable, &requests).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        std::fs::create_dir_all(&replies).unwrap();
+        let answered = Reply::Done {
+            out: "told\n".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "0-001", &answered);
+        let reply = std::fs::File::options()
+            .write(true)
+            .open(replies.join("0-001.json"))
+            .unwrap();
+        reply
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        let serving = world.serve(telling_herdr());
+
+        std::thread::sleep(POLL * 20);
+        let kept = reply_to(&world, "0-001");
+        std::fs::remove_file(&requests).unwrap();
+        let _ = std::fs::remove_dir(&requests);
+        std::fs::rename(&unlistable, &requests).unwrap();
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert_eq!(kept, Some(answered));
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn a_request_a_dead_broker_marked_started_is_answered_failed_and_not_run_again() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
@@ -9581,8 +9723,8 @@ mod tests {
         }
         let opened = Dir::open(dir.path(), &[]).unwrap();
 
-        let first = opened.names();
-        let second = opened.names();
+        let first = opened.names().unwrap();
+        let second = opened.names().unwrap();
 
         assert_eq!(first, ["a.json", "b.json"]);
         assert_eq!(second, first);
@@ -12321,10 +12463,10 @@ mod windows_tests {
         assert_eq!(refusal("junction.json"), "not a request: not a plain file");
         assert!(matches!(requests.read_request("plain.json"), Ok(Some(_))));
         assert_eq!(
-            requests.names(),
+            requests.names().unwrap(),
             ["folder.json", "hard.json", "junction.json", "plain.json"]
         );
-        for name in requests.names() {
+        for name in requests.names().unwrap() {
             requests.remove(&name);
             assert!(!requests.has(&name), "{name}");
         }
@@ -12387,7 +12529,10 @@ mod windows_tests {
         let entry = opened_to_remove(&requests, "0-001.json");
         windows_dir::mark_deleted(&entry).unwrap();
 
-        let (listed, pending) = (requests.names(), requests.read_request("0-001.json"));
+        let (listed, pending) = (
+            requests.names().unwrap(),
+            requests.read_request("0-001.json"),
+        );
         drop(entry);
 
         assert_eq!(listed, ["0-001.json"]);

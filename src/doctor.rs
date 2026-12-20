@@ -1990,7 +1990,12 @@ fn state_checks(
         leads
             .iter()
             .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
-            .filter_map(|lead| broker_check(&setup.paths, &lead.name, binary)),
+            .flat_map(|lead| {
+                let broker = broker_check(&setup.paths, &lead.name, binary);
+                broker
+                    .into_iter()
+                    .chain(stuck_check(&setup.paths, &lead.name))
+            }),
     );
     if let Some(listed) = listed {
         let unretired: Vec<_> = members.iter().filter(|r| !r.retired).collect();
@@ -2189,6 +2194,33 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         &name,
         format!("{lead}'s broker runs {runs}, so its lead's commands may fail"),
         format!("the shepherd runs loopherd broker-restart {lead}"),
+    ))
+}
+
+/// Warns of requests `lead`'s broker answered but keeps failing to remove.
+fn stuck_check(paths: &Paths, lead: &str) -> Option<Check> {
+    let stuck = crate::broker::stuck_requests(paths, lead);
+    let shown = stuck
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (count, it, its, they) = match stuck.len() {
+        0 => return None,
+        1 => ("1 request".to_string(), "it", "the reply", "it is"),
+        n => (format!("{n} requests"), "them", "their replies", "they are"),
+    };
+    let kept = humantime::format_duration(crate::broker::REPLY_KEPT);
+    Some(warning(
+        &format!("broker {lead}"),
+        format!(
+            "{lead}'s broker answered {count} over {kept} ago but can't remove {it}, so it keeps \
+             {its} and tries again each round: {shown}"
+        ),
+        format!(
+            "close what holds {it} open, such as a virus scanner, or delete {it} by hand, as \
+             {they} answered already"
+        ),
     ))
 }
 
@@ -6032,6 +6064,37 @@ mod tests {
                  never began, so it may serve an older PATH or loopherd than its lead's; fix: \
                  the shepherd runs loopherd broker-restart lead-h"
             ]
+        );
+    }
+
+    #[test]
+    fn a_request_its_broker_answered_long_ago_but_cant_remove_is_warned_about() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        let requests = crate::broker::requests_dir(m.paths(), "lead-h");
+        let replies = crate::broker::dir(m.paths()).join("lead-h/replies");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        for (id, answered_ago) in [("0-001", 20 * 60), ("0-002", 60)] {
+            std::fs::write(requests.join(format!("{id}.json")), "{}").unwrap();
+            let reply = std::fs::File::create(replies.join(format!("{id}.json"))).unwrap();
+            reply
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(answered_ago))
+                .unwrap();
+        }
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(
+            brokers,
+            [format!(
+                "warning broker lead-h: lead-h's broker answered 1 request over 10m ago but \
+                 can't remove it, so it keeps the reply and tries again each round: {}; fix: \
+                 close what holds it open, such as a virus scanner, or delete it by hand, as \
+                 it is answered already",
+                requests.join("0-001.json").display()
+            )]
         );
     }
 
