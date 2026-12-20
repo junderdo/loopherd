@@ -7894,9 +7894,9 @@ mod tests {
         )));
     }
 
-    /// A machine with herd `h` and a gone trusted clone, whose `.claude.json`
-    /// `hide` makes unreadable, and doctor's problems then.
-    fn problems_with_claude_json(hide: impl Fn(&Machine, &Path)) -> (Vec<String>, PathBuf) {
+    /// A machine with herd `h` and a gone trusted clone, so both trust
+    /// checks read `.claude.json`.
+    fn machine_with_a_gone_trusted_clone() -> Machine {
         let m = machine(&ALL);
         m.herd("h");
         std::fs::create_dir_all(m.state()).unwrap();
@@ -7906,9 +7906,7 @@ mod tests {
             json!([gone.to_str().unwrap()]).to_string(),
         )
         .unwrap();
-        let file = m.paths().claude_json.clone();
-        hide(&m, &file);
-        (problems(&m, &herdr()), file)
+        m
     }
 
     fn assert_trust_checks_hidden(problems: &[String], file: &Path) {
@@ -7935,33 +7933,40 @@ mod tests {
             eprintln!("skipped: root reads a mode 000 file");
             return;
         }
-        let (problems, file) = problems_with_claude_json(|_, file| {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        });
-        assert_trust_checks_hidden(&problems, &file);
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    /// Gives `dir` back its search bit when dropped, so its tempdir can be removed.
+    struct Searchable(PathBuf);
+
+    impl Drop for Searchable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     #[test]
     fn a_claude_json_this_process_cant_even_stat_warns_that_the_trust_checks_didnt_run() {
         use std::os::unix::fs::PermissionsExt;
-        if running_as_root() {
-            eprintln!("skipped: root searches a mode 600 dir");
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        let dir = m.dir.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&file, dir.join(".claude.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".claude.json"), &file).unwrap();
+        let _searchable = Searchable(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if file.try_exists().is_ok() {
+            eprintln!("skipped: this process stats past a dir without its search bit");
             return;
         }
-        let locked = std::cell::RefCell::new(None);
-        let (problems, file) = problems_with_claude_json(|m, file| {
-            let dir = m.dir.path().join("locked");
-            std::fs::create_dir(&dir).unwrap();
-            std::fs::rename(file, dir.join(".claude.json")).unwrap();
-            std::os::unix::fs::symlink(dir.join(".claude.json"), file).unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
-            *locked.borrow_mut() = Some(dir);
-        });
-        if let Some(dir) = locked.take() {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        assert!(!file.exists(), "stat should be denied");
-        assert_trust_checks_hidden(&problems, &file);
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
     }
 
     #[test]
