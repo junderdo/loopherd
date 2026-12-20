@@ -63,9 +63,6 @@ jobs:
       matrix:
         # init's tests take as long as all the others together, so it runs alone.
         shard: [init, rest]
-    defaults:
-      run:
-        shell: bash
     steps:
       # Tests compare bytes against the checked-in files, so keep LF on Windows too.
       - run: git config --global core.autocrlf false
@@ -81,18 +78,14 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          if [ "$SHARD" = init ]; then
+          if ($env:SHARD -eq 'init') {
             cargo test --locked --no-fail-fast --test init
-          else
-            args=(--bins)
-            for file in tests/*.rs; do
-              name=$(basename "$file" .rs)
-              [ "$name" = init ] || args+=(--test "$name")
-            done
-            cargo test --locked --no-fail-fast "${args[@]}"
-          fi
+          } else {
+            $tests = Get-ChildItem tests -Filter *.rs | Where-Object BaseName -ne init | ForEach-Object { '--test'; $_.BaseName }
+            cargo test --locked --no-fail-fast --bins @tests
+          }
       - if: matrix.shard == 'rest'
-        run: target/debug/loopherd.exe --version
+        run: ./target/debug/loopherd.exe --version
       - name: Live smoke test against herdr's Windows build
         if: matrix.shard == 'rest'
         shell: pwsh
