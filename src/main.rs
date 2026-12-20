@@ -1434,6 +1434,16 @@ fn joined_url() -> Option<JoinedUrl> {
 /// one that runs as it does anywhere, or as its members' host does: the
 /// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    // This machine's shepherd restarts its own lead, whose pane only it can reach (D389).
+    if let Command::Restart {
+        name: Some(name),
+        own: false,
+        ..
+    } = command
+        && hosts_lead(url, name)
+    {
+        return None;
+    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -1537,6 +1547,8 @@ fn hosts_members(command: &Command) -> Option<joined::Members> {
             Some(joined::Members::Every)
         }
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
+        // Only a lead this machine hosts gets here; every other restart is the herd's host's.
+        Command::Restart { .. } => Some(joined::Members::Own),
         _ if is_hook(command) => Some(joined::Members::Own),
         _ => None,
     }
@@ -1577,6 +1589,16 @@ fn host_only(command: &Command) -> Option<&'static str> {
         },
         _ => return None,
     })
+}
+
+/// Whether `name` is an unretired lead this machine hosts, joined to the authority at `url`.
+fn hosts_lead(url: &str, name: &str) -> bool {
+    let Ok(authority) = joined::hosting_from_env(url, joined::Members::Own) else {
+        return false;
+    };
+    let ledger = authority.ledger();
+    let record = ledger.entries().ok().and_then(|mut e| e.remove(name));
+    record.is_some_and(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(ledger.host()).is_none())
 }
 
 /// Whether this runs in the lead this machine hosts, joined to the authority at `url`.

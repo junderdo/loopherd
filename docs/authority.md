@@ -418,7 +418,8 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   running here over the herd: it asks `<lead> no start after handoff` of
   this machine's leads, and ends other machines' leads' handoffs `(on
   <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
-  a herd with a lead here.
+  a herd with a lead here. `loopherd restart <lead>` runs here for a lead
+  this machine hosts; every other `restart` stays the herd's host's.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),
