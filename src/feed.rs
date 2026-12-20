@@ -816,14 +816,25 @@ fn reap(
     };
     let here = ledger.host().map(str::to_string);
     let mut away = None;
-    let members = ledger.entries().context("ledger")?.into_values();
-    let workers = members.filter(|e| !e.retired && !e.is_lead());
-    for member in workers.filter(|e| e.herd.as_deref() == Some(&req.herd)) {
+    let members: Vec<AgentRecord> = ledger.entries().context("ledger")?.into_values().collect();
+    let in_herd = |e: &&AgentRecord| !e.retired && e.herd.as_deref() == Some(&req.herd);
+    // A host with its own lead of the herd reaps its members there, after_merge included.
+    let leads_elsewhere: BTreeMap<&str, &str> = (members.iter().filter(in_herd))
+        .filter(|e| e.is_lead())
+        .filter_map(|e| Some((e.hosted_elsewhere(here.as_deref())?, e.name.as_str())))
+        .collect();
+    for member in members.iter().filter(in_herd).filter(|e| !e.is_lead()) {
         let name = &member.name;
         let host = member.hosted_elsewhere(here.as_deref()).map(str::to_string);
         let reach = match (&host, req.elsewhere) {
             (None, _) => None,
-            (Some(host), Some(_)) => Some(host.as_str()),
+            (Some(host), Some(_)) => match leads_elsewhere.get(host.as_str()) {
+                Some(lead) => {
+                    lines.push(format!("left {name}: {lead} reaps it on {host}"));
+                    continue;
+                }
+                None => Some(host.as_str()),
+            },
             // Each host reaps its own members; a joined machine reaches no other host.
             (Some(_), None) if ledger.joined() => continue,
             (Some(host), None) => {
@@ -4801,6 +4812,32 @@ mod tests {
         assert!(!ledger.0["zpr-1"].retired);
         assert_eq!(ledger.0["zpr-1"].after_merge, Some(AfterMerge::Noted));
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_feed_reaching_its_host_leaves_a_remote_member_to_its_own_hosts_lead() {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut lead = on_laptop("lead-prs-laptop");
+        lead.role = Some(crate::ledger::Role::Lead);
+        let mut ledger = ledger(&[lead, on_laptop("zpr-1")]);
+        setup.tasks("");
+        setup.touch("merged-1");
+        setup.touch("done-1");
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
+
+        let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "left zpr-1: lead-prs-laptop reaps it on laptop",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert!(setup.read("log").is_none());
+        assert!(hosts.requests().is_empty());
+        assert_eq!(ledger.0["zpr-1"].after_merge, None);
     }
 
     #[test]
