@@ -11463,6 +11463,40 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_s_add_and_gate_still_work_while_another_herd_also_claims_the_default() {
+        let (world, repo) = gating_world(&["true"]);
+        let herd = |lead: &str| {
+            format!(
+                "repo = {repo:?}\ndefault = true\n\
+                 [template.pr]\nparams = [\"n\"]\nname = \"pr-{{n}}\"\nprompt = \"go\"\n{lead}"
+            )
+        };
+        let lead = "[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\ngate = [\"true\"]\n";
+        std::fs::write(world.paths.herds_dir().join("h.toml"), herd(lead)).unwrap();
+        std::fs::write(world.paths.herds_dir().join("g.toml"), herd("")).unwrap();
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[("w1", "main")]));
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: true,
+            ready_timeout_secs: 60,
+            no_focus: false,
+            host: None,
+        };
+
+        let (added, _, add_code) = world.client().call(&add).unwrap();
+        let (gated, _, gate_code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(add_code, 0, "{added}");
+        assert_eq!((gate_code, gated.ends_with(": pass")), (0, true), "{gated}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
     fn a_head_that_conflicts_with_the_base_fails_its_gate_unrun() {
         let (world, repo) = gating_world(&["touch ran"]);
         let pr = push_file(&world, "feat/x", "same");

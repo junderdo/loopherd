@@ -1607,8 +1607,8 @@ impl Unled<'_> {
         let mut events = vec![];
         let mut attended = vec![];
         for herd in unwatched_led {
-            let checks = match lead_checks(self.paths, &herd) {
-                Ok((checks, _)) => checks,
+            let checks = match herd::member_checks(self.paths, &herd) {
+                Ok(checks) => checks,
                 Err(e) => {
                     if self.failing.insert(herd.clone()) {
                         warn(&format!("warning: {herd}: {e:#}"));

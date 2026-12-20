@@ -709,7 +709,7 @@ pub fn upgrade(
     for herd in &herds {
         // A name that can't be a herd's fails the run rather than being skipped.
         paths.definitions.location(herd)?;
-        if let Err(invalid) = super::checked(herd, paths) {
+        if let Err(invalid) = super::checked_alone(herd, paths) {
             if herd_named {
                 bail!("{herd}: {invalid}");
             }
@@ -731,7 +731,7 @@ pub fn pending(
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
     for herd in paths.definitions.names()? {
-        if super::checked(&herd, paths).is_err() {
+        if super::checked_alone(&herd, paths).is_err() {
             continue;
         }
         let ids = offered(paths, &herd, &defaults, local_tracker)?;
@@ -1802,6 +1802,30 @@ merge = false # the human merges
             "{printed}"
         );
         assert!(text(&paths).contains("follow_ups_ready = false"));
+    }
+
+    #[test]
+    fn a_herd_another_herd_on_its_repo_also_makes_the_default_is_still_upgraded() {
+        let (_dir, paths) = herds(&format!("default = true\n{LED}"));
+        let other = "default = true\nrepo = \"/src/repo\"\n";
+        fs::write(paths.herds_dir().join("b.toml"), other).unwrap();
+
+        let named = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(!named.contains("default:"), "{named}");
+        assert!(text(&paths).contains("follow_ups_ready = false"), "{named}");
+        let running_leads = BTreeSet::new();
+        let mut every = vec![];
+        let listing = Upgrade {
+            running_leads: &running_leads,
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: None,
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        upgrade(&paths, None, listing, &mut every).unwrap();
+        let every = String::from_utf8(every).unwrap();
+        assert!(!every.contains("skipped"), "{every}");
     }
 
     #[test]
