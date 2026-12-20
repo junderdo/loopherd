@@ -1,7 +1,7 @@
 //! The server's self-signed certificate and key, owner-only under the config dir's `authority/`. Clients pin the certificate's fingerprint, so its names don't matter.
 
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -10,10 +10,12 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use super::tls::{fingerprint_of, provider};
+use crate::lock::{self, Lock};
 use crate::platform::{self, Create};
 
 const CERT: &str = "cert.pem";
 const KEY: &str = "key.pem";
+const LOCK: &str = "identity.lock";
 
 pub struct Identity {
     cert: CertificateDer<'static>,
@@ -29,15 +31,12 @@ impl Identity {
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         platform::create_private_dir_all(dir)
             .with_context(|| format!("create {}", dir.display()))?;
+        let _lock = lock(dir)?;
         match (dir.join(CERT).exists(), dir.join(KEY).exists()) {
             (true, true) => {}
             (false, false) => make(dir)?,
-            (has_cert, _) => bail!(
-                "{} holds {} but not {}; restore it, or remove both for a new certificate, which every paired device must pin again",
-                dir.display(),
-                if has_cert { CERT } else { KEY },
-                if has_cert { KEY } else { CERT },
-            ),
+            (true, false) => bail!(lone(dir, CERT, KEY)),
+            (false, true) => bail!(lone(dir, KEY, CERT)),
         }
         let cert = CertificateDer::from_pem_file(dir.join(CERT)).context("read the certificate")?;
         let key = PrivateKeyDer::from_pem_file(dir.join(KEY)).context("read the key")?;
@@ -57,11 +56,37 @@ impl Identity {
     }
 }
 
+/// Two first starts at once, `serve` and `authority pair`, would each rename half a pair into place without it.
+fn lock(dir: &Path) -> Result<Lock> {
+    let path = dir.join(LOCK);
+    let file = lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+}
+
+fn lone(dir: &Path, kept: &str, lost: &str) -> String {
+    let failed_start = dir.join(lost).with_extension("pem.tmp").exists();
+    let remedy = match failed_start {
+        true => format!(
+            "{lost}.tmp beside it marks a failed first start; remove {kept} and the .pem.tmp files for a new certificate"
+        ),
+        false => "restore it, or remove both for a new certificate".to_string(),
+    };
+    format!(
+        "{} holds {kept} but not {lost}; {remedy}, which every paired device must pin again",
+        dir.display()
+    )
+}
+
+/// Both halves are down before either is renamed, so only a crash between the renames leaves a lone file.
 fn make(dir: &Path) -> Result<()> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_string()])?;
-    write_owner_only(&dir.join(KEY), signing_key.serialize_pem().as_bytes())?;
-    write_owner_only(&dir.join(CERT), cert.pem().as_bytes())?;
+    let key = write_temp(&dir.join(KEY), signing_key.serialize_pem().as_bytes())?;
+    let cert = write_temp(&dir.join(CERT), cert.pem().as_bytes())?;
+    for (temp, name) in [(key, KEY), (cert, CERT)] {
+        let path = dir.join(name);
+        std::fs::rename(&temp, &path).with_context(|| format!("create {}", path.display()))?;
+    }
     sync_dir(dir)
 }
 
@@ -77,8 +102,8 @@ fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Written under a temporary name and renamed, so a crash never leaves a partial file under `path`.
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes `path`'s owner-only temporary twin, synced, and returns its path.
+fn write_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
     let temp = path.with_extension("pem.tmp");
     let mut options = OpenOptions::new();
@@ -88,6 +113,5 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
     platform::set_mode(&temp, 0o600)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path).with_context(|| format!("create {}", path.display()))
+    Ok(temp)
 }

@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
 
 use crate::herd_log::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot};
 use crate::platform::{self, Create};
@@ -92,6 +94,14 @@ impl JournaledLog {
         }
         *log.journals.lock().unwrap() = journals;
         Ok(log)
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_file(&self) -> &File {
+        self._lock
+            .file
+            .as_ref()
+            .expect("a served dir holds its lock file")
     }
 
     /// Replays `path`'s lines. A last line cut short by a crash is dropped, or terminated when it is whole.
@@ -294,7 +304,7 @@ fn herd_of(path: &Path) -> Result<Option<String>> {
         );
     };
     if extension == Some(LITERAL) {
-        return Ok(Some(stem.to_string()));
+        return Ok(Some(literal_herd(stem)));
     }
     match super::http::percent_decode(stem) {
         Some(herd) if file_stem(&herd) == stem => Ok(Some(herd)),
@@ -395,6 +405,17 @@ fn try_lock_file(file: &File) -> std::io::Result<bool> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(false),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// HFS+ lists every name in NFD, so there a herd's name is taken in NFC, the form its clients send.
+#[cfg(target_os = "macos")]
+fn literal_herd(stem: &str) -> String {
+    stem.nfc().collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn literal_herd(stem: &str) -> String {
+    stem.to_string()
 }
 
 /// Whether a herd's name can name its herd file on every platform; a new herd's escaped journal name is also capped at open.
