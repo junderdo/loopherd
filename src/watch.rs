@@ -2702,7 +2702,8 @@ impl WatchLocks {
 
     /// Held by `loopherd lead <herd>` until its lead is in the ledger, so the
     /// shepherd's watch counts the herd led meanwhile; waits out a probe or
-    /// another start for a few seconds, then fails naming its holder.
+    /// another start for a few seconds, then fails naming its holder. Host-local
+    /// (D221), so a joined machine's start isn't seen here (D396).
     pub fn hold_lead_start(&self, herd: &str) -> Result<Lock> {
         fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
         let path = self.lead_start_lock(herd);

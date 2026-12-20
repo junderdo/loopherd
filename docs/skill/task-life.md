@@ -134,7 +134,7 @@ shepherd`.
 
    For an unled herd, your watch runs its lead's round every 60s (D275),
    taking over what a retired lead of the herd already printed so it isn't
-   said twice. A herd whose `loopherd lead` is still starting, whose lead's
+   said twice. A herd whose `loopherd lead` is still starting on your machine, whose lead's
    role is from another loopherd version, or whose retired lead's watch is
    still armed counts as led and gets no round (D396). You act
    on it as a lead would: after-merge steps then feed on `merged`, feed on
