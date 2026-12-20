@@ -51,9 +51,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo nextest run --locked --no-fail-fast
-        env:
-          # Windows' tests mostly wait on child processes, so its 4 vCPUs take more threads.
-          NEXTEST_TEST_THREADS: ${{ runner.os == 'Windows' && '8' || 'num-cpus' }}
       - run: cargo run -q --locked -- --version
       - name: Live smoke test against herdr's Windows build
         if: runner.os == 'Windows'
