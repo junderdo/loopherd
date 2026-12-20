@@ -7335,14 +7335,16 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
         format!(
             "Start each command with `cd '{repo}' && ([ \"$(git branch --show-current)\" = main ] \
              && git pull -q --ff-only origin main && [ -z \"$(git rev-list origin/main..HEAD)\" ] \
-             && git diff --quiet HEAD -- '<path>' || (echo \"not run: check out main with no unpushed \
-             commits or edits to <path>\" >&2; false)) && `\nand end it, before any `# <reason>`, \
+             && git diff --quiet HEAD -- '<path>' || (echo 'not run: check out main with no unpushed \
+             commits or edits to <path>' >&2; false)) && `\nand end it, before any `# <reason>`, \
              with ` && git push -q origin HEAD:main`"
         ),
         "- mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' ready-for-agent' '{{".into(),
-        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm \"Mark <path> ready\" -- '<path>'`".into(),
+        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Mark <path> ready' -- '<path>'`".into(),
         "- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
-        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm \"Close <path>\" -- '<path>'  # <reason>`".into(),
+        "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`".into(),
+        "Keep each `<path>` inside its single quotes,\nwriting any `'` in the path as `'\\''`:".into(),
+        "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7550,7 +7552,7 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let command = between(&format!("- {form}: `"), "`");
     let command = command.split("  # <reason>").next().unwrap();
     format!("{prefix}{command}{suffix}")
-        .replace("<path>", path)
+        .replace("<path>", &path.replace('\'', r"'\''"))
         .replace("{{", "{")
         .replace("}}", "}")
 }
@@ -7904,6 +7906,81 @@ fn local_groom_lines_on_a_path_with_a_space_leave_an_unrelated_file_beside_it_in
             "{form}"
         );
     }
+}
+
+#[test]
+fn local_groom_lines_on_a_path_with_a_quote_or_a_dollar_edit_and_commit_it_running_nothing() {
+    let quoted = ".scratch/auth/issues/08-it's.md";
+    let dollar = ".scratch/auth/issues/09-$(touch PWNED) `touch PWNED` $HOME.md";
+    for (form, subject, after) in [
+        (
+            "mark ready",
+            "Mark {} ready",
+            "# 08\n\nStatus: needs-triage ready-for-agent\n",
+        ),
+        ("close", "Close {}", "# 08\n\nStatus: closed\n"),
+        (
+            "needs spec",
+            "Comment on {}",
+            "# 08\n\nStatus: needs-triage\n\n## Comments\n\n<what's missing>\n",
+        ),
+    ] {
+        for path in [quoted, dollar] {
+            let fixture = local_groom_fixture(&[(path, "# 08\n\nStatus: needs-triage\n")]);
+            let before = origin_main(&fixture);
+
+            let out = run_batch_line(&fixture, &local_groom_line(&fixture, form, path));
+
+            assert_ok(&out);
+            assert_eq!(
+                fs::read_to_string(fixture.repo().join(path)).unwrap(),
+                after,
+                "{form} {path}"
+            );
+            assert_eq!(
+                origin_main(&fixture),
+                format!("{}\n{before}", subject.replace("{}", path)),
+                "{form} {path}"
+            );
+            for dir in [fixture.root.path().to_path_buf(), fixture.repo()] {
+                assert!(!dir.join("PWNED").exists(), "{form} {path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_local_groom_guard_refusing_a_path_with_a_dollar_names_it_running_nothing() {
+    let dollar = ".scratch/auth/issues/09-$(touch PWNED) `touch PWNED` $HOME.md";
+    let fixture = local_groom_fixture(&[(dollar, "# 09\n\nStatus: needs-triage\n")]);
+    fs::write(fixture.repo().join(dollar), "my edit\n").unwrap();
+
+    let out = run_batch_line(&fixture, &local_groom_line(&fixture, "mark ready", dollar));
+
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&format!("edits to {dollar}\n")),
+        "{}",
+        text(&out.stderr)
+    );
+    for dir in [fixture.root.path().to_path_buf(), fixture.repo()] {
+        assert!(!dir.join("PWNED").exists());
+    }
+}
+
+#[test]
+fn a_local_groom_line_refuses_uncommitted_edits_to_an_issue_file_whose_path_has_a_space() {
+    let spaced = ".scratch/auth/issues/07-two words.md";
+    let fixture = local_groom_fixture(&[(spaced, "# 07\n\nStatus: needs-triage\n")]);
+    let issue = fixture.repo().join(spaced);
+    fs::write(&issue, "my edit\n").unwrap();
+    let before = origin_main(&fixture);
+
+    let out = run_batch_line(&fixture, &local_groom_line(&fixture, "mark ready", spaced));
+
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(&issue).unwrap(), "my edit\n");
+    assert_eq!(origin_main(&fixture), before);
 }
 
 #[test]
