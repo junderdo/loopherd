@@ -576,6 +576,11 @@ pub fn hosting(
     Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold))
 }
 
+/// The label of the herd's host whose authority `config_dir` pairs with.
+pub fn herd_host(config_dir: &Path) -> Option<String> {
+    crate::serve::paired_url(config_dir).map(|url| url_host(&url).to_string())
+}
+
 /// The host name in an `https://<host>:<port>` URL.
 fn url_host(url: &str) -> &str {
     let host_port = url.trim_start_matches("https://").trim_end_matches('/');
