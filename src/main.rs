@@ -1540,7 +1540,7 @@ fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
         Command::Spawn(_) | Command::Add(_) | Command::Lead(_) => Some(joined::Members::Every),
         // A lead's broker serves its add, retire and the rest, which check every host's names.
-        Command::Broker { .. } => Some(joined::Members::Every),
+        Command::Broker { .. } | Command::LandWait { .. } => Some(joined::Members::Every),
         Command::Feed { .. } => Some(joined::Members::Own),
         // Every host's, so a member hosted elsewhere is refused by name, not unknown.
         Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
@@ -3069,13 +3069,14 @@ fn run_land_wait(
             .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
             .herd;
         let repo = herd::repo(&paths, &herd)?;
+        let token = herd::land_token(&paths, &herd)?;
         let created = (authority.ledger().entries()?.remove(lead))
             .with_context(|| format!("{lead} has no record in the ledger"))?
             .created;
-        Ok((claim, paths, herd, repo, created))
+        Ok((claim, paths, herd, repo, token, created))
     })();
     // Its output goes nowhere, and the lead was told it would hear of trouble.
-    let (_claim, paths, herd, repo, created) = started.inspect_err(|e| {
+    let (_claim, paths, herd, repo, token, created) = started.inspect_err(|e| {
         let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
         let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
         let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
@@ -3091,7 +3092,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo),
+        &land::GhCli::in_repo(repo).with_token(token),
         &mut lead_side,
         &mut watch::RealClock::start(),
     );

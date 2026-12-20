@@ -4,6 +4,7 @@
 repo = "<root>/widgets"
 default = true
 args = ["--permission-mode", "auto"]
+gh_account = "acme"
 
 [queue]
 template = "issue"
@@ -50,8 +51,8 @@ max = 3
 params = ["number", "type", "skill", "slug"]
 name = "{herd}-{number}"
 branch = "{type}/{number}-{slug}"
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt = '''
 You're {name}, working GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}.
@@ -95,8 +96,8 @@ params = ["number", "slug"]
 attended = true
 name = "{herd}-grill-{number}"
 branch = "docs/{number}-{slug}"
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt_file = "widgets-grill.md"
 
 [lead]

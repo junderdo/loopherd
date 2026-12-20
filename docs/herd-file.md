@@ -34,6 +34,10 @@ lock_wait_timeout = 24
 # set <herd> shepherd <name>`; only its watch reads the herd. Optional;
 # unset, the default shepherd, `shepherd` (D336, D354).
 # shepherd = "caelum"
+# The herd's gh account, which a prompt's or check's {gh_account} fills
+# with where a machine's [gh_accounts] names none. Optional; unset, the
+# first `gh auth token --user <login>` in a template's check (D308, D388).
+# gh_account = "alice"
 
 # What `loopherd feed` starts.
 [queue]

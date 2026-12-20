@@ -7879,8 +7879,8 @@ mod tests {
             problems(&m, &herdr()),
             [
                 "warning herd h gh_account: template issue's prompt writes {gh_account}, but \
-                 herd h records no gh account; fix: name it with `gh auth token --user <login>` \
-                 in a template's merged check"
+                 herd h records no gh account; fix: record it as `gh_account = \"<login>\"` \
+                 in the herd file"
             ]
         );
     }
