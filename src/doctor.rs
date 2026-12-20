@@ -21,6 +21,7 @@ use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
+use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
 
@@ -656,18 +657,19 @@ impl Logins for CliLogins {
     }
 }
 
-/// Whether a sandbox mounts `/dev/null` over `file`, hiding it from this process.
+/// Whether a sandbox hides `file` from this process: mounts `/dev/null`
+/// over it, or denies opening it, as macOS Seatbelt does.
 fn hidden_by_sandbox(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
+        || (file.exists() && std::fs::File::open(file).is_err())
 }
 
-/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
-/// empty file, or one this process can't open.
+/// Whether a sandbox hides Claude's credentials file: as [`hidden_by_sandbox`]
+/// or as an empty file.
 fn credentials_hidden(paths: &Paths) -> bool {
     let file = paths.claude_dir().join(".credentials.json");
     hidden_by_sandbox(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
@@ -727,12 +729,17 @@ fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
                 return Some(hidden_check(&name, &paths.claude_json));
             }
             let shown = repo.display();
+            let accept = format!("run `claude` in {shown} once and accept");
             Some(match trust.trusts(&repo) {
-                Ok(true) => ok(&name, shown.to_string()),
-                Ok(false) => warning(
+                Ok(Trusted::Yes) => ok(&name, shown.to_string()),
+                Ok(Trusted::No) => warning(&name, format!("Claude doesn't trust {shown}"), accept),
+                Ok(Trusted::Misspelled(spelling)) => warning(
                     &name,
-                    format!("Claude doesn't trust {shown}"),
-                    format!("run `claude` in {shown} once and accept"),
+                    format!(
+                        "Claude doesn't trust {shown}: it is trusted only as {spelling:?}, a \
+                         spelling Claude doesn't look up"
+                    ),
+                    accept,
                 ),
                 Err(e) => warning(
                     &name,
@@ -3241,7 +3248,8 @@ mod tests {
                     Ok(config) => config,
                     Err(_) => return,
                 },
-                Err(_) => json!({}),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return,
             };
             let Some(projects) = config
                 .as_object_mut()
@@ -7879,6 +7887,39 @@ mod tests {
              fix: run loopherd doctor from your own shell",
             file.display()
         )));
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        m.herd("h");
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        let file = m.paths().claude_json.clone();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let problems = problems(&m, &herdr());
+
+        for check in ["herd h trust", "trusted clones"] {
+            assert!(
+                problems.contains(&format!(
+                    "warning {check}: {} is hidden from this sandbox, so this check didn't run; \
+                     fix: run loopherd doctor from your own shell",
+                    file.display()
+                )),
+                "{problems:?}"
+            );
+        }
     }
 
     #[test]

@@ -400,6 +400,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D392](decisions/D392.md) | From LH-1530: a live agent under a member's name in its recorded pane on another session reads live with a session mismatch in `status` and `view`, and `doctor` warns that the ledger session differs from herdr's, naming a hand edit of the ledger as the fix; acting commands keep `live_agent`'s rules. |
 | [D393](decisions/D393.md) | From LH-1528, amends D119 and D124 for Windows: a Windows `FileId` is the volume serial and file index, so a Windows broker records its build and doctor tells it current; a Windows broker doesn't follow a reinstall, having no re-exec, so `broker-restart` moves it. |
 | [D394](decisions/D394.md) | From LH-1535, amends D390: on macOS a legacy `<herd>.jsonl` names its herd in NFC, elsewhere byte-exact; the certificate and key are made under `identity.lock` with both halves synced before either rename, and a lone half beside the other's `.pem.tmp` is refused as a failed first start. |
+| [D395](decisions/D395.md) | From LH-1220: on Windows trust is granted and looked up under the exact key Claude reads, revoke and the gone-clone sweep remove every spelling, doctor names a misspelled trust and takes an unopenable `.claude.json` as hidden; a member cwd spelled other than its canonical path stays a known gap. |
 
 ## Emerging model
 

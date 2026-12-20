@@ -158,7 +158,7 @@ pub fn run(
             return Ok(1);
         }
     };
-    if !trusted {
+    if trusted != crate::trust::Trusted::Yes {
         say.line(
             &format!("Claude doesn't trust {repo} yet, so a member started there would stop at its trust dialog."),
             &[Term::Member],

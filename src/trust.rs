@@ -27,6 +27,49 @@ pub struct Trust {
     /// How long an entry that held must go on holding: another Claude may
     /// still save what it read before the write.
     settle: Duration,
+    keys: Keys,
+}
+
+/// How a platform's Claude spells and looks up `projects` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    Posix,
+    /// Claude looks up one exact `C:/…` key, case-sensitively, but its file
+    /// may hold other spellings of the dir: backslashed or another drive case.
+    Windows,
+}
+
+impl Keys {
+    const HOST: Keys = if cfg!(windows) {
+        Keys::Windows
+    } else {
+        Keys::Posix
+    };
+
+    fn spelled(self, path: &str) -> String {
+        match self {
+            Keys::Posix => path.to_string(),
+            Keys::Windows => windows_key(path),
+        }
+    }
+
+    /// `key` in a form equal for every spelling Claude may have written it in.
+    fn comparable(self, key: &str) -> String {
+        match self {
+            Keys::Posix => key.to_string(),
+            Keys::Windows => windows_comparable(key),
+        }
+    }
+}
+
+/// Whether Claude, looking up a dir's trust as it does, finds it accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trusted {
+    Yes,
+    No,
+    /// Accepted only under this other spelling of the dir or a parent,
+    /// which Claude doesn't look up.
+    Misspelled(String),
 }
 
 /// A dir loopherd trusted, and the `.claude.json` that trust went into.
@@ -87,6 +130,7 @@ impl Trust {
             record: paths.state.join("trusted.json"),
             home: Some(paths.home.clone()),
             settle: SETTLE,
+            keys: Keys::HOST,
         }
     }
 
@@ -122,6 +166,7 @@ impl Trust {
             record: root.join("trusted.json"),
             home: None,
             settle: Duration::ZERO,
+            keys: Keys::HOST,
         }
     }
 
@@ -149,10 +194,11 @@ impl Trust {
     }
 
     fn write_until_held(&self, dir: &Path, between: &dyn Fn()) -> Result<bool> {
-        let key = key(dir)?;
+        let key = self.key(dir)?;
         let _record = self.lock_record()?;
         let _config = lock(&self.config)?;
         let mut recorded = self.recorded()?;
+        let comparable = |k: &str| self.keys.comparable(k);
         let same = |r: &Recorded| matches!(r, Recorded::Grant(g) if comparable(&g.dir) == comparable(&key) && g.config == self.config);
         if !recorded.iter().any(same) {
             recorded.push(Recorded::Grant(Grant {
@@ -164,11 +210,7 @@ impl Trust {
         for _ in 0..WRITES {
             let mut config = read_config(&self.config)?;
             let projects = object_at(&mut config, "projects")?;
-            let written = projects
-                .as_object()
-                .and_then(|p| entry_key(p, &key))
-                .unwrap_or_else(|| key.clone());
-            let entry = object_at(projects, &written)?;
+            let entry = object_at(projects, &key)?;
             entry["hasTrustDialogAccepted"] = Value::Bool(true);
             write_json(&self.config, &config)?;
             between();
@@ -183,21 +225,12 @@ impl Trust {
         Ok(false)
     }
 
-    /// Whether Claude has accepted `dir`'s folder trust, whoever wrote it:
+    /// Whether Claude, looking up `dir` under its exact key, finds its folder trust accepted:
     /// Claude trusts a dir under any folder it trusts but the home folder.
-    pub fn trusts(&self, dir: &Path) -> Result<bool> {
+    pub fn trusts(&self, dir: &Path) -> Result<Trusted> {
         let config = read_config(&self.config)?;
-        let home = (self.home.as_deref())
-            .and_then(|home| key(home).ok())
-            .map(|home| comparable(&home));
-        let dir = key(dir)?;
-        let trusted = Path::new(&dir)
-            .ancestors()
-            .filter_map(Path::to_str)
-            .map(comparable)
-            .filter(|dir| Some(dir) != home.as_ref())
-            .any(|dir| accepted(&config, &dir));
-        Ok(trusted)
+        let home = (self.home.as_deref()).and_then(|home| self.key(home).ok());
+        Ok(lookup(&config, &self.key(dir)?, home.as_deref(), self.keys))
     }
 
     /// Removes `dir`'s whole `projects` entry, from each file it was granted
@@ -205,17 +238,18 @@ impl Trust {
     /// entry is the human's, left alone. A record naming no file is kept
     /// unless the running file held the entry, for a sweep under its own.
     pub fn revoke(&self, dir: &Path) -> Result<()> {
-        let key = key(dir)?;
+        let key = self.key(dir)?;
         if !self.record.exists() {
             return Ok(());
         }
         let _lock = self.lock_record()?;
         let mut recorded = self.recorded()?;
         // A record from before keys were made comparable may be spelled otherwise.
+        let comparable = |k: &str| self.keys.comparable(k);
         let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
         let mut in_running = false;
         for file in self.configs(recorded.iter().filter(|r| of_dir(r))) {
-            let removed = remove_entries(&file, &[&key])?[0];
+            let removed = remove_entries(&file, &[&key], self.keys)?[0];
             in_running |= removed && file == self.config;
         }
         let before = recorded.len();
@@ -251,7 +285,7 @@ impl Trust {
                 .filter(|&i| recorded[i].config(&self.config) == file)
                 .collect();
             let dirs: Vec<&str> = at.iter().map(|&i| recorded[i].dir()).collect();
-            match remove_entries(&file, &dirs) {
+            match remove_entries(&file, &dirs, self.keys) {
                 Ok(removed) => at
                     .iter()
                     .zip(removed)
@@ -293,7 +327,7 @@ impl Trust {
             left.extend(
                 (gone_dirs.iter())
                     .filter(|r| r.config(&self.config) == file)
-                    .filter_map(|r| entry_key(projects, r.dir()))
+                    .flat_map(|r| entry_keys(projects, r.dir(), self.keys))
                     .map(|dir| Grant {
                         dir,
                         config: file.clone(),
@@ -303,8 +337,13 @@ impl Trust {
         Ok(left)
     }
 
+    /// Whether the exact `key` Claude reads is accepted.
     fn holds(&self, key: &str) -> Result<bool> {
-        Ok(accepted(&read_config(&self.config)?, &comparable(key)))
+        Ok(accepted(&read_config(&self.config)?, key))
+    }
+
+    fn key(&self, dir: &Path) -> Result<String> {
+        key(dir, self.keys)
     }
 
     fn recorded(&self) -> Result<Vec<Recorded>> {
@@ -337,10 +376,10 @@ impl Trust {
     }
 }
 
-/// Removes the entries of `dirs` from `file`, writing it only when one was
-/// there, and says for each whether its entry was there. A file that no
-/// longer exists holds none and is not made again.
-fn remove_entries(file: &Path, dirs: &[&str]) -> Result<Vec<bool>> {
+/// Removes the entries of `dirs` from `file`, under every spelling, writing
+/// it only when one was there, and says for each whether one was there. A
+/// file that no longer exists holds none and is not made again.
+fn remove_entries(file: &Path, dirs: &[&str], keys: Keys) -> Result<Vec<bool>> {
     if gone(file) {
         return Ok(vec![false; dirs.len()]);
     }
@@ -349,14 +388,19 @@ fn remove_entries(file: &Path, dirs: &[&str]) -> Result<Vec<bool>> {
     let Some(projects) = config.get_mut("projects").and_then(Value::as_object_mut) else {
         return Ok(vec![false; dirs.len()]);
     };
-    let keys: Vec<Option<String>> = dirs.iter().map(|dir| entry_key(projects, dir)).collect();
-    for key in keys.iter().flatten() {
+    let found: Vec<Vec<String>> = (dirs.iter())
+        .map(|dir| entry_keys(projects, dir, keys))
+        .collect();
+    for key in found.iter().flatten() {
         projects.remove(key);
     }
-    if keys.iter().any(Option::is_some) {
+    if found.iter().any(|spellings| !spellings.is_empty()) {
         write_json(file, &config)?;
     }
-    Ok(keys.iter().map(Option::is_some).collect())
+    Ok(found
+        .iter()
+        .map(|spellings| !spellings.is_empty())
+        .collect())
 }
 
 fn read_config(file: &Path) -> Result<Value> {
@@ -467,7 +511,7 @@ fn gone(path: &Path) -> bool {
 
 /// The `projects` key Claude uses for `dir`: its real path, through any
 /// symlink. A dir already removed is named through its parent's real path.
-fn key(dir: &Path) -> Result<String> {
+fn key(dir: &Path, keys: Keys) -> Result<String> {
     let dir = std::path::absolute(dir).with_context(|| format!("{}", dir.display()))?;
     let real = dir.canonicalize().ok().or_else(|| {
         let parent = dir.parent()?.canonicalize().ok()?;
@@ -477,11 +521,7 @@ fn key(dir: &Path) -> Result<String> {
     let key = dir
         .to_str()
         .with_context(|| format!("{} is not UTF-8", dir.display()))?;
-    Ok(if cfg!(windows) {
-        windows_key(key)
-    } else {
-        key.to_string()
-    })
+    Ok(keys.spelled(key))
 }
 
 /// A Windows path as Claude writes it: without the `\\?\` prefix
@@ -497,15 +537,6 @@ fn windows_key(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// `key` in a form equal for every spelling Claude may have written it in.
-fn comparable(key: &str) -> String {
-    if cfg!(windows) {
-        windows_comparable(key)
-    } else {
-        key.to_string()
-    }
-}
-
 /// A Windows key with either slash and either drive-letter case made one.
 fn windows_comparable(key: &str) -> String {
     let mut key = windows_key(key);
@@ -515,19 +546,38 @@ fn windows_comparable(key: &str) -> String {
     key
 }
 
-/// The key in `projects` naming the same dir as `key`, however it's spelled.
-fn entry_key(projects: &Map<String, Value>, key: &str) -> Option<String> {
-    let wanted = comparable(key);
-    projects.keys().find(|k| comparable(k) == wanted).cloned()
+/// Every key in `projects` naming the same dir as `key`, however it's spelled.
+fn entry_keys(projects: &Map<String, Value>, key: &str, keys: Keys) -> Vec<String> {
+    let wanted = keys.comparable(key);
+    (projects.keys())
+        .filter(|k| keys.comparable(k) == wanted)
+        .cloned()
+        .collect()
 }
 
-/// Whether `config` holds accepted trust for the dir whose comparable key is `wanted`.
-fn accepted(config: &Value, wanted: &str) -> bool {
-    config["projects"].as_object().is_some_and(|projects| {
-        projects.iter().any(|(k, entry)| {
-            comparable(k) == wanted && entry["hasTrustDialogAccepted"] == Value::Bool(true)
-        })
-    })
+/// Whether `config` holds accepted trust under exactly `key`.
+fn accepted(config: &Value, key: &str) -> bool {
+    config["projects"][key]["hasTrustDialogAccepted"] == Value::Bool(true)
+}
+
+/// Claude's lookup of `dir`'s trust: the exact key of it or a parent other
+/// than `home`. When that finds none, names an accepted other spelling.
+fn lookup(config: &Value, dir: &str, home: Option<&str>, keys: Keys) -> Trusted {
+    let home = home.map(|home| keys.comparable(home));
+    let looked_up: Vec<&str> = (Path::new(dir).ancestors())
+        .filter_map(Path::to_str)
+        .filter(|dir| home.as_deref() != Some(keys.comparable(dir).as_str()))
+        .collect();
+    if looked_up.iter().any(|dir| accepted(config, dir)) {
+        return Trusted::Yes;
+    }
+    let Some(projects) = config["projects"].as_object() else {
+        return Trusted::No;
+    };
+    (looked_up.iter())
+        .flat_map(|dir| entry_keys(projects, dir, keys))
+        .find(|spelling| accepted(config, spelling))
+        .map_or(Trusted::No, Trusted::Misspelled)
 }
 
 /// `value[key]` as an object, made one when missing.
@@ -637,6 +687,7 @@ mod tests {
                 record: root.path().join(format!("state-{n}/trusted.json")),
                 home: None,
                 settle: Duration::ZERO,
+                keys: Keys::HOST,
             })
             .collect();
 
@@ -850,6 +901,7 @@ mod tests {
             record: root.join("trusted.json"),
             home: None,
             settle: Duration::ZERO,
+            keys: Keys::HOST,
         }
     }
 
@@ -1278,9 +1330,121 @@ mod windows_keys {
 
         let backslashed = keys[0].replace('/', "\\");
         let claudes =
-            serde_json::json!({"projects": {backslashed: {"hasTrustDialogAccepted": true}}});
+            serde_json::json!({"projects": {&backslashed: {"hasTrustDialogAccepted": true}}});
         std::fs::write(&file, claudes.to_string()).unwrap();
-        assert!(trust.trusts(&dir).unwrap());
+        assert_eq!(
+            trust.trusts(&dir).unwrap(),
+            Trusted::Misspelled(backslashed)
+        );
+    }
+
+    fn windows_trust(root: &Path) -> Trust {
+        Trust {
+            keys: Keys::Windows,
+            ..Trust::under(root)
+        }
+    }
+
+    /// A dir under `root`, and the exact key Claude reads for it.
+    fn windows_clone(root: &Path) -> (PathBuf, String) {
+        let dir = root.join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let key = key(&dir, Keys::Windows).unwrap();
+        (dir, key)
+    }
+
+    fn projects(root: &Path) -> Value {
+        let text = std::fs::read_to_string(root.join("claude.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["projects"].clone()
+    }
+
+    fn write_projects(root: &Path, projects: Value) {
+        let config = serde_json::json!({ "projects": projects });
+        std::fs::write(root.join("claude.json"), config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_windows_grant_writes_the_exact_key_over_another_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({ &backslashed: {"hasTrustDialogAccepted": false} }),
+        );
+
+        windows_trust(root.path()).grant(&dir).unwrap();
+
+        assert_eq!(projects(root.path())[&key]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn a_windows_revoke_removes_every_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let trust = windows_trust(root.path());
+        trust.grant(&dir).unwrap();
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({
+                &key: {"hasTrustDialogAccepted": true},
+                &backslashed: {"hasTrustDialogAccepted": true},
+            }),
+        );
+
+        trust.revoke(&dir).unwrap();
+
+        assert_eq!(projects(root.path()), serde_json::json!({}));
+        assert!(trust.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_windows_sweep_of_a_gone_clone_removes_every_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let trust = windows_trust(root.path());
+        trust.grant(&dir).unwrap();
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({
+                &key: {"hasTrustDialogAccepted": true},
+                &backslashed: {"hasTrustDialogAccepted": true},
+            }),
+        );
+        std::fs::remove_dir(&dir).unwrap();
+
+        trust.forget_gone().unwrap();
+
+        assert_eq!(projects(root.path()), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_windows_lookup_takes_only_the_exact_key_and_names_another_spelling() {
+        let accepted =
+            |key: &str| serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": true} }});
+        let windows = |config: &Value| lookup(config, "C:/Users/me/repo", None, Keys::Windows);
+
+        assert_eq!(windows(&accepted("C:/Users/me/repo")), Trusted::Yes);
+        assert_eq!(windows(&accepted("C:/Users/me")), Trusted::Yes);
+        for other in [r"C:\Users\me\repo", "c:/Users/me/repo", r"c:\Users\me"] {
+            assert_eq!(
+                windows(&accepted(other)),
+                Trusted::Misspelled(other.to_string()),
+                "{other}"
+            );
+        }
+        assert_eq!(windows(&accepted("D:/Users/me/repo")), Trusted::No);
+        assert_eq!(
+            lookup(
+                &accepted("c:/Users/me"),
+                "C:/Users/me/repo",
+                Some("C:/Users/me"),
+                Keys::Windows
+            ),
+            Trusted::No
+        );
     }
 
     #[test]
