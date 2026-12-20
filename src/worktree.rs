@@ -1315,6 +1315,7 @@ fn fed(mut command: Command, args: &[&str], input: Vec<u8>) -> Result<std::proce
     Ok(out)
 }
 
+mod aside;
 #[cfg(any(windows, test))]
 mod held;
 #[cfg(windows)]
@@ -1339,6 +1340,27 @@ fn remove_clone(path: &Path) -> Result<()> {
     return removal::remove(path);
     #[cfg(unix)]
     std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+}
+
+/// Moves what's at `path` aside and deletes it there, so `path` is free even
+/// when the delete fails, which only warns. On Windows a folder something
+/// holds is kept whole, failing with [`Held`].
+fn set_aside(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return removal::remove(path);
+    #[cfg(unix)]
+    {
+        let moved = aside::free_name(path);
+        std::fs::rename(path, &moved).with_context(|| format!("remove {}", path.display()))?;
+        let delete = |p: &Path| match p.symlink_metadata()?.is_dir() {
+            true => std::fs::remove_dir_all(p),
+            false => std::fs::remove_file(p),
+        };
+        if let Some(warning) = aside::delete(path, &moved, &[], delete, |e| e.to_string()) {
+            eprintln!("{warning}");
+        }
+        Ok(())
+    }
 }
 
 /// The heads of `branch` and of origin's `branch` in `clone`, read from its
@@ -2767,7 +2789,8 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
 
 /// Makes a gate's detached clone at `path`, or keeps the one there. A linked
 /// worktree an older gate left there, or one deleted by hand, is removed
-/// first; a clone or worktree with a branch checked out is refused untouched.
+/// first, and anything else there set aside; a clone or worktree with a branch
+/// checked out, or a clone of another origin, is refused untouched.
 /// The clone is made beside `path` and moved there once whole, so a gate
 /// killed while cloning leaves only what the next one deletes.
 fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
@@ -2783,6 +2806,9 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
             None => Ok(()),
         };
     }
+    if let Some(why) = other_origin(repo, path)? {
+        bail!("refused: {} is {why}", path.display());
+    }
     git(repo, &["worktree", "prune"])?;
     if is_worktree(repo, path)? {
         if let Some(branch) = checked_out_branch(repo, path)? {
@@ -2790,9 +2816,12 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
         }
         remove_worktree(repo, path)?;
     }
+    if path.symlink_metadata().is_ok() {
+        set_aside(path)?;
+    }
     let making = gate_clone_in_making(path)?;
     if making.symlink_metadata().is_ok() {
-        remove_clone(&making)?;
+        set_aside(&making)?;
     }
     make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
     std::fs::rename(&making, path)
@@ -7361,6 +7390,89 @@ mod tests {
         assert!(!left, "a killed clone left its gate's path");
         let merged = merged.unwrap();
         assert_eq!(head(&merged.path), sha);
+    }
+
+    /// A folder under `dir` its owner can't delete from, until [`unstick`].
+    #[cfg(unix)]
+    fn stuck_folder(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let stuck = dir.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn unstick(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("stuck"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    fn left_aside(path: &Path) -> Vec<PathBuf> {
+        let mut prefix = path.file_name().unwrap().to_os_string();
+        prefix.push(".removing-");
+        let prefix = prefix.to_str().unwrap().to_string();
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_half_made_gate_clone_that_wont_delete_is_left_aside_and_the_gate_made() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_clone_in_making(&path).unwrap();
+        stuck_folder(&making);
+
+        let made = ensure_gate_clone(&repo, &path);
+        let left = left_aside(&making);
+        left.iter().for_each(|aside| unstick(aside));
+
+        made.unwrap();
+        assert!(is_clone(&repo, &path).unwrap());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].join("stuck/held").exists());
+    }
+
+    #[test]
+    fn a_gate_path_left_holding_no_clone_is_moved_aside_and_the_gate_made() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        std::fs::create_dir_all(path.join("half-deleted")).unwrap();
+        std::fs::write(path.join("half-deleted/file"), "").unwrap();
+
+        ensure_gate_clone(&repo, &path).unwrap();
+
+        assert!(is_clone(&repo, &path).unwrap());
+        assert!(!path.join("half-deleted").exists());
+        assert_eq!(left_aside(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_clone_of_another_origin_at_a_gate_path_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        ensure_gate_clone(&repo, &path).unwrap();
+        git_in(
+            &path,
+            &["remote", "set-url", "origin", "/somewhere/else.git"],
+        );
+
+        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("a clone of /somewhere/else.git"),
+            "{err:#}"
+        );
+        assert!(path.join(".git").is_dir());
     }
 
     /// Runs only as the child of [`default_branch_in_child`], which sets its repo.

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::Held;
 use super::held::{is_sharing_violation, named_holders};
+use super::{Held, aside};
 
 /// The waits between tries, while what holds a clone lets go.
 const BACKOFF: [Duration; 5] = [
@@ -23,15 +23,16 @@ const ASKED_FILES: usize = 4096;
 
 /// Stops the clone's fsmonitor daemon, then moves the clone aside and
 /// deletes it. A clone that can't be moved, as Windows refuses while anything
-/// holds a file or works inside it, is left whole, failing with [`Held`].
+/// holds a file or works inside it, is left whole, failing with [`Held`]; a
+/// moved copy that won't delete is only warned about, as `path` is free.
 pub(super) fn remove(path: &Path) -> Result<()> {
     stop_fsmonitor(path);
-    let aside = aside(path);
+    let moved = aside::free_name(path);
     let mut waits = BACKOFF.iter();
     loop {
-        match std::fs::rename(path, &aside) {
+        match std::fs::rename(path, &moved) {
             Ok(()) => break,
-            Err(e) if is_denied(&e) && !can_make(&aside) => {
+            Err(e) if is_denied(&e) && !can_make(&moved) => {
                 return Err(Held(unwritable_root(path, &e)).into());
             }
             Err(e) if in_use(&e) => match waits.next() {
@@ -41,24 +42,12 @@ pub(super) fn remove(path: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
-    let mut waits = BACKOFF.iter();
-    loop {
-        let Err(e) = std::fs::remove_dir_all(&aside) else {
-            return Ok(());
-        };
-        match waits.next() {
-            Some(wait) => std::thread::sleep(*wait),
-            None => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "{} was moved to {} to remove, which is left; delete it by hand",
-                        path.display(),
-                        aside.display()
-                    )
-                });
-            }
-        }
+    let delete = |p: &Path| std::fs::remove_dir_all(p);
+    let warning = aside::delete(path, &moved, &BACKOFF, delete, |e| held(&moved, e));
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
     }
+    Ok(())
 }
 
 /// Its daemon works inside the clone; git ignores this where none runs. The
@@ -81,20 +70,6 @@ fn stop_fsmonitor(path: &Path) {
         .env("GIT_WORK_TREE", path)
         .args(args);
     let _ = super::output(command, &args);
-}
-
-/// A free name beside `path` to move it to.
-fn aside(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".removing-{}", std::process::id()));
-    let base = path.with_file_name(name);
-    (0..)
-        .map(|n| match n {
-            0 => base.clone(),
-            n => PathBuf::from(format!("{}-{n}", base.display())),
-        })
-        .find(|candidate| !candidate.exists())
-        .expect("an unbounded range runs until a name is free")
 }
 
 fn is_denied(e: &std::io::Error) -> bool {
