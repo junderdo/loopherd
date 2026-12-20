@@ -657,18 +657,23 @@ impl Logins for CliLogins {
     }
 }
 
-/// Whether a sandbox hides `file` from this process: mounts `/dev/null`
-/// over it, or denies opening it, as macOS Seatbelt does.
+/// Whether a sandbox mounts `/dev/null` over `file`, hiding it from this process.
 fn hidden_by_sandbox(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
-        || (file.exists() && std::fs::File::open(file).is_err())
 }
 
-/// Whether a sandbox hides Claude's credentials file: as [`hidden_by_sandbox`]
-/// or as an empty file.
+/// [`hidden_by_sandbox`], or `file` can't be opened, as under macOS
+/// Seatbelt, which denies even its metadata, so `exists()` says false.
+fn hidden_or_unopenable(file: &Path) -> bool {
+    hidden_by_sandbox(file)
+        || std::fs::File::open(file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Whether a sandbox hides Claude's credentials file: as
+/// [`hidden_or_unopenable`] or as an empty file.
 fn credentials_hidden(paths: &Paths) -> bool {
     let file = paths.claude_dir().join(".credentials.json");
-    hidden_by_sandbox(&file)
+    hidden_or_unopenable(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
 }
 
@@ -719,7 +724,7 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let hidden = hidden_by_sandbox(&paths.claude_json);
+    let hidden = hidden_or_unopenable(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
@@ -822,7 +827,7 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
-        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+        Err(_) if hidden_or_unopenable(&paths.claude_json) => {
             vec![hidden_check("trusted clones", &paths.claude_json)]
         }
         Err(e) => vec![warning(
@@ -7889,13 +7894,9 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
-        use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipped: root reads a mode 000 file");
-            return;
-        }
+    /// A machine with herd `h` and a gone trusted clone, whose `.claude.json`
+    /// `hide` makes unreadable, and doctor's problems then.
+    fn problems_with_claude_json(hide: impl Fn(&Machine, &Path)) -> (Vec<String>, PathBuf) {
         let m = machine(&ALL);
         m.herd("h");
         std::fs::create_dir_all(m.state()).unwrap();
@@ -7906,10 +7907,11 @@ mod tests {
         )
         .unwrap();
         let file = m.paths().claude_json.clone();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        hide(&m, &file);
+        (problems(&m, &herdr()), file)
+    }
 
-        let problems = problems(&m, &herdr());
-
+    fn assert_trust_checks_hidden(problems: &[String], file: &Path) {
         for check in ["herd h trust", "trusted clones"] {
             assert!(
                 problems.contains(&format!(
@@ -7920,6 +7922,75 @@ mod tests {
                 "{problems:?}"
             );
         }
+    }
+
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let (problems, file) = problems_with_claude_json(|_, file| {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        assert_trust_checks_hidden(&problems, &file);
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_even_stat_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root searches a mode 600 dir");
+            return;
+        }
+        let locked = std::cell::RefCell::new(None);
+        let (problems, file) = problems_with_claude_json(|m, file| {
+            let dir = m.dir.path().join("locked");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::rename(file, dir.join(".claude.json")).unwrap();
+            std::os::unix::fs::symlink(dir.join(".claude.json"), file).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+            *locked.borrow_mut() = Some(dir);
+        });
+        if let Some(dir) = locked.take() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(!file.exists(), "stat should be denied");
+        assert_trust_checks_hidden(&problems, &file);
+    }
+
+    #[test]
+    fn a_user_scope_this_process_cant_open_outside_a_sandbox_still_fails_the_mcp_check() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nmcp_servers = [\"trello\"]\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let file = m.paths().home.join(".claude.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            problems
+                .iter()
+                .any(|l| l.starts_with("failure herd h mcp_servers: ")),
+            "{problems:?}"
+        );
     }
 
     #[test]
