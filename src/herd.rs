@@ -753,13 +753,25 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
+    Ok((
+        checks_in(&file, paths, herd)?,
+        queue_in(&file, paths, herd)?,
+    ))
+}
+
+/// `herd`'s members' checks alone, which a second default herd on its
+/// repo doesn't fail as it fails the queue.
+pub fn member_checks(paths: &Paths, herd: &str) -> Result<MemberChecks> {
+    checks_in(&load(paths, herd).context("herd")?, paths, herd)
+}
+
+fn checks_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<MemberChecks> {
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
-    let checks = MemberChecks {
+    Ok(MemberChecks {
         repo: local_repo(paths, &local, herd, &file.repo),
-        done: checks_of(&file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
-    };
-    Ok((checks, queue_in(&file, paths, herd)?))
+        done: checks_of(file, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+    })
 }
 
 /// Each template's `done` and `merged` checks, and the repo they run in.
@@ -773,6 +785,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     let Some(queue) = &file.queue else {
         return Ok(None);
     };
+    one_default(paths, herd, file).with_context(|| shown(&*paths.definitions, herd))?;
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let mut templates = BTreeMap::new();
     let mut attended = BTreeSet::new();
@@ -1817,6 +1830,20 @@ pub fn checked_repo(paths: &Paths, herd: &str) -> std::result::Result<PathBuf, S
 /// `herd`'s definition read and checked, or `herds`' line calling it
 /// invalid, or why `herd` can't name one.
 fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
+    checked_by(herd, paths, true)
+}
+
+/// [`checked`] without the check against the other herd files, for a
+/// command a second default herd on the repo mustn't stop.
+fn checked_alone(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
+    checked_by(herd, paths, false)
+}
+
+fn checked_by(
+    herd: &str,
+    paths: &Paths,
+    one_default_too: bool,
+) -> std::result::Result<HerdFile, String> {
     let herds = &*paths.definitions;
     let file = herds.location(herd).map_err(|e| format!("{e:#}"))?;
     herds
@@ -1824,7 +1851,10 @@ fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
         // The store's read names the file; this message names it already.
         .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
         .and_then(|text| check(herd, &text, paths, &lead_defaults_or_off(paths)))
-        .and_then(|parsed| one_default(paths, herd, &parsed).map(|()| parsed))
+        .and_then(|parsed| match one_default_too {
+            true => one_default(paths, herd, &parsed).map(|()| parsed),
+            false => Ok(parsed),
+        })
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             format!("invalid {name}: {}", format!("{e:#}").trim_end())
@@ -2269,9 +2299,7 @@ pub use crate::herd_log::is_name;
 
 fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
-    let file = parse(&herds.read(herd)?).with_context(|| shown(herds, herd))?;
-    one_default(paths, herd, &file).with_context(|| shown(herds, herd))?;
-    Ok(file)
+    parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
 /// Fails when another herd file on `file`'s repo also sets `default` (D280).
@@ -5575,8 +5603,9 @@ args = ["--model", "opus"]
 
     #[test]
     fn a_watchs_lead_checks_report_a_second_default_herd_on_the_repo() {
+        let queued = "default = true\n[queue]\ntemplate = \"t\"\nsource = \"true\"\nmax = 1";
         let config = Config::with(&[
-            ("a", &herd_on("/r", "default = true")),
+            ("a", &herd_on("/r", queued)),
             ("b", &herd_on("/r", "default = true")),
         ]);
 
