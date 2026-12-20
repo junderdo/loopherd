@@ -34,7 +34,7 @@ use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Mark
 use crate::report::{SinceHandoff, Skipped};
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
-use crate::watch::WatchLocks;
+use crate::watch::{NoStarts, WatchLocks};
 
 /// The herd's host keeps this; a joined machine only reads it.
 fn on_the_host(what: &str) -> anyhow::Error {
@@ -577,7 +577,7 @@ pub fn hosting(
 }
 
 /// The host name in an `https://<host>:<port>` URL.
-fn url_host(url: &str) -> &str {
+pub fn url_host(url: &str) -> &str {
     let host_port = url.trim_start_matches("https://").trim_end_matches('/');
     let host = host_port
         .rsplit_once(':')
@@ -1260,16 +1260,33 @@ pub type Follows = dyn Fn(&str, u64) -> Box<dyn Follow> + Send + Sync;
 pub struct Wake {
     pub lines: Vec<String>,
     read: BTreeMap<String, u64>,
+    no_starts: Option<NoStarts>,
 }
 
 impl Wake {
-    /// Moves this machine's watch cursor past what woke it; the desktop's is untouched.
+    /// Moves this machine's watch cursor past what woke it, the desktop's
+    /// untouched, and marks the overdue handoffs it named asked.
     pub fn mark_read(&self, place: &Place) -> Result<()> {
         self.read
             .iter()
-            .try_for_each(|(herd, seq)| place.save_watched(herd, *seq))
+            .try_for_each(|(herd, seq)| place.save_watched(herd, *seq))?;
+        self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
     }
 }
+
+/// The machines a joined watch tells a lead's handoff apart by.
+pub struct Hosts<'a> {
+    /// This machine's label.
+    pub here: Option<&'a str>,
+    /// The herd's host, where a record naming no host runs.
+    pub herd_host: &'a str,
+}
+
+/// The overdue handoffs of this machine's own leads, asked whenever the watch has nothing else.
+pub type OwnRestarts<'a> = dyn FnMut() -> Result<Option<NoStarts>> + 'a;
+
+/// How often a watch with `OwnRestarts` stops waiting on the log to ask it.
+const RESTART_POLL: Duration = Duration::from_secs(2);
 
 /// Follows `herds`, every herd on the authority when empty, from this
 /// machine's watch cursor, until a member's report, stop, block or gone,
@@ -1281,8 +1298,15 @@ pub fn watch(
     follows: Arc<Follows>,
     herds: &[String],
     timeout: Option<Duration>,
+    hosts: &Hosts,
+    mut restarts: Option<&mut OwnRestarts>,
 ) -> Result<Option<Wake>> {
     authority.sync()?;
+    // Only another machine's shepherd can revive that machine's lead.
+    let mut leads_elsewhere = BTreeMap::new();
+    for record in authority.ledger().entries()?.into_values() {
+        note_lead(&mut leads_elsewhere, record, hosts);
+    }
     let place = authority.place().clone();
     let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
@@ -1323,28 +1347,63 @@ pub fn watch(
     // The host of each request followed here, so its answer needs no read of the log.
     let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
+    let mut no_starts: Option<NoStarts> = None;
     loop {
-        if !lines.is_empty() && caught_up.len() == heads.len() {
-            return Ok(Some(Wake { lines, read }));
+        if no_starts.is_none()
+            && let Some(restarts) = restarts.as_mut()
+        {
+            no_starts = restarts()?;
+            lines.extend(no_starts.iter().flat_map(NoStarts::lines));
         }
-        let next = match deadline {
-            Some(deadline) => {
-                received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            }
+        if !lines.is_empty() && caught_up.len() == heads.len() {
+            return Ok(Some(Wake {
+                lines,
+                read,
+                no_starts,
+            }));
+        }
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let wait = match (left, restarts.is_some()) {
+            (Some(left), true) => Some(left.min(RESTART_POLL)),
+            (None, true) => Some(RESTART_POLL),
+            (left, false) => left,
+        };
+        let next = match wait {
+            Some(wait) => received.recv_timeout(wait),
             None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let (herd, next) = match next {
             Ok(next) => next,
+            Err(RecvTimeoutError::Timeout) if deadline.is_none_or(|d| Instant::now() < d) => {
+                continue;
+            }
             Err(_) if lines.is_empty() => return Ok(None),
-            Err(_) => return Ok(Some(Wake { lines, read })),
+            Err(_) => {
+                return Ok(Some(Wake {
+                    lines,
+                    read,
+                    no_starts,
+                }));
+            }
         };
         match next {
             Ok(Followed::Event(event)) => {
+                if event.body["kind"] == "ledger.member_set"
+                    && let Ok(record) = serde_json::from_value(event.body["record"].clone())
+                {
+                    note_lead(&mut leads_elsewhere, record, hosts);
+                }
                 if event.body["kind"] == "request" {
                     let host = event.body["host"].as_str().map(str::to_string);
                     followed.insert((herd.clone(), event.seq), host);
                 }
-                let woken = wake_lines(&herd, &event.body);
+                let mut woken = wake_lines(&herd, &event.body);
+                if let (Some(first), Some(host)) = (
+                    woken.first_mut(),
+                    handed_off_elsewhere(&event.body, &leads_elsewhere),
+                ) {
+                    first.push_str(&format!(" (on {host})"));
+                }
                 let counts = woken.is_empty()
                     || event.body["kind"] != "request.done"
                     || answered(&*log, &herd, &event, &followed, &mut publishers);
@@ -1388,6 +1447,27 @@ fn answered(
     host.is_some_and(|host| {
         requests::answers_its_request(log, herd, done, host.as_deref(), publishers)
     })
+}
+
+/// Keeps `leads` to the leads on other machines than this one, each with its host, as `record` says.
+fn note_lead(leads: &mut BTreeMap<String, String>, record: AgentRecord, hosts: &Hosts) {
+    let lead = record.is_lead();
+    let host = (record.host).unwrap_or_else(|| hosts.herd_host.to_string());
+    match lead && Some(host.as_str()) != hosts.here {
+        true => leads.insert(record.name, host),
+        false => leads.remove(&record.name),
+    };
+}
+
+/// The host of the lead whose handoff report `body` appends, when that lead runs on another machine.
+fn handed_off_elsewhere<'a>(body: &Value, leads: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    let entry = serde_json::from_value::<Entry>(body["entry"].clone()).ok()?;
+    let handoff = body["kind"] == "mailbox.appended" && matches!(entry.body, Body::Handoff { .. });
+    let member = body["member"].as_str()?;
+    handoff
+        .then(|| leads.get(member))
+        .flatten()
+        .map(String::as_str)
 }
 
 /// The lines an event of `herd`'s wakes a watch with; none for most.
@@ -1793,7 +1873,15 @@ mod watch_tests {
 
     fn watched(desktop: &Desktop, state: &Path, herds: &[String]) -> Option<Vec<String>> {
         let mut joined = desktop.joined(state);
-        let wake = watch(&mut joined, desktop.follows(), herds, Some(QUIET)).unwrap()?;
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            herds,
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        )
+        .unwrap()?;
         wake.mark_read(joined.place()).unwrap();
         Some(wake.lines)
     }
@@ -1898,7 +1986,15 @@ mod watch_tests {
             fail_at,
         });
         let mut joined = JoinedAuthority::new(log, state, &PIN);
-        let wake = watch(&mut joined, desktop.follows(), &[], Some(QUIET)).unwrap()?;
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        )
+        .unwrap()?;
         wake.mark_read(joined.place()).unwrap();
         Some(wake.lines)
     }
@@ -2002,10 +2098,143 @@ mod watch_tests {
             desktop.follows(),
             &[],
             Some(Duration::from_secs(10)),
+            &ON_THE_LAPTOP,
+            None,
         );
         appending.join().unwrap();
 
         assert_eq!(wake.unwrap().unwrap().lines, ["lh-1 blocked (herd alpha)"]);
+    }
+
+    fn lead_record(name: &str, host: Option<&str>) -> Value {
+        json!({
+            "name": name, "pane_id": "w1:p0", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "retired": false, "herd": "alpha",
+            "role": "lead", "host": host,
+        })
+    }
+
+    const ON_THE_LAPTOP: Hosts = Hosts {
+        here: Some("laptop"),
+        herd_host: "desktop",
+    };
+
+    #[test]
+    fn another_machines_leads_handoff_is_tagged_with_its_host_and_this_machines_is_not() {
+        let desktop = Desktop::new();
+        let leads = [
+            ("lead-alpha", None),
+            ("lead-alpha-laptop", Some("laptop")),
+            ("lead-alpha-phone", Some("phone")),
+        ];
+        for (name, host) in leads {
+            let record = lead_record(name, host);
+            let set = json!({"kind": "ledger.member_set", "member": name, "record": record});
+            desktop.append("alpha", set);
+        }
+        let state = TempDir::new().unwrap();
+        let mut joined = desktop.joined(state.path());
+        let _ = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        for (name, _) in leads {
+            let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+            desktop.mailbox("alpha", name, 0, handoff);
+        }
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        let lines = wake.unwrap().unwrap().lines;
+
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on desktop)"), "{lines:#?}");
+        assert!(lines[1].ends_with("step 3"), "{lines:#?}");
+        assert!(lines[2].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_lead_recorded_while_the_watch_waits_has_its_handoff_tagged_with_its_host() {
+        let desktop = Arc::new(Desktop::new());
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let later = desktop.clone();
+        let recording = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let record = lead_record("lead-alpha-phone", Some("phone"));
+            let set = json!({"kind": "ledger.member_set", "member": "lead-alpha-phone", "record": record});
+            later.append("alpha", set);
+            let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+            later.mailbox("alpha", "lead-alpha-phone", 0, handoff);
+        });
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(Duration::from_secs(10)),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        recording.join().unwrap();
+
+        let lines = wake.unwrap().unwrap().lines;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn this_machines_lead_overdue_after_its_handoff_wakes_the_watch_once() {
+        let desktop = Desktop::new();
+        let state = TempDir::new().unwrap();
+        let own = TempDir::new().unwrap();
+        let record = lead_record("lead-alpha-laptop", None);
+        let mut ledger = crate::ledger::MemLedger::default();
+        ledger
+            .record(serde_json::from_value(record).unwrap())
+            .unwrap();
+        let mailboxes = FileMailboxes::at(own.path());
+        let handed_off = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let handoff = Entry::new(handed_off, Body::report(Kind::Handoff, "step 3"));
+        mailboxes.append("lead-alpha-laptop", &handoff).unwrap();
+        let herds = ["alpha".to_string()];
+        let watched_here = || {
+            let paused = crate::authority::Unpaused;
+            let mut restarts = crate::watch::OwnRestarts::new(&mailboxes, &ledger, &paused, &herds);
+            let mut poll = || restarts.poll(&mut |w| panic!("{w}"));
+            let mut joined = desktop.joined(state.path());
+            let wake = watch(
+                &mut joined,
+                desktop.follows(),
+                &herds,
+                Some(QUIET),
+                &ON_THE_LAPTOP,
+                Some(&mut poll),
+            )
+            .unwrap()?;
+            wake.mark_read(joined.place()).unwrap();
+            Some(wake.lines)
+        };
+
+        assert_eq!(
+            watched_here().unwrap(),
+            ["lead-alpha-laptop no start after handoff"]
+        );
+        assert_eq!(watched_here(), None);
     }
 
     #[test]
