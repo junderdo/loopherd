@@ -252,3 +252,28 @@ fn herds_takes_a_percentage_context_limit_and_flags_a_bad_one() {
         assert_eq!(out.status.code(), Some(1));
     }
 }
+
+#[test]
+fn herds_shows_a_hosts_own_max_for_a_herd_beside_the_herds() {
+    let config = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let herds = config.path().join("herds");
+    fs::create_dir(&herds).unwrap();
+    fs::write(
+        herds.join("prs.toml"),
+        "repo = \"/r\"\n[template.pr]\nparams = [\"number\"]\nprompt = \"go\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 1\n",
+    )
+    .unwrap();
+    fs::write(config.path().join("config.toml"), "[max]\nprs = 3\n").unwrap();
+
+    let out = run_herds(config.path(), bin.path());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("  loopherd feed prs  (template pr, max 1,"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\n  max: 3 (this host)\n"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+}

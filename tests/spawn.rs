@@ -208,7 +208,8 @@ fn a_lead_placed_on_another_host_is_refused() {
             out.status.code()
         ),
         (
-            "loopherd lead: a lead runs on its herd's host (D211)\n",
+            "loopherd lead: --host laptop: a lead starts on the machine that runs `lead`; \
+             run it on laptop\n",
             Some(1)
         )
     );

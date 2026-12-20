@@ -1156,6 +1156,8 @@ fn main() -> ExitCode {
         return finish(name, result);
     }
     let hosting = joined.zip(hosts_members(&command));
+    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote.
+    let queues = hosting.is_some() && !matches!(command, Command::Feed { .. });
     let authority = match &hosting {
         Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
         None => EmbeddedAuthority::from_env(),
@@ -1383,7 +1385,7 @@ fn main() -> ExitCode {
         }
         Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
-    if hosting.is_some()
+    if queues
         && let Ok(authority) = &authority
         && let Err(e) = queue_host_writes(authority)
     {
@@ -1432,10 +1434,6 @@ fn joined_url() -> Option<JoinedUrl> {
 /// one that runs as it does anywhere, or as its members' host does: the
 /// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
-    // A joined machine is never its herd's host.
-    if let Command::Lead(_) = command {
-        return Some(("lead", Err(anyhow!(LEAD_OFF_HOST))));
-    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -1477,6 +1475,8 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "tell",
             tell_text(text.clone(), text_file.clone()).and_then(|text| run_joined_tell(name, text)),
         ),
+        // This machine's own lead feeds its own members here (D369).
+        Command::Feed { .. } if in_own_lead(url) => return None,
         Command::Feed {
             herd,
             dry_run,
@@ -1528,7 +1528,10 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
 /// on [`joined::hosting_from_env`] with its writes queued; `None` for the rest.
 fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
-        Command::Spawn(_) | Command::Add(_) => Some(joined::Members::Every),
+        Command::Spawn(_) | Command::Add(_) | Command::Lead(_) => Some(joined::Members::Every),
+        // A lead's broker serves its add, retire and the rest, which check every host's names.
+        Command::Broker { .. } => Some(joined::Members::Every),
+        Command::Feed { .. } => Some(joined::Members::Own),
         // Every host's, so a member hosted elsewhere is refused by name, not unknown.
         Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
             Some(joined::Members::Every)
@@ -1562,7 +1565,6 @@ fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Lead(_) => "lead",
         Command::Restart { .. } => "restart",
         Command::View { .. } => "view",
         Command::Init(_) => "init",
@@ -1575,6 +1577,11 @@ fn host_only(command: &Command) -> Option<&'static str> {
         },
         _ => return None,
     })
+}
+
+/// Whether this runs in the lead this machine hosts, joined to the authority at `url`.
+fn in_own_lead(url: &str) -> bool {
+    joined::hosting_from_env(url, joined::Members::Own).is_ok_and(|a| own_lead(&a).is_some())
 }
 
 /// This machine's view of the authority it joined, caught up.
@@ -1667,12 +1674,14 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         for line in herd::describe_served(&herd, &text, &paused) {
             println!("{line}");
         }
-        if let Some(line) = here
-            .as_ref()
-            .ok()
-            .and_then(|p| herd::gh_account_line(p, &herd))
-        {
-            println!("{line}");
+        if let Ok(here) = &here {
+            let lines = [
+                herd::gh_account_line(here, &herd),
+                herd::host_max_line(here, &herd),
+            ];
+            for line in lines.into_iter().flatten() {
+                println!("{line}");
+            }
         }
     }
     Ok(0)
@@ -2589,7 +2598,11 @@ fn run_op(
     op: &broker::Op,
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
-    let (elsewhere, reserver) = (elsewhere(), reserver());
+    let reserver = match op {
+        broker::Op::Feed { .. } => reserver()?,
+        _ => None,
+    };
+    let elsewhere = elsewhere();
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -2853,6 +2866,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     if check {
         sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
+        reserver()?;
         return Ok(0);
     }
     let path = env
@@ -2870,7 +2884,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
-    let (elsewhere, reserver) = (elsewhere(), reserver());
+    let (elsewhere, reserver) = (elsewhere(), reserver()?);
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -4867,15 +4881,19 @@ fn elsewhere() -> Option<addressed::Addressed> {
 }
 
 /// Where feed reserves names: the authority a herd has, which an embedded one isn't.
-fn reserver() -> Option<addressed::Addressed> {
-    let config = herd::config_dir_from_env()?;
-    match config::read(&config.join("config.toml")).ok()?.authority? {
-        config::AuthoritySetting::Embedded => None,
-        _ => elsewhere(),
-    }
+/// A `config.toml` that can't be read is an error, since feeding unreserved
+/// there could start a task another machine's feed starts too.
+fn reserver() -> Result<Option<addressed::Addressed>> {
+    let Some(config) = herd::config_dir_from_env() else {
+        return Ok(None);
+    };
+    let file = config::read(&config.join("config.toml"))
+        .context("feed can't tell where to reserve names")?;
+    Ok(match file.authority {
+        None | Some(config::AuthoritySetting::Embedded) => None,
+        Some(_) => elsewhere(),
+    })
 }
-
-const LEAD_OFF_HOST: &str = "a lead runs on its herd's host (D211)";
 
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
     member_on_this_host(args.host.as_deref())?;
@@ -4949,8 +4967,13 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
 }
 
 fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
-    if member_on_this_host(args.host.as_deref()).is_err() {
-        bail!(LEAD_OFF_HOST);
+    let own = serve::host_label(herd::config_dir_from_env().as_deref());
+    if let Some(host) = args
+        .host
+        .as_deref()
+        .filter(|&host| Some(host) != own.as_deref())
+    {
+        bail!("--host {host}: a lead starts on the machine that runs `lead`; run it on {host}");
     }
     let paths = Paths::of(authority).context("herd")?;
     let req = LeadRequest {

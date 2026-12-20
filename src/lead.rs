@@ -230,14 +230,23 @@ pub fn dry_run(
 
 fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<SpawnRequest> {
     let config = lead_config(paths, &req.herd)?;
-    let name = lead_name(&req.herd)?;
+    let here = ledger.host();
+    let joined = ledger.joined().then(|| here.unwrap_or_default());
+    let name = match joined {
+        Some(host) => joined_lead_name(&req.herd, host)?,
+        None => lead_name(&req.herd)?,
+    };
     let entries = ledger.entries().context("ledger")?;
-    let existing = entries
-        .values()
-        .find(|e| !e.retired && e.may_be_lead() && e.herd.as_deref() == Some(&req.herd));
+    let existing = entries.values().find(|e| {
+        !e.retired
+            && e.may_be_lead()
+            && e.herd.as_deref() == Some(&req.herd)
+            && e.hosted_elsewhere(here).is_none()
+    });
     if let Some(existing) = existing {
+        let on = joined.map(|host| format!(" on {host}")).unwrap_or_default();
         bail!(
-            "{} already has a lead, {}; retire it first",
+            "{} already has a lead{on}, {}; retire it first",
             req.herd,
             existing.name
         );
@@ -338,6 +347,23 @@ pub fn lead_name(herd: &str) -> Result<String> {
     Ok(format!("lead-{herd}"))
 }
 
+/// The lead a machine joined to its herd's authority starts, named for
+/// `host`, as the herd's host's lead holds `lead-<herd>`.
+fn joined_lead_name(herd: &str, host: &str) -> Result<String> {
+    let name = format!("lead-{herd}-{host}");
+    let valid = name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid {
+        bail!(
+            "this host, {host}, can't name {herd}'s lead here: {name} must match \
+             [a-z][a-z0-9_-]{{0,31}}; set a shorter `host` of a-z, 0-9, _ and - in config.toml"
+        );
+    }
+    Ok(name)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use crate::report::FileMailboxes;
@@ -349,7 +375,7 @@ mod tests {
     use super::*;
     use crate::herd::Paths;
     use crate::herdr::fake::{FakeHerdr, Startup};
-    use crate::ledger::{AgentRecord, MemLedger, Role};
+    use crate::ledger::{AgentRecord, FileLedger, MemLedger, Role};
     use crate::sandbox::{Sockets, Unavailable};
     use crate::worktree::{ensure_detached_worktree, testing};
 
@@ -4762,6 +4788,102 @@ mod tests {
             format!("{err:#}"),
             "a already has a lead, lead-a; retire it first"
         );
+    }
+
+    /// A lead of herd `h` on `host`.
+    fn lead_on(host: &str, name: &str, setup: &Setup) -> AgentRecord {
+        let mut ledger = MemLedger::default();
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        lead(
+            &herdr(),
+            &mut ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+        let mut record = ledger.0.remove("lead-h").unwrap();
+        record.name = name.into();
+        record.host = Some(host.into());
+        record
+    }
+
+    /// The ledger of a machine labelled `host`, joined to the authority whose
+    /// records of other hosts' members are `others`.
+    fn joined_ledger(setup: &Setup, host: &str, others: &[AgentRecord]) -> FileLedger {
+        let others = others.iter().map(|r| (r.name.clone(), r.clone())).collect();
+        let path = setup.root.join("joined-state/ledger.json");
+        FileLedger::beside(path, host.into(), others)
+    }
+
+    fn lead_in(setup: &Setup, ledger: &mut dyn Ledger) -> Result<String> {
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let (name, _, _) = lead(
+            &herdr(),
+            ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )?;
+        Ok(name)
+    }
+
+    #[test]
+    fn a_lead_on_a_joined_machine_is_named_for_its_host_beside_the_herd_hosts_lead() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let desktop_lead = lead_on("desktop", "lead-h", &setup);
+        let mut ledger = joined_ledger(&setup, "laptop", &[desktop_lead]);
+
+        let name = lead_in(&setup, &mut ledger).unwrap();
+
+        assert_eq!(name, "lead-h-laptop");
+        let record = &ledger.entries().unwrap()[&name];
+        assert!(record.is_lead());
+        assert_eq!(record.herd.as_deref(), Some("h"));
+        assert_eq!(record.host.as_deref(), Some("laptop"));
+    }
+
+    #[test]
+    fn a_second_lead_on_one_host_is_refused_naming_the_first() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+        lead_in(&setup, &mut ledger).unwrap();
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "h already has a lead on laptop, lead-h-laptop; retire it first"
+        );
+    }
+
+    #[test]
+    fn another_hosts_lead_leaves_the_herd_hosts_lead_free_to_start() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let laptop_lead = lead_on("laptop", "lead-h-laptop", &setup);
+        let mut ledger = MemLedger::default();
+        ledger.0.insert(laptop_lead.name.clone(), laptop_lead);
+
+        assert_eq!(lead_in(&setup, &mut ledger).unwrap(), "lead-h");
+    }
+
+    #[test]
+    fn a_joined_host_whose_label_cant_name_a_lead_is_refused() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = joined_ledger(&setup, "Laptop.lan", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "this host, Laptop.lan, can't name h's lead here: lead-h-Laptop.lan must match \
+             [a-z][a-z0-9_-]{0,31}; set a shorter `host` of a-z, 0-9, _ and - in config.toml"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
     }
 
     #[test]

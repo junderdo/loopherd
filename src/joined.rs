@@ -371,15 +371,8 @@ impl Folded {
                     .with_context(|| format!("{herd}'s ledger record for {name}"))?;
                 ledger.insert(name.clone(), record);
             }
-            if let Some(pause) = state["paused"].as_object() {
-                let text = |key: &str| pause.get(key).and_then(Value::as_str).map(String::from);
-                paused.insert(
-                    herd.clone(),
-                    Pause {
-                        since: text("since"),
-                        reason: text("reason"),
-                    },
-                );
+            if let Some(pause) = pause_in(state) {
+                paused.insert(herd.clone(), pause);
             }
             if let Some(definition) = state["herd"]["definition"].as_str() {
                 definitions.insert(herd.clone(), definition.to_string());
@@ -407,6 +400,82 @@ impl Folded {
             },
             gates: FoldGates(gates),
         })
+    }
+}
+
+/// The pause a herd's folded `state` holds.
+fn pause_in(state: &Value) -> Option<Pause> {
+    let pause = state["paused"].as_object()?;
+    let text = |key: &str| pause.get(key).and_then(Value::as_str).map(String::from);
+    Some(Pause {
+        since: text("since"),
+        reason: text("reason"),
+    })
+}
+
+/// Each herd's pause read from its fold's file as last synced, at every read,
+/// so a long-running broker sees a pause the herd's host sets.
+struct SyncedPaused(Place);
+
+impl SyncedPaused {
+    fn herds(&self) -> Result<Vec<String>> {
+        let listed = match fs::read_dir(&self.0.cursors) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            listed => listed.with_context(|| format!("read {}", self.0.cursors.display()))?,
+        };
+        let names = listed.map(|entry| Ok(entry?.file_name().to_string_lossy().to_string()));
+        let names: std::io::Result<Vec<String>> = names.collect();
+        Ok(names?
+            .into_iter()
+            .filter(|h| crate::herd::is_name(h))
+            .collect())
+    }
+}
+
+impl Paused for SyncedPaused {
+    fn read(&self, herd: &str) -> Reading {
+        if !crate::herd::is_name(herd) {
+            return Reading::Unpaused;
+        }
+        let path = self.0.cursor(herd);
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reading::Unpaused,
+            text => text,
+        };
+        let synced = text
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(serde_json::from_str::<Synced>(&text)?))
+            .with_context(|| format!("read {}", path.display()));
+        match synced {
+            Ok(synced) => pause_in(&synced.state).map_or(Reading::Unpaused, Reading::Paused),
+            Err(e) => Reading::Unreadable(e),
+        }
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        let readings = self.herds()?.into_iter().map(|herd| {
+            let reading = self.read(&herd);
+            (herd, reading)
+        });
+        Ok(readings
+            .filter(|(_, reading)| !matches!(reading, Reading::Unpaused))
+            .collect())
+    }
+
+    fn write(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn remove(&self, _: &str) -> Result<bool> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn stored(&self, _: &str) -> Result<Option<Stored>> {
+        Ok(None)
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
     }
 }
 
@@ -453,7 +522,7 @@ impl Place {
         }
         Ok(Fold {
             herds: Arc::new(folded.definitions),
-            paused: Arc::new(folded.paused),
+            paused: Arc::new(SyncedPaused(self.clone())),
             gates: Arc::new(folded.gates),
             members,
         })
@@ -1371,6 +1440,52 @@ mod tests {
     use crate::report::{Body, Entry, Filter, Kind};
 
     const PIN: [u8; 32] = [0xab; 32];
+
+    #[test]
+    fn a_hosting_store_reads_each_pause_from_the_fold_as_last_synced_not_as_it_started() {
+        let root = TempDir::new().unwrap();
+        let place = Place::new(root.path(), &PIN);
+        let unpaused = json!({"ledger": {}, "paused": null});
+        place
+            .save(
+                "alpha",
+                &Synced {
+                    cursor: 1,
+                    state: unpaused,
+                },
+            )
+            .unwrap();
+        let hosting = EmbeddedAuthority::hosting(
+            root.path(),
+            root.path(),
+            place.fold("desk", root.path()).unwrap(),
+        );
+        assert!(hosting.paused().read("alpha").pause().is_none());
+
+        let since = "2026-12-19T10:00:00Z";
+        let paused = json!({"ledger": {}, "paused": {"since": since, "reason": "lunch"}});
+        place
+            .save(
+                "alpha",
+                &Synced {
+                    cursor: 2,
+                    state: paused,
+                },
+            )
+            .unwrap();
+
+        let pause = hosting.paused().read("alpha").pause().unwrap();
+        assert_eq!(pause.since.as_deref(), Some(since));
+        assert_eq!(pause.reason.as_deref(), Some("lunch"));
+        assert!(hosting.paused().read("beta").pause().is_none());
+        assert_eq!(hosting.paused().all().unwrap().len(), 1);
+
+        fs::write(place.cursor("alpha"), "{").unwrap();
+        assert!(matches!(
+            hosting.paused().read("alpha"),
+            crate::pause::Reading::Unreadable(_)
+        ));
+    }
 
     fn record(name: &str, herd: &str) -> Value {
         json!({

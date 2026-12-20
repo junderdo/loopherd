@@ -385,8 +385,30 @@ loopherd restart: `restart` runs on the herd's host; this machine is joined to h
 
 They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
 `remove`. `read` refuses too: it shows
-a member's screen, which never leaves the host. `lead` refuses with `a lead
-runs on its herd's host (D211)`.
+a member's screen, which never leaves the host.
+
+A joined machine may run its own lead of a herd, beside the host's
+([D369](decisions/D369.md), [D384](decisions/D384.md)):
+
+```sh
+loopherd lead <herd>    # starts lead-<herd>-<host> here
+```
+
+- **Name.** The host's lead stays `lead-<herd>`; a joined machine's is
+  `lead-<herd>-<host>`, which must fit a member name (at most 32 of a-z,
+  0-9, `_` and `-`), else `lead` refuses and says to set a shorter `host`.
+  Its record carries `host = <label>` and reaches the host through
+  `loopherd host`'s outbox.
+- **One per host.** A second `lead` on the same host refuses, naming the
+  first. Another host's lead doesn't count.
+- **Feed.** In that lead, `feed` runs here: it runs the herd's `[queue]`
+  source in this machine's repo (`[repos]`), reserves each name through
+  `serve` (D379), and starts members in this machine's herdr; members on
+  other hosts it leaves without a line. A pause on the herd's host stops it
+  once `loopherd host` syncs. A person's `feed` here stays a request the
+  host runs.
+- **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
+  runs.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),
@@ -398,7 +420,14 @@ alpha = "~/src/alpha"   # else the herd's repo, ~ expanded on this machine
 
 [gh_accounts]
 alpha = "lapuser"       # a joined machine's {gh_account}; else the herd's recorded account
+
+[max]
+alpha = 2               # this machine's queue max for alpha; else the herd's max
 ```
+
+Every machine's feed counts only its own unretired members against `max`,
+the herd's host's included ([D369](decisions/D369.md) item 5). `loopherd
+herds` shows a `[max]` entry as `max: <n> (this host)`.
 
 On a joined machine, `add` refuses when the repo isn't a directory there:
 `alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
@@ -408,7 +437,7 @@ sends that member's `tell`, `retire`, `release` and `restart` there, and
 feed's notes and retire as `note` and `reap`; with
 `serve` down it says to start `loopherd authority serve`. `spawn` and
 `lead` take only this machine's label: a spawned member is in no herd, and
-a lead runs on its herd's host.
+a lead starts on the machine that runs `lead`.
 
 While a machine hosting members is disconnected, the herd's host waits for
 it ([D382](decisions/D382.md)). Feed leaves a member's `after_merge` and

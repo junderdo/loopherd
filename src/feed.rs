@@ -824,6 +824,8 @@ fn reap(
         let reach = match (&host, req.elsewhere) {
             (None, _) => None,
             (Some(host), Some(_)) => Some(host.as_str()),
+            // Each host reaps its own members; a joined machine reaches no other host.
+            (Some(_), None) if ledger.joined() => continue,
             (Some(host), None) => {
                 lines.push(format!(
                     "left {name}: it runs on {host}, which this feed doesn't reach"
@@ -2052,6 +2054,42 @@ mod tests {
             ledger.0["zpr-1"].params,
             Some([("number".to_string(), "1".to_string())].into())
         );
+    }
+
+    #[test]
+    fn a_hosts_max_in_config_toml_overrides_the_herds() {
+        let setup = Setup::new("printf '1\\n2\\n3\\n'", 1);
+        let config = setup.config.path().join("config.toml");
+        fs::write(config, "[max]\nprs = 2\nother = 9\n").unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-1",
+                "added zpr-2",
+                "skipped: no slot zpr-3",
+                "prs: 0 retired, 2 added, 1 skipped, 0 errors",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_source_runs_in_the_hosts_own_repo_for_the_herd() {
+        let setup = Setup::new("cat tasks", 1);
+        let here = tempfile::tempdir().unwrap();
+        fs::write(here.path().join("tasks"), "5\n").unwrap();
+        let repos = format!("[repos]\nprs = {:?}\n", here.path().display().to_string());
+        fs::write(setup.config.path().join("config.toml"), repos).unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(fed.lines[0], "added zpr-5", "{:?}", fed.lines);
     }
 
     #[test]
@@ -4431,7 +4469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_hosted_elsewhere_holds_its_slot_and_is_never_checked_or_retired() {
+    fn a_member_hosted_elsewhere_holds_no_slot_here_and_is_never_checked_or_retired() {
         let setup = Setup::with_done("printf '2\\n'", 1, "touch checked; true");
         let herdr = herdr();
         let mut ledger = ledger(&[on_laptop("zpr-1")]);
@@ -4442,13 +4480,36 @@ mod tests {
             fed.lines,
             [
                 "left zpr-1: it runs on laptop, which this feed doesn't reach",
-                "skipped: no slot zpr-2",
-                "prs: 0 retired, 0 added, 1 skipped, 0 errors"
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
             ]
         );
         assert!(!ledger.0["zpr-1"].retired);
         assert!(!setup.repo.path().join("checked").exists());
-        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_joined_machines_feed_leaves_another_hosts_members_unsaid_and_skips_their_names() {
+        let setup = Setup::with_done("printf '1\\n2\\n'", 1, "touch checked; true");
+        let herdr = herdr();
+        let mut desk = on_laptop("zpr-1");
+        desk.host = Some("desk".into());
+        let others = [(desk.name.clone(), desk)].into();
+        let path = setup.config.path().join("joined/ledger.json");
+        let mut ledger = crate::ledger::FileLedger::beside(path, "laptop".into(), others);
+
+        let req = setup.request(false, None);
+        let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: exists zpr-1",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 1 skipped, 0 errors"
+            ]
+        );
+        assert!(!setup.repo.path().join("checked").exists());
     }
 
     fn on_laptop(name: &str) -> AgentRecord {
@@ -4787,7 +4848,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_members_retire_waits_while_its_host_is_disconnected_and_keeps_its_slot() {
+    fn a_remote_members_retire_waits_while_its_host_is_disconnected_holding_no_slot_here() {
         let setup = Setup::with_done("printf '2\\n'", 1, "test -f done-{number}");
         setup.touch("done-1");
         let herdr = herdr();
@@ -4800,8 +4861,8 @@ mod tests {
             fed.lines,
             [
                 "waiting: retire for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
-                "skipped: no slot zpr-2",
-                "prs: 0 retired, 0 added, 1 skipped, 0 errors",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors",
             ]
         );
         assert_eq!(hosts.requests(), []);

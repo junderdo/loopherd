@@ -40,6 +40,9 @@ pub struct ConfigFile {
     /// The `gh` login a herd's members use on this machine, by herd.
     #[serde(default)]
     pub gh_accounts: BTreeMap<String, String>,
+    /// A herd's queue `max` on this machine, by herd, over its herd file's.
+    #[serde(default)]
+    pub max: BTreeMap<String, u32>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
@@ -798,6 +801,9 @@ fn check(text: &str) -> Result<ConfigFile> {
     }
     check_limit("shepherd.context_limit", shepherd)?;
     check_quiet(file.shepherd.as_ref().and_then(|s| s.self_restart_quiet))?;
+    if let Some((herd, max)) = file.max.iter().find(|(_, max)| **max < 1) {
+        bail!("max.{herd} must be at least 1, got {max}");
+    }
     Ok(file)
 }
 
@@ -1838,6 +1844,13 @@ mod authority_tests {
         let file = read(&config).unwrap();
         assert_eq!(file.repos["alpha"], "~/src/alpha");
         assert_eq!(file.gh_accounts["alpha"], "me-work");
+    }
+
+    #[test]
+    fn a_hosts_max_for_a_herd_must_be_at_least_1() {
+        let (_dir, config) = file("[max]\nalpha = 3\nbeta = 0\n");
+        let err = format!("{:#}", read(&config).unwrap_err());
+        assert!(err.ends_with("max.beta must be at least 1, got 0"), "{err}");
     }
 
     #[test]
