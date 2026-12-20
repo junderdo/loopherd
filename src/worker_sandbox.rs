@@ -671,6 +671,7 @@ pub fn spawn(
         Err(e) => {
             return Err(match fresh.map(|f| f.remove(&req.repo)) {
                 Some(Err(left)) => e.context(format!("{left:#}")),
+                Some(Ok(Some(moved_aside))) => e.context(moved_aside),
                 _ => e,
             });
         }
@@ -734,7 +735,8 @@ struct Fresh {
 }
 
 impl Fresh {
-    fn remove(self, repo: &Path) -> Result<()> {
+    /// The warning names a clone's moved-aside copy that wouldn't delete.
+    fn remove(self, repo: &Path) -> Result<Option<String>> {
         let removed = match &self.branch {
             Some(branch) => crate::worktree::remove_worktree_and_branch(repo, &self.dir, branch),
             None => crate::worktree::remove_worktree(repo, &self.dir),

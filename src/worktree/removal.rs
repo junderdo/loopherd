@@ -24,8 +24,8 @@ const ASKED_FILES: usize = 4096;
 /// Stops the clone's fsmonitor daemon, then moves the clone aside and
 /// deletes it. A clone that can't be moved, as Windows refuses while anything
 /// holds a file or works inside it, is left whole, failing with [`Held`]; a
-/// moved copy that won't delete is only warned about, as `path` is free.
-pub(super) fn remove(path: &Path) -> Result<()> {
+/// moved copy that won't delete is returned as a warning, as `path` is free.
+pub(super) fn remove(path: &Path) -> Result<Option<String>> {
     stop_fsmonitor(path);
     let moved = aside::free_name(path);
     let mut waits = BACKOFF.iter();
@@ -43,11 +43,9 @@ pub(super) fn remove(path: &Path) -> Result<()> {
         }
     }
     let delete = |p: &Path| std::fs::remove_dir_all(p);
-    let warning = aside::delete(path, &moved, &BACKOFF, delete, |e| held(&moved, e));
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
-    }
-    Ok(())
+    Ok(aside::delete(path, &moved, &BACKOFF, delete, |e| {
+        held(&moved, e)
+    }))
 }
 
 /// Its daemon works inside the clone; git ignores this where none runs. The

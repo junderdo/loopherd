@@ -37,7 +37,7 @@ pub(super) fn delete(
             Some(wait) => std::thread::sleep(*wait),
             None => {
                 return Some(format!(
-                    "warning: {} was moved to {} to remove, which is left ({}); delete it by hand",
+                    "{} was moved to {} to remove, which is left ({}); delete it by hand",
                     path.display(),
                     aside.display(),
                     why(&e)

@@ -358,6 +358,11 @@ pub fn retire_and_close(
                 out.push(format!("removed {}", path.display()));
                 out.extend(revoke(guard, path));
             }
+            Removal::MovedAside(moved_aside) => {
+                out.push(format!("removed {}", path.display()));
+                out.push(format!("warning: {moved_aside}"));
+                out.extend(revoke(guard, path));
+            }
             Removal::Kept(reason) => out.push(format!("kept {}: {reason}", path.display())),
         }
     }
