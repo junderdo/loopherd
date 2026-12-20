@@ -46,9 +46,10 @@ pub struct Install {
     pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
     pub git_bash: Option<Result<PathBuf, crate::shell::NoGitBash>>,
-    /// herdr's desktop app and herdr-core, which a missing herdr CLI is easily
-    /// mistaken for; from [`herdr_lookalikes`].
-    pub herdr_lookalikes: Vec<PathBuf>,
+    /// Finds herdr's desktop app and herdr-core, which a missing herdr CLI is
+    /// easily mistaken for; see [`herdr_lookalikes`]. Called only when herdr is
+    /// missing, as a dead network dir on PATH can stall the probe.
+    pub herdr_lookalikes: Box<dyn Fn() -> Vec<PathBuf>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -2649,8 +2650,9 @@ fn unreached(server: Result<Server>, install: &Install) -> Check {
 }
 
 fn missing(install: &Install) -> Check {
+    let lookalikes = (install.herdr_lookalikes)();
     let at = |kind: &str| -> Vec<String> {
-        (install.herdr_lookalikes.iter())
+        (lookalikes.iter())
             .filter(|path| lookalike_kind(path) == kind)
             .map(|path| path.display().to_string())
             .collect()
@@ -2697,28 +2699,41 @@ fn lookalike_kind(path: &Path) -> &'static str {
     }
 }
 
-/// herdr's desktop app and herdr-core on `path`, and, on Windows, the app
-/// where its installer puts it under `local_app_data`.
+/// herdr's desktop app and herdr-core on `path` and where their installers
+/// put them, which a shell opened before the install has no PATH entry for:
+/// `local_app_data`'s `Programs` on Windows, `home`'s `.local/bin` elsewhere.
 pub fn herdr_lookalikes(
     path: Option<&std::ffi::OsStr>,
     local_app_data: Option<&Path>,
+    home: Option<&Path>,
     windows: bool,
 ) -> Vec<PathBuf> {
     let suffix = if windows { ".exe" } else { "" };
-    let dirs = path.into_iter().flat_map(std::env::split_paths);
-    let on_path = dirs.filter(|dir| dir.is_absolute()).flat_map(|dir| {
-        ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
-    });
-    let installed = (local_app_data.filter(|_| windows)).map(|local| {
-        local
-            .join("Programs")
-            .join("herdr-app")
-            .join("herdr-app.exe")
-    });
+    let on_path = path.into_iter().flat_map(std::env::split_paths);
+    let installed: Vec<PathBuf> = match windows {
+        true => (local_app_data.into_iter())
+            .flat_map(|local| {
+                ["herdr-app", "herdr-core"].map(|app| local.join("Programs").join(app))
+            })
+            .collect(),
+        false => home
+            .map(|home| home.join(".local").join("bin"))
+            .into_iter()
+            .collect(),
+    };
+    let candidates = (on_path.chain(installed))
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| {
+            ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
+        })
+        .filter(|p| p.is_file());
     let mut found: Vec<PathBuf> = Vec::new();
-    for candidate in on_path.chain(installed).filter(|p| p.is_file()) {
-        if !found.iter().any(|seen| same_file(seen, &candidate)) {
-            found.push(candidate);
+    for candidate in candidates {
+        match found.iter().position(|seen| same_file(seen, &candidate)) {
+            None => found.push(candidate),
+            // An hc linked to a herdr-core later on PATH takes the definite name.
+            Some(i) if lookalike_kind(&found[i]) == MAYBE_CORE => found[i] = candidate,
+            Some(_) => {}
         }
     }
     found
@@ -3187,6 +3202,125 @@ mod tracker_tests {
     }
 }
 
+#[cfg(test)]
+mod lookalike_tests {
+    use super::*;
+
+    fn touch(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn herdr_lookalikes_on_windows_are_found_on_path_and_under_local_app_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let hc = touch(&bin.join("hc.exe"));
+        touch(&bin.join("herdr-core"));
+        let local = dir.path().join("local");
+        let app = touch(
+            &local
+                .join("Programs")
+                .join("herdr-app")
+                .join("herdr-app.exe"),
+        );
+        let core = touch(
+            &local
+                .join("Programs")
+                .join("herdr-core")
+                .join("herdr-core.exe"),
+        );
+        let home = dir.path().join("home");
+        touch(&home.join(".local").join("bin").join("herdr-app.exe"));
+        let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), true),
+            vec![hc.clone(), app.clone(), core.clone()]
+        );
+        let app_on_path = std::env::join_paths([&bin, app.parent().unwrap()]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&app_on_path), Some(&local), Some(&home), true),
+            vec![hc, app, core],
+            "the app found twice is named once"
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_off_windows_are_found_on_path_and_in_local_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let hc = touch(&bin.join("hc"));
+        touch(&bin.join("herdr-core.exe"));
+        let local = dir.path().join("local");
+        touch(
+            &local
+                .join("Programs")
+                .join("herdr-app")
+                .join("herdr-app.exe"),
+        );
+        touch(
+            &local
+                .join("Programs")
+                .join("herdr-core")
+                .join("herdr-core.exe"),
+        );
+        let home = dir.path().join("home");
+        let app = touch(&home.join(".local").join("bin").join("herdr-app"));
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), false),
+            vec![hc, app]
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let none =
+            |windows| herdr_lookalikes(Some(&path), Some(dir.path()), Some(dir.path()), windows);
+        assert!(none(true).is_empty());
+        assert!(none(false).is_empty());
+        assert!(herdr_lookalikes(None, None, None, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_search_a_dir_on_path_twice_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let app = touch(&bin.join("herdr-app"));
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&bin, &linked).unwrap();
+        let path = std::env::join_paths([&bin, &linked]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![app]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let core = touch(&bin.join("herdr-core"));
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_an_hc_link_earlier_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let core = touch(&b.join("herdr-core"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::os::unix::fs::symlink(&core, a.join("hc")).unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3370,7 +3504,7 @@ mod tests {
                 native_windows: false,
                 long_paths: None,
                 git_bash: None,
-                herdr_lookalikes: vec![],
+                herdr_lookalikes: Box::new(Vec::new),
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
@@ -4370,13 +4504,37 @@ mod tests {
     fn missing_herdr_failure(native_windows: bool, lookalikes: &[&str]) -> String {
         let mut m = machine(&ALL);
         m.install.native_windows = native_windows;
-        m.install.herdr_lookalikes = lookalikes.iter().map(PathBuf::from).collect();
+        let lookalikes: Vec<PathBuf> = lookalikes.iter().map(PathBuf::from).collect();
+        m.install.herdr_lookalikes = Box::new(move || lookalikes.clone());
         let mut herdr = herdr();
         herdr.server = Some(Server::Missing);
         let (out, code) = run(&m, &herdr);
         assert_eq!(code, 1, "{out}");
         let line = out.lines().find(|l| l.starts_with("failure herdr:"));
         line.unwrap_or_else(|| panic!("{out}")).to_string()
+    }
+
+    #[test]
+    fn herdr_lookalikes_are_not_probed_while_herdr_answers() {
+        let mut m = machine(&ALL);
+        m.install.herdr_lookalikes = Box::new(|| panic!("probed for lookalikes"));
+        let (out, code) = run(&m, &herdr());
+        assert_eq!(code, 0, "{out}");
+    }
+
+    #[test]
+    fn a_missing_herdr_probes_for_lookalikes_once() {
+        let mut m = machine(&ALL);
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = probes.clone();
+        m.install.herdr_lookalikes = Box::new(move || {
+            counted.set(counted.get() + 1);
+            vec![PathBuf::from("/opt/bin/herdr-core")]
+        });
+        let mut herdr = herdr();
+        herdr.server = Some(Server::Missing);
+        run(&m, &herdr);
+        assert_eq!(probes.get(), 1);
     }
 
     const WINDOWS_CLI: &str = r#"install the herdr CLI: powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
@@ -4444,71 +4602,6 @@ mod tests {
                  not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
             )
         );
-    }
-
-    fn touch(path: &Path) -> PathBuf {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "").unwrap();
-        path.to_path_buf()
-    }
-
-    #[test]
-    fn herdr_lookalikes_on_windows_are_found_on_path_and_under_local_app_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let core = touch(&bin.join("herdr-core.exe"));
-        touch(&bin.join("herdr-core"));
-        let local = dir.path().join("local");
-        let app = touch(&local.join("Programs/herdr-app/herdr-app.exe"));
-        let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), true),
-            vec![core.clone(), app.clone()]
-        );
-        let app_on_path =
-            std::env::join_paths([&bin, &app.parent().unwrap().to_path_buf()]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&app_on_path), Some(&local), true),
-            vec![core, app],
-            "the app found twice is named once"
-        );
-    }
-
-    #[test]
-    fn herdr_lookalikes_off_windows_are_found_on_path_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let hc = touch(&bin.join("hc"));
-        let app = touch(&bin.join("herdr-app"));
-        touch(&bin.join("herdr-core.exe"));
-        let local = dir.path().join("local");
-        touch(&local.join("Programs/herdr-app/herdr-app.exe"));
-        let linked = dir.path().join("linked");
-        std::os::unix::fs::symlink(&bin, &linked).unwrap();
-        let path = std::env::join_paths([&bin, &linked]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), false),
-            vec![app, hc],
-            "a dir on PATH twice under another name is searched once"
-        );
-    }
-
-    #[test]
-    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let core = touch(&bin.join("herdr-core"));
-        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
-        let path = std::env::join_paths([&bin]).unwrap();
-        assert_eq!(herdr_lookalikes(Some(&path), None, false), vec![core]);
-    }
-
-    #[test]
-    fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = std::env::join_paths([dir.path()]).unwrap();
-        assert!(herdr_lookalikes(Some(&path), Some(dir.path()), true).is_empty());
-        assert!(herdr_lookalikes(None, None, false).is_empty());
     }
 
     #[test]
