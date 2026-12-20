@@ -107,8 +107,12 @@ impl Recorded {
     }
 }
 
-/// [`Trust::settle`] outside tests.
-const SETTLE: Duration = Duration::from_secs(1);
+/// [`Trust::settle`]. Unit tests run no Claude to rewrite the file, so they
+/// don't wait; `grant_between` tests the rewrite.
+const SETTLE: Duration = match cfg!(test) {
+    true => Duration::ZERO,
+    false => Duration::from_secs(1),
+};
 
 /// Why [`Trust::grant`] couldn't make trust hold.
 #[derive(Debug)]
