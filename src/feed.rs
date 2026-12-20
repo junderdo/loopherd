@@ -4848,7 +4848,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_members_retire_waits_while_its_host_is_disconnected_and_keeps_its_slot() {
+    fn a_remote_members_retire_waits_while_its_host_is_disconnected_holding_no_slot_here() {
         let setup = Setup::with_done("printf '2\\n'", 1, "test -f done-{number}");
         setup.touch("done-1");
         let herdr = herdr();
@@ -4861,8 +4861,8 @@ mod tests {
             fed.lines,
             [
                 "waiting: retire for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
-                "skipped: no slot zpr-2",
-                "prs: 0 retired, 0 added, 1 skipped, 0 errors",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors",
             ]
         );
         assert_eq!(hosts.requests(), []);
