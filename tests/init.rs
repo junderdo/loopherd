@@ -451,20 +451,21 @@ fn the_worker_prompt_claims_builds_checks_opens_a_closing_pr_and_reports() {
 }
 
 #[test]
-fn the_herds_done_and_merged_checks_ask_github_as_the_account() {
+fn the_herds_done_and_merged_checks_ask_github_as_the_hosts_account_and_it_records_its_own() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
 
     let get = |key: &str| text(&fixture.loopherd(&["herd", "get", "widgets", key]).stdout);
 
+    assert_eq!(herd_toml(&fixture)["gh_account"].as_str(), Some("acme"));
     assert_eq!(
         get("template.issue.done"),
-        "\"GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets \
+        "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets \
          --json state --jq .state | grep -qx CLOSED\"\n"
     );
     assert_eq!(
         get("template.issue.merged"),
-        "\"GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} \
+        "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
          --state merged --json number --jq 'length > 0' | grep -qx true\"\n"
     );
 }
@@ -5123,7 +5124,7 @@ fn a_local_tracker_with_a_github_origin_keeps_the_pr_merged_check_and_creates_no
     assert_ok(&out);
     assert_eq!(
         fixture.herd_get("template.issue.merged"),
-        "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} \
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
          --state merged --json number --jq 'length > 0' | grep -qx true"
     );
     assert!(
@@ -6376,7 +6377,7 @@ fn diff_reads_back_the_repo_from_a_merged_that_starts_with_gh() {
     assert_ok(&init);
     let herd_file = fixture.herds().join("widgets.toml");
     let bare = fs::read_to_string(&herd_file).unwrap().replacen(
-        "merged = \"GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user acme)}} gh pr list",
+        "merged = \"GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {gh_account})}} gh pr list",
         "merged = \"gh pr list",
         1,
     );
@@ -7107,13 +7108,15 @@ fn a_credentials_herd_runs_gh_on_the_leads_own_token_where_a_hook_herd_names_the
     let credentials = Fixture::new(&["acme"]);
     assert_ok(&credentials.init(&["--merge-guard", "credentials"]));
 
-    for (fixture, gh) in [
-        (&hook, "GH_TOKEN=$(gh auth token --user acme) gh "),
+    for (fixture, login) in [
+        (&hook, "GH_TOKEN=$(gh auth token --user @) gh "),
         (
             &credentials,
-            "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user acme)} gh ",
+            "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user @)} gh ",
         ),
     ] {
+        let gh = login.replace('@', "acme");
+        let check_gh = login.replace('@', "{gh_account}");
         let herds = fixture.loopherd(&["herds"]);
         assert!(
             !text(&herds.stdout).contains("invalid"),
@@ -7131,11 +7134,11 @@ fn a_credentials_herd_runs_gh_on_the_leads_own_token_where_a_hook_herd_names_the
                 .unwrap()
                 .replace("{{", "{")
                 .replace("}}", "}");
-            assert!(check.starts_with(gh), "{check}");
+            assert!(check.starts_with(&check_gh), "{check}");
         }
         for list in [&herd["queue"]["source"], &herd["queue"]["backlog"]] {
             let list = list.as_str().unwrap().trim_start().to_string();
-            assert!(list.starts_with(gh), "{list}");
+            assert!(list.starts_with(&gh), "{list}");
         }
     }
     let lead = fs::read_to_string(credentials.herds().join("widgets-lead.md")).unwrap();
@@ -9349,9 +9352,10 @@ fn herd_upgrade_gives_a_herd_without_a_grill_the_one_init_writes_today() {
             grill["done"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("--user {account})")),
+                .contains("--user {gh_account})"),
             "{grill:?}"
         );
+        assert_eq!(herd_toml(&fixture)["gh_account"].as_str(), Some(account));
         assert_eq!(grill_prompt(&fixture), prompt);
         fs::remove_file(fixture.herds().join("old.toml")).unwrap();
         assert_ok(&fixture.loopherd(&["herds"]));
@@ -9367,7 +9371,8 @@ fn herd_upgrade_without_a_matching_gh_account_says_where_the_herd_names_one() {
     let herd = fs::read_to_string(&herd_file).unwrap();
     fs::write(
         &herd_file,
-        herd.replace("gh auth token --user acme", "gh auth token"),
+        herd.replace("gh auth token --user {gh_account}", "gh auth token")
+            .replace("gh_account = \"acme\"\n", ""),
     )
     .unwrap();
     fixture.gh_json(
@@ -12269,7 +12274,7 @@ fn with_every_template_init_writes_the_herd_byte_for_byte() {
 }
 
 #[test]
-fn init_names_the_gh_account_in_prompts_as_a_placeholder_and_in_checks_and_sources_literally() {
+fn init_names_the_gh_account_in_prompts_and_checks_as_a_placeholder_and_in_sources_literally() {
     let fixture = Fixture::new(&["acme"]);
 
     assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
@@ -12290,10 +12295,11 @@ fn init_names_the_gh_account_in_prompts_as_a_placeholder_and_in_checks_and_sourc
         for check in ["done", "merged"] {
             if let Some(check) = template.get(check) {
                 let check = check.as_str().unwrap();
-                assert!(check.contains("--user acme)"), "{name}: {check}");
+                assert!(check.contains("--user {gh_account})"), "{name}: {check}");
             }
         }
     }
+    assert_eq!(herd["gh_account"].as_str(), Some("acme"));
     for key in ["source", "backlog"] {
         let source = herd["queue"][key].as_str().unwrap();
         assert!(source.contains("--user acme)"), "{key}: {source}");
@@ -12334,13 +12340,12 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
     let upgraded = herd_toml(&fixture);
     let before: toml::Table = checks_before.parse().unwrap();
     assert_eq!(upgraded["queue"], before["queue"]);
+    assert_eq!(upgraded["gh_account"].as_str(), Some("acme"));
     for (name, template) in upgraded["template"].as_table().unwrap() {
         for check in ["done", "merged"] {
-            assert_eq!(
-                template.get(check),
-                before["template"][name].get(check),
-                "{name} {check}"
-            );
+            if let Some(check) = template.get(check).and_then(toml::Value::as_str) {
+                assert!(check.contains("--user {gh_account})"), "{name}: {check}");
+            }
         }
     }
     assert_eq!(

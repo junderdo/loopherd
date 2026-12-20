@@ -42,6 +42,9 @@ struct HerdFile {
     default: bool,
     /// The person, by name or ID, whose shepherd acts on this herd (D278 item 3); the owner person when unset.
     keeper: Option<String>,
+    /// The herd's recorded gh account, which [`crate::init::recorded_account`] reads.
+    #[serde(rename = "gh_account")]
+    _gh_account: Option<String>,
     /// The shepherd over this herd is `shepherd-<this>`; the default shepherd when unset (D336).
     shepherd: Option<String>,
     workspace: Option<String>,
@@ -4362,6 +4365,19 @@ args = ["--model", "opus"]
         assert_eq!(
             merged_check(&config.paths()).unwrap(),
             "GH_TOKEN=$(gh auth token --user 'snuedev') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn a_herd_files_gh_account_is_the_recorded_account_before_any_checks_login() {
+        let herd = "repo = \"/r\"\ngh_account = \"carol\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: carol")
         );
     }
 

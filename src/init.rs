@@ -1540,8 +1540,15 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     let credentials = herd.merge_guard == Some(MergeGuard::Credentials);
     let token = gh_token(account, herd.merge_guard);
     let gh = format!("{token} gh");
-    let check_token = template_text(&token);
     let (prompt_account, prompt_token) = prompt_account(herd, account);
+    // The herd records its account in its own key, so its checks run as the host's (D388).
+    let (check_token, gh_account_key) = match github {
+        Some(github) if !herd.literal_account => (
+            prompt_token.clone(),
+            format!("gh_account = \"{}\"\n", github.account),
+        ),
+        _ => (template_text(&token), String::new()),
+    };
     let switches = match herd.merge_guard {
         Some(MergeGuard::Credentials) => format!(
             "{}\nmerge_guard = \"credentials\"\n\n[worker]\n\
@@ -1563,6 +1570,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("ACCOUNT", prompt_account),
         ("GH", &gh),
         ("CHECK_TOKEN", &check_token),
+        ("GH_ACCOUNT_KEY", &gh_account_key),
         ("GH_TOKEN", &prompt_token),
         ("CHECKOUT_OF", checkout_of),
         ("HERD", name),
@@ -1826,15 +1834,27 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     })
 }
 
-/// The gh account the herd's checks run as, from the first `--user <login>`
-/// in a template's `done` or `merged`, `[template.issue]`'s first (D308).
+/// The gh account the herd's checks run as: the herd file's `gh_account`,
+/// else the first `--user <login>` in a template's `done` or `merged`,
+/// `[template.issue]`'s first (D308, D388).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    checks_issue_first(paths, herd)
-        .into_iter()
-        .find_map(|(_, check)| {
-            let (_, after) = check.split_once(TOKEN_FOR)?;
-            login_starting(after).map(str::to_string)
-        })
+    let recorded = herd_table(paths, herd)?
+        .get("gh_account")
+        .and_then(|login| login.as_str())
+        .filter(|login| is_github_name(login))
+        .map(str::to_string);
+    recorded.or_else(|| {
+        checks_issue_first(paths, herd)
+            .into_iter()
+            .find_map(|(_, check)| {
+                let (_, after) = check.split_once(TOKEN_FOR)?;
+                login_starting(after).map(str::to_string)
+            })
+    })
+}
+
+fn herd_table(paths: &Paths, herd: &str) -> Option<toml::Table> {
+    paths.definitions.read(herd).ok()?.parse().ok()
 }
 
 /// Each template and every login its `done` and `merged` run gh as, once
@@ -1857,9 +1877,7 @@ const TOKEN_FOR: &str = "gh auth token --user ";
 /// Each template's `done` then `merged`, with its name, `[template.issue]`
 /// first and the rest by name; none when the herd file doesn't parse.
 fn checks_issue_first(paths: &Paths, herd: &str) -> Vec<(String, String)> {
-    let Some(herd) =
-        (paths.definitions.read(herd).ok()).and_then(|text| text.parse::<toml::Table>().ok())
-    else {
+    let Some(herd) = herd_table(paths, herd) else {
         return vec![];
     };
     let Some(templates) = herd.get("template").and_then(|t| t.as_table()) else {
@@ -3158,12 +3176,13 @@ impl Recorded {
             let branch = line.strip_prefix("If ")?.split_once(" moves under you")?.0;
             Some(branch.to_string())
         });
-        let account = text
-            .split_once("gh auth token --user ")
-            .and_then(|(_, rest)| {
-                let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
-                Some(account.to_string())
-            });
+        let literal = text.split(TOKEN_FOR).skip(1).find_map(|rest| {
+            let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
+            is_github_name(account).then(|| account.to_string())
+        });
+        let account = (herd.get("gh_account").and_then(toml::Value::as_str))
+            .map(String::from)
+            .or(literal);
         Some(Recorded {
             checks_reworded: checks.len() != items.len(),
             account,
