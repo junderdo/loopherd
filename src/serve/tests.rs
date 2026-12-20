@@ -520,6 +520,7 @@ fn a_journal_from_before_escaping_names_its_herd_literally_and_keeps_taking_its_
     assert_eq!(journal_files(dir.path()).len(), 4);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_journal_from_before_escaping_listed_in_nfd_takes_its_herds_nfc_writes() {
     let dir = TempDir::new().unwrap();
@@ -531,6 +532,26 @@ fn a_journal_from_before_escaping_listed_in_nfd_takes_its_herds_nfc_writes() {
         Ok(Appended::New(2))
     );
     assert_eq!(journal_files(dir.path()), [listed]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_journal_from_before_escaping_named_in_nfd_keeps_its_herd_apart_from_the_nfc_one() {
+    let dir = TempDir::new().unwrap();
+    let nfd = format!("cafe\u{301}.{}", "jsonl");
+    let nfc = format!("caf\u{e9}.{}", "jsonl");
+    std::fs::write(dir.path().join(&nfd), line("w1", json!("nfd"))).unwrap();
+    std::fs::write(dir.path().join(&nfc), line("w1", json!("nfc"))).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(
+        log.append("cafe\u{301}", "w2", json!(2)),
+        Ok(Appended::New(2))
+    );
+    assert_eq!(
+        log.append("caf\u{e9}", "w2", json!(2)),
+        Ok(Appended::New(2))
+    );
+    assert_eq!(journal_files(dir.path()), [nfd, nfc]);
 }
 
 #[test]
@@ -741,8 +762,10 @@ fn a_journal_this_process_serves_is_refused_to_another_process() {
 fn a_dropped_authority_frees_its_dir_while_a_child_it_spawned_still_runs() {
     let dir = TempDir::new().unwrap();
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let inherited = log.lock_file().try_clone().unwrap();
     let mut child = std::process::Command::new("sleep")
         .arg("60")
+        .stdin(inherited)
         .spawn()
         .unwrap();
     drop(log);

@@ -25,11 +25,13 @@ tempfile = "3.27.0"
 toml = "1.1.8"
 toml_edit = "0.25.19"
 tungstenite = "0.30.0"
-unicode-normalization = "0.1.26"
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1.0", default-features = false }
