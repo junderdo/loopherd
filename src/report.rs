@@ -569,6 +569,7 @@ impl Marks for FileMarks<'_> {
 
     fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
         let given_up = Instant::now() + wait;
+        let mut pause = Duration::from_millis(1);
         loop {
             if let Some(held) = self.try_hold(member, kind)? {
                 return Ok(held);
@@ -583,7 +584,8 @@ impl Marks for FileMarks<'_> {
                     humantime::format_duration(wait)
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
     }
 

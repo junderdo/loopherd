@@ -2092,6 +2092,7 @@ impl std::fmt::Display for BrokersOwn {
 /// `own` when it follows that install, or to write a record it hasn't yet.
 fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::broker::Recorded {
     use crate::broker::Recorded;
+    let mut pause = Duration::from_millis(1);
     loop {
         let recorded = crate::broker::recorded(paths, lead);
         let waits = match &recorded {
@@ -2105,7 +2106,8 @@ fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::
         if !waits || std::time::Instant::now() >= *moved_by {
             return recorded;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
