@@ -593,6 +593,28 @@ fn a_pr_no_member_owns_opens_in_the_browser() {
 }
 
 #[test]
+fn a_clicked_link_that_is_not_http_is_refused_without_running_an_opener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    ledger_with_lh_1(&tmp.path().join("state"));
+    stub(&bin, "gh", "exit 1");
+    stub(&bin, "git", "exit 1");
+    stub(&bin, "xdg-open", "");
+    stub(&bin, "open", "");
+    stub(&bin, "herdr", "exit 1");
+
+    let out = clicked(tmp.path(), &bin, "file:///etc/passwd");
+
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("file:///etc/passwd"),
+        "{out:?}"
+    );
+    assert_eq!(stub_args(&bin, "xdg-open"), None);
+    assert_eq!(stub_args(&bin, "open"), None);
+}
+
+#[test]
 fn a_pr_on_a_members_branch_opens_the_popup() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
