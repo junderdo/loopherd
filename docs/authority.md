@@ -413,10 +413,12 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   machine's account for the herd: `[gh_accounts] <herd>`, else the herd's
   recorded one, with that account's `gh auth token`. Without it, `land`
   reports `<login> isn't logged in to gh on <host>` and merges nothing. Its
-  prompt's `{gh_account}` fills the same way ([D387](decisions/D387.md)).
+  prompt's `{gh_account}` fills the same way ([D388](decisions/D388.md)).
 - **Checks.** A template's `done` and `merged` may write `{gh_account}`,
   filled on the machine that runs the check: this machine's account here,
-  the recorded one on the herd's host.
+  the recorded one on the herd's host. The herd records its login as the
+  herd file's top-level `gh_account = "<login>"`, which `init` writes and
+  `herd upgrade`'s `gh-account` change adds when it rewrites the checks.
 - **`after_merge` and `install`** run here, for this machine's own members.
   The herd's host's feed leaves a member to its host's lead: `left <name>:
   <lead> reaps it on <host>`.
