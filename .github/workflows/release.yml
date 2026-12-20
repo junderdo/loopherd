@@ -40,6 +40,9 @@ jobs:
       - if: github.event_name == 'workflow_dispatch'
         run: git tag -f "$TAG"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Keyed as ci.yml's linux job, since a tag run restores only main's caches.
+        with:
+          shared-key: linux-check
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
