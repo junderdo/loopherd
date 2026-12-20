@@ -662,6 +662,26 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_entrys_name_in_its_pane_on_another_session_leaves_the_agent_a_stray() {
+        let mut gone_by = entry("a", None);
+        gone_by.retired = true;
+        let entries = ledger(vec![gone_by]);
+        let agents = [live(
+            Some("a"),
+            "w1:pa",
+            Some("sess-other"),
+            AgentStatus::Working,
+        )];
+        let all = Options {
+            all: true,
+            strays: false,
+        };
+        let view = view(&entries, Some(&agents), None, all, no_branch);
+        assert!(!view.retired.as_ref().unwrap()[0].session_mismatch);
+        assert_eq!(view.strays.count, Some(1));
+    }
+
+    #[test]
     fn a_matched_session_is_not_mismatched() {
         let entries = ledger(vec![entry("a", None)]);
         let agents = [named("a", AgentStatus::Idle)];
