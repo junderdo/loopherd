@@ -893,7 +893,7 @@ fn reap(
             continue;
         };
         if let Some(check) = merged {
-            let passed = match check.render(&member, params) {
+            let passed = match check.render(member, params) {
                 Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -916,7 +916,7 @@ fn reap(
                     // A member's host records its locks, so its reap frees them there.
                     if !req.dry_run && reach.is_none() {
                         let merged = &Outcome::Merged;
-                        lines.extend(free_locks(req.lfs, paths, req.mailboxes, &member, merged));
+                        lines.extend(free_locks(req.lfs, paths, req.mailboxes, member, merged));
                     }
                     let later = &mut reaped.deferred;
                     if after_merge(ledger, queue, req, name, &held_back, lines, later)? {
@@ -929,7 +929,7 @@ fn reap(
         let Some(check) = done else {
             continue;
         };
-        let finished = match check.render(&member, params) {
+        let finished = match check.render(member, params) {
             Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
             Err(e) => Err(format!("{e:#}")),
         };
@@ -939,7 +939,7 @@ fn reap(
             Ok(true) if req.dry_run => {
                 lines.push(format!("would retire {name}"));
                 reaped.retired += 1;
-                reaped.freed += usize::from(holds_slot(&member));
+                reaped.freed += usize::from(holds_slot(member));
                 reaped.retiring.push(name.clone());
             }
             Ok(true) => {
@@ -947,7 +947,7 @@ fn reap(
                     Outcome::Merged
                 } else {
                     let check = template.and_then(|t| queue.merged.get(t));
-                    let passed = check.map(|check| match check.render(&member, params) {
+                    let passed = check.map(|check| match check.render(member, params) {
                         Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
                         Err(e) => Err(format!("{e:#}")),
                     });
@@ -1000,8 +1000,7 @@ fn reap(
                     own_pane,
                 };
                 let mut out = vec![];
-                let (retired, freed) =
-                    retire_finished(&reaping, ledger, &member, outcome, &mut out);
+                let (retired, freed) = retire_finished(&reaping, ledger, member, outcome, &mut out);
                 match retired {
                     Ok(()) => {
                         lines.push(out.join("; "));

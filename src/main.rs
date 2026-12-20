@@ -3011,7 +3011,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo).as_token(token),
+        &land::GhCli::in_repo(repo).with_token(token),
         &mut lead_side,
         &mut watch::RealClock::start(),
     );

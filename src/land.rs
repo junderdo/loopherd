@@ -499,7 +499,7 @@ impl GhCli {
     }
 
     /// Runs gh as `token`'s account, when given, in place of the environment's.
-    pub fn as_token(self, token: Option<String>) -> GhCli {
+    pub fn with_token(self, token: Option<String>) -> GhCli {
         GhCli { token, ..self }
     }
 
