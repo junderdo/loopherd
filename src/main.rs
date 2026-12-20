@@ -2975,6 +2975,13 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     }
     let authority = authority?;
     let (elsewhere, reserver) = (elsewhere(), reserver()?);
+    let follow = broker::Follow {
+        installed: &|| installed_as(&origin.as_ref()?.path),
+        reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
+        every: Duration::from_secs(1),
+        moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
+    };
+    // Windows has no re-exec, so a broker there stays on its build until broker-restart.
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2989,12 +2996,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         paused: authority.paused(),
         locks: authority.locks(),
         gates: authority.gates(),
-        follow: Some(broker::Follow {
-            installed: &|| installed_as(&origin.as_ref()?.path),
-            reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
-            every: Duration::from_secs(1),
-            moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
-        }),
+        follow: cfg!(unix).then_some(follow),
         leash: broker::leash(),
         path,
         elsewhere: elsewhere

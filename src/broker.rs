@@ -3488,7 +3488,7 @@ pub fn inherited_lock() -> Option<std::fs::File> {
 
 /// `file` as `lead`'s lock, when it is that lock file and holds its flock.
 fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
-    let held = FileId::of_meta(&file.metadata().ok()?)?;
+    let held = FileId::of_file(&file)?;
     if Some(held) != FileId::of(&lock_file(paths, lead)) {
         return None;
     }
@@ -3822,8 +3822,14 @@ pub struct FileId {
 
 impl FileId {
     /// The file at `path`, following links.
+    #[cfg(unix)]
     pub fn of(path: &Path) -> Option<FileId> {
         FileId::of_meta(&std::fs::metadata(path).ok()?)
+    }
+
+    #[cfg(unix)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        FileId::of_meta(&file.metadata().ok()?)
     }
 
     #[cfg(unix)]
@@ -3834,10 +3840,27 @@ impl FileId {
         })
     }
 
-    /// `None`: std has no stable file id on Windows.
+    /// The file at `path`, following links: its volume serial and file index.
     #[cfg(windows)]
-    fn of_meta(_: &std::fs::Metadata) -> Option<FileId> {
-        None
+    pub fn of(path: &Path) -> Option<FileId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // Access 0 reads metadata only, so no sharing mode refuses it, even a running exe's.
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        FileId::of_file(&file)
+    }
+
+    #[cfg(windows)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        let id = crate::platform::file_id(file).ok()?;
+        Some(FileId {
+            dev: id.volume.into(),
+            ino: id.index,
+        })
     }
 }
 

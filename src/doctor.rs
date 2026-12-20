@@ -2055,10 +2055,10 @@ impl BrokersOwn {
     }
 
     /// Whether a broker running `recorded` follows this install: brokers
-    /// follow only the loopherd on PATH they were started from.
+    /// follow only the loopherd on PATH they were started from, and never on Windows.
     fn followed_by(&self, recorded: &crate::broker::Binary) -> bool {
         let path = recorded.path.to_string_lossy();
-        self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
+        cfg!(unix) && self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
     }
 }
 
