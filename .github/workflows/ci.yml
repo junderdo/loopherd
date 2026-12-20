@@ -84,13 +84,10 @@ jobs:
             $tests = Get-ChildItem tests -Filter *.rs | Where-Object BaseName -ne init | ForEach-Object { '--test'; $_.BaseName }
             cargo test --locked --no-fail-fast --bins @tests
           }
+      # Not cargo run: without the Windows dev-dependency's windows-sys features it
+      # rebuilds the dependencies and overwrites the binary the live step's tests use.
       - if: matrix.shard == 'rest'
         run: ./target/debug/loopherd.exe --version
-      - name: DIAGNOSTIC (temporary) why a build after init's tests is stale
-        if: matrix.shard == 'init'
-        env:
-          CARGO_LOG: cargo::core::compiler::fingerprint=info
-        run: cargo build --locked --bins 2>&1 | Select-String -Pattern 'stale|dirty|Compiling|Finished|changed'
       - name: Live smoke test against herdr's Windows build
         if: matrix.shard == 'rest'
         shell: pwsh
