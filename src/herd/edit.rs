@@ -755,8 +755,8 @@ sandbox = "require"
         assert_ne!(fs::metadata(&file).unwrap().ino(), before);
         assert_eq!(
             fs::read_dir(paths.herds_dir()).unwrap().count(),
-            2,
-            "h.toml and its lock"
+            3,
+            "h.toml, its lock and the folder's lock"
         );
     }
 
