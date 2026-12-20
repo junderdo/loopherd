@@ -439,3 +439,23 @@ fn the_pairing_qr_is_square() {
     assert!(lines.iter().all(|l| l.chars().count() == width), "{qr}");
     assert_eq!(lines.len(), width.div_ceil(2), "{qr}");
 }
+
+#[test]
+fn each_herd_and_its_timeline_collapse_remembered_in_the_browsers_storage() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "const OPEN = \"loopherd-open\";",
+        "const OPEN_BY_DEFAULT = { herd: true, timeline: false };",
+        "localStorage.setItem(OPEN, JSON.stringify(saved));",
+        "collapsible(herd.name, \"herd\", heading",
+        "collapsible(herd.name, \"timeline\", el(\"summary\"",
+        "\"question waiting\"",
+        "members.length === 1 ? \"member\" : \"members\"",
+        "details.tell[open] textarea",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+    let style = http(&served, "GET", "/phone.css", None, "").body;
+    assert!(style.contains("summary h2"), "phone.css lacks summary h2");
+}

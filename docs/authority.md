@@ -548,6 +548,12 @@ change. From it you can tell a member, answer a member's question, feed a
 herd, and pause or resume one. Each runs on the host as the joined
 machine's commands do. It never shows a member's screen.
 
+Each herd collapses from its heading, which still shows the herd's name,
+member count, paused state, and whether a question is waiting. Each herd's
+Mailbox, its report timeline, collapses on its own. Herds start open and
+timelines collapsed; the page remembers which are open per herd in the
+browser's storage, across updates and reloads.
+
 1. On the host, run `loopherd authority pair` (with `--person <name>` for
    someone else's phone) and scan the QR with the phone's camera.
 2. The browser warns that the certificate isn't trusted, since it is
