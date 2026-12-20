@@ -5539,6 +5539,7 @@ mod tests {
     fn no_os_opens_a_link_holding_whitespace_a_quote_or_a_control_character() {
         let refused = [
             r#"https://x\" C:\Windows\System32\calc.exe"#,
+            r#"https://github.com/o/r/pull/7"x"#,
             "https://github.com/o/r/pull/7 extra",
             "https://github.com/o/r/pull/7\textra",
             "https://github.com/o/r/pull/7\n",
