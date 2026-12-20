@@ -460,6 +460,10 @@ fn twins_journaled_on_a_case_sensitive_filesystem_both_keep_writing_to_their_own
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("Web.jsonl"), line("u1", json!("upper"))).unwrap();
     std::fs::write(dir.path().join("web.jsonl"), line("l1", json!("lower"))).unwrap();
+    // A filesystem that folds case wrote one file, so the twins never existed.
+    if journal_files(dir.path()).len() != 2 {
+        return;
+    }
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
     assert_eq!(
         log.append("Web", "u2", json!("upper")),
