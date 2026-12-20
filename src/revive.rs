@@ -4913,14 +4913,8 @@ mod tests {
             None
         );
         assert_eq!(
-            sandbox::check_running(
-                &req.paths,
-                "lead-h",
-                "h",
-                &revived.claude_args,
-                revived.sockets_unblocked.as_deref()
-            )
-            .unwrap(),
+            sandbox::check_running(&req.paths, &crate::process::FakeProcs::pane(), revived, "h")
+                .unwrap(),
             sandbox::Running::Sandboxed(vec![])
         );
     }

@@ -114,10 +114,16 @@ fn system_dirs() -> Vec<PathBuf> {
 }
 
 /// This process's start, as loopherd reads a process's.
-#[cfg(unix)]
 #[allow(dead_code)]
 pub fn own_start() -> String {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    start_of(std::process::id())
+}
+
+/// Process `pid`'s start, as loopherd reads a process's.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn start_of(pid: u32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     stat[stat.rfind(')').unwrap() + 1..]
         .split_whitespace()
         .nth(19)
@@ -127,25 +133,25 @@ pub fn own_start() -> String {
 
 #[cfg(windows)]
 #[allow(dead_code)]
-pub fn own_start() -> String {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+pub fn start_of(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
     };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: four FILETIMEs for the call to fill, and this process's pseudo-handle.
-    let ok = unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: OpenProcess takes no pointers; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: four FILETIMEs for the call to fill, and `process` is open.
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: opened above, and closed only here.
+    unsafe { CloseHandle(process) };
+    assert_ne!(ok, 0, "{error}");
     (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)).to_string()
 }
 
