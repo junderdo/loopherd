@@ -265,7 +265,7 @@ commands are the owner person's, a shepherd's watch tags `out of work`
 and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
 its watches send no `[notify]` for that herd. A lead's `handoff` and `no
 start after handoff` lines are the lead's own machine's shepherd's, whoever
-keeps the herd ([D387](decisions/D387.md)); every other machine's watch
+keeps the herd ([D389](decisions/D389.md)); every other machine's watch
 ends them `(on <host>)`.
 Give a herd a keeper on the host:
 
@@ -414,7 +414,7 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   runs.
 - **Its shepherd.** Only this machine can revive the lead's pane, so this
   machine's shepherd acts on its `handoff` and `no start after handoff`
-  lines ([D387](decisions/D387.md)). Keep a shepherd's `loopherd watch`
+  lines ([D389](decisions/D389.md)). Keep a shepherd's `loopherd watch`
   running here over the herd: it asks `<lead> no start after handoff` of
   this machine's leads, and ends other machines' leads' handoffs `(on
   <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads

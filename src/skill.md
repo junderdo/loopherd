@@ -209,7 +209,7 @@ it by label (D280):
 Only a herd's keeper's shepherd acts (D278): `keeper`, else the
 owner. Others' herds' `out of work` and `merged` end `(keeper: <name>)`,
 no `[notify]`. A lead's handoff lines end `(on <host>)` when it runs
-elsewhere, for that host's shepherd (D387). Act on no tag.
+elsewhere, for that host's shepherd (D389). Act on no tag.
 
 ### A task's life
 
