@@ -2354,7 +2354,8 @@ impl Dir {
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op,
-    /// or `None` while it can't be opened yet.
+    /// or `None` while it can't be opened yet. One held open past the longest a
+    /// lead waits for an answer is refused, so it never runs once its lead has given up.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
         use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
         use windows_sys::Win32::Foundation::{
@@ -2365,14 +2366,28 @@ impl Dir {
         // Opened as any entry, so only what it is refuses it as not a plain file.
         let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
             Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                // Unread, so its op's own wait is unknown; a gate's is the longest any op has.
+                let remote =
+                    crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
+                let longest = GATE_WITHIN + origin_wait(remote);
+                let past_every_wait = (name.strip_suffix(".json").and_then(requested_at))
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age > longest);
+                if past_every_wait {
+                    bail!(
+                        "not run: another process kept it open past the longest a lead waits \
+                         for an answer ({}): {e}",
+                        humantime::format_duration(longest)
+                    );
+                }
+                return Ok(None);
+            }
+            // Withdrawn, so no reply: it can't be opened again, and its name goes once let go.
             Err(e)
-                if [
-                    ERROR_SHARING_VIOLATION,
-                    ERROR_DELETE_PENDING,
-                    ERROR_FILE_NOT_FOUND,
-                ]
-                .map(|code| Some(code as i32))
-                .contains(&e.raw_os_error()) =>
+                if [ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND]
+                    .map(|code| Some(code as i32))
+                    .contains(&e.raw_os_error()) =>
             {
                 return Ok(None);
             }
@@ -2601,21 +2616,14 @@ mod windows_dir {
     }
 
     /// Deletes `entry` the pre-POSIX way: its name stays listed until its last handle closes.
+    /// A read-only attribute cleared for it is set again when the delete still fails.
     pub fn mark_deleted(entry: &File) -> io::Result<()> {
         // This class can't ignore the read-only attribute, so it is cleared first; never
         // through a hard link, whose attributes are its other names' too.
         let attributes = entry.metadata()?.file_attributes();
-        if attributes & FILE_ATTRIBUTE_READONLY != 0 && crate::platform::file_id(entry)?.links == 1
+        let cleared = if attributes & FILE_ATTRIBUTE_READONLY != 0
+            && crate::platform::file_id(entry)?.links == 1
         {
-            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
-                0 => FILE_ATTRIBUTE_NORMAL,
-                left => left,
-            };
-            // Zero times leave them as they are.
-            let basic = FILE_BASIC_INFO {
-                FileAttributes: writable,
-                ..Default::default()
-            };
             // Asked for only here: unlike DELETE, the folder's rights can't grant it.
             // SAFETY: `entry` keeps its handle open for the call.
             let writing = unsafe {
@@ -2631,19 +2639,15 @@ mod windows_dir {
             }
             // SAFETY: ReOpenFile just returned this handle, owned by nothing else.
             let writing = unsafe { File::from_raw_handle(writing) };
-            // SAFETY: `basic` is the struct this class takes, sized to match, and `writing` is open.
-            if unsafe {
-                SetFileInformationByHandle(
-                    writing.as_raw_handle(),
-                    FileBasicInfo,
-                    (&raw const basic).cast(),
-                    std::mem::size_of_val(&basic) as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
+                0 => FILE_ATTRIBUTE_NORMAL,
+                left => left,
+            };
+            set_attributes(&writing, writable)?;
+            Some(writing)
+        } else {
+            None
+        };
         let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: `plain` is the struct this class takes, sized to match, and `entry` is open.
         if unsafe {
@@ -2652,6 +2656,31 @@ mod windows_dir {
                 FileDispositionInfo,
                 (&raw const plain).cast(),
                 std::mem::size_of_val(&plain) as u32,
+            )
+        } == 0
+        {
+            let e = io::Error::last_os_error();
+            if let Some(writing) = cleared {
+                let _ = set_attributes(&writing, attributes);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn set_attributes(file: &File, attributes: u32) -> io::Result<()> {
+        // Zero times leave them as they are.
+        let basic = FILE_BASIC_INFO {
+            FileAttributes: attributes,
+            ..Default::default()
+        };
+        // SAFETY: `basic` is the struct this class takes, sized to match, and `file` is open.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const basic).cast(),
+                std::mem::size_of_val(&basic) as u32,
             )
         } == 0
         {
@@ -2729,7 +2758,8 @@ impl Dir {
         }
     }
 
-    /// Request `name`, refusing anything but a small regular file of one known op.
+    /// Request `name`, refusing anything but a small regular file of one known op,
+    /// or `None` once it is gone, withdrawn since it was listed.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
         let c_name = CString::new(name)?;
         // SAFETY: openat on a descriptor `self` keeps open and a C string.
@@ -2741,6 +2771,9 @@ impl Dir {
             )
         };
         if fd < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
             bail!("not a request: not a plain file");
         }
         // SAFETY: openat just returned this descriptor, owned by nothing else.
@@ -2974,22 +3007,23 @@ impl Client {
                     }
                     _ => "check before asking again".into(),
                 };
-                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
-                let kept = withdrawal
-                    .err()
-                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
-                if let Some(e) = kept {
-                    bail!(
-                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
-                         withdrawn ({e}), so the broker may still run it; {check}",
-                        op.command(),
-                    );
-                }
                 let started = self.replies.join(format!("{id}.started")).exists();
                 if started || !marks_starts(&self.lock) {
                     bail!(
                         "{lead}'s broker didn't answer {} within {waited}; it may still be carrying it out, \
                          so {check}, and check the broker with loopherd doctor",
+                        op.command(),
+                    );
+                }
+                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
+                let kept = withdrawal
+                    .err()
+                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
+                if let Some(e) = kept {
+                    let _ = std::fs::remove_file(&note);
+                    bail!(
+                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
+                         withdrawn ({e}), so the broker may still run it; {check}",
                         op.command(),
                     );
                 }
@@ -7179,21 +7213,24 @@ mod tests {
         assert_eq!(left.count(), 0);
     }
 
-    #[test]
-    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+    /// The error of a tell that times out after 500ms on a request the client can't withdraw,
+    /// under a lock recording `record`; `started` marks it started first. `None` as root.
+    fn unwithdrawable_tell(record: &str, started: bool) -> Option<String> {
         use std::os::unix::fs::PermissionsExt;
         if is_root() {
-            return;
+            return None;
         }
         let world = World::new();
         let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
-        std::fs::write(lock_file(&world.paths, "lead-h"), "300\nmarks\n").unwrap();
+        std::fs::write(lock_file(&world.paths, "lead-h"), record).unwrap();
         let client = Client {
             answer_within: Some(Duration::from_millis(500)),
             ..world.client()
         };
         let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
         std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
         let mode = |mode| {
             std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
         };
@@ -7201,15 +7238,20 @@ mod tests {
             let requests = requests.clone();
             move || {
                 // The rename, not the dotted temp file before it, so the chmod can't fail the write.
+                let mut name = None;
                 wait_for("the client never wrote its request", || {
-                    std::fs::read_dir(&requests).unwrap().any(|entry| {
-                        let name = entry.unwrap().file_name();
-                        let name = name.to_string_lossy();
-                        name.ends_with(".json") && !name.starts_with('.')
-                    })
+                    name = std::fs::read_dir(&requests).unwrap().find_map(|entry| {
+                        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                        (name.ends_with(".json") && !name.starts_with('.')).then_some(name)
+                    });
+                    name.is_some()
                 });
                 std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(0o555))
                     .unwrap();
+                if started {
+                    let id = name.unwrap().replace(".json", "");
+                    std::fs::write(replies.join(format!("{id}.started")), "").unwrap();
+                }
             }
         });
 
@@ -7218,7 +7260,16 @@ mod tests {
         locking.join().unwrap();
         let left = std::fs::read_dir(&requests).unwrap().count();
         mode(0o755);
-        let err = format!("{err:#}");
+        assert_eq!(left, 1);
+        Some(format!("{err:#}"))
+    }
+
+    #[test]
+    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+        let Some(err) = unwithdrawable_tell("300\nmarks\n", false) else {
+            return;
+        };
+
         assert!(
             err.starts_with(
                 "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
@@ -7229,7 +7280,33 @@ mod tests {
             err.ends_with("so the broker may still run it; check before asking again"),
             "{err}"
         );
-        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn a_started_request_that_cant_be_withdrawn_may_still_be_running() {
+        let Some(err) = unwithdrawable_tell("300\nmarks\n", true) else {
+            return;
+        };
+
+        assert_eq!(
+            err,
+            "lead-h's broker didn't answer tell within 500ms; it may still be carrying it out, \
+             so check before asking again, and check the broker with loopherd doctor"
+        );
+    }
+
+    #[test]
+    fn a_request_that_cant_be_withdrawn_from_a_broker_that_writes_no_start_marks_may_still_be_running()
+     {
+        let Some(err) = unwithdrawable_tell("300", false) else {
+            return;
+        };
+
+        assert_eq!(
+            err,
+            "lead-h's broker didn't answer tell within 500ms; it may still be carrying it out, \
+             so check before asking again, and check the broker with loopherd doctor"
+        );
     }
 
     #[test]
@@ -9780,6 +9857,16 @@ mod tests {
             "{answer:?}"
         );
         assert!(!requests.path().join("1-1-0.json").exists());
+    }
+
+    #[test]
+    fn a_request_gone_before_it_is_read_is_left_unrefused() {
+        let requests = tempfile::tempdir().unwrap();
+        let requests_dir = Dir::open(requests.path(), &[]).unwrap();
+
+        let gone = requests_dir.read_request("1-1-0.json");
+
+        assert!(matches!(gone, Ok(None)), "{gone:?}");
     }
 
     /// Herd `c` on a GitHub repo, whose lead `lead-c` guards merges by
@@ -12492,25 +12579,99 @@ mod windows_tests {
         windows_dir::open_at(&requests.0, name, windows_dir::REMOVING, FILE_OPEN, 0).unwrap()
     }
 
-    #[test]
-    fn a_request_held_without_sharing_is_left_for_a_later_round() {
+    fn held_without_sharing(path: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
-        let (_root, requests, path) = one_request();
-        let held = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .open(&path)
-            .unwrap();
+            .open(path)
+            .unwrap()
+    }
 
-        let while_held = requests.read_request("0-001.json");
+    #[test]
+    fn a_request_held_without_sharing_is_left_for_a_later_round() {
+        let (root, requests, _) = one_request();
+        let name = format!("{}.json", new_id());
+        let path = root.path().join("broker/lead-h/requests").join(&name);
+        std::fs::write(&path, TELL).unwrap();
+        let held = held_without_sharing(&path);
+
+        let while_held = requests.read_request(&name);
         drop(held);
 
         assert!(matches!(while_held, Ok(None)), "{while_held:?}");
-        let once_let_go = requests.read_request("0-001.json");
+        let once_let_go = requests.read_request(&name);
         assert!(
             matches!(once_let_go, Ok(Some(Op::Tell { .. }))),
             "{once_let_go:?}"
         );
+    }
+
+    #[test]
+    fn a_request_held_without_sharing_past_every_wait_is_refused() {
+        let (_root, requests, path) = one_request();
+        let held = held_without_sharing(&path);
+
+        let while_held = requests.read_request("0-001.json");
+        drop(held);
+
+        let why = format!("{:#}", while_held.unwrap_err());
+        assert!(
+            why.starts_with(
+                "not run: another process kept it open past the longest a lead waits for an answer"
+            ),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_tell_held_open_past_the_clients_wait_may_still_run() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let _lock = take_lock(&paths, "lead-h").unwrap().unwrap();
+        std::fs::write(lock_file(&paths, "lead-h"), format!("300\n{MARKS}\n")).unwrap();
+        let client = Client {
+            answer_within: Some(Duration::from_millis(500)),
+            ..Client::for_lead(&paths, "lead-h")
+        };
+        let requests = requests_dir(&paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        let holding = std::thread::spawn(move || {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(
+                    Instant::now() < given_up,
+                    "the client never wrote its request"
+                );
+                let written = std::fs::read_dir(&requests).unwrap().find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name()?.to_str()?;
+                    (name.ends_with(".json") && !name.starts_with('.')).then_some(path)
+                });
+                if let Some(path) = written {
+                    return held_without_sharing(&path);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let err = format!("{:#}", client.call(&tell_op()).unwrap_err());
+        drop(holding.join().unwrap());
+
+        assert!(
+            err.starts_with(
+                "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("so the broker may still run it; check before asking again"),
+            "{err}"
+        );
+    }
+
+    fn tell_op() -> Op {
+        serde_json::from_str::<Request>(TELL).unwrap().op
     }
 
     #[test]

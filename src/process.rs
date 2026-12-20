@@ -134,12 +134,20 @@ mod os {
     pub fn listed() -> Vec<(u32, u32)> {
         snapshot()
             .into_iter()
-            .map(|(pid, parent, _)| (pid, parent))
+            .map(|listed| (listed.pid, listed.parent))
             .collect()
     }
 
-    /// Every process running now, with its parent and image name.
-    fn snapshot() -> Vec<(u32, u32, String)> {
+    struct Listed {
+        pid: u32,
+        parent: u32,
+        image: String,
+        threads: u32,
+    }
+
+    /// Every process running now, with its parent and image name, and those that
+    /// have exited while a handle keeps them, which have no threads left.
+    fn snapshot() -> Vec<Listed> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -156,18 +164,27 @@ mod os {
             let name = &entry.szExeFile;
             let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
             let image = String::from_utf16_lossy(&name[..len]);
-            listed.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
+            listed.push(Listed {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                image,
+                threads: entry.cntThreads,
+            });
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
         listed
     }
 
-    /// Whether `pid` runs; one this process may not open runs too, as EPERM says on Unix.
+    /// Whether `pid` runs; one this process may not open runs too while it has
+    /// threads, as EPERM says on Unix, though a pid another user reused still counts.
     pub fn alive(pid: u32) -> bool {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
-            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+            Err(e) => {
+                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && snapshot().iter().any(|p| p.pid == pid && p.threads > 0)
+            }
         }
     }
 
@@ -354,7 +371,7 @@ mod os {
         let roots = super::CloneRoots::of(given, &dir);
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
-        for (pid, _, image) in snapshot() {
+        for Listed { pid, image, .. } in snapshot() {
             match super::classify(mine, session(pid)) {
                 super::Scan::Skip => {}
                 super::Scan::Unread => working.unread += 1,
@@ -1814,6 +1831,19 @@ mod tests {
                 assert_eq!(read, None, "pid {pid}, refused with {refused}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_is_dead_once_it_has_exited_though_a_handle_keeps_it() {
+        let (mut child, impersonating) = refusing_child();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+
+        let exited_alive = alive(child.0.id());
+        drop(impersonating);
+
+        assert!(!exited_alive);
     }
 
     #[test]
