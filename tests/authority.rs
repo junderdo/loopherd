@@ -353,6 +353,29 @@ fn status_once(laptop: &Machine, status: &str) -> Value {
 }
 
 #[test]
+fn a_joined_laptops_herds_shows_its_own_max_for_a_herd() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(
+        desktop.config().join("herds/alpha.toml"),
+        "repo = \"/r\"\n[template.pr]\nparams = [\"n\"]\nprompt = \"go\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 1\n",
+    )
+    .unwrap();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{joined}[max]\nalpha = 3\n")).unwrap();
+
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("(template pr, max 1,"), "{out}");
+    assert!(out.contains("\n  max: 3 (this host)\n"), "{out}");
+}
+
+#[test]
 fn a_joined_laptop_reads_the_desktops_herds_live() {
     let desktop = desktop_with_a_herd();
     let laptop = Machine::new();
@@ -447,14 +470,11 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
             "{verb}: {err}"
         );
     }
+    // A lead starts here from the herd file the fold holds (D369).
     let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
     assert_eq!(
         (out.as_str(), err.as_str(), code),
-        (
-            "",
-            "loopherd lead: a lead runs on its herd's host (D211)\n",
-            Some(1)
-        )
+        ("", "loopherd lead: herd: alpha has no [lead]\n", Some(1))
     );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
     let (out, err, code) = laptop.run_loopherd(&["shepherd", "claim", "--split", "alpha"], "");
@@ -521,7 +541,10 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     assert_ne!(code, Some(0));
 
     let (out, err, code) = laptop.run_loopherd(&["status"], "");
-    assert_eq!((out.as_str(), code), ("", Some(1)));
+    assert_eq!(code, Some(1));
+    // What it last synced, marked stale.
+    assert!(out.starts_with("alpha  stale since "), "{out}");
+    assert!(out.contains("lh-1"), "{out}");
     let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
     assert!(err.starts_with(unreachable), "{err}");
 }

@@ -639,13 +639,15 @@ pub fn add(
     })
 }
 
-/// How many unretired ledger entries belong to `herd`, not counting its
-/// lead or members that hold no slot.
+/// How many unretired ledger entries of this host's belong to `herd`, not
+/// counting its lead or members that hold no slot: `max` is each host's.
 pub fn members(ledger: &dyn Ledger, herd: &str) -> Result<usize> {
     let entries = ledger.entries().context("ledger")?;
+    let here = ledger.host();
     Ok(entries
         .values()
         .filter(|e| holds_slot(e) && e.herd.as_deref() == Some(herd))
+        .filter(|e| e.hosted_elsewhere(here).is_none())
         .count())
 }
 
@@ -751,8 +753,9 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let checks = MemberChecks {
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
         done: checks_of(&file, "done", |t| t.done.as_deref())?,
         merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
     };
@@ -770,6 +773,7 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     let Some(queue) = &file.queue else {
         return Ok(None);
     };
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let mut templates = BTreeMap::new();
     let mut attended = BTreeSet::new();
     let mut slotless = BTreeSet::new();
@@ -796,10 +800,10 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
         slotless,
         source: queue.source.clone(),
         backlog: queue.backlog.clone(),
-        max: queue.max as usize,
+        max: host_max(&local, herd).unwrap_or(queue.max as usize),
         low_at: queue.low_at() as usize,
         max_waiting: queue.max_waiting.map(|w| w as usize),
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
     }))
 }
 
@@ -1193,8 +1197,9 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
     check_lead_prompt(&prompt).context("lead")?;
     let gh_account = gh_account(paths, herd, &prompt, None).context("lead")?;
     let defaults = lead_defaults(paths)?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     Ok(LeadConfig {
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
         workspace: file.workspace,
         prompt,
         switches: lead.switches().over(&defaults),
@@ -1253,6 +1258,11 @@ pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
 fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> PathBuf {
     let repo = local.repos.get(herd).map_or(repo, String::as_str);
     expand_home(repo, &paths.home)
+}
+
+/// `[max] <herd>` in this machine's `config.toml`, which overrides the herd's `max` here.
+fn host_max(local: &ConfigFile, herd: &str) -> Option<usize> {
+    local.max.get(herd).map(|&max| max as usize)
 }
 
 /// A herd's file parsed without checking its values.
@@ -1649,6 +1659,13 @@ pub fn herds(
                 )));
                 lines.extend(usages);
                 lines.extend(gh_account_line(paths, &herd));
+                lines.extend(host_max_line(paths, &herd));
+                let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+                lines.extend(
+                    gh_account::faults(paths, &local, &herd)
+                        .into_iter()
+                        .map(|fault| format!("  warning: {}; {}", fault.what, fault.fix)),
+                );
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -2216,8 +2233,8 @@ fn gh_account(
         .or_else(|| crate::init::recorded_account(paths, herd));
     let Some(account) = account else {
         bail!(
-            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
-             `gh auth token --user <login>` in a template's merged check"
+            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
+            gh_account::RECORD_ONE
         );
     };
     Ok(Some((GH_ACCOUNT.to_string(), account)))
@@ -2230,6 +2247,14 @@ pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
     let account = gh_account::on_this_host(paths, &local, herd)?;
     let here = if local.joined() { " (this host)" } else { "" };
     Some(format!("  gh account: {account}{here}"))
+}
+
+/// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
+pub fn host_max_line(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let max = host_max(&local, herd)?;
+    load(paths, herd).ok()?.queue?;
+    Some(format!("  max: {max} (this host)"))
 }
 
 /// Fails as `feed` does when `herd` has no herd file.
@@ -3820,6 +3845,67 @@ args = ["--model", "opus"]
         );
     }
 
+    #[test]
+    fn herds_warns_of_a_prompt_writing_gh_account_on_a_herd_that_records_none() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    [template.grill]\nparams = [\"key\"]\nprompt = \"push as {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(
+            report,
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
+             \x20 loopherd add h grill <key>\n\
+             \x20 loopherd add h issue\n\
+             \x20 warning: template grill's prompt writes {gh_account}, but herd h records no gh \
+             account; name it with `gh auth token --user <login>` in a template's merged check"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_templates_whose_checks_run_gh_as_different_logins() {
+        let herd = format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.groom]\nparams = []\nprompt = \"go\"\n\
+             done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n\
+             [template.chat]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user snuedev) gh pr list\"\n"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  gh account: snuedev\n  warning: templates' checks run gh as different \
+                 logins: issue as snuedev, chat as snuedev, groom as bob, so herd h records \
+                 snuedev; run every template's done and merged as one login"
+            ),
+            "{report}"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_one_template_whose_checks_run_gh_as_two_logins() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                    merged = \"GH_TOKEN=$(gh auth token --user bob) gh pr view\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  warning: templates' checks run gh as different logins: issue as acme, \
+                 issue as bob, so herd h records acme; run every template's done and merged \
+                 as one login"
+            ),
+            "{report}"
+        );
+    }
+
     /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
     fn joined_laptop(config: &Config, rest: &str) {
         let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");
@@ -4040,6 +4126,44 @@ args = ["--model", "opus"]
         assert_eq!(default.repo, PathBuf::from("/home/me/r"));
         assert_eq!(overridden.repo, PathBuf::from("/home/me/src/r"));
         assert_eq!(repo(&paths, "h").unwrap(), PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_starts_in_the_hosts_own_repo_for_the_herd() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \"lead\"\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let lead = lead_config(&paths, "h").unwrap();
+
+        assert_eq!(lead.repo, PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_runs_its_queue_and_its_members_checks_in_the_hosts_own_repo() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\ndone = \"true\"\n\
+             [queue]\ntemplate = \"a\"\nsource = \"true\"\nmax = 1\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let (checks, queue) = lead_checks(&paths, "h").unwrap();
+
+        assert_eq!(checks.repo, PathBuf::from("/home/me/src/r"));
+        assert_eq!(queue.unwrap().repo, PathBuf::from("/home/me/src/r"));
     }
 
     #[test]

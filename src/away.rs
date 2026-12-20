@@ -1,0 +1,136 @@
+//! What a herd's fold says of the hosts its members run on: whether each
+//! is connected, and the steps waiting for one that isn't (D328 item 8).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+
+use crate::broker::Elsewhere;
+use crate::ledger::Ledger;
+
+/// One herd's fold's `hosts` and `waiting`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Away {
+    /// When each host the fold says is disconnected went.
+    disconnected: BTreeMap<String, String>,
+    waiting: BTreeMap<String, Wait>,
+}
+
+/// Each herd's [`Away`], and when they were read from the authority, when
+/// that wasn't just now. A herd's member reads only its own herd's, since
+/// serve stops publishing a host to a herd left with no member on it.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HerdsAway {
+    herds: BTreeMap<String, Away>,
+    stale_since: Option<String>,
+}
+
+/// A step the herd's host left for a member until its host comes back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wait {
+    pub step: String,
+    pub host: String,
+}
+
+impl Away {
+    pub fn of(state: &Value) -> Away {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let hosts = state["hosts"].as_object().into_iter().flatten();
+        let disconnected = hosts
+            .filter(|(_, host)| host["connected"] == false)
+            .map(|(name, host)| (name.clone(), text(&host["since"])))
+            .collect();
+        let waits = state["waiting"].as_object().into_iter().flatten();
+        let waiting = waits
+            .map(|(member, wait)| {
+                let wait = Wait {
+                    step: text(&wait["step"]),
+                    host: text(&wait["host"]),
+                };
+                (member.clone(), wait)
+            })
+            .collect();
+        Away {
+            disconnected,
+            waiting,
+        }
+    }
+
+    /// When `host` disconnected, while the fold says it is.
+    pub fn disconnected_since(&self, host: &str) -> Option<&str> {
+        self.disconnected.get(host).map(String::as_str)
+    }
+
+    pub fn waiting(&self, member: &str) -> Option<&Wait> {
+        self.waiting.get(member)
+    }
+}
+
+impl HerdsAway {
+    pub fn insert(&mut self, herd: &str, away: Away) {
+        self.herds.insert(herd.to_string(), away);
+    }
+
+    pub fn herd(&self, herd: &str) -> Option<&Away> {
+        self.herds.get(herd)
+    }
+
+    /// These, read from folds last synced `since`, while the authority can't be reached.
+    pub fn stale(self, since: String) -> HerdsAway {
+        HerdsAway {
+            stale_since: Some(since),
+            ..self
+        }
+    }
+
+    pub fn stale_since(&self) -> Option<&str> {
+        self.stale_since.as_deref()
+    }
+}
+
+pub fn waiting_line(step: &str, member: &str, host: &str, since: &str) -> String {
+    format!("waiting: {step} for {member}, {host} disconnected since {since}")
+}
+
+/// A member's status while its host is disconnected.
+pub fn unreachable(host: &str, since: &str) -> String {
+    format!("on {host}, unreachable since {since}")
+}
+
+/// The body that records `wait` for `member` in a herd's log, or clears it.
+pub fn wait_body(member: &str, wait: Option<&Wait>) -> Value {
+    match wait {
+        Some(Wait { step, host }) => {
+            json!({"kind": "wait.set", "member": member, "step": step, "host": host})
+        }
+        None => json!({"kind": "wait.cleared", "member": member}),
+    }
+}
+
+/// What the logs of the herds with an unretired member on another host hold
+/// of their hosts, `only` herd's when given. A log that can't be read holds
+/// no host disconnected, so its members read as they did before.
+pub fn read(
+    elsewhere: Option<&dyn Elsewhere>,
+    ledger: &dyn Ledger,
+    only: Option<&str>,
+) -> HerdsAway {
+    let mut away = HerdsAway::default();
+    let (Some(elsewhere), Ok(entries)) = (elsewhere, ledger.entries()) else {
+        return away;
+    };
+    let here = ledger.host();
+    let elsewhere_members = entries
+        .values()
+        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_some());
+    let herds: BTreeSet<&str> = elsewhere_members
+        .filter_map(|r| r.herd.as_deref())
+        .filter(|herd| only.is_none_or(|only| only == *herd))
+        .collect();
+    for herd in herds {
+        if let Ok(read) = elsewhere.away(herd) {
+            away.insert(herd, read);
+        }
+    }
+    away
+}

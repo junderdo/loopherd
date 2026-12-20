@@ -848,6 +848,32 @@ fn notes(world: &World) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn the_startup_check_fails_naming_a_config_toml_the_broker_cant_read() {
+    let world = World::new();
+    let config = world.config();
+    fs::create_dir_all(config.join("sandbox")).unwrap();
+    fs::write(
+        config.join("sandbox/lead-k.lead.json"),
+        r#"{"herd": "k", "args": []}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(config.join("herds")).unwrap();
+    fs::write(config.join("herds/k.toml"), "repo = \"/\"\n").unwrap();
+    let out = world.run(None, &["broker", "lead-k", "--check"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::write(config.join("config.toml"), "[max]\nk = 0\n").unwrap();
+
+    let out = world.run(None, &["broker", "lead-k", "--check"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
+}
+
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_the_next_install() {

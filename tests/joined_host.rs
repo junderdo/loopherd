@@ -36,6 +36,11 @@ struct Laptop {
 
 impl Laptop {
     fn new(desktop_members: Value) -> Laptop {
+        Laptop::with_herd(desktop_members, "")
+    }
+
+    /// Like [`Laptop::new`], with `rest` ending herd `alpha`'s file.
+    fn with_herd(desktop_members: Value, rest: &str) -> Laptop {
         let laptop = Laptop {
             root: tempfile::tempdir().unwrap(),
         };
@@ -56,7 +61,7 @@ impl Laptop {
         let definition = format!(
             "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
              prompt_file = \"~/prompts/pr.md\"\n[queue]\ntemplate = \"pr\"\nsource = \"true\"\n\
-             max = 1\n[worker]\nsandbox = \"off\"\n"
+             max = 1\n[worker]\nsandbox = \"off\"\n{rest}"
         );
         let state = json!({
             "herd": {"definition": definition, "prompts": {"~/prompts/pr.md": "work on pr {n}"}},
@@ -261,14 +266,11 @@ fn retire_release_and_revive_of_a_desktop_member_refuse_naming_its_host() {
 }
 
 #[test]
-fn a_desktop_member_from_the_fold_holds_its_slot_and_its_name() {
+fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
     let laptop = Laptop::new(desktop_member("pr-1"));
 
     let err = succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
-    assert!(
-        err.contains("alpha now has 2 members, past its queue max of 1"),
-        "{err}"
-    );
+    assert!(!err.contains("past its queue max"), "{err}");
     assert!(laptop.ledger()["pr-1"].is_null());
 
     let out = laptop.run(&["add", "alpha", "pr", "1"], "");
@@ -412,4 +414,112 @@ fn a_joined_machine_revives_its_own_worker_and_queues_its_writes() {
     let queued = laptop.outbox();
     assert_eq!(verbs(&queued[added..]), [("mailbox_append", "pr-7")]);
     assert_eq!(queued[added]["body"]["entry"]["resumed"], true);
+}
+
+/// This test process, as the ledger records a live lead's Claude.
+fn alive() -> Value {
+    let start: u64 = fakes::own_start().parse().unwrap();
+    json!({"pid": std::process::id(), "start": start})
+}
+
+#[test]
+fn a_lead_on_a_joined_machine_is_planned_here_named_for_this_host() {
+    let laptop = Laptop::with_herd(
+        json!({}),
+        // prefer, so native Windows, which has no sandbox, still plans the lead
+        "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n",
+    );
+    let repo = laptop.repo();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    ]);
+
+    let out = laptop.run(&["lead", "alpha", "--dry-run"], "");
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}{err}");
+    assert!(said.starts_with("name lead-alpha-laptop\n"), "{said}");
+    assert!(laptop.outbox().is_empty());
+
+    let out = laptop.run(&["lead", "alpha", "--host", "desktop.lan"], "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "loopherd lead: --host desktop.lan: a lead starts on the machine that runs `lead`; \
+         run it on desktop.lan\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn feed_in_this_machines_lead_goes_to_its_broker_here_and_a_persons_to_the_herds_host() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null,
+        "repo": "/", "worktree": null, "workspace": "w1", "prompt": "lead",
+        "prompt_sent": true, "created": "2026-12-19T09:00:00Z", "role": "lead",
+        "herd": "alpha", "host": "laptop", "socket": "/run/laptop/herdr.sock",
+        "process": alive(),
+    }});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+
+    let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p-lead")], &["feed", "alpha"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("no broker is running for lead-alpha-laptop, so it can't feed"),
+        "{err}"
+    );
+
+    let out = laptop.run(&["feed", "alpha"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("broker"), "{err}");
+    assert!(err.contains("look up desktop.lan:7443"), "{err}");
+}
+
+#[test]
+fn feed_in_this_machines_lead_fails_naming_a_config_toml_it_cant_read() {
+    let laptop = Laptop::new(json!({}));
+    let config = format!("authority = {URL:?}\nhost = \"laptop\"\n[max]\nalpha = 0\n");
+    fs::write(laptop.config().join("config.toml"), config).unwrap();
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null,
+        "repo": "/", "worktree": null, "workspace": "w1", "prompt": "lead",
+        "prompt_sent": true, "created": "2026-12-19T09:00:00Z", "role": "lead",
+        "herd": "alpha", "host": "laptop", "socket": "/run/laptop/herdr.sock",
+        "process": alive(),
+    }});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+
+    let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p-lead")], &["feed", "alpha"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
+    assert!(laptop.outbox().is_empty());
 }
