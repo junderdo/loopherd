@@ -276,14 +276,14 @@ fn gated_on_the_tip(
     clock: &mut dyn Clock,
 ) -> Result<(), Waited> {
     if attended {
-        return still_ready(pr, sha, base, None, github, clock).map(drop);
+        return still_ready(pr, sha, base, None, github, herd, clock).map(drop);
     }
     let rounds = herd.regate_rounds();
     let mut regates = 0;
     loop {
         let tested = gate(sha, base, herd, clock)?;
         let checked = (rounds > 0).then_some(tested.as_str());
-        let Some(tip) = still_ready(pr, sha, base, checked, github, clock)? else {
+        let Some(tip) = still_ready(pr, sha, base, checked, github, herd, clock)? else {
             return Ok(());
         };
         if regates == rounds {
@@ -325,10 +325,14 @@ fn still_ready(
     base: &str,
     gated: Option<&str>,
     github: &dyn Github,
+    herd: &dyn Herd,
     clock: &mut dyn Clock,
 ) -> Result<Option<String>, Waited> {
     let mut unread = 0;
     loop {
+        if herd.retired() {
+            return Err(Waited::Stopped);
+        }
         match read(pr, sha, github) {
             Err(e) => {
                 unread += 1;
@@ -1327,6 +1331,23 @@ mod tests {
             POLL * (UNREAD_LIMIT - 1),
             "it read {UNREAD_LIMIT} times"
         );
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn a_lead_retiring_while_the_re_read_retries_stops_without_a_wake() {
+        let github = FakeGithub::reading(vec![Some(green()), None]);
+        let mut herd = FakeHerd {
+            retires_after: Some(RefCell::new(4)),
+            ..FakeHerd::merging()
+        };
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(ending, Ending::Stopped);
+        assert_eq!(herd.woken, Vec::<String>::new());
+        assert_eq!(clock.0, POLL, "it stopped after one failed re-read");
         assert_eq!(github.merges(), Vec::<(u64, String)>::new());
     }
 
