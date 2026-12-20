@@ -2896,7 +2896,7 @@ pub fn joined_lead_watch_checks(
 ) -> Vec<Check> {
     let here = ledger.host();
     let leads = (ledger.entries().unwrap_or_default().into_values())
-        .filter(|r| !r.retired && r.is_lead() && here.is_some() && r.host.as_deref() == here);
+        .filter(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(here).is_none());
     let mut checks = vec![];
     for lead in leads {
         let Some(herd) = lead.herd.as_deref() else {

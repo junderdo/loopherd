@@ -1731,27 +1731,38 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         })
         .ok()
         .flatten();
-    let _held = match &hosting {
-        Some(hosting) => {
-            let locks = hosting.watch_locks();
-            let watched: Vec<&String> = match herds.is_empty() {
-                true => authority.states().keys().collect(),
-                false => herds.iter().collect(),
-            };
-            (watched.into_iter())
-                .map(|herd| locks.hold_herd(herd))
-                .collect::<Result<Vec<_>>>()?
+    // Only the watch holding a herd's lock asks of its leads, so two watches never both ask.
+    let mut held = vec![];
+    let mut held_herds = vec![];
+    if let Some(hosting) = &hosting {
+        let locks = hosting.watch_locks();
+        let watched: Vec<&String> = match herds.is_empty() {
+            true => authority.states().keys().collect(),
+            false => herds.iter().collect(),
+        };
+        for herd in watched {
+            match locks.hold_herd(herd) {
+                Ok(Some(lock)) => {
+                    held.push(lock);
+                    held_herds.push(herd.clone());
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!(
+                    "loopherd watch: warning: {herd}'s leads here go unchecked for restarts: {e:#}"
+                ),
+            }
         }
-        None => vec![],
-    };
-    let mut own = hosting.as_ref().map(|hosting| {
-        watch::OwnRestarts::new(
-            hosting.mailboxes(),
-            hosting.ledger(),
-            hosting.paused(),
-            herds,
-        )
-    });
+    }
+    let mut own = (hosting.as_ref())
+        .filter(|_| !held_herds.is_empty())
+        .map(|hosting| {
+            watch::OwnRestarts::new(
+                hosting.mailboxes(),
+                hosting.ledger(),
+                hosting.paused(),
+                &held_herds,
+            )
+        });
     let checks_own = own.is_some();
     let mut poll = || match own.as_mut() {
         Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),

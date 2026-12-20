@@ -2170,7 +2170,7 @@ mod watch_tests {
         let handed_off = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let handoff = Entry::new(handed_off, Body::report(Kind::Handoff, "step 3"));
         mailboxes.append("lead-alpha-laptop", &handoff).unwrap();
-        let herds = [];
+        let herds = ["alpha".to_string()];
         let watched_here = || {
             let paused = crate::authority::Unpaused;
             let mut restarts = crate::watch::OwnRestarts::new(&mailboxes, &ledger, &paused, &herds);

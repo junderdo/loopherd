@@ -2865,7 +2865,7 @@ pub struct OwnRestarts<'a> {
 }
 
 impl<'a> OwnRestarts<'a> {
-    /// Checks the unretired leads `ledger` hosts here of `herds`, every herd when empty.
+    /// Checks the unretired leads `ledger` hosts here of `herds`.
     pub fn new(
         mailboxes: &'a dyn Mailboxes,
         ledger: &'a dyn Ledger,
@@ -2892,11 +2892,16 @@ impl<'a> OwnRestarts<'a> {
         let leads: Vec<&str> = (entries.values())
             .filter(|e| !e.retired && e.is_lead() && e.hosted_elsewhere(here).is_none())
             .filter(|e| {
-                let herd = e.herd.as_deref().unwrap_or_default();
-                self.herds.is_empty() || self.herds.iter().any(|h| h == herd)
+                self.herds
+                    .iter()
+                    .any(|h| Some(h.as_str()) == e.herd.as_deref())
             })
             .map(|e| e.name.as_str())
             .collect();
+        if leads.is_empty() {
+            self.restarts.next = self.clock.elapsed() + CHECK_EVERY;
+            return Ok(None);
+        }
         let (mailboxes, ledger, paused) = (self.mailboxes, self.ledger, self.paused);
         (self.restarts).overdue(mailboxes, ledger, paused, &leads, &self.clock, warn)
     }
@@ -9475,6 +9480,22 @@ mod tests {
             "{woke:?}"
         );
         assert_eq!(overdue, ["lead-cards no start after handoff (on laptop)"]);
+    }
+
+    #[test]
+    fn a_herds_watch_lock_is_held_by_one_watch_and_seen_held_until_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::in_dir(dir.path());
+        assert!(!locks.herd_watched("cards").unwrap());
+
+        let first = locks.hold_herd("cards").unwrap();
+
+        assert!(first.is_some());
+        assert!(locks.hold_herd("cards").unwrap().is_none());
+        assert!(locks.herd_watched("cards").unwrap());
+        assert!(!locks.herd_watched("prs").unwrap());
+        drop(first);
+        assert!(!locks.herd_watched("cards").unwrap());
     }
 
     #[test]
