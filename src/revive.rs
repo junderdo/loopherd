@@ -3548,6 +3548,87 @@ mod tests {
         assert!(herdr.prompts().is_empty());
     }
 
+    /// Runs `name`'s restart against `ledger`, which never moves its session.
+    fn restart_unmoved(
+        herdr: &FakeHerdr,
+        ledger: &mut MemLedger,
+        req: &ReviveRequest,
+        name: &str,
+        resume_only: bool,
+    ) -> Result<String> {
+        let restart = restart::RestartRequest {
+            live: &|s| s.to_string(),
+            name,
+            force: false,
+            resume_only,
+            own_pane: None,
+            own_lineage: &[],
+            pane_shell: &|_| Ok(None),
+            state: &req.paths.state,
+            mailboxes: &*req.mailboxes,
+            handoffs: &*req.handoffs,
+            paths: &req.paths,
+            procs: &FakeProcs::pane(),
+            caller: None,
+            settle_timeout: Duration::from_millis(20),
+            poll: Duration::from_millis(1),
+        };
+        restart::restart(herdr, ledger, &restart, SystemTime::now())
+    }
+
+    #[test]
+    fn after_a_timed_out_restart_and_its_resume_prompt_only_run_revive_prompts_normally() {
+        for (name, is_lead) in [("lead-h", true), ("w-1", false)] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr().with_live_agent(Some(name), Some(&format!("sess-{name}")), "w1:p4");
+            let mut member = match is_lead {
+                true => lead(name, cwd.path()),
+                false => record(name, cwd.path()),
+            };
+            if is_lead {
+                let settings = crate::sandbox::settings_file(&own_paths(), name);
+                member.claude_args = vec![
+                    "--settings".into(),
+                    settings.display().to_string(),
+                    "--strict-mcp-config".into(),
+                    "--mcp-config".into(),
+                    settings.with_extension("mcp.json").display().to_string(),
+                ];
+            }
+            member.pane_id = "w1:p4".into();
+            member.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
+            let mut ledger = ledger([member]);
+            let req = request();
+            hand_off(&req, name, None);
+
+            let timed_out = restart_unmoved(&herdr, &mut ledger, &req, name, false).unwrap_err();
+            assert!(
+                format!("{timed_out:#}").contains(&format!(
+                    "run: loopherd restart --resume-prompt-only '{name}'"
+                )),
+                "{timed_out:#}"
+            );
+            restart_unmoved(&herdr, &mut ledger, &req, name, true).unwrap();
+            let before = herdr.prompts().len();
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert!(!out.contains("handed off"), "{name}: {out}");
+            assert_eq!(code, 0, "{name}: {out}");
+            let after = herdr.prompts()[before..].to_vec();
+            match is_lead {
+                true => {
+                    assert_eq!(out, "alive lead-h w1:p4 (prompted to re-arm its watch)");
+                    assert_eq!(after, rearmed("lead-h"));
+                }
+                false => {
+                    assert_eq!(out, "alive w-1 w1:p4");
+                    assert!(after.is_empty(), "{after:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_lead_revive_resumes_whose_handoff_is_waiting_is_not_prompted_and_keeps_it() {
         let cwd = tempfile::tempdir().unwrap();

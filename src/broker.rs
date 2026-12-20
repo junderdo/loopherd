@@ -80,6 +80,9 @@ pub enum Op {
     Restart {
         name: String,
         force: bool,
+        /// Skips the `/clear`, for a pane a timed-out restart already cleared.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_only: bool,
     },
     /// The lead restarting itself once its turn after its handoff ends.
     RestartSelf,
@@ -388,11 +391,16 @@ impl Op {
                     drop_branch: *drop_branch,
                 },
             ),
-            Op::Restart { name, force } => (
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => (
                 name,
                 requests::Request::Restart {
                     member: name.clone(),
                     force: *force,
+                    resume_only: *resume_only,
                 },
             ),
             _ => return Ok(None),
@@ -548,7 +556,11 @@ impl Op {
                 sink.out(&format!("prompted {name}"));
                 Ok(0)
             }
-            Op::Restart { name, force } => restart(ctx, name, *force, sink),
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => restart(ctx, name, *force, *resume_only, sink),
             Op::RestartSelf => {
                 let caller = &ctx.caller;
                 let state = ctx.paths.state.as_path();
@@ -1038,7 +1050,13 @@ fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> R
     Ok(code)
 }
 
-fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Result<i32> {
+fn restart(
+    ctx: &mut Ctx,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+    sink: &mut dyn Sink,
+) -> Result<i32> {
     let (herdr, procs) = (ctx.herdr, ctx.procs);
     let pane_shell = |pane: &str| -> Result<Option<Process>> {
         Ok(herdr.shell_pid(pane)?.and_then(|pid| {
@@ -1050,6 +1068,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
     let req = RestartRequest {
         name,
         force,
+        resume_only,
         own_pane: caller.pane.as_deref(),
         own_lineage: &caller.lineage,
         pane_shell: &pane_shell,
@@ -5029,6 +5048,7 @@ mod tests {
             Op::Restart {
                 name: "lh-1".into(),
                 force: true,
+                resume_only: false,
             },
         ];
 
@@ -5057,6 +5077,7 @@ mod tests {
             Op::Restart {
                 name: "lh-1".into(),
                 force: true,
+                resume_only: false,
             },
         ];
 
@@ -5090,6 +5111,7 @@ mod tests {
                 to_laptop(requests::Request::Restart {
                     member: member(),
                     force: true,
+                    resume_only: false,
                 }),
             ]
         );
@@ -5407,6 +5429,7 @@ mod tests {
                 Op::Restart {
                     name: target.into(),
                     force: false,
+                    resume_only: false,
                 },
                 Op::Read {
                     name: target.into(),
@@ -5434,6 +5457,7 @@ mod tests {
         let forced = Op::Restart {
             name: "lh-1".into(),
             force: true,
+            resume_only: false,
         };
         assert_eq!(
             format!("{:#}", world.client().call(&forced).unwrap_err()),
@@ -5485,6 +5509,7 @@ mod tests {
             Op::Restart {
                 name: "grill-1".into(),
                 force: false,
+                resume_only: false,
             },
             retire_op("grill-1", true, false),
             release_op("grill-1", false),
@@ -9138,6 +9163,7 @@ mod tests {
         let restart = Op::Restart {
             name: "lh-1".into(),
             force: false,
+            resume_only: false,
         };
         let prompt = Op::Prompt {
             name: "lh-1".into(),

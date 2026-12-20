@@ -113,7 +113,10 @@ herdr socket can't be restarted, nor is it ever asked for a handoff. If
 restart times out waiting for the new session, its `/clear` may be queued
 behind a running turn, or the SessionStart hook isn't installed: it sent no
 handoff prompt, left the handoff where it was, and prints the `loopherd
-tell` line to send once the pane shows a cleared session.
+restart --resume-prompt-only <name>` line to run once the pane shows a
+cleared session. That sends no `/clear`, only the handoff prompt, and sets
+the handoff aside and records the start as a restart does, so no later
+restart or revive replays it.
 
 Restart also refuses, even with `--force`, a member whose pane shows a
 subagent's view (prompt line `❯ Message @…`, or a picker whose selected
