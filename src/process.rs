@@ -163,11 +163,16 @@ mod os {
         listed
     }
 
-    /// Whether `pid` runs; one this process may not open runs too, as EPERM says on Unix.
+    /// Whether `pid` runs; one this process may not open runs too while it is
+    /// listed, as EPERM says on Unix. Exited processes leave the list even while
+    /// a handle keeps them, but a pid another user reused still counts.
     pub fn alive(pid: u32) -> bool {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
-            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+            Err(e) => {
+                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && listed().iter().any(|&(listed, _)| listed == pid)
+            }
         }
     }
 
@@ -1629,6 +1634,21 @@ mod tests {
         child.wait().unwrap();
 
         assert_eq!(ProcFs.cmdline(child.id()), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_has_ended_leaves_the_list_while_a_handle_still_keeps_it() {
+        let mut child = suspended_child(&["x"]);
+        let listed_while_running = os::listed().iter().any(|&(pid, _)| pid == child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let listed_once_ended = os::listed().iter().any(|&(pid, _)| pid == child.id());
+
+        assert!(listed_while_running);
+        assert!(!listed_once_ended);
+        drop(child);
     }
 
     #[cfg(windows)]
