@@ -1313,11 +1313,19 @@ fn revive_one(
             };
         }
     };
+    // With no socket, the ID may be another herdr's, such as the dev session's w1.
+    if record.socket.is_none() && record.workspace_label.is_none() {
+        return Outcome::Skipped(format!(
+            "workspace {} is labeled {}, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there",
+            workspace.id, workspace.label
+        ));
+    }
     // A relabel and an ID reused after a restart look alike; say which workspace it chose.
     if let Some(label) = &record.workspace_label
         && *label != workspace.label
     {
-        // With no socket, the ID may be another herdr's, such as the dev session's w1.
         if record.socket.is_none() {
             return Outcome::Skipped(format!(
                 "workspace {} is labeled {}, not {label}, \
@@ -2842,6 +2850,27 @@ mod tests {
         let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
         let (out, _) = run(&herdr, &mut ledger, &request());
         assert_eq!(out, "resumed a w1:p1");
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_and_no_label_skips_its_workspace_id() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([AgentRecord {
+            workspace_label: None,
+            ..record("a", cwd.path())
+        }]);
+        let before = ledger.0.clone();
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w1 is labeled loopherd-dev, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there"
+        );
+        assert_eq!(code, 0);
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
     }
 
     #[test]
