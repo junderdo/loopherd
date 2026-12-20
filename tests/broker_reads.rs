@@ -388,6 +388,10 @@ fn a_request_held_open_without_delete_sharing_is_answered_once_and_removed_once_
 
     std::thread::sleep(Duration::from_secs(1));
     let reads_while_held = world.calls().matches("agent read").count();
+    assert!(
+        path.exists(),
+        "the hold never kept the broker from removing the request"
+    );
     drop(request);
     wait_for("the broker never removed the request", || !path.exists());
 

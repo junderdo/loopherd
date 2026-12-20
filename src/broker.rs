@@ -2705,9 +2705,19 @@ impl Dir {
             // The dup shares the descriptor's offset, which an earlier listing moved.
             libc::rewinddir(dir);
             loop {
+                // readdir returns NULL both at the end and on an error, which only errno tells apart.
+                *errno() = 0;
                 let entry = libc::readdir(dir);
                 if entry.is_null() {
-                    break;
+                    let e = std::io::Error::last_os_error();
+                    libc::closedir(dir);
+                    return match e.raw_os_error() {
+                        Some(0) => {
+                            names.sort();
+                            Ok(names)
+                        }
+                        _ => Err(e),
+                    };
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 if let Ok(name) = name.to_str()
@@ -2716,10 +2726,7 @@ impl Dir {
                     names.push(name.to_string());
                 }
             }
-            libc::closedir(dir);
         }
-        names.sort();
-        Ok(names)
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op.
@@ -2781,6 +2788,18 @@ impl Dir {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__error() }
 }
 
 const MALFORMED: &str = "malformed request";
