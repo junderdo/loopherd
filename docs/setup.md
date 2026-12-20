@@ -112,6 +112,31 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   the name `claude mcp add --scope user` gave them, in `[lead]
   mcp_servers`. Those run outside the sandbox.
 
+## A herd across machines
+
+A herd can run members on more than one machine. One machine, the herd's
+host, keeps the herd files and serves them as the herd's authority; the
+others pair with it and run members of their own. Each joined machine may
+also run its own lead, `lead-<herd>-<host>`, which feeds from the herd's
+one queue and reviews and lands only its own machine's members
+([D369](decisions/D369.md)).
+
+```bash
+# on the herd's host
+loopherd authority serve                    # with [authority] listen in config.toml
+loopherd authority pair                     # prints the join command
+
+# on the other machine
+loopherd authority join https://<host>:<port> --pin <sha256>
+loopherd host                               # keep running: syncs this machine's members
+loopherd lead <herd>                        # optional: this machine's own lead
+```
+
+The joined machine needs its own clone of the repo, at the herd's path or
+where its `config.toml`'s `[repos] <herd>` says, and, for someone else's
+machine, their own gh login and tracker credentials. [Hosting a herd's authority](authority.md) covers
+each step, people and roles, and WSL2.
+
 ## What `init` writes
 
 `loopherd init` infers the repo, herd name, GitHub repo and account,

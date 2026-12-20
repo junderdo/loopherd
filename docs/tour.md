@@ -8,6 +8,7 @@ walks a repo's setup.
 
 | Command | What it does |
 |---|---|
+| `start` | Walk a first run, one step per run: doctor's checks, then the first setup step not done for the repo (init, Claude's trust, the herd file, the shepherd, its lead, a ready task, feed); it asks before running a step on a terminal, and only prints it without one. |
 | `setup` | Ask or set `config.toml`'s machine-wide settings (`--lead-defaults`, `--context`, `--revive-on-startup`, `--again`). |
 | `init` | Write a herd for the current repo; `--diff` shows what it would write now. |
 | `herds` | List herd files, each herd's shepherd and whether it is live, and their templates; exits 1 if any is invalid. |
@@ -19,22 +20,34 @@ walks a repo's setup.
 | `merge-guard <herd>` | Set up the split credentials of a herd whose lead has `merge_guard = "credentials"`: its deploy key and the rulesets, then how to make its token. |
 | `install-hook` | Add loopherd's Claude hooks and skill, with these docs as its `references/` (`--remove` takes them out). |
 | `docs [<topic>]` | Print one of these docs (`getting-started`, `tour`, `setup`, `install`, `glossary`, `herd-file`, `runbook`, `authority`) or a topic the skill's shepherd and lead cores send their reader to; with no topic, list them all. |
+| `install-allows` | Allow the shepherd's routine loopherd commands in Claude's user settings, recording the rules it adds (`--remove`, `--update`, `--settings`). |
 | `install-herdr-keys` | Bind `prefix+m` and `prefix+shift+m` to the herdr plugin's views (`--remove` takes them out). |
 | `doctor [<herd>]` | Check this machine's loopherd setup and print the warnings and failures, plus an info line per herd with new features from `herd upgrade` (`--verbose`, `--json`, `--trackers`, `--settings`, `--skills-dir`). Its `release` check warns when a newer loopherd release is out, naming `loopherd update, then herdr plugin update loopherd`; it gives up after 5s and says nothing when the lookup fails, `doctor.release_check = false` in `config.toml` turns it off, and native Windows skips it. |
 | `update` | Update loopherd the way it was installed, then run its `herd upgrade`, skipped for a `--version` older than v0.2.1, the first release with it (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
-| `authority serve` / `pair` / `join <url>` / `devices` / `revoke <device>` | Host a herd's authority on the LAN and pair other machines with it (`serve --listen`, `join --device`); see [Hosting a herd's authority](authority.md). |
+| `authority serve` | Serve this machine's herds to paired machines on the addresses `[authority] listen` names (`--listen`). |
+| `authority pair` | Print a one-time pairing code and the `join … --pin …` command another machine runs, plus a QR for a phone (`--person` for someone else's device, `--url` for the address it reaches). |
+| `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` instead sets this machine up to publish its herds to a remote authority, which `loopherd host` then does. |
+| `authority devices` / `authority revoke <device>` | List the paired devices, and unpair one at once. |
+| `authority people` / `authority people set <name>` | List the people devices belong to; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
+| `authority remove-person <name>` | Revoke every device of a person's and mark them removed; refuses the last owner or a herd's keeper. |
+
+A herd can span machines: one runs `serve` and the others `join` it. See
+[Hosting a herd's authority](authority.md).
 
 ## Run
 
 | Command | What it does |
 |---|---|
-| `lead <herd>` | Start the herd's lead, `lead-<herd>`, in a detached worktree. |
+| `lead <herd>` | Start the herd's lead, `lead-<herd>`, in a detached worktree; on a joined machine, its own lead `lead-<herd>-<host>`, which feeds and lands only this machine's members. |
 | `feed <herd>` | Retire members whose `done` check passes, then fill free slots from the queue's source (`--dry-run`). |
-| `add <herd> <template> <params…>` | Spawn one member from a template (`--dry-run`; `--no-focus` for an attended one). |
+| `add <herd> <template> <params…>` | Spawn one member from a template (`--dry-run`; `--no-focus` for an attended one; `--host <label>` to start it on another machine of the herd). |
 | `spawn --name <name>` | Spawn a member without a herd file (`--repo`, `--worktree`, `--prompt`). |
 | `tell <name> "<text>"` | Message a live member, then confirm it went working (`--text-file`). |
 | `pause <herd>` / `resume <herd>` | Stop `feed` spawning for a herd (`--reason`, `--all`), and lift it. |
+| `host` | On a joined machine, send its members' writes and pane states to the authority; on a machine joined with `--host`, publish its herds and run other machines' requests. Runs until stopped. |
 | `gate <sha>` | From a lead, run the herd file's `[lead] gate` commands on a pushed commit, in its broker outside the sandbox (`--base`). |
+| `land <pr> <sha>` | From a lead, wait for the PR's checks on that head, gate it, then merge it when `[lead] merge` is on, else ask the human; a failure wakes the lead with a `land` report. |
+| `lock <path>` | From a member's pane, take one more Git LFS lock, failing at once with its holder when it is held elsewhere. |
 | `report "<text>"` | From a member's pane, leave a report for whoever watches it (`--kind done\|question\|note`). |
 
 ## Watch
@@ -68,7 +81,7 @@ after a paused stop for its herd's `stalled_after` (30 minutes by default).
 A member past its context limit (`context_limit` in its template or
 `[lead]`, else `config.toml`'s `default_context_limit`; tokens, or a
 percentage of the window like `"65%"`) is asked once to write a
-handoff (`loopherd handoff`) and report `--kind handoff`; `restart` then
+handoff (`handoff`, from stdin) and report `--kind handoff`; `restart` then
 resumes it from that file. The context window comes from the session's
 model unless `context_windows.<model>` or `context_window` overrides it.
 
