@@ -671,6 +671,43 @@ fn reports_refuses_an_unknown_herd_by_name() {
     );
 }
 
+/// The variable loopherd's config dir falls back on.
+const HOME: &str = if cfg!(windows) { "APPDATA" } else { "HOME" };
+
+fn reports_with_no_config_dir(state: &Path, herd: &str) -> Output {
+    loopherd(state, None, &["reports", "--herd", herd, "--all"])
+        .env_remove("HOME")
+        .env_remove("APPDATA")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("LOOPHERD_CONFIG_DIR")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn reports_of_a_herd_with_no_config_dir_blames_the_config_dir_not_the_name() {
+    let state = tempfile::tempdir().unwrap();
+    write_herd_ledger(state.path());
+
+    let out = reports_with_no_config_dir(state.path(), "nope");
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("loopherd reports: herd nope: no config dir (set {HOME} or XDG_CONFIG_HOME)\n")
+    );
+}
+
+#[test]
+fn reports_of_a_retired_herd_need_no_config_dir() {
+    let state = tempfile::tempdir().unwrap();
+    write_herd_ledger(state.path());
+
+    let out = reports_with_no_config_dir(state.path(), "old");
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
 #[test]
 fn reports_of_a_herd_with_a_file_or_only_retired_records_are_empty_not_refused() {
     let state = tempfile::tempdir().unwrap();
@@ -849,6 +886,46 @@ fn a_member_writes_its_handoff_from_stdin_into_its_own_handoff_dir() {
         fs::read_to_string(handoff).unwrap(),
         "## State\nat step 3\n"
     );
+}
+
+#[test]
+fn a_handoff_skips_a_member_hosted_elsewhere_in_the_same_pane_and_socket() {
+    use std::io::Write;
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(state.path());
+    let ledger = state.path().join("loopherd/ledger.json");
+    let mut entries: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ledger).unwrap()).unwrap();
+    let mut away = entries["lh-2"].clone();
+    away["name"] = "aaa-away".into();
+    away["host"] = "laptop".into();
+    entries["aaa-away"] = away;
+    fs::write(&ledger, entries.to_string()).unwrap();
+    let config = state.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "host = \"desk\"\n").unwrap();
+
+    let mut child = loopherd(state.path(), Some("w1:p2"), &["handoff"])
+        .env("LOOPHERD_CONFIG_DIR", &config)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"at step 3\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(handoff_of(state.path())).unwrap(),
+        "at step 3\n"
+    );
+    assert!(!state.path().join("loopherd/handoffs/aaa-away").exists());
 }
 
 #[test]

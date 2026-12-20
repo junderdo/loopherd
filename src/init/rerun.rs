@@ -10,11 +10,12 @@ use anyhow::{Result, bail};
 use toml_edit::{DocumentMut, Item, value};
 
 use super::{
-    GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
-    ask_context_limit, ask_max, checks, explain, gh_output, herd, lead_defaults, lead_file,
-    merge_guard, merge_method, parse_branch, prompt_file, rendered, switch_lines, tracker,
+    GitHub, Herd, Limit, MERGE_ON_GUARDED, MergeGuard, MergeMethod, Paths, Recorded, Request,
+    account, ask, ask_context_limit, ask_max, asked_lead_defaults, checks, explain, gh_output,
+    herd, lead_default_list, lead_defaults, lead_file, merge_guard, merge_method, parse_branch,
+    prompt_file, rendered, switch_lines, tracker,
 };
-use crate::line_ending::LineEnding;
+use crate::line_ending;
 
 /// Re-runs init on `name`, the herd that runs `repo`.
 pub(super) fn rerun(
@@ -198,6 +199,7 @@ fn settled(
         max: recorded.max.unwrap_or(3),
         lead: recorded.lead,
         switches: switch_lines(&defaults),
+        new_lead_defaults: vec![],
         merge_guard: herd::merge_guard(paths, name).ok().flatten(),
         merge_method: written_merge_method(paths, &lead_file(paths, name)),
         context_limit: recorded.context_limit,
@@ -208,7 +210,9 @@ fn settled(
         grill: recorded.grill,
         wayfinding: recorded.wayfinding,
         grill_batch: recorded.grill_batch,
+        dropped: vec![],
         default: recorded.default,
+        literal_account: recorded.literal_account,
         tracker,
     })
 }
@@ -360,11 +364,9 @@ impl Rerun<'_> {
             );
             return Ok(());
         }
-        let defaults = lead_defaults(self.paths)?;
+        let (new_lead_defaults, defaults) = asked_lead_defaults(self.paths, self.ask)?;
         let guard = match defaults.merge {
-            true if guard.is_some() => bail!(
-                "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on"
-            ),
+            true if guard.is_some() => bail!("{MERGE_ON_GUARDED}"),
             true => None,
             false => Some(merge_guard(self.ask, guard, None)?),
         };
@@ -392,6 +394,7 @@ impl Rerun<'_> {
         // credentials is then its own change.
         let led = Herd {
             lead: true,
+            switches: switch_lines(&defaults),
             merge_guard: guard.map(|_| MergeGuard::Hook),
             merge_method,
             ..base.clone()
@@ -437,7 +440,7 @@ impl Rerun<'_> {
             herd::add_declined(&mut doc, herd::SQUASH_MERGE);
             now = doc.to_string();
         }
-        let now = LineEnding::of(&was).apply(&now);
+        let now = line_ending::restore(&was, &now);
         let edits = vec![
             Edit {
                 path: lead_file.to_path_buf(),
@@ -452,6 +455,15 @@ impl Rerun<'_> {
         ];
         if !self.offer(edits)? {
             return Ok(());
+        }
+        if !new_lead_defaults.is_empty() {
+            let config = herd::config_file(self.paths);
+            crate::config::set_lead_switches(&config, &new_lead_defaults)?;
+            eprintln!(
+                "set the lead defaults in {}: {}",
+                config.display(),
+                lead_default_list(&new_lead_defaults)
+            );
         }
         self.base = Some(led);
         self.steps.push(format!("loopherd lead {}", self.name));
@@ -611,12 +623,11 @@ impl Rerun<'_> {
             }
             let actual = self.text(path).unwrap_or_default();
             // Init renders LF; git may have checked the file out with CRLF.
-            let ending = LineEnding::of(&actual);
-            match placed(was, now, &LineEnding::Lf.apply(&actual)) {
+            match placed(was, now, &actual.replace("\r\n", "\n")) {
                 Some(placed) => edits.push(Edit {
                     path: path.clone(),
+                    now: line_ending::restore(&actual, &placed),
                     was: actual,
-                    now: ending.apply(&placed),
                 }),
                 None => return Ok(None),
             }
@@ -649,7 +660,7 @@ impl Rerun<'_> {
         }
         let edit = Edit {
             path: self.herd_file.to_path_buf(),
-            now: LineEnding::of(&was).apply(&doc.to_string()),
+            now: line_ending::restore(&was, &doc.to_string()),
             was,
         };
         self.offer(vec![edit])
@@ -805,7 +816,7 @@ impl Rerun<'_> {
         let is_herd_file = edit.path == self.herd_file;
         // herd::rewrite writes the herd file in its own line ending; prompts are written as is.
         let written = match is_herd_file {
-            true => LineEnding::of(&edit.was).apply(&edit.now),
+            true => line_ending::restore(&edit.was, &edit.now),
             false => edit.now.clone(),
         };
         let was = edit.was.clone();
@@ -1230,9 +1241,12 @@ prompt = "work {key}"
         let err = format!("{:#}", apply(&paths, edits).unwrap_err());
 
         unlock(&locked);
+        let lead = locked.canonicalize().unwrap().join("h-lead.md");
         let grill = paths.herds_dir().join("h-grill.md").display().to_string();
         let (failed, left) = err.split_once("; left changed: ").expect(&err);
-        assert!(failed.ends_with("Permission denied (os error 13)"), "{err}");
+        let write = format!("write {}: ", lead.display());
+        assert!(failed.starts_with(&write), "{err}");
+        assert!(failed.contains("Permission denied"), "{err}");
         assert_eq!(left, grill);
         assert!(!err.contains("h.toml"), "{err}");
         assert_eq!(read(&paths, "h.toml"), HERD);

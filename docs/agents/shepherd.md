@@ -1,9 +1,9 @@
-# Shepherd runbook: loopherd-cards
+# Shepherd runbook: loopherd-core
 
 Read `loopherd --skill --section shepherd` first (a lead reads
 `--section lead`): they are the shepherd's and lead's guides for any herd
 (D19). This file adds only what's specific to this repo's herd,
-`loopherd-cards`, whose members work Trello cards per
+`loopherd-core`, whose members work Trello cards per
 [issue-tracker.md](issue-tracker.md). Setting up a herd in another repo
 after `loopherd init` is "Setting up a project" in `loopherd --skill
 --section shepherd`.
@@ -15,6 +15,8 @@ says, and relay any failure to the human with the fix it names. `scripts/install
 last, so a failure there is the same report. A `release` warning means a newer
 loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
+When `claude --version` is newer than D173's "Last passed on", run its
+upgrade check ([D173](../decisions/D173.md), end of Why).
 
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
@@ -42,11 +44,11 @@ release install (the one-line installer) also refreshes with
 `loopherd update`. Restart any open `loopherd view` after it. Then:
 
 ```bash
-loopherd feed loopherd-cards --dry-run
-loopherd feed loopherd-cards
+loopherd feed loopherd-core --dry-run
+loopherd feed loopherd-core
 ```
 
-The herd file (`~/.config/loopherd/herds/loopherd-cards.toml`) turns claimable
+The herd file (`~/.config/loopherd/herds/loopherd-core.toml`) turns claimable
 Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 
 ## Cards through the loop
@@ -58,7 +60,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 - **Verify** with a read-only subagent: no `LOOPHERD_LIVE=1`, its worktrees
   and `CARGO_TARGET_DIR` under one `<scratch>/pr<n>/` (see Verify in `loopherd docs task-life`).
 - **After merge:** move the card to Done, run `scripts/trello unblock`, then
-  `loopherd feed loopherd-cards`. With the herd file's `after_merge` set (see
+  `loopherd feed loopherd-core`. With the herd file's `after_merge` set (see
   the lead example), feed itself runs the pull, install and unblock once per
   merged member, after releasing the feed lock, and notes the result in the
   member's mailbox. In a led herd the lead's watch usually feeds first; with
@@ -138,7 +140,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 
 ## Grilling
 
-A `wayfinding:grilling` card runs as an attended member of `loopherd-cards`
+A `wayfinding:grilling` card runs as an attended member of `loopherd-core`
 (D112), from the `[template.grill]` in
 [examples/loopherd-cards-grill.toml](../examples/loopherd-cards-grill.toml),
 whose prompt is [grill-prompt.md](grill-prompt.md). When the human asks to
@@ -146,7 +148,7 @@ grill a card interactively, run from your own pane (a batch grill never
 starts this way; see Interactive or batch):
 
 ```bash
-loopherd add --no-focus loopherd-cards grill <n> docs <slug>
+loopherd add --no-focus loopherd-core grill <n> docs <slug>
 ```
 
 `add` makes the tab, worktree and branch, starts and prompts the grill, and
@@ -190,33 +192,44 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
   time. The human can say "batch the rest" partway; that grill stays
   attended in its pane.
 - **The human asks for batch**: that is the human adding the label. Never
-  start it with `add`:
+  start it with `add`. First, if an attended `grill-<n>` already claimed the
+  card:
+  - **The human hasn't answered any of its questions**: retire it and hand
+    the card back, then label it below.
+
+    ```bash
+    loopherd retire --force --close grill-<n>
+    scripts/trello move LH-<n> Backlog
+    scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
+    ```
+
+  - **The human has answered some**: ask them whether to say "batch the
+    rest" in its pane instead, which keeps those answers. If they say yes,
+    that grill stays attended and the card gets no label: stop here. If they
+    decline, retire it as above; the answers given in its pane are lost
+    unless the human puts them on the card.
+
+  Then add the label:
 
   ```bash
   scripts/trello label LH-<n> +grill:batch
-  loopherd feed loopherd-cards   # optional: start grill-batch-<n> now
+  loopherd feed loopherd-core   # optional: start grill-batch-<n> now
   ```
 
   Leave the card in Backlog with no `need-human` or `blocked`; feed's route
-  starts `grill-batch-<n>`. If an attended `grill-<n>` already claimed the
-  card and the human hasn't answered any of its questions, retire it and
-  hand the card back first:
-
-  ```bash
-  loopherd retire --force --close grill-<n>
-  scripts/trello move LH-<n> Backlog
-  scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
-  ```
-
-  If the human has answered some, ask them whether to say "batch the rest"
-  in its pane instead, which keeps those answers.
+  starts `grill-batch-<n>`.
+- **A grill started on a `grill:batch` card**: it doesn't claim the card and
+  tells the human in its pane to have you retire it. Run `loopherd retire
+  --force --close grill-<n>`; the card stays in Backlog for feed's route.
 - **Batch**, always unattended: a `grill:batch` card in Backlog is claimable, and
   the herd's routed queue
   ([examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))
   sends it to `grill-batch`, an ordinary member a lead's feed may start. It
   posts its batch as a card comment, adds `need-human`, moves the card to
   Backlog and reports a question; its `done` check then passes and feed
-  reaps it. When the human has answered on the card, restart it:
+  reaps it. The batch's closing line asks the human to reply on the card,
+  then tell you; nothing watches the card for the reply. When they tell
+  you, restart it:
 
   ```bash
   scripts/trello label LH-<n> -need-human
@@ -253,13 +266,15 @@ In a led herd the lead's watch usually wins: the lead moves the card to Done,
 feeds, and its reap (`retire --close grill-<n>`) closes the grill's pane,
 worktree and branch before the grill runs its close-out. The lead then leaves
 you a note, `grill-<n> merged: LH-<n> closed out`, which your watch prints as
-`lead-loopherd-cards note …`; take that as the close-out and do nothing more.
+`lead-loopherd-core note …`; take that as the close-out and do nothing more.
+A drained lead's watch has stopped, so no note comes: close out as for an
+unled herd below.
 The grill moves its card to Review when it opens its PR, so the lead's
 heartbeat check of each Review card's PR finds the merge too when its watch
 missed it.
 
 The lead runs its own copy of its prompt
-(`~/.config/loopherd/herds/loopherd-cards-lead.md`), so once D145 lands, have
+(`~/.config/loopherd/herds/loopherd-core-lead.md`), so once D145 lands, have
 the human carry two edits from
 [examples/loopherd-cards-lead.md](../examples/loopherd-cards-lead.md) into
 that copy by hand (a copy-over drops their local edits): the "After-merge
@@ -269,7 +284,7 @@ points at it. Once D250 lands, carry in its grill paragraph, just above
 restart onto it:
 
 ```bash
-loopherd tell lead-loopherd-cards "Your prompt file changed: start no new gate or reviewer from now on; at your next wake with none running, stop every background shell and Monitor you started, write your handoff with each gate or review you held listed in its Next steps, report --kind handoff, then run loopherd restart --self."
+loopherd tell lead-loopherd-core "Your prompt file changed: start no new gate or reviewer from now on; at your next wake with none running, stop every background shell and Monitor you started, write your handoff with each gate or review you held listed in its Next steps, report --kind handoff, then run loopherd restart --self."
 ```
 
 Without the hold, a lead with staggered workers starts the next gate or
@@ -280,33 +295,33 @@ lead's watch; the restarted lead's watch never prints it again, so only the
 handoff carries that PR to its gate.
 
 Note the time you sent the tell. It lives only in the lead's context, which
-an auto-compaction can drop, so expect a `lead-loopherd-cards handoff …`
+an auto-compaction can drop, so expect a `lead-loopherd-core handoff …`
 line on your watch after it. If none comes within about an hour, check
 before sending it again: in a quiet herd the lead's next wake may be its own
 hourly heartbeat while a gate still runs, so it may be handing off right
-then. Run `loopherd reports --all lead-loopherd-cards --since '<the tell's
+then. Run `loopherd reports --all lead-loopherd-core --since '<the tell's
 time>'`; send the tell again only when it shows no `handoff` report. A
 handoff means the tell already took (`restart --self` always follows one),
 and a second tell would make the fresh lead hold gates and restart for
 nothing. A bare `start` doesn't count: a revive records one too and resumes
 the old prompt.
 
-For an unled herd, close out either way below; feed's `after_merge` and
+For an unled herd, or once the lead has drained (D243), close out either way below; feed's `after_merge` and
 the reap (once the card is in Done) then close the grill's pane, worktree and
 branch.
 
 - **On the grill's line**: check
   `GH_TOKEN=$(gh auth token --user <account>) gh pr view <pr> --json state --jq .state`
-  reads MERGED, then run `loopherd feed loopherd-cards`.
+  reads MERGED, then run `loopherd feed loopherd-core`.
 - **On your watch's `grill-<n> merged`** with no line from the grill, or the
   human reports the merge with no line from the grill or note from the lead:
   find the branch in grill-<n>'s row under
-  loopherd-cards in `loopherd status` (or `git worktree list | grep "/LH-<n>-"`) and
+  loopherd-core in `loopherd status` (or `git worktree list | grep "/LH-<n>-"`) and
   its PR with
   `GH_TOKEN=$(gh auth token --user <account>) gh pr list --head <branch> --state all`.
   Check `gh pr view <pr> --json state` (as `<account>`) reads MERGED, then move
   the card to Done, run `scripts/trello unblock`, then
-  `loopherd feed loopherd-cards`.
+  `loopherd feed loopherd-core`.
 
 - **grill-<n> gone from `loopherd status`** with no line from the grill or
   note from the lead (a lead prompt without the D145 note, or a pane closed
@@ -332,7 +347,7 @@ lets herdr focus the next tab, often a worker's. Focus your own pane first:
 ## Lead
 
 [examples/loopherd-cards-lead.toml](../examples/loopherd-cards-lead.toml) is
-the `[lead]` table and prompt for `loopherd-cards`. Its merge line, for the
+the `[lead]` table and prompt for `loopherd-core`. Its merge line, for the
 human to paste:
 
 ```
@@ -350,8 +365,7 @@ here while a herd has a lead, and `[lead] sandbox = "require"`, the
 default, then refuses to start the lead; `prefer` starts it guarded by its
 hook alone, flagged in `loopherd view`, and only the human sets it. Native
 Windows has no sandbox (D276): a lead there needs `prefer`, doctor fails a
-herd whose lead is on `require` or `install = true`, and `restart --self`
-isn't there yet, so restart a Windows lead yourself. The
+herd whose lead is on `require` or `install = true`. The
 same mode governs what the human's own `~/.claude/settings.json` loosens
 (D100): `require` refuses the lead naming each file and key, `prefer`
 starts it sandboxed with them as warnings; doctor reports them. A lead's
@@ -391,42 +405,47 @@ may run a command it planted; loopherd's git for a herd's members
 doesn't (D89). Check a hand-spawned entry's `repo` in the ledger before
 `retire --close` or `release` on it.
 
-**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then (the `<grill> merged` row in `loopherd docs task-life`, D243). On `loopherd-cards drained` the lead
+**A drained lead hands off** (D188). Its attended grills' merges are yours to close out then, by [After the merge](#after-the-merge) (D243). On `loopherd-core drained` the lead
 writes its handoff, reports `--kind handoff` and then `done`, and stops
 without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human, and give
 them the `/clear`-then-paste line to resume from it (a bare `go` resumes
 nothing here). After
-`loopherd resume loopherd-cards`, re-arm your watch and run the one step
+`loopherd resume loopherd-core`, re-arm your watch and run the one step
 `resume` prints for the lead: with its handoff waiting, `loopherd restart
-lead-loopherd-cards` onto its handoff (`loopherd revive --name
-lead-loopherd-cards` first if its Claude is gone; revive won't prompt it),
+lead-loopherd-core` onto its handoff (`loopherd revive --name
+lead-loopherd-core` first if its Claude is gone; revive won't prompt it),
 which starts it fresh on that handoff; without one, `loopherd tell` it to
-re-arm (or `loopherd revive --name lead-loopherd-cards` if its Claude is
+re-arm (or `loopherd revive --name lead-loopherd-core` if its Claude is
 gone, which prompts it to re-arm). If
 herdr restarted in between, the revive (startup or yours) doesn't prompt
 the lead, since its handoff is waiting: its line reads
-`lead-loopherd-cards handed off, so not prompted: loopherd restart
-lead-loopherd-cards once its herd resumes` (D235). If its Claude is gone,
-run `loopherd revive --name lead-loopherd-cards` first; either way the
+`lead-loopherd-core handed off, so not prompted: loopherd restart
+lead-loopherd-core once its herd resumes` (D235). A fault on its watch
+lock comes first in that line, and revive exits 1: clear the lock before
+the restart, as `loopherd docs revive` lists (D285). If its Claude is gone,
+run `loopherd revive --name lead-loopherd-core` first; either way the
 plain restart works after the resume. Only a lead a revive did prompt
 (its handoff wasn't waiting then, or an older loopherd revived it) makes
 restart refuse it as not handed off since its start. Ask the human for
 `--force` on that one only when it shows no work since the revive: `resume` said
 its watch isn't running; and, checked right before forcing, `loopherd
-reports --all lead-loopherd-cards` shows at least one stop after its `start`,
+reports --all lead-loopherd-core` shows at least one stop after its `start`,
 each a bare `finished` (not `error …; finished`), with no report of its own;
-`loopherd reports --all --herd loopherd-cards --since '<that start's time, as printed>'` shows no
+`loopherd reports --all --herd loopherd-core --since '<that start's time, as printed>'` shows no
 worker `start` (`--since` keeps the whole printed minute, so count a `start`
-printed in that minute); `loopherd read lead-loopherd-cards --lines 1000`
+printed in that minute); `loopherd read lead-loopherd-core --lines 1000`
 (the most `read` shows) holds the revive's prompt, `You were revived after
 a restart`, and no merge or `tell` after its first occurrence, and a read without that text
 fails the check; `loopherd status` shows it idle or done; and the drain
 handoff and its file are there. Otherwise the lead is working; leave it,
 or `loopherd tell` it to re-arm if its watch is down (`loopherd revive --name
-lead-loopherd-cards` if its Claude is gone, which prompts it to re-arm). A lead whose prompt predates D188
+lead-loopherd-core` if its Claude is gone, which prompts it to re-arm). A lead whose prompt predates D188
 stops on `drained` with no handoff in its reports; `loopherd tell` that one
-to re-arm instead.
+to re-arm instead. Never ask for `--force` after a revive on a worker or on a
+lead outside a drain: tell a worker to rewrite its handoff and report `--kind
+handoff`, then plain-restart it; leave such a lead, or tell it to re-arm
+(`loopherd docs revive`, D207).
 
 ## GitHub issues
 

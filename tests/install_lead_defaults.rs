@@ -144,34 +144,26 @@ fn succeeded(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-const ALL_OFF: &str = "merge = false\ninstall = false\nrebase = false\nnew_cards = false\n\
+const ALL_OFF: &str = "merge = false\ninstall = false\nrebase = false\nnew_tasks = false\n\
                        design_escalation = false\nblocked_dialogs = false\n\
                        follow_ups_ready = false\n";
 
 #[test]
-fn a_first_install_on_a_terminal_asks_each_switch_and_keeps_the_rest_of_config_toml() {
+fn a_first_install_on_a_terminal_asks_no_lead_switch_and_keeps_the_rest_of_config_toml() {
     let sandbox = Sandbox::new();
     sandbox.write_config("# mine\ncontext_window = 1000000\n");
 
-    // No to the agent types, then merge yes, install no, rebase yes, the rest
-    // by default, and Enter keeps revive_on_startup off.
-    let Some(out) = sandbox.install_on_terminal(&[], "n\ny\nn\ny\n\n\n\n") else {
+    // No to the agent types and the allow rules, then Enter keeps
+    // revive_on_startup off.
+    let Some(out) = sandbox.install_on_terminal(&[], "n\nn\n\n") else {
         return;
     };
 
-    assert!(
-        out.contains("merge: merge a PR its reviewer verified? [y/N]"),
-        "{out}"
-    );
-    assert!(
-        out.contains("blocked_dialogs: answer a member's blocking dialog? [y/N]"),
-        "{out}"
-    );
+    assert!(!out.contains("merge a PR"), "{out}");
+    assert!(!out.contains("Lead defaults"), "{out}");
     assert_eq!(
         sandbox.read_config().unwrap(),
-        "# mine\ncontext_window = 1000000\n\n[lead_defaults]\nmerge = true\ninstall = false\n\
-         rebase = true\nnew_cards = false\ndesign_escalation = false\nblocked_dialogs = false\n\
-         follow_ups_ready = false\n\n[herdr_plugin]\nrevive_on_startup = false\n"
+        "# mine\ncontext_window = 1000000\n\n[herdr_plugin]\nrevive_on_startup = false\n"
     );
 }
 
@@ -181,17 +173,14 @@ fn once_lead_defaults_exist_a_plain_install_asks_nothing_about_them() {
     let text = "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n";
     sandbox.write_config(text);
 
-    let Some(out) = sandbox.install_on_terminal(&[], "n\n") else {
+    let Some(out) = sandbox.install_on_terminal(&[], "n\nn\n") else {
         return;
     };
 
     assert!(!out.contains("merge a PR"), "{out}");
-    let config = sandbox.read_config().unwrap();
-    assert!(
-        config.contains(
-            "[lead_defaults]\nmerge = true\n\n[herdr_plugin]\nrevive_on_startup = false\n"
-        ),
-        "{config}"
+    assert_eq!(
+        sandbox.read_config().unwrap(),
+        format!("default_context_limit = 250000\n{text}")
     );
 }
 
@@ -212,7 +201,7 @@ fn lead_defaults_alone_asks_again_with_the_current_values_as_defaults() {
     assert!(!out.contains("agent types"), "{out}");
     assert_eq!(
         sandbox.read_config().unwrap(),
-        "[lead_defaults]\nmerge = true\nrebase = false\ninstall = false\nnew_cards = false\n\
+        "[lead_defaults]\nmerge = true\nrebase = false\ninstall = false\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
 }
@@ -224,7 +213,7 @@ fn a_lead_defaults_list_sets_those_on_and_the_rest_off_without_asking() {
     succeeded(&sandbox.install(&["--lead-defaults", "merge,install"]));
     assert_eq!(
         sandbox.read_config().unwrap(),
-        "[lead_defaults]\nmerge = true\ninstall = true\nrebase = false\nnew_cards = false\n\
+        "[lead_defaults]\nmerge = true\ninstall = true\nrebase = false\nnew_tasks = false\n\
          design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
     );
 
@@ -258,7 +247,7 @@ fn without_a_terminal_or_with_no_extras_config_toml_is_left_alone() {
     let sandbox = Sandbox::new();
 
     let out = succeeded(&sandbox.install(&[]));
-    assert!(out.contains("--lead-defaults"), "{out}");
+    assert!(!out.contains("--lead-defaults"), "{out}");
     assert_eq!(sandbox.read_config(), None);
 
     let quiet = succeeded(&sandbox.install(&["--no-extras"]));
@@ -271,13 +260,18 @@ fn without_a_terminal_or_with_no_extras_config_toml_is_left_alone() {
 }
 
 #[test]
-fn without_a_terminal_the_hint_shows_only_while_there_are_no_lead_defaults() {
-    let sandbox = Sandbox::new();
-    sandbox.write_config("[lead_defaults]\nmerge = true\n");
+fn without_a_terminal_the_hint_never_names_the_lead_defaults() {
+    for config in [None, Some("[lead_defaults]\nmerge = true\n")] {
+        let sandbox = Sandbox::new();
+        if let Some(text) = config {
+            sandbox.write_config(text);
+        }
 
-    let out = succeeded(&sandbox.install(&[]));
+        let out = succeeded(&sandbox.install(&[]));
 
-    assert!(!out.contains("lead defaults"), "{out}");
+        assert!(!out.contains("lead-defaults"), "{config:?}: {out}");
+        assert!(out.contains("--revive-on-startup"), "{config:?}: {out}");
+    }
 }
 
 #[test]

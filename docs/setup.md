@@ -1,5 +1,13 @@
 # Setting up a repo
 
+**Run `loopherd start` in the repo.** It checks the install with doctor's
+checks, then finds the first step below not yet done and offers it: on a
+terminal it asks before running the step, and without one it prints it.
+Run it again after each step to get the next one, until it prints the three
+commands you'll use from then on (`loopherd view`, `loopherd start` and
+`loopherd docs tour`). It explains herd, member, shepherd and lead the
+first time a step brings each up, and changes nothing you didn't accept.
+
 The [README](../README.md#a-first-herd) has the short version. This page
 walks the same steps with the detail: what `init` writes, the trust dialog,
 the shepherd, the lead and its sandbox, and writing a herd file by hand.
@@ -104,11 +112,39 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   the name `claude mcp add --scope user` gave them, in `[lead]
   mcp_servers`. Those run outside the sandbox.
 
+## A herd across machines
+
+A herd can run members on more than one machine. One machine, the herd's
+host, keeps the herd files and serves them as the herd's authority; the
+others pair with it and run members of their own. Each joined machine may
+also run its own lead, `lead-<herd>-<host>`, which feeds from the herd's
+one queue and reviews and lands only its own machine's members
+([D369](decisions/D369.md)).
+
+```bash
+# on the herd's host
+loopherd authority serve                    # with [authority] listen in config.toml
+loopherd authority pair                     # prints the join command
+
+# on the other machine
+loopherd authority join https://<host>:<port> --pin <sha256>
+loopherd host                               # keep running: syncs this machine's members
+loopherd lead <herd>                        # optional: this machine's own lead
+```
+
+The joined machine needs its own clone of the repo, at the herd's path or
+where its `config.toml`'s `[repos] <herd>` says, and, for someone else's
+machine, their own gh login and tracker credentials. [Hosting a herd's authority](authority.md) covers
+each step, people and roles, and WSL2.
+
 ## What `init` writes
 
 `loopherd init` infers the repo, herd name, GitHub repo and account,
 default branch, and checks from `Cargo.toml` and `package.json`, and on a
-terminal asks for each with the inferred value as the default. For a local
+terminal asks for each with the inferred value as the default. After a
+yes to a lead, it asks each lead switch `config.toml`'s `[lead_defaults]`
+leaves unset (off means you do it) and writes the answers there with the
+herd; the installers leave them unset, and off a terminal init asks none. For a local
 tracker on a GitHub origin, the GitHub repo question defaults to none (no gh
 calls, no PR `merged` check); `--no-github` makes that choice off a
 terminal. It writes `<herd>.toml`, `<herd>-lead.md` and `<herd>-grill.md` in
@@ -153,13 +189,28 @@ Then `loopherd add my-project pr 1050`. Feeding the same PR again moves
 its clean `pr-review-1050` clone to origin's default branch, except for a
 PR from a fork or one whose branch was force-pushed since the last round:
 its clone's HEAD is then on no origin branch, so the feed is refused until
-you remove the clone ([D292](decisions/D292.md)). Patterns take `{param}`
+you remove the clone, unless a ref of your main checkout holds that commit
+(`gh pr checkout 1050` there for a fork PR, or a local branch kept at
+the pre-force-push head for a force-pushed one), in which case feed moves
+the clone ([D292](decisions/D292.md)). Patterns take `{param}`
 placeholders and `{herd}`; `prompt`, `done` and `merged` also take
-`{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt` also takes
-`{gh_account}`, the gh account a template's `done` or `merged` names with
-`gh auth token --user <login>`, `[template.issue]`'s first (`loopherd herds` shows it); a herd without
-one can't add a template whose prompt uses it
-([D308](decisions/D308.md)). A param used in `name`,
+`{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt`, `done` and
+`merged` also take `{gh_account}`, the herd's gh account as the machine
+running them names it: a joined machine's `[gh_accounts] <herd>`, else the
+herd file's top-level `gh_account = "<login>"`, else the first `gh auth
+token --user <login>` in a template's `done` or `merged`,
+`[template.issue]`'s first (`loopherd herds` shows it). A herd without one
+can't add a template whose prompt uses it, and a check using it fails for
+that member ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
+writes it wherever a prompt or check names the account, records the login
+as `gh_account`, and keeps the login itself only in `[queue]` sources;
+`loopherd herd upgrade` offers that rewrite as `gh-account` to a herd init
+wrote earlier ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
+fed or added the member, with their linked GitHub login as `name (@login)`,
+or the host's owner person for one started on the host ([D325](decisions/D325.md)). And
+`{shepherd}`: the herdr name of the herd's shepherd, `shepherd-<name>` for a
+herd file setting `shepherd = "<name>"`, else `shepherd`, for a prompt that
+pings it ([D355](decisions/D355.md)). A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
 plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). A `[queue]`, a `[lead]`
 table and the rest are what `init` writes; start from its output or from
@@ -183,11 +234,15 @@ holds no `max` slot, is never asked to hand off, and is left out of
 `stats`. A watch wakes on its `gone` and its `done` (a grill's PR, D250)
 alone, and a lead's watch also on its `merged`.
 
-A grill runs interactively or in batch: the `grill:batch` label picks
-batch, where it answers every question with its pick and the human accepts
-or overrides by number once ([D132](decisions/D132.md)). The human adds the
-label, or the shepherd at the human's request, and a batch grill always runs
-unattended as `grill-batch`, never through `add`
+A grill runs interactively or in batch, where it answers every question
+with its pick and the human accepts or overrides by number once
+([D132](decisions/D132.md)). The attended grill `init` writes offers batch
+in its pane: the human asks for it there, at the start or partway ("batch
+the rest") ([D148](decisions/D148.md)). A herd whose queue routes
+`grill:batch` cards to a `grill-batch` template
+([D179](decisions/D179.md)) picks batch by that label instead: the human
+adds it, or the shepherd at the human's request, and that herd's batch grill
+always runs unattended as `grill-batch`, never through `add`
 ([D298](decisions/D298.md)).
 
 ### Slotless templates

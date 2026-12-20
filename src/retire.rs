@@ -13,7 +13,7 @@ use crate::matching::{by_name, follow_continued, live_agent, same_session, sessi
 use crate::notify::forget_marks;
 use crate::process::{Procs, is_ancestor, live};
 use crate::report::{Body, Mailboxes, member_in};
-use crate::revive::recorded_workspace;
+use crate::revive::{recorded_workspace, shown_workspace};
 use crate::sandbox::Guard;
 use crate::shepherd_pane::{Live, live_shepherd};
 use crate::tool_hook::Pane as OwnPane;
@@ -36,8 +36,9 @@ pub fn refuse_own_lead(
     };
     let in_pane = pane.is_some_and(|pane| {
         pane.socket.is_some()
+            && entry.socket.is_some()
             && entry.is_own_pane(pane.id, pane.lineage)
-            && entry.socket.as_deref() == pane.socket
+            && entry.on_herdr(pane.socket)
     });
     if in_pane {
         bail!(
@@ -52,12 +53,21 @@ pub fn refuse_own_lead(
     Ok(())
 }
 
+/// Fails when `record` runs on a machine other than `here`, whose herdr and
+/// worktrees are that machine's to act on.
+pub fn refuse_hosted_elsewhere(record: &AgentRecord, here: Option<&str>) -> Result<()> {
+    match record.hosted_elsewhere(here) {
+        Some(host) => bail!("refused: {} runs on {host}; run it there", record.name),
+        None => Ok(()),
+    }
+}
+
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails when `name` isn't retired yet and herdr shows its agent working or
 /// blocked, or shows it at all while its mailbox in `mailboxes` has no done,
-/// question or handoff report since its last start: a retire meant for an
-/// earlier run would kill this one. `for_lead` leaves out the hints to pass
+/// question or handoff report since its last start, a revive or a restart
+/// after a handoff not counting: a retire meant for an earlier run would kill this one. `for_lead` leaves out the hints to pass
 /// --force or run it in another session, which a lead's broker can't take.
 pub fn refuse_unfinished(
     herdr: &dyn Herdr,
@@ -140,15 +150,18 @@ pub fn refuse_unfinished(
     let (entries, _) = mailboxes
         .history(name)
         .map_err(|e| e.context(format!("can't read {name}'s reports{force}")))?;
-    // A revive resumes the same conversation, so its reports still stand.
+    // A revive resumes the same conversation, and a handoff's restart the same run.
     let reported = entries
         .iter()
+        .enumerate()
         .rev()
-        .map(|e| &e.body)
-        .take_while(|body| !matches!(body, Body::Start { resumed: false }))
-        .any(|body| {
+        .take_while(|(i, e)| {
+            !matches!(e.body, Body::Start { resumed: false })
+                || crate::report::handoff_restart(&entries[..*i], &record.created)
+        })
+        .any(|(_, e)| {
             matches!(
-                body,
+                e.body,
                 Body::Done { .. } | Body::Question { .. } | Body::Handoff { .. }
             )
         });
@@ -257,15 +270,26 @@ pub fn retire_and_close(
             out.extend(return_focus(herdr, procs, shepherd, &record, &pane_id));
             // On Windows what the pane started can outlive its tab, holding the clone.
             #[cfg(windows)]
-            let started = herdr
-                .shell_pid(&pane_id)
-                .ok()
-                .flatten()
-                .map(crate::process::tree);
+            let started = match herdr.shell_pid(&pane_id) {
+                Ok(Some(pid)) => crate::process::tree(pid),
+                unknown => {
+                    if confirmed_tab.is_some() {
+                        let why = match unknown {
+                            Err(e) => format!("{e:#}"),
+                            Ok(_) => "herdr shows no shell pid".into(),
+                        };
+                        out.push(format!(
+                            "warning: couldn't record {pane_id}'s processes ({why}); if \
+                             {name}'s clone is kept in use, end the processes holding it"
+                        ));
+                    }
+                    vec![]
+                }
+            };
             herdr.close_tab(&tab_id)?;
             out.push(format!("closed tab {tab_id}"));
             #[cfg(windows)]
-            crate::process::stop_tree(&started.unwrap_or_default());
+            crate::process::stop_tree(&started);
             None
         }
         TabFate::Kept { tab_id, reason, .. } | TabFate::Taken { tab_id, reason } => {
@@ -335,6 +359,11 @@ pub fn retire_and_close(
         match removal {
             Removal::Removed => {
                 out.push(format!("removed {}", path.display()));
+                out.extend(revoke(guard, path));
+            }
+            Removal::MovedAside(moved_aside) => {
+                out.push(format!("removed {}", path.display()));
+                out.push(format!("warning: {moved_aside}"));
                 out.extend(revoke(guard, path));
             }
             Removal::Kept(reason) => out.push(format!("kept {}: {reason}", path.display())),
@@ -476,10 +505,19 @@ pub fn open_tab(
             relabel(&tab_id),
         ),
         // Another session's agent most likely isn't the member, so unnaming it comes first.
-        TabFate::NameHeld(tab_id) => Some(format!(
-            "herdr agent rename {name} --clear  # {name}: tab {tab_id} is open: {NAME_HELD}; \
-             if that agent is {name}, close its tab instead: herdr tab close {tab_id}"
-        )),
+        TabFate::NameHeld(tab_id) => {
+            // `--tab` refuses this tab, so its pane's processes outlive a hand close.
+            let held = match cfg!(windows) {
+                true => format!(
+                    ", then, if {name}'s clone is kept in use, end the processes holding it"
+                ),
+                false => String::new(),
+            };
+            Some(format!(
+                "herdr agent rename {name} --clear  # {name}: tab {tab_id} is open: {NAME_HELD}; \
+                 if that agent is {name}, close its tab instead: herdr tab close {tab_id}{held}"
+            ))
+        }
         TabFate::Unidentified { tab_id, pane_id } => close(
             &tab_id,
             format!("tab {tab_id} is open: {UNIDENTIFIED}"),
@@ -606,7 +644,7 @@ fn agent_tab(
     }
     let pane_id = live.map_or(&record.pane_id, |a| &a.pane_id);
     let workspace = recorded_workspace(herdr, record)?;
-    let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
+    let shown = shown_workspace(record);
     let panes = match (&workspace, live) {
         (Some(ws), _) => herdr.panes_in(&ws.id)?,
         (None, Some(_)) => vec![],
@@ -710,7 +748,7 @@ fn own_panes(
     std::iter::once(record)
         .chain(others.values())
         .filter(|e| own_pane.is_some_and(|p| e.is_own_pane(p.id, p.lineage)))
-        .filter(|e| e.socket == socket)
+        .filter(|e| e.socket.is_some() == socket.is_some() && e.on_herdr(socket.as_deref()))
         .map(|e| e.pane_id.clone())
         .chain(own_pane.map(|p| p.id.to_string()))
         .collect()
@@ -777,11 +815,21 @@ fn confirmed(
             if pane.id == pane_id {
                 continue;
             }
-            if let Some(other) = member_in(others, &pane.id, socket.as_deref()) {
+            // A member is retired only on its own host, so its host names here.
+            let here = record.host.as_deref();
+            if let Some(other) = member_in(others, &pane.id, socket.as_deref(), here) {
                 let why = format!("pane {} belongs to {}", pane.id, other.name);
                 return Err(not_its(&tab_id, &why));
             }
-            if agents.iter().any(|a| a.pane_id == pane.id) {
+            let agent = agents.iter().find(|a| a.pane_id == pane.id);
+            if agent.is_some_and(|a| same_session(a, record)) {
+                bail!(
+                    "refused: herdr shows {name}'s session in pane {} of tab {tab_id}, \
+                     not in its pane {pane_id}",
+                    pane.id
+                );
+            }
+            if agent.is_some() {
                 let why = format!("pane {} hosts another agent", pane.id);
                 return Err(not_its(&tab_id, &why));
             }
@@ -857,7 +905,12 @@ fn pane_use(
     others: &BTreeMap<String, AgentRecord>,
 ) -> Result<PaneUse> {
     let pane_id = pane.id.as_str();
-    if let Some(other) = member_in(others, pane_id, herdr.socket().as_deref()) {
+    if let Some(other) = member_in(
+        others,
+        pane_id,
+        herdr.socket().as_deref(),
+        record.host.as_deref(),
+    ) {
         return Ok(PaneUse::Held(format!("pane belongs to {}", other.name)));
     }
     if let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id) {
@@ -913,6 +966,8 @@ mod tests {
 
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -933,6 +988,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -940,6 +996,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -1189,6 +1246,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1231,6 +1289,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -1303,6 +1362,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             herdr,
@@ -1645,11 +1705,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
         assert!(has_branch(&wt, "feat/new"));
         assert!(herdr.tabs().is_empty());
     }
@@ -1706,11 +1762,7 @@ mod tests {
 
         let out = close(&herdr, &mut ledger);
 
-        kept_line(
-            &out,
-            &wt,
-            "feat/new has commits neither the main checkout nor origin holds",
-        );
+        kept_line(&out, &wt, "feat/new's changes aren't all in origin/main");
     }
 
     #[test]
@@ -1726,7 +1778,7 @@ mod tests {
         kept_line(
             &out,
             &wt,
-            "its detached HEAD has commits neither the main checkout nor origin holds",
+            "its detached HEAD's changes aren't all in origin/main",
         );
     }
 
@@ -2021,6 +2073,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2073,6 +2126,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2117,6 +2171,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2260,6 +2315,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2412,6 +2468,7 @@ mod tests {
             shell_timeout: crate::spawn::SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         };
         spawn(
             &herdr,
@@ -2980,7 +3037,10 @@ mod tests {
 
         assert_eq!(
             close(&herdr, &mut ledger),
-            ["retired a", "kept tab w2:t1: not in workspace loopherd"]
+            [
+                "retired a",
+                "kept tab w2:t1: not in workspace w1 (loopherd)"
+            ]
         );
         assert_eq!(herdr.tabs().len(), 1);
     }
@@ -3072,7 +3132,10 @@ mod tests {
 
         assert_eq!(
             close(&herdr, &mut ledger),
-            ["retired a", "no matching tab: workspace loopherd not found"]
+            [
+                "retired a",
+                "no matching tab: workspace w9 (loopherd) not found"
+            ]
         );
         assert_eq!(herdr.tabs().len(), 1);
     }
@@ -3103,7 +3166,7 @@ mod tests {
             out,
             [
                 "retired a".to_string(),
-                "no matching tab: workspace loopherd not found".into(),
+                "no matching tab: workspace w9 (loopherd) not found".into(),
                 format!("kept {}: tab not confirmed closed", wt.display()),
             ]
         );
@@ -3716,6 +3779,30 @@ mod tests {
     }
 
     #[test]
+    fn close_keeps_a_pane_only_an_entry_on_the_retired_members_own_host_records() {
+        let cases = [
+            (None, "closed tab w1:t2"),
+            (Some("laptop"), "kept tab w1:t2: pane belongs to b"),
+        ];
+        for (host, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+            let wt = root.path().join("proj/worktrees/feat-new");
+            let pane = reused_after_restart(&herdr, &mut ledger, &wt, true);
+            ledger.0.get_mut("a").unwrap().host = host.map(String::from);
+            let mut b = record("b");
+            b.pane_id = pane;
+            b.socket = Some(FAKE_SOCKET.into());
+            b.host = Some("laptop".into());
+            ledger.0.insert("b".into(), b);
+
+            let out = close(&herdr, &mut ledger);
+
+            assert_eq!(out[1], expected, "a on {host:?}");
+        }
+    }
+
+    #[test]
     fn close_keeps_a_pane_a_socketless_entry_recorded_when_herdr_names_no_socket() {
         let root = tempfile::tempdir().unwrap();
         let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
@@ -3855,6 +3942,24 @@ mod tests {
     }
 
     #[test]
+    fn close_closes_a_confirmed_tab_whose_pane_id_an_entry_hosted_elsewhere_records() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, false);
+        let mut b = record("b");
+        b.pane_id = pane;
+        b.socket = Some(FAKE_SOCKET.into());
+        b.host = Some("laptop".into());
+        ledger.0.insert("b".into(), b);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        result.unwrap();
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
     fn close_refuses_a_confirmed_tab_in_another_workspace_running_this_command() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = two_workspaces();
@@ -3949,6 +4054,29 @@ mod tests {
             format!("{:#}", result.unwrap_err()),
             format!("refused: tab w1:t1 isn't a's to close: pane {split} hosts another agent")
         );
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_refuses_a_confirmed_tab_naming_the_member_seen_outside_its_recorded_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        ledger.0.get_mut("a").unwrap().session_id = Some("sess-a".into());
+        let recorded = reused_after_restart(&herdr, &mut ledger, &wt, true);
+        let split = herdr.split("w1:t2", &wt);
+        let herdr = herdr.with_live_agent(None, Some("sess-a"), &split);
+
+        let (result, _) = close_confirming(&herdr, &mut ledger, "w1:t2", None);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!(
+                "refused: herdr shows a's session in pane {split} of tab w1:t2, \
+                 not in its pane {recorded}"
+            )
+        );
+        assert!(!ledger.0["a"].retired);
         assert_eq!(herdr.tabs().len(), 1);
     }
 
@@ -4275,6 +4403,85 @@ mod tests {
         .unwrap();
     }
 
+    fn post(dir: &Path, name: &str, at: &str, body: crate::report::Body) {
+        let at = humantime::parse_rfc3339(at).unwrap();
+        FileMailboxes::at(dir)
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
+    }
+
+    fn handoff() -> crate::report::Body {
+        crate::report::Body::Handoff {
+            text: "context limit".into(),
+        }
+    }
+
+    #[test]
+    fn a_report_before_a_restart_that_followed_its_handoff_still_counts() {
+        for before_handoff in [Some(done()), None] {
+            let root = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+            ledger.0.get_mut("a").unwrap().created = "2026-10-31T09:00:00Z".into();
+            herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+            let m = reports.path();
+            post(m, "a", "2026-10-31T09:00:01Z", started());
+            if let Some(report) = before_handoff.clone() {
+                post(m, "a", "2026-10-31T10:00:00Z", report);
+            }
+            post(m, "a", "2026-10-31T10:01:00Z", handoff());
+            post(m, "a", "2026-10-31T10:02:00Z", started());
+
+            refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false)
+                .unwrap_or_else(|e| panic!("{before_handoff:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_report_still_counts_after_a_revive_between_its_handoff_and_the_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        ledger.0.get_mut("a").unwrap().created = "2026-10-31T09:00:00Z".into();
+        herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+        let m = reports.path();
+        post(m, "a", "2026-10-31T09:00:01Z", started());
+        post(m, "a", "2026-10-31T10:00:00Z", done());
+        post(m, "a", "2026-10-31T10:01:00Z", handoff());
+        let revived = crate::report::Body::Start { resumed: true };
+        post(m, "a", "2026-10-31T10:02:00Z", revived);
+        let note = crate::report::Body::Note {
+            text: "revived".into(),
+        };
+        post(m, "a", "2026-10-31T10:02:01Z", note);
+        post(m, "a", "2026-10-31T10:03:00Z", started());
+
+        refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false).unwrap();
+    }
+
+    #[test]
+    fn a_respawn_after_release_resets_it_though_its_last_run_handed_off() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        ledger.0.get_mut("a").unwrap().created = "2026-10-31T12:00:00Z".into();
+        herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+        let m = reports.path();
+        post(m, "a", "2026-10-31T09:00:00Z", started());
+        post(m, "a", "2026-10-31T10:00:00Z", done());
+        post(m, "a", "2026-10-31T10:01:00Z", handoff());
+        post(m, "a", "2026-10-31T12:00:01Z", started());
+
+        let err =
+            refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("herdr still shows a (idle) and it has no"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_herdr_server_that_never_answers_refuses_and_names_force() {
         let root = tempfile::tempdir().unwrap();
@@ -4335,6 +4542,67 @@ mod tests {
         std::os::unix::fs::symlink(run, run.join("link")).unwrap();
         herdr.socket = Some(socket);
         ledger.0.get_mut("a").unwrap().socket = Some(run.join("link/herdr.sock"));
+    }
+
+    #[test]
+    fn a_lead_on_another_spelling_of_this_herdrs_socket_retiring_itself_is_refused_by_its_pane() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run.path(), run.path().join("link")).unwrap();
+        let mut ledger = lead_running_as(30, 300);
+        let lead = ledger.0.get_mut("lead-k").unwrap();
+        lead.process = None;
+        lead.socket = Some(run.path().join("link/herdr.sock"));
+        let pane = OwnPane {
+            id: "w1:p1",
+            socket: Some(&socket),
+            lineage: &[],
+        };
+
+        let err = refuse_own_lead(
+            &ledger,
+            "lead-k",
+            Some(&pane),
+            &loopherd_under_the_pane_claude(),
+            LOOPHERD,
+        )
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("lead-k is the lead in this pane"));
+    }
+
+    #[test]
+    fn close_keeps_the_tab_a_moved_member_on_another_spelling_of_the_socket_runs_this_command_in() {
+        let cwd = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let mut herdr = two_workspaces();
+        let (mut ledger, _, tab_id) = in_w2(&herdr, cwd.path(), true);
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+
+        let out = close_as(&herdr, &mut ledger, "w1:p7");
+
+        let kept = format!("kept tab {tab_id}: it is running this command");
+        assert_eq!(out, ["retired a".to_string(), kept]);
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_keeps_a_reused_pane_another_entry_recorded_on_another_spelling_of_the_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        on_a_symlinked_spelling_of_the_socket(run.path(), &mut herdr, &mut ledger);
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, true);
+        let mut b = record("b");
+        b.pane_id = pane;
+        b.socket = Some(run.path().join("link/herdr.sock"));
+        ledger.0.insert("b".into(), b);
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(out[1], "kept tab w1:t2: pane belongs to b");
     }
 
     #[test]
@@ -4747,5 +5015,86 @@ mod windows_tests {
                 process.pid
             );
         }
+    }
+
+    /// `retire --close a --tab w1:t1`'s output, `state` holding its reports and launches.
+    fn close_confirmed(herdr: &FakeHerdr, ledger: &mut MemLedger, state: &Path) -> Vec<String> {
+        let mut out = vec![];
+        retire_and_close(
+            herdr,
+            &FakeProcs::default(),
+            ledger,
+            &MemShepherd::default(),
+            &guard(state),
+            "a",
+            noon(),
+            Outcome::Retired,
+            &FileMailboxes::at(&state.join("reports")),
+            None,
+            None,
+            Some("w1:t1"),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn warned_before_closing(out: &[String], warning: &str) {
+        let closed = out.iter().position(|l| l == "closed tab w1:t1");
+        let before = closed
+            .and_then(|at| at.checked_sub(1))
+            .map(|at| out[at].as_str());
+        assert_eq!(before, Some(warning), "{out:?}");
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_warns_when_herdr_shows_no_shell_for_its_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+
+        let out = close_confirmed(&herdr, &mut ledger, root.path());
+
+        warned_before_closing(
+            &out,
+            &format!(
+                "warning: couldn't record {pane}'s processes (herdr shows no shell pid); \
+                 if a's clone is kept in use, end the processes holding it"
+            ),
+        );
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_warns_when_herdr_fails_to_give_its_pane_s_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+        herdr.fail_shell_pid_of = Some((pane.clone(), 0));
+
+        let out = close_confirmed(&herdr, &mut ledger, root.path());
+
+        warned_before_closing(
+            &out,
+            &format!(
+                "warning: couldn't record {pane}'s processes (herdr pane process-info failed); \
+                 if a's clone is kept in use, end the processes holding it"
+            ),
+        );
+    }
+
+    #[test]
+    fn the_fix_for_a_name_another_session_holds_says_to_end_what_holds_the_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+        let herdr = herdr.with_live_agent(Some("a"), Some("theirs"), &pane);
+
+        let fix = open_tab(&herdr, &ledger.0["a"], &BTreeMap::new()).unwrap();
+
+        assert_eq!(
+            fix.as_deref(),
+            Some(
+                "herdr agent rename a --clear  # a: tab w1:t1 is open: the name is held by \
+                 another session; if that agent is a, close its tab instead: herdr tab close \
+                 w1:t1, then, if a's clone is kept in use, end the processes holding it"
+            )
+        );
     }
 }

@@ -10,7 +10,7 @@ use serde::{Serialize, Serializer};
 
 use crate::herdr::{Agent, AgentStatus};
 use crate::ledger::AgentRecord;
-use crate::matching::live_agent;
+use crate::matching::{live_agent, mismatched_session};
 use crate::pause::Pause;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,6 +27,9 @@ pub struct Member {
     pub status: AgentStatus,
     /// Not retired, yet no live agent matches it.
     pub gone: bool,
+    /// Live under its name in its pane, but on a session the ledger doesn't record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_mismatch: bool,
     pub branch: Option<String>,
     /// The worktree's basename; `None` when the entry has no worktree.
     pub worktree: Option<String>,
@@ -39,6 +42,14 @@ pub struct Member {
     pub lead: bool,
     /// A member the human sits in, started from an attended template.
     pub attended: bool,
+    /// The person whose request started it (D278 item 6).
+    pub started_by: Option<crate::ledger::StartedBy>,
+    /// The machine it runs on, when that isn't this one; nothing here reads its pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// When its host disconnected, while it is; filled by the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable_since: Option<String>,
     /// Why this lead runs without its sandbox, guarded by its tool hook alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<String>,
@@ -82,7 +93,7 @@ impl Member {
     }
 
     fn waits_on_lead(&self) -> bool {
-        self.counts_toward_queue() && (self.status == AgentStatus::Done || self.in_review)
+        self.counts_toward_queue() && self.in_review
     }
 
     fn waited(&self, now: SystemTime) -> Duration {
@@ -98,6 +109,16 @@ pub struct LeadWait {
     pub waiting: usize,
     pub oldest: Duration,
     pub saturated: bool,
+}
+
+impl Serialize for LeadWait {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("waiting", &self.waiting)?;
+        map.serialize_entry("oldest_minutes", &(self.oldest.as_secs() / 60))?;
+        map.serialize_entry("saturated", &self.saturated)?;
+        map.end()
+    }
 }
 
 impl LeadWait {
@@ -134,6 +155,15 @@ pub fn lead_wait(members: &[Member], max_waiting: Option<usize>, now: SystemTime
     }
 }
 
+/// Whether every member [`lead_wait`] counts has a known status. An unknown
+/// one may be waiting, so its herd's saturation can't be told.
+pub fn lead_wait_known(members: &[Member]) -> bool {
+    members
+        .iter()
+        .filter(|m| m.counts_toward_queue())
+        .all(|m| m.status != AgentStatus::Unknown)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Waiting {
     pub kind: crate::report::Kind,
@@ -164,11 +194,34 @@ pub struct Herd {
     #[serde(skip)]
     pub slots: usize,
     /// Filled by the caller, since it needs the herd's file and the clock.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_wait: Option<LeadWait>,
     /// Filled by the caller, since counting runs the queue's commands.
     #[serde(flatten)]
     pub tasks: QueueTasks,
+    /// The steps waiting for a member's disconnected host; filled by the caller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<HostWait>,
+    /// When the fold it was read from was last synced, while the authority
+    /// can't be reached; filled by the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_since: Option<String>,
+}
+
+/// A step the herd's host left for a member until its host comes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostWait {
+    pub member: String,
+    pub step: String,
+    pub host: String,
+    /// When the host disconnected.
+    pub since: String,
+}
+
+impl HostWait {
+    pub fn text(&self) -> String {
+        crate::away::waiting_line(&self.step, &self.member, &self.host, &self.since)
+    }
 }
 
 /// A queue's task counts, set only for a herd whose queue has a `backlog`.
@@ -245,10 +298,12 @@ pub struct Stray {
     pub title: Option<String>,
 }
 
-/// `agents` is `None` when herdr couldn't be read.
+/// `agents` is `None` when herdr couldn't be read; `here` is this machine's
+/// host label, and a member hosted elsewhere is matched against none of them.
 pub fn view(
     entries: &BTreeMap<String, AgentRecord>,
     agents: Option<&[Agent]>,
+    here: Option<&str>,
     options: Options,
     branch: impl Fn(&AgentRecord) -> Option<String>,
 ) -> View {
@@ -265,8 +320,8 @@ pub fn view(
             None => &mut ungrouped,
         };
         match (record.retired, options.all) {
-            (false, _) => group.push(member(record, agents, &branch)),
-            (true, true) => retired.push(member(record, agents, &branch)),
+            (false, _) => group.push(member(record, agents, here, &branch)),
+            (true, true) => retired.push(member(record, agents, here, &branch)),
             (true, false) => {}
         }
     }
@@ -282,17 +337,20 @@ pub fn view(
                 slots: slots.get(name).copied().unwrap_or(0),
                 lead_wait: None,
                 tasks: QueueTasks::default(),
+                waiting: vec![],
+                stale_since: None,
             })
             .collect(),
         ungrouped: sorted(ungrouped),
         retired: options.all.then(|| newest_retirement_first(retired)),
-        strays: strays(entries, agents, options),
+        strays: strays(entries, agents, here, options),
     }
 }
 
 fn strays(
     entries: &BTreeMap<String, AgentRecord>,
     agents: Option<&[Agent]>,
+    here: Option<&str>,
     options: Options,
 ) -> Strays {
     let Some(agents) = agents else {
@@ -303,7 +361,8 @@ fn strays(
     };
     let herded: BTreeSet<&str> = entries
         .values()
-        .filter_map(|r| live_agent(r, agents))
+        .filter(|r| r.hosted_elsewhere(here).is_none())
+        .filter_map(|r| live_agent(r, agents).or_else(|| mismatched_session(r, agents)))
         .map(|a| a.pane_id.as_str())
         .collect();
     let mut strays: Vec<Stray> = agents
@@ -363,14 +422,26 @@ fn rank(member: &Member) -> u8 {
 pub(crate) fn member(
     record: &AgentRecord,
     agents: Option<&[Agent]>,
+    here: Option<&str>,
     branch: impl Fn(&AgentRecord) -> Option<String>,
 ) -> Member {
-    let live = agents.and_then(|a| live_agent(record, a));
+    let host = record.hosted_elsewhere(here);
+    let agents = agents.filter(|_| host.is_none());
+    let matched = agents.and_then(|a| live_agent(record, a));
+    let mismatched = agents
+        .filter(|_| matched.is_none())
+        .and_then(|a| mismatched_session(record, a));
+    let live = matched.or(mismatched);
     Member {
         name: record.name.clone(),
         status: live.map_or(AgentStatus::Unknown, |a| a.status),
         gone: !record.retired && agents.is_some() && live.is_none(),
-        branch: branch(record),
+        session_mismatch: mismatched.is_some(),
+        // Its worktree path is another machine's, so git can't be asked of it here.
+        branch: match host {
+            Some(_) => record.branch.clone(),
+            None => branch(record),
+        },
         worktree: record.worktree.as_ref().map(|dir| {
             dir.file_name()
                 .map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into())
@@ -380,6 +451,9 @@ pub(crate) fn member(
         tab: live.map(|a| a.tab_id.clone()),
         lead: record.is_lead(),
         attended: record.attended.is_some(),
+        started_by: record.started_by.clone(),
+        host: host.map(str::to_string),
+        unreachable_since: None,
         unsandboxed: record.unsandboxed.clone(),
         sockets_unblocked: record.sockets_unblocked.clone(),
         template: record.template.clone(),
@@ -407,6 +481,8 @@ mod tests {
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         let n = name.len();
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,
@@ -427,6 +503,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: herd.map(|_| "t".to_string()),
             params: None,
             socket: None,
@@ -434,6 +511,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -486,7 +564,7 @@ mod tests {
             entry("c", Some("prs")),
         ]);
         let agents = ["a", "b", "c"].map(|n| named(n, AgentStatus::Idle));
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert_eq!(view.herds.len(), 1);
         assert_eq!(view.herds[0].name, "prs");
         assert_eq!(names(&view.herds[0].members), ["a", "c"]);
@@ -505,7 +583,7 @@ mod tests {
             named("f", AgentStatus::Blocked),
             named("g", AgentStatus::Idle),
         ];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert_eq!(
             names(&view.herds[0].members),
             ["f", "d", "b", "g", "a", "c", "e"]
@@ -517,7 +595,7 @@ mod tests {
     fn orders_herds_by_name() {
         let entries = ledger(vec![entry("a", Some("zeta")), entry("b", Some("alpha"))]);
         let agents = [named("a", AgentStatus::Idle), named("b", AgentStatus::Idle)];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         let herds: Vec<_> = view.herds.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(herds, ["alpha", "zeta"]);
     }
@@ -529,7 +607,7 @@ mod tests {
             live(None, "w1:pa", Some("sess-a"), AgentStatus::Blocked),
             live(Some("renamed"), "w1:pb", Some("sess-b"), AgentStatus::Done),
         ];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         let a = &view.ungrouped[0];
         assert_eq!(
             (a.name.as_str(), a.status, a.gone),
@@ -547,7 +625,7 @@ mod tests {
     fn a_recorded_pane_running_another_session_is_not_a_match() {
         let entries = ledger(vec![entry("a", None)]);
         let agents = [live(None, "w1:pa", Some("sess-other"), AgentStatus::Idle)];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert!(view.ungrouped[0].gone);
         assert_eq!(view.ungrouped[0].tab, None);
     }
@@ -561,8 +639,54 @@ mod tests {
             Some("sess-other"),
             AgentStatus::Idle,
         )];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert!(view.ungrouped[0].gone);
+    }
+
+    #[test]
+    fn its_name_in_its_pane_on_another_session_is_live_with_the_session_mismatched() {
+        let entries = ledger(vec![entry("a", None)]);
+        let agents = [live(
+            Some("a"),
+            "w1:pa",
+            Some("sess-other"),
+            AgentStatus::Working,
+        )];
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
+        let a = &view.ungrouped[0];
+        assert_eq!(
+            (a.status, a.gone, a.session_mismatch, a.tab.as_deref()),
+            (AgentStatus::Working, false, true, Some("w1:ta"))
+        );
+        assert_eq!(view.strays.count, Some(0));
+    }
+
+    #[test]
+    fn a_retired_entrys_name_in_its_pane_on_another_session_leaves_the_agent_a_stray() {
+        let mut gone_by = entry("a", None);
+        gone_by.retired = true;
+        let entries = ledger(vec![gone_by]);
+        let agents = [live(
+            Some("a"),
+            "w1:pa",
+            Some("sess-other"),
+            AgentStatus::Working,
+        )];
+        let all = Options {
+            all: true,
+            strays: false,
+        };
+        let view = view(&entries, Some(&agents), None, all, no_branch);
+        assert!(!view.retired.as_ref().unwrap()[0].session_mismatch);
+        assert_eq!(view.strays.count, Some(1));
+    }
+
+    #[test]
+    fn a_matched_session_is_not_mismatched() {
+        let entries = ledger(vec![entry("a", None)]);
+        let agents = [named("a", AgentStatus::Idle)];
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
+        assert!(!view.ungrouped[0].session_mismatch);
     }
 
     #[test]
@@ -576,7 +700,7 @@ mod tests {
             Some("sess-new"),
             AgentStatus::Working,
         )];
-        let view = view(&entries, Some(&agents), Options::default(), no_branch);
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert_eq!(view.ungrouped[0].status, AgentStatus::Working);
         assert_eq!(view.ungrouped[0].pane, "w1:p7");
     }
@@ -602,12 +726,12 @@ mod tests {
         ]);
         let agents = [named("a", AgentStatus::Idle), named("c", AgentStatus::Done)];
 
-        let default = view(&entries, Some(&agents), Options::default(), no_branch);
+        let default = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert_eq!(names(&default.herds[0].members), ["a"]);
         assert!(default.ungrouped.is_empty());
         assert_eq!(default.retired, None);
 
-        let all = view(&entries, Some(&agents), ALL, no_branch);
+        let all = view(&entries, Some(&agents), None, ALL, no_branch);
         assert_eq!(names(&all.herds[0].members), ["a"]);
         let retired = all.retired.unwrap();
         assert_eq!(names(&retired), ["b", "c"]);
@@ -630,7 +754,7 @@ mod tests {
         ]);
         let agents = [named("b-oldest", AgentStatus::Blocked)];
 
-        let retired = view(&entries, Some(&agents), ALL, no_branch)
+        let retired = view(&entries, Some(&agents), None, ALL, no_branch)
             .retired
             .unwrap();
 
@@ -653,12 +777,35 @@ mod tests {
             None
         };
 
-        view(&entries, Some(&[]), Options::default(), counting);
+        view(&entries, Some(&[]), None, Options::default(), counting);
         assert_eq!(*looked_up.borrow(), ["a"]);
 
         looked_up.borrow_mut().clear();
-        view(&entries, Some(&[]), ALL, counting);
+        view(&entries, Some(&[]), None, ALL, counting);
         assert_eq!(*looked_up.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_shows_its_recorded_branch_without_a_lookup() {
+        let away = AgentRecord {
+            host: Some("laptop".into()),
+            branch: Some("feat/x".into()),
+            ..entry("away", Some("prs"))
+        };
+        let entries = ledger(vec![away, entry("home", Some("prs"))]);
+        let looked_up = std::cell::RefCell::new(vec![]);
+        let counting = |r: &AgentRecord| {
+            looked_up.borrow_mut().push(r.name.clone());
+            Some("main".to_string())
+        };
+
+        let view = view(&entries, Some(&[]), None, Options::default(), counting);
+
+        assert_eq!(*looked_up.borrow(), ["home"]);
+        let branches: Vec<_> = (view.herds[0].members.iter())
+            .map(|m| (m.name.as_str(), m.branch.as_deref()))
+            .collect();
+        assert_eq!(branches, [("away", Some("feat/x")), ("home", Some("main"))]);
     }
 
     #[test]
@@ -669,11 +816,11 @@ mod tests {
         ]);
         let agents = [named("a", AgentStatus::Idle)];
 
-        let default = view(&entries, Some(&agents), Options::default(), no_branch);
+        let default = view(&entries, Some(&agents), None, Options::default(), no_branch);
         let herds: Vec<_> = default.herds.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(herds, ["live"]);
 
-        let all = view(&entries, Some(&agents), ALL, no_branch);
+        let all = view(&entries, Some(&agents), None, ALL, no_branch);
         let herds: Vec<_> = all
             .herds
             .iter()
@@ -685,7 +832,7 @@ mod tests {
     #[test]
     fn shows_a_herd_whose_members_are_all_gone_without_all() {
         let entries = ledger(vec![entry("b", Some("gone")), entry("d", Some("gone"))]);
-        let view = view(&entries, Some(&[]), Options::default(), no_branch);
+        let view = view(&entries, Some(&[]), None, Options::default(), no_branch);
         assert_eq!(view.herds.len(), 1);
         assert_eq!(view.herds[0].name, "gone");
         assert_eq!(names(&view.herds[0].members), ["b", "d"]);
@@ -695,7 +842,7 @@ mod tests {
     #[test]
     fn with_herdr_unreachable_every_member_is_unknown_and_none_is_gone() {
         let entries = ledger(vec![entry("a", Some("prs")), entry("b", None)]);
-        let view = view(&entries, None, Options::default(), no_branch);
+        let view = view(&entries, None, None, Options::default(), no_branch);
         assert!(!view.herdr_reachable);
         let members = view.herds[0].members.iter().chain(&view.ungrouped);
         for m in members {
@@ -720,13 +867,14 @@ mod tests {
         ];
         // `a`'s name is taken by `a` itself, so the impostor matches nothing.
 
-        let counted = view(&entries, Some(&agents), Options::default(), no_branch);
+        let counted = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert_eq!(counted.strays.count, Some(2));
         assert_eq!(counted.strays.agents, None);
 
         let listed = view(
             &entries,
             Some(&agents),
+            None,
             Options {
                 all: false,
                 strays: true,
@@ -755,8 +903,45 @@ mod tests {
     }
 
     #[test]
+    fn a_member_hosted_elsewhere_holds_its_slot_but_reads_no_pane_here() {
+        let laptops = AgentRecord {
+            host: Some("laptop".into()),
+            ..entry("away", Some("prs"))
+        };
+        let desktops = AgentRecord {
+            host: Some("desktop".into()),
+            ..entry("home", Some("prs"))
+        };
+        let entries = ledger(vec![laptops, desktops]);
+        let agents = [
+            named("away", AgentStatus::Working),
+            named("home", AgentStatus::Idle),
+        ];
+        let view = view(
+            &entries,
+            Some(&agents),
+            Some("desktop"),
+            Options::default(),
+            no_branch,
+        );
+        let herd = &view.herds[0];
+        assert_eq!(herd.slots, 2);
+        let away = herd.members.iter().find(|m| m.name == "away").unwrap();
+        assert_eq!(
+            (away.status, away.gone, away.host.as_deref()),
+            (AgentStatus::Unknown, false, Some("laptop"))
+        );
+        let home = herd.members.iter().find(|m| m.name == "home").unwrap();
+        assert_eq!(
+            (home.status, home.host.as_deref()),
+            (AgentStatus::Idle, None)
+        );
+        assert_eq!(view.strays.count, Some(1));
+    }
+
+    #[test]
     fn with_herdr_unreachable_the_stray_count_is_unknown() {
-        let view = view(&BTreeMap::new(), None, Options::default(), no_branch);
+        let view = view(&BTreeMap::new(), None, None, Options::default(), no_branch);
         assert_eq!(view.strays.count, None);
     }
 
@@ -773,7 +958,7 @@ mod tests {
             .iter()
             .map(|(name, status)| named(name, *status))
             .collect();
-        let mut herds = view(&entries, Some(&agents), Options::default(), no_branch).herds;
+        let mut herds = view(&entries, Some(&agents), None, Options::default(), no_branch).herds;
         herds.remove(0).members
     }
 
@@ -792,9 +977,9 @@ mod tests {
     }
 
     #[test]
-    fn a_done_member_waits_from_its_done_report() {
+    fn a_member_in_review_waits_from_its_done_report() {
         let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Working)]);
-        member_mut(&mut members, "a").done_at = Some(now() - Duration::from_secs(300));
+        reviewed_ago(&mut members, "a", 5);
         assert_eq!(
             lead_wait(&members, None, now()),
             LeadWait {
@@ -803,6 +988,14 @@ mod tests {
                 saturated: false,
             }
         );
+    }
+
+    #[test]
+    fn a_member_herdr_shows_done_without_a_done_report_does_not_wait() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Done)]);
+        reviewed_ago(&mut members, "a", 5);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
     }
 
     #[test]
@@ -848,6 +1041,31 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_slot_holder_neither_waits_nor_keeps_the_rest_from_saturating() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Unknown)]);
+        reviewed_ago(&mut members, "a", 1);
+        member_mut(&mut members, "b").gone = true;
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, true));
+    }
+
+    #[test]
+    fn a_blocked_member_holds_a_slot_without_waiting() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Blocked)]);
+        reviewed_ago(&mut members, "a", 1);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
+    }
+
+    #[test]
+    fn an_unknown_member_holds_a_slot_without_waiting() {
+        let mut members = herd_members(&[("a", AgentStatus::Done), ("b", AgentStatus::Unknown)]);
+        reviewed_ago(&mut members, "a", 1);
+        let wait = lead_wait(&members, None, now());
+        assert_eq!((wait.waiting, wait.saturated), (1, false));
+    }
+
+    #[test]
     fn with_max_waiting_saturates_once_that_many_wait() {
         let mut members = herd_members(&[
             ("a", AgentStatus::Done),
@@ -875,6 +1093,12 @@ mod tests {
         let members = herd_members(&[("a", AgentStatus::Idle)]);
         assert!(!lead_wait(&members, Some(1), now()).saturated);
         assert!(!lead_wait(&members, None, now()).saturated);
+    }
+
+    #[test]
+    fn a_herd_with_no_slot_holder_is_never_saturated() {
+        assert!(!lead_wait(&[], None, now()).saturated);
+        assert!(!lead_wait(&[], Some(0), now()).saturated);
     }
 
     #[test]

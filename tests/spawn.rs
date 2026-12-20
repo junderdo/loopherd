@@ -8,7 +8,7 @@ use std::process::Output;
 const SHIM: &str = r#"#!/bin/sh
 case "$1 $2" in
   "status server") echo "$STATUS" ;;
-  "agent list") echo '{"result": {"agents": []}}' ;;
+  "agent list") echo "{\"result\": {\"agents\": [${AGENTS:-}]}}" ;;
   "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
   "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
   "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
@@ -36,6 +36,42 @@ fn spawn_outside_herdr(state: &Path, status: &str) -> Output {
         .env("STATUS", status)
         .output()
         .unwrap()
+}
+
+#[test]
+fn a_spawn_from_a_named_shepherds_pane_records_that_shepherd_on_the_member() {
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    executable(&bin.path().join("herdr"), SHIM);
+    let shepherd = r#"{"name": "shepherd-prs", "pane_id": "w1:p9", "tab_id": "w1:t9", "agent_status": "idle", "agent_session": null}"#;
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["spawn", "--name", "a", "--workspace", "ws", "--repo"])
+        .arg(repo.path())
+        .env_clear()
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin.path()]))
+        .env("XDG_STATE_HOME", state.path())
+        .env(
+            "STATUS",
+            r#"{"status": "running", "socket": "/run/shim/herdr.sock"}"#,
+        )
+        .env("HERDR_PANE_ID", "w1:p9")
+        .env("AGENTS", shepherd)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.path().join("loopherd/ledger.json")).unwrap())
+            .unwrap();
+    assert_eq!(ledger["a"]["shepherd"], "shepherd-prs", "{ledger}");
 }
 
 #[test]
@@ -117,4 +153,80 @@ fn a_repo_git_names_is_ignored_without_a_dot_git_above_the_dir() {
         "{stderr}"
     );
     assert!(!stderr.contains("/nonexistent/checkout"), "{stderr}");
+}
+
+/// `loopherd <args>` on a machine whose `config.toml` labels it `desk`.
+fn run_on_desk(args: &[&str]) -> Output {
+    let config = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(config.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(args)
+        .env_clear()
+        .envs(fakes::base_env())
+        .env("HOME", config.path())
+        .env("LOOPHERD_CONFIG_DIR", config.path())
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_spawn_placed_on_another_host_is_refused_pointing_to_add() {
+    let out = run_on_desk(&["spawn", "--name", "a", "--host", "laptop"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(
+            "--host laptop: this machine is desk, and a spawned member is in no herd, whose log \
+             would carry the request to laptop; `loopherd add --host laptop` starts a herd's"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_add_placed_on_another_host_while_serve_is_down_says_to_start_it() {
+    let out = run_on_desk(&["add", "h", "pr", "7", "--host", "laptop"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("local.json") && err.contains("start `loopherd authority serve`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_lead_placed_on_another_host_is_refused() {
+    let out = run_on_desk(&["lead", "h", "--host", "laptop"]);
+
+    assert_eq!(
+        (
+            String::from_utf8_lossy(&out.stderr).as_ref(),
+            out.status.code()
+        ),
+        (
+            "loopherd lead: --host laptop: a lead starts on the machine that runs `lead`; \
+             run it on laptop\n",
+            Some(1)
+        )
+    );
+}
+
+#[test]
+fn a_host_naming_this_machine_goes_on_to_the_herd() {
+    for args in [
+        &["add", "h", "pr", "7", "--host", "desk"][..],
+        &["lead", "h", "--host", "desk"],
+    ] {
+        let out = run_on_desk(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("--host") && !err.contains("D211"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("h.toml"), "{args:?}: {err}");
+    }
 }

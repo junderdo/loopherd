@@ -97,13 +97,24 @@ refuses.
   (started before; an `--until` at or before `--since` is refused; a date
   means midnight UTC, so `--until` excludes that day),
   `--json` (the per-model split, and `templates`); it marks nothing read.
-  Runs without a template are summarized as `-`, `null` in JSON.
+  Runs without a template are summarized as `-`, `null` in JSON. A member of
+  a `fold = true` template (D273) gets one row across its lives: each
+  `released` life folds into its name's next, open or retired, with `lives`
+  counting them, `total`, `rounds` and tokens summed over the lives, `waited`
+  the gaps from one life's retirement to the next's start, and the last
+  life's outcome; under `--since`/`--until` only the lives started in the
+  window fold. Other rows print `-` for both (`lives` and `waited_secs`
+  `null` in JSON).
+  A run from an attended template (a grill) is shown as `<name> (attended)`
+  and summarized on its own `template <name> (attended):` line, but left out
+  of the herd's `summary:` line; JSON marks it `attended: true` (D273).
   To judge a template or prompt change, run it once per window, before and
   after, and compare the template's lines (D92).
 - `loopherd retire <name>` marks a member finished in the ledger only;
-  `--close` also closes its tab and removes its clone (or, for a member from
-  before clones, its worktree and branch) if they're clean and merged, with
-  Claude's trust in that clone. Feed's `done` check does this for you. Retire
+  `--close` also closes its tab and removes its clone if it's clean and each
+  of its refs is merged or held by the main checkout or origin (for a member
+  from before clones, its worktree and branch if they're clean and merged),
+  with Claude's trust in that clone. Feed's `done` check does this for you. Retire
   refuses an entry not yet retired that herdr shows `working` or
   `blocked`, whatever it reported, or shows idle (or done, or unknown)
   with no `done`, `question` or `handoff` report since its last start, so a
@@ -255,7 +266,11 @@ refuses.
   rounds a lead runs on a PR before asking the human (a positive integer,
   default 3), resolves the same way: `lead.review_rounds` in the herd
   file, else `loopherd config set lead_defaults.review_rounds <n>`.
-  `loopherd herds` shows each lead's value and its source. Change them only
+  `regate_rounds`, how many times `land` gates a PR again when its base
+  moved while its gate ran (a whole number, default 2; `0` skips the
+  check), resolves so too, as `lead.regate_rounds` or
+  `lead_defaults.regate_rounds`.
+  `loopherd herds` shows each lead's values and their sources. Change them only
   when the human says so.
 - **When the human asks to pause or resume a herd**, run `loopherd pause
   <herd> [--reason <text>]` or `loopherd resume <herd>` (`--all` for every
@@ -276,7 +291,9 @@ refuses.
   lead if its Claude is gone
   but doesn't prompt it, since its handoff is waiting: its line reads
   `lead-<herd> handed off, so not prompted: loopherd restart lead-<herd>
-  once its herd resumes`. If its Claude is gone, `loopherd revive --name
+  once its herd resumes`. A fault on its watch lock leads that line and
+  revive exits 1: clear the lock before the restart (`loopherd docs
+  revive`). If its Claude is gone, `loopherd revive --name
   lead-<herd>` first; then, after `loopherd resume`, the plain restart
   works (D235). A lead a revive did prompt (its handoff wasn't waiting
   then, or an older loopherd revived it) works on its old context; if
@@ -318,7 +335,9 @@ refuses.
   watch isn't running to re-arm it, unless its handoff is waiting (`loopherd
   docs revive`): then its line reads `<lead> handed off, so not prompted:
   loopherd restart <lead> once its herd resumes`, and that restart is the
-  next step. It never prompts workers; one whose handoff is waiting gets
+  next step. A fault on the lead's watch lock (a stale watch it can't end,
+  or a holder that isn't a watch) comes first in that line and exits 1:
+  clear the lock, then restart. It never prompts workers; one whose handoff is waiting gets
   the same line without `once its herd resumes`. It never moves a handoff. It skips a
   lead whose pane shows a subagent's view and exits 1 (`--dry-run` says
   so too): switch that pane back to the main conversation, then run
@@ -330,14 +349,14 @@ refuses.
   way round; run it in the member's own session. Members with no recorded
   socket are revived and take that server's. Neither holds when herdr
   can't name its socket: then nothing is skipped or filled in (D68).
-  It also skips an attended member the human closed (D140). A member
-  whose shell the human exited without the plugin's hook is skipped only
-  when the watch reading that member found its pane already gone. That
-  watch is its lead's for a led herd's worker, else the shepherd's. It
-  must have run since before Claude exited, with herdr readable on every
-  poll since, and still be running at the poll that confirms its Claude
-  gone, about 2-4s after Claude exits. A later shell exit, or one no such
-  watch saw, is revived. Bring a skipped one back with `loopherd revive
+  It also skips an attended member the human closed (D140). An attended
+  member whose shell the human exited without the plugin's hook is
+  skipped only when the watch reading that member found its pane already
+  gone at the poll that confirms its Claude gone, about 2-4s after Claude
+  exits. That watch is its lead's for a led herd's worker, else the
+  shepherd's. It must have seen the member live before Claude exited,
+  with herdr readable on every poll since, and still be running at that
+  poll. A later shell exit, or one no such watch saw, is revived. Bring a skipped one back with `loopherd revive
   --name <member>`.
 - **herdr plugin.** `herdr plugin install <owner>/loopherd/herdr-plugin`
   (loopherd's README names the repo; `herdr-plugin-windows` on Windows)
@@ -363,8 +382,9 @@ refuses.
   member going `blocked` or `gone` in its mailbox for the next watch, and
   following a member's pane moved to another tab or workspace in the
   ledger. On Linux and macOS the plugin needs the `loopherd` on PATH or
-  in `~/.local/bin`; on Windows it needs `loopherd` on PATH, with no
-  fallback (D281). It never installs loopherd or its hooks; installing
+  in `~/.local/bin`; on Windows it needs `loopherd` on herdr's server's
+  PATH (restart herdr after install.ps1 adds it; a new shell finding it
+  says nothing about the server), with no fallback (D281, D286). It never installs loopherd or its hooks; installing
   stays as above. It needs herdr 0.7.5+.
   Its startup hook runs `loopherd revive --startup` each time herdr
   restores a session or a new server takes over. It touches only
@@ -379,7 +399,11 @@ refuses.
   Off, it resumes, prompts and notes nothing. herdr shows you nothing of the hook's run, so it
   copies each lead's line, unless that lead's watch is running, into the
   lead's mailbox as a `note` starting `herdr's startup revive:`; your
-  next watch surfaces them. A second revive waits for a running one,
+  next watch surfaces them. herdr starts a restored pane only once a
+  client attaches, so after a headless restart a lead's note can read
+  `re-arm failed: herdr hasn't started pane <pane> … it does once a
+  client attaches`: nothing retries it, so once a client is attached run
+  `loopherd revive --name <lead>`. A second revive waits for a running one,
   saying so on stderr, and gives up after 10 minutes and says so; run it
   again then. A live handoff runs it too, where nothing was lost: it
   tells one from a restart by the panes' shells outliving the server, and
@@ -389,3 +413,8 @@ refuses.
   prompt unless its handoff is waiting.
   Plugins are global to the user, so never link or install one from a test
   or a dev session.
+- **Allow rules.** `scripts/install` offers, default no, to allow the
+  shepherd's routine loopherd commands in Claude's user settings
+  (`--with-allows` asks nothing); `loopherd install-allows --remove` takes
+  out only the rules it added (D274). A project's own commands are the
+  human's to allow.

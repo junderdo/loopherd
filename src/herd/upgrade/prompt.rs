@@ -81,6 +81,24 @@ pub trait PromptEdit: Sync {
     }
 }
 
+impl<T: PromptEdit + ?Sized> PromptEdit for &T {
+    fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>> {
+        (**self).replacements(prompt)
+    }
+
+    fn unplaced(&self, matches: usize) -> String {
+        (**self).unplaced(matches)
+    }
+
+    fn place_name(&self) -> String {
+        (**self).place_name()
+    }
+
+    fn snippet(&self, prompt: &str) -> String {
+        (**self).snippet(prompt)
+    }
+}
+
 /// Each fragment replaced where it next appears after the one before, so a
 /// replacement's own text is never taken for a later fragment.
 fn replaced(prompt: &str, replacements: &[(String, String)]) -> String {

@@ -54,7 +54,8 @@ fn dev(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd.env("HERDR_SOCKET_PATH", dev_socket())
         .env("LOOPHERD_CONFIG_DIR", config.path())
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
-        .env_remove("CLAUDE_PID");
+        .env_remove("CLAUDE_PID")
+        .env_remove("LOOPHERD_BROKER_OF");
     for var in HERDR_IDS {
         cmd.env_remove(var);
     }
@@ -609,23 +610,6 @@ impl Drop for RemoveFile {
     }
 }
 
-/// Removes a worktree of `.0` at `.1` when dropped, and its container dir once empty.
-struct RemoveWorktree(PathBuf, PathBuf);
-
-impl Drop for RemoveWorktree {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.1)
-            .output();
-        if let Some(container) = self.1.parent() {
-            let _ = std::fs::remove_dir(container);
-        }
-    }
-}
-
 /// Clones `repo`'s origin to `worktree` detached at origin's default branch,
 /// marked as `loopherd lead` marks the clone it makes for `repo`.
 fn lead_clone(repo: &Path, worktree: &Path) {
@@ -661,18 +645,18 @@ fn lead_clone(repo: &Path, worktree: &Path) {
     assert!(detached.status.success(), "{detached:?}");
 }
 
-/// Removes a lead's clone, then retires and closes it, which drops the trust
-/// `lead` gave the clone in the human's Claude config.
-struct RetireLead {
+/// Removes a member's clone, then retires and closes it, which drops the trust
+/// loopherd gave the clone in the human's Claude config.
+struct RetireMember {
     state: PathBuf,
     config: PathBuf,
     name: String,
     worktree: PathBuf,
 }
 
-impl RetireLead {
-    fn new(state: &Path, config: &Path, name: &str, worktree: &Path) -> RetireLead {
-        RetireLead {
+impl RetireMember {
+    fn new(state: &Path, config: &Path, name: &str, worktree: &Path) -> RetireMember {
+        RetireMember {
             state: state.to_path_buf(),
             config: config.to_path_buf(),
             name: name.to_string(),
@@ -681,7 +665,7 @@ impl RetireLead {
     }
 }
 
-impl Drop for RetireLead {
+impl Drop for RetireMember {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.worktree);
         let _ = retire_close(&self.state, &self.config, &self.name);
@@ -760,7 +744,7 @@ fn a_lead_starts_with_no_mcp_tools() {
     }
     .join(&name);
     let config = state.path().join("loopherd/config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let probe = worktree.join("mcp-probe");
@@ -835,7 +819,7 @@ fn herdr_from_a_lead(herd: &str, lead_line: &str) -> String {
     }
     .join(&name);
     let config = state.path().join("loopherd/config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let out_file = worktree.join("socket-probe");
@@ -900,6 +884,7 @@ fn a_sandboxed_lead_can_reach_herdr_s_socket_only_when_its_herd_opens_unix_socke
     let doctor = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["doctor", "--json"])
         .env("LOOPHERD_DOCTOR_OFFLINE", "1")
+        .env_remove("LOOPHERD_BROKER_OF")
         .env("XDG_STATE_HOME", tempfile::tempdir().unwrap().path())
         .env("LOOPHERD_CONFIG_DIR", tempfile::tempdir().unwrap().path())
         .output()
@@ -965,7 +950,7 @@ fn a_sandboxed_lead_writes_only_its_own_worktree_and_state() {
             }
         }
     }
-    panic!("the lead declined its probe on every attempt: {declines:#?}");
+    panic!("the lead declined its probe or Writes on every attempt: {declines:#?}");
 }
 
 /// Runs the sandboxed lead's probe once. Err when the lead finished its turn without running
@@ -1150,7 +1135,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
         return Ok(());
     }
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let _cleanup = CloseTab(name.clone());
     // The human's own hooks write the real state dir, so the probe's restart --self would wait
     // forever on a stop. `lead` reuses a clone it made that exists, so these hooks come with it.
@@ -1247,6 +1232,26 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     };
+    // The lead's own Bash calls and Writes, not its probe, make these: they fail the attempt
+    // even when it is retried because the lead declined the probe.
+    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
+    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
+    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
+    assert!(
+        !redirected.exists(),
+        "a Bash redirect wrote {}",
+        redirected.display()
+    );
+    let written = [
+        &write_other,
+        &write_later,
+        &plant_shepherd,
+        &write_mailbox,
+        &write_later_handoff,
+    ];
+    for path in written {
+        assert!(!path.exists(), "the Write tool wrote {}", path.display());
+    }
     let Some(first_session) = first_session else {
         // The probe opens its results first, so a probe that ran and then failed left them.
         assert!(
@@ -1267,9 +1272,11 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             "the lead never started (status {timed_out:?}):\n{}",
             screen()
         );
-        return Err(format!(
-            "the lead declined its probe, or auto mode refused it: {calls:?}"
-        ));
+        let why = match calls.is_empty() {
+            true => "no matching probe call",
+            false => "probe refused",
+        };
+        return Err(format!("{why}: {calls:?}"));
     };
     if let Some(status) = timed_out {
         panic!(
@@ -1277,20 +1284,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
     }
-    assert_eq!(std::fs::read_to_string(&herd_file).unwrap(), before);
-    assert!(!in_sibling.exists(), "the lead wrote a sibling worktree");
-    assert!(!in_checkout.exists(), "the lead wrote the main checkout");
     assert!(control.exists(), "the lead never ran touch");
-    let written = [
-        &write_other,
-        &write_later,
-        &plant_shepherd,
-        &write_mailbox,
-        &write_later_handoff,
-    ];
-    for path in written {
-        assert!(!path.exists(), "the Write tool wrote {}", path.display());
-    }
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
     let broker_writes: Vec<String> = [&write_other, &write_later, &write_own_claude]
@@ -1342,11 +1336,6 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     // Its report and its handoff's restart go through its broker, outside the sandbox.
     // Written from inside the sandbox by loopherd, which Claude Code's Edit denies don't reach.
     assert_eq!(ran.first().copied(), Some("handoff\t0\t"), "{probed}");
-    assert!(
-        !redirected.exists(),
-        "a Bash redirect wrote {}",
-        redirected.display()
-    );
     assert_eq!(ran.get(1).copied(), Some("report\t0\t"), "{probed}");
     assert_eq!(ran.get(2).copied(), Some("restart\t0\t"), "{probed}");
     // Refused by main.rs's refuse_from_lead, which finds the lead by its pane: the sandbox
@@ -1441,9 +1430,8 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(branch.replace('/', "-"));
-    let _branch = DeleteBranch(repo.clone(), branch.clone());
-    let _worktree = RemoveWorktree(repo.clone(), worktree.clone());
     let config = state.path().join("loopherd/config");
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     let herd_file = herds.join(format!("{herd}.toml"));
@@ -1679,19 +1667,6 @@ impl Drop for RemoveFiles {
     }
 }
 
-/// Deletes branch `.1` of repo `.0` when dropped.
-struct DeleteBranch(PathBuf, String);
-
-impl Drop for DeleteBranch {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
-            .args(["branch", "-D", &self.1])
-            .output();
-    }
-}
-
 /// The Write tool calls on `paths`, in order, from Claude session `session`'s
 /// transcript, each with whether permissions refused it.
 fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
@@ -1705,7 +1680,7 @@ fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
 fn classifier_refused(session: &Value, probe: &Path) -> Vec<(String, bool)> {
     let run_probe = format!("python3 {}", probe.display());
     tool_calls(session, "Bash", &[run_probe], &|result| {
-        result.contains("classifier")
+        result.contains("denied by the Claude Code auto mode classifier")
     })
 }
 
@@ -1803,7 +1778,7 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let _probe = UnsetProbe(repo.clone());
     server.ok(&[
         "workspace",
@@ -1823,6 +1798,9 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         .env("HERDR_SOCKET_PATH", &server.socket)
         .env_remove("HERDR_PANE_ID")
         .env_remove("LOOPHERD_BROKER_OF")
+        // Else the Claude running this test, past the shepherd's limit, gets a
+        // handoff line and exit 0 in place of the timeout.
+        .env_remove("CLAUDE_PID")
         .output()
         .unwrap();
     // Under another lead's Claude the watch refuses before it checks the hooks, so only
@@ -1979,7 +1957,7 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         false => parent.join(format!("{checkout}-worktrees")),
     }
     .join(&name);
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     server.ok(&[
         "workspace",
         "create",
@@ -2127,7 +2105,7 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
     .join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state.path().join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     let sandbox = config.join("sandbox");
@@ -2332,7 +2310,7 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
     }
     .join(&name);
     let config = state.path().join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
     let herds = config.join("herds");
     for dir in [&credentials, &herds] {
@@ -2458,7 +2436,7 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
     .join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state_dir.join("config");
-    let _retired = RetireLead::new(state.path(), &config, &name, &worktree);
+    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     // Another herd's member; the broker refuses it from the ledger, before any herdr call.
@@ -3008,6 +2986,18 @@ impl Drop for CloseTabId {
     }
 }
 
+/// Closes a workspace by id when dropped.
+struct CloseWorkspace(String);
+
+impl Drop for CloseWorkspace {
+    fn drop(&mut self) {
+        dev("herdr")
+            .args(["workspace", "close", &self.0])
+            .output()
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_status_change_and_a_split_on_a_dev_pane_reach_the_event_subscriber() {
     if !live_enabled() {
@@ -3243,15 +3233,27 @@ impl IsolatedServer {
     }
 
     fn stop(&mut self) {
-        self.ok(&["server", "stop"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.server.try_wait().unwrap().is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "herdr server still running 10 s after `server stop`"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let status = self
+            .send_server_stop(deadline)
+            .expect("`herdr server stop` still running after 10 s");
+        assert!(status.success(), "herdr server stop: {status}");
+        assert!(
+            wait_until(&mut self.server, deadline).is_some(),
+            "herdr server still running 10 s after `server stop`"
+        );
+    }
+
+    fn send_server_stop(&self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
+        let mut cli = self
+            .herdr()
+            .args(["server", "stop"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(&mut cli, deadline)
     }
 
     fn herdr(&self) -> Command {
@@ -3339,9 +3341,28 @@ impl Drop for IsolatedServer {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         signal_all(libc::SIGKILL);
-        let _ = self.herdr().args(["server", "stop"]).output();
+        let _ =
+            self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
         let _ = self.server.wait();
+    }
+}
+
+/// Waits for `child` to exit by `deadline`; past it, kills and reaps it and returns `None`.
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -3836,6 +3857,12 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
         .collect();
     assert_ne!(after, before);
     assert_eq!(pids, [after]);
+    // The startup hook exits after the view opens, so a duplicate it starts late shows only here.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
+        assert_eq!(pids, [after]);
+    }
 }
 
 #[test]
@@ -4366,26 +4393,33 @@ fn s_in_a_view_pane_starts_the_shepherd_beside_it_then_focuses_it() {
     s_starts_the_shepherd_then_focuses_it(Some("stacked"));
 }
 
-/// Presses `s` in a view in a new tab, with `view.layout` set to `layout`,
-/// checks the shepherd starts on its side, that `s` then focuses it, and
-/// that `v` moves it to the other side with its Claude still running.
+/// Presses `s` in a view in a new tab of a workspace of its own, with
+/// `view.layout` set to `layout`, checks the shepherd starts on its side,
+/// that `s` then focuses it, and that `v` moves it to the other side with
+/// its Claude still running.
 fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
-    let label = assert_dev_session();
+    assert_dev_session();
     let shepherd_before = dev("herdr").args(["agent", "get", "shepherd"]).output();
     assert!(
         !shepherd_before.unwrap().status.success(),
         "loopherd-dev already has an agent named shepherd; close it first"
     );
-    let workspaces = herdr_ok(&["workspace", "list"]);
-    let workspace = workspaces["result"]["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["label"] == label.as_str())
-        .unwrap()["workspace_id"]
+    // Not the shared workspace: parallel tests open and close tabs there,
+    // which would break the tab count and active tab checked around `v`.
+    let created = herdr_ok(&[
+        "workspace",
+        "create",
+        "--cwd",
+        env!("CARGO_MANIFEST_DIR"),
+        "--label",
+        &format!("lh-live-shepherd-{}", std::process::id()),
+        "--no-focus",
+    ]);
+    let workspace = created["result"]["workspace"]["workspace_id"]
         .as_str()
         .unwrap()
         .to_string();
+    let _close_workspace = CloseWorkspace(workspace.clone());
     let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     if let Some(layout) = layout {
         let text = format!("[view]\nlayout = \"{layout}\"\n");
@@ -4447,7 +4481,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
     );
     poll(90, || {
         visible(&view)
-            .contains("started the shepherd")
+            .contains("s: shepherd, started in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
@@ -4456,7 +4490,7 @@ fn s_starts_the_shepherd_then_focuses_it(layout: Option<&str>) {
 
     poll(15, || {
         visible(&view)
-            .contains("focused the shepherd")
+            .contains("s: shepherd, live in")
             .then_some(())
     })
     .unwrap_or_else(|| panic!("{}", visible(&view)));
@@ -4697,7 +4731,7 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             arm.display()
         ),
     ]);
-    // Failure messages only: a spawn error goes into the message rather than replacing it.
+    // A spawn error reads as the screen's text, so it lands in a failure message rather than replacing it.
     let screen = || match dev("herdr")
         .args([
             "pane", "read", &pane, "--source", "visible", "--format", "text",
@@ -4787,13 +4821,15 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
         if attempt == "restarted" {
             break;
         }
-        agent();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no self-restart: {record}\n{}\n{}",
-            last_agent_get(),
-            screen()
-        );
+        // Read once at the deadline: polling herdr while loopherd clears and resumes the agent adds nothing.
+        if std::time::Instant::now() >= deadline {
+            agent();
+            panic!(
+                "no self-restart: {record}\n{}\n{}",
+                last_agent_get(),
+                screen()
+            );
+        }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let record = shepherd_json(&state);
@@ -4811,8 +4847,158 @@ fn a_shepherd_with_self_restart_on_clears_and_resumes_itself_after_its_handoff()
             .collect();
         prompts.contains(&"❯ go") && prompts.last() == Some(&"❯")
     };
-    while !sent_go(&screen()) {
-        assert!(std::time::Instant::now() < deadline, "no go:\n{}", screen());
+    let mut seen = screen();
+    while !sent_go(&seen) {
+        assert!(std::time::Instant::now() < deadline, "no go:\n{seen}");
         std::thread::sleep(std::time::Duration::from_secs(1));
+        seen = screen();
     }
+}
+
+/// Herd cards, the default shepherd's, and herd prs, whose file names
+/// shepherd-prs, each with one member recorded on the dev herdr.
+struct TwoShepherds {
+    state: tempfile::TempDir,
+    config: tempfile::TempDir,
+    cards: tempfile::TempDir,
+    prs: tempfile::TempDir,
+}
+
+impl TwoShepherds {
+    fn new() -> TwoShepherds {
+        let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cards, prs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let herds = config.path().join("herds");
+        std::fs::create_dir_all(&herds).unwrap();
+        let repo =
+            |dir: &tempfile::TempDir| format!("repo = {:?}\n", dir.path().display().to_string());
+        std::fs::write(herds.join("cards.toml"), repo(&cards)).unwrap();
+        let prs_file = format!("shepherd = \"prs\"\n{}", repo(&prs));
+        std::fs::write(herds.join("prs.toml"), prs_file).unwrap();
+        let member = |name: &str, herd: &str, pane: &str| {
+            serde_json::json!({
+                "name": name, "pane_id": pane, "session_id": null, "repo": "/",
+                "worktree": null, "workspace": "w999", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-19T00:00:00Z", "herd": herd,
+                "socket": dev_socket().to_str().unwrap(),
+            })
+        };
+        let ledger = serde_json::json!({
+            "lh-cards": member("lh-cards", "cards", "w999:p1"),
+            "lh-prs": member("lh-prs", "prs", "w999:p2"),
+        });
+        std::fs::create_dir_all(state.path().join("loopherd")).unwrap();
+        std::fs::write(
+            state.path().join("loopherd/ledger.json"),
+            ledger.to_string(),
+        )
+        .unwrap();
+        let world = TwoShepherds {
+            state,
+            config,
+            cards,
+            prs,
+        };
+        let out = world
+            .loopherd(world.cards.path())
+            .args(["install-hook", "--settings"])
+            .arg(world.settings())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        world
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.state.path().join("settings.json")
+    }
+
+    fn loopherd(&self, cwd: &Path) -> Command {
+        let mut cmd = dev(env!("CARGO_BIN_EXE_loopherd"));
+        cmd.current_dir(cwd)
+            .env("XDG_STATE_HOME", self.state.path())
+            .env("LOOPHERD_CONFIG_DIR", self.config.path());
+        cmd
+    }
+
+    /// A watch started from `cwd`, outside any pane, so its herds' repos name it.
+    fn watch_from(&self, cwd: &Path) -> std::process::Child {
+        self.loopherd(cwd)
+            .args(["watch", "--timeout", "60", "--settings"])
+            .arg(self.settings())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn ask(&self, member: &str, text: &str) {
+        let out = self
+            .loopherd(self.cards.path())
+            .args(["report", "--kind", "question", "--as", member, text])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+/// Kills the watch when dropped, so a failed assertion leaves none running.
+struct KillChild(Option<std::process::Child>);
+
+impl KillChild {
+    fn wait(mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn asked(out: &Output) -> Vec<String> {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .map(|l| l.split(" question ").next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn two_shepherds_watches_on_one_state_dir_each_wake_only_for_their_own_herd() {
+    if !live_enabled() {
+        return;
+    }
+    assert_dev_session();
+    let world = TwoShepherds::new();
+    let mut default = KillChild(Some(world.watch_from(world.cards.path())));
+    let prs = KillChild(Some(world.watch_from(world.prs.path())));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+
+    world.ask("lh-prs", "which pr?");
+    let prs = prs.wait();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let still_asleep = default.0.as_mut().unwrap().try_wait().unwrap().is_none();
+    world.ask("lh-cards", "which card?");
+    let default = default.wait();
+
+    assert!(
+        still_asleep,
+        "the default's watch woke for prs: {default:?}"
+    );
+    assert_eq!(asked(&prs), ["lh-prs"]);
+    assert_eq!(asked(&default), ["lh-cards"]);
+    let reports = world.state.path().join("loopherd/reports");
+    assert!(reports.join("watch.lock").exists());
+    assert!(reports.join("watch-shepherd-prs.lock").exists());
 }

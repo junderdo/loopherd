@@ -531,8 +531,15 @@ const BARE_INSTALL_HINT: &str =
 
 #[cfg(unix)]
 fn install_hook(home: &Path, settings: &Path) -> Output {
+    install_hook_with(home, settings, &[])
+}
+
+#[cfg(unix)]
+fn install_hook_with(home: &Path, settings: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .args(["install-hook", "--settings"])
+        .arg("install-hook")
+        .args(args)
+        .arg("--settings")
         .arg(settings)
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
@@ -585,5 +592,59 @@ fn install_hook_that_cannot_write_the_settings_names_a_bare_scripts_install() {
     let err = refused(&out);
     assert!(err.contains(BARE_INSTALL_HINT), "{err}");
     assert!(err.contains(&dir.display().to_string()), "{err}");
+    assert!(err.contains("settings.json"), "{err}");
     assert_eq!(fs::read_to_string(&settings).unwrap(), "{}");
+}
+
+// Unix file modes.
+#[cfg(unix)]
+#[test]
+fn install_hook_that_cannot_write_the_skill_s_link_names_a_bare_scripts_install() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let link = home.path().join("skills");
+    fs::create_dir_all(&link).unwrap();
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = install_hook(home.path(), &settings);
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(err.contains(BARE_INSTALL_HINT), "{err}");
+    assert!(
+        err.contains(&format!("link {}", link.join("loopherd").display())),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{}");
+}
+
+// Unix file modes.
+#[cfg(unix)]
+#[test]
+fn install_hook_remove_that_cannot_remove_the_skill_names_scripts_install_remove() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    assert!(install_hook(home.path(), &settings).status.success());
+    let skill = home.path().join(".agents/skills/loopherd");
+    fs::set_permissions(&skill, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = install_hook_with(home.path(), &settings, &["--remove"]);
+    fs::set_permissions(&skill, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(
+        err.contains(
+            "if this runs inside a lead's sandbox, run `scripts/install --remove` bare, as its own Bash call"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains(BARE_INSTALL_HINT), "{err}");
 }

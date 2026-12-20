@@ -104,6 +104,7 @@ struct State {
     malformed: bool,
     next_id: u32,
     shell_pid_reads: u32,
+    close_after_reads: u32,
     tabs: Vec<FakeTab>,
     panes: Vec<FakePane>,
     agents: Vec<Agent>,
@@ -128,7 +129,13 @@ struct State {
     refuse_popup: bool,
     /// Sidebar labels by pane.
     labels: Vec<(String, String)>,
+    /// What `pane process-info` reports by pane, in place of its default.
+    foregrounds: Vec<(String, ForegroundProcess)>,
     label_calls: u32,
+    /// Panes whose pending agent `agent list` shows by the name its start gave it.
+    starting: Vec<String>,
+    /// Every `agent rename`, as pane and name.
+    renames: Vec<(String, String)>,
     /// Visible text by pane; a pane without one reads as empty.
     screens: Vec<(String, String)>,
     /// Replaces a pane's screen when its agent is next prompted.
@@ -136,9 +143,12 @@ struct State {
     /// A prompted agent stays as it was, rather than going `working` as
     /// Claude does on any prompt but a slash command.
     idle_on_prompt: bool,
-    /// A prompted agent reads `done` before a wait sees it `working`, as when
-    /// it takes the prompt and finishes, or its turn ends as the paste lands.
+    /// An agent that takes a prompt and would go `working` reads `done`
+    /// instead, as when it finishes before a wait sees it working.
     done_on_prompt: bool,
+    /// A prompted agent reads `done` whether or not it takes the prompt, as
+    /// when its own turn ends as the paste lands.
+    turn_ends_on_prompt: bool,
     /// Submissions (a prompt's own Enter, or a later one) left to swallow,
     /// leaving the text in the input box and the agent idle.
     enters_to_swallow: u32,
@@ -310,6 +320,9 @@ pub struct FakeHerdr {
     pub fail_shell_pid: bool,
     /// `shell_pid` fails for this one pane after answering it this many times.
     pub fail_shell_pid_of: Option<(String, u32)>,
+    /// This one pane closes once `shell_pid` has answered it this many times,
+    /// and reads of it then answer `pane_not_found`.
+    pub close_after_shell_pid_reads: Option<(String, u32)>,
     /// After `start_claude`, this many `agent` calls answer without the
     /// session, as herdr does before it has read it; a ready start's reply too.
     pub session_after_gets: u32,
@@ -330,6 +343,8 @@ pub struct FakeHerdr {
     /// `pane process-info` leaves out each process's argv, as herdr does
     /// for one in state D, Z or X.
     pub omit_argv: bool,
+    /// `pane process-info` fails for this one pane without saying it's missing, as a timeout does.
+    pub fail_process_info_of: Option<String>,
     /// `pane get` fails as [`Self::fail_pane_get`] does once any pane has moved.
     pub fail_pane_get_after_move: bool,
     /// `agents()` fails as herdr answering in a shape loopherd can't parse.
@@ -377,11 +392,13 @@ impl FakeHerdr {
             fail_swap: false,
             fail_panes_in: false,
             omit_argv: false,
+            fail_process_info_of: None,
             unnamed_plugin_panes: false,
             fail_wait: false,
             fail_visible_text: false,
             fail_shell_pid: false,
             fail_shell_pid_of: None,
+            close_after_shell_pid_reads: None,
             session_after_gets: 0,
             agent_get_fails_after_start: false,
             new_tab_prompt_after: Some(0),
@@ -415,6 +432,10 @@ impl FakeHerdr {
         self.state.lock().unwrap().done_on_prompt = true;
     }
 
+    pub fn set_turn_ends_on_prompt(&self) {
+        self.state.lock().unwrap().turn_ends_on_prompt = true;
+    }
+
     /// The next `count` submissions leave the text unsubmitted in the agent's
     /// input box, as Claude does with an Enter that arrives too early.
     pub fn swallow_enters(&self, count: u32) {
@@ -438,6 +459,10 @@ impl FakeHerdr {
             return Ok(());
         }
         let working = !state.idle_on_prompt && !text.starts_with('/');
+        let taken = match state.done_on_prompt {
+            true => AgentStatus::Done,
+            false => AgentStatus::Working,
+        };
         let was_typed = state
             .screens
             .iter()
@@ -447,7 +472,7 @@ impl FakeHerdr {
             self.set_screen(&pane, &input_box(""));
         }
         if working {
-            self.set_status(name, AgentStatus::Working);
+            self.set_status(name, taken);
         }
         Ok(())
     }
@@ -613,6 +638,17 @@ impl FakeHerdr {
         pane.expect("fake pane").label = Some(label.to_string());
     }
 
+    /// `pane process-info` reports `name` running `argv` in `pane_id`.
+    pub fn set_foreground(&self, pane_id: &str, name: &str, argv: &[&str]) {
+        let process = ForegroundProcess {
+            name: name.into(),
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+        };
+        let mut state = self.state.lock().unwrap();
+        state.foregrounds.retain(|(p, _)| p != pane_id);
+        state.foregrounds.push((pane_id.into(), process));
+    }
+
     /// The human's client shows `pane_id`'s tab.
     pub fn show_tab_of(&self, pane_id: &str) {
         let mut state = self.state.lock().unwrap();
@@ -736,6 +772,19 @@ impl FakeHerdr {
         self.state.lock().unwrap().malformed = malformed;
     }
 
+    /// Adds `name` in `pane_id` as `agent start` leaves it: pending, shown
+    /// by its name, until [`FakeHerdr::settle`] or `resume_settles_after`.
+    pub fn with_starting_agent(self, name: &str, pane_id: &str) -> Self {
+        self.push_agent(Some(name), None, pane_id, true);
+        self.state.lock().unwrap().starting.push(pane_id.into());
+        self
+    }
+
+    /// Every `agent rename`, as pane and name.
+    pub fn renames(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().renames.clone()
+    }
+
     /// Puts `name` back in `pane_id` as a restart's resume does, pending
     /// until [`FakeHerdr::settle`] or `resume_settles_after`.
     pub fn resume_agent(&self, name: &str, session: &str, pane_id: &str) {
@@ -805,17 +854,20 @@ impl FakeHerdr {
                 .iter_mut()
                 .for_each(|a| a.launch_pending = false);
         }
+        let starting = state.starting.clone();
         Ok(state
             .agents
             .iter()
-            .map(|a| match a.launch_pending {
-                true => Agent {
-                    name: None,
-                    session_id: None,
-                    ..a.clone()
+            .map(
+                |a| match a.launch_pending && !starting.contains(&a.pane_id) {
+                    true => Agent {
+                        name: None,
+                        session_id: None,
+                        ..a.clone()
+                    },
+                    false => a.clone(),
                 },
-                false => a.clone(),
-            })
+            )
             .collect())
     }
 }
@@ -955,7 +1007,13 @@ impl Herdr for FakeHerdr {
                 anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
             );
         }
+        if self.fail_process_info_of.as_deref() == Some(pane_id) {
+            bail!("herdr pane process-info timed out");
+        }
         state.read_runtime(pane_id)?;
+        if let Some((_, process)) = state.foregrounds.iter().find(|(p, _)| p == pane_id) {
+            return Ok(vec![process.clone()]);
+        }
         let (name, argv) = match state.plugin_pane_ids.iter().any(|p| p == pane_id) {
             true => ("loopherd", vec!["/bin/loopherd".into(), "view".into()]),
             false => ("bash", vec!["/bin/bash".into()]),
@@ -980,6 +1038,20 @@ impl Herdr for FakeHerdr {
             bail!("herdr pane process-info failed");
         }
         state.read_runtime(pane_id)?;
+        let closes = match &self.close_after_shell_pid_reads {
+            Some((pane, reads)) if pane == pane_id => Some(*reads),
+            _ => None,
+        };
+        if closes.is_some_and(|reads| state.close_after_reads >= reads) {
+            state.panes.retain(|p| p.id != pane_id);
+            state.agents.retain(|a| a.pane_id != pane_id);
+            return Err(
+                anyhow::Error::new(PaneNotFound).context(format!("pane {pane_id} not found"))
+            );
+        }
+        if closes.is_some() {
+            state.close_after_reads += 1;
+        }
         let pane = state.panes.iter().find(|p| p.id == pane_id);
         Ok(pane
             .ok_or_else(|| anyhow!("pane {pane_id} not found"))?
@@ -1321,7 +1393,7 @@ impl Herdr for FakeHerdr {
             .prompts
             .push((name.to_string(), text.to_string()));
         self.enter(name, text)?;
-        if self.state.lock().unwrap().done_on_prompt {
+        if self.state.lock().unwrap().turn_ends_on_prompt {
             self.set_status(name, AgentStatus::Done);
         }
         if self.prompt_opens_dialog {
@@ -1465,6 +1537,35 @@ impl Herdr for FakeHerdr {
             }
             _ => Landed::AsPlaced,
         })
+    }
+
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<crate::herdr::Renamed> {
+        use crate::herdr::Renamed;
+        self.called();
+        self.mutating();
+        if self.is_down() {
+            bail!("herdr server not running");
+        }
+        let mut state = self.state.lock().unwrap();
+        state.renames.push((pane_id.into(), name.into()));
+        let agents = &mut state.agents;
+        if let Some(holder) = agents
+            .iter()
+            .find(|a| a.name.as_deref() == Some(name) && a.pane_id != pane_id)
+        {
+            return Ok(Renamed::Taken(format!(
+                "agent name {name} is already used by pane {}",
+                holder.pane_id
+            )));
+        }
+        let Some(agent) = agents.iter_mut().find(|a| a.pane_id == pane_id) else {
+            bail!("herdr agent rename: agent {pane_id} not found (agent_not_found)");
+        };
+        if agent.launch_pending {
+            return Ok(Renamed::LaunchPending);
+        }
+        agent.name = Some(name.into());
+        Ok(Renamed::Done)
     }
 
     fn label_pane(&self, pane_id: &str, label: Option<&str>) -> Result<()> {

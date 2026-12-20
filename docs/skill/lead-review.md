@@ -34,12 +34,13 @@ verification to finish, so its minors are gathered too. Gather from
 every round's review file, not only the last one, into one follow-up
 and one PR comment marked non-blocking for the nits. First check for
 everything an earlier gathering can leave: a follow-up citing PR <n>, a
-question to the human listing its follow-up minors, its minors in the member's next PR's
-scope, and a nit comment on it; file only what's missing, since a restart
+question to the human listing its follow-up minors, a comment routing its
+minors into the member's next PR, and a nit comment on PR <n>; file only
+what's missing, since a restart
 before the handoff leaves no record of a gathering. The
 follow-up goes where Review rounds below says:
 one follow-up task per PR, or the member's next PR in the same card's
-stack; with `new_cards` off, a question to the human. Later rounds don't
+stack; with `new_tasks` off, a question to the human. Later rounds don't
 repeat earlier rounds' minors and nits, so a failed round's live only in
 its file. Members can't read your scratch dir: forward only a failing
 round's blocking findings, in a PR comment holding those, then each
@@ -47,7 +48,12 @@ downgraded or dropped finding with its reason, unnumbered (`gh pr
 comment <n> --body-file <scratch>/pr<n>/review-<round>-blocking.md`),
 numbered `<round>.<k>`, offering `won't fix <id>: <reason>` as Review
 rounds says, then `loopherd tell` the member to read it. Keep the files until the PR
-merges or closes.
+merges or closes. A PR closed unmerged gathers nothing, and a follow-up
+already gathered for it is closed with it: close its follow-up task,
+withdraw its follow-up question to the human, or `loopherd tell` the
+member to drop its minors from the next PR's scope. Then stop its
+review's shells and remove its worktrees and directory, as After merge in
+your core says.
 Before you merge a passing PR or ask to, run `loopherd land <n> <full
 head sha>` with the head your reviewer verified, then end your turn
 (D270). It answers at once; a
@@ -56,9 +62,11 @@ included, runs your gate on it merged with its PR's base, sockets and
 all, then squash-merges pinned to the sha with `merge` on, or with
 `merge` off files the merge question for you. With `merge` on, success brings the usual
 `<member> merged` line. It wakes you with a `land` line only on a failed
-check, gate or merge, a conflict or a moved head: send a failure or
-conflict back to the member, and land a fixed PR's new head after its
-next round passes. One land runs per PR, so a second for it is refused;
+check, gate or merge, a conflict, a moved head, or a base that kept
+moving while it gated (it gates again on a moved base up to
+`regate_rounds` times, D374): send a failure or conflict back to the
+member, land a fixed PR's new head after its next round passes, and land
+the same head again for a moved base. One land runs per PR, so a second for it is refused;
 it stops without merging if you retire. Where it refuses (on Windows), run `loopherd gate
 <full head sha>` yourself, adding `--base <branch>` from `gh pr view <n> --json
 baseRefName` for a PR into another branch (a stacked PR's parent, a
@@ -85,11 +93,12 @@ give the reviewer this bar. Every other finding, whatever its severity,
 is handled as a minor or, when trivial, a nit, or dropped on a ground in
 the triage below. Only blocking findings fail a round, and only they go
 back to the member while it fails, in a PR comment holding those, then
-each downgraded or dropped finding with its reason. Minor findings from any round never
+each downgraded or dropped finding with its reason, unnumbered. Minor findings from any round never
 hold the merge: they go to one follow-up task per PR, or, when the
-member has a next PR in the same card's stack, into that PR's scope.
-With `new_cards` off, list the follow-up minors in a question to the
-human rather than creating a task. With `new_cards` and
+member has a next PR in the same card's stack, into that PR's scope,
+recorded in a comment on the card naming PR <n> (on PR <n> itself where
+the tracker has no comments). With `new_tasks` off, list the follow-up minors in a question to the
+human rather than creating a task. With `new_tasks` and
 `follow_ups_ready` on, file a qualifying follow-up with `--label
 ready-for-agent --label blocked` and the line `blocked-by: <parent key>`
 in its description, in your tracker's key form, so it becomes claimable
@@ -112,8 +121,8 @@ every round's review file, not only the last one, into one follow-up
 and one nit comment marked non-blocking; the follow-up is routed as
 above, and nits are not tasks. First check for everything an earlier
 gathering can leave: a follow-up citing PR <n>, a question to the human
-listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment
-on it; file only what's missing, since a restart before the handoff leaves no
+listing its follow-up minors, a comment routing its minors into the
+member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no
 record of a gathering. Later rounds don't repeat
 earlier rounds' minors and
 nits, so a failed round's live only in its file. Your handoff records
@@ -127,30 +136,47 @@ nits. A drop is a finding that is wrong, a duplicate, already fixed on the
 head, or already covered by an open card, and its reason names that
 ground, plus the card if covered. Every re-sort and every drop carries a
 one-line reason. In rounds after the first, a raise must be an unfixed
-earlier blocker or a new correctness or safety bug in the fix diff. A
+earlier finding the reviewer labelled blocking, whether you forwarded,
+downgraded or dropped it, or a new correctness or safety bug in the fix
+diff. A
 round whose blocking findings are all downgraded or dropped passes. There
 is no fix-now bucket: minors go to the follow-up as above. The blocking
 comment lists what goes back, then each downgraded or dropped finding with
-its reason. The one gathered nit comment lists each minor's follow-up,
-each nit and each drop with its reason; there is no separate triage
-comment. The human reverses a triage call by telling the shepherd.
+its reason, unnumbered. The one gathered nit comment lists each minor's
+follow-up, each nit and each drop with its reason; there is no separate
+triage comment. The merge question reuses that triage: it lists only the
+follow-ups, nits and drops the gathering sorted, never a review file's own
+labels. Triage a passing round's minors and nits before deciding it
+passes: a finding raised to blocking fails the round, so forward it
+numbered as a failing round's and start the next round; gather only once nothing is raised. That raise never applies to a finding a `## Pushback` ruling froze. The human reverses a triage call by telling the
+shepherd.
+A finding ruled in a review file's `## Pushback` is never re-sorted or
+dropped on any ground: a rejected one is forwarded as blocking with its
+ruling, and one accepted on (b) stays a minor through the gathering and
+is never raised back as an unfixed earlier blocker. Only the human
+reverses a ruling, by telling the shepherd.
 
-When a round fails, number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)
-in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
-reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
-finding is wrong: the code doesn't fail as its scenario says, or (b) it
-isn't blocking under the bar above. Cost is never a ground. The member
-posts one such line per finding in a PR comment before its next `done`,
-which says how many it fixed and how many it pushed back on; save that
-comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
-unchanged head still starts a round, with an empty fix diff.
+When a round fails, number each blocking finding you forward `<round>.<k>`
+(`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell`
+says, in these words: "Fix each finding in the blocking comment, or reply on
+the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding
+is wrong: the code doesn't fail as its scenario says, or (b) it isn't
+blocking: it's neither inside the acceptance criteria nor a correctness or
+safety bug the PR introduces. Cost is never a ground. Post one such line per
+finding you push back on, all in one PR comment, before your next `done`,
+and say in that `done` how many you fixed and how many you pushed back on."
+Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done`
+with an unchanged head still starts a round, with an empty fix diff.
 Each round after the first checks the previous round's blocking findings
 and only the diff since its head: hand the reviewer
 `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
 `review-<round - 1>-blocking.md`, which holds the ids the pushback names,
-and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous blocking finding fixed, or its pushback accepted on ground
-(a) or (b), and does the fix diff introduce a new correctness or safety
-bug? Its `<b> blocking` counts only those. Its review file gets a
+and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous forwarded blocking finding fixed, or its
+pushback accepted on ground (a) or (b), and does the fix diff introduce a
+new correctness or safety bug? Its `<b> blocking` counts only those. A
+previous blocking finding is one forwarded with a `<round>.<k>` id, not
+one the review file labels blocking: the reviewer skips each finding you
+downgraded or dropped. Raising one back is a re-sort whose reason says why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze. Its review file gets a
 `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
 reason. Accepted on (a), the finding is dropped; accepted on (b), it
 becomes a minor in that round's file, gathered as above. Rejected, it
@@ -165,7 +191,7 @@ round counts toward `review_rounds`, a pushback-only one included. After
 your herd's review-round limit (in your prompt; 3 when unset) start no
 other round; send `loopherd report --kind question` asking whether to
 merge as-is, narrow the scope, or change approach, with the PR link and
-the open blocking findings, with each rejected pushback's reason and
+the open forwarded blocking findings, with each rejected pushback's reason and
 ruling beside its finding, then end your turn.
 
 ## Attended members

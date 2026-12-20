@@ -5,13 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::ShepherdRecord;
+use crate::away::{Away, Wait, waiting_line};
+use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
 use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
 use crate::herdr::Herdr;
+use crate::host_loop::requests::Request;
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
-use crate::lfs_lock::{Taking, Wanted};
+use crate::lfs_lock::{LockServers, Taking, Wanted};
 
 use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
@@ -55,10 +58,31 @@ pub struct FeedRequest<'a> {
     pub shepherd: &'a dyn ShepherdRecord,
     /// The lead a broker runs this feed for, which no pane names.
     pub lead: Option<ForLead>,
+    /// Whose request this feed is; `None` is the host's own person.
+    pub requester: Option<crate::requester::Requester>,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: crate::sandbox::Probe,
     /// Where a card's Git LFS locks are taken (D299).
     pub lfs: &'a dyn crate::lfs_lock::LockServers,
+    /// How feed reaches the hosts of the herd's members on other machines;
+    /// `None` leaves those members alone.
+    pub elsewhere: Option<&'a dyn Elsewhere>,
+    /// Where each name is reserved before it spawns, so no other machine's
+    /// feed starts the same task; `None` spawns unreserved.
+    pub reserve: Option<&'a dyn Reserve>,
+}
+
+/// Reserves a member name for this machine through its herd's authority (D369 item 1).
+pub trait Reserve {
+    /// Reserves `member`, fed for the task `card`.
+    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved>;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reserved {
+    Granted,
+    /// The host named holds the name: an unretired member, or its live reservation.
+    HeldBy(String),
 }
 
 /// A lead, with the herd its launch record names.
@@ -75,6 +99,44 @@ pub struct Fed {
     pub code: i32,
     /// For [`run_after_merge`].
     pending: Option<Pending>,
+    /// For [`send_elsewhere`].
+    deferred: Vec<Deferred>,
+    /// The summary line's place in `lines` and its counts, which sends to other hosts update.
+    tally: Option<Tally>,
+}
+
+/// A request feed leaves for another host, sent once feed's lock is released.
+#[derive(Debug)]
+enum Deferred {
+    /// Retires a finished member there; its answer replaces `lines[line]`.
+    Reap {
+        line: usize,
+        herd: String,
+        host: String,
+        name: String,
+        outcome: Outcome,
+    },
+    Note {
+        herd: String,
+        host: String,
+        name: String,
+        text: String,
+    },
+    /// Records in the herd's log that a step for `name` waits for its host, or with `None` that none does.
+    Wait {
+        herd: String,
+        name: String,
+        wait: Option<Wait>,
+    },
+}
+
+#[derive(Debug)]
+struct Tally {
+    line: usize,
+    retired: usize,
+    added: usize,
+    skipped: usize,
+    errors: usize,
 }
 
 /// Retires members whose done check passes, then spawns a member per task
@@ -111,6 +173,8 @@ pub fn feed(
             lines,
             code,
             pending,
+            deferred: reaped.deferred,
+            tally: None,
         });
     }
     let (output, notes) = run_source(&queue, req.command_timeout).context("source")?;
@@ -128,7 +192,6 @@ pub fn feed(
         held
     };
     let held_back = lead_hold(herdr, ledger, req, &queue, &reaped.retiring, &mut lines)?;
-    let tasks = if held_back { "" } else { output.as_str() };
     let mut free = queue.max.saturating_sub(held);
     let mut taken = taken(ledger.entries().context("ledger")?);
 
@@ -137,7 +200,7 @@ pub fn feed(
     let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
-    for task in tasks.lines().map(str::trim) {
+    for task in output.lines().map(str::trim) {
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
@@ -150,6 +213,9 @@ pub fn feed(
                 continue;
             }
         };
+        if held_back {
+            continue;
+        }
         let card_params = params.clone();
         let spawn_req = match task_request(
             paths,
@@ -158,6 +224,7 @@ pub fn feed(
             req.sandbox,
             template,
             params,
+            req.requester.clone(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -242,6 +309,23 @@ pub fn feed(
             }
             continue;
         }
+        if let Some(reserve) = req.reserve {
+            match reserve.reserve(&req.herd, &name, task) {
+                Ok(Reserved::Granted) => {}
+                Ok(Reserved::HeldBy(host)) => {
+                    lines.push(format!("skipped {name}: reserved by {host}"));
+                    skipped += 1;
+                    free += 1;
+                    continue;
+                }
+                Err(e) => {
+                    lines.push(format!("error: {task}: reserve {name}: {e:#}; stopping"));
+                    errors += 1;
+                    code = 1;
+                    break;
+                }
+            }
+        }
         let locked = match take_locks(req, paths, &queue, &wanted, &name) {
             Ok(Taking::Taken(locked)) => locked,
             Ok(Taking::Refused(refusal)) => {
@@ -323,16 +407,14 @@ pub fn feed(
             }
         }
     }
-    let (retire_verb, add_verb) = match req.dry_run {
-        true => ("would retire", "would add"),
-        false => ("retired", "added"),
+    let tally = Tally {
+        line: lines.len(),
+        retired: reaped.retired,
+        added,
+        skipped,
+        errors,
     };
-    lines.push(format!(
-        "{}: {} {retire_verb}, {added} {add_verb}, {skipped} skipped, {errors} error{}",
-        req.herd,
-        reaped.retired,
-        if errors == 1 { "" } else { "s" }
-    ));
+    lines.push(summary(req, &tally));
     if code == 0 && errors > 0 {
         code = if errors == line_errors {
             LINE_ERRORS_EXIT
@@ -344,7 +426,126 @@ pub fn feed(
         lines,
         code,
         pending,
+        deferred: reaped.deferred,
+        tally: Some(tally),
     })
+}
+
+fn summary(req: &FeedRequest, tally: &Tally) -> String {
+    let (retire_verb, add_verb) = match req.dry_run {
+        true => ("would retire", "would add"),
+        false => ("retired", "added"),
+    };
+    let Tally {
+        retired,
+        added,
+        skipped,
+        errors,
+        ..
+    } = tally;
+    format!(
+        "{}: {retired} {retire_verb}, {added} {add_verb}, {skipped} skipped, {errors} error{}",
+        req.herd,
+        if *errors == 1 { "" } else { "s" }
+    )
+}
+
+/// Sends what `fed` left for other hosts, after feed's lock is released, so
+/// a host slow to answer holds up no other feed, add or release. A reap's
+/// answer takes its place in `fed.lines` and counts in the summary.
+pub fn send_elsewhere(req: &FeedRequest, fed: &mut Fed) {
+    let deferred = std::mem::take(&mut fed.deferred);
+    let (retired, errors) = send_all(req, deferred, &mut fed.lines);
+    if let Some(tally) = &mut fed.tally
+        && retired + errors > 0
+    {
+        tally.retired += retired;
+        tally.errors += errors;
+        fed.lines[tally.line] = summary(req, tally);
+    }
+    if errors > 0 && matches!(fed.code, 0 | LINE_ERRORS_EXIT) {
+        fed.code = 1;
+    }
+}
+
+/// Sends each of `deferred`, a line per reap in its place in `lines` and a
+/// warning appended per note unsent. Returns how many members were retired,
+/// and how many reaps their hosts refused.
+fn send_all(req: &FeedRequest, deferred: Vec<Deferred>, lines: &mut Vec<String>) -> (usize, usize) {
+    let (mut retired, mut errors) = (0, 0);
+    let mut warnings = vec![];
+    for deferred in deferred {
+        match deferred {
+            Deferred::Reap {
+                line,
+                herd,
+                host,
+                name,
+                outcome,
+            } => {
+                let request = Request::Reap {
+                    member: name.clone(),
+                    outcome,
+                };
+                let retry = |why: &str| {
+                    format!("warning: retire {name} on {host}: {why}; the next feed tries again")
+                };
+                lines[line] = match send(req, &herd, &host, &request) {
+                    Ok(done) if done.code == 0 => {
+                        retired += 1;
+                        done.message
+                    }
+                    Ok(done) if done.unreached => retry(&done.message),
+                    Ok(done) => {
+                        errors += 1;
+                        format!("error: retire {name} on {host}: {}", done.message)
+                    }
+                    Err(e) => retry(&format!("{e:#}")),
+                };
+            }
+            Deferred::Note {
+                herd,
+                host,
+                name,
+                text,
+            } => {
+                let request = Request::Note {
+                    member: name.clone(),
+                    text,
+                };
+                let why = match send(req, &herd, &host, &request) {
+                    Ok(done) if done.code == 0 => continue,
+                    Ok(done) => done.message,
+                    Err(e) => format!("{e:#}"),
+                };
+                warnings.push(format!(
+                    "warning: note to {name}'s mailbox on {host}: {why}"
+                ));
+            }
+            Deferred::Wait { herd, name, wait } => {
+                let recorded = req
+                    .elsewhere
+                    .map_or(Ok(()), |e| e.set_waiting(&herd, &name, wait.as_ref()));
+                if let Err(e) = recorded {
+                    warnings.push(format!("warning: record what waits for {name}: {e:#}"));
+                }
+            }
+        }
+    }
+    lines.extend(warnings);
+    (retired, errors)
+}
+
+fn send(
+    req: &FeedRequest,
+    herd: &str,
+    host: &str,
+    request: &Request,
+) -> Result<crate::host_loop::requests::Done> {
+    let elsewhere = req
+        .elsewhere
+        .ok_or_else(|| anyhow!("this feed doesn't reach {host}"))?;
+    elsewhere.send(herd, host, request, ELSEWHERE_WAIT)
 }
 
 /// The lockable paths the card of the task `params` for `template` names,
@@ -427,8 +628,8 @@ fn release_unstarted(
     }
 }
 
-/// Whether `[queue] max_waiting` members wait on the lead, holding spawns.
-/// Pushes the held line when they do.
+/// Whether `[queue] max_waiting` members wait on the lead, or herdr's agent
+/// list can't say, holding spawns. Pushes the held line when they do.
 fn lead_hold(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -450,14 +651,15 @@ fn lead_hold(
         max_waiting,
     )?;
     lines.extend(problem);
-    let held = wait.waiting >= max_waiting;
-    if held {
-        lines.push(format!(
-            "held spawns: waiting on lead: {}, max_waiting: {max_waiting}",
-            wait.waiting
-        ));
-    }
-    Ok(held)
+    let waiting = match wait {
+        Some(wait) if wait.waiting < max_waiting => return Ok(false),
+        Some(wait) => wait.waiting.to_string(),
+        None => "unknown, herdr's agent list is unreadable".to_string(),
+    };
+    lines.push(format!(
+        "held spawns: waiting on lead: {waiting}, max_waiting: {max_waiting}"
+    ));
+    Ok(true)
 }
 
 /// Names a task may not spawn: every ledger entry but a released one.
@@ -529,7 +731,7 @@ fn unclaimed(
         }
         let Ok(spawn_req) = task_params(queue, task).and_then(|(template, params)| {
             let blocked = || Ok(crate::sandbox::Sockets::Blocked);
-            task_request(paths, herd, Duration::ZERO, blocked, template, params)
+            task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
         }) else {
             continue;
         };
@@ -549,6 +751,7 @@ struct Reaped {
     errors: usize,
     /// Members whose after_merge is recorded as run, to run once feed's lock is released.
     after_merge: Vec<String>,
+    deferred: Vec<Deferred>,
 }
 
 /// Runs each active member's checks, one line per member to `lines`. A
@@ -578,10 +781,11 @@ fn reap(
         retiring: vec![],
         errors: 0,
         after_merge: vec![],
+        deferred: vec![],
     };
     let caller = match &req.lead {
         Some(lead) => Some(lead.name.clone()),
-        None => sandbox::calling_lead(paths, req.procs, req.owner.pid)?,
+        None => sandbox::calling_lead(paths, &*ledger, req.procs, req.owner.pid)?,
     };
     let guard = Guard::new(paths.clone(), caller);
     if !req.dry_run {
@@ -610,10 +814,49 @@ fn reap(
     } else {
         late_merge_candidates(ledger, req)?
     };
-    let members = ledger.entries().context("ledger")?.into_values();
-    let workers = members.filter(|e| !e.retired && !e.is_lead());
-    for member in workers.filter(|e| e.herd.as_deref() == Some(&req.herd)) {
+    let here = ledger.host().map(str::to_string);
+    let mut away = None;
+    let members: Vec<AgentRecord> = ledger.entries().context("ledger")?.into_values().collect();
+    let in_herd = |e: &&AgentRecord| !e.retired && e.herd.as_deref() == Some(&req.herd);
+    // A host with its own lead of the herd reaps its members there, after_merge included.
+    let leads_elsewhere: BTreeMap<&str, &str> = (members.iter().filter(in_herd))
+        .filter(|e| e.is_lead())
+        .filter_map(|e| Some((e.hosted_elsewhere(here.as_deref())?, e.name.as_str())))
+        .collect();
+    for member in members.iter().filter(in_herd).filter(|e| !e.is_lead()) {
         let name = &member.name;
+        let host = member.hosted_elsewhere(here.as_deref()).map(str::to_string);
+        let reach = match (&host, req.elsewhere) {
+            (None, _) => None,
+            (Some(host), Some(_)) => match leads_elsewhere.get(host.as_str()) {
+                Some(lead) => {
+                    lines.push(format!("left {name}: {lead} reaps it on {host}"));
+                    continue;
+                }
+                None => Some(host.as_str()),
+            },
+            // Each host reaps its own members; a joined machine reaches no other host.
+            (Some(_), None) if ledger.joined() => continue,
+            (Some(host), None) => {
+                lines.push(format!(
+                    "left {name}: it runs on {host}, which this feed doesn't reach"
+                ));
+                continue;
+            }
+        };
+        if let Some(host) = reach {
+            let away = read_away(&mut away, req, lines);
+            if !req.dry_run
+                && away.disconnected_since(host).is_none()
+                && away.waiting(name).is_some()
+            {
+                reaped.deferred.push(Deferred::Wait {
+                    herd: req.herd.clone(),
+                    name: name.clone(),
+                    wait: None,
+                });
+            }
+        }
         if member.may_be_lead() {
             lines.push(format!(
                 "{name}: left alone, its role is from another loopherd version"
@@ -625,7 +868,7 @@ fn reap(
                 lines.push(format!("after_merge {name}: running in feed {}", owner.pid));
             } else {
                 let why = "the feed running it exited before noting an outcome";
-                interrupted(ledger, req, name, owner, why, lines)?;
+                interrupted(ledger, req, name, owner, why, lines, &mut reaped.deferred)?;
             }
             continue;
         }
@@ -650,7 +893,7 @@ fn reap(
             continue;
         };
         if let Some(check) = merged {
-            let passed = match check.render(&member, params) {
+            let passed = match check.render(member, params) {
                 Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -663,10 +906,20 @@ fn reap(
                     continue;
                 }
                 Ok(true) => {
-                    if !req.dry_run {
-                        lines.extend(free_locks(req, paths, &member, &Outcome::Merged));
+                    if let Some(host) = reach {
+                        let away = read_away(&mut away, req, lines);
+                        let later = &mut reaped.deferred;
+                        if waits(away, req, name, host, "after_merge", lines, later) {
+                            continue;
+                        }
                     }
-                    if after_merge(ledger, queue, req, name, &held_back, lines)? {
+                    // A member's host records its locks, so its reap frees them there.
+                    if !req.dry_run && reach.is_none() {
+                        let merged = &Outcome::Merged;
+                        lines.extend(free_locks(req.lfs, paths, req.mailboxes, member, merged));
+                    }
+                    let later = &mut reaped.deferred;
+                    if after_merge(ledger, queue, req, name, &held_back, lines, later)? {
                         reaped.after_merge.push(name.clone());
                     }
                     continue;
@@ -676,7 +929,7 @@ fn reap(
         let Some(check) = done else {
             continue;
         };
-        let finished = match check.render(&member, params) {
+        let finished = match check.render(member, params) {
             Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
             Err(e) => Err(format!("{e:#}")),
         };
@@ -686,7 +939,7 @@ fn reap(
             Ok(true) if req.dry_run => {
                 lines.push(format!("would retire {name}"));
                 reaped.retired += 1;
-                reaped.freed += usize::from(holds_slot(&member));
+                reaped.freed += usize::from(holds_slot(member));
                 reaped.retiring.push(name.clone());
             }
             Ok(true) => {
@@ -694,7 +947,7 @@ fn reap(
                     Outcome::Merged
                 } else {
                     let check = template.and_then(|t| queue.merged.get(t));
-                    let passed = check.map(|check| match check.render(&member, params) {
+                    let passed = check.map(|check| match check.render(member, params) {
                         Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
                         Err(e) => Err(format!("{e:#}")),
                     });
@@ -715,28 +968,39 @@ fn reap(
                     ));
                     continue;
                 }
-                let mut out = vec![];
+                if let Some(host) = reach {
+                    let away = read_away(&mut away, req, lines);
+                    if waits(away, req, name, host, "retire", lines, &mut reaped.deferred) {
+                        continue;
+                    }
+                    reaped.deferred.push(Deferred::Reap {
+                        line: lines.len(),
+                        herd: req.herd.clone(),
+                        host: host.into(),
+                        name: name.clone(),
+                        outcome,
+                    });
+                    lines.push(format!("retire {name} on {host}: not sent"));
+                    continue;
+                }
                 let own_pane = req.own_pane.as_deref().map(|id| Pane {
                     id,
                     socket: req.own_socket.as_deref(),
                     lineage: &req.own_lineage,
                 });
-                let now = SystemTime::now();
-                let retired = retire_and_close(
+                let reaping = Reaping {
                     herdr,
-                    req.procs,
-                    ledger,
-                    req.shepherd,
-                    &guard,
-                    name,
-                    now,
-                    outcome.clone(),
-                    req.mailboxes,
-                    req.claude_dir.as_deref(),
-                    own_pane.as_ref(),
-                    None,
-                    &mut out,
-                );
+                    procs: req.procs,
+                    shepherd: req.shepherd,
+                    mailboxes: req.mailboxes,
+                    claude_dir: req.claude_dir.as_deref(),
+                    lfs: req.lfs,
+                    paths,
+                    guard: &guard,
+                    own_pane,
+                };
+                let mut out = vec![];
+                let (retired, freed) = retire_finished(&reaping, ledger, member, outcome, &mut out);
                 match retired {
                     Ok(()) => {
                         lines.push(out.join("; "));
@@ -751,22 +1015,69 @@ fn reap(
                         }
                     }
                 }
-                if is_retired(ledger, name) {
-                    lines.extend(free_locks(req, paths, &member, &outcome));
-                }
+                lines.extend(freed);
             }
         }
     }
     // Runs after live members may be Pending, so it must not fail the feed.
-    late_merges(ledger, queue, req, late, lines);
+    late_merges(ledger, queue, req, late, lines, &mut reaped.deferred);
     Ok(reaped)
+}
+
+/// What the herd's log holds of its members' hosts, read the first time a
+/// member on another host needs it. One that can't be read holds no host
+/// disconnected, so each step is tried as before.
+fn read_away<'a>(
+    away: &'a mut Option<Away>,
+    req: &FeedRequest,
+    lines: &mut Vec<String>,
+) -> &'a Away {
+    away.get_or_insert_with(|| {
+        let read = req
+            .elsewhere
+            .map_or(Ok(Away::default()), |e| e.away(&req.herd));
+        read.unwrap_or_else(|e| {
+            lines.push(format!("warning: read which hosts are connected: {e:#}"));
+            Away::default()
+        })
+    })
+}
+
+/// Whether `step` for `name` waits for `host`, disconnected; if so, says so
+/// in `lines` and leaves the wait in `later` to record, unless the log holds it.
+fn waits(
+    away: &Away,
+    req: &FeedRequest,
+    name: &str,
+    host: &str,
+    step: &str,
+    lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
+) -> bool {
+    let Some(since) = away.disconnected_since(host) else {
+        return false;
+    };
+    lines.push(waiting_line(step, name, host, since));
+    let wait = Wait {
+        step: step.into(),
+        host: host.into(),
+    };
+    if !req.dry_run && away.waiting(name) != Some(&wait) {
+        later.push(Deferred::Wait {
+            herd: req.herd.clone(),
+            name: name.into(),
+            wait: Some(wait),
+        });
+    }
+    true
 }
 
 /// Frees the LFS locks of `member`, leaving as `outcome`: all of them once
 /// it merged, else those its unmerged commits don't touch.
 fn free_locks(
-    req: &FeedRequest,
+    lfs: &dyn LockServers,
     paths: &Paths,
+    mailboxes: &dyn Mailboxes,
     member: &AgentRecord,
     outcome: &Outcome,
 ) -> Vec<String> {
@@ -775,7 +1086,54 @@ fn free_locks(
         Outcome::Merged => crate::lfs_lock::Leaving::Merged,
         _ => crate::lfs_lock::Leaving::Unmerged(&unmerged),
     };
-    crate::lfs_lock::free_leaving(req.lfs, &paths.state, req.mailboxes, member, leaving)
+    crate::lfs_lock::free_leaving(lfs, &paths.state, mailboxes, member, leaving)
+}
+
+/// What a finished member is retired with: feed's own, or a `reap` request's on the member's host.
+pub(crate) struct Reaping<'a> {
+    pub herdr: &'a dyn Herdr,
+    pub procs: &'a dyn Procs,
+    pub shepherd: &'a dyn ShepherdRecord,
+    pub mailboxes: &'a dyn Mailboxes,
+    pub claude_dir: Option<&'a Path>,
+    pub lfs: &'a dyn LockServers,
+    /// Whose state dir records the LFS locks taken.
+    pub paths: &'a Paths,
+    pub guard: &'a Guard,
+    /// The pane running loopherd, whose tab is never closed.
+    pub own_pane: Option<Pane<'a>>,
+}
+
+/// Retires and closes `member`, finished as `outcome`, pushing a line per
+/// action to `out`, then, once it is retired, frees its LFS locks as it
+/// leaves so. Returns the retire's result and the lines of the locks freed.
+pub(crate) fn retire_finished(
+    with: &Reaping,
+    ledger: &mut dyn Ledger,
+    member: &AgentRecord,
+    outcome: Outcome,
+    out: &mut Vec<String>,
+) -> (Result<()>, Vec<String>) {
+    let retired = retire_and_close(
+        with.herdr,
+        with.procs,
+        ledger,
+        with.shepherd,
+        with.guard,
+        &member.name,
+        SystemTime::now(),
+        outcome.clone(),
+        with.mailboxes,
+        with.claude_dir,
+        with.own_pane.as_ref(),
+        None,
+        out,
+    );
+    let freed = match is_retired(ledger, &member.name) {
+        true => free_locks(with.lfs, with.paths, with.mailboxes, member, &outcome),
+        false => vec![],
+    };
+    (retired, freed)
 }
 
 /// How long after `done` retired a member unmerged feed still checks
@@ -800,6 +1158,7 @@ fn late_merge_candidates(ledger: &dyn Ledger, req: &FeedRequest) -> Result<Vec<A
             && e.after_merge.is_none()
             && e.released_at.is_none()
             && recent(&e.retired_at)
+            && e.hosted_elsewhere(ledger.host()).is_none()
     });
     Ok(candidates.collect())
 }
@@ -812,6 +1171,7 @@ fn late_merges(
     req: &FeedRequest,
     candidates: Vec<AgentRecord>,
     lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
 ) {
     for member in candidates {
         let name = &member.name;
@@ -835,7 +1195,10 @@ fn late_merges(
                     continue;
                 }
                 match set_after_merge(ledger, name, AfterMerge::Noted) {
-                    Ok(()) => note(req, name, &format!("after_merge never ran: {never}"), lines),
+                    Ok(()) => {
+                        let text = format!("after_merge never ran: {never}");
+                        note(ledger, req, name, &text, lines, later)
+                    }
                     Err(e) => lines.push(format!("warning: ledger: {name}: {e:#}; not noted")),
                 }
             }
@@ -932,6 +1295,7 @@ fn after_merge(
     name: &str,
     held_back: &Option<HeldBack>,
     lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
 ) -> Result<bool> {
     if req.dry_run {
         lines.push(match held_back {
@@ -951,7 +1315,7 @@ fn after_merge(
     set_after_merge(ledger, name, AfterMerge::Noted).context("ledger")?;
     lines.push(format!("after_merge {name}: not run: {}", held.note()));
     let text = format!("after_merge not run: {}; {}", held.note(), held.hint());
-    note(req, name, &text, lines);
+    note(ledger, req, name, &text, lines, later);
     Ok(false)
 }
 
@@ -964,6 +1328,7 @@ fn interrupted(
     owner: Process,
     why: &str,
     lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
 ) -> Result<()> {
     if req.dry_run {
         lines.push(format!("would note after_merge {name}: interrupted"));
@@ -986,7 +1351,7 @@ fn interrupted(
         let text = format!(
             "after_merge interrupted: {why}; check what ran and finish its commands by hand"
         );
-        note(req, name, &text, lines);
+        note(ledger, req, name, &text, lines, later);
     }
     Ok(())
 }
@@ -1006,11 +1371,13 @@ pub fn abandon(ledger: &mut dyn Ledger, req: &FeedRequest, why: &str) -> Vec<Str
             .collect(),
         Err(e) => return vec![format!("warning: ledger: {e:#}; after_merge left pending")],
     };
+    let mut later = vec![];
     for name in names {
-        if let Err(e) = interrupted(ledger, req, &name, req.owner, why, &mut lines) {
+        if let Err(e) = interrupted(ledger, req, &name, req.owner, why, &mut lines, &mut later) {
             lines.push(format!("warning: {name}: {e:#}; after_merge left pending"));
         }
     }
+    send_all(req, later, &mut lines);
     lines
 }
 
@@ -1022,8 +1389,29 @@ fn set_after_merge(ledger: &mut dyn Ledger, name: &str, state: AfterMerge) -> Re
     Ok(())
 }
 
-/// Appends `text` to `name`'s mailbox as a note, warning in `lines` if it can't.
-fn note(req: &FeedRequest, name: &str, text: &str, lines: &mut Vec<String>) {
+/// Appends `text` to `name`'s mailbox as a note, warning in `lines` if it
+/// can't. A member on another host has its host append it, which alone
+/// writes its mailbox, left in `later` to send.
+fn note(
+    ledger: &dyn Ledger,
+    req: &FeedRequest,
+    name: &str,
+    text: &str,
+    lines: &mut Vec<String>,
+    later: &mut Vec<Deferred>,
+) {
+    let record = ledger.entries().ok().and_then(|mut e| e.remove(name));
+    if let Some(record) = record
+        && let Some(host) = record.hosted_elsewhere(ledger.host())
+    {
+        later.push(Deferred::Note {
+            herd: record.herd.clone().unwrap_or_else(|| req.herd.clone()),
+            host: host.into(),
+            name: name.into(),
+            text: text.into(),
+        });
+        return;
+    }
     let entry = Entry::new(SystemTime::now(), Body::Note { text: text.into() });
     if let Err(e) = req.mailboxes.append(name, &entry) {
         lines.push(format!("warning: note to {name}'s mailbox: {e:#}"));
@@ -1047,7 +1435,8 @@ pub fn run_after_merge(ledger: &mut dyn Ledger, req: &FeedRequest, fed: &mut Fed
     let Some(pending) = fed.pending.take() else {
         return Ok(());
     };
-    let _lock = req.locks.after_merge(req.after_merge_wait)?;
+    let lock = req.locks.after_merge(req.after_merge_wait)?;
+    let mut later = vec![];
     for name in &pending.members {
         let (line, text) = match run_commands(
             &pending.commands,
@@ -1069,12 +1458,14 @@ pub fn run_after_merge(ledger: &mut dyn Ledger, req: &FeedRequest, fed: &mut Fed
         fed.lines.push(format!("after_merge {name}: {line}"));
         // Marked first, so a failed write leaves only the next feed's interrupted note.
         match set_after_merge(ledger, name, AfterMerge::Noted) {
-            Ok(()) => note(req, name, &text, &mut fed.lines),
+            Ok(()) => note(ledger, req, name, &text, &mut fed.lines, &mut later),
             Err(e) => fed
                 .lines
                 .push(format!("warning: ledger: {name}: {e:#}; not noted")),
         }
     }
+    drop(lock);
+    send_all(req, later, &mut fed.lines);
     Ok(())
 }
 
@@ -1244,6 +1635,7 @@ fn task_request(
     sandbox: crate::sandbox::Probe,
     template: &str,
     params: Vec<String>,
+    requester: Option<crate::requester::Requester>,
 ) -> Result<crate::spawn::SpawnRequest> {
     resolve(
         paths,
@@ -1256,6 +1648,7 @@ fn task_request(
             return_pane: None,
             focus: false,
             sandbox,
+            requester,
         },
     )
 }
@@ -1323,6 +1716,23 @@ mod shell_tests {
         assert_eq!(check("test -e done"), Ok(true));
         assert_eq!(check("test -e missing"), Ok(false));
         assert_eq!(check("echo broke >&2; exit 2"), Err("exit 2: broke".into()));
+    }
+
+    #[test]
+    fn a_check_hands_git_an_origin_ref_path_unconverted() {
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin_main_file(
+            repo.path(),
+            ".scratch/f/a.md",
+            "done\n",
+        );
+
+        let check = r#"test "$(git show origin/main:.scratch/f/a.md)" = done"#;
+
+        assert_eq!(
+            run_check(check, repo.path(), Duration::from_secs(20)),
+            Ok(true)
+        );
     }
 }
 
@@ -1464,6 +1874,9 @@ mod tests {
                         lead: None,
                         sandbox: || Ok(crate::sandbox::Sockets::Blocked),
                         lfs: &crate::lfs_lock::GitLfs,
+                        requester: None,
+                        elsewhere: None,
+                        reserve: None,
                     };
                     task_request(
                         &self.paths(),
@@ -1472,6 +1885,7 @@ mod tests {
                         req.sandbox,
                         template,
                         params,
+                        None,
                     )
                     .unwrap()
                     .worktree
@@ -1505,6 +1919,7 @@ mod tests {
         ) -> Result<Fed> {
             let req = self.request(dry_run, pane);
             let mut fed = feed(herdr, ledger, &self.paths(), &req, Some("w1"))?;
+            send_elsewhere(&req, &mut fed);
             run_after_merge(ledger, &req, &mut fed)?;
             Ok(fed)
         }
@@ -1571,6 +1986,8 @@ mod tests {
 
     fn member(name: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p9".into(),
             env_pane_id: None,
@@ -1591,6 +2008,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: herd.map(|_| "pr".to_string()),
             params: None,
             socket: None,
@@ -1598,6 +2016,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -1645,6 +2064,42 @@ mod tests {
             ledger.0["zpr-1"].params,
             Some([("number".to_string(), "1".to_string())].into())
         );
+    }
+
+    #[test]
+    fn a_hosts_max_in_config_toml_overrides_the_herds() {
+        let setup = Setup::new("printf '1\\n2\\n3\\n'", 1);
+        let config = setup.config.path().join("config.toml");
+        fs::write(config, "[max]\nprs = 2\nother = 9\n").unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-1",
+                "added zpr-2",
+                "skipped: no slot zpr-3",
+                "prs: 0 retired, 2 added, 1 skipped, 0 errors",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_source_runs_in_the_hosts_own_repo_for_the_herd() {
+        let setup = Setup::new("cat tasks", 1);
+        let here = tempfile::tempdir().unwrap();
+        fs::write(here.path().join("tasks"), "5\n").unwrap();
+        let repos = format!("[repos]\nprs = {:?}\n", here.path().display().to_string());
+        fs::write(setup.config.path().join("config.toml"), repos).unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(fed.lines[0], "added zpr-5", "{:?}", fed.lines);
     }
 
     #[test]
@@ -2570,6 +3025,47 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_fed_nor_said_to_be() {
+        for dry_run in [false, true] {
+            let setup = worker_setup(
+                "printf '1\\n'",
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
+            );
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+
+            let fed = feed(
+                &herdr,
+                &mut ledger,
+                &setup.paths(),
+                &setup.request(dry_run, None),
+                Some("w1"),
+            )
+            .unwrap();
+
+            let verb = if dry_run {
+                "would not start"
+            } else {
+                "not started"
+            };
+            assert_eq!(
+                fed.lines[0],
+                format!(
+                    "{verb}: 1: zpr-1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set prs worker.sandbox '\"require\"', or loopherd herd set prs \
+                     lead.merge_guard '\"hook\"'"
+                ),
+                "{dry_run}"
+            );
+            assert_eq!(fed.code, 1, "{dry_run}");
+            assert!(ledger.0.is_empty(), "{dry_run}");
+            assert!(herdr.tabs().is_empty(), "{dry_run}");
+        }
+    }
+
+    #[test]
     fn a_dry_run_says_a_required_worker_its_sandbox_refuses_would_not_start() {
         let setup = worker_setup("printf '1\\n'", "sandbox = \"require\"");
         let herdr = herdr();
@@ -2976,16 +3472,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_preferred_worker_whose_worktree_is_in_claudes_temp_dir_has_the_warning_in_its_mailbox() {
-        // SAFETY: getuid can't fail and touches no memory.
-        let uid_dir = format!("claude-{}", unsafe { libc::getuid() });
-        // A sandboxed command's temp dir is already Claude Code's, and counts as the root itself.
-        let claude_tmp = match std::env::temp_dir() {
-            base if base.ends_with(&uid_dir) => base,
-            base => base.join(&uid_dir),
-        };
+        let base = tempfile::tempdir().unwrap();
+        let claude_tmp = base.path().join(crate::test_fakes::claude_uid_dir());
         fs::create_dir_all(&claude_tmp).unwrap();
-        let root = tempfile::tempdir_in(&claude_tmp).unwrap();
-        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let repo = crate::worktree::testing::repo_with_origin(&claude_tmp);
         let setup = Setup::new("printf '1\\n'", 5);
         let file = setup.config.path().join("herds/prs.toml");
         let herd = fs::read_to_string(&file).unwrap().replace(
@@ -2999,7 +3489,7 @@ mod tests {
         fs::write(file, herd).unwrap();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths {
-            env: |name| (name == "CLAUDE_CODE_TMPDIR").then(|| std::env::temp_dir().into()),
+            env: crate::test_fakes::claude_tmpdir_env(base.path()),
             home: home.path().to_path_buf(),
             ..setup.paths()
         };
@@ -3518,6 +4008,9 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         };
         let herdr = herdr();
         let mut ledger = MemLedger::default();
@@ -3652,6 +4145,9 @@ mod tests {
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3726,6 +4222,9 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3875,6 +4374,9 @@ mod tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         };
 
         let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
@@ -3974,6 +4476,565 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(fed.lines[0], "added zpr-1");
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_holds_no_slot_here_and_is_never_checked_or_retired() {
+        let setup = Setup::with_done("printf '2\\n'", 1, "touch checked; true");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "left zpr-1: it runs on laptop, which this feed doesn't reach",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
+            ]
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+        assert!(!setup.repo.path().join("checked").exists());
+    }
+
+    #[test]
+    fn a_joined_machines_feed_leaves_another_hosts_members_unsaid_and_skips_their_names() {
+        let setup = Setup::with_done("printf '1\\n2\\n'", 1, "touch checked; true");
+        let herdr = herdr();
+        let mut desk = on_laptop("zpr-1");
+        desk.host = Some("desk".into());
+        let others = [(desk.name.clone(), desk)].into();
+        let path = setup.config.path().join("joined/ledger.json");
+        let mut ledger = crate::ledger::FileLedger::beside(path, "laptop".into(), others);
+
+        let req = setup.request(false, None);
+        let fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped: exists zpr-1",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 1 skipped, 0 errors"
+            ]
+        );
+        assert!(!setup.repo.path().join("checked").exists());
+    }
+
+    fn on_laptop(name: &str) -> AgentRecord {
+        let mut away = member(name, Some("prs"), false);
+        away.host = Some("laptop".into());
+        away.params = Some([("number".to_string(), "1".to_string())].into());
+        away
+    }
+
+    /// An authority whose reservations are `held`, each name by its host;
+    /// unreachable when `down`.
+    struct Reservations {
+        held: Vec<(&'static str, &'static str)>,
+        down: bool,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Reservations {
+        fn holding(held: &[(&'static str, &'static str)]) -> Reservations {
+            Reservations {
+                held: held.to_vec(),
+                down: false,
+                asked: Default::default(),
+            }
+        }
+
+        fn down() -> Reservations {
+            Reservations {
+                down: true,
+                ..Reservations::holding(&[])
+            }
+        }
+
+        /// Each `<member> <card>` asked for, in order.
+        fn asked(&self) -> Vec<String> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    impl Reserve for Reservations {
+        fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
+            assert_eq!(herd, "prs");
+            self.asked.borrow_mut().push(format!("{member} {card}"));
+            if self.down {
+                bail!("the authority is down");
+            }
+            Ok(match self.held.iter().find(|(name, _)| *name == member) {
+                Some((_, host)) => Reserved::HeldBy(host.to_string()),
+                None => Reserved::Granted,
+            })
+        }
+    }
+
+    impl Setup {
+        fn feed_reserving(
+            &self,
+            herdr: &FakeHerdr,
+            ledger: &mut MemLedger,
+            dry_run: bool,
+            authority: &Reservations,
+        ) -> Fed {
+            let req = FeedRequest {
+                reserve: Some(authority),
+                ..self.request(dry_run, None)
+            };
+            feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_name_another_host_reserved_is_skipped_and_its_slot_fed_the_next_task() {
+        let setup = Setup::new("printf '1\\n2\\n'", 1);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+        let authority = Reservations::holding(&[("zpr-1", "laptop")]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, false, &authority);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "skipped zpr-1: reserved by laptop",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 1 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(authority.asked(), ["zpr-1 1", "zpr-2 2"]);
+        assert_eq!(herdr.prompts(), [("zpr-2".into(), "review 2".into())]);
+    }
+
+    #[test]
+    fn a_reserve_that_fails_stops_the_feed_before_it_spawns() {
+        let setup = Setup::new("printf '1\\n2\\n'", 2);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, false, &Reservations::down());
+
+        assert_eq!(
+            fed.lines,
+            [
+                "error: 1: reserve zpr-1: the authority is down; stopping",
+                "prs: 0 retired, 0 added, 0 skipped, 1 error",
+            ]
+        );
+        assert_eq!(fed.code, 1);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_reserves_nothing() {
+        let setup = Setup::new("printf '1\\n'", 1);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+        let authority = Reservations::holding(&[("zpr-1", "laptop")]);
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, true, &authority);
+
+        assert_eq!(fed.lines[0], "would add zpr-1 (template pr)");
+        assert!(authority.asked().is_empty());
+    }
+
+    /// The hosts a feed reaches, answering each request with `answer`, or
+    /// failing to send it with that error.
+    struct Hosts {
+        answer: Result<crate::host_loop::requests::Done, String>,
+        sent: std::cell::RefCell<Vec<(String, String, Request, Duration)>>,
+        /// The herd's fold of `hosts` and `waiting`, which recorded waits change.
+        fold: std::cell::RefCell<serde_json::Value>,
+    }
+
+    impl Hosts {
+        fn answering(code: i32, message: &str) -> Hosts {
+            Hosts::answering_with(crate::host_loop::requests::Done {
+                code,
+                message: message.into(),
+                unreached: false,
+            })
+        }
+
+        fn answering_with(done: crate::host_loop::requests::Done) -> Hosts {
+            Hosts {
+                answer: Ok(done),
+                sent: Default::default(),
+                fold: Default::default(),
+            }
+        }
+
+        fn unreached(why: &str) -> Hosts {
+            Hosts {
+                answer: Err(why.into()),
+                sent: Default::default(),
+                fold: Default::default(),
+            }
+        }
+
+        /// Each request sent, with the herd and host it went to.
+        fn requests(&self) -> Vec<(String, String, Request)> {
+            let sent = self.sent.borrow();
+            sent.iter()
+                .map(|(herd, host, request, wait)| {
+                    assert_eq!(*wait, ELSEWHERE_WAIT);
+                    (herd.clone(), host.clone(), request.clone())
+                })
+                .collect()
+        }
+    }
+
+    impl Elsewhere for Hosts {
+        fn label(&self) -> &str {
+            "desk"
+        }
+
+        fn serves(&self) -> bool {
+            true
+        }
+
+        fn send(
+            &self,
+            herd: &str,
+            host: &str,
+            request: &Request,
+            wait: Duration,
+        ) -> Result<crate::host_loop::requests::Done> {
+            let sent = (herd.into(), host.into(), request.clone(), wait);
+            self.sent.borrow_mut().push(sent);
+            self.answer.clone().map_err(|e| anyhow!(e))
+        }
+
+        fn away(&self, herd: &str) -> Result<Away> {
+            assert_eq!(herd, "prs");
+            Ok(Away::of(&self.fold.borrow()))
+        }
+
+        fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body: crate::away::wait_body(member, wait),
+            };
+            assert_eq!(herd, "prs");
+            crate::herd_state::fold(&mut self.fold.borrow_mut(), &event);
+            Ok(())
+        }
+    }
+
+    impl Hosts {
+        fn laptop(self, connected: bool) -> Hosts {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body: serde_json::json!({
+                    "kind": "host.state", "host": "laptop", "connected": connected,
+                    "since": "2026-12-19T10:00:00Z",
+                }),
+            };
+            crate::herd_state::fold(&mut self.fold.borrow_mut(), &event);
+            self
+        }
+
+        fn waiting(&self) -> serde_json::Value {
+            self.fold.borrow()["waiting"].clone()
+        }
+    }
+
+    impl Setup {
+        /// Like `feed`, reaching other hosts through `hosts`.
+        fn feed_reaching(&self, herdr: &FakeHerdr, ledger: &mut MemLedger, hosts: &Hosts) -> Fed {
+            let req = FeedRequest {
+                elsewhere: Some(hosts),
+                reserve: None,
+                ..self.request(false, None)
+            };
+            let mut fed = feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap();
+            send_elsewhere(&req, &mut fed);
+            run_after_merge(ledger, &req, &mut fed).unwrap();
+            fed
+        }
+    }
+
+    fn sent(request: Request) -> (String, String, Request) {
+        ("prs".into(), "laptop".into(), request)
+    }
+
+    #[test]
+    fn a_feed_reaching_its_host_runs_a_remote_members_after_merge_here_then_has_its_host_note_and_reap_it()
+     {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+        setup.tasks("");
+        setup.touch("merged-1");
+        setup.touch("done-1");
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
+
+        let first = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+        let second = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            first.lines,
+            [
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors",
+                "after_merge zpr-1: ok",
+            ]
+        );
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+        assert_eq!(
+            second.lines,
+            [
+                "retired zpr-1; tab closed",
+                "prs: 1 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(
+            hosts.requests(),
+            [
+                sent(Request::Note {
+                    member: "zpr-1".into(),
+                    text: "after_merge ok".into(),
+                }),
+                sent(Request::Reap {
+                    member: "zpr-1".into(),
+                    outcome: Outcome::Merged,
+                }),
+            ]
+        );
+        assert!(setup.notes("zpr-1").is_empty());
+        // Retired here only once its host's member_set arrives.
+        assert!(!ledger.0["zpr-1"].retired);
+        assert_eq!(ledger.0["zpr-1"].after_merge, Some(AfterMerge::Noted));
+        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_feed_reaching_its_host_leaves_a_remote_member_to_its_own_hosts_lead() {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut lead = on_laptop("lead-prs-laptop");
+        lead.role = Some(crate::ledger::Role::Lead);
+        let mut ledger = ledger(&[lead, on_laptop("zpr-1")]);
+        setup.tasks("");
+        setup.touch("merged-1");
+        setup.touch("done-1");
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
+
+        let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "left zpr-1: lead-prs-laptop reaps it on laptop",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert!(setup.read("log").is_none());
+        assert!(hosts.requests().is_empty());
+        assert_eq!(ledger.0["zpr-1"].after_merge, None);
+    }
+
+    #[test]
+    fn a_remote_members_after_merge_waits_while_its_host_is_disconnected_and_runs_once_back() {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+        setup.tasks("");
+        setup.touch("merged-1");
+        let hosts = Hosts::answering(0, "noted").laptop(false);
+
+        let away = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+        let wait_while_away = hosts.waiting();
+        let hosts = hosts.laptop(true);
+        let back = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+        let again = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            away.lines,
+            [
+                "waiting: after_merge for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(away.code, 0);
+        assert_eq!(
+            wait_while_away,
+            serde_json::json!({"zpr-1": {"step": "after_merge", "host": "laptop"}})
+        );
+        assert_eq!(back.lines.last().unwrap(), "after_merge zpr-1: ok");
+        assert_eq!(
+            again.lines,
+            [
+                "still open zpr-1",
+                "prs: 0 retired, 0 added, 0 skipped, 0 errors"
+            ]
+        );
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+        let note = Request::Note {
+            member: "zpr-1".into(),
+            text: "after_merge ok".into(),
+        };
+        assert_eq!(hosts.requests(), [sent(note)]);
+        assert_eq!(hosts.waiting(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_remote_members_retire_waits_while_its_host_is_disconnected_holding_no_slot_here() {
+        let setup = Setup::with_done("printf '2\\n'", 1, "test -f done-{number}");
+        setup.touch("done-1");
+        let herdr = herdr();
+        let mut ledger = ledger(&[on_laptop("zpr-1")]);
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed").laptop(false);
+
+        let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "waiting: retire for zpr-1, laptop disconnected since 2026-12-19T10:00:00Z",
+                "added zpr-2",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(hosts.requests(), []);
+        assert_eq!(
+            hosts.waiting(),
+            serde_json::json!({"zpr-1": {"step": "retire", "host": "laptop"}})
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+    }
+
+    #[test]
+    fn a_remote_members_reap_unsent_is_a_warning_and_one_its_host_refuses_is_an_error() {
+        for (hosts, line, code) in [
+            (
+                Hosts::unreached("laptop isn't connected"),
+                "warning: retire zpr-1 on laptop: laptop isn't connected; the next feed tries again",
+                0,
+            ),
+            (
+                Hosts::answering_with(crate::host_loop::requests::Done::not_connected("laptop")),
+                "warning: retire zpr-1 on laptop: refused: host laptop is not connected; the next feed tries again",
+                0,
+            ),
+            (
+                Hosts::answering(2, "refused: only an owner may reap"),
+                "error: retire zpr-1 on laptop: refused: only an owner may reap",
+                1,
+            ),
+        ] {
+            let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+            let herdr = herdr();
+            let mut ledger = ledger(&[on_laptop("zpr-1")]);
+            setup.tasks("");
+            setup.touch("done-1");
+
+            let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+            assert_eq!(fed.lines[0], line, "{:?}", fed.lines);
+            assert_eq!(fed.code, code, "{:?}", fed.lines);
+            let summary = format!(
+                "prs: 0 retired, 0 added, 0 skipped, {code} error{}",
+                match code {
+                    1 => "",
+                    _ => "s",
+                }
+            );
+            assert_eq!(fed.lines.last(), Some(&summary));
+            let reap = Request::Reap {
+                member: "zpr-1".into(),
+                outcome: Outcome::Closed,
+            };
+            assert_eq!(hosts.requests(), [sent(reap)]);
+            assert!(!ledger.0["zpr-1"].retired);
+            assert_eq!(setup.read("log"), None);
+        }
+    }
+
+    #[test]
+    fn feed_sends_nothing_to_another_host_until_its_caller_sends_what_it_left() {
+        let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+        let herdr = herdr();
+        let mut interrupted = on_laptop("zpr-2");
+        let exited = Process { pid: 8, start: 80 };
+        interrupted.after_merge = Some(AfterMerge::Pending { owner: exited });
+        let mut ledger = ledger(&[on_laptop("zpr-1"), interrupted]);
+        setup.tasks("");
+        setup.touch("done-1");
+        let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
+        let req = FeedRequest {
+            elsewhere: Some(&hosts),
+            reserve: None,
+            ..setup.request(false, None)
+        };
+
+        let mut fed = feed(&herdr, &mut ledger, &setup.paths(), &req, Some("w1")).unwrap();
+        let sent_in_feed = hosts.requests();
+        send_elsewhere(&req, &mut fed);
+
+        assert_eq!(sent_in_feed, []);
+        assert_eq!(
+            fed.lines,
+            [
+                "retired zpr-1; tab closed",
+                "after_merge zpr-2: interrupted",
+                "prs: 1 retired, 0 added, 0 skipped, 0 errors",
+            ]
+        );
+        let why = "the feed running it exited before noting an outcome";
+        assert_eq!(
+            hosts.requests(),
+            [
+                sent(Request::Reap {
+                    member: "zpr-1".into(),
+                    outcome: Outcome::Closed,
+                }),
+                sent(Request::Note {
+                    member: "zpr-2".into(),
+                    text: format!(
+                        "after_merge interrupted: {why}; check what ran and finish its commands by hand"
+                    ),
+                }),
+            ]
+        );
+        assert_eq!(fed.code, 0);
+    }
+
+    #[test]
+    fn a_note_unsent_to_a_remote_members_host_is_a_warning_and_none_is_kept_here() {
+        for (hosts, why) in [
+            (
+                Hosts::unreached("the authority can't be reached"),
+                "the authority can't be reached",
+            ),
+            (
+                Hosts::answering_with(crate::host_loop::requests::Done::not_connected("laptop")),
+                "refused: host laptop is not connected",
+            ),
+        ] {
+            let setup = Setup::after_merge(r#"["echo ran >> log"]"#, "");
+            let herdr = herdr();
+            let mut ledger = ledger(&[on_laptop("zpr-1")]);
+            setup.tasks("");
+            setup.touch("merged-1");
+
+            let fed = setup.feed_reaching(&herdr, &mut ledger, &hosts);
+
+            assert_eq!(
+                fed.lines[1..],
+                [
+                    "after_merge zpr-1: ok".to_string(),
+                    format!("warning: note to zpr-1's mailbox on laptop: {why}"),
+                ]
+            );
+            assert_eq!(fed.code, 0);
+            assert!(setup.notes("zpr-1").is_empty());
+        }
     }
 
     #[test]
@@ -4717,6 +5778,9 @@ mod tests {
             own_lineage: vec![],
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         }
     }
 
@@ -4730,6 +5794,8 @@ mod tests {
                 commands: commands.iter().map(|c| c.to_string()).collect(),
                 members: members.iter().map(|m| m.to_string()).collect(),
             }),
+            deferred: vec![],
+            tally: None,
         }
     }
 
@@ -5643,6 +6709,61 @@ mod tests {
     }
 
     #[test]
+    fn a_held_feed_still_reports_a_malformed_line_and_exits_4() {
+        let setup = Setup::new("printf '7 8\\n9\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "held spawns: waiting on lead: 1, max_waiting: 1",
+                "error: 7 8: template pr takes 1 param (number), got 2",
+                "prs: 0 retired, 0 added, 0 skipped, 1 error",
+            ]
+        );
+        assert_eq!(fed.code, LINE_ERRORS_EXIT);
+        assert!(!ledger.entries().unwrap().contains_key("zpr-9"));
+    }
+
+    #[test]
+    fn max_waiting_holds_spawns_while_herdrs_agent_list_cant_be_read() {
+        let setup = Setup::new("printf '7\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 2\n";
+        fs::write(&herd, text).unwrap();
+        let herdr = herdr();
+        herdr.set_malformed(true);
+        let mut ledger = MemLedger::default();
+
+        for dry_run in [true, false] {
+            let fed = setup.feed(&herdr, &mut ledger, dry_run).unwrap();
+
+            assert!(
+                fed.lines[0].starts_with("error: herdr's `agent list` output is malformed"),
+                "{:?}",
+                fed.lines
+            );
+            assert_eq!(
+                fed.lines[1],
+                "held spawns: waiting on lead: unknown, herdr's agent list is unreadable, \
+                 max_waiting: 2",
+            );
+            assert!(
+                !fed.lines.iter().any(|l| l.contains("add zpr-7")),
+                "{:?}",
+                fed.lines
+            );
+            assert_eq!(fed.code, 0);
+        }
+        assert!(!ledger.entries().unwrap().contains_key("zpr-7"));
+    }
+
+    #[test]
     fn max_waiting_fills_free_slots_again_while_fewer_members_wait() {
         let setup = Setup::new("printf '7\\n8\\n'", 3);
         let herd = setup.config.path().join("herds/prs.toml");
@@ -5804,6 +6925,9 @@ mod clone_tests {
             lead: None,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
+            requester: None,
+            elsewhere: None,
+            reserve: None,
         };
         let paths = Paths::under(config.path());
         let herdr = FakeHerdr::new(&[("w1", "loopherd")]);

@@ -1,0 +1,3857 @@
+//! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::authority::{Authority, EmbeddedAuthority};
+use crate::broker::{self, LiveSession, SpawnWaiter};
+use crate::herd::Paths;
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
+use crate::herdr::Herdr;
+use crate::ledger::{AgentRecord, Outcome, Process};
+use crate::pause;
+use crate::process::Procs;
+use crate::report::Entry;
+use crate::requester::Requester;
+use crate::serve::{Person, Role, Trust};
+
+/// The exit code of a request refused without running anything.
+pub const REFUSED: i32 = 2;
+
+/// What the host loop runs requests with: this machine's own stores, herdr and credentials.
+pub struct Desk<'a> {
+    pub authority: EmbeddedAuthority,
+    pub paths: &'a Paths,
+    pub herdr: &'a (dyn Herdr + Sync),
+    pub procs: &'a (dyn Procs + Sync),
+    pub process: Process,
+    pub claude_dir: Option<PathBuf>,
+    pub live: LiveSession,
+    pub spawn_waiter: SpawnWaiter,
+    pub prs: &'a (dyn crate::github::PullRequests + Sync),
+    pub lfs: &'a (dyn crate::lfs_lock::LockServers + Sync),
+    pub people: People,
+}
+
+/// Who a request's `actor` can name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum People {
+    /// The people in this host's `authority/devices.json`, as `serve` keeps them.
+    Local,
+    /// A remote authority's, which a host publishing to it can't read; every
+    /// request runs under this host's name, in the role stamped on its `actor`.
+    Remote,
+}
+
+/// A request a client may send, as `docs/protocol.md` ("Requests") gives its body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Tell {
+        member: String,
+        text: String,
+    },
+    Feed {
+        dry_run: bool,
+        ready_timeout: u64,
+    },
+    Pause {
+        reason: Option<String>,
+    },
+    Resume,
+    MarkRead,
+    MemberSet {
+        member: String,
+        record: Box<AgentRecord>,
+    },
+    MemberRemoved {
+        member: String,
+    },
+    MailboxAppend {
+        member: String,
+        index: usize,
+        entry: Entry,
+    },
+    MarkSet {
+        member: String,
+        mark: String,
+        text: String,
+    },
+    MarkRemoved {
+        member: String,
+        mark: String,
+    },
+    HandoffWritten {
+        member: String,
+        written_at: String,
+    },
+    HandoffSetAside {
+        member: String,
+    },
+    PaneState {
+        member: String,
+        state: String,
+    },
+    Add {
+        template: String,
+        params: Vec<String>,
+        dry_run: bool,
+        ready_timeout: u64,
+    },
+    Retire {
+        member: String,
+        close: bool,
+        force: bool,
+    },
+    Release {
+        member: String,
+        keep_branch: bool,
+        drop_branch: bool,
+    },
+    Restart {
+        member: String,
+        force: bool,
+        resume_only: bool,
+    },
+    Note {
+        member: String,
+        text: String,
+    },
+    Reap {
+        member: String,
+        outcome: Outcome,
+    },
+    Reserve {
+        member: String,
+        card: String,
+    },
+}
+
+/// The verbs a member's host sends to write that member's stores here.
+pub const HOST_VERBS: [&str; 8] = [
+    "member_set",
+    "member_removed",
+    "mailbox_append",
+    "mark_set",
+    "mark_removed",
+    "handoff_written",
+    "handoff_set_aside",
+    "pane_state",
+];
+
+impl Request {
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Request::Tell { .. } => "tell",
+            Request::Feed { .. } => "feed",
+            Request::Pause { .. } => "pause",
+            Request::Resume => "resume",
+            Request::MarkRead => "mark_read",
+            Request::MemberSet { .. } => "member_set",
+            Request::MemberRemoved { .. } => "member_removed",
+            Request::MailboxAppend { .. } => "mailbox_append",
+            Request::MarkSet { .. } => "mark_set",
+            Request::MarkRemoved { .. } => "mark_removed",
+            Request::HandoffWritten { .. } => "handoff_written",
+            Request::HandoffSetAside { .. } => "handoff_set_aside",
+            Request::PaneState { .. } => "pane_state",
+            Request::Add { .. } => "add",
+            Request::Retire { .. } => "retire",
+            Request::Release { .. } => "release",
+            Request::Restart { .. } => "restart",
+            Request::Note { .. } => "note",
+            Request::Reap { .. } => "reap",
+            Request::Reserve { .. } => "reserve",
+        }
+    }
+
+    /// The member a host verb writes; `None` for the other verbs.
+    fn host_member(&self) -> Option<&str> {
+        match self {
+            Request::MemberSet { member, .. }
+            | Request::MemberRemoved { member }
+            | Request::MailboxAppend { member, .. }
+            | Request::MarkSet { member, .. }
+            | Request::MarkRemoved { member, .. }
+            | Request::HandoffWritten { member, .. }
+            | Request::HandoffSetAside { member }
+            | Request::PaneState { member, .. } => Some(member),
+            Request::Tell { .. }
+            | Request::Feed { .. }
+            | Request::Pause { .. }
+            | Request::Resume
+            | Request::MarkRead
+            | Request::Add { .. }
+            | Request::Retire { .. }
+            | Request::Release { .. }
+            | Request::Restart { .. }
+            | Request::Note { .. }
+            | Request::Reap { .. }
+            | Request::Reserve { .. } => None,
+        }
+    }
+
+    pub fn body(&self) -> Value {
+        let mut body = json!({"kind": "request", "verb": self.verb()});
+        match self {
+            Request::Tell { member, text } => {
+                body["member"] = json!(member);
+                body["text"] = json!(text);
+            }
+            Request::Feed {
+                dry_run,
+                ready_timeout,
+            } => {
+                body["dry_run"] = json!(dry_run);
+                body["ready_timeout"] = json!(ready_timeout);
+            }
+            Request::Pause { reason } => body["reason"] = json!(reason),
+            Request::Resume | Request::MarkRead => {}
+            Request::MemberSet { record, .. } => body["record"] = json!(record),
+            Request::MemberRemoved { .. } | Request::HandoffSetAside { .. } => {}
+            Request::MailboxAppend { index, entry, .. } => {
+                body["index"] = json!(index);
+                body["entry"] = json!(entry);
+            }
+            Request::MarkSet { mark, text, .. } => {
+                body["mark"] = json!(mark);
+                body["text"] = json!(text);
+            }
+            Request::MarkRemoved { mark, .. } => body["mark"] = json!(mark),
+            Request::HandoffWritten { written_at, .. } => body["written_at"] = json!(written_at),
+            Request::PaneState { state, .. } => body["state"] = json!(state),
+            Request::Add {
+                template,
+                params,
+                dry_run,
+                ready_timeout,
+            } => {
+                body["template"] = json!(template);
+                body["params"] = json!(params);
+                body["dry_run"] = json!(dry_run);
+                body["ready_timeout"] = json!(ready_timeout);
+            }
+            Request::Retire {
+                member,
+                close,
+                force,
+            } => {
+                body["member"] = json!(member);
+                body["close"] = json!(close);
+                body["force"] = json!(force);
+            }
+            Request::Release {
+                member,
+                keep_branch,
+                drop_branch,
+            } => {
+                body["member"] = json!(member);
+                body["keep_branch"] = json!(keep_branch);
+                body["drop_branch"] = json!(drop_branch);
+            }
+            Request::Restart {
+                member,
+                force,
+                resume_only,
+            } => {
+                body["member"] = json!(member);
+                body["force"] = json!(force);
+                if *resume_only {
+                    body["resume_only"] = json!(true);
+                }
+            }
+            Request::Note { member, text } => {
+                body["member"] = json!(member);
+                body["text"] = json!(text);
+            }
+            Request::Reap { member, outcome } => {
+                body["member"] = json!(member);
+                body["outcome"] = json!(outcome);
+            }
+            Request::Reserve { member, card } => {
+                body["member"] = json!(member);
+                body["card"] = json!(card);
+            }
+        }
+        if let Some(member) = self.host_member() {
+            body["member"] = json!(member);
+        }
+        body
+    }
+
+    /// The request `body` holds, or why it can't be run.
+    pub fn parse(body: &Value) -> Result<Request, String> {
+        let text = |key: &str| {
+            body[key]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("a {} request needs {key}", body["verb"]))
+        };
+        fn parsed<T: serde::de::DeserializeOwned>(body: &Value, key: &str) -> Result<T, String> {
+            serde_json::from_value(body[key].clone())
+                .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
+        }
+        let flag = |key: &str| body[key].as_bool().unwrap_or(false);
+        let ready_timeout = || match body["ready_timeout"].as_u64() {
+            None => Ok(60),
+            Some(secs) if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
+            Some(secs) => Err(format!(
+                "refused: a {} request's ready_timeout of {secs}s is over the {}s a request may ask for",
+                body["verb"],
+                broker::MAX_READY_TIMEOUT_SECS
+            )),
+        };
+        match body["verb"].as_str() {
+            Some("tell") => Ok(Request::Tell {
+                member: text("member")?,
+                text: text("text")?,
+            }),
+            Some("feed") => Ok(Request::Feed {
+                dry_run: body["dry_run"].as_bool().unwrap_or(false),
+                ready_timeout: ready_timeout()?,
+            }),
+            Some("pause") => Ok(Request::Pause {
+                reason: body["reason"].as_str().map(str::to_string),
+            }),
+            Some("resume") => Ok(Request::Resume),
+            Some("mark_read") => Ok(Request::MarkRead),
+            Some("member_set") => Ok(Request::MemberSet {
+                member: text("member")?,
+                record: parsed(body, "record")?,
+            }),
+            Some("member_removed") => Ok(Request::MemberRemoved {
+                member: text("member")?,
+            }),
+            Some("mailbox_append") => Ok(Request::MailboxAppend {
+                member: text("member")?,
+                index: body["index"]
+                    .as_u64()
+                    .ok_or_else(|| "a mailbox_append request needs index".to_string())?
+                    as usize,
+                entry: parsed(body, "entry")?,
+            }),
+            Some("mark_set") => Ok(Request::MarkSet {
+                member: text("member")?,
+                mark: text("mark")?,
+                text: text("text")?,
+            }),
+            Some("mark_removed") => Ok(Request::MarkRemoved {
+                member: text("member")?,
+                mark: text("mark")?,
+            }),
+            Some("handoff_written") => Ok(Request::HandoffWritten {
+                member: text("member")?,
+                written_at: text("written_at")?,
+            }),
+            Some("handoff_set_aside") => Ok(Request::HandoffSetAside {
+                member: text("member")?,
+            }),
+            Some("pane_state") => Ok(Request::PaneState {
+                member: text("member")?,
+                state: text("state")?,
+            }),
+            Some("add") => Ok(Request::Add {
+                template: text("template")?,
+                params: match body["params"].is_null() {
+                    true => vec![],
+                    false => parsed(body, "params")?,
+                },
+                dry_run: flag("dry_run"),
+                ready_timeout: ready_timeout()?,
+            }),
+            Some("retire") => Ok(Request::Retire {
+                member: text("member")?,
+                close: flag("close"),
+                force: flag("force"),
+            }),
+            Some("release") => Ok(Request::Release {
+                member: text("member")?,
+                keep_branch: flag("keep_branch"),
+                drop_branch: flag("drop_branch"),
+            }),
+            Some("restart") => Ok(Request::Restart {
+                member: text("member")?,
+                force: flag("force"),
+                resume_only: flag("resume_only"),
+            }),
+            Some("note") => Ok(Request::Note {
+                member: text("member")?,
+                text: text("text")?,
+            }),
+            Some("reap") => Ok(Request::Reap {
+                member: text("member")?,
+                outcome: match body["outcome"].as_str() {
+                    Some("merged") => Outcome::Merged,
+                    Some("closed") => Outcome::Closed,
+                    _ => {
+                        return Err(format!(
+                            "refused: a reap request's outcome is merged or closed, not {}",
+                            body["outcome"]
+                        ));
+                    }
+                },
+            }),
+            Some("reserve") => Ok(Request::Reserve {
+                member: text("member")?,
+                card: text("card")?,
+            }),
+            _ => Err(format!(
+                "refused: the host runs only tell, feed, pause, resume, mark_read, reserve, the member verbs \
+                 {} and the host verbs {}, not {}",
+                MEMBER_VERBS.join(", "),
+                HOST_VERBS.join(", "),
+                body["verb"]
+            )),
+        }
+    }
+}
+
+/// How a request ended, as its `request.done` carries it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Done {
+    pub code: i32,
+    pub message: String,
+    /// The authority refused the request at once, as its host wasn't connected, so nothing ran.
+    pub unreached: bool,
+}
+
+impl Done {
+    /// The answer to a request the authority refused because `host` isn't connected.
+    pub fn not_connected(host: &str) -> Done {
+        Done {
+            code: REFUSED,
+            message: format!("refused: {}", LogError::HostNotConnected(host.into())),
+            unreached: true,
+        }
+    }
+}
+
+/// Who writes a host's events, as their write IDs show: `serve`, which is
+/// the authority, or a device publishing its herds to a remote authority.
+#[derive(Debug, Clone)]
+pub enum Writer {
+    Authority,
+    Device(String),
+}
+
+impl Writer {
+    /// The write ID of this writer's event `name`, such as `sync-4` or `done-12`.
+    pub fn id(&self, name: &str) -> String {
+        match self {
+            Writer::Authority => format!("authority:{name}"),
+            Writer::Device(device) => format!("{device}-{name}"),
+        }
+    }
+}
+
+/// Which herds another writer publishes, so a writer leaves them to it:
+/// those whose log holds another's `adopt-<n>` or `sync-<n>` events and
+/// none of its own. A herd no writer has published yet is read again.
+#[derive(Default)]
+pub struct Publishers(Mutex<BTreeMap<String, bool>>);
+
+impl Publishers {
+    /// Whether `herd`'s log is another writer's than `writer`.
+    pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool> {
+        if let Some(&others) = self.0.lock().unwrap().get(herd) {
+            return Ok(others);
+        }
+        let events = match log.read_after(herd, 0) {
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            read => read,
+        }
+        .map_err(|e| anyhow!(e))?;
+        let mine = writer.id("");
+        let publishers: Vec<&str> = events
+            .iter()
+            .filter_map(|e| publisher(&e.write_id))
+            .collect();
+        let others = match publishers.contains(&mine.as_str()) {
+            true => Some(false),
+            false => publishers.first().map(|_| true),
+        };
+        if let Some(others) = others {
+            self.0.lock().unwrap().insert(herd.into(), others);
+        }
+        Ok(others == Some(true))
+    }
+}
+
+/// The writer's prefix of `write_id` when it names a published event, `<prefix>adopt-<n>` or `<prefix>sync-<n>`.
+fn publisher(write_id: &str) -> Option<&str> {
+    let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
+    if numbered.len() == write_id.len() {
+        return None;
+    }
+    numbered
+        .strip_suffix("adopt-")
+        .or_else(|| numbered.strip_suffix("sync-"))
+}
+
+/// The verbs that start or end a member, an owner's alone.
+const MEMBER_VERBS: [&str; 6] = ["add", "retire", "release", "restart", "note", "reap"];
+
+/// The verbs a joined machine runs when addressed; the rest are the herd's host's.
+const MEMBER_HOST_VERBS: [&str; 7] = [
+    "tell", "add", "retire", "release", "restart", "note", "reap",
+];
+
+/// Finds the requests with no `request.done` yet of each herd defined here
+/// or no other writer publishes, and runs each once, in `seq` order.
+pub struct Requests {
+    writer: Writer,
+    /// Runs the requests addressed to no host too, as the herd's host does; a joined machine runs only its own.
+    unaddressed: bool,
+    /// This machine's label, the one requests are addressed to, as first read: it never changes mid-run.
+    label: Option<Option<String>>,
+    publishers: Publishers,
+    /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
+    store: Option<PathBuf>,
+    /// Once set, no request is started; the one running finishes and is answered.
+    stop: Arc<AtomicBool>,
+    read: BTreeMap<String, u64>,
+    waiting: BTreeMap<String, BTreeMap<u64, Value>>,
+    /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
+    unsent: BTreeMap<String, BTreeMap<u64, Value>>,
+}
+
+/// A herd's place in its log as [`Requests::new`] keeps it: every request
+/// up to `cursor` is answered or in `unsent`.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Place {
+    cursor: u64,
+    unsent: BTreeMap<u64, Value>,
+}
+
+impl Requests {
+    /// Answers as `writer`. Kept under `store`, each herd's place survives a
+    /// restart, which then neither skips nor repeats a request.
+    pub(super) fn new(writer: Writer, store: Option<PathBuf>) -> Self {
+        Requests {
+            writer,
+            unaddressed: true,
+            label: None,
+            publishers: Publishers::default(),
+            store,
+            stop: Arc::default(),
+            read: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            unsent: BTreeMap::new(),
+        }
+    }
+
+    /// Answers as `writer` only the requests addressed to this machine's
+    /// label, in every herd: a joined machine's, for its own members.
+    pub(super) fn addressed(writer: Writer, store: Option<PathBuf>) -> Self {
+        let label = match &writer {
+            Writer::Device(device) => Some(Some(device.clone())),
+            Writer::Authority => None,
+        };
+        Requests {
+            unaddressed: false,
+            label,
+            ..Requests::new(writer, store)
+        }
+    }
+
+    /// Stops starting requests once `stop` is set, so a stop never cuts one short.
+    pub fn stopping(self, stop: Arc<AtomicBool>) -> Self {
+        Requests { stop, ..self }
+    }
+
+    /// Runs what is waiting; returns each herd that failed, and why.
+    pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
+        let herds = match log.herds() {
+            Ok(herds) => herds,
+            Err(e) => return vec![format!("the logs: {e}")],
+        };
+        let mut failed = vec![];
+        let defined = desk.authority.herds().names().unwrap_or_else(|e| {
+            failed.push(format!("the herd definitions: {e:#}"));
+            vec![]
+        });
+        let stop = self.stop.clone();
+        for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
+            let theirs = match self.unaddressed && !defined.contains(herd) {
+                true => self.publishers.others(&self.writer, log, herd),
+                false => Ok(false),
+            };
+            let ran = theirs.and_then(|theirs| match theirs {
+                true => Ok(vec![]),
+                false => self.herd(log, desk, herd),
+            });
+            match ran {
+                Ok(dropped) => failed.extend(dropped.iter().map(|e| format!("{herd}: {e}"))),
+                Err(e) => failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        failed
+    }
+
+    /// Runs `herd`'s waiting requests; returns why each answer refused for good was dropped.
+    fn herd(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        if !self.read.contains_key(herd) {
+            self.load(herd)?;
+        }
+        let caught_up = self.catch_up(log, desk, herd);
+        self.save(herd)?;
+        caught_up
+    }
+
+    fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        let label = self
+            .label
+            .get_or_insert_with(|| desk.authority.ledger().host().map(str::to_string))
+            .clone();
+        self.read_new(log, herd, label.as_deref())?;
+        let mut dropped = self.send_unsent(log, herd)?;
+        while !self.stop.load(Ordering::SeqCst)
+            && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
+        {
+            let verb = body["verb"].as_str().unwrap_or_default();
+            let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
+                true => desk.run(log, herd, &body),
+                false => {
+                    let refused = Done {
+                        code: REFUSED,
+                        message: format!(
+                            "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
+                            MEMBER_HOST_VERBS.join(", ")
+                        ),
+                        unreached: false,
+                    };
+                    (refused, None)
+                }
+            };
+            if let Some(logged) = logged {
+                let id = self.writer.id(&format!("{}-{seq}", logged.name));
+                if let Err(e) = log.append(herd, &id, logged.body) {
+                    done = Done {
+                        code: 1,
+                        message: format!("append {id}: {e}"),
+                        unreached: false,
+                    };
+                }
+            }
+            let done = done_body(seq, &body, &done);
+            self.unsent
+                .entry(herd.into())
+                .or_default()
+                .insert(seq, done);
+            self.save(herd)?;
+            dropped.extend(self.send_unsent(log, herd)?);
+        }
+        Ok(dropped)
+    }
+
+    /// Reads `herd`'s new events, keeping as waiting each request this runner
+    /// runs: one addressed to `label`, or to no host when it runs those.
+    fn read_new(&mut self, log: &dyn HerdLog, herd: &str, label: Option<&str>) -> Result<()> {
+        let cursor = self.read.get(herd).copied().unwrap_or(0);
+        let events = match log.read_after(herd, cursor) {
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            read => read,
+        }
+        .map_err(|e| anyhow!(e))?;
+        let waiting = self.waiting.entry(herd.into()).or_default();
+        let unsent = self.unsent.entry(herd.into()).or_default();
+        for event in events {
+            let ours = match addressee(&event.body) {
+                Some(host) => Some(host) == label,
+                None => self.unaddressed,
+            };
+            if let Some(request) = answered(&event, &Answerer::Publisher(self.writer.clone())) {
+                waiting.remove(&request);
+            } else if event.body["kind"] == "request" && ours && !unsent.contains_key(&event.seq) {
+                waiting.insert(event.seq, event.body);
+            }
+            self.read.insert(herd.into(), event.seq);
+        }
+        Ok(())
+    }
+
+    /// Sends the answers not yet sent, stopping at one that may yet land; one
+    /// refused for good is dropped, so it can't hold up the rest, and returned.
+    fn send_unsent(&mut self, log: &dyn HerdLog, herd: &str) -> Result<Vec<String>> {
+        let unsent = self.unsent.entry(herd.into()).or_default();
+        let mut dropped = vec![];
+        while let Some((&seq, done)) = unsent.first_key_value() {
+            match log.append(herd, &self.writer.id(&format!("done-{seq}")), done.clone()) {
+                Ok(_) => {}
+                Err(e) if may_not_have_landed(&e) || matches!(e, LogError::RateLimited { .. }) => {
+                    return Err(anyhow!(e).context(format!("answer request {seq}")));
+                }
+                Err(e) => dropped.push(format!("answer request {seq}, dropped: {e}")),
+            }
+            unsent.pop_first();
+        }
+        Ok(dropped)
+    }
+
+    fn place_file(&self, herd: &str) -> Option<PathBuf> {
+        Some(self.store.as_ref()?.join(format!("{herd}.json")))
+    }
+
+    fn load(&mut self, herd: &str) -> Result<()> {
+        let place = match self.place_file(herd) {
+            Some(path) if path.exists() => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?
+            }
+            _ => Place::default(),
+        };
+        self.read.insert(herd.into(), place.cursor);
+        self.unsent.insert(herd.into(), place.unsent);
+        Ok(())
+    }
+
+    fn save(&self, herd: &str) -> Result<()> {
+        let Some(path) = self.place_file(herd) else {
+            return Ok(());
+        };
+        let read = self.read.get(herd).copied().unwrap_or(0);
+        let first_waiting = self.waiting.get(herd).and_then(|w| w.keys().next());
+        let place = Place {
+            cursor: first_waiting.map_or(read, |seq| seq - 1),
+            unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
+        };
+        crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
+    }
+}
+
+/// Writes `request` to `herd`'s log as `write_id`, addressed to the machine
+/// labelled `to` if given, again under the same ID when the write may not
+/// have landed, and waits up to `wait` for that machine's `request.done`, or
+/// the herd's host's. A request sent before under `write_id` isn't run
+/// again: its answer comes back.
+pub fn send(
+    log: &dyn HerdLog,
+    follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
+    herd: &str,
+    write_id: &str,
+    request: &Request,
+    to: Option<&str>,
+    wait: Duration,
+) -> Result<Done> {
+    let mut body = request.body();
+    if let Some(to) = to {
+        body["host"] = json!(to);
+    }
+    let seq = match append_retrying(log, herd, write_id, body) {
+        Err(e) => match e.downcast_ref() {
+            Some(LogError::HostNotConnected(host)) => return Ok(Done::not_connected(host)),
+            _ => return Err(e),
+        },
+        Ok(seq) => seq,
+    };
+    let host = match to {
+        Some(to) => Answerer::Host(to.into()),
+        None => Answerer::Publisher(
+            publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?,
+        ),
+    };
+    let deadline = Instant::now() + wait;
+    let not_yet = || {
+        anyhow!(
+            "the host hasn't answered request {seq} in herd {herd} yet; \
+             it runs it once, and `loopherd watch` shows when it's done"
+        )
+    };
+    let (sent, received) = mpsc::channel();
+    let mut follow = follow(herd, seq);
+    let answerer = host.clone();
+    // Detached: a socket's follow blocks until its next event, which mustn't hold up giving up.
+    std::thread::spawn(move || {
+        loop {
+            let next = follow.next();
+            let last = next.is_err();
+            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq, &answerer));
+            if sent.send(next).is_err() || last || answered {
+                return;
+            }
+        }
+    });
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match received.recv_timeout(left) {
+            Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
+                return Ok(Done {
+                    code: event.body["code"].as_i64().unwrap_or(1) as i32,
+                    message: event.body["message"].as_str().unwrap_or_default().into(),
+                    unreached: false,
+                });
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
+            Err(_) => return Err(not_yet()),
+        }
+    }
+}
+
+/// Makes this run's write IDs: the device's name, a random part and a counter (`docs/protocol.md`, "Write IDs").
+pub struct WriteIds {
+    prefix: String,
+    count: u32,
+}
+
+impl WriteIds {
+    pub fn new(device: &str) -> Self {
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes).expect("the system's random source");
+        WriteIds {
+            prefix: format!("{device}-{}", crate::serve::hex(&bytes)),
+            count: 0,
+        }
+    }
+
+    pub fn next_id(&mut self) -> String {
+        self.count += 1;
+        format!("{}-{:04}", self.prefix, self.count)
+    }
+}
+
+/// Whose `request.done` answers a request: the machine it is addressed to,
+/// whose device its authority stamps on the answer, else the herd's publisher.
+#[derive(Debug, Clone)]
+pub(crate) enum Answerer {
+    Host(String),
+    Publisher(Writer),
+}
+
+/// Whether `event` is the host's answer to request `seq`.
+pub(crate) fn answers(event: &Event, seq: u64, host: &Answerer) -> bool {
+    answered(event, host) == Some(seq)
+}
+
+/// The request `event` answers, if it is a `request.done` from `host`: one
+/// another device wrote answers nothing.
+pub(super) fn answered(event: &Event, host: &Answerer) -> Option<u64> {
+    let body = &event.body;
+    let device = &body["actor"]["device"];
+    let by_host = match host {
+        Answerer::Host(label) => device == label.as_str(),
+        Answerer::Publisher(Writer::Authority) => event.write_id.starts_with("authority:"),
+        Answerer::Publisher(Writer::Device(publisher)) => {
+            !event.write_id.starts_with("authority:") && device == publisher.as_str()
+        }
+    };
+    match body["kind"] == "request.done" && by_host {
+        true => body["request"].as_u64(),
+        false => None,
+    }
+}
+
+/// The `host` request `seq` of `herd`'s log is addressed to, `Some(None)`
+/// for none; `None` when it can't be read: compacted, never written, or the
+/// read failed.
+pub(crate) fn request_host(log: &dyn HerdLog, herd: &str, seq: u64) -> Option<Option<String>> {
+    let events = log.read_after(herd, seq.saturating_sub(1)).ok()?;
+    let request = events.into_iter().next();
+    let request = request.filter(|e| e.seq == seq && e.body["kind"] == "request")?;
+    Some(addressee(&request.body).map(str::to_string))
+}
+
+/// Whether `done`, a `request.done` in `herd`'s log answering a request
+/// addressed to `host`, answers it: from that host, else from the herd's
+/// publisher. `publishers` keeps each herd's publisher once read; one that
+/// can't be read counts no answer.
+pub(crate) fn answers_its_request(
+    log: &dyn HerdLog,
+    herd: &str,
+    done: &Event,
+    host: Option<&str>,
+    publishers: &mut BTreeMap<String, Writer>,
+) -> bool {
+    let Some(seq) = done.body["request"].as_u64() else {
+        return false;
+    };
+    let by = match host {
+        Some(host) => Answerer::Host(host.into()),
+        None => match publishers.get(herd) {
+            Some(publisher) => Answerer::Publisher(publisher.clone()),
+            None => {
+                let Ok(publisher) = publisher_of(log, herd) else {
+                    return false;
+                };
+                publishers.insert(herd.into(), publisher.clone());
+                Answerer::Publisher(publisher)
+            }
+        },
+    };
+    answers(done, seq, &by)
+}
+
+/// The writer that publishes `herd`, whose answers alone count: the last whose
+/// `adopt-<n>` or `sync-<n>` events its log holds, else the authority itself.
+pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
+    let events = match log.read_after(herd, 0) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        Err(LogError::UnknownHerd(_)) => Ok(vec![]),
+        read => read,
+    }?;
+    let last = events.iter().rev().find_map(|e| publisher(&e.write_id));
+    Ok(match last.and_then(|prefix| prefix.strip_suffix('-')) {
+        Some(device) if last != Some("authority:") => Writer::Device(device.into()),
+        _ => Writer::Authority,
+    })
+}
+
+/// Retries of a write that may not have landed, and of one refused as `rate_limited`.
+const UNSURE_RETRIES: u32 = 2;
+const RATE_LIMITED_RETRIES: u32 = 4;
+/// A missing `retry_after_ms` still waits the least; one over the most fails the command rather than hang it or resend early.
+pub(super) const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
+const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// Sends the write again under `write_id` while it may not have landed, and
+/// after each `rate_limited` once its `retry_after_ms` has passed, never sooner.
+fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -> Result<u64> {
+    let (mut unsure, mut rate_limited) = (0, 0);
+    loop {
+        match log.append(herd, write_id, body.clone()) {
+            Ok(Appended::New(seq) | Appended::Duplicate(seq)) => return Ok(seq),
+            Err(LogError::RateLimited { retry_after_ms, .. })
+                if rate_limited < RATE_LIMITED_RETRIES
+                    && Duration::from_millis(retry_after_ms) <= RATE_LIMITED_MAX_WAIT =>
+            {
+                rate_limited += 1;
+                let wait = Duration::from_millis(retry_after_ms);
+                std::thread::sleep(wait.max(RATE_LIMITED_MIN_WAIT));
+            }
+            Err(e) if unsure < UNSURE_RETRIES && may_not_have_landed(&e) => {
+                unsure += 1;
+                std::thread::sleep(Duration::from_millis(200) * unsure);
+            }
+            Err(e) => return Err(anyhow!(e).context(format!("send the request to herd {herd}"))),
+        }
+    }
+}
+
+/// A failure after which the write may or may not be in the log; a refusal is neither.
+fn may_not_have_landed(error: &LogError) -> bool {
+    match error {
+        LogError::Internal(_) => true,
+        LogError::Transport(message) => !["forbidden:", "unauthorized:"]
+            .iter()
+            .any(|code| message.starts_with(code)),
+        _ => false,
+    }
+}
+
+/// The host a request is addressed to, if any.
+fn addressee(request: &Value) -> Option<&str> {
+    request["host"].as_str()
+}
+
+/// An addressed request's answer names its host as `actor.device`, which
+/// readers check; an authority stamps the same over a device's own.
+fn done_body(seq: u64, request: &Value, done: &Done) -> Value {
+    let mut body = json!({
+        "kind": "request.done",
+        "request": seq,
+        "verb": request["verb"],
+        "code": done.code,
+        "message": done.message,
+    });
+    if let Some(host) = addressee(request) {
+        body["actor"] = json!({"device": host});
+    }
+    body
+}
+
+/// An event a host verb with no file on this host adds to the log itself,
+/// under the write ID `<name>-<seq>` of its request's `seq`.
+struct Logged {
+    name: &'static str,
+    body: Value,
+}
+
+impl Desk<'_> {
+    /// This desk's herdr, processes and credentials, on `authority`'s stores laid out as `paths`.
+    pub fn on<'b>(&'b self, authority: EmbeddedAuthority, paths: &'b Paths) -> Desk<'b> {
+        Desk {
+            authority,
+            paths,
+            herdr: self.herdr,
+            procs: self.procs,
+            process: self.process,
+            claude_dir: self.claude_dir.clone(),
+            live: self.live,
+            spawn_waiter: self.spawn_waiter,
+            prs: self.prs,
+            lfs: self.lfs,
+            people: self.people,
+        }
+    }
+
+    /// Runs `body`, a request in `herd`'s log, on this host.
+    fn run(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
+        let request = match Request::parse(body) {
+            Ok(request) => request,
+            Err(why) => {
+                let done = Done {
+                    code: REFUSED,
+                    message: why,
+                    unreached: false,
+                };
+                return (done, None);
+            }
+        };
+        let mut kept = Kept::default();
+        let actor = match self.actor(body) {
+            Ok(actor) => actor,
+            Err(e) => {
+                let done = Done {
+                    code: 1,
+                    message: format!("{e:#}"),
+                    unreached: false,
+                };
+                return (done, None);
+            }
+        };
+        let mut logged = None;
+        let ran = match request {
+            Request::Tell { member, text } => self.tell(herd, &member, text, &actor, &mut kept),
+            Request::Feed {
+                dry_run,
+                ready_timeout,
+            } => {
+                let op = broker::Op::Feed {
+                    herd: herd.into(),
+                    dry_run,
+                    ready_timeout_secs: ready_timeout,
+                };
+                let arbiter = Arbiter { desk: self, log };
+                self.op(&op, Some(actor.requester), Some(&arbiter), &mut kept)
+            }
+            Request::Reserve { member, card } => self
+                .reserve(log, herd, &member, &card, &actor, &mut kept)
+                .map(|(code, event)| {
+                    logged = event;
+                    code
+                }),
+            Request::Pause { reason } => self.pause(herd, reason.as_deref(), &mut kept),
+            Request::Resume => self.resume(herd, &mut kept),
+            Request::MarkRead => {
+                kept.0.push(
+                    "nothing to change on the host: each device keeps its own read place (D277)"
+                        .into(),
+                );
+                Ok(0)
+            }
+            member_verb @ (Request::Add { .. }
+            | Request::Retire { .. }
+            | Request::Release { .. }
+            | Request::Restart { .. }
+            | Request::Note { .. }
+            | Request::Reap { .. }) => self.member_verb(herd, member_verb, &actor, &mut kept),
+            host_verb => self
+                .host_verb(herd, host_verb, &actor, &mut kept)
+                .map(|(code, event)| {
+                    logged = event;
+                    code
+                }),
+        };
+        let code = ran.unwrap_or_else(|e| {
+            kept.0.push(format!("{e:#}"));
+            1
+        });
+        let done = Done {
+            code,
+            message: kept.0.join("\n"),
+            unreached: false,
+        };
+        (done, logged)
+    }
+
+    /// Writes a member's host's change to this machine's stores, or returns
+    /// the event to log for one this machine keeps no file of.
+    fn host_verb(
+        &self,
+        herd: &str,
+        request: Request,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<(i32, Option<Logged>)> {
+        let entries = self.authority.ledger().entries()?;
+        if let Some(why) = self.refusal(herd, &request, actor, &entries) {
+            kept.0.push(format!("refused: {why}"));
+            return Ok((REFUSED, None));
+        }
+        let mut authority = self.authority.clone();
+        let marks = self.authority.mailboxes().marks();
+        let event = |name, body: Value| Some(Logged { name, body });
+        let logged = match request {
+            Request::MemberSet { member, record } => {
+                let ledger = authority.ledger_mut();
+                match entries.contains_key(&member) {
+                    true => drop(ledger.update(&member, &mut |r| {
+                        // Feed records after_merge here, which the member's host never reads.
+                        let same_run = r.created == record.created;
+                        let kept = r.after_merge.take().filter(|_| same_run);
+                        let after_merge = record.after_merge.clone().or(kept);
+                        *r = (*record).clone();
+                        r.after_merge = after_merge;
+                        Ok(())
+                    })?),
+                    false => ledger.record(*record)?,
+                }
+                None
+            }
+            Request::MemberRemoved { member } => {
+                authority.ledger_mut().remove(&member)?;
+                None
+            }
+            Request::MailboxAppend {
+                member,
+                index,
+                entry,
+            } => {
+                let mailboxes = self.authority.mailboxes();
+                if !mailboxes.append_unless(&member, &entry, &|held| held.len() != index)? {
+                    let (held, _) = mailboxes.history(&member)?;
+                    if held.get(index) != Some(&entry) {
+                        bail!(
+                            "{member}'s mailbox holds {} entries, so entry {index} can't be appended",
+                            held.len()
+                        );
+                    }
+                }
+                None
+            }
+            Request::MarkSet { member, mark, text } => {
+                marks.write(&member, &mark, &text)?;
+                None
+            }
+            Request::MarkRemoved { member, mark } => {
+                marks.remove(&member, &mark)?;
+                None
+            }
+            Request::HandoffWritten { member, written_at } => event(
+                "handoff",
+                json!({"kind": "handoff.written", "member": member, "written_at": written_at, "actor": "host"}),
+            ),
+            Request::HandoffSetAside { member } => event(
+                "handoff",
+                json!({"kind": "handoff.set_aside", "member": member, "actor": "host"}),
+            ),
+            Request::PaneState { member, state } => event(
+                "pane",
+                json!({"kind": "pane.state", "member": member, "state": state, "actor": "host"}),
+            ),
+            other => bail!("{} isn't a host verb", other.verb()),
+        };
+        Ok((0, logged))
+    }
+
+    /// Why `request`, a host verb, may not write here: only the device a
+    /// member runs on writes it, whoever's device that is, and never as this machine.
+    fn refusal(
+        &self,
+        herd: &str,
+        request: &Request,
+        actor: &Actor,
+        entries: &BTreeMap<String, AgentRecord>,
+    ) -> Option<String> {
+        let verb = request.verb();
+        let member = request.host_member()?;
+        let Some(device) = actor.device.as_deref() else {
+            return Some(format!(
+                "a {verb} request must come from a member's host device"
+            ));
+        };
+        let here = self.authority.ledger().host();
+        if Some(device) == here {
+            return Some(format!(
+                "{device} is this machine; its members' stores are written here directly"
+            ));
+        }
+        if let Request::MarkSet { mark, .. } | Request::MarkRemoved { mark, .. } = request
+            && !is_mark_name(mark)
+        {
+            return Some(format!("{mark:?} isn't a mark name"));
+        }
+        let runs_on = |record: &AgentRecord| record.host.clone().or(here.map(str::to_string));
+        if let Request::MemberSet { record, .. } = request {
+            if let Err(e) = crate::spawn::validate_name(member) {
+                return Some(format!("{e:#}"));
+            }
+            if record.name != member {
+                return Some(format!("the record names {}, not {member}", record.name));
+            }
+            if record.herd.as_deref() != Some(herd) {
+                return Some(format!("{member}'s record isn't of herd {herd}"));
+            }
+            if record.host.as_deref() != Some(device) {
+                let host = runs_on(record).unwrap_or_else(|| "this machine".into());
+                return Some(format!("{member}'s record runs on {host}, not {device}"));
+            }
+        }
+        let Some(stored) = entries.get(member) else {
+            return match request {
+                Request::MemberSet { .. } | Request::MemberRemoved { .. } => None,
+                _ => Some(format!("{member} isn't in the ledger")),
+            };
+        };
+        if stored.herd.as_deref() != Some(herd) {
+            return Some(format!("{member} isn't a member of herd {herd}"));
+        }
+        if stored.host.as_deref() != Some(device) {
+            let host = runs_on(stored).unwrap_or_else(|| "this machine".into());
+            return Some(format!("{member} runs on {host}, not {device}"));
+        }
+        None
+    }
+
+    /// Runs `request`, which starts or ends a member, for an owner alone.
+    fn member_verb(
+        &self,
+        herd: &str,
+        request: Request,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<i32> {
+        if actor.role != Role::Owner {
+            kept.0
+                .push(format!("refused: only an owner may {}", request.verb()));
+            return Ok(REFUSED);
+        }
+        let member = match &request {
+            Request::Retire { member, .. }
+            | Request::Release { member, .. }
+            | Request::Restart { member, .. }
+            | Request::Note { member, .. }
+            | Request::Reap { member, .. } => Some(member),
+            _ => None,
+        };
+        let record = match member {
+            Some(member) => match self.hosted_here(herd, member, kept)? {
+                Some(record) => Some(record),
+                None => return Ok(REFUSED),
+            },
+            None => None,
+        };
+        let op = match (request, record) {
+            (Request::Note { member, text }, _) => {
+                let entry = Entry::new(SystemTime::now(), crate::report::Body::Note { text });
+                self.authority.mailboxes().append(&member, &entry)?;
+                return Ok(0);
+            }
+            (Request::Reap { outcome, .. }, Some(record)) => {
+                return Ok(self.reap(&record, outcome, kept));
+            }
+            (request, _) => request,
+        };
+        let op = match op {
+            Request::Add {
+                template,
+                params,
+                dry_run,
+                ready_timeout,
+            } => broker::Op::Add {
+                herd: herd.into(),
+                template,
+                params,
+                claude_args: vec![],
+                dry_run,
+                ready_timeout_secs: ready_timeout,
+                // A request comes from another machine, so the human here is left where they are.
+                no_focus: true,
+                host: None,
+            },
+            Request::Retire {
+                member,
+                close,
+                force,
+            } => broker::Op::Retire {
+                name: member,
+                close,
+                force,
+                tab: None,
+            },
+            Request::Release {
+                member,
+                keep_branch,
+                drop_branch,
+            } => broker::Op::Release {
+                name: member,
+                keep_branch,
+                drop_branch,
+            },
+            Request::Restart {
+                member,
+                force,
+                resume_only,
+            } => broker::Op::Restart {
+                name: member,
+                force,
+                resume_only,
+            },
+            other => bail!("{} isn't a member verb", other.verb()),
+        };
+        self.op(&op, Some(actor.requester.clone()), None, kept)
+    }
+
+    /// Retires `record`, which feed on the herd's host found finished as
+    /// `outcome`, as that feed retires its own members.
+    fn reap(&self, record: &AgentRecord, outcome: Outcome, kept: &mut Kept) -> i32 {
+        let mut authority = self.authority.clone();
+        let a = &self.authority;
+        let reaping = crate::feed::Reaping {
+            herdr: self.herdr,
+            procs: self.procs,
+            shepherd: a.shepherd(),
+            mailboxes: a.mailboxes(),
+            claude_dir: self.claude_dir.as_deref(),
+            lfs: self.lfs,
+            paths: self.paths,
+            guard: &crate::sandbox::Guard::new(self.paths.clone(), None),
+            own_pane: None,
+        };
+        let mut out = vec![];
+        let ledger = authority.ledger_mut();
+        let (retired, freed) =
+            crate::feed::retire_finished(&reaping, ledger, record, outcome, &mut out);
+        let code = match retired {
+            Ok(()) => 0,
+            Err(e) => {
+                out.push(format!("error: {e:#}"));
+                1
+            }
+        };
+        out.extend(freed);
+        kept.0.push(out.join("; "));
+        code
+    }
+
+    /// `member`'s record when it is of `herd` and runs on this machine; else
+    /// `None`, with the refusal kept.
+    fn hosted_here(
+        &self,
+        herd: &str,
+        member: &str,
+        kept: &mut Kept,
+    ) -> Result<Option<AgentRecord>> {
+        let entries = self.authority.ledger().entries()?;
+        let Some(record) = entries
+            .get(member)
+            .filter(|record| record.herd.as_deref() == Some(herd))
+        else {
+            kept.0
+                .push(format!("refused: {member} isn't a member of herd {herd}"));
+            return Ok(None);
+        };
+        let here = self.authority.ledger().host();
+        if let Some(elsewhere) = record.hosted_elsewhere(here) {
+            let here = here.unwrap_or("this machine");
+            kept.0
+                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
+            return Ok(None);
+        }
+        Ok(Some(record.clone()))
+    }
+
+    fn tell(
+        &self,
+        herd: &str,
+        member: &str,
+        text: String,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<i32> {
+        let Some(record) = self.hosted_here(herd, member, kept)? else {
+            return Ok(REFUSED);
+        };
+        let here = self.authority.ledger().host();
+        if let Some(elsewhere) = record.hosted_elsewhere(here) {
+            let here = here.unwrap_or("this machine");
+            kept.0
+                .push(format!("refused: {member} runs on {elsewhere}, not {here}"));
+            return Ok(REFUSED);
+        }
+        let people = self.people()?;
+        if record.attended.is_some() && !actor.may_steer(&record, &people) {
+            let starter = starter_name(&record, self.paths.config_dir());
+            kept.0.push(format!(
+                "refused: {member} is attended by {starter}; only {starter} or an owner may tell it"
+            ));
+            return Ok(REFUSED);
+        }
+        let op = broker::Op::Tell {
+            name: member.into(),
+            text,
+        };
+        self.op(&op, Some(actor.requester.clone()), None, kept)
+    }
+
+    fn people(&self) -> Result<Vec<Person>> {
+        let trust = Trust::at(self.paths.config_dir().join("authority"));
+        Ok(trust
+            .people()?
+            .into_iter()
+            .map(|view| view.person)
+            .collect())
+    }
+
+    /// Who sent `body`: the `actor` `serve` stamped on it from the token. A
+    /// request with none was written on the host, as its own person, an
+    /// owner. One through a remote authority names a person this host can't
+    /// read: it runs in the role its authority stamped, an operator's when
+    /// that isn't one this host knows, and under the host's name but no
+    /// person of the host's, so only that role decides what it may steer.
+    fn actor(&self, body: &Value) -> Result<Actor> {
+        let id = body["actor"]["person"].as_str();
+        let device = body["actor"]["device"].as_str().map(str::to_string);
+        if body["actor"].is_null() {
+            return Ok(Actor {
+                requester: Requester::host(self.paths.config_dir()),
+                role: Role::Owner,
+                device,
+            });
+        }
+        let Some(id) = id.filter(|_| self.people == People::Local) else {
+            let role = serde_json::from_value(body["actor"]["role"].clone());
+            return Ok(Actor {
+                requester: Requester {
+                    person: None,
+                    ..Requester::host(self.paths.config_dir())
+                },
+                role: role.unwrap_or(Role::Operator),
+                device,
+            });
+        };
+        let people = self.people()?;
+        let person = people
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow!("no person has ID {id}, which sent the request"))?;
+        Ok(Actor {
+            requester: Requester::of(person),
+            role: person.role,
+            device,
+        })
+    }
+
+    fn pause(&self, herd: &str, reason: Option<&str>, kept: &mut Kept) -> Result<i32> {
+        let paused = self.authority.paused();
+        let herds = pause::Herds::One(herd);
+        let done = pause::pause(self.paths, paused, herds, reason, SystemTime::now())?;
+        kept.0.extend(done.lines);
+        Ok(done.code)
+    }
+
+    fn resume(&self, herd: &str, kept: &mut Kept) -> Result<i32> {
+        let a = &self.authority;
+        let done = pause::resume(
+            self.paths,
+            a.paused(),
+            a.ledger(),
+            a.mailboxes(),
+            &a.watch_locks(),
+            a.handoffs(),
+            pause::Herds::One(herd),
+        )?;
+        kept.0.extend(done.lines);
+        Ok(done.code)
+    }
+
+    /// Grants `member`'s name to the device that sent the request, logging
+    /// its reservation, unless another holds it (D369 item 1).
+    fn reserve(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        member: &str,
+        card: &str,
+        actor: &Actor,
+        kept: &mut Kept,
+    ) -> Result<(i32, Option<Logged>)> {
+        let Some(device) = actor.device.as_deref() else {
+            kept.0
+                .push("refused: a reserve request must come from a device".into());
+            return Ok((REFUSED, None));
+        };
+        if let Err(e) = crate::spawn::validate_name(member) {
+            kept.0.push(format!("refused: {e:#}"));
+            return Ok((REFUSED, None));
+        }
+        let now = SystemTime::now();
+        if let Some(holder) = self.holder(log, herd, member, Some(device), now)? {
+            kept.0.push(reserved_by(member, &holder));
+            return Ok((REFUSED, None));
+        }
+        kept.0.push(format!("reserved {member} for {device}"));
+        let at = humantime::format_rfc3339_seconds(now).to_string();
+        let body = json!({"kind": "reservation", "member": member, "card": card, "host": device, "at": at});
+        Ok((
+            0,
+            Some(Logged {
+                name: "reservation",
+                body,
+            }),
+        ))
+    }
+
+    /// The host holding `member`'s name at `now`: its unretired record's,
+    /// else a live reservation's other than `device`'s.
+    fn holder(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        member: &str,
+        device: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Option<String>> {
+        let ledger = self.authority.ledger();
+        let entries = ledger.entries()?;
+        if let Some(record) = entries.get(member).filter(|r| !r.retired) {
+            let host = record.host.as_deref().or(ledger.host());
+            return Ok(Some(host.unwrap_or("the herd's host").into()));
+        }
+        let state = match log.snapshot(herd) {
+            Ok(snapshot) => snapshot.state,
+            Err(LogError::UnknownHerd(_)) => Value::Null,
+            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
+        };
+        let reserved = crate::herd_state::live_reservation(&state, member, now);
+        Ok(reserved
+            .filter(|host| Some(*host) != device)
+            .map(str::to_string))
+    }
+
+    fn op(
+        &self,
+        op: &broker::Op,
+        requester: Option<Requester>,
+        reserve: Option<&dyn crate::feed::Reserve>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
+        let mut authority = self.authority.clone();
+        let a = self.authority.clone();
+        let mut ctx = broker::Ctx {
+            herdr: self.herdr,
+            ledger: authority.ledger_mut(),
+            shepherd: a.shepherd(),
+            mailboxes: a.mailboxes(),
+            handoffs: a.handoffs(),
+            paused: a.paused(),
+            locks: a.locks(),
+            gates: a.gates(),
+            paths: self.paths,
+            procs: self.procs,
+            claude_dir: self.claude_dir.clone(),
+            caller: broker::Caller {
+                pane: None,
+                socket: None,
+                lineage: vec![],
+                workspace: None,
+                process: self.process,
+                lead: None,
+                requested: None,
+                requester,
+            },
+            live: self.live,
+            spawn_waiter: self.spawn_waiter,
+            prs: self.prs,
+            lfs: self.lfs,
+            elsewhere: None,
+            reserve,
+        };
+        broker::run(&mut ctx, None, op, kept)
+    }
+}
+
+/// The refusal of a reserve for `member`, whose name `host` holds.
+pub(crate) fn reserved_by(member: &str, host: &str) -> String {
+    format!("refused: {member} is reserved by {host}")
+}
+
+/// The host a [`reserved_by`] refusal for `member` names, if `message` is one.
+pub(crate) fn holder_named(member: &str, message: &str) -> Option<String> {
+    let host = message.strip_prefix(&format!("refused: {member} is reserved by "))?;
+    Some(host.to_string())
+}
+
+/// Reserves for a feed this runner runs, which no reserve request can
+/// interleave with, so it logs none: the member's record holds its name once
+/// it starts. This machine's own label's reservations hold too, as another of
+/// its feeds may be starting that name.
+struct Arbiter<'a> {
+    desk: &'a Desk<'a>,
+    log: &'a dyn HerdLog,
+}
+
+impl crate::feed::Reserve for Arbiter<'_> {
+    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<crate::feed::Reserved> {
+        let held = self
+            .desk
+            .holder(self.log, herd, member, None, SystemTime::now())?;
+        Ok(match held {
+            Some(host) => crate::feed::Reserved::HeldBy(host),
+            None => crate::feed::Reserved::Granted,
+        })
+    }
+}
+
+/// The person who sent a request, as the host's trust knows them now.
+struct Actor {
+    requester: Requester,
+    role: Role,
+    /// The device its authority stamped on the request, if any.
+    device: Option<String>,
+}
+
+impl Actor {
+    /// Whether this person may tell or retire `record`, an attended member:
+    /// they started it, or they are an owner (D278 item 4).
+    fn may_steer(&self, record: &AgentRecord, people: &[Person]) -> bool {
+        let started_by = match &record.started_by {
+            Some(started_by) => Some(started_by.person.as_str()),
+            None => owner(people).map(|p| p.id.as_str()),
+        };
+        self.role == Role::Owner
+            || (self.requester.person.is_some() && self.requester.person.as_deref() == started_by)
+    }
+}
+
+/// Whether `mark` names a member's mark file and nothing beside it.
+fn is_mark_name(mark: &str) -> bool {
+    let reserved = mark == "jsonl" || mark.ends_with(".lock") || mark.ends_with(".new");
+    !reserved
+        && !mark.starts_with('.')
+        && !mark.contains("..")
+        && !mark.is_empty()
+        && mark
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A member with no `started_by` is the host's owner person's.
+fn owner(people: &[Person]) -> Option<&Person> {
+    people
+        .iter()
+        .find(|p| p.role == Role::Owner && p.removed_at.is_none())
+}
+
+/// The name of the person who started `record`.
+fn starter_name(record: &AgentRecord, config_dir: &std::path::Path) -> String {
+    match &record.started_by {
+        Some(started_by) => started_by.name.clone(),
+        None => Requester::host(config_dir).name,
+    }
+}
+
+/// A request's output, one line per `out` or `err`, in the order made.
+#[derive(Default)]
+struct Kept(Vec<String>);
+
+impl broker::Sink for Kept {
+    fn out(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+
+    fn err(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::herd_log::{Follow, Followed, InProcessLog};
+    use crate::herdr::fake::FakeHerdr;
+    use crate::report::{Body, Kind};
+    use crate::subagent_view::screens::MAIN_VIEW;
+
+    const PANE: &str = "w9:p9";
+    const GRILL_PANE: &str = "w9:p8";
+
+    struct Host {
+        dir: tempfile::TempDir,
+        paths: Paths,
+        herdr: FakeHerdr,
+        log: Arc<InProcessLog>,
+    }
+
+    impl Host {
+        /// Herd `alpha` with live member `lh-1`, and herd `beta` with none.
+        fn new() -> Host {
+            let dir = tempfile::tempdir().unwrap();
+            let mut authority = EmbeddedAuthority::at(dir.path());
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            let definition = format!(
+                "repo = {:?}\n\
+                 [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+                 [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n",
+                repo.to_str().unwrap()
+            );
+            for herd in ["alpha", "beta"] {
+                authority.herds().create(herd, &definition, &[]).unwrap();
+            }
+            authority
+                .ledger_mut()
+                .record(member("lh-1", "alpha"))
+                .unwrap();
+            let herdr = FakeHerdr::new(&[("w9", "desk")])
+                .with_agent("lh-1")
+                .with_live_agent(Some("grill-1"), None, GRILL_PANE);
+            herdr.set_screen(PANE, MAIN_VIEW);
+            herdr.set_screen(GRILL_PANE, MAIN_VIEW);
+            Host {
+                paths: Paths::under(dir.path()),
+                dir,
+                herdr,
+                log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+            }
+        }
+
+        fn desk(&self) -> Desk<'_> {
+            Desk {
+                authority: EmbeddedAuthority::at(self.dir.path()),
+                paths: &self.paths,
+                herdr: &self.herdr,
+                procs: &crate::process::ProcFs,
+                process: me(),
+                claude_dir: None,
+                live: |session| session.to_string(),
+                spawn_waiter: |_, _| Ok(()),
+                prs: &NO_PRS,
+                lfs: &crate::lfs_lock::GitLfs,
+                people: People::Local,
+            }
+        }
+
+        fn send(&self, herd: &str, write_id: &str, body: Value) {
+            self.log.append(herd, write_id, body).unwrap();
+        }
+
+        fn pass(&self, requests: &mut Requests) {
+            let failed = requests.pass(&*self.log, &self.desk());
+            assert!(failed.is_empty(), "{failed:?}");
+        }
+
+        /// Each `request.done` in `herd`'s log, with the write ID the authority gave it.
+        fn dones(&self, herd: &str) -> Vec<(String, Value)> {
+            self.log
+                .read_after(herd, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.body["kind"] == "request.done")
+                .map(|e| (e.write_id, e.body))
+                .collect()
+        }
+
+        fn follows(&self) -> impl Fn(&str, u64) -> Box<dyn Follow> {
+            let log = self.log.clone();
+            move |herd, cursor| {
+                Box::new(Polling {
+                    log: log.clone(),
+                    herd: herd.into(),
+                    cursor,
+                })
+            }
+        }
+
+        fn state(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    const NO_PRS: crate::github::fake::FakePrs =
+        crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+
+    fn me() -> Process {
+        let pid = std::process::id();
+        let start = crate::process::ProcFs.start(pid).unwrap();
+        Process { pid, start }
+    }
+
+    fn member(name: &str, herd: &str) -> crate::ledger::AgentRecord {
+        serde_json::from_value(json!({
+            "name": name, "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "herd": herd,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_tell_sent_twice_with_one_write_id_prompts_once_and_is_done_once() {
+        let host = Host::new();
+        let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"});
+        host.send("alpha", "laptop-1", tell.clone());
+        host.send("alpha", "laptop-1", tell);
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        host.pass(&mut requests);
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "rebase".to_string())]
+        );
+        assert_eq!(
+            host.dones("alpha"),
+            [(
+                "authority:done-1".to_string(),
+                json!({
+                    "kind": "request.done", "request": 1, "verb": "tell",
+                    "code": 0, "message": "told lh-1; it's working",
+                })
+            )]
+        );
+    }
+
+    fn tell_to(host: &str, text: &str) -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text, "host": host})
+    }
+
+    #[test]
+    fn the_runner_answers_a_request_addressed_to_its_own_label_and_leaves_another_hosts_alone() {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        host.send("alpha", "phone-1", tell_to("laptop", "for the laptop"));
+        host.send("alpha", "phone-2", tell_to("desk", "for the desk"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        host.pass(&mut requests);
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "for the desk".to_string())]
+        );
+        assert_eq!(
+            host.dones("alpha"),
+            [(
+                "authority:done-2".to_string(),
+                json!({
+                    "kind": "request.done", "request": 2, "verb": "tell",
+                    "code": 0, "message": "told lh-1; it's working",
+                    "actor": {"device": "desk"},
+                })
+            )]
+        );
+    }
+
+    /// The one `request.done` of `herd`'s log, as `(code, message)`.
+    fn done_of(host: &Host, herd: &str) -> (i64, String) {
+        let dones = host.dones(herd);
+        assert_eq!(dones.len(), 1, "{dones:?}");
+        let body = &dones[0].1;
+        (
+            body["code"].as_i64().unwrap(),
+            body["message"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn a_pause_then_a_resume_pause_and_resume_the_requests_herd_alone() {
+        let host = Host::new();
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.send(
+            "alpha",
+            "laptop-1",
+            json!({"kind": "request", "verb": "pause", "reason": "lunch"}),
+        );
+        host.pass(&mut requests);
+        let paused = host
+            .desk()
+            .authority
+            .paused()
+            .read("alpha")
+            .pause()
+            .unwrap();
+        assert_eq!(paused.reason.as_deref(), Some("lunch"));
+        assert!(
+            host.desk()
+                .authority
+                .paused()
+                .read("beta")
+                .pause()
+                .is_none()
+        );
+        assert_eq!(host.dones("alpha")[0].1["code"], 0);
+
+        host.send(
+            "alpha",
+            "laptop-2",
+            json!({"kind": "request", "verb": "resume"}),
+        );
+        host.pass(&mut requests);
+        assert!(
+            host.desk()
+                .authority
+                .paused()
+                .read("alpha")
+                .pause()
+                .is_none()
+        );
+        let resumed = &host.dones("alpha")[1].1;
+        assert_eq!(
+            (&resumed["request"], &resumed["verb"], &resumed["code"]),
+            (&json!(3), &json!("resume"), &json!(0))
+        );
+    }
+
+    #[test]
+    fn a_verb_the_host_does_not_run_is_refused_and_runs_nothing() {
+        let host = Host::new();
+        host.send(
+            "alpha",
+            "laptop-1",
+            json!({"kind": "request", "verb": "revive", "member": "lh-1"}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        let (code, message) = done_of(&host, "alpha");
+        assert_eq!(code, 2);
+        assert!(message.starts_with("refused:"), "{message}");
+        assert_eq!(host.herdr.mutations(), 0);
+        assert!(!host.desk().authority.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn a_tell_to_a_member_of_another_herd_is_refused() {
+        let host = Host::new();
+        host.send(
+            "beta",
+            "laptop-1",
+            json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "hi"}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(
+            done_of(&host, "beta"),
+            (2, "refused: lh-1 isn't a member of herd beta".into())
+        );
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn a_feed_runs_the_herds_feed_on_the_host() {
+        let host = Host::new();
+        host.send(
+            "alpha",
+            "laptop-1",
+            json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        let (code, message) = done_of(&host, "alpha");
+        assert_eq!(
+            (code, message.as_str()),
+            (0, "alpha: 0 retired, 0 added, 0 skipped, 0 errors")
+        );
+    }
+
+    /// Owner `olive`, and operators `alice` (with a linked login) and `bob`.
+    fn with_people(host: &Host) {
+        let authority = host.state().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let people = json!({"people": [
+            {"id": "p-olive", "name": "olive", "role": "owner"},
+            {"id": "p-alice", "name": "alice", "role": "operator", "github": "alice-gh"},
+            {"id": "p-bob", "name": "bob", "role": "operator"},
+        ]});
+        std::fs::write(authority.join("devices.json"), people.to_string()).unwrap();
+    }
+
+    fn from(person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person, "device": "phone"});
+        request
+    }
+
+    #[test]
+    fn a_fed_member_is_started_by_the_person_whose_request_fed_it() {
+        let host = Host::new();
+        with_people(&host);
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\n\
+             prompt = \"review {{number}} for {{requested_by}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo 7\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap()
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", &definition, &[]).unwrap();
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        host.send("gamma", "phone-1", from("p-alice", feed));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let (code, message) = done_of(&host, "gamma");
+        assert_eq!(code, 0, "{message}");
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        let started_by = entries["pr-7"].started_by.clone().unwrap();
+        assert_eq!(
+            (started_by.person.as_str(), started_by.name.as_str()),
+            ("p-alice", "alice")
+        );
+        assert_eq!(
+            host.herdr.prompts().last().unwrap().1,
+            "review 7 for alice (@alice-gh)"
+        );
+    }
+
+    fn attended_by(host: &Host, person: &str, name: &str) {
+        let mut record = member("grill-1", "alpha");
+        record.pane_id = GRILL_PANE.into();
+        record.attended = Some(crate::ledger::Attended { return_pane: None });
+        record.started_by = Some(crate::ledger::StartedBy {
+            person: person.into(),
+            name: name.into(),
+        });
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority.ledger_mut().record(record).unwrap();
+    }
+
+    fn tell_grill() -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "grill-1", "text": "go on"})
+    }
+
+    #[test]
+    fn an_attended_member_is_told_only_by_its_starter_or_an_owner() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-alice", "alice");
+        let mut requests = Requests::new(Writer::Authority, None);
+        for (n, person) in ["p-bob", "p-alice", "p-olive"].into_iter().enumerate() {
+            host.send("alpha", &format!("phone-{n}"), from(person, tell_grill()));
+        }
+        host.pass(&mut requests);
+
+        let answers: Vec<(i64, String)> = host
+            .dones("alpha")
+            .into_iter()
+            .map(|(_, done)| {
+                (
+                    done["code"].as_i64().unwrap(),
+                    done["message"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            answers[0],
+            (
+                2,
+                "refused: grill-1 is attended by alice; only alice or an owner may tell it".into()
+            )
+        );
+        assert_eq!(answers[1].0, 0, "{answers:?}");
+        assert_eq!(answers[2].0, 0, "{answers:?}");
+        assert_eq!(host.herdr.prompts().len(), 2);
+    }
+
+    #[test]
+    fn an_attended_member_started_on_the_host_is_the_owners_to_tell() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        host.send("alpha", "phone-1", from("p-bob", tell_grill()));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(done_of(&host, "alpha").0, 2);
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn mark_read_changes_nothing_on_the_host() {
+        let host = Host::new();
+        host.send(
+            "alpha",
+            "laptop-1",
+            json!({"kind": "request", "verb": "mark_read"}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        let (code, message) = done_of(&host, "alpha");
+        assert_eq!(code, 0);
+        assert!(
+            message.contains("each device keeps its own read place"),
+            "{message}"
+        );
+        assert!(!host.state().join("reports/.cursor").exists());
+    }
+
+    #[test]
+    fn a_request_answered_before_a_restart_is_not_run_again() {
+        let host = Host::new();
+        let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"});
+        host.send("alpha", "laptop-1", tell);
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(host.herdr.prompts().len(), 1);
+        assert_eq!(host.dones("alpha").len(), 1);
+    }
+
+    /// Follows an in-process log by asking it again every few milliseconds.
+    struct Polling {
+        log: Arc<InProcessLog>,
+        herd: String,
+        cursor: u64,
+    }
+
+    impl Follow for Polling {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            match self
+                .log
+                .read_after(&self.herd, self.cursor)?
+                .into_iter()
+                .next()
+            {
+                Some(event) => {
+                    self.cursor = event.seq;
+                    Ok(Followed::Event(event))
+                }
+                None => Ok(Followed::CaughtUp(self.cursor)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_laptop_that_sends_a_tell_twice_gets_one_answer_and_the_member_one_prompt() {
+        let host = Host::new();
+        let tell = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let answers = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut requests = Requests::new(Writer::Authority, None);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    host.pass(&mut requests);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let follow = host.follows();
+            let wait = std::time::Duration::from_secs(10);
+            let answers: Vec<Done> = (0..2)
+                .map(|_| send(&*host.log, &follow, "alpha", "laptop-1", &tell, None, wait).unwrap())
+                .collect();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            answers
+        });
+        let told = Done {
+            code: 0,
+            message: "told lh-1; it's working".into(),
+            unreached: false,
+        };
+        assert_eq!(answers, [told.clone(), told]);
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn an_addressed_requests_answer_counts_only_from_the_host_it_names() {
+        let host = Host::new();
+        let tell = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let answer = |write_id: &str, actor: Value, message: &str| {
+            let done = json!({
+                "kind": "request.done", "request": 1, "verb": "tell",
+                "code": 0, "message": message, "actor": actor,
+            });
+            host.send("alpha", write_id, done);
+        };
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sent = || host.log.read_after("alpha", 0).is_ok_and(|e| !e.is_empty());
+                while !sent() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                answer("authority:done-1", Value::Null, "the desk's");
+                answer("phone-done-1", json!({"device": "phone"}), "the phone's");
+                answer("laptop-done-1", json!({"device": "laptop"}), "the laptop's");
+            });
+            let follow = host.follows();
+            let wait = std::time::Duration::from_secs(10);
+            let to = Some("laptop");
+            send(&*host.log, &follow, "alpha", "desk-1", &tell, to, wait).unwrap()
+        });
+        assert_eq!(done.message, "the laptop's");
+        let sent = &host.log.read_after("alpha", 0).unwrap()[0];
+        assert_eq!(sent.body["host"], "laptop");
+    }
+
+    #[test]
+    fn a_laptop_gives_up_waiting_when_the_host_never_answers() {
+        let host = Host::new();
+        let follow = host.follows();
+        let wait = std::time::Duration::from_millis(50);
+        let error = send(
+            &*host.log,
+            &follow,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("request 1"), "{error}");
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_sent_again_under_its_write_id_after_retry_after_ms() {
+        let too_fast = || LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 100,
+        };
+        let log = crate::test_fakes::RefusingLog::new([too_fast(), too_fast()]);
+        let wait = std::time::Duration::from_secs(10);
+
+        let done = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap();
+
+        assert_eq!(done.code, 0);
+        assert_eq!(log.tried_ids(), ["laptop-1", "laptop-1", "laptop-1"]);
+        let tries = log.tries.lock().unwrap();
+        for pair in tries.windows(2) {
+            let waited = pair[1].1 - pair[0].1;
+            assert!(
+                waited >= std::time::Duration::from_millis(100),
+                "{waited:?}"
+            );
+        }
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_request_still_rate_limited_after_four_retries_fails_naming_its_write_id() {
+        let too_fast = || LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 0,
+        };
+        let log = crate::test_fakes::RefusingLog::new(std::iter::repeat_with(too_fast).take(5));
+        let wait = std::time::Duration::from_secs(10);
+
+        let error = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "send the request to herd alpha: the authority refused write \"laptop-1\" \
+             with rate_limited; retry after 0 ms"
+        );
+        assert_eq!(log.tried_ids(), ["laptop-1"; 5]);
+        let tries = log.tries.lock().unwrap();
+        for pair in tries.windows(2) {
+            let waited = pair[1].1 - pair[0].1;
+            assert!(
+                waited >= std::time::Duration::from_millis(100),
+                "{waited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_rate_limited_for_longer_than_the_client_waits_fails_at_once_and_is_not_sent_early()
+    {
+        let log = crate::test_fakes::RefusingLog::new([LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 60_000,
+        }]);
+        let wait = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+
+        let error = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "send the request to herd alpha: the authority refused write \"laptop-1\" \
+             with rate_limited; retry after 60000 ms"
+        );
+        assert_eq!(log.tried_ids(), ["laptop-1"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_request_over_a_quota_fails_at_once_naming_its_write_id_and_is_not_sent_again() {
+        let log = crate::test_fakes::RefusingLog::new([LogError::QuotaExceeded {
+            write_id: "laptop-1".into(),
+            message: "20 herds per account".into(),
+        }]);
+        let wait = std::time::Duration::from_secs(10);
+
+        let error = send(
+            &log,
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "send the request to herd alpha: the authority refused write \"laptop-1\" \
+             with quota_exceeded: 20 herds per account"
+        );
+        assert_eq!(log.tried_ids(), ["laptop-1"]);
+    }
+
+    /// A remote authority as the host sees it: it stamps each `request` and
+    /// `request.done` with the writing device, and drops answers while `refusing`.
+    struct Remote {
+        log: Arc<InProcessLog>,
+        refusal: std::sync::Mutex<Option<String>>,
+    }
+
+    impl Remote {
+        fn over(host: &Host) -> Remote {
+            Remote {
+                log: host.log.clone(),
+                refusal: None.into(),
+            }
+        }
+
+        /// Refuses each answer with `refusal`, a transport failure's message, until given `None`.
+        fn refuse_answers(&self, refusal: Option<&str>) {
+            *self.refusal.lock().unwrap() = refusal.map(str::to_string);
+        }
+    }
+
+    impl HerdLog for Remote {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            mut body: Value,
+        ) -> Result<Appended, LogError> {
+            let device = match body["kind"].as_str() {
+                Some("request") => write_id.split('-').next().unwrap_or_default(),
+                Some("request.done") if self.refusal.lock().unwrap().is_some() => {
+                    let refusal = self.refusal.lock().unwrap().clone().unwrap();
+                    return Err(LogError::Transport(refusal));
+                }
+                Some("request.done") => "desktop",
+                _ => return self.log.append(herd, write_id, body),
+            };
+            body["actor"] = json!({"person": "p-owner", "device": device});
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn hosting(host: &Host) -> Requests {
+        Requests::new(
+            Writer::Device("desktop".into()),
+            Some(host.state().join("authority/host")),
+        )
+    }
+
+    fn remote_desk(host: &Host) -> Desk<'_> {
+        Desk {
+            people: People::Remote,
+            ..host.desk()
+        }
+    }
+
+    fn tell(text: &str) -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text})
+    }
+
+    #[test]
+    fn a_host_reading_no_people_tells_an_attended_member_only_for_a_stamped_owner() {
+        let host = Host::new();
+        attended_by(&host, "p-dana", "dana");
+        let from = |role: &str| {
+            let mut tell = tell_grill();
+            tell["actor"] = json!({"person": "p-alice", "device": "phone", "role": role});
+            tell
+        };
+        host.send("alpha", "phone-1", from("operator"));
+        host.send("alpha", "phone-2", from("owner"));
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let dones = host.dones("alpha");
+        assert_eq!(dones[0].1["code"], 2, "{dones:?}");
+        assert_eq!(dones[1].1["code"], 0, "{dones:?}");
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_stamp_without_an_owners_role_tells_no_attended_member_the_hosts_own_owner_started() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        let stamped = |actor: Value| {
+            let mut tell = tell_grill();
+            tell["actor"] = actor;
+            tell
+        };
+        let operator = json!({"person": "p-remote", "device": "phone", "role": "operator"});
+        let no_role = json!({"person": "p-remote", "device": "phone"});
+        let unknown_role = json!({"person": "p-remote", "device": "phone", "role": "viewer"});
+        for (n, actor) in [operator, no_role, unknown_role].into_iter().enumerate() {
+            host.send("alpha", &format!("phone-{n}"), stamped(actor));
+        }
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let codes: Vec<i64> = host
+            .dones("alpha")
+            .iter()
+            .map(|(_, d)| d["code"].as_i64().unwrap())
+            .collect();
+        assert_eq!(codes, [2, 2, 2]);
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn a_stamped_operator_tells_no_attended_member_without_a_starter() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-olive", "olive");
+        let mut ledger = EmbeddedAuthority::at(host.state());
+        ledger
+            .ledger_mut()
+            .update("grill-1", &mut |r| {
+                r.started_by = None;
+                Ok(())
+            })
+            .unwrap();
+        let mut tell = tell_grill();
+        tell["actor"] = json!({"person": "p-remote", "device": "phone", "role": "operator"});
+        host.send("alpha", "phone-1", tell);
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        assert_eq!(done_of(&host, "alpha").0, 2);
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn a_joined_host_runs_only_a_tell_of_the_requests_addressed_to_it() {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let mut pause =
+            json!({"kind": "request", "verb": "pause", "reason": null, "host": "laptop"});
+        host.send("alpha", "phone-1", pause.clone());
+        pause.as_object_mut().unwrap().remove("host");
+        host.send("alpha", "phone-2", pause);
+        host.send("alpha", "phone-3", tell_to("laptop", "rebase"));
+        let mut requests = Requests::addressed(Writer::Device("laptop".into()), None);
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let dones: Vec<(u64, i64)> = host
+            .dones("alpha")
+            .iter()
+            .map(|(_, d)| (d["request"].as_u64().unwrap(), d["code"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(dones, [(1, 2), (3, 0)]);
+        assert!(
+            host.desk()
+                .authority
+                .paused()
+                .read("alpha")
+                .pause()
+                .is_none()
+        );
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    /// A request addressed to `laptop`, from an owner's device in `role`.
+    fn to_laptop_as(role: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": "p-olive", "device": "phone", "role": role});
+        request["host"] = json!("laptop");
+        request
+    }
+
+    fn joined_as_laptop(host: &Host) -> Requests {
+        std::fs::write(host.state().join("config.toml"), "host = \"laptop\"\n").unwrap();
+        Requests::addressed(Writer::Device("laptop".into()), None)
+    }
+
+    fn codes(host: &Host, herd: &str) -> Vec<(i64, String)> {
+        let dones = host.dones(herd);
+        let code = |d: &Value| d["code"].as_i64().unwrap();
+        let message = |d: &Value| d["message"].as_str().unwrap().to_string();
+        dones.iter().map(|(_, d)| (code(d), message(d))).collect()
+    }
+
+    #[test]
+    fn a_joined_host_adds_restarts_retires_and_releases_its_own_member_when_addressed() {
+        let host = Host::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n",
+            repo.path().to_str().unwrap()
+        );
+        host.desk()
+            .authority
+            .herds()
+            .create("gamma", &definition, &[])
+            .unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let mut pass = |id: &str, request: Value| {
+            host.send("gamma", id, to_laptop_as("owner", request));
+            let failed = requests.pass(&*host.log, &remote_desk(&host));
+            assert!(failed.is_empty(), "{failed:?}");
+        };
+        let entry = || {
+            host.desk()
+                .authority
+                .ledger()
+                .entries()
+                .unwrap()
+                .remove("pr-7")
+        };
+
+        pass(
+            "phone-1",
+            json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": 5}),
+        );
+        assert!(
+            entry().is_some_and(|r| !r.retired),
+            "{:?}",
+            codes(&host, "gamma")
+        );
+        // The stamp names no person this host can read, so the member records no starter.
+        assert_eq!(entry().unwrap().started_by, None);
+        pass(
+            "phone-restart",
+            json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": true}),
+        );
+        pass(
+            "phone-2",
+            json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": true}),
+        );
+        assert!(
+            entry().is_some_and(|r| r.retired),
+            "{:?}",
+            codes(&host, "gamma")
+        );
+        pass(
+            "phone-3",
+            json!({"kind": "request", "verb": "release", "member": "pr-7"}),
+        );
+
+        let released = entry().and_then(|r| r.outcome);
+        assert_eq!(released, Some(crate::ledger::Outcome::Released));
+        let answers = codes(&host, "gamma");
+        let answered: Vec<i64> = answers.iter().map(|(c, _)| *c).collect();
+        assert_eq!(answered, [0, 1, 0, 0], "{answers:?}");
+        // The restart ran here, as `loopherd restart` would, as far as the handoff it needs.
+        assert!(
+            answers[1].1.starts_with("pr-7 has no handoff"),
+            "{answers:?}"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_notes_and_reaps_its_own_member_for_an_owner_alone() {
+        let host = Host::new();
+        let mut desktops = member("lh-2", "alpha");
+        desktops.host = Some("desktop".into());
+        host.desk().authority.ledger_mut().record(desktops).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let note = |member: &str| json!({"kind": "request", "verb": "note", "member": member, "text": "after_merge ok"});
+        let reap = |member: &str| json!({"kind": "request", "verb": "reap", "member": member, "outcome": "merged"});
+        for (n, (role, request)) in [
+            ("operator", note("lh-1")),
+            ("operator", reap("lh-1")),
+            ("owner", note("lh-2")),
+            ("owner", reap("lh-2")),
+            ("owner", note("lh-1")),
+            ("owner", reap("lh-1")),
+            ("owner", reap("lh-1")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("alpha", &format!("desk-{n}"), to_laptop_as(role, request));
+        }
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answered = codes(&host, "alpha");
+        assert_eq!(
+            answered[..5],
+            [
+                (2, "refused: only an owner may note".into()),
+                (2, "refused: only an owner may reap".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (0, String::new()),
+            ]
+        );
+        let (code, reaped) = &answered[5];
+        assert!(
+            *code == 0 && reaped.starts_with("retired lh-1; "),
+            "{answered:?}"
+        );
+        let (code, again) = &answered[6];
+        assert!(
+            *code == 0 && again.starts_with("lh-1 is already retired"),
+            "{answered:?}"
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert_eq!(entries["lh-1"].outcome, Some(Outcome::Merged));
+        assert!(!entries["lh-2"].retired);
+        let (mailbox, _) = host.desk().authority.mailboxes().history("lh-1").unwrap();
+        let notes: Vec<&Body> = mailbox.iter().map(|e| &e.body).collect();
+        assert_eq!(
+            notes,
+            [&Body::Note {
+                text: "after_merge ok".into()
+            }]
+        );
+        assert!(
+            host.desk()
+                .authority
+                .mailboxes()
+                .history("lh-2")
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_member_verb_from_an_operator_or_for_a_member_hosted_elsewhere_is_refused() {
+        let host = Host::new();
+        let mut desktops = member("lh-2", "alpha");
+        desktops.host = Some("desktop".into());
+        host.desk().authority.ledger_mut().record(desktops).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let retire = |member: &str| json!({"kind": "request", "verb": "retire", "member": member, "force": true});
+        host.send("alpha", "phone-1", to_laptop_as("operator", retire("lh-1")));
+        host.send("alpha", "phone-2", to_laptop_as("owner", retire("lh-2")));
+        host.send(
+            "alpha",
+            "phone-3",
+            to_laptop_as(
+                "operator",
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"]}),
+            ),
+        );
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        assert_eq!(
+            codes(&host, "alpha"),
+            [
+                (2, "refused: only an owner may retire".into()),
+                (2, "refused: lh-2 runs on desktop, not laptop".into()),
+                (2, "refused: only an owner may add".into()),
+            ]
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert!(!entries["lh-1"].retired && !entries["lh-2"].retired);
+        assert!(!entries.contains_key("pr-7"));
+        assert_eq!(host.herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn serve_runs_a_member_verb_for_its_own_member_from_an_owner_alone() {
+        let host = Host::new();
+        with_people(&host);
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        let mut laptops = member("lh-2", "alpha");
+        laptops.host = Some("laptop".into());
+        host.desk().authority.ledger_mut().record(laptops).unwrap();
+        let verb = |verb: &str, member: &str| json!({"kind": "request", "verb": verb, "member": member, "force": true});
+        for (n, (herd, person, request)) in [
+            ("alpha", "p-bob", verb("retire", "lh-1")),
+            ("alpha", "p-olive", verb("retire", "lh-2")),
+            ("alpha", "p-olive", verb("release", "lh-9")),
+            ("beta", "p-olive", verb("restart", "lh-1")),
+            ("alpha", "p-olive", verb("retire", "lh-1")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send(herd, &format!("phone-{n}"), from(person, request));
+        }
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answered: Vec<(i64, String)> = ["alpha", "beta"]
+            .iter()
+            .flat_map(|herd| codes(&host, herd))
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                (2, "refused: only an owner may retire".into()),
+                (2, "refused: lh-2 runs on laptop, not desk".into()),
+                (2, "refused: lh-9 isn't a member of herd alpha".into()),
+                (0, "retired lh-1".into()),
+                (2, "refused: lh-1 isn't a member of herd beta".into()),
+            ]
+        );
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert!(entries["lh-1"].retired && !entries["lh-2"].retired);
+    }
+
+    #[test]
+    fn a_member_verb_stamped_with_no_role_or_one_this_host_doesnt_know_is_refused() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let mut lh_1 = member("lh-1", "alpha");
+        lh_1.host = Some("laptop".into());
+        host.desk().authority.ledger_mut().record(lh_1).unwrap();
+        let retire = |actor: Value| {
+            json!({"kind": "request", "verb": "retire", "member": "lh-1", "force": true,
+                   "host": "laptop", "actor": actor})
+        };
+        host.send(
+            "alpha",
+            "phone-1",
+            retire(json!({"person": "p-olive", "device": "phone"})),
+        );
+        host.send(
+            "alpha",
+            "phone-2",
+            retire(json!({"person": "p-olive", "device": "phone", "role": "viewer"})),
+        );
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let refused = (2, "refused: only an owner may retire".to_string());
+        assert_eq!(codes(&host, "alpha"), [refused.clone(), refused]);
+        assert!(!host.desk().authority.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn an_add_or_feed_asking_for_a_ready_timeout_past_the_cap_is_refused_and_the_next_runs() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let forever = u64::MAX;
+        host.send(
+            "alpha",
+            "phone-1",
+            to_laptop_as(
+                "owner",
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": forever}),
+            ),
+        );
+        host.send("alpha", "phone-2", tell_to("laptop", "rebase"));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+        let feed = json!({"kind": "request", "verb": "feed", "ready_timeout": forever});
+        host.send("beta", "phone-3", feed);
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let cap = broker::MAX_READY_TIMEOUT_SECS;
+        let over = |verb: &str| {
+            format!(
+                "refused: a \"{verb}\" request's ready_timeout of {forever}s is over the {cap}s a request may ask for"
+            )
+        };
+        assert_eq!(codes(&host, "alpha")[0], (2, over("add")));
+        assert_eq!(codes(&host, "alpha")[1].0, 0);
+        assert_eq!(codes(&host, "beta"), [(2, over("feed"))]);
+    }
+
+    #[test]
+    fn a_host_on_a_remote_authority_answers_under_its_own_write_id_once_across_a_restart() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("rebase")).unwrap();
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+
+        assert_eq!(host.herdr.prompts().len(), 1);
+        assert_eq!(
+            host.dones("alpha"),
+            [(
+                "desktop-done-1".to_string(),
+                json!({
+                    "kind": "request.done", "request": 1, "verb": "tell",
+                    "code": 0, "message": "told lh-1; it's working",
+                    "actor": {"person": "p-owner", "device": "desktop"},
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn a_restart_sends_an_answer_that_never_landed_and_runs_what_waited_behind_it_once() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("first")).unwrap();
+        remote.append("alpha", "laptop-2", tell("second")).unwrap();
+        remote.refuse_answers(Some("connection reset"));
+        assert_eq!(hosting(&host).pass(&remote, &remote_desk(&host)).len(), 1);
+
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+
+        let prompts: Vec<String> = host.herdr.prompts().into_iter().map(|(_, p)| p).collect();
+        assert_eq!(prompts, ["first", "second"]);
+        let answered: Vec<(String, Value)> = host
+            .dones("alpha")
+            .into_iter()
+            .map(|(id, body)| (id, body["request"].clone()))
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                ("desktop-done-1".to_string(), json!(1)),
+                ("desktop-done-2".to_string(), json!(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_refused_for_good_is_dropped_and_the_requests_behind_it_still_run() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        remote.append("alpha", "laptop-1", tell("first")).unwrap();
+        remote.append("alpha", "laptop-2", tell("second")).unwrap();
+        remote.refuse_answers(Some("forbidden: an operator may not answer a request"));
+        let failed = hosting(&host).pass(&remote, &remote_desk(&host));
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(failed[0].contains("forbidden"), "{failed:?}");
+
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(host.herdr.prompts().len(), 2);
+        assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn a_stop_asked_for_mid_run_finishes_that_request_and_a_restart_runs_only_the_next() {
+        let host = Host::new();
+        let runs = host.state().join("runs");
+        let definition = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"p\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo run >> '{}'; sleep 1\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap(),
+            runs.to_str().unwrap().replace('\\', "/"),
+        );
+        EmbeddedAuthority::at(host.state())
+            .herds()
+            .create("gamma", &definition, &[])
+            .unwrap();
+        let remote = Remote::over(&host);
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        remote.append("gamma", "laptop-1", feed.clone()).unwrap();
+        remote.append("gamma", "laptop-2", feed).unwrap();
+        let ran = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let stopping = hosting(&host).stopping(stop.clone());
+            let runner = scope.spawn(|| {
+                let mut stopping = stopping;
+                stopping.pass(&remote, &remote_desk(&host))
+            });
+            let given_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ran() == 0 {
+                assert!(std::time::Instant::now() < given_up, "the feed never ran");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(runner.join().unwrap(), Vec::<String>::new());
+        });
+        let answered = |host: &Host| -> Vec<Value> {
+            host.dones("gamma")
+                .into_iter()
+                .map(|(_, d)| d["request"].clone())
+                .collect()
+        };
+        assert_eq!((ran(), answered(&host)), (1, vec![json!(1)]));
+
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!((ran(), answered(&host)), (2, vec![json!(1), json!(2)]));
+    }
+
+    fn answered_by(device: &str, request: u64) -> Value {
+        json!({
+            "kind": "request.done", "request": request, "verb": "tell", "code": 0, "message": "not run",
+            "actor": {"person": "p-owner", "device": device},
+        })
+    }
+
+    #[test]
+    fn another_owner_devices_answer_cancels_nothing_on_a_served_herd() {
+        let host = Host::new();
+        host.send("alpha", "laptop-1", tell("rebase"));
+        host.send("alpha", "laptop-done-1", answered_by("laptop", 1));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn only_the_publishers_answer_counts_on_a_hosted_herd() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        let published = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        remote
+            .append("alpha", "desktop-adopt-1", published)
+            .unwrap();
+        remote.append("alpha", "laptop-1", tell("rebase")).unwrap();
+        host.send("alpha", "phone-done-2", answered_by("phone", 2));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(host.herdr.prompts().len(), 1);
+
+        let follow = host.follows();
+        let wait = std::time::Duration::from_secs(10);
+        let request = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let done = send(&remote, &follow, "alpha", "laptop-1", &request, None, wait).unwrap();
+        assert_eq!(done.message, "told lh-1; it's working");
+    }
+
+    #[test]
+    fn an_answer_a_device_wrote_that_its_authority_did_not_stamp_answers_nothing() {
+        let host = Host::new();
+        host.send("alpha", "laptop-1", tell("rebase"));
+        host.send(
+            "alpha",
+            "laptop-2",
+            json!({"kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": "forged"}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn requests_to_a_herd_another_writer_adopted_are_left_to_it() {
+        let host = Host::new();
+        let adopted = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        host.send("gamma", "desktop-adopt-1", adopted);
+        host.send(
+            "gamma",
+            "laptop-1",
+            json!({"kind": "request", "verb": "resume"}),
+        );
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(host.dones("gamma"), []);
+    }
+
+    #[test]
+    fn a_laptop_joined_to_the_remote_a_desktop_publishes_to_sees_its_herds_and_tells_its_member() {
+        use super::super::mirror::Mirror;
+        use crate::authority::Authority;
+        use crate::serve::{Certificate, RemoteLog};
+
+        let host = Host::new();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let authority = remote_dir.path().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let devices = json!({"devices": [
+            {"name": "desktop", "token_sha256": crate::serve::token_sha256("tok-desktop")},
+            {"name": "laptop", "token_sha256": crate::serve::token_sha256("tok-laptop")},
+        ]});
+        std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
+        let running = crate::serve::start(crate::serve::Config {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            dir: authority,
+            log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+            head_timeout: crate::serve::HEAD_TIMEOUT,
+        })
+        .unwrap();
+        let device = |token: &str| {
+            let pin = Certificate::Pinned(running.fingerprint());
+            RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
+        };
+        let desktop = device("tok-desktop");
+        let laptop = device("tok-laptop");
+
+        let stores = EmbeddedAuthority::at(host.state());
+        let desktop_writer = Writer::Device("desktop".into());
+        let mirror = Mirror::new(&stores, &desktop, host.state(), desktop_writer);
+        assert!(mirror.pass(None).failed.is_empty());
+
+        let laptop_state = tempfile::tempdir().unwrap();
+        let mut joined = crate::joined::JoinedAuthority::new(
+            Arc::new(laptop.clone()),
+            laptop_state.path(),
+            &[7; 32],
+        );
+        joined.sync().unwrap();
+        assert_eq!(joined.herds().names().unwrap(), ["alpha", "beta"]);
+        assert!(joined.ledger().entries().unwrap().contains_key("lh-1"));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut requests = hosting(&host);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let failed = requests.pass(&desktop, &remote_desk(&host));
+                    assert!(failed.is_empty(), "{failed:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            let follow =
+                |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+            let tell = Request::Tell {
+                member: "lh-1".into(),
+                text: "rebase".into(),
+            };
+            let wait = std::time::Duration::from_secs(20);
+            let done = joined.send(&follow, "alpha", "laptop-1", &tell, None, wait);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            done
+        });
+
+        assert_eq!(
+            done.unwrap(),
+            Done {
+                code: 0,
+                message: "told lh-1; it's working".into(),
+                unreached: false,
+            }
+        );
+        assert_eq!(
+            host.herdr.prompts(),
+            [("lh-1".to_string(), "rebase".to_string())]
+        );
+    }
+
+    /// The host serves as `desktop`, with `with_people`'s people.
+    fn serving_as_desktop(host: &Host) {
+        with_people(host);
+        std::fs::write(host.state().join("config.toml"), "host = \"desktop\"\n").unwrap();
+    }
+
+    fn on(device: &str, person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person, "device": device});
+        request
+    }
+
+    fn laptop(request: Value) -> Value {
+        on("laptop", "p-olive", request)
+    }
+
+    fn laptops(name: &str) -> AgentRecord {
+        AgentRecord {
+            host: Some("laptop".into()),
+            ..member(name, "alpha")
+        }
+    }
+
+    fn running_on_laptop(host: &Host, name: &str) {
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority.ledger_mut().record(laptops(name)).unwrap();
+    }
+
+    fn reported(text: &str) -> Value {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let entry = Entry::new(at, Body::report(Kind::Done, text));
+        serde_json::to_value(entry).unwrap()
+    }
+
+    fn host_verb(verb: &str, member: &str, fields: Value) -> Value {
+        let mut body = json!({"kind": "request", "verb": verb, "member": member});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    }
+
+    /// Each `request.done` of `herd`'s log, as `(code, message)`.
+    fn answers(host: &Host, herd: &str) -> Vec<(i64, String)> {
+        host.dones(herd)
+            .into_iter()
+            .map(|(_, done)| {
+                (
+                    done["code"].as_i64().unwrap(),
+                    done["message"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    fn publish(host: &Host) {
+        let stores = EmbeddedAuthority::at(host.state());
+        let mirror =
+            super::super::mirror::Mirror::new(&stores, &*host.log, host.state(), Writer::Authority);
+        let pass = mirror.pass(None);
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+    }
+
+    fn kinds_for(host: &Host, member: &str) -> Vec<String> {
+        host.log
+            .read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.body["member"] == member && e.body["kind"] != "request")
+            .map(|e| e.body["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_laptops_member_set_keeps_the_after_merge_the_desktop_recorded() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lt-1", &mut |r| {
+                r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                Ok(())
+            })
+            .unwrap();
+        let retired = AgentRecord {
+            retired: true,
+            ..laptops("lt-1")
+        };
+        let record = json!({"record": serde_json::to_value(&retired).unwrap()});
+        host.send(
+            "alpha",
+            "laptop-1",
+            laptop(host_verb("member_set", "lt-1", record)),
+        );
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(answers(&host, "alpha"), [(0, String::new())]);
+        let stored = &authority.ledger().entries().unwrap()["lt-1"];
+        assert!(stored.retired);
+        assert_eq!(stored.after_merge, Some(crate::ledger::AfterMerge::Noted));
+    }
+
+    #[test]
+    fn a_laptops_member_set_for_a_new_run_under_the_name_drops_the_old_runs_after_merge() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lt-1", &mut |r| {
+                r.retired = true;
+                r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                Ok(())
+            })
+            .unwrap();
+        let readded = AgentRecord {
+            created: "2026-12-18T00:00:00Z".into(),
+            ..laptops("lt-1")
+        };
+        let record = json!({"record": serde_json::to_value(&readded).unwrap()});
+        host.send(
+            "alpha",
+            "laptop-1",
+            laptop(host_verb("member_set", "lt-1", record)),
+        );
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(answers(&host, "alpha"), [(0, String::new())]);
+        assert_eq!(authority.ledger().entries().unwrap()["lt-1"], readded);
+    }
+
+    #[test]
+    fn a_laptops_member_set_mailbox_append_and_mark_set_reach_the_desktops_files_once() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let record = laptops("lt-1");
+        let requests = [
+            host_verb(
+                "member_set",
+                "lt-1",
+                json!({"record": serde_json::to_value(&record).unwrap()}),
+            ),
+            host_verb(
+                "mailbox_append",
+                "lt-1",
+                json!({"index": 0, "entry": reported("shipped")}),
+            ),
+            host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"})),
+        ];
+        for (n, request) in requests.iter().chain(&requests).enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request.clone()));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        publish(&host);
+
+        let answered = answers(&host, "alpha");
+        assert_eq!(answered.len(), 6, "{answered:?}");
+        assert!(answered.iter().all(|(code, _)| *code == 0), "{answered:?}");
+        let authority = EmbeddedAuthority::at(host.state());
+        assert_eq!(authority.ledger().entries().unwrap()["lt-1"], record);
+        let (entries, _) = authority.mailboxes().history("lt-1").unwrap();
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            json!([reported("shipped")])
+        );
+        let marks = authority.mailboxes().marks();
+        assert_eq!(marks.read("lt-1", "pr").unwrap().as_deref(), Some("#12"));
+        assert_eq!(
+            kinds_for(&host, "lt-1"),
+            ["ledger.member_set", "mailbox.appended", "marks.set"]
+        );
+    }
+
+    #[test]
+    fn a_laptops_pane_state_and_handoff_are_logged_once_and_the_mirror_keeps_them() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let at = "2026-12-17T10:00:00Z";
+        let pane = host_verb("pane_state", "lt-1", json!({"state": "working"}));
+        let handoff = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
+        host.send("alpha", "laptop-1", laptop(pane));
+        host.send("alpha", "laptop-2", laptop(handoff));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        publish(&host);
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, String::new()), (0, String::new())]
+        );
+        let logged: Vec<(String, Value)> = host
+            .log
+            .read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.write_id.starts_with("authority:pane-")
+                    || e.write_id.starts_with("authority:handoff-")
+            })
+            .map(|e| (e.write_id, e.body))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (
+                    "authority:pane-1".to_string(),
+                    json!({"kind": "pane.state", "member": "lt-1", "state": "working", "actor": "host"})
+                ),
+                (
+                    "authority:handoff-2".to_string(),
+                    json!({"kind": "handoff.written", "member": "lt-1", "written_at": at, "actor": "host"})
+                ),
+            ]
+        );
+        let kinds = kinds_for(&host, "lt-1");
+        assert!(
+            !kinds.contains(&"handoff.set_aside".to_string()),
+            "{kinds:?}"
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["panes"]["lt-1"], "working");
+        assert_eq!(state["handoffs"]["lt-1"], json!({"written_at": at}));
+    }
+
+    #[test]
+    fn a_laptops_handoff_set_aside_leaves_the_fold_and_again_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let at = "2026-12-17T10:00:00Z";
+        let written = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
+        let set_aside = host_verb("handoff_set_aside", "lt-1", json!({}));
+        host.send("alpha", "laptop-1", laptop(written));
+        host.send("alpha", "laptop-2", laptop(set_aside.clone()));
+        host.send("alpha", "laptop-3", laptop(set_aside));
+
+        for _ in 0..3 {
+            host.pass(&mut Requests::new(Writer::Authority, None));
+        }
+        publish(&host);
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, String::new()), (0, String::new()), (0, String::new())]
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["handoffs"].get("lt-1"), None, "{state}");
+    }
+
+    #[test]
+    fn a_laptops_removals_apply_once_and_again_change_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let requests = [
+            host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"})),
+            host_verb("mark_removed", "lt-1", json!({"mark": "pr"})),
+            host_verb("mark_removed", "lt-1", json!({"mark": "pr"})),
+            host_verb("member_removed", "lt-1", json!({})),
+            host_verb("member_removed", "lt-1", json!({})),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answered = answers(&host, "alpha");
+        assert!(answered.iter().all(|(code, _)| *code == 0), "{answered:?}");
+        let authority = EmbeddedAuthority::at(host.state());
+        assert!(!authority.ledger().entries().unwrap().contains_key("lt-1"));
+        assert_eq!(
+            authority.mailboxes().marks().read("lt-1", "pr").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mailbox_append_past_a_gap_or_over_another_entry_fails_and_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let append = |index: u64, text: &str| {
+            host_verb(
+                "mailbox_append",
+                "lt-1",
+                json!({"index": index, "entry": reported(text)}),
+            )
+        };
+        let requests = [
+            append(0, "first"),
+            append(2, "past a gap"),
+            append(0, "other"),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), laptop(request));
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [0, 1, 1]);
+        let authority = EmbeddedAuthority::at(host.state());
+        let (entries, _) = authority.mailboxes().history("lt-1").unwrap();
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            json!([reported("first")])
+        );
+    }
+
+    #[test]
+    fn a_laptop_may_take_the_name_of_no_desktop_member_retired_or_live() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let mut authority = EmbeddedAuthority::at(host.state());
+        let retired = AgentRecord {
+            retired: true,
+            created: "2026-11-01T00:00:00Z".into(),
+            ..member("lh-1", "alpha")
+        };
+        authority.ledger_mut().record(retired).unwrap();
+        authority
+            .ledger_mut()
+            .record(member("lh-2", "alpha"))
+            .unwrap();
+        let set = |name: &str| {
+            let record = AgentRecord {
+                created: "2026-12-19T00:00:00Z".into(),
+                ..laptops(name)
+            };
+            let record = serde_json::to_value(record).unwrap();
+            laptop(host_verb("member_set", name, json!({"record": record})))
+        };
+        host.send("alpha", "laptop-1", set("lh-1"));
+        host.send("alpha", "laptop-2", set("lh-2"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [2, 2]);
+        let entries = authority.ledger().entries().unwrap();
+        assert_eq!(
+            (entries["lh-1"].host.as_deref(), entries["lh-1"].retired),
+            (None, true)
+        );
+        assert_eq!(entries["lh-2"].host, None);
+    }
+
+    #[test]
+    fn a_host_verb_from_the_wrong_device_person_or_record_is_refused_and_changes_nothing() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        running_on_laptop(&host, "lt-1");
+        let mark = host_verb("mark_set", "lt-1", json!({"mark": "pr", "text": "#12"}));
+        let set = |member: &str, record: AgentRecord| {
+            host_verb(
+                "member_set",
+                member,
+                json!({"record": serde_json::to_value(record).unwrap()}),
+            )
+        };
+        let desktops = member("lh-1", "alpha");
+        let refused = [
+            (
+                "a member another host runs",
+                laptop(host_verb(
+                    "mark_set",
+                    "lh-1",
+                    json!({"mark": "pr", "text": "#1"}),
+                )),
+            ),
+            ("another device", on("phone", "p-olive", mark.clone())),
+            ("no device", from_person_alone("p-olive", mark.clone())),
+            (
+                "the desktop's own label",
+                on("desktop", "p-olive", set("lh-1", desktops.clone())),
+            ),
+            (
+                "a member not in the ledger",
+                laptop(host_verb(
+                    "mark_set",
+                    "lt-9",
+                    json!({"mark": "pr", "text": "#1"}),
+                )),
+            ),
+            (
+                "an unsafe mark",
+                laptop(host_verb(
+                    "mark_set",
+                    "lt-1",
+                    json!({"mark": "../pr", "text": "#1"}),
+                )),
+            ),
+            (
+                "a record of another host",
+                laptop(set(
+                    "lt-1",
+                    AgentRecord {
+                        host: Some("phone".into()),
+                        ..laptops("lt-1")
+                    },
+                )),
+            ),
+            (
+                "a record moving hosts",
+                laptop(set(
+                    "lh-1",
+                    AgentRecord {
+                        host: Some("laptop".into()),
+                        ..desktops
+                    },
+                )),
+            ),
+            (
+                "a record of another name",
+                laptop(set("lt-2", laptops("lt-1"))),
+            ),
+            (
+                "a record of another herd",
+                laptop(set(
+                    "lt-1",
+                    AgentRecord {
+                        herd: Some("beta".into()),
+                        ..laptops("lt-1")
+                    },
+                )),
+            ),
+        ];
+        let before = EmbeddedAuthority::at(host.state())
+            .ledger()
+            .entries()
+            .unwrap();
+        for (n, (_, request)) in refused.iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), request.clone());
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        for ((why, _), (code, message)) in refused.iter().zip(answers(&host, "alpha")) {
+            assert_eq!(code, 2, "{why}: {message}");
+            assert!(message.starts_with("refused:"), "{why}: {message}");
+        }
+        let authority = EmbeddedAuthority::at(host.state());
+        assert_eq!(authority.ledger().entries().unwrap(), before);
+        assert_eq!(
+            authority.mailboxes().marks().kinds("lt-1").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            authority.mailboxes().marks().kinds("lh-1").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_operators_device_writes_its_own_members_stores_and_no_other_hosts() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        EmbeddedAuthority::at(host.state())
+            .ledger_mut()
+            .record(member("lh-1", "alpha"))
+            .unwrap();
+        let bobs = |request: Value| on("laptop", "p-bob", request);
+        let record = laptops("lt-1");
+        let elsewhere = AgentRecord {
+            host: Some("phone".into()),
+            ..laptops("lt-2")
+        };
+        let set = |record: &AgentRecord| {
+            host_verb(
+                "member_set",
+                &record.name,
+                json!({"record": serde_json::to_value(record).unwrap()}),
+            )
+        };
+        let requests = [
+            bobs(set(&record)),
+            bobs(host_verb(
+                "mark_set",
+                "lt-1",
+                json!({"mark": "pr", "text": "#12"}),
+            )),
+            bobs(host_verb(
+                "mark_set",
+                "lh-1",
+                json!({"mark": "pr", "text": "#1"}),
+            )),
+            bobs(set(&elsewhere)),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            host.send("alpha", &format!("laptop-{n}"), request);
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, String::new()),
+                (0, String::new()),
+                (2, "refused: lh-1 runs on desktop, not laptop".into()),
+                (2, "refused: lt-2's record runs on phone, not laptop".into()),
+            ]
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        let entries = authority.ledger().entries().unwrap();
+        assert_eq!(entries["lt-1"], record);
+        assert!(!entries.contains_key("lt-2"), "{entries:?}");
+        let marks = authority.mailboxes().marks();
+        assert_eq!(marks.read("lt-1", "pr").unwrap().as_deref(), Some("#12"));
+        assert_eq!(marks.kinds("lh-1").unwrap(), Vec::<String>::new());
+    }
+
+    fn from_person_alone(person: &str, mut request: Value) -> Value {
+        request["actor"] = json!({"person": person});
+        request
+    }
+
+    #[test]
+    fn each_request_body_holds_its_verb_and_arguments_alone() {
+        let bodies = [
+            Request::Tell {
+                member: "lh-1".into(),
+                text: "rebase".into(),
+            },
+            Request::Feed {
+                dry_run: false,
+                ready_timeout: 60,
+            },
+            Request::Pause {
+                reason: Some("lunch".into()),
+            },
+            Request::Resume,
+            Request::MarkRead,
+            Request::MemberRemoved {
+                member: "lt-1".into(),
+            },
+            Request::MarkRemoved {
+                member: "lt-1".into(),
+                mark: "pr".into(),
+            },
+            Request::HandoffWritten {
+                member: "lt-1".into(),
+                written_at: "2026-12-17T10:00:00Z".into(),
+            },
+            Request::PaneState {
+                member: "lt-1".into(),
+                state: "idle".into(),
+            },
+            Request::Add {
+                template: "pr".into(),
+                params: vec!["7".into()],
+                dry_run: false,
+                ready_timeout: 60,
+            },
+            Request::Retire {
+                member: "pr-7".into(),
+                close: true,
+                force: false,
+            },
+            Request::Release {
+                member: "pr-7".into(),
+                keep_branch: false,
+                drop_branch: true,
+            },
+            Request::Restart {
+                member: "pr-7".into(),
+                force: false,
+                resume_only: false,
+            },
+            Request::Restart {
+                member: "pr-7".into(),
+                force: false,
+                resume_only: true,
+            },
+            Request::Note {
+                member: "pr-7".into(),
+                text: "after_merge ok".into(),
+            },
+            Request::Reap {
+                member: "pr-7".into(),
+                outcome: Outcome::Merged,
+            },
+            Request::Reap {
+                member: "pr-7".into(),
+                outcome: Outcome::Closed,
+            },
+        ]
+        .map(|request| {
+            assert_eq!(Request::parse(&request.body()), Ok(request.clone()));
+            request.body()
+        });
+        assert_eq!(
+            bodies,
+            [
+                json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"}),
+                json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 60}),
+                json!({"kind": "request", "verb": "pause", "reason": "lunch"}),
+                json!({"kind": "request", "verb": "resume"}),
+                json!({"kind": "request", "verb": "mark_read"}),
+                json!({"kind": "request", "verb": "member_removed", "member": "lt-1"}),
+                json!({"kind": "request", "verb": "mark_removed", "member": "lt-1", "mark": "pr"}),
+                json!({"kind": "request", "verb": "handoff_written", "member": "lt-1", "written_at": "2026-12-17T10:00:00Z"}),
+                json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 60}),
+                json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
+                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true}),
+                json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reap_for_an_outcome_but_merged_or_closed_is_refused() {
+        for outcome in [json!("retired"), json!(null)] {
+            let body =
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": outcome});
+            assert_eq!(
+                Request::parse(&body),
+                Err(format!(
+                    "refused: a reap request's outcome is merged or closed, not {outcome}"
+                ))
+            );
+        }
+    }
+
+    fn reserve(member: &str, device: &str) -> Value {
+        json!({
+            "kind": "request", "verb": "reserve", "member": member, "card": "7",
+            "actor": {"person": "p-alice", "device": device, "role": "operator"},
+        })
+    }
+
+    /// Herd `alpha`'s host, labelled `desk`, with [`with_people`]'s people.
+    fn desk() -> Host {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"desk\"\n").unwrap();
+        with_people(&host);
+        host
+    }
+
+    #[test]
+    fn a_reserve_is_granted_to_its_sending_device_and_logged_as_its_reservation() {
+        let host = desk();
+        host.send("alpha", "laptop-1", reserve("pr-7", "laptop"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(0, "reserved pr-7 for laptop".into())]
+        );
+        let events = host.log.read_after("alpha", 0).unwrap();
+        let logged = events
+            .iter()
+            .find(|e| e.body["kind"] == "reservation")
+            .unwrap();
+        assert_eq!(logged.write_id, "authority:reservation-1");
+        let mut body = logged.body.clone();
+        let at = humantime::parse_rfc3339(body["at"].as_str().unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("at");
+        assert_eq!(
+            body,
+            json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop"})
+        );
+        assert!(SystemTime::now().duration_since(at).unwrap() < Duration::from_secs(60));
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            crate::herd_state::live_reservation(&state, "pr-7", SystemTime::now()),
+            Some("laptop")
+        );
+    }
+
+    #[test]
+    fn a_reserve_is_refused_naming_the_holder_of_an_unretired_record_or_of_another_devices_live_reservation()
+     {
+        let host = desk();
+        host.send("alpha", "laptop-1", reserve("pr-7", "laptop"));
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.send("alpha", "laptop-2", reserve("pr-7", "laptop"));
+        host.send("alpha", "phone-2", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, "reserved pr-7 for laptop".into()),
+                (2, "refused: pr-7 is reserved by laptop".into()),
+                (0, "reserved pr-7 for laptop".into()),
+                (2, "refused: lh-1 is reserved by desk".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lapsed_reservation_and_a_retired_record_hold_no_name() {
+        let host = desk();
+        let lapsed =
+            humantime::format_rfc3339_seconds(SystemTime::now() - Duration::from_secs(31 * 60));
+        let reservation = json!({
+            "kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop",
+            "at": lapsed.to_string(),
+        });
+        host.send("alpha", "authority:reservation-0", reservation);
+        let mut authority = EmbeddedAuthority::at(host.state());
+        let ledger = authority.ledger_mut();
+        ledger
+            .update("lh-1", &mut |r| {
+                r.retired = true;
+                Ok(())
+            })
+            .unwrap();
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.send("alpha", "phone-2", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, "reserved pr-7 for phone".into()),
+                (0, "reserved lh-1 for phone".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reserve_from_no_device_or_without_a_card_is_refused() {
+        let host = desk();
+        let mut unstamped = reserve("pr-7", "laptop");
+        unstamped.as_object_mut().unwrap().remove("actor");
+        let mut no_card = reserve("pr-7", "laptop");
+        no_card.as_object_mut().unwrap().remove("card");
+        host.send("alpha", "desk-1", unstamped);
+        host.send("alpha", "laptop-1", no_card);
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answers = answers(&host, "alpha");
+        assert_eq!(
+            answers.iter().map(|a| a.0).collect::<Vec<_>>(),
+            [2, 2],
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers[0].1,
+            "refused: a reserve request must come from a device"
+        );
+        assert!(answers[1].1.contains("needs card"), "{answers:?}");
+    }
+
+    #[test]
+    fn a_feed_this_runner_runs_skips_every_reserved_name_its_own_labels_included_and_logs_no_reservation()
+     {
+        let host = desk();
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"printf '7\\\\n8\\\\n'\"\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap()
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", &definition, &[]).unwrap();
+        host.send("gamma", "laptop-1", reserve("pr-7", "laptop"));
+        host.send("gamma", "desk-1", reserve("pr-8", "desk"));
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        host.send("gamma", "phone-1", from("p-alice", feed));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answers = answers(&host, "gamma");
+        assert_eq!(answers[2].0, 0, "{answers:?}");
+        let lines: Vec<&str> = answers[2].1.lines().collect();
+        assert_eq!(lines[0], "skipped pr-7: reserved by laptop");
+        assert_eq!(lines[1], "skipped pr-8: reserved by desk");
+        assert!(host.herdr.prompts().is_empty());
+        let events = host.log.read_after("gamma", 0).unwrap();
+        let reserved: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.body["kind"] == "reservation")
+            .map(|e| &e.body["member"])
+            .collect();
+        assert_eq!(reserved, [&json!("pr-7"), &json!("pr-8")]);
+    }
+}

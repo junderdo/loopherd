@@ -1,8 +1,10 @@
 // Tests gated to Unix leave some test helpers unused on Windows.
 #![cfg_attr(all(test, windows), allow(dead_code))]
 
+mod addressed;
 mod authority;
 mod awaiting;
+mod away;
 mod background;
 mod brief_lock;
 mod broker;
@@ -23,8 +25,11 @@ mod herd_state;
 mod herd_view;
 mod herdr;
 mod herdr_keys;
+mod host_loop;
 mod init;
+mod install_allows;
 mod install_hook;
+mod install_summary;
 mod joined;
 mod keeper;
 mod land;
@@ -50,6 +55,7 @@ mod read;
 mod references;
 mod release;
 mod report;
+mod requester;
 mod restart;
 mod retire;
 mod revive;
@@ -58,15 +64,18 @@ mod serve;
 mod session_hook;
 mod setup;
 mod shell;
+mod shepherd_claim;
 mod shepherd_pane;
 mod shepherd_restart;
 mod shepherd_resume;
 mod skill;
 mod spawn;
 mod stall;
+mod start;
 mod stats;
 mod status;
 mod stop_hook;
+mod stop_signal;
 mod subagent_hook;
 mod subagent_view;
 mod subagents;
@@ -93,6 +102,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -104,6 +114,8 @@ use crate::herd::{Paths, SwitchValues, herds};
 use crate::herd_view::Options;
 use crate::herdr::events::SocketSubscriber;
 use crate::herdr::{CliHerdr, Herdr, socket_from_env};
+use crate::host_loop::HostLoop;
+use crate::host_loop::requests::{Desk, People, Request, Writer};
 use crate::lead::LeadRequest;
 use crate::ledger::{Ledger, Process, Role};
 use crate::process::Procs;
@@ -156,6 +168,12 @@ enum Command {
     /// to confirm, then offers the herd's pending `herd upgrade` changes.
     /// Without a terminal, flags change their settings and nothing is upgraded.
     Init(InitArgs),
+    /// Walk a first run, one step per run: runs doctor's checks, printing each
+    /// failure with its fix and exiting 1, else offers the first step not done
+    /// for the repo around the current directory (init, Claude's trust, a fix
+    /// to its herd file, the shepherd, its lead, a ready task, feed). On a
+    /// terminal it asks before running a step; without one it only prints it.
+    Start,
     /// List herd files with a usage line per template; exits 1 if any is invalid.
     Herds {
         /// Check for the prompt hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
@@ -169,13 +187,19 @@ enum Command {
         #[command(subcommand)]
         action: HerdAction,
     },
+    /// A shepherd session's own steps.
+    Shepherd {
+        #[command(subcommand)]
+        action: ShepherdAction,
+    },
     /// Show config.toml's [lead_defaults], each lead's switches wherever its herd
     /// file's [lead] leaves one unset, as one `<switch> on|off` line each.
     /// Prints nothing when config.toml has no [lead_defaults].
     LeadDefaults {
         /// Write [lead_defaults] with these switches on and the rest off: a comma
         /// list such as `merge,install`, or `none`. Keeps config.toml's other
-        /// keys and comments.
+        /// keys and comments. Refuses, changing nothing, switches that would make
+        /// a valid herd invalid, naming each.
         #[arg(long, value_name = "SWITCHES")]
         set: Option<String>,
     },
@@ -185,12 +209,15 @@ enum Command {
     /// `shepherd.context_limit`, each a number of tokens (`250000`, `250k`,
     /// `1.5M`), the two limits also a percentage of the window (`65%`),
     /// `lead_defaults.review_rounds`, each lead's review-round limit,
+    /// `lead_defaults.regate_rounds`, how many times a land gates again on a
+    /// moved base (`0` skips the check),
     /// `shepherd.self_restart`, `herdr_plugin.revive_on_startup` or
-    /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`, the minutes the self-restart
-    /// waits for no prompt (1 to 25, default 5; a pause of over 30 seconds in
-    /// its checks, such as a sleep, restarts them, so a long window may run
-    /// past the 30-minute give-up), `view.theme`, `loopherd view`'s palette: `purple-orange`,
-    /// `phosphor` or `catppuccin`, or `view.layout`, how the view and the
+    /// `doctor.release_check` (`true` or `false`), `shepherd.self_restart_quiet`,
+    /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
+    /// pause of over 30 seconds in its checks, such as a sleep, restarts them,
+    /// so a long window may run past the 30-minute give-up), `view.theme`,
+    /// `loopherd view`'s palette: `purple-orange`, `phosphor` or
+    /// `catppuccin`, or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
         #[command(subcommand)]
@@ -249,7 +276,8 @@ enum Command {
     /// done, question or handoff report since its last start, unless --force.
     Retire {
         name: String,
-        /// Also close its tab, and remove its worktree and branch if clean and merged.
+        /// Also close its tab, and remove its clone if clean and merged or pushed
+        /// (a linked worktree and its branch: if clean and merged).
         /// Works on an already-retired entry, to finish or retry cleanup.
         #[arg(long)]
         close: bool,
@@ -319,12 +347,15 @@ enum Command {
     /// `retired` (`loopherd retire`, with or without `--close`), or `-` for a
     /// run retired before outcomes were recorded. A summary per herd counts
     /// each outcome and gives medians and maxima over `merged` runs only,
-    /// repeated per template within the herd; open members are listed apart,
-    /// and a lead overhead line gives the lead's tokens within `--since` and
+    /// repeated per template within the herd; open members are listed apart.
+    /// A run from an attended template is marked `(attended)` in its row and
+    /// its template's line, and left out of the herd's summary. A lead overhead line gives the lead's tokens within `--since` and
     /// `--until`; the lead gets no row. `gates`, `re-gates`, `gate time` and
     /// `lead wait` (the first unanswered `done` to the lead's next gate, PR
     /// review or merge)
-    /// come from the gate runs the lead's broker records. To judge a template or prompt change,
+    /// come from the gate runs the lead's broker records. A `fold = true`
+    /// template's member gets one row across its released lives: `lives`
+    /// counts them and `waited` sums the gaps between them; `-` otherwise. To judge a template or prompt change,
     /// run it over the window before and the window after. Read-only, and
     /// marks no report read.
     Stats {
@@ -436,6 +467,11 @@ enum Command {
         /// self_restart_quiet` minutes (default 5), and any prompt there cancels it.
         #[arg(long = "self", id = "own", conflicts_with_all = ["name", "force"])]
         own: bool,
+        /// Skip the /clear and send only the handoff prompt, setting the handoff
+        /// aside and recording the start, for a pane a timed-out restart left
+        /// showing a cleared session.
+        #[arg(long, conflicts_with = "own")]
+        resume_prompt_only: bool,
     },
     /// The detached waiter `restart --self` starts.
     #[command(hide = true)]
@@ -606,9 +642,16 @@ enum Command {
     /// Print one of loopherd's user docs, the references `install-hook` writes
     /// beside the skill. Without a topic, list the topics.
     Docs {
-        /// tour, setup, install, glossary, herd-file, runbook or authority.
+        /// getting-started, tour, setup, install, glossary, herd-file, runbook or authority.
         topic: Option<String>,
     },
+    /// Publish this machine's herds to the remote authority `[authority] url`
+    /// names in config.toml, and run the requests other devices write there,
+    /// once each; `authority join <url> --host` sets it up. On a machine
+    /// joined with `authority join <url>`, send its own members' writes and
+    /// pane states to the authority instead, and keep its herds' fold here.
+    /// Runs until stopped.
+    Host,
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
     Authority {
         #[command(subcommand)]
@@ -663,22 +706,38 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Allow the shepherd's routine loopherd commands in Claude's user settings: the
+    /// lead's list plus watch, broker-restart, lead and spawn, each as `Bash(loopherd
+    /// <cmd>)` and `Bash(loopherd <cmd> *)`. Records the rules it adds to each settings
+    /// file in `allows` in the state dir; one already there is yours and never recorded
+    /// or removed. A
+    /// re-run adds new rules and drops recorded ones no longer in the set, and leaves
+    /// out a recorded rule you deleted. Backs the settings file up before changing it.
+    InstallAllows(InstallAllowsArgs),
     /// Print the oldest herdr loopherd supports, for the installer's herdr offers.
     #[command(hide = true)]
     MinHerdr,
+    /// Print the installers' end-of-install summary: each choice and the
+    /// command that changes it.
+    #[command(hide = true)]
+    InstallSummary(InstallSummaryArgs),
     /// Block until a member needs the shepherd, print what happened, and exit:
     /// an unread report (marked read), a stop from the Stop hook that leaves a
     /// member paused, finished or failed, or one going blocked or gone in
     /// herdr. Polls every 2s, read-only toward herdr. Run from a lead's pane it
-    /// reads that lead's herd's workers; otherwise it is the shepherd's and
-    /// reads leads and unled herds. One watch per reader at a time, and only
+    /// reads that lead's herd's workers. Otherwise it is a shepherd's, named
+    /// as `shepherd claim` names it, and reads the leads and unled herds
+    /// whose herd file names that shepherd (the default `shepherd`: every
+    /// herd naming none), and the members in no herd it spawned. One watch
+    /// per reader at a time, and only
     /// with loopherd's Stop, StopFailure and SessionStart hooks installed. Run
     /// from no member's pane, it adds `shepherd handoff <n>k over <limit>k`
     /// once per session when its caller's Claude is past the shepherd's limit.
     /// It exits with `<herd> drained` (a lead's) or `all drained` (the
     /// shepherd's) once the herds it reads are paused with nothing in flight.
     Watch {
-        /// Only members of these herds; a led herd narrows the shepherd to its lead.
+        /// Only members of these herds, each one this shepherd's; a led herd
+        /// narrows the shepherd to its lead.
         herds: Vec<String>,
         /// Give up after this many seconds, exiting 2 with no output unless a
         /// shepherd handoff line is due.
@@ -699,26 +758,43 @@ enum AuthorityAction {
         #[arg(long = "listen", value_name = "ADDR")]
         listen: Vec<SocketAddr>,
     },
-    /// Print a one-time pairing code, good for 10 minutes, and the certificate
-    /// fingerprint a joining machine should see. A new code replaces the last;
+    /// Print a one-time pairing code, good for 10 minutes, and the `join
+    /// … --pin …` command a laptop runs, its pin this authority's certificate
+    /// fingerprint. A new code replaces the last;
     /// only its hash is kept, in authority/pairing.json, which a running
-    /// `serve` reads. The device it pairs belongs to the person named.
+    /// `serve` reads. The device it pairs belongs to the person named. Also
+    /// prints a QR of the phone page's link with the code, for a phone to scan.
     Pair {
         /// Whose device it is: a person, made an operator when no one has
         /// that name yet; defaults to the owner person.
         #[arg(long)]
         person: Option<String>,
+        /// Where a phone reaches `serve`, as https://<host>:<port>; defaults to
+        /// the first `[authority] listen` address that isn't loopback, a
+        /// 0.0.0.0 one named by this machine's LAN address.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
-    /// show its certificate's fingerprint, ask for the code `pair` printed
-    /// there, pin the certificate, keep the token in the config dir's
-    /// authority/client.json and set `authority = "<url>"` in config.toml.
+    /// check its certificate, ask for the code `pair` printed there, keep the
+    /// token in the config dir's authority/client.json and set
+    /// `authority = "<url>"` in config.toml. Without --pin the certificate
+    /// must chain to a root this machine trusts; a self-signed one is refused.
     /// Refuses while this machine has live embedded herds.
     Join {
         url: String,
+        /// Pin the authority's certificate to this SHA-256, 64 hex digits, as
+        /// the `join` command `loopherd authority pair` prints; the code is
+        /// asked for only once the certificate matches.
+        #[arg(long, value_name = "SHA256")]
+        pin: Option<String>,
         /// The name the authority lists this machine under; defaults to its hostname.
         #[arg(long)]
         device: Option<String>,
+        /// Host this machine's herds on the authority instead: keep them here,
+        /// set `[authority] url = "<url>"`, and publish them with `loopherd host`.
+        #[arg(long)]
+        host: bool,
     },
     /// List the paired devices, whose each is, and when each paired.
     Devices,
@@ -766,12 +842,35 @@ impl From<RoleArg> for serve::Role {
 }
 
 #[derive(Subcommand)]
+enum ShepherdAction {
+    /// Run at a shepherd session's start, in its herdr pane: resolve the
+    /// session's name (loopherd's record of this pane, the pane's herdr name
+    /// `shepherd` or `shepherd-<name>`, then the herds whose repo holds the
+    /// cwd), and name the pane that unless a live shepherd holds it. Prints
+    /// the name and its herds; herdr unread or refusing the rename warns and
+    /// exits 0. Exits 3 when the name can't be told, printing the choices; 4
+    /// when a live shepherd holds it, printing its pane and herds; 5 when
+    /// herdr gives the name to another agent meanwhile.
+    Claim {
+        /// Give these herds a new shepherd, `shepherd-<name>`, through `herd
+        /// set`, then claim it.
+        #[arg(long, num_args = 1.., value_name = "HERD")]
+        split: Vec<String>,
+        /// Claim this name, `shepherd`, `shepherd-<name>` or `<name>`, rather
+        /// than resolve one; with --split, the new shepherd's (default: the
+        /// one herd's).
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum HerdAction {
     /// Print the key's value as TOML; exits 1 if it isn't set.
     Get { herd: String, key: String },
     /// Set the key to a TOML value (`true`, `3`, `"x"`, `["a", "b"]`), creating
-    /// missing tables. Refuses, changing nothing, a file `loopherd herds` would
-    /// call invalid.
+    /// missing tables; `shepherd` takes its name unquoted. Refuses, changing
+    /// nothing, a file `loopherd herds` would call invalid.
     Set {
         herd: String,
         key: String,
@@ -808,11 +907,48 @@ enum HerdAction {
     },
 }
 
+/// A struct rather than inline fields: clap builds an inline variant's args in
+/// `Command`'s own augment_subcommands, whose debug frame outgrew Windows's
+/// default 1 MB main-thread stack (build.rs raises it to 8 MB).
+#[derive(Args)]
+struct InstallAllowsArgs {
+    /// Take out only the recorded rules still in the settings.
+    #[arg(long)]
+    remove: bool,
+    /// Refresh only an install whose record exists; otherwise change nothing.
+    #[arg(long, conflicts_with = "remove")]
+    update: bool,
+    /// Edit this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Print the commands the rules allow, for the installer's offer.
+    #[arg(long, hide = true, conflicts_with_all = ["remove", "update", "settings"])]
+    commands: bool,
+}
+
+#[derive(Args)]
+struct InstallSummaryArgs {
+    /// The installed loopherd.
+    #[arg(long)]
+    binary: PathBuf,
+    /// The release tag a release installer installed.
+    #[arg(long)]
+    release: Option<String>,
+    /// The file the extras' offers wrote their outcomes to.
+    #[arg(long)]
+    extras: Option<PathBuf>,
+    #[arg(long)]
+    settings: Option<PathBuf>,
+}
+
 #[derive(Args)]
 struct SetupArgs {
     /// Ask every group again, current values as defaults.
     #[arg(long, conflicts_with_all = ["lead_defaults", "context", "revive_on_startup"])]
     again: bool,
+    /// Ask nothing about the lead defaults: the installers' run.
+    #[arg(long, hide = true, conflicts_with_all = ["again", "lead_defaults"])]
+    skip_lead_defaults: bool,
     /// Turn these lead switches on and the rest off: a comma list such as
     /// `merge,install`, or `none`. Alone, ask about them again.
     #[arg(long, value_name = "SWITCHES", num_args = 0..=1)]
@@ -879,6 +1015,9 @@ struct SpawnArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed through to claude.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -950,6 +1089,9 @@ struct LeadArgs {
     /// Seconds to wait for the agent to become idle.
     #[arg(long, default_value_t = 60)]
     ready_timeout: u64,
+    /// The host label of the machine the lead runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after [lead].args, else the herd's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -970,6 +1112,9 @@ struct AddArgs {
     /// Leave focus where it is instead of moving to an attended member's pane.
     #[arg(long)]
     no_focus: bool,
+    /// The host label of the machine the member runs on; only this machine's.
+    #[arg(long, value_name = "LABEL")]
+    host: Option<String>,
     /// Passed to claude after the herd's and the template's args.
     #[arg(last = true)]
     claude_args: Vec<String>,
@@ -1000,11 +1145,12 @@ fn main() -> ExitCode {
         Cli::command()
             .error(
                 ErrorKind::MissingSubcommand,
-                "a subcommand or --skill is required",
+                "a subcommand or --skill is required; new here? run `loopherd start`",
             )
             .exit();
     };
-    if let Some(joined) = joined_url()
+    let joined = joined_url();
+    if let Some(joined) = &joined
         && let Some((name, result)) = run_joined(&command, &joined.url)
     {
         if let Some(problem) = &joined.unread_config
@@ -1014,7 +1160,18 @@ fn main() -> ExitCode {
         }
         return finish(name, result);
     }
-    let authority = EmbeddedAuthority::from_env().context("ledger");
+    let hosting = joined.zip(hosts_members(&command));
+    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote.
+    let queues = hosting.is_some() && !matches!(command, Command::Feed { .. });
+    let authority = match &hosting {
+        Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
+        None => EmbeddedAuthority::from_env(),
+    }
+    .context("ledger");
+    // Hooks stayed silent on a joined machine before it hosted members, and still do without a pairing.
+    if hosting.is_some() && authority.is_err() && is_hook(&command) {
+        return ExitCode::SUCCESS;
+    }
     if let Some((name, why)) = refused_to_leads(&command)
         && let Ok(authority) = &authority
         && !(matches!(command, Command::Update { .. }) && own_lead_installs(authority))
@@ -1031,9 +1188,16 @@ fn main() -> ExitCode {
         Command::Spawn(args) => ("spawn", state().and_then(|mut a| run_spawn(&mut a, args))),
         Command::Add(args) => ("add", state().and_then(|mut a| run_add(&mut a, args))),
         Command::Init(args) => ("init", run_init(args, state())),
+        Command::Start => ("start", run_start(state())),
         Command::MergeGuard { herd } => ("merge-guard", run_merge_guard(&herd, state())),
         Command::Herds { settings } => ("herds", state().and_then(|a| run_herds(&a, settings))),
         Command::Herd { action } => ("herd", run_herd(action, state())),
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, name },
+        } => (
+            "shepherd claim",
+            state().and_then(|a| run_shepherd_claim(&a, &split, name.as_deref())),
+        ),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
         Command::Config { action } => ("config", run_config(action)),
         Command::Setup(args) => ("setup", run_setup(args)),
@@ -1103,9 +1267,10 @@ fn main() -> ExitCode {
             name: Some(name),
             force,
             own: false,
+            resume_prompt_only,
         } => (
             "restart",
-            state().and_then(|mut a| run_restart(&mut a, &name, force)),
+            state().and_then(|mut a| run_restart(&mut a, &name, force, resume_prompt_only)),
         ),
         Command::Restart { .. } => (
             "restart",
@@ -1210,19 +1375,28 @@ fn main() -> ExitCode {
             run_install_hook(remove, settings, skills_dir),
         ),
         Command::Docs { topic } => ("docs", run_docs(topic)),
+        Command::Host => ("host", run_host()),
         Command::Authority { action } => {
-            let live_herds = || Ok(serve::live_herds(&state()?.ledger().entries()?));
-            ("authority", run_authority(action, live_herds))
+            let members = || state()?.ledger().entries();
+            ("authority", run_authority(action, members))
         }
         Command::Update { check, version } => ("update", run_update(check, version, state())),
         Command::InstallHerdrKeys { remove } => {
             ("install-herdr-keys", run_install_herdr_keys(remove))
         }
+        Command::InstallAllows(args) => ("install-allows", run_install_allows(args)),
         Command::MinHerdr => {
             println!("{}", doctor::MIN_HERDR);
             ("min-herdr", Ok(0))
         }
+        Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
+    if queues
+        && let Ok(authority) = &authority
+        && let Err(e) = queue_host_writes(authority)
+    {
+        eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
+    }
     finish(command, result)
 }
 
@@ -1263,10 +1437,19 @@ fn joined_url() -> Option<JoinedUrl> {
 }
 
 /// Runs `command` as a machine joined to `url` does (D277), or `None` for
-/// one that runs as it does anywhere: the read commands go to the
-/// authority, the herd's host commands refuse, and hooks stay silent, since
-/// no member runs here.
+/// one that runs as it does anywhere, or as its members' host does: the
+/// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    // This machine's shepherd restarts its own lead, whose pane only it can reach (D389).
+    if let Command::Restart {
+        name: Some(name),
+        own: false,
+        ..
+    } = command
+        && hosts_lead(url, name)
+    {
+        return None;
+    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -1300,6 +1483,52 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "watch",
             run_joined_watch(herds, timeout.map(Duration::from_secs)),
         ),
+        Command::Tell {
+            name,
+            text,
+            text_file,
+        } => (
+            "tell",
+            tell_text(text.clone(), text_file.clone()).and_then(|text| run_joined_tell(name, text)),
+        ),
+        // This machine's own lead feeds its own members here (D369).
+        Command::Feed { .. } if in_own_lead(url) => return None,
+        Command::Feed {
+            herd,
+            dry_run,
+            ready_timeout,
+        } => (
+            "feed",
+            run_joined_request(
+                Some(herd),
+                &Request::Feed {
+                    dry_run: *dry_run,
+                    ready_timeout: *ready_timeout,
+                },
+            ),
+        ),
+        Command::Pause { herds, reason } => (
+            "pause",
+            run_joined_request(
+                herds.herd.as_ref(),
+                &Request::Pause {
+                    reason: reason.clone(),
+                },
+            ),
+        ),
+        Command::Resume { herds } => (
+            "resume",
+            run_joined_request(herds.herd.as_ref(), &Request::Resume),
+        ),
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, .. },
+        } if !split.is_empty() => (
+            "shepherd claim",
+            Err(anyhow!(
+                "`shepherd claim --split` writes herd files, which stay on the herd's host; \
+                 this machine is joined to {url} (D277)"
+            )),
+        ),
         Command::Read { .. } => (
             "read",
             Err(anyhow!(
@@ -1307,27 +1536,53 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                  this machine is joined to {url} (D277)"
             )),
         ),
-        Command::StopHook => ("stop-hook", Ok(0)),
-        Command::HerdrEventHook => ("herdr-event-hook", Ok(0)),
-        Command::SessionHook => ("session-hook", Ok(0)),
-        Command::PromptHook => ("prompt-hook", Ok(0)),
-        Command::SubagentHook => ("subagent-hook", Ok(0)),
-        Command::PermissionHook => ("permission-hook", Ok(0)),
-        Command::ToolHook => ("tool-hook", Ok(0)),
-        Command::FileHook => ("file-hook", Ok(0)),
         _ => return None,
     })
+}
+
+/// Which members `command` reads when a member's host runs it for itself,
+/// on [`joined::hosting_from_env`] with its writes queued; `None` for the rest.
+fn hosts_members(command: &Command) -> Option<joined::Members> {
+    match command {
+        Command::Spawn(_) | Command::Add(_) | Command::Lead(_) => Some(joined::Members::Every),
+        // A lead's broker serves its add, retire and the rest, which check every host's names.
+        Command::Broker { .. } | Command::LandWait { .. } => Some(joined::Members::Every),
+        Command::Feed { .. } => Some(joined::Members::Own),
+        // Every host's, so a member hosted elsewhere is refused by name, not unknown.
+        Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
+            Some(joined::Members::Every)
+        }
+        Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
+        // Only a lead this machine hosts gets here; every other restart is the herd's host's.
+        Command::Restart { .. } => Some(joined::Members::Own),
+        _ if is_hook(command) => Some(joined::Members::Own),
+        _ => None,
+    }
+}
+
+fn is_hook(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::StopHook
+            | Command::HerdrEventHook
+            | Command::SessionHook
+            | Command::PromptHook
+            | Command::SubagentHook
+            | Command::PermissionHook
+            | Command::ToolHook
+            | Command::FileHook
+    )
+}
+
+/// Queues the writes this machine's own members made for the authority it joined.
+fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    host_loop::outbox::Outbox::in_state(authority.local_paths().state).queue(authority, &home, None)
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
 fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
-        Command::Spawn(_) => "spawn",
-        Command::Add(_) => "add",
-        Command::Retire { .. } => "retire",
-        Command::Release { .. } => "release",
-        Command::Revive { .. } => "revive",
-        Command::Lead(_) => "lead",
         Command::Restart { .. } => "restart",
         Command::View { .. } => "view",
         Command::Init(_) => "init",
@@ -1342,14 +1597,92 @@ fn host_only(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// Whether `name` is an unretired lead this machine hosts, joined to the authority at `url`.
+fn hosts_lead(url: &str, name: &str) -> bool {
+    let Ok(authority) = joined::hosting_from_env(url, joined::Members::Own) else {
+        return false;
+    };
+    let ledger = authority.ledger();
+    let record = ledger.entries().ok().and_then(|mut e| e.remove(name));
+    record.is_some_and(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(ledger.host()).is_none())
+}
+
+/// Whether this runs in the lead this machine hosts, joined to the authority at `url`.
+fn in_own_lead(url: &str) -> bool {
+    joined::hosting_from_env(url, joined::Members::Own).is_ok_and(|a| own_lead(&a).is_some())
+}
+
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
+    let (mut authority, pairing) = joined_unsynced()?;
+    authority.sync()?;
+    Ok((authority, pairing))
+}
+
+/// This machine's view of the authority it joined, as last synced.
+fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let mut authority = joined::JoinedAuthority::from_env(log, &pairing.pin)?;
-    authority.sync()?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
     Ok((authority, pairing))
+}
+
+/// How long a joined machine waits for the host to answer a request.
+const REQUEST_WAIT: Duration = Duration::from_secs(600);
+
+fn run_joined_tell(name: &str, text: String) -> Result<i32> {
+    let (authority, pairing) = joined_authority()?;
+    let record = authority.ledger().entries()?.remove(name);
+    let (herd, host) = record
+        .and_then(|record| Some((record.herd?, record.host)))
+        .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
+    let tell = Request::Tell {
+        member: name.into(),
+        text,
+    };
+    send_requests(&authority, &pairing, &[herd], &tell, host.as_deref())
+}
+
+/// Sends `request` to `herd`, or to every herd on the authority when `None`.
+fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
+    let (authority, pairing) = joined_authority()?;
+    let herds = match herd {
+        Some(herd) if !authority.states().contains_key(herd) => {
+            bail!("{} has no herd {herd}", pairing.url)
+        }
+        Some(herd) => vec![herd.clone()],
+        None => authority.herds().names()?,
+    };
+    send_requests(&authority, &pairing, &herds, request, None)
+}
+
+/// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
+fn send_requests(
+    authority: &joined::JoinedAuthority,
+    pairing: &serve::Joined,
+    herds: &[String],
+    request: &Request,
+    to: Option<&str>,
+) -> Result<i32> {
+    let mut ids = host_loop::requests::WriteIds::new(&pairing.device);
+    let remote = pairing.log.clone();
+    let follow = move |herd: &str, cursor: u64| {
+        Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    };
+    let mut worst = 0;
+    for herd in herds {
+        let id = ids.next_id();
+        let done = authority.send(&follow, herd, &id, request, to, REQUEST_WAIT)?;
+        for line in done.message.lines() {
+            match done.code {
+                0 => println!("{line}"),
+                _ => eprintln!("{line}"),
+            }
+        }
+        worst = worst.max(done.code);
+    }
+    Ok(worst)
 }
 
 fn run_joined_herds(url: &str) -> Result<i32> {
@@ -1358,6 +1691,8 @@ fn run_joined_herds(url: &str) -> Result<i32> {
     if names.is_empty() {
         println!("no herds on {url}");
     }
+    // The synced copy `add` reads, so the account shown is the one it fills.
+    let here = joined::hosting_from_env(url, joined::Members::Own).and_then(|a| Paths::of(&a));
     for herd in names {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
@@ -1367,20 +1702,29 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         for line in herd::describe_served(&herd, &text, &paused) {
             println!("{line}");
         }
+        if let Ok(here) = &here {
+            let lines = [
+                herd::gh_account_line(here, &herd),
+                herd::host_max_line(here, &herd),
+            ];
+            for line in lines.into_iter().flatten() {
+                println!("{line}");
+            }
+        }
     }
     Ok(0)
 }
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     use std::io::IsTerminal;
-    let (authority, _) = joined_authority()?;
+    let (mut authority, _) = joined_unsynced()?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
             color: std::io::stdout().is_terminal(),
         },
     };
-    let out = joined::status(&authority, options, format)?;
+    let out = joined::status(&mut authority, options, format)?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
         eprintln!("loopherd status: {line}");
@@ -1398,12 +1742,71 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
             );
         }
     }
+    let label = serve::host_label(herd::config_dir_from_env().as_deref());
+    let hosts = joined::Hosts {
+        here: label.as_deref(),
+        herd_host: joined::url_host(&pairing.url),
+    };
+    // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
+    let shepherds = !in_own_lead(&pairing.url);
+    let hosting = shepherds
+        .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
+        .transpose()
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
+            )
+        })
+        .ok()
+        .flatten();
+    // Only the watch holding a herd's lock asks of its leads, so two watches never both ask.
+    let mut held = vec![];
+    let mut held_herds = vec![];
+    if let Some(hosting) = &hosting {
+        let locks = hosting.watch_locks();
+        let watched: Vec<&String> = match herds.is_empty() {
+            true => authority.states().keys().collect(),
+            false => herds.iter().collect(),
+        };
+        for herd in watched {
+            match locks.hold_herd(herd) {
+                Ok(Some(lock)) => {
+                    held.push(lock);
+                    held_herds.push(herd.clone());
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!(
+                    "loopherd watch: warning: {herd}'s leads here go unchecked for restarts: {e:#}"
+                ),
+            }
+        }
+    }
+    let mut own = (hosting.as_ref())
+        .filter(|_| !held_herds.is_empty())
+        .map(|hosting| {
+            watch::OwnRestarts::new(
+                hosting.mailboxes(),
+                hosting.ledger(),
+                hosting.paused(),
+                &held_herds,
+            )
+        });
+    let checks_own = own.is_some();
+    let mut poll = || match own.as_mut() {
+        Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),
+        None => Ok(None),
+    };
     let remote = pairing.log;
     let follows: std::sync::Arc<joined::Follows> =
         std::sync::Arc::new(move |herd: &str, cursor: u64| {
             Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
         });
-    let Some(wake) = joined::watch(&mut authority, follows, herds, timeout)? else {
+    let restarts: Option<&mut joined::OwnRestarts> = match checks_own {
+        true => Some(&mut poll),
+        false => None,
+    };
+    let woke = joined::watch(&mut authority, follows, herds, timeout, &hosts, restarts)?;
+    let Some(wake) = woke else {
         return Ok(2);
     };
     let mut out = std::io::stdout().lock();
@@ -1437,6 +1840,8 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
+        Command::Shepherd { .. } => ("shepherd claim", "naming a shepherd is the shepherd's"),
+        Command::Start => ("start", "a first run's setup is the human's"),
         Command::LeadDefaults { set: Some(_) } => ("lead-defaults", CONFIG),
         Command::Config {
             action: ConfigAction::Set { .. } | ConfigAction::Unset { .. },
@@ -1602,8 +2007,9 @@ fn paths_of(authority: &Result<EmbeddedAuthority>) -> Result<Paths> {
     }
 }
 
+/// For a command that holds no authority.
 fn config_path() -> Result<PathBuf> {
-    Ok(Paths::from_env()?.config_dir().join("config.toml"))
+    Ok(herd::config_file(&Paths::from_env()?))
 }
 
 fn run_config(action: ConfigAction) -> Result<i32> {
@@ -1628,6 +2034,31 @@ fn run_config(action: ConfigAction) -> Result<i32> {
     Ok(0)
 }
 
+fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
+    let hooks_file = match &args.settings {
+        Some(settings) => settings.clone(),
+        None => install_hook::default_settings()?,
+    };
+    // A missing file means no offers ran, as from an installer without bash.
+    let extras = match &args.extras {
+        Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
+        None => String::new(),
+    };
+    let install = install_summary::Install {
+        binary: &args.binary,
+        settings: args.settings.as_deref(),
+        hooks_file: &hooks_file,
+        hooks: install_hook::installed(&hooks_file)?,
+        release: args.release.as_deref(),
+        extras: &extras,
+        allows: install_allows::present(&hooks_file),
+    };
+    install_summary::lines(&install, &config_path()?)
+        .iter()
+        .for_each(|line| println!("{line}"));
+    Ok(0)
+}
+
 fn run_setup(args: SetupArgs) -> Result<i32> {
     let config = config_path()?;
     let mut terminal =
@@ -1636,6 +2067,7 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
         setup::Request {
             config: &config,
             again: args.again,
+            skip_lead_defaults: args.skip_lead_defaults,
             lead_defaults: args.lead_defaults,
             context: args.context,
             revive_on_startup: args.revive_on_startup,
@@ -1664,8 +2096,11 @@ fn run_merge_guard(herd: &str, authority: Result<EmbeddedAuthority>) -> Result<i
 }
 
 fn run_lead_defaults(set: Option<String>) -> Result<i32> {
-    let config = config_path()?;
+    let paths = Paths::from_env()?;
+    let config = herd::config_file(&paths);
     if let Some(list) = set {
+        let defaults = config::lead_defaults_after_set(&config, &list)?;
+        herd::refuse_breaking_lead_defaults(&paths, &defaults)?;
         config::set_lead_defaults(&config, &list)?;
     }
     if let Some(defaults) = config::lead_defaults(&config)?.filter(SwitchValues::sets_a_switch) {
@@ -1741,7 +2176,12 @@ fn run_revive(
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if !dry_run && !matches!(caller, Ok(None)) {
         bail!(refusal);
     }
@@ -1810,19 +2250,23 @@ fn run_revive(
     }
     // After the members, so none waits on a typed view's pane reaching its prompt.
     if let Some(socket) = req.startup.as_deref().filter(|_| !dry_run) {
-        reopen_views(authority.local_paths().state, socket);
+        reopen_views(
+            authority.local_paths().state,
+            &herd::config_file(&paths),
+            socket,
+        );
     }
     Ok(revived?.1)
 }
 
 /// Reopens the views a restart of the herdr at `socket` killed; a live
 /// handoff leaves them running.
-fn reopen_views(state: &Path, socket: &Path) {
+fn reopen_views(state: &Path, config: &Path, socket: &Path) {
     let mut warnings = vec![];
     let Some(server) = platform::parent_id() else {
         return;
     };
-    let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
+    let layout = config::view_layout(config).0;
     let prompt = Duration::from_secs(10);
     let lines = view_pane::restore::reopen(&CliHerdr, state, socket, layout, prompt, &mut || {
         revive::live_handoff(&CliHerdr, &process::ProcFs, server, &mut warnings)
@@ -1878,6 +2322,8 @@ fn run_status(
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
+    let elsewhere = elsewhere();
+    let elsewhere = elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere);
     let out = status::status(
         &CliHerdr,
         ledger,
@@ -1887,6 +2333,7 @@ fn run_status(
         format,
         Some(&subagents),
         &authority.watch_locks(),
+        &away::read(elsewhere, ledger, None),
     )?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
@@ -1939,10 +2386,10 @@ fn run_stats(
 
 fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32> {
     let subscriber = SocketSubscriber::new(CliHerdr.socket());
-    let (herds, state, config) = (
-        Paths::of(&authority)?,
+    let herds = Paths::of(&authority)?;
+    let (state, config) = (
         authority.local_paths().state.to_path_buf(),
-        config_path()?,
+        herd::config_file(&herds),
     );
     let view_pane = match own_pane() {
         // The split pane gets the herdr server's environment, so pin the
@@ -1962,9 +2409,21 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         herds,
         local_mailboxes: report::local::dir(&state),
         config,
+        // A popup with no readable cwd still opens, its `s` taking the default.
+        cwd: match &view_pane {
+            Some(view) => view.cwd.clone(),
+            None => workspace_cwd().unwrap_or_default(),
+        },
         view_pane,
     };
-    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let forget = || {
+        if let Some(view) = recorded
+            && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
+        {
+            eprintln!("loopherd view: warning: {e:#}");
+        }
+    };
+    let run = || {
         tui::run(
             CliHerdr,
             subscriber,
@@ -1979,12 +2438,16 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
                 .ok()
                 .filter(|n| !n.is_empty()),
         )
-    }));
-    if let Some(view) = recorded
-        && !view_record_outlives(&exit)
-        && let Err(e) = view_pane::restore::forget(&state, &view.socket, &view.pane)
-    {
-        eprintln!("loopherd view: warning: {e:#}");
+    };
+    run_recorded(run, forget)
+}
+
+/// Runs a view, forgetting its record unless herdr stopping ended it. A panic
+/// forgets it too before unwinding on.
+fn run_recorded(run: impl FnOnce() -> Result<i32>, forget: impl FnOnce()) -> Result<i32> {
+    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    if !view_record_outlives(&exit) {
+        forget();
     }
     exit.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
@@ -2043,18 +2506,21 @@ fn workspace_cwd() -> Result<PathBuf> {
     }
 }
 
-fn run_view_beside_shepherd(authority: &dyn Authority) -> Result<i32> {
+fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
     let current = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|p| !p.is_empty());
     // A malformed layout's warning is the opened view's to show.
-    let layout = config_path().map_or(Default::default(), |c| config::view_layout(&c).0);
+    let layout = Paths::of(authority).map_or(Default::default(), |paths| {
+        config::view_layout(&herd::config_file(&paths)).0
+    });
     match view_pane::open(
         &CliHerdr,
         &process::ProcFs,
         authority.shepherd(),
         current.as_deref(),
         layout,
+        &[],
     )? {
         view_pane::Opened::BesideShepherd { pane, how } => {
             println!("{} beside the shepherd's pane {pane}", view_outcome(&how))
@@ -2106,6 +2572,7 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
                 &ledger.entries()?,
                 mailboxes,
                 &CliHerdr,
+                ledger.host(),
                 width,
             )
         })();
@@ -2189,19 +2656,23 @@ fn run_prompt(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Res
     )
 }
 
+fn tell_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<String> {
+    match (text, text_file) {
+        (Some(text), _) => Ok(text),
+        (None, Some(path)) => {
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+        }
+        (None, None) => unreachable!("clap requires text or --text-file"),
+    }
+}
+
 fn run_tell(
     authority: Result<EmbeddedAuthority>,
     name: &str,
     text: Option<String>,
     text_file: Option<PathBuf>,
 ) -> Result<i32> {
-    let text = match (text, text_file) {
-        (Some(text), _) => text,
-        (None, Some(path)) => {
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
-        }
-        (None, None) => unreachable!("clap requires text or --text-file"),
-    };
+    let text = tell_text(text, text_file)?;
     let mut authority = authority?;
     run_routed(
         &mut authority,
@@ -2219,6 +2690,11 @@ fn run_op(
     op: &broker::Op,
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
+    let reserver = match op {
+        broker::Op::Feed { .. } => reserver()?,
+        _ => None,
+    };
+    let elsewhere = elsewhere();
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -2243,11 +2719,14 @@ fn run_op(
                 .filter(|v| !v.is_empty()),
             process: own_process()?,
             lead: None,
+            requester: None,
         },
         live: live_session,
         spawn_waiter,
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
+        elsewhere: elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere),
+        reserve: reserver.as_ref().map(|r| r as &dyn feed::Reserve),
     };
     broker::run(&mut ctx, client, op, &mut Printed)
 }
@@ -2287,7 +2766,7 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     let paths = Paths::of(authority).ok()?;
     let ledger = authority.ledger();
     let id = own_pane();
-    let shepherd = || shepherd_here(authority.shepherd(), id.as_deref()).is_some();
+    let shepherd = || own_shepherd(authority, id.as_deref()).is_some();
     let lineage = own_lineage();
     let socket = socket_from_env();
     let pane = id.as_deref().map(|id| tool_hook::Pane {
@@ -2305,12 +2784,18 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     )
 }
 
-fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
+fn run_restart(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+) -> Result<i32> {
     run_routed(
         authority,
         &broker::Op::Restart {
             name: name.into(),
             force,
+            resume_only,
         },
     )
 }
@@ -2319,47 +2804,36 @@ const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 const LAND_FD: &str = "LOOPHERD_LAND_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
-    let caller =
-        sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &Paths::of(authority)?,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if matches!(caller, Ok(None))
-        && let Some(place) = shepherd_here(authority.shepherd(), own_pane().as_deref())
+        && let Some((shepherd, place)) = own_shepherd(authority, own_pane().as_deref())
     {
-        match arm_shepherd(authority, &place)? {
-            shepherd_restart::Arm::Armed(armed) => {
-                spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), armed.waiter)?;
-                println!("{}", armed.message);
-            }
-            shepherd_restart::Arm::AlreadyArmed(message) => println!("{message}"),
-        }
+        println!("{}", arm_shepherd(&shepherd, &place)?);
         return Ok(0);
     }
     run_routed(authority, &broker::Op::RestartSelf)
 }
 
-fn arm_shepherd(
-    authority: &EmbeddedAuthority,
-    place: &shepherd_resume::Place,
-) -> Result<shepherd_restart::Arm> {
+fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -> Result<String> {
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    let arm = shepherd_restart::arm(
-        authority.local_paths().state,
-        authority.shepherd(),
-        place,
-        &switches,
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
+    shepherd_restart::arm(
+        &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-    )?;
-    if let shepherd_restart::Arm::Armed(_) = arm {
-        label_shepherd(authority, place, &armed_label(&switches));
-    }
-    Ok(arm)
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
+    )
 }
 
-/// Arms the shepherd's self-restart on its first stop after its handoff, and
-/// labels its pane with the outcome. Starts the waiter when it arms.
+/// Arms the shepherd's self-restart on its first stop after its handoff.
 fn arm_shepherd_at_stop(
     authority: &EmbeddedAuthority,
     place: &shepherd_resume::Place,
@@ -2367,55 +2841,29 @@ fn arm_shepherd_at_stop(
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
     let mailboxes = authority.mailboxes();
-    let mut notify = |text: &str| notify_self_restart(text, &config, mailboxes);
-    let outcome = shepherd_restart::arm_at_stop(
-        authority.local_paths().state,
-        authority.shepherd(),
-        place,
-        &switches,
+    let name = authority.shepherd().name();
+    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
+    shepherd_restart::arm_at_stop(
+        &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-    )?;
-    match outcome {
-        shepherd_restart::AtStop::Nothing => {}
-        shepherd_restart::AtStop::Off => label_shepherd(
-            authority,
-            place,
-            "shepherd: handoff written; /clear and send go to resume",
-        ),
-        shepherd_restart::AtStop::Refused(why) => label_shepherd(
-            authority,
-            place,
-            &format!("shepherd: self-restart refused: {why}; /clear and send go"),
-        ),
-        shepherd_restart::AtStop::Armed(armed) => {
-            let spawned = shepherd_restart::spawn_armed(
-                authority.shepherd(),
-                place,
-                SystemTime::now(),
-                armed,
-                |waiter| spawn_waiter(broker::Waiter::Restart(context::SHEPHERD), waiter),
-            )?;
-            match spawned {
-                shepherd_restart::Spawned::Started => {
-                    label_shepherd(authority, place, &armed_label(&switches));
-                }
-                shepherd_restart::Spawned::Failed(why) => {
-                    notify_self_restart(
-                        &format!("self-restart gave up: {why}"),
-                        &config,
-                        mailboxes,
-                    );
-                    label_shepherd(
-                        authority,
-                        place,
-                        &format!("shepherd: self-restart gave up: {why}"),
-                    );
-                }
-            }
-        }
+        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
+    )
+}
+
+fn shepherd_arming<'a>(
+    authority: &'a EmbeddedAuthority,
+    place: &'a shepherd_resume::Place,
+    switches: &'a shepherd_restart::Switches,
+) -> shepherd_restart::Arming<'a> {
+    shepherd_restart::Arming {
+        state: authority.local_paths().state,
+        shepherd: authority.shepherd(),
+        place,
+        switches,
+        herdr: &CliHerdr,
+        mailboxes: authority.mailboxes(),
     }
-    Ok(())
 }
 
 fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
@@ -2424,22 +2872,6 @@ fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
         prompt_hook: install_hook::prompt_hook_installed(&install_hook::default_settings()?)?,
         quiet: Duration::from_secs(config::self_restart_quiet(config)? * 60),
     })
-}
-
-fn armed_label(switches: &shepherd_restart::Switches) -> String {
-    format!(
-        "shepherd: self-restart in {} min; any prompt here stops it",
-        switches.quiet.as_secs() / 60
-    )
-}
-
-/// A failed label only warns: the restart is armed either way.
-fn label_shepherd(authority: &dyn Authority, place: &shepherd_resume::Place, label: &str) {
-    if let Err(e) =
-        pane_label::label_until_prompted(&CliHerdr, authority.mailboxes(), &place.pane, label)
-    {
-        eprintln!("loopherd: warning: label the shepherd's pane: {e:#}");
-    }
 }
 
 /// Starts `restart-wait <name>` detached, handing it `waiter`, and lets go of
@@ -2536,8 +2968,13 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     if check {
         sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
+        reserver()?;
         return Ok(0);
     }
+    let path = env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
     env.push((broker::BROKER_ENV.into(), lead.into()));
     // A move hands on this, not its herd's credentials, which the new image sets afresh.
     let outer_env: Vec<_> = env
@@ -2549,6 +2986,14 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
+    let (elsewhere, reserver) = (elsewhere(), reserver()?);
+    let follow = broker::Follow {
+        installed: &|| installed_as(&origin.as_ref()?.path),
+        reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
+        every: Duration::from_secs(1),
+        moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
+    };
+    // Windows has no re-exec, so a broker there stays on its build until broker-restart.
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2563,13 +3008,13 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         paused: authority.paused(),
         locks: authority.locks(),
         gates: authority.gates(),
-        follow: Some(broker::Follow {
-            installed: &|| installed_as(&origin.as_ref()?.path),
-            reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
-            every: Duration::from_secs(1),
-            moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
-        }),
+        follow: cfg!(unix).then_some(follow),
         leash: broker::leash(),
+        path,
+        elsewhere: elsewhere
+            .as_ref()
+            .map(|e| e as &(dyn broker::Elsewhere + Sync)),
+        reserve: reserver.as_ref().map(|r| r as &(dyn feed::Reserve + Sync)),
     };
     let served = broker::serve(
         &host,
@@ -2610,7 +3055,12 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         )
     })?;
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     let ledger = authority.ledger();
     // A broker, or a command its request runs, would wait on itself.
     let in_a_broker = std::env::var_os(broker::BROKER_ENV).is_some();
@@ -2647,13 +3097,14 @@ fn run_land_wait(
             .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
             .herd;
         let repo = herd::repo(&paths, &herd)?;
+        let token = herd::land_token(&paths, &herd)?;
         let created = (authority.ledger().entries()?.remove(lead))
             .with_context(|| format!("{lead} has no record in the ledger"))?
             .created;
-        Ok((claim, paths, herd, repo, created))
+        Ok((claim, paths, herd, repo, token, created))
     })();
     // Its output goes nowhere, and the lead was told it would hear of trouble.
-    let (_claim, paths, herd, repo, created) = started.inspect_err(|e| {
+    let (_claim, paths, herd, repo, token, created) = started.inspect_err(|e| {
         let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
         let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
         let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
@@ -2669,7 +3120,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo),
+        &land::GhCli::in_repo(repo).with_token(token),
         &mut lead_side,
         &mut watch::RealClock::start(),
     );
@@ -2687,9 +3138,8 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let mailboxes = authority.mailboxes().shared();
     // A second handle, since the ledger is borrowed mutably below.
     let handoffs = authority.clone();
-    // No member may be named `shepherd`.
-    if name == context::SHEPHERD {
-        return run_shepherd_wait(&authority, fd);
+    if let Some(shepherd) = shepherd_waiting(&authority, name) {
+        return run_shepherd_wait(&shepherd, fd);
     }
     let _claim = restart::adopt_claim(&state, name, fd)?;
     let paths = Paths::of(&authority).inspect_err(|e| {
@@ -2700,6 +3150,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let req = restart::RestartRequest {
         name,
         force: false,
+        resume_only: false,
         own_pane: None,
         own_lineage: &[],
         pane_shell: &pane_shell,
@@ -2707,6 +3158,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         mailboxes: &*mailboxes,
         handoffs: handoffs.handoffs(),
         paths: &paths,
+        procs: &process::ProcFs,
         caller: None,
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -2726,11 +3178,15 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
     let mailboxes = authority.mailboxes();
     let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
+    let name = authority.shepherd().name();
+    let recorded = authority.shepherd().place();
     let mut notify = |text: &str| match &config_file {
-        Ok(config_file) => notify_self_restart(text, config_file, mailboxes),
+        Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
-    let Some((place, _)) = authority.shepherd().place() else {
+    // Before any notify: adopting sets close-on-exec, so no notify-run inherits the claim.
+    let adopted = restart::adopt_claim(state, name, fd);
+    let Some((place, _)) = recorded.clone() else {
         let why = "the shepherd's handoff record is gone";
         notify(&format!("self-restart gave up: {why}"));
         bail!(why);
@@ -2759,7 +3215,7 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
         enabled: &enabled,
         quiet: Duration::from_secs(quiet * 60),
     };
-    let _claim = match restart::adopt_claim(state, context::SHEPHERD, fd) {
+    let _claim = match adopted {
         Ok(claim) => claim,
         Err(e) => {
             if let Err(unsaid) = shepherd_restart::refused(&waiter, &format!("{e:#}"), &mut notify)
@@ -2773,11 +3229,11 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     Ok(0)
 }
 
-/// Sends `text` as the shepherd's `self_restart` notification.
-fn notify_self_restart(text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
+/// Sends `text` as shepherd `name`'s `self_restart` notification.
+fn notify_self_restart(name: &str, text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
     let waiting = notify::Waiting {
         herd: None,
-        member: context::SHEPHERD.into(),
+        member: name.into(),
         kind: notify::Kind::SelfRestart,
         text: text.into(),
         at: Some(humantime::format_rfc3339_nanos(SystemTime::now()).to_string()),
@@ -2854,24 +3310,64 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         .read_to_string(&mut text)
         .context("read the handoff from stdin")?;
     let authority = authority?;
+    let state = authority.local_paths().state;
+    let own_pane = own_pane();
     let ledger = authority.ledger();
-    let name = match own_broker(&authority) {
-        Some(broker) => broker.lead().to_string(),
-        None => {
-            let own_pane = own_pane();
-            let own_socket = socket_from_env();
-            let who = Reporter {
-                own_pane: own_pane.as_deref(),
-                own_lineage: &own_lineage(),
-                own_socket: own_socket.as_deref(),
-                as_name: None,
-            };
-            report::reporter(ledger, &who)?
+    let entries = ledger.entries()?;
+    let socket = socket_from_env();
+    let member = own_pane.as_deref().and_then(|pane| {
+        let lineage = own_lineage();
+        let found =
+            report::member_of_own_pane(&entries, pane, &lineage, socket.as_deref(), ledger.host());
+        found.map(|e| e.name.clone())
+    });
+    let of = handoff_of(
+        own_broker(&authority).map(|b| b.lead().to_string()),
+        own_shepherd(&authority, own_pane.as_deref()).map(|(s, _)| s.shepherd().name().to_string()),
+        member,
+        || pane_shepherd(&authority).map(|s| s.shepherd().name().to_string()),
+    );
+    let Some(of) = of else {
+        let pane = own_pane.context("no HERDR_PANE_ID; run it in your herdr pane")?;
+        match socket {
+            Some(socket) => bail!("pane {pane} of {} is not a member", socket.display()),
+            None => bail!("pane {pane} is not a member"),
         }
     };
-    let written = handoff::write(authority.local_paths().state, &name, &text)?;
+    let written = match of {
+        HandoffOf::Member(name) => handoff::write(state, &name, &text)?,
+        HandoffOf::Shepherd(name) => handoff::write_shepherds(state, &name, &text)?,
+    };
     println!("wrote {}", written.display());
     Ok(0)
+}
+
+#[derive(Debug, PartialEq)]
+enum HandoffOf {
+    Member(String),
+    Shepherd(String),
+}
+
+/// Whose handoff `loopherd handoff` writes: the calling lead's; else the
+/// shepherd whose record places this pane, since a shepherd's pane may
+/// carry a dead member's old id after a herdr restart; else the pane's
+/// member's; else the shepherd herdr names the pane. `None` for a stray pane.
+fn handoff_of(
+    lead: Option<String>,
+    recorded: Option<String>,
+    member: Option<String>,
+    named: impl FnOnce() -> Option<String>,
+) -> Option<HandoffOf> {
+    if let Some(lead) = lead {
+        return Some(HandoffOf::Member(lead));
+    }
+    if let Some(shepherd) = recorded {
+        return Some(HandoffOf::Shepherd(shepherd));
+    }
+    if let Some(member) = member {
+        return Some(HandoffOf::Member(member));
+    }
+    named().map(HandoffOf::Shepherd)
 }
 
 fn run_lock(authority: &EmbeddedAuthority, path: &str) -> Result<i32> {
@@ -2948,7 +3444,7 @@ fn run_reports(
         tail,
     };
     let read = authority.mailboxes().reports(ledger, &filter)?;
-    for line in read.lines {
+    for line in read.lines_naming_starters(&ledger.entries()?) {
         println!("{line}");
     }
     for warning in read.warnings {
@@ -2978,7 +3474,12 @@ fn run_watch(
     settings: Option<PathBuf>,
 ) -> Result<i32> {
     let herd_paths = Paths::of(authority).context("herd")?;
-    let caller = sandbox::calling_lead(&herd_paths, &process::ProcFs, std::process::id())?;
+    let caller = sandbox::calling_lead(
+        &herd_paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    )?;
     let settings = match (settings, &caller) {
         // Outside the sandbox, reading it would reach files the lead's sandbox denies.
         (Some(_), Some(lead)) => bail!(
@@ -3035,6 +3536,7 @@ fn run_watch(
         merges: None,
         pane_label: false,
         kept_by: None,
+        shepherd: None,
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -3053,7 +3555,20 @@ fn run_watch(
         let keeper = roster.as_ref()?.keeper(setting.as_deref());
         keeper.elsewhere().map(str::to_string)
     };
+    let shepherd = || {
+        let cwd = std::env::current_dir().context("the current directory")?;
+        shepherd_claim::watching(&shepherd_claim::Ground {
+            paths: &herd_paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            shepherd: authority.shepherd(),
+            pane: own_pane.as_deref(),
+            cwd: &cwd,
+            sleep: &std::thread::sleep,
+        })
+    };
     let req = watch::Request {
+        shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
         shepherd_handoff: Some(&handoff),
         notify_own: Some(&notify_own),
@@ -3234,9 +3749,10 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let local = authority.local_paths().state.to_path_buf();
     let state = local.clone();
     let handoffs = authority.clone();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(pane.id)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(pane.id)) {
+        let authority = &shepherd;
         // Armed before the stop is recorded: the waiter takes only a stop at or after its arming.
-        if let Err(e) = arm_shepherd_at_stop(&authority, &place) {
+        if let Err(e) = arm_shepherd_at_stop(authority, &place) {
             eprintln!("loopherd stop-hook: warning: arm the shepherd's self-restart: {e:#}");
         }
         if let Err(e) =
@@ -3363,16 +3879,58 @@ fn shepherd_resume(
     let Some(place) = own_place(Some(pane.id)) else {
         return Ok(None);
     };
+    for named in shepherd.named() {
+        match named.session_started(&place, input, &live_session) {
+            Ok(None) => {}
+            Ok(resume) => return Ok(resume),
+            // Another shepherd's broken record mustn't keep this one from resuming.
+            Err(e) => eprintln!(
+                "loopherd session-hook: warning: {}'s resume: {e:#}",
+                named.name()
+            ),
+        }
+    }
     shepherd.session_started(&place, input, &live_session)
 }
 
-/// [`own_place`] when the shepherd's handoff record names it.
-fn shepherd_here(
-    shepherd: &dyn ShepherdRecord,
+/// The shepherd whose handoff record names this pane's [`own_place`], and that place.
+fn own_shepherd(
+    authority: &EmbeddedAuthority,
     pane: Option<&str>,
-) -> Option<shepherd_resume::Place> {
-    let (recorded, _) = shepherd.place()?;
-    own_place(pane).filter(|place| *place == recorded)
+) -> Option<(EmbeddedAuthority, shepherd_resume::Place)> {
+    let place = own_place(pane)?;
+    shepherd_at(authority, &place).map(|shepherd| (shepherd, place))
+}
+
+/// The shepherd whose last record names `place`, a named one before the default.
+fn shepherd_at(
+    authority: &EmbeddedAuthority,
+    place: &shepherd_resume::Place,
+) -> Option<EmbeddedAuthority> {
+    authority.recorded_shepherds().into_iter().find(|shepherd| {
+        shepherd
+            .shepherd()
+            .place()
+            .is_some_and(|(p, _)| p == *place)
+    })
+}
+
+/// `restart-wait <name>`'s shepherd, when `name` is one's rather than a
+/// member's: no member may take a shepherd's name.
+fn shepherd_waiting(authority: &EmbeddedAuthority, name: &str) -> Option<EmbeddedAuthority> {
+    context::valid_shepherd_name(name).then(|| authority.as_shepherd(name))
+}
+
+/// The shepherd this pane runs: [`own_shepherd`]'s, else the one herdr
+/// names the pane; `None` in no shepherd's pane.
+fn pane_shepherd(authority: &EmbeddedAuthority) -> Option<EmbeddedAuthority> {
+    let pane = own_pane()?;
+    if let Some((shepherd, _)) = own_shepherd(authority, Some(&pane)) {
+        return Some(shepherd);
+    }
+    let agents = CliHerdr.agents().ok()?;
+    let name = agents.into_iter().find(|a| a.pane_id == pane)?.name?;
+    context::valid_shepherd_name(&name).then(|| authority.as_shepherd(&name))
 }
 
 /// This pane, herdr and the Claude this process runs under, as a shepherd
@@ -3452,12 +4010,17 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let ledger = authority.ledger();
     // The shepherd's restart claim is a liveness lock, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
-    if let Some(place) = shepherd_here(authority.shepherd(), Some(&pane)) {
+    if let Some((shepherd, place)) = own_shepherd(&authority, Some(&pane)) {
+        let authority = &shepherd;
+        let name = authority.shepherd().name();
         let mailboxes = authority.mailboxes();
-        let mut notify = |text: &str| match Paths::of(&authority) {
-            Ok(paths) => {
-                notify_self_restart(text, &paths.config_dir().join("config.toml"), mailboxes)
-            }
+        let mut notify = |text: &str| match Paths::of(authority) {
+            Ok(paths) => notify_self_restart(
+                name,
+                text,
+                &paths.config_dir().join("config.toml"),
+                mailboxes,
+            ),
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
         match shepherd_restart::prompted(&state, authority.shepherd(), &place, &input, &mut notify)
@@ -3542,28 +4105,7 @@ fn run_doctor(
         })
     });
     let checks = doctor_install(settings, skills_dir).and_then(|install| {
-        let mut checks = doctor::checks(
-            &install,
-            &setup,
-            herd.as_deref(),
-            &CliHerdr,
-            &process::ProcFs,
-            &doctor::CliLogins,
-        )?;
-        if let Ok(setup) = &setup {
-            let rules = github::GhCli::default();
-            checks.extend(doctor::ruleset_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &rules,
-            ));
-            checks.extend(doctor::token_checks(&setup.paths, herd.as_deref(), &rules));
-            checks.extend(doctor::lfs_lock_checks(
-                &setup.paths,
-                herd.as_deref(),
-                &lfs_lock::GitLfs,
-            ));
-        }
+        let mut checks = doctor_checks(&install, &setup, herd.as_deref())?;
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
             let only = herd.as_deref();
@@ -3580,12 +4122,69 @@ fn run_doctor(
     };
     if let Some(joined) = joined_url() {
         checks.push(authority_check(&joined.url));
+        if let Ok(setup) = &setup {
+            let running = host_loop::members_host_running(&setup.paths.state);
+            checks.extend(doctor::members_host_check(
+                setup.authority.ledger(),
+                running,
+            ));
+            let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
+            checks.extend(doctor::refused_writes_checks(refused));
+            let locks = setup.authority.watch_locks();
+            checks.extend(doctor::joined_lead_watch_checks(
+                setup.authority.ledger(),
+                &|herd| locks.herd_watched(herd),
+            ));
+        }
+        // The herd files and members `add` reads here, not the local herds folder.
+        let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
+        match hosting.and_then(|a| Ok((Paths::of(&a)?, a))) {
+            Ok((paths, hosting)) => checks.extend(doctor::joined_account_checks(
+                &paths,
+                hosting.ledger(),
+                herd.as_deref(),
+                &github::GhCli::default(),
+            )),
+            Err(e) => checks.push(doctor::Check {
+                name: "gh account".into(),
+                status: doctor::Status::Warning,
+                detail: format!("not checked: {e:#}"),
+                fix: Some(format!("loopherd authority join {}", joined.url)),
+            }),
+        }
     }
     match json {
         true => println!("{}", doctor::json(&checks)),
         false => print!("{}", doctor::text(&checks, verbose)),
     }
     Ok(doctor::exit_code(&checks))
+}
+
+/// Every doctor check but `--trackers`' and the joined authority's.
+fn doctor_checks(
+    install: &doctor::Install,
+    setup: &Result<doctor::Setup>,
+    herd: Option<&str>,
+) -> Result<Vec<doctor::Check>> {
+    let mut checks = doctor::checks(
+        install,
+        setup,
+        herd,
+        &CliHerdr,
+        &process::ProcFs,
+        &doctor::CliLogins,
+    )?;
+    if let Ok(setup) = setup {
+        let rules = github::GhCli::default();
+        checks.extend(doctor::ruleset_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::token_checks(&setup.paths, herd, &rules));
+        checks.extend(doctor::lfs_lock_checks(
+            &setup.paths,
+            herd,
+            &lfs_lock::GitLfs,
+        ));
+    }
+    Ok(checks)
 }
 
 /// Whether the authority this machine joined answers it, with its paired certificate and token.
@@ -3605,7 +4204,8 @@ fn authority_check(url: &str) -> doctor::Check {
             format!("{url}: {e:#}"),
             Some(
                 "start `loopherd authority serve` on the herd's host, \
-                 or pair again with `loopherd authority join`"
+                 or pair again with the `loopherd authority join` command \
+                 the host's `loopherd authority pair` prints"
                     .to_string(),
             ),
         ),
@@ -3784,7 +4384,7 @@ fn install_or_remove_skill(
 
 fn run_authority(
     action: AuthorityAction,
-    live_herds: impl FnOnce() -> Result<Vec<String>>,
+    members: impl FnOnce() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     let trust = || -> Result<serve::Trust> {
@@ -3794,7 +4394,7 @@ fn run_authority(
     };
     match action {
         AuthorityAction::Serve { listen } => run_authority_serve(listen),
-        AuthorityAction::Pair { person } => {
+        AuthorityAction::Pair { person, url } => {
             let dir = dir()?;
             let issued = trust()?.issue(std::time::SystemTime::now(), person.as_deref())?;
             println!(
@@ -3803,24 +4403,50 @@ fn run_authority(
                 issued.person.name,
                 role_name(issued.person.role)
             );
-            println!(
-                "certificate sha256 {}",
-                serve::hex(&serve::fingerprint(&dir)?)
-            );
+            let pin = serve::hex(&serve::fingerprint(&dir)?);
+            let config = Paths::from_env()?.config_dir().join("config.toml");
+            let base = match url {
+                Some(url) => Some(url.trim_end_matches('/').to_string()),
+                None => serve::phone_url(&config::authority_listen(&config)?, serve::lan_ip),
+            };
+            let laptop = |base: &str| {
+                println!("on a laptop, run: loopherd authority join {base} --pin {pin}");
+            };
+            match base {
+                Some(base) => {
+                    laptop(&base);
+                    let link = format!("{base}/phone#code={}", issued.code);
+                    println!("on a phone, open {link}, or scan:\n{}", serve::qr(&link)?);
+                }
+                None => {
+                    laptop("https://<host>:<port>");
+                    println!(
+                        "no phone link: set [authority] listen in {}, or pass --url",
+                        config.display()
+                    );
+                }
+            }
             Ok(0)
         }
-        AuthorityAction::Join { url, device } => {
+        AuthorityAction::Join {
+            url,
+            device,
+            host,
+            pin,
+        } => {
             let device = match device {
                 Some(device) => device,
                 None => serve::default_device_name()?,
             };
             let config_dir = Paths::from_env()?.config_dir().to_path_buf();
-            let live_herds = live_herds().context("read this machine's herds")?;
+            let members = members().context("read this machine's members")?;
             let join = serve::Join {
                 url: &url,
                 device: &device,
                 config_dir: &config_dir,
-                live_herds: &live_herds,
+                members: &members,
+                host,
+                pin: pin.as_deref(),
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
             Ok(0)
@@ -3837,7 +4463,11 @@ fn run_authority(
                     .iter()
                     .find(|p| Some(&p.person.id) == device.person.as_ref())
                     .map_or("-", |p| p.person.name.as_str());
-                println!("{}  {owner}  paired {}", device.name, device.paired_at);
+                let this = if device.local { "  this machine" } else { "" };
+                println!(
+                    "{}  {owner}  paired {}{this}",
+                    device.name, device.paired_at
+                );
             }
             Ok(0)
         }
@@ -3924,17 +4554,12 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         head_timeout: serve::HEAD_TIMEOUT,
         log: log.clone(),
     })?;
-    let authority = EmbeddedAuthority::from_env()?;
-    let home = paths.home.clone();
     std::thread::spawn(move || {
-        let mirror = serve::Mirror {
-            authority: &authority,
-            log: &*log,
-            home: &home,
-        };
-        let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
-        let forever = std::sync::atomic::AtomicBool::new(false);
-        serve::mirror(&mirror, &CliHerdr, &watch, serve::MIRROR_POLL, &forever);
+        let never = Arc::new(AtomicBool::new(false));
+        let (label, people) = (Writer::Authority, People::Local);
+        if let Err(e) = run_host_loop(&*log, label, None, people, REQUEST_POLL, never) {
+            eprintln!("loopherd: no request will run and nothing is published: {e:#}");
+        }
     });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
@@ -3942,6 +4567,165 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     }
     running.wait();
     Ok(0)
+}
+
+/// Publishes this machine's herds to the remote authority it hosts them on,
+/// as `serve` does its own log, and runs the requests written there.
+fn run_host() -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let config = paths.config_dir().join("config.toml");
+    if let Some(url) = config::joined_authority(&config)? {
+        return run_members_host(&paths, &url);
+    }
+    let Some(url) = config::hosted_authority(&config)? else {
+        bail!(
+            "this machine is joined to no authority and hosts its herds on none: \
+             `loopherd authority join <url>` joins one, and \
+             `loopherd authority join <url> --host` sets [authority] url in {}",
+            config.display()
+        );
+    };
+    let pairing = serve::joined(paths.config_dir())?;
+    if pairing.url != url {
+        bail!(
+            "[authority] url is {url}, but this machine is paired with {}; \
+             run `loopherd authority join {url} --host`, adding the `--pin` \
+             that `loopherd authority pair` prints there for a self-signed authority",
+            pairing.url
+        );
+    }
+    let label = Writer::Device(pairing.device.clone());
+    let places = host_places(&paths, &pairing.key);
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    eprintln!(
+        "hosting this machine's herds on {url} as {}",
+        pairing.device
+    );
+    run_host_loop(
+        &pairing.log,
+        label,
+        Some(places),
+        People::Remote,
+        HOST_POLL,
+        stop,
+    )?;
+    eprintln!("stopped hosting on {url}");
+    Ok(0)
+}
+
+/// Where a host keeps its place in each herd of the authority `key` tells apart.
+fn host_places(paths: &Paths, key: &[u8; 32]) -> PathBuf {
+    let prefix = &serve::hex(key)[..16];
+    paths.state.join("authority").join("host").join(prefix)
+}
+
+/// Runs the requests addressed to this joined machine and sends its own
+/// members' writes to the authority it joined, keeping the herds' fold
+/// here, until stopped.
+fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
+    let config = paths.config_dir();
+    if let Some(paired) = serve::paired_url(config).filter(|paired| paired != url) {
+        bail!(
+            "config.toml joins {url}, but this machine is paired with {paired}; \
+             run the `loopherd authority join {url} …` command \
+             that `loopherd authority pair` prints there"
+        );
+    }
+    let label = serve::host_label(Some(config)).unwrap_or_default();
+    if let Some(device) = serve::paired_device(config).filter(|device| *device != label) {
+        bail!(
+            "config.toml's host is {label}, but this machine is paired as {device}; \
+             set host = \"{device}\" in {}",
+            config.join("config.toml").display()
+        );
+    }
+    let pairing = serve::joined(config)?;
+    let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
+    let dirs = joined::Dirs {
+        state: &paths.state,
+        config,
+        home: &home,
+    };
+    let own = joined::hosting(dirs, &pairing.key, url, joined::Members::Own)?;
+    let own_paths = Paths {
+        home: home.clone(),
+        ..Paths::of(&own)?
+    };
+    let prs = github::GhCli::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
+    let remote = pairing.log.clone();
+    let host = host_loop::MembersHost {
+        log: Arc::new(pairing.log.clone()),
+        hosting: Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(remote.follow_as_host(herd, cursor)) as Box<dyn herd_log::Follow>
+        }),
+        key: pairing.key,
+        url,
+        dirs,
+        desk: Desk {
+            authority: own,
+            paths: &own_paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            process: own_process()?,
+            claude_dir: install_hook::claude_dir().ok(),
+            live: live_session,
+            spawn_waiter,
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Remote,
+        },
+        places: Some(host_places(paths, &pairing.key)),
+        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        poll: HOST_POLL,
+    };
+    eprintln!("hosting this machine's members of {url}'s herds as {label}");
+    host.run(&stop)?;
+    eprintln!("stopped hosting on {url}");
+    Ok(0)
+}
+
+/// How often `serve` looks for requests to run.
+const REQUEST_POLL: Duration = Duration::from_millis(100);
+/// How often `host` does, each look a connection to the remote authority.
+const HOST_POLL: Duration = Duration::from_secs(1);
+
+/// Runs the host loop for `log` as `label`, on this machine's stores, herdr and credentials, until `stop` is set.
+fn run_host_loop(
+    log: &dyn herd_log::HerdLog,
+    label: Writer,
+    places: Option<PathBuf>,
+    people: People,
+    request_poll: Duration,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let authority = EmbeddedAuthority::from_env()?;
+    let paths = Paths::of(&authority)?;
+    let prs = github::GhCli::default();
+    let host = HostLoop {
+        log,
+        label,
+        desk: Desk {
+            authority,
+            paths: &paths,
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            process: own_process()?,
+            claude_dir: install_hook::claude_dir().ok(),
+            live: live_session,
+            spawn_waiter,
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people,
+        },
+        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        places,
+        request_poll,
+    };
+    host.run(stop);
+    Ok(())
 }
 
 fn run_docs(topic: Option<String>) -> Result<i32> {
@@ -3986,7 +4770,7 @@ fn run_install_hook(
     // First, so a skill that can't be written leaves the settings untouched.
     match &layout {
         Some(layout) => install_or_remove_skill(remove, layout, settings_given, &settings)
-            .map_err(hint_a_bare_install)?,
+            .map_err(|e| hint_a_bare_install(e, remove))?,
         None => println!("{} is not set, so the skill was left out", dirs::HOME),
     }
     let outcome = match remove {
@@ -3996,7 +4780,7 @@ fn run_install_hook(
             install_hook::install(&settings, &exe, SystemTime::now())
         }
     }
-    .map_err(hint_a_bare_install)?;
+    .map_err(|e| hint_a_bare_install(e, remove))?;
     let events = install_hook::events();
     let done = match remove {
         true => format!("removed loopherd's {events} hooks from"),
@@ -4014,8 +4798,9 @@ fn run_install_hook(
     Ok(0)
 }
 
-/// A write a lead's sandbox refuses only succeeds as a bare `scripts/install` (D272).
-fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
+/// A write a lead's sandbox refuses only succeeds as a bare `scripts/install`,
+/// with `--remove` when that is what failed (D272).
+fn hint_a_bare_install(err: anyhow::Error, remove: bool) -> anyhow::Error {
     let refused = err.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
             matches!(
@@ -4024,12 +4809,68 @@ fn hint_a_bare_install(err: anyhow::Error) -> anyhow::Error {
             )
         })
     });
+    let install = match remove {
+        true => "scripts/install --remove",
+        false => "scripts/install",
+    };
     match refused {
         true => anyhow::anyhow!(
-            "{err:#}; if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call"
+            "{err:#}; if this runs inside a lead's sandbox, run `{install}` bare, as its own Bash call"
         ),
         false => err,
     }
+}
+
+fn run_install_allows(args: InstallAllowsArgs) -> Result<i32> {
+    let InstallAllowsArgs {
+        remove,
+        update,
+        settings,
+        commands,
+    } = args;
+    if commands {
+        println!("{}", install_allows::commands().join(", "));
+        return Ok(0);
+    }
+    let settings = match settings {
+        Some(path) => path,
+        None => install_hook::default_settings()?,
+    };
+    let state_dir = dirs::state(dirs::env).ok_or(dirs::Unset::State)?;
+    let record = install_allows::record_path(&state_dir);
+    let now = SystemTime::now();
+    let change = match (remove, update) {
+        (true, _) => install_allows::remove(&settings, &record, now)?,
+        (false, true) => match install_allows::update(&settings, &record, now)? {
+            Some(change) => change,
+            None => return Ok(0),
+        },
+        (false, false) => install_allows::install(&settings, &record, now)?,
+    };
+    let path = settings.display();
+    let count = |n: usize| match n {
+        1 => "1 allow rule".to_string(),
+        n => format!("{n} allow rules"),
+    };
+    if !change.added.is_empty() {
+        let added = count(change.added.len());
+        println!("added {added} for loopherd's routine commands to {path}");
+    }
+    if !change.removed.is_empty() {
+        let removed = count(change.removed.len());
+        println!("removed {removed} loopherd added from {path}");
+    }
+    if !change.theirs.is_empty() {
+        let theirs = count(change.theirs.len());
+        println!("left {theirs} already in {path} as yours");
+    }
+    if change.added.is_empty() && change.removed.is_empty() && change.theirs.is_empty() {
+        println!("loopherd's allow rules in {path} already up to date");
+    }
+    if let Some(backup) = change.backup {
+        println!("backup {}", backup.display());
+    }
+    Ok(0)
 }
 
 fn run_install_herdr_keys(remove: bool) -> Result<i32> {
@@ -4133,7 +4974,51 @@ fn own_pane() -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
+/// Refuses a `--host` naming a machine other than this one.
+fn member_on_this_host(host: Option<&str>) -> Result<()> {
+    let own = serve::host_label(herd::config_dir_from_env().as_deref());
+    match host {
+        Some(host) if Some(host) != own.as_deref() => bail!(
+            "--host {host}: this machine is {}, and a spawned member is in no herd, whose log \
+             would carry the request to {host}; `loopherd add --host {host}` starts a herd's",
+            own.as_deref().unwrap_or("unlabelled")
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// How this machine has another run a request for a member it hosts: through
+/// the authority this machine joined or hosts on, else the one it serves.
+fn elsewhere() -> Option<addressed::Addressed> {
+    let config = herd::config_dir_from_env()?;
+    let label = serve::host_label(Some(&config))?;
+    let setting = config::read(&config.join("config.toml")).map(|f| f.authority);
+    Some(match setting {
+        Ok(Some(config::AuthoritySetting::Joined(_))) => {
+            addressed::Addressed::joined(config, label)
+        }
+        Ok(Some(config::AuthoritySetting::Hosts(_))) => addressed::Addressed::paired(config, label),
+        _ => addressed::Addressed::serving(config, label),
+    })
+}
+
+/// Where feed reserves names: the authority a herd has, which an embedded one isn't.
+/// A `config.toml` that can't be read is an error, since feeding unreserved
+/// there could start a task another machine's feed starts too.
+fn reserver() -> Result<Option<addressed::Addressed>> {
+    let Some(config) = herd::config_dir_from_env() else {
+        return Ok(None);
+    };
+    let file = config::read(&config.join("config.toml"))
+        .context("feed can't tell where to reserve names")?;
+    Ok(match file.authority {
+        None | Some(config::AuthoritySetting::Embedded) => None,
+        Some(_) => elsewhere(),
+    })
+}
+
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
+    member_on_this_host(args.host.as_deref())?;
     let ledger = authority.ledger();
     broker::refuse_spawn(own_broker(authority).as_ref(), ledger)?;
     let prompt = match &args.prompt_file {
@@ -4149,7 +5034,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
     };
     let repo = match &args.repo {
         Some(repo) => {
-            dunce::canonicalize(repo).with_context(|| format!("repo: {}", repo.display()))?
+            worktree::canonical(repo).with_context(|| format!("repo: {}", repo.display()))?
         }
         None => repo_root(&std::env::current_dir().context("repo: current directory")?)
             .context("repo")?,
@@ -4164,6 +5049,10 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         shell_timeout: SHELL_TIMEOUT,
         claude_args: args.claude_args,
         member_of: None,
+        shepherd: own_pane().and_then(|pane| {
+            let agents = CliHerdr.agents().ok()?;
+            shepherd_claim::named_shepherd(&agents, &pane)
+        }),
     };
     let inherited = inherited_workspace(authority.ledger())?;
     let trust = match &req.worktree {
@@ -4194,11 +5083,20 @@ fn run_add(authority: &mut EmbeddedAuthority, args: AddArgs) -> Result<i32> {
         dry_run: args.dry_run,
         ready_timeout_secs: args.ready_timeout,
         no_focus: args.no_focus,
+        host: args.host,
     };
     run_routed(authority, &op)
 }
 
 fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
+    let own = serve::host_label(herd::config_dir_from_env().as_deref());
+    if let Some(host) = args
+        .host
+        .as_deref()
+        .filter(|&host| Some(host) != own.as_deref())
+    {
+        bail!("--host {host}: a lead starts on the machine that runs `lead`; run it on {host}");
+    }
     let paths = Paths::of(authority).context("herd")?;
     let req = LeadRequest {
         herd: args.herd,
@@ -4206,6 +5104,14 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         ready_timeout: Duration::from_secs(args.ready_timeout),
         sandbox: sandbox::probe,
         broker: broker::start,
+    };
+    // Held past the lead's ledger record, so the shepherd's watch counts the herd led meanwhile.
+    let _starting = match args.dry_run {
+        true => None,
+        false => Some(
+            (authority.watch_locks().hold_lead_start(&req.herd))
+                .with_context(|| format!("another loopherd lead {} may be starting", req.herd))?,
+        ),
     };
     let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
@@ -4245,8 +5151,106 @@ fn own_process() -> Result<Process> {
     Ok(Process { pid, start })
 }
 
+fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
+    let setup = paths_of(&authority).and_then(|paths| {
+        Ok(doctor::Setup {
+            paths,
+            authority: authority?,
+        })
+    });
+    let install = doctor_install(None, None)?;
+    let mut checks = doctor_checks(&install, &setup, None)?;
+    // Doctor only warns without config and state; start can't go on without them.
+    if setup.is_err() {
+        for check in &mut checks {
+            if check.name == "config and state" {
+                check.status = doctor::Status::Failure;
+            }
+        }
+    }
+    if let Some(code) = start::failures(&checks, &mut std::io::stdout())? {
+        return Ok(code);
+    }
+    let setup = setup?;
+    let dir = std::env::current_dir().context("current directory")?;
+    let repo = worktree::checkout_root(&dir).with_context(|| {
+        format!(
+            "run `loopherd start` inside your repo's checkout, not {}",
+            dir.display()
+        )
+    })?;
+    let (state, config) = (
+        setup.authority.local_paths().state.to_path_buf(),
+        herd::config_file(&setup.paths),
+    );
+    let tab = match std::env::var("HERDR_WORKSPACE_ID") {
+        Ok(workspace) if !workspace.is_empty() => Some(start::TabAt {
+            workspace,
+            env: vec![
+                ("XDG_STATE_HOME".into(), env_path(state.parent())?),
+                ("LOOPHERD_CONFIG_DIR".into(), env_path(config.parent())?),
+            ],
+        }),
+        _ => None,
+    };
+    let ground = start::Ground {
+        paths: &setup.paths,
+        repo: &repo,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: setup.authority.shepherd(),
+        ledger: setup.authority.ledger(),
+        tab,
+        layout: config::view_layout(&config).0,
+    };
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut yes = |question: &str| -> Result<bool> {
+        loop {
+            eprint!("{question} [Y/n] ");
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer)? == 0 {
+                eprintln!();
+                return Ok(false);
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "" | "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => eprintln!("answer y or n"),
+            }
+        }
+    };
+    let ask: start::Ask = match terminal {
+        true => Some(&mut yes),
+        false => None,
+    };
+    start::run(&ground, &checks, ask, &CliAct, &mut std::io::stdout())
+}
+
+/// Runs a step `start` offers as this binary's own subcommand.
+struct CliAct;
+
+impl start::Act for CliAct {
+    fn loopherd(&self, args: &[&str]) -> Result<i32> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .status()
+            .with_context(|| format!("run loopherd {}", args.join(" ")))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
 fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
+    if !diff {
+        match doctor_install(None, None) {
+            Ok(install) => {
+                for warning in start::warnings(&doctor::install_checks(&install, &CliHerdr)) {
+                    eprintln!("loopherd init: {warning}");
+                }
+            }
+            Err(e) => eprintln!("loopherd init: warning: setup not checked: {e:#}"),
+        }
+    }
     match init_or_diff(args, authority) {
         // diff(1)'s codes, so trouble can't read as drift.
         Err(e) if diff => {
@@ -4310,13 +5314,40 @@ fn running_leads(authority: &dyn Authority) -> Result<std::collections::BTreeSet
         .collect())
 }
 
+fn run_shepherd_claim(
+    authority: &EmbeddedAuthority,
+    split: &[String],
+    name: Option<&str>,
+) -> Result<i32> {
+    let pane = own_pane();
+    let cwd = std::env::current_dir().context("the current directory")?;
+    let paths = Paths::of(authority).context("herd")?;
+    let ground = shepherd_claim::Ground {
+        paths: &paths,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: authority.shepherd(),
+        pane: pane.as_deref(),
+        cwd: &cwd,
+        sleep: &std::thread::sleep,
+    };
+    let request = shepherd_claim::Request { split, name };
+    let (text, code) = shepherd_claim::claim(&ground, &request)?;
+    println!("{text}");
+    Ok(code)
+}
+
 fn run_herds(authority: &EmbeddedAuthority, settings: Option<PathBuf>) -> Result<i32> {
     let settings = match settings {
         Some(settings) => settings,
         None => install_hook::default_settings()?,
     };
     let paths = Paths::of(authority).context("herd")?;
-    let (report, code) = herds(&paths, authority.paused(), &settings)?;
+    let holder = |name: &str| {
+        let record = authority.shepherd();
+        shepherd_claim::holder(&CliHerdr, &process::ProcFs, record, name, None)
+    };
+    let (report, code) = herds(&paths, authority.paused(), &settings, &holder)?;
     println!("{report}");
     Ok(code)
 }
@@ -4330,12 +5361,82 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
         own_pane().as_deref(),
         &own_lineage(),
         socket_from_env().as_deref(),
+        ledger.host(),
         env,
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_handoff_is_the_leads_then_a_recorded_shepherds_then_the_members_then_a_named_shepherds() {
+        use super::HandoffOf::{Member, Shepherd};
+        let s = |t: &str| Some(t.to_string());
+        let of = |lead, recorded, member, named: Option<String>| {
+            super::handoff_of(lead, recorded, member, || named)
+        };
+
+        assert_eq!(
+            of(s("lead-h"), s("shepherd"), None, None),
+            Some(Member("lead-h".into()))
+        );
+        let recorded = of(None, s("shepherd-caelum"), s("lh-1"), None);
+        assert_eq!(recorded, Some(Shepherd("shepherd-caelum".into())));
+        let member = of(None, None, s("lh-1"), s("shepherd-caelum"));
+        assert_eq!(member, Some(Member("lh-1".into())));
+        let named = of(None, None, None, s("shepherd-caelum"));
+        assert_eq!(named, Some(Shepherd("shepherd-caelum".into())));
+        assert_eq!(of(None, None, None, None), None);
+    }
+
+    #[test]
+    fn restart_wait_for_a_shepherds_name_waits_on_that_shepherds_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let waits_as = |name: &str| {
+            super::shepherd_waiting(&authority, name).map(|s| s.shepherd().name().to_string())
+        };
+
+        assert_eq!(
+            waits_as("shepherd-caelum").as_deref(),
+            Some("shepherd-caelum")
+        );
+        assert_eq!(waits_as("shepherd").as_deref(), Some("shepherd"));
+        assert_eq!(waits_as("lh-1"), None);
+        assert_eq!(waits_as("shepherd-Not_A_Key"), None);
+    }
+
+    #[test]
+    fn restart_self_from_a_named_shepherds_pane_arms_that_shepherd() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let place = |pane: &str| shepherd_resume::Place {
+            pane: pane.into(),
+            socket: "/run/herdr.sock".into(),
+            process: ledger::Process {
+                pid: 40,
+                start: 400,
+            },
+        };
+        let at = SystemTime::UNIX_EPOCH;
+        let record = |name: &str, pane: &str| {
+            let shepherd = authority.as_shepherd(name);
+            shepherd
+                .shepherd()
+                .record(&place(pane), None, "s1", at)
+                .unwrap();
+        };
+        record("shepherd", "w1:p1");
+        record("shepherd-caelum", "w2:p1");
+        let at_pane = |pane: &str| {
+            super::shepherd_at(&authority, &place(pane)).map(|s| s.shepherd().name().to_string())
+        };
+
+        assert_eq!(at_pane("w2:p1").as_deref(), Some("shepherd-caelum"));
+        assert_eq!(at_pane("w1:p1").as_deref(), Some("shepherd"));
+        assert_eq!(at_pane("w3:p1"), None);
+    }
+
     use super::*;
     use std::collections::BTreeSet;
 
@@ -4352,19 +5453,38 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+    /// The `run_*` commands whose signature, up to its body, passes `keep`.
+    fn commands_whose_signature(keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
         let (code, _) = include_str!("main.rs").split_once("mod tests {").unwrap();
-        let taking_embedded = run_names(code, "fn run_", |rest| {
+        run_names(code, "fn run_", |rest| {
             rest.split_once('{')
-                .is_some_and(|(signature, _)| signature.contains("EmbeddedAuthority"))
-        });
+                .is_some_and(|(signature, _)| keep(signature))
+        })
+    }
+
+    /// D277's host-only section, split into its intro and its bullets.
+    fn d277_host_only() -> (&'static str, &'static str) {
         let decision = include_str!("../docs/decisions/D277.md");
         let (_, section) = decision.split_once("## Host-only commands").unwrap();
         let section = section.split("\n## ").next().unwrap();
-        let (_, section) = section.split_once("\n- ").unwrap();
-        let listed = run_names(section, "`run_", |_| true);
+        section.split_once("\n- ").unwrap()
+    }
+
+    #[test]
+    fn the_host_only_commands_d277_lists_are_the_ones_taking_an_embedded_authority() {
+        let taking_embedded = commands_whose_signature(|s| s.contains("EmbeddedAuthority"));
+        let listed = run_names(d277_host_only().1, "`run_", |_| true);
         assert_eq!(listed, taking_embedded);
+    }
+
+    #[test]
+    fn the_commands_d277_names_as_taking_an_authority_are_the_ones_whose_signature_does() {
+        let taking_authority = commands_whose_signature(|s| {
+            s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "Authority")
+        });
+        let named = run_names(d277_host_only().0, "`run_", |_| true);
+        assert_eq!(named, taking_authority);
     }
 
     #[test]
@@ -4408,17 +5528,30 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn only_a_view_stopped_by_sighup_or_sigterm_keeps_its_record() {
-        let panicked: std::thread::Result<Result<i32>> = Err(Box::new("boom"));
+        let exit = |code: Option<i32>| code.ok_or_else(|| anyhow!("herdr reader thread stopped"));
         let cases = [
-            (Ok(Ok(0)), false),
-            (Ok(Ok(128 + libc::SIGHUP)), true),
-            (Ok(Ok(128 + libc::SIGTERM)), true),
-            (Ok(Err(anyhow!("herdr reader thread stopped"))), false),
-            (panicked, false),
+            (Some(0), false),
+            (Some(128 + libc::SIGHUP), true),
+            (Some(128 + libc::SIGTERM), true),
+            (None, false),
         ];
-        for (exit, kept) in cases {
-            assert_eq!(view_record_outlives(&exit), kept, "{exit:?}");
+        for (code, kept) in cases {
+            let mut forgot = false;
+            let ran = run_recorded(|| exit(code), || forgot = true);
+            assert_eq!(!forgot, kept, "{ran:?}");
+            assert_eq!(format!("{ran:?}"), format!("{:?}", exit(code)));
         }
+    }
+
+    #[test]
+    fn a_view_that_panics_forgets_its_record_then_panics_on() {
+        let forgot = std::cell::Cell::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_recorded(|| panic!("boom"), || forgot.set(true))
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
+        assert!(forgot.get());
     }
 
     #[test]
@@ -4484,12 +5617,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // /proc
     fn a_child_another_thread_starts_while_a_waiter_spawns_never_holds_its_claim() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
+        // /proc's fd links give resolved paths, so a TMPDIR through a symlink must match them.
+        let root = dir.path().canonicalize().unwrap();
         let claims: Vec<_> = (0..30)
-            .map(|n| dir.path().join(format!("w{n}.waiter.lock")))
+            .map(|n| root.join(format!("w{n}.waiter.lock")))
             .collect();
         let spawning = AtomicBool::new(true);
         let bystanders = std::thread::scope(|scope| {
@@ -4537,5 +5672,37 @@ mod tests {
             let _ = child.wait();
         }
         assert_eq!(holding, Vec::<u32>::new(), "bystanders inherited a claim");
+    }
+
+    fn refused_by(kind: std::io::ErrorKind) -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(kind)).context("write /x/SKILL.md")
+    }
+
+    #[test]
+    fn a_read_only_file_system_hints_a_bare_install() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::ReadOnlyFilesystem), false);
+        assert!(
+            format!("{err:#}").ends_with(
+                "; if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_refused_remove_hints_a_bare_install_remove() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::ReadOnlyFilesystem), true);
+        assert!(
+            format!("{err:#}").ends_with(
+                "; if this runs inside a lead's sandbox, run `scripts/install --remove` bare, as its own Bash call"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_error_no_sandbox_causes_gets_no_hint() {
+        let err = hint_a_bare_install(refused_by(std::io::ErrorKind::NotFound), false);
+        assert!(!format!("{err:#}").contains("sandbox"), "{err:#}");
     }
 }

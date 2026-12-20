@@ -70,3 +70,118 @@ mod tests {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "ran x\n");
     }
 }
+
+/// A fake authority's log that refuses its next appends with `refusals`, in
+/// order, and appends normally after them. It records every write ID it was sent.
+pub(crate) struct RefusingLog {
+    pub inner: crate::herd_log::InProcessLog,
+    refusals: std::sync::Mutex<std::collections::VecDeque<crate::herd_log::LogError>>,
+    pub tries: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+}
+
+impl RefusingLog {
+    pub fn new(refusals: impl IntoIterator<Item = crate::herd_log::LogError>) -> Self {
+        RefusingLog {
+            inner: crate::herd_log::InProcessLog::new(crate::herd_log::bodies),
+            refusals: std::sync::Mutex::new(refusals.into_iter().collect()),
+            tries: std::sync::Mutex::default(),
+        }
+    }
+
+    pub fn tried_ids(&self) -> Vec<String> {
+        let tries = self.tries.lock().unwrap();
+        tries.iter().map(|(id, _)| id.clone()).collect()
+    }
+}
+
+impl crate::herd_log::HerdLog for RefusingLog {
+    fn append(
+        &self,
+        herd: &str,
+        write_id: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        let now = std::time::Instant::now();
+        self.tries.lock().unwrap().push((write_id.to_string(), now));
+        match self.refusals.lock().unwrap().pop_front() {
+            Some(refusal) => Err(refusal),
+            None => self.inner.append(herd, write_id, body),
+        }
+    }
+
+    fn read_after(
+        &self,
+        herd: &str,
+        cursor: u64,
+    ) -> Result<Vec<crate::herd_log::Event>, crate::herd_log::LogError> {
+        self.inner.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, crate::herd_log::LogError> {
+        self.inner.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, crate::herd_log::LogError> {
+        self.inner.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), crate::herd_log::LogError> {
+        self.inner.compact(herd, through)
+    }
+}
+
+/// A follow of a host that has answered whatever request it is asked to follow, with code 0.
+pub(crate) fn answered(_herd: &str, seq: u64) -> Box<dyn crate::herd_log::Follow> {
+    struct Answered(u64);
+    impl crate::herd_log::Follow for Answered {
+        fn next(&mut self) -> Result<crate::herd_log::Followed, crate::herd_log::LogError> {
+            Ok(crate::herd_log::Followed::Event(crate::herd_log::Event {
+                seq: self.0 + 1,
+                write_id: "authority:done-1".into(),
+                body: serde_json::json!({"kind": "request.done", "request": self.0, "code": 0, "message": "resumed"}),
+            }))
+        }
+    }
+    Box::new(Answered(seq))
+}
+
+/// A request desk on `authority` and `herdr`, with no pull requests and this process as the caller.
+pub(crate) fn desk<'a>(
+    authority: crate::authority::EmbeddedAuthority,
+    paths: &'a crate::herd::Paths,
+    herdr: &'a (dyn crate::herdr::Herdr + Sync),
+    people: crate::host_loop::requests::People,
+) -> crate::host_loop::requests::Desk<'a> {
+    use crate::process::Procs;
+    const NO_PRS: crate::github::fake::FakePrs =
+        crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    crate::host_loop::requests::Desk {
+        authority,
+        paths,
+        herdr,
+        procs: &crate::process::ProcFs,
+        process: crate::ledger::Process {
+            pid,
+            start: crate::process::ProcFs.start(pid).unwrap(),
+        },
+        claude_dir: None,
+        live: |session| session.to_string(),
+        spawn_waiter: |_, _| Ok(()),
+        prs: &NO_PRS,
+        lfs: &crate::lfs_lock::GitLfs,
+        people,
+    }
+}
+
+/// Follows that hear nothing, for a host loop whose log can't say who follows it.
+pub(crate) fn quiet_follows() -> std::sync::Arc<crate::joined::Follows> {
+    struct Quiet;
+    impl crate::herd_log::Follow for Quiet {
+        fn next(&mut self) -> Result<crate::herd_log::Followed, crate::herd_log::LogError> {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(crate::herd_log::Followed::CaughtUp(0))
+        }
+    }
+    std::sync::Arc::new(|_: &str, _: u64| Box::new(Quiet) as Box<dyn crate::herd_log::Follow>)
+}

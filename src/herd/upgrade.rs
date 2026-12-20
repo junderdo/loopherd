@@ -10,10 +10,11 @@ use anyhow::{Context, Result, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::edit;
-use super::{Paths, SwitchValues, expand_home, lead_defaults, load};
+use super::{NEW_CARDS, Paths, SwitchValues, expand_home, lead_defaults, load, rename_new_cards};
 use crate::authority::{Backed, Backups};
 use prompt::{Anchored, Place, Placed, PromptEdit};
 
+mod gh_account;
 mod prompt;
 mod squash;
 
@@ -44,6 +45,16 @@ pub struct NewTemplate {
     /// What init also writes for it beyond the herd file and its prompt, each
     /// a heading naming where, and the text; shown, never written.
     pub elsewhere: Vec<(String, String)>,
+    /// What init also does for it beyond the herd file and its prompt.
+    pub on_apply: Option<OnApply>,
+}
+
+pub struct OnApply {
+    /// Run once the template is added; each heading says what it did or left
+    /// undone, over any text the human needs.
+    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+    /// Shown, as `elsewhere` is, when the template isn't added.
+    pub undone: Vec<(String, String)>,
 }
 
 /// The `[queue]` init writes without and with a routed template. The template
@@ -76,7 +87,8 @@ struct Herd<'a> {
 enum State {
     /// Already there, or not for this herd.
     Current,
-    Pending(Change),
+    /// Made together on one yes.
+    Pending(Vec<Change>),
     /// The change can't be placed without guessing, so it's shown, not made.
     Tailored {
         reason: String,
@@ -93,11 +105,11 @@ enum Change {
     /// it as it reads at each use.
     Prompt {
         file: PathBuf,
-        edit: &'static dyn PromptEdit,
+        edit: Box<dyn PromptEdit>,
     },
 }
 
-static MIGRATIONS: [Migration; 9] = [
+static MIGRATIONS: [Migration; 12] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -142,10 +154,17 @@ static MIGRATIONS: [Migration; 9] = [
     },
     Migration {
         id: "wayfinding",
-        explanation: "Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                      and :prototype tasks to it, resolved with that skill on a docs/ branch.",
+        explanation: "Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                      to it on a docs/ branch, with the labels and docs section init writes for them.",
         lead_reads_at_start: false,
         state: wayfinding,
+    },
+    Migration {
+        id: "wayfinding-order",
+        explanation: "Routes a GitHub issue with several wayfinding labels by research, then domain,\n\
+                      then prototype, as a local tracker does, rather than by gh's label order.",
+        lead_reads_at_start: false,
+        state: wayfinding_order,
     },
     Migration {
         id: "grill-batch",
@@ -161,7 +180,195 @@ static MIGRATIONS: [Migration; 9] = [
         lead_reads_at_start: true,
         state: |herd| lead_prompt(herd, &squash::SquashMerge),
     },
+    Migration {
+        id: "gh-account",
+        explanation: "Writes {gh_account} where the prompts and checks name the herd's gh account, so a\n\
+                      member pushes, and a check reads, as the account of the host that runs it. The herd\n\
+                      records the login as gh_account; the queue keeps it.",
+        lead_reads_at_start: true,
+        state: gh_account_prompts,
+    },
+    Migration {
+        id: "lead-new-tasks",
+        explanation: "Renames the lead's new_cards switch to new_tasks, its name now,\n\
+                      keeping its value; loopherd still reads new_cards.",
+        lead_reads_at_start: true,
+        state: new_tasks,
+    },
 ];
+
+/// Only in a herd init wrote, whose prompts each name the one account it
+/// recorded; a hand-written prompt is the human's to change.
+fn gh_account_prompts(herd: &Herd) -> State {
+    let by_init = herd
+        .doc
+        .to_string()
+        .lines()
+        .take_while(|line| line.starts_with('#'))
+        .any(|line| line.contains("Written by `loopherd init`"));
+    let Some(account) = crate::init::recorded_account(herd.paths, herd.name).filter(|_| by_init)
+    else {
+        return State::Current;
+    };
+    let edit = gh_account::GhAccount { account };
+    let mut changes = vec![];
+    if placeholders_inline(&mut herd.doc.clone(), &edit) {
+        let edit = edit.clone();
+        changes.push(Change::Herd(Box::new(move |doc| {
+            placeholders_inline(doc, &edit);
+        })));
+    }
+    if placeholders_in_checks(&mut herd.doc.clone(), &edit) {
+        let edit = edit.clone();
+        changes.push(Change::Herd(Box::new(move |doc| {
+            placeholders_in_checks(doc, &edit);
+        })));
+    }
+    // Prompts naming two logins or another login, or whose quoting can't hold the change.
+    let mut unplaced = vec![];
+    let mut files = BTreeSet::new();
+    for (name, table) in prompt_tables(herd.doc) {
+        let inline = table.get("prompt").and_then(Item::as_value);
+        if let Some(Placed::Unplaced { .. } | Placed::Unquotable) =
+            inline.and_then(|prompt| edit.place_in_toml(prompt))
+        {
+            unplaced.push(format!("{name}'s prompt"));
+        }
+        if let Some(file) = table.get("prompt_file").and_then(Item::as_str) {
+            files.insert(expand_home(file, &herd.paths.home));
+        }
+    }
+    for file in files {
+        let Ok(text) = herd.paths.definitions.read_prompt(&file) else {
+            continue;
+        };
+        match edit.place(&text) {
+            Placed::Edited(_) => changes.push(Change::Prompt {
+                file,
+                edit: Box::new(edit.clone()),
+            }),
+            Placed::Unplaced { .. } => {
+                let path = herd.paths.definitions.prompt_location(&file);
+                unplaced.push(path.display().to_string());
+            }
+            _ => {}
+        }
+    }
+    match (changes.is_empty(), unplaced.is_empty()) {
+        (false, _) => State::Pending(changes),
+        (true, true) => State::Current,
+        (true, false) => State::Tailored {
+            reason: format!(
+                "it names a gh account other than {}, or more than one, \
+                 or its quoting can't hold the change",
+                edit.account
+            ),
+            place: unplaced.join(", "),
+            snippet: format!(
+                "{{gh_account}}, in place of {} where a command runs gh as it",
+                edit.account
+            ),
+        },
+    }
+}
+
+/// Each `[template.<name>]` and the `[lead]`, the tables that hold a prompt, by name.
+fn prompt_tables(doc: &DocumentMut) -> impl Iterator<Item = (String, &dyn toml_edit::TableLike)> {
+    let templates = (doc
+        .get("template")
+        .and_then(Item::as_table_like)
+        .into_iter())
+    .flat_map(|templates| templates.iter())
+    .filter_map(|(name, t)| Some((format!("[template.{name}]"), t.as_table_like()?)));
+    let lead = doc.get("lead").and_then(Item::as_table_like);
+    templates.chain(lead.map(|lead| ("[lead]".to_string(), lead)))
+}
+
+/// Writes `{gh_account}` into each inline prompt that takes it; whether any did.
+fn placeholders_inline(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -> bool {
+    let mut placed = false;
+    if let Some(templates) = doc.get_mut("template").and_then(Item::as_table_like_mut) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                placed |= place_account(template, "prompt", edit);
+            }
+        }
+    }
+    if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+        placed |= place_account(lead, "prompt", edit);
+    }
+    placed
+}
+
+/// Writes `{gh_account}` in each template's `done` and `merged` that runs gh
+/// as the recorded account alone, recording it as the herd's `gh_account`,
+/// which the checks then no longer name (D388).
+fn placeholders_in_checks(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -> bool {
+    let mut placed = false;
+    if let Some(templates) = doc.get_mut("template").and_then(Item::as_table_like_mut) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                placed |= place_account(template, "done", edit);
+                placed |= place_account(template, "merged", edit);
+            }
+        }
+    }
+    let recorded = doc
+        .get("gh_account")
+        .and_then(Item::as_str)
+        .is_some_and(crate::init::is_github_name);
+    if placed && !recorded {
+        doc.insert("gh_account", value(&edit.account));
+    }
+    placed
+}
+
+/// Whether `table`'s string `key` named the account and now says
+/// `{gh_account}`, in its own quoting and with its comments kept.
+fn place_account(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    edit: &gh_account::GhAccount,
+) -> bool {
+    let Some(item) = table.get_mut(key) else {
+        return false;
+    };
+    let Some(old) = item.as_value() else {
+        return false;
+    };
+    let new = match edit.place_in_toml(old) {
+        Some(Placed::Edited(new)) => new,
+        // A check also names the login as the repo's owner, so it is
+        // replaced only where it follows `--user`.
+        Some(Placed::Unquotable) => match after_user(old, edit) {
+            Some(new) => new,
+            None => return false,
+        },
+        _ => return false,
+    };
+    *item = Item::Value(new);
+    true
+}
+
+/// `old` with `--user <account>` written `--user {gh_account}` in its raw
+/// text, when that is what the edit makes of it.
+fn after_user(old: &toml_edit::Value, edit: &gh_account::GhAccount) -> Option<toml_edit::Value> {
+    let Placed::Edited(edited) = edit.place(old.as_str()?) else {
+        return None;
+    };
+    let toml_edit::Value::String(formatted) = old else {
+        return None;
+    };
+    let raw = formatted.as_repr()?.as_raw().as_str()?;
+    let user = format!("--user {}", edit.account);
+    let raw = raw.replace(
+        &user,
+        &format!("--user {}", crate::herd::gh_account::PLACEHOLDER),
+    );
+    let mut new: toml_edit::Value = raw.parse().ok()?;
+    *new.decor_mut() = old.decor().clone();
+    (new.as_str() == Some(edited.as_str())).then_some(new)
+}
 
 /// A local source cuts each id to fit; elsewhere `<herd>-grill-batch-<number>`
 /// must. Not for a herd whose tracker can't be read, which init couldn't render it for.
@@ -180,6 +387,58 @@ fn wayfinding(herd: &Herd) -> State {
         _ if member_name_fits(herd, "research") => template(herd, "wayfinding"),
         _ => State::Current,
     }
+}
+
+/// The skill init's GitHub source took from the first wayfinding label in gh's order.
+const API_ORDER_WAYFINDING_SKILL: &str = r#"([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0])"#;
+
+fn wayfinding_order(herd: &Herd) -> State {
+    let source = herd.doc.get("queue").and_then(|q| q.get("source"));
+    let Some(source) = source.and_then(Item::as_value) else {
+        return State::Current;
+    };
+    if !source
+        .as_str()
+        .is_some_and(|s| s.contains(API_ORDER_WAYFINDING_SKILL))
+    {
+        return State::Current;
+    }
+    let Some(ordered) = ordered_wayfinding(source) else {
+        return State::Tailored {
+            reason: "its quoting can't hold the change".into(),
+            place: "[queue]'s source".into(),
+            snippet: format!(
+                "{} in place of {API_ORDER_WAYFINDING_SKILL}",
+                crate::init::GITHUB_WAYFINDING_SKILL
+            ),
+        };
+    };
+    State::Pending(vec![Change::Herd(Box::new(move |doc| {
+        // In place: insert would clear the comment above the key.
+        if let Some(source) = doc.get_mut("queue").and_then(|q| q.get_mut("source")) {
+            *source = Item::Value(ordered.clone());
+        }
+    }))])
+}
+
+/// `source` with init's ordered wayfinding pick in place of the API-order
+/// one, in its own quoting; none when that quoting escapes the old pick.
+fn ordered_wayfinding(source: &Value) -> Option<Value> {
+    let Value::String(formatted) = source else {
+        return None;
+    };
+    let raw = formatted.as_repr()?.as_raw().as_str()?;
+    if raw.matches(API_ORDER_WAYFINDING_SKILL).count() != 1 {
+        return None;
+    }
+    let raw = raw.replacen(
+        API_ORDER_WAYFINDING_SKILL,
+        crate::init::GITHUB_WAYFINDING_SKILL,
+        1,
+    );
+    let mut new: Value = raw.parse().ok()?;
+    *new.decor_mut() = source.decor().clone();
+    Some(new)
 }
 
 fn local_tracker(herd: &Herd) -> Option<bool> {
@@ -361,7 +620,9 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
                 None | Some(Placed::Has) => return State::Current,
                 Some(Placed::Edited(_)) => {
-                    return State::Pending(Change::Herd(Box::new(|doc| place_inline(doc, edit))));
+                    return State::Pending(vec![Change::Herd(Box::new(|doc| {
+                        place_inline(doc, edit)
+                    }))]);
                 }
                 Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
                 Some(Placed::Unquotable) => (None, source, prompt),
@@ -380,7 +641,10 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
             let source = path.display().to_string();
             match edit.place(&text) {
                 Placed::Has => return State::Current,
-                Placed::Edited(_) => return State::Pending(Change::Prompt { file, edit }),
+                Placed::Edited(_) => {
+                    let edit = Box::new(edit);
+                    return State::Pending(vec![Change::Prompt { file, edit }]);
+                }
                 Placed::Unplaced { matches } => (Some(matches), source, text),
                 Placed::Unquotable => (None, source, text),
             }
@@ -442,11 +706,24 @@ fn follow_ups_ready(herd: &Herd) -> State {
     let on = herd.defaults.follow_ups_ready.unwrap_or(false);
     match herd.doc.get("lead").and_then(Item::as_table_like) {
         Some(lead) if !lead.contains_key("follow_ups_ready") => {
-            State::Pending(Change::Herd(Box::new(move |doc| {
+            State::Pending(vec![Change::Herd(Box::new(move |doc| {
                 if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
                     lead.insert("follow_ups_ready", value(on));
                 }
-            })))
+            }))])
+        }
+        _ => State::Current,
+    }
+}
+
+fn new_tasks(herd: &Herd) -> State {
+    match herd.doc.get("lead").and_then(Item::as_table_like) {
+        Some(lead) if lead.contains_key(NEW_CARDS) => {
+            State::Pending(vec![Change::Herd(Box::new(|doc| {
+                if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+                    rename_new_cards(lead);
+                }
+            }))])
         }
         _ => State::Current,
     }
@@ -500,7 +777,7 @@ pub fn upgrade(
     for herd in &herds {
         // A name that can't be a herd's fails the run rather than being skipped.
         paths.definitions.location(herd)?;
-        if let Err(invalid) = super::checked(herd, paths) {
+        if let Err(invalid) = super::checked_alone(herd, paths) {
             if herd_named {
                 bail!("{herd}: {invalid}");
             }
@@ -522,7 +799,7 @@ pub fn pending(
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
     for herd in paths.definitions.names()? {
-        if super::checked(&herd, paths).is_err() {
+        if super::checked_alone(&herd, paths).is_err() {
             continue;
         }
         let ids = offered(paths, &herd, &defaults, local_tracker)?;
@@ -614,7 +891,7 @@ fn upgrade_herd(
         let header = format!("{} — {}", migration.id, migration.explanation);
         let decline = match state(migration, &doc) {
             State::Current => continue,
-            State::Pending(change) => {
+            State::Pending(changes) => {
                 writeln!(out, "{header}")?;
                 if migration.lead_reads_at_start && how.running_leads.contains(herd) {
                     writeln!(
@@ -622,72 +899,35 @@ fn upgrade_herd(
                         "lead-{herd} is running; it reads this at its next restart or revive."
                     )?;
                 }
-                let (shown, was, now) = match &change {
-                    Change::Herd(change) => {
-                        let mut after = doc.clone();
-                        change(&mut after);
-                        (file.clone(), doc.to_string(), after.to_string())
-                    }
-                    Change::Prompt { file, edit } => match placed_in_file(paths, file, *edit)? {
-                        Some((was, now)) => (paths.definitions.prompt_location(file), was, now),
-                        None => continue,
-                    },
-                };
-                let shown = shown.display().to_string();
-                let diff = similar::TextDiff::from_lines(&was, &now);
-                write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
-                if ask(input, out, "Apply?", true)? {
-                    match change {
-                        Change::Herd(_) => {
-                            // Worked out again under the lock, so a hand edit
-                            // made while the offer waited is kept.
-                            let mut why = NO_LONGER_TAKES;
-                            let applied = edit(paths, herd, |doc| match state(migration, doc) {
-                                State::Pending(Change::Herd(change)) => {
-                                    paths
-                                        .definitions
-                                        .back_up(Backed::Definition(herd), backups)?;
-                                    change(doc);
-                                    Ok(true)
-                                }
-                                State::Current => {
-                                    // Current also means the migration is no longer for this herd.
-                                    why = "changed and no longer needs it";
-                                    Ok(false)
-                                }
-                                _ => Ok(false),
-                            })?;
-                            if !applied {
-                                not_applied(out, &file, why)?;
-                            }
+                let mut offered = vec![];
+                for change in changes {
+                    let (shown, was, now) = match &change {
+                        Change::Herd(change) => {
+                            let mut after = doc.clone();
+                            change(&mut after);
+                            (file.clone(), doc.to_string(), after.to_string())
                         }
                         Change::Prompt { file, edit } => {
-                            let mut has = false;
-                            let applied = paths.definitions.update_prompt(
-                                &file,
-                                Box::new(|was, _| match edit.place(was) {
-                                    Placed::Edited(now) => {
-                                        paths
-                                            .definitions
-                                            .back_up(Backed::Prompt(&file), backups)?;
-                                        Ok(Some(now))
-                                    }
-                                    placed => {
-                                        has = placed == Placed::Has;
-                                        Ok(None)
-                                    }
-                                }),
-                            )?;
-                            if !applied {
-                                let path = paths.definitions.prompt_location(&file);
-                                let why = if has {
-                                    "already has this change"
-                                } else {
-                                    NO_LONGER_TAKES
-                                };
-                                not_applied(out, &path, why)?;
+                            match placed_in_file(paths, file, edit.as_ref())? {
+                                Some((was, now)) => {
+                                    (paths.definitions.prompt_location(file), was, now)
+                                }
+                                None => continue,
                             }
                         }
+                    };
+                    let shown = shown.display().to_string();
+                    let diff = similar::TextDiff::from_lines(&was, &now);
+                    write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
+                    offered.push(change);
+                }
+                if offered.is_empty() {
+                    continue;
+                }
+                if ask(input, out, "Apply?", true)? {
+                    for change in offered {
+                        let pending = |doc: &DocumentMut| state(migration, doc);
+                        apply(paths, herd, &pending, change, backups, out)?;
                     }
                     false
                 } else {
@@ -711,10 +951,7 @@ fn upgrade_herd(
                     Err(e) => {
                         writeln!(out, "Not applied: can't render it: {e:#}")?;
                         if ask(input, out, "Stop offering this?", false)? {
-                            paths
-                                .definitions
-                                .back_up(Backed::Definition(herd), backups)?;
-                            edit(paths, herd, |doc| {
+                            edit(paths, herd, Some(backups), |doc| {
                                 add_declined(doc, migration.id);
                                 Ok(true)
                             })?;
@@ -779,6 +1016,7 @@ fn upgrade_herd(
                         None => {}
                     }
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else if let Some((prompt, _)) = prompt
                     .as_ref()
@@ -800,6 +1038,7 @@ fn upgrade_herd(
                         path.display()
                     )?;
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
                     let (was, now) = (doc.to_string(), after.to_string());
@@ -821,7 +1060,7 @@ fn upgrade_herd(
                             paths.definitions.create_prompt(prompt, text)?;
                         }
                         let mut named = false;
-                        let added = edit(paths, herd, |doc| {
+                        let added = edit(paths, herd, Some(backups), |doc| {
                             named = prompt
                                 .as_ref()
                                 .is_some_and(|(prompt, _)| names_prompt(doc, paths, prompt));
@@ -834,9 +1073,6 @@ fn upgrade_herd(
                             {
                                 return Ok(false);
                             }
-                            paths
-                                .definitions
-                                .back_up(Backed::Definition(herd), backups)?;
                             if let Some(queue) = &new.queue {
                                 route(doc, queue)?;
                             }
@@ -855,6 +1091,8 @@ fn upgrade_herd(
                                 "Not applied: {} changed while the offer waited.",
                                 file.display()
                             )?;
+                        } else if let Some(on_apply) = &new.on_apply {
+                            show_elsewhere(out, &(on_apply.run)())?;
                         }
                         false
                     } else {
@@ -876,16 +1114,86 @@ fn upgrade_herd(
             }
         };
         if decline {
-            paths
-                .definitions
-                .back_up(Backed::Definition(herd), backups)?;
-            edit(paths, herd, |doc| {
+            edit(paths, herd, Some(backups), |doc| {
                 add_declined(doc, migration.id);
                 Ok(true)
             })?;
         }
     }
     Ok(())
+}
+
+/// Makes `change`, worked out again as its file reads now, so a hand edit
+/// made while the offer waited is kept; `pending` is the migration's state
+/// over a herd file.
+fn apply(
+    paths: &Paths,
+    herd: &str,
+    pending: &dyn Fn(&DocumentMut) -> State,
+    change: Change,
+    backups: &mut Backups,
+    out: &mut dyn Write,
+) -> Result<()> {
+    match change {
+        Change::Herd(_) => {
+            let mut why = NO_LONGER_TAKES;
+            let applied = edit(paths, herd, Some(backups), |doc| {
+                let change = match pending(doc) {
+                    State::Pending(changes) => changes.into_iter().find_map(|c| match c {
+                        Change::Herd(change) => Some(change),
+                        Change::Prompt { .. } => None,
+                    }),
+                    State::Current => {
+                        // Current also means the migration is no longer for this herd.
+                        why = "changed and no longer needs it";
+                        None
+                    }
+                    _ => None,
+                };
+                let Some(change) = change else {
+                    return Ok(false);
+                };
+                change(doc);
+                Ok(true)
+            })?;
+            if !applied {
+                not_applied(out, &paths.definitions.location(herd)?, why)?;
+            }
+        }
+        Change::Prompt { file, edit } => {
+            let mut has = false;
+            let applied = paths.definitions.update_prompt(
+                &file,
+                Box::new(|was, _| match edit.place(was) {
+                    Placed::Edited(now) => {
+                        paths.definitions.back_up(Backed::Prompt(&file), backups)?;
+                        Ok(Some(now))
+                    }
+                    placed => {
+                        has = placed == Placed::Has;
+                        Ok(None)
+                    }
+                }),
+            )?;
+            if !applied {
+                let path = paths.definitions.prompt_location(&file);
+                let why = if has {
+                    "already has this change"
+                } else {
+                    NO_LONGER_TAKES
+                };
+                not_applied(out, &path, why)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
+    match &new.on_apply {
+        Some(on_apply) => show_elsewhere(out, &on_apply.undone),
+        None => Ok(()),
+    }
 }
 
 fn show_elsewhere(out: &mut dyn Write, elsewhere: &[(String, String)]) -> Result<()> {
@@ -1024,6 +1332,7 @@ merge = false # the human merges
                 prompt: Some(("h-grill.md".into(), "grill {number}\n".into())),
                 queue: None,
                 elsewhere: vec![],
+                on_apply: None,
             },
             "wayfinding" => NewTemplate {
                 table:
@@ -1040,6 +1349,7 @@ merge = false # the human merges
                     ),
                 }),
                 elsewhere: vec![],
+                on_apply: None,
             },
             _ => bail!("no template {template}"),
         })
@@ -1146,6 +1456,54 @@ merge = false # the human merges
             ),
             "{printed}"
         );
+    }
+
+    /// LED with follow_ups_ready, so only lead-new-tasks is pending, and `new_cards`.
+    fn with_new_cards() -> String {
+        LED.replace(
+            "merge = false # the human merges\n",
+            "merge = false # the human merges\nfollow_ups_ready = false\n\
+             # Files follow-ups.\nnew_cards = true # mine\n",
+        )
+    }
+
+    #[test]
+    fn a_yes_renames_new_cards_to_new_tasks_keeping_its_value_and_comments() {
+        let (_dir, paths) = herds(&with_new_cards());
+        let file = paths.herds_dir().join("h.toml").display().to_string();
+        let printed = answered(&paths, Some("h"), "y\n", &["h"]);
+        assert_eq!(
+            text(&paths),
+            with_new_cards().replace("new_cards = true", "new_tasks = true")
+        );
+        assert!(
+            printed.starts_with(&format!(
+                "lead-new-tasks — Renames the lead's new_cards switch to new_tasks, its name now,\n\
+                 keeping its value; loopherd still reads new_cards.\n\
+                 lead-h is running; it reads this at its next restart or revive.\n\
+                 --- {file}\n"
+            )),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("-new_cards = true # mine\n+new_tasks = true # mine\n"),
+            "{printed}"
+        );
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn a_lead_without_new_cards_has_nothing_to_rename() {
+        let current = with_new_cards().replace("new_cards", "new_tasks");
+        let (_dir, paths) = herds(&current);
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+        assert_eq!(text(&paths), current);
     }
 
     const MERGED_BY_HAND: &str = "merged = \"GH_TOKEN=$(gh auth token --user me) gh pr list --head {branch} --state merged --json number --jq length | grep -qx 1\"\n";
@@ -1320,6 +1678,54 @@ merge = false # the human merges
         assert_eq!(names, ["h.toml"]);
     }
 
+    /// Runs an upgrade of h answering `answer`, with the herd file rewritten
+    /// to `meanwhile` while the first question waits.
+    fn answered_after(paths: &Paths, meanwhile: &str, answer: &'static [u8]) -> Result<()> {
+        let file = paths.herds_dir().join("h.toml");
+        let mut input = Meanwhile {
+            meanwhile: Some(|| fs::write(&file, meanwhile).unwrap()),
+            answer,
+        };
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        upgrade(paths, Some("h"), how, &mut vec![])
+    }
+
+    #[test]
+    fn a_yes_refused_because_the_file_went_invalid_while_the_offer_waited_leaves_no_backup() {
+        let (_dir, paths) = herds(LED);
+        let repoless = LED.replace("repo = \"/src/repo\"\n", "");
+
+        let err = answered_after(&paths, &repoless, b"y\n").unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
+    #[test]
+    fn a_decline_refused_because_the_herd_is_already_invalid_leaves_no_backup() {
+        let (_dir, paths) = herds(LED);
+        let repoless = LED.replace("repo = \"/src/repo\"\n", "");
+
+        let err = answered_after(&paths, &repoless, b"n\n").unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
     #[test]
     fn a_yes_after_the_lead_was_removed_while_the_offer_waited_does_not_claim_the_change() {
         let (_dir, paths) = herds(LED);
@@ -1464,6 +1870,30 @@ merge = false # the human merges
             "{printed}"
         );
         assert!(text(&paths).contains("follow_ups_ready = false"));
+    }
+
+    #[test]
+    fn a_herd_another_herd_on_its_repo_also_makes_the_default_is_still_upgraded() {
+        let (_dir, paths) = herds(&format!("default = true\n{LED}"));
+        let other = "default = true\nrepo = \"/src/repo\"\n";
+        fs::write(paths.herds_dir().join("b.toml"), other).unwrap();
+
+        let named = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(!named.contains("default:"), "{named}");
+        assert!(text(&paths).contains("follow_ups_ready = false"), "{named}");
+        let running_leads = BTreeSet::new();
+        let mut every = vec![];
+        let listing = Upgrade {
+            running_leads: &running_leads,
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: None,
+            render: &render,
+            local_tracker: &|_| Some(false),
+        };
+        upgrade(&paths, None, listing, &mut every).unwrap();
+        let every = String::from_utf8(every).unwrap();
+        assert!(!every.contains("skipped"), "{every}");
     }
 
     #[test]
@@ -1672,6 +2102,21 @@ merge = false # the human merges
         assert_eq!(listing(&paths), ["h.toml"]);
     }
 
+    #[test]
+    fn a_grill_refused_because_the_file_went_invalid_while_the_offer_waited_leaves_no_backup() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let repoless = GRILLLESS.replace("repo = \"/src/repo\"\n", "");
+
+        let err = grill_applied_after(&paths, &repoless).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
+    }
+
     /// The herds dir's file names, sorted, without dot files.
     fn listing(paths: &Paths) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(paths.herds_dir())
@@ -1737,8 +2182,8 @@ merge = false # the human merges
         assert_eq!(
             printed,
             format!(
-                "wayfinding — Adds [template.wayfinding] and routes the queue's wayfinding:research, :domain\n\
-                 and :prototype tasks to it, resolved with that skill on a docs/ branch.\n\
+                "wayfinding — Adds [template.wayfinding] and routes wayfinding:research, :domain and :prototype tasks\n\
+                 to it on a docs/ branch, with the labels and docs section init writes for them.\n\
                  --- {file}\n\
                  +++ {file}\n\
                  @@ -2,9 +2,9 @@\n \
@@ -2497,5 +2942,172 @@ merge = false # the human merges
                 "{prompt}"
             );
         }
+    }
+
+    const BY_INIT: &str = "# Herd h: one worker per ready GitHub issue in acme/widgets.\n\
+        # Written by `loopherd init`; yours to edit.\n";
+
+    const PUSH_AS_ACME: &str =
+        "Push as acme with `GH_TOKEN=$(gh auth token --user acme) git push`.\n";
+
+    const MERGED_AS_ACME: &str =
+        "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets";
+
+    /// The herd file's own record of acme, as init writes it now.
+    const ACME_RECORDED: &str = "gh_account = \"acme\"\n";
+
+    const MERGED_AS_PLACEHOLDER: &str =
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets";
+
+    fn issue_herd(prompt: &str, merged: &str) -> String {
+        format!(
+            "repo = \"/src/repo\"\n\n[queue]\ntemplate = \"issue\"\nsource = \"list\"\nmax = 2\n\n\
+             [template.issue]\nparams = [\"number\"]\nprompt = '''\n{prompt}'''\nmerged = {merged:?}\n"
+        )
+    }
+
+    fn offers_gh_account(herd: &str) -> bool {
+        let (_dir, paths) = herds(herd);
+        let pending = pending(&paths, &|_| Some(false)).unwrap();
+        pending.iter().any(|(_, ids)| ids.contains(&"gh-account"))
+    }
+
+    #[test]
+    fn gh_account_is_offered_only_to_a_herd_init_wrote_that_records_an_account() {
+        let herd = issue_herd(PUSH_AS_ACME, MERGED_AS_ACME);
+        assert!(offers_gh_account(&format!("{BY_INIT}{herd}")));
+
+        assert!(!offers_gh_account(&herd), "hand-written");
+        let unrecorded = issue_herd(PUSH_AS_ACME, "gh pr list --repo acme/widgets");
+        assert!(!offers_gh_account(&format!("{BY_INIT}{unrecorded}")));
+        let prompt_placed = issue_herd(
+            "Push with `gh auth token --user {gh_account}`.\n",
+            MERGED_AS_ACME,
+        );
+        assert!(
+            offers_gh_account(&format!("{BY_INIT}{prompt_placed}")),
+            "its check still names acme"
+        );
+        let placed = issue_herd(
+            "Push with `gh auth token --user {gh_account}`.\n",
+            MERGED_AS_PLACEHOLDER,
+        );
+        assert!(!offers_gh_account(&format!(
+            "{BY_INIT}{ACME_RECORDED}{placed}"
+        )));
+    }
+
+    #[test]
+    fn a_prompt_naming_two_logins_is_shown_for_a_hand_edit_not_skipped() {
+        let prompt = "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
+        let herd = format!(
+            "{BY_INIT}{ACME_RECORDED}{}",
+            issue_herd(prompt, MERGED_AS_PLACEHOLDER)
+        );
+        let (_dir, paths) = herds(&herd);
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains(
+                "Not applied: it names a gh account other than acme, or more than one, or its \
+                 quoting can't hold the change. It belongs in [template.issue]'s prompt:\n  \
+                 {gh_account}, in place of acme where a command runs gh as it\n"
+            ),
+            "{shown}"
+        );
+        let after: toml::Table = text(&paths).parse().unwrap();
+        assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_a_login_the_herd_does_not_record_is_shown_for_a_hand_edit() {
+        let prompt = "Push as bot with `GH_TOKEN=$(gh auth token --user bot) git push`.\n";
+        let herd = format!(
+            "{BY_INIT}{ACME_RECORDED}{}",
+            issue_herd(prompt, MERGED_AS_PLACEHOLDER)
+        );
+        let (_dir, paths) = herds(&herd);
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains(
+                "Not applied: it names a gh account other than acme, or more than one, or its \
+                 quoting can't hold the change. It belongs in [template.issue]'s prompt:\n"
+            ),
+            "{shown}"
+        );
+        let after: toml::Table = text(&paths).parse().unwrap();
+        assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
+    }
+
+    #[test]
+    fn a_yes_to_gh_account_rewrites_the_prompt_and_the_check_and_records_the_account() {
+        let (_dir, paths) = herds(&format!(
+            "{BY_INIT}{}",
+            issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+        ));
+
+        let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        assert!(
+            shown.contains("gh-account — Writes {gh_account}"),
+            "{shown}"
+        );
+        let herd: toml::Table = text(&paths).parse().unwrap();
+        let issue = &herd["template"]["issue"];
+        assert_eq!(
+            issue["prompt"].as_str(),
+            Some(
+                "Push as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git push`.\n"
+            )
+        );
+        assert_eq!(issue["merged"].as_str(), Some(MERGED_AS_PLACEHOLDER));
+        assert_eq!(herd["gh_account"].as_str(), Some("acme"));
+        assert_eq!(
+            crate::init::recorded_account(&paths, "h").as_deref(),
+            Some("acme")
+        );
+    }
+
+    #[test]
+    fn a_yes_to_gh_account_replaces_a_recorded_key_that_is_not_a_login() {
+        for bad in ["gh_account = \"\"\n", "gh_account = \"acme corp\"\n"] {
+            let (_dir, paths) = herds(&format!(
+                "{BY_INIT}{bad}{}",
+                issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+            ));
+
+            answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+            let herd: toml::Table = text(&paths).parse().unwrap();
+            assert_eq!(herd["gh_account"].as_str(), Some("acme"), "{bad}");
+            assert_eq!(
+                crate::init::recorded_account(&paths, "h").as_deref(),
+                Some("acme"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_account_rewrites_only_the_checks_that_run_gh_as_the_recorded_account() {
+        let as_bob = "GH_TOKEN=$(gh auth token --user bob) gh pr list";
+        let herd = format!(
+            "{BY_INIT}{}\n[template.other]\nparams = []\nprompt = \"go\"\ndone = {as_bob:?}\n",
+            issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+        );
+        let (_dir, paths) = herds(&herd);
+
+        answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        let herd: toml::Table = text(&paths).parse().unwrap();
+        let templates = &herd["template"];
+        assert_eq!(
+            templates["issue"]["merged"].as_str(),
+            Some(MERGED_AS_PLACEHOLDER)
+        );
+        assert_eq!(templates["other"]["done"].as_str(), Some(as_bob));
     }
 }

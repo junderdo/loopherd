@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::handoff;
 use crate::herd::{self, MergeGuard, Paths};
-use crate::ledger::{AgentRecord, Ledger};
+use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::process::Procs;
 use crate::spawn::SpawnRequest;
 use crate::worker_sandbox::WorkerSandbox;
@@ -395,12 +395,23 @@ fn lead_worktrees(paths: &Paths) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The lead whose sandboxed Claude started process `me`: an ancestor run with
-/// `--settings` naming that lead's settings file. A lead can't change its own
-/// Claude's command line, as it can its ledger entry. Errs when an ancestor
-/// runs a lead from another config dir, which this loopherd can't vouch for.
-pub fn calling_lead(paths: &Paths, procs: &dyn Procs, me: u32) -> Result<Option<String>> {
+/// The lead whose Claude started process `me`: an ancestor run with
+/// `--settings` naming that lead's settings file, or one the ledger claims as
+/// a kept lead's process, so a lead relaunched without its settings is still
+/// one. Errs when an ancestor runs a lead from another config dir, which this
+/// loopherd can't vouch for.
+pub fn calling_lead(
+    paths: &Paths,
+    ledger: &dyn Ledger,
+    procs: &dyn Procs,
+    me: u32,
+) -> Result<Option<String>> {
     let dir = paths.config_dir().join("sandbox");
+    // Unreadable, it leaves the command line to tell.
+    let claimed: Vec<(String, Process)> = (ledger.entries().into_iter().flatten())
+        .filter(|(name, lead)| !lead.retired && lead.is_lead() && lead_file(paths, name).is_file())
+        .filter_map(|(name, lead)| Some((name, lead.process?)))
+        .collect();
     let mut pid = procs.parent(me);
     while let Some(p) = pid.filter(|&p| p > 1) {
         let settings = procs.cmdline(p).into_iter().flat_map(|args| {
@@ -428,6 +439,13 @@ pub fn calling_lead(paths: &Paths, procs: &dyn Procs, me: u32) -> Result<Option<
                     paths.config_dir().display()
                 );
             }
+        }
+        let started = procs.start(p);
+        if let Some((name, _)) = claimed
+            .iter()
+            .find(|(_, process)| process.pid == p && Some(process.start) == started)
+        {
+            return Ok(Some(name.clone()));
         }
         pid = procs.parent(p);
     }
@@ -1092,8 +1110,11 @@ fn start(
             Err(_) => true,
         };
         // Owed before the new PATH is kept, so a caller killed before restarting the broker still owes it.
+        let kept_path = set(&kept.path);
         if changed {
-            crate::broker::owe_restart(paths, name)?;
+            crate::broker::owe_restart(paths, name, kept_path.as_deref())?;
+        } else {
+            crate::broker::owe_restart_for_kept(paths, name, kept_path.as_deref())?;
         }
         let file = lead_file(paths, name);
         std::fs::write(&file, serde_json::to_string_pretty(&kept)? + "\n")
@@ -2121,6 +2142,32 @@ pub fn launched_with_settings(paths: &Paths, name: &str, claude_args: &[String])
         .any(|pair| pair[0] == "--settings" && pair[1] == file)
 }
 
+/// The flags loopherd's launch passes lead `name` that `args`, a command line,
+/// lack or pass with another file.
+pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<String> {
+    let mcp = mcp_file(paths, name).display().to_string();
+    let mut missing = vec![];
+    if !launched_with_settings(paths, name, args) {
+        missing.push(format!(
+            "--settings {}",
+            settings_file(paths, name).display()
+        ));
+    }
+    if !args.iter().any(|a| a == "--strict-mcp-config") {
+        missing.push("--strict-mcp-config".into());
+    }
+    // It takes every value up to the next flag.
+    let mut mcp_values = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--mcp-config")
+        .flat_map(|(at, _)| args[at + 1..].iter().take_while(|a| !a.starts_with('-')));
+    if !mcp_values.any(|value| *value == mcp) {
+        missing.push(format!("--mcp-config {mcp}"));
+    }
+    missing
+}
+
 /// `args` without `--settings` and the MCP flags, which loopherd adds to each lead's launch.
 pub fn without_launch_flags(args: &[String]) -> Vec<String> {
     let mut kept = vec![];
@@ -2140,25 +2187,30 @@ pub fn without_launch_flags(args: &[String]) -> Vec<String> {
     kept
 }
 
-/// Checks a running lead was launched with its settings, as `claude_args`
-/// record, that they match its herd's current switches, and what the human's
-/// own settings loosen, and that its args are allowlisted. Under `require` one
+/// Checks running lead `lead` of `herd` was launched with its settings, as
+/// its live Claude's command line shows, else as its `claude_args` record,
+/// that they match its herd's current switches, and what the human's own
+/// settings loosen, and that its args are allowlisted. Under `require` one
 /// launched without them, loosened, with other args, or with Unix sockets
-/// open, as `sockets_unblocked` records, is refused.
+/// open, as its `sockets_unblocked` records, is refused.
 pub fn check_running(
     paths: &Paths,
-    name: &str,
+    procs: &dyn Procs,
+    lead: &AgentRecord,
     herd: &str,
-    claude_args: &[String],
-    sockets_unblocked: Option<&str>,
 ) -> Result<Running> {
+    let name = lead.name.as_str();
+    let sockets_unblocked = lead.sockets_unblocked.as_deref();
+    let live = crate::process::live(procs, lead.process).and_then(|p| procs.cmdline(p.pid));
+    // The live line judges only the launch flags: it starts with the program, not args.
+    let launched = live.as_deref().unwrap_or(&lead.claude_args);
     let (_, mode) = herd::lead_sandbox(paths, herd)?;
     refuse_on_windows(paths, name, herd)?;
     let file = settings_file(paths, name);
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let args = match Lead::kept(paths, name)? {
         Some(kept) => without_launch_flags(&kept.args),
-        None => without_launch_flags(claude_args),
+        None => without_launch_flags(&lead.claude_args),
     };
     let disallowed = disallowed_args(herd, &args, None);
     if let Some(refusal) = disallowed_refusal(paths, name, herd, &disallowed, ArgsFrom::Kept)? {
@@ -2168,7 +2220,7 @@ pub fn check_running(
         .iter()
         .map(|arg| disallowed_warning(name, &arg.line))
         .collect();
-    if !claude_args.iter().any(|a| a == "--strict-mcp-config") {
+    if !launched.iter().any(|a| a == "--strict-mcp-config") {
         warnings.push(format!(
             "{name} was started with every MCP server you configure, not only its herd's \
              [lead] mcp_servers; {resume}"
@@ -2177,12 +2229,12 @@ pub fn check_running(
     // Only install = true, which Windows refuses, changes a herd's switches there; settings an
     // older loopherd wrote go unreported.
     if paths.native_windows {
-        if !launched_with_settings(paths, name, claude_args) {
+        if !launched_with_settings(paths, name, launched) {
             warnings.push(format!("{}; {resume}", without_settings_warning(name)));
         }
         return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
-    if !launched_with_settings(paths, name, claude_args) {
+    if !launched_with_settings(paths, name, launched) {
         let why = "it was started without its sandbox";
         if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
             return Err(credentials_refusal(
@@ -2358,12 +2410,15 @@ const PROTECTED_IN_CLAUDE: [(&str, bool); 12] = [
 /// What in the state dir is the human's or the shepherd's, denied by name
 /// to the file tools, which the sandbox doesn't cover. `true` marks a
 /// directory. Every mailbox and watch file is in `reports/`, which the
-/// lead's report and watch write from outside its sandbox.
-const KEPT_FROM_FILE_TOOLS: [(&str, bool); 6] = [
+/// lead's report and watch write from outside its sandbox. The globs are
+/// named shepherds' records.
+const KEPT_FROM_FILE_TOOLS: [(&str, bool); 8] = [
     ("reports", true),
     ("paused", true),
     ("shepherd.json", false),
     ("shepherd.json.lock", false),
+    ("shepherd-*.json", false),
+    ("shepherd-*.json.lock", false),
     ("ledger.json", false),
     ("ledger.lock", false),
 ];
@@ -2374,19 +2429,19 @@ const KEPT_FROM_FILE_TOOLS: [(&str, bool); 6] = [
 pub fn create_state(paths: &Paths, name: &str) -> Result<()> {
     let state = paths.state.as_path();
     let requests = crate::broker::requests_dir(paths, name);
-    // Every herd's lead and the shepherd, so one started later sits in a folder a literal deny names.
-    let leads: Vec<String> = paths
-        .definitions
-        .names()?
-        .into_iter()
+    // Every herd's lead and every shepherd a herd names, so one started later
+    // sits in a folder a literal deny names.
+    let leads: Vec<String> = (paths.definitions.names()?.into_iter())
         .filter_map(|herd| crate::lead::lead_name(&herd).ok())
         .collect();
+    let (herds, _) = herd::shepherds(paths)?;
+    let shepherds = herds.into_iter().map(|h| h.shepherd);
+    let mut agents: Vec<String> = leads.iter().cloned().chain(shepherds).collect();
+    agents.extend([name.to_string(), crate::context::SHEPHERD.to_string()]);
+    agents.sort();
+    agents.dedup();
     let broker = state.join("broker");
-    let handoffs = leads
-        .iter()
-        .map(String::as_str)
-        .chain([name, crate::context::SHEPHERD])
-        .map(|agent| handoff::dir(state, agent));
+    let handoffs = agents.iter().map(|agent| handoff::dir(state, agent));
     for dir in [state.to_path_buf(), paths.locks_dir()]
         .into_iter()
         .chain(handoffs)
@@ -2479,14 +2534,18 @@ fn settings_on(
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),
     }));
+    deny.extend(serving_authority(config).map(|dir| read_rule(&dir)));
     if cfg!(target_os = "linux") {
         // The Linux sandbox skips glob write denies (it expands only Read globs),
         // so these reach only the file tools.
         deny.push(file_rule(&state.join("broker/*")));
         deny.push(file_rule(&state.join("handoffs/*")));
     } else {
-        // The shepherd's resume still reads this, which may not exist to be listed below.
+        // Each shepherd's resume still reads these, which may not exist to be listed below.
         deny.push(file_rule(&handoff::flat(state, crate::context::SHEPHERD)));
+        deny.push(file_rule(&handoff::flat(state, "shepherd-*")));
+        // A shepherd a herd names after this lead starts has no dir to list below.
+        deny.push(edit_rule(&handoff::dir(state, "shepherd-*")));
     }
     // On Linux the globs cover the file tools, and a named path that later goes
     // missing would get the sandbox's empty placeholder, which may read as a handoff.
@@ -2512,7 +2571,7 @@ fn settings_on(
             "allowWrite": allow_write.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "denyWrite": deny_write.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             // On Linux a file it can only read is still one it can flock.
-            "denyRead": [paths.locks_dir().display().to_string()],
+            "denyRead": unreadable(paths).iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         },
     });
     // loopherd's own commands that write past the sandbox run in the lead's broker (D98).
@@ -2781,6 +2840,34 @@ pub fn file_rule(file: &Path) -> String {
     format!("Edit(/{})", rule_path(file))
 }
 
+pub fn read_rule(dir: &Path) -> String {
+    format!("Read(/{}/**)", rule_path(dir))
+}
+
+/// `<config>/authority` unless `config.toml` pairs this machine with an
+/// authority, kept from its members: the certificate's key, the trust files
+/// and the CLI's owner token `serve` keeps there. A paired machine's holds
+/// the pairing its members' own commands read.
+pub(crate) fn serving_authority(config: &Path) -> Option<PathBuf> {
+    if crate::config::paired(config) {
+        return None;
+    }
+    let dir = config.join("authority");
+    // Made now, so the deny holds over the token `serve` writes there later.
+    if let Err(e) = crate::platform::create_private_dir_all(&dir) {
+        eprintln!("loopherd: warning: create {}: {e}", dir.display());
+    }
+    Some(dir)
+}
+
+/// What a sandboxed lead or worker may not read at all: the locks it would
+/// flock, and [`serving_authority`].
+pub(crate) fn unreadable(paths: &Paths) -> Vec<PathBuf> {
+    std::iter::once(paths.locks_dir())
+        .chain(serving_authority(paths.config_dir()))
+        .collect()
+}
+
 /// `path` as Claude Code matches it: a Windows drive path in POSIX form,
 /// `C:\Users` or `C:/Users` as `/c/Users`.
 fn rule_path(path: &Path) -> String {
@@ -2896,6 +2983,8 @@ mod tests {
 
     fn entry(name: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "p1".into(),
             env_pane_id: None,
@@ -2916,6 +3005,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -2923,6 +3013,7 @@ mod tests {
             role,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -3124,7 +3215,10 @@ mod tests {
         procs.set_cmdline(30, &["claude", "--settings", &settings]);
         procs.add(40, "/usr/bin/loopherd", 30, 400);
 
-        assert_eq!(calling_lead(&paths, &procs, 40).unwrap(), None);
+        assert_eq!(
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 40).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -3241,13 +3335,95 @@ mod tests {
         procs.add(50, "/usr/bin/loopherd", 40, 500);
 
         assert_eq!(
-            calling_lead(&paths, &procs, 50).unwrap(),
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap(),
             Some("lead-h".into())
         );
 
         let elsewhere = root.path().join("lead-h.json").display().to_string();
         procs.set_cmdline(30, &["claude", "--settings", &elsewhere]);
-        assert_eq!(calling_lead(&paths, &procs, 50).unwrap(), None);
+        assert_eq!(
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap(),
+            None
+        );
+    }
+
+    /// A ledger holding lead `name`, kept in `paths`' config dir, whose claimed Claude is `process`.
+    fn ledger_with_lead(paths: &Paths, name: &str, process: Process) -> crate::ledger::MemLedger {
+        let kept = lead_file(paths, name);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, r#"{"herd": "h", "args": []}"#).unwrap();
+        let lead = AgentRecord {
+            process: Some(process),
+            retired: false,
+            ..entry(name, Some(Role::Lead))
+        };
+        crate::ledger::MemLedger([(name.to_string(), lead)].into(), vec![])
+    }
+
+    #[test]
+    fn a_lead_relaunched_without_its_settings_is_still_the_calling_lead_by_its_claimed_process() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let ledger = ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        let mut procs = crate::process::FakeProcs::pane();
+        procs.set_cmdline(
+            30,
+            &[r"C:\Users\u\.local\bin\claude.exe", "--resume", "abc"],
+        );
+        procs.add(40, r"C:\Program Files\Git\bin\bash.exe", 30, 400);
+        procs.add(50, r"C:\Users\u\.local\bin\loopherd.exe", 40, 500);
+
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 50).unwrap(),
+            Some("lead-h".into())
+        );
+
+        procs.add(30, crate::process::CLAUDE, 20, 999);
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 50).unwrap(),
+            None,
+            "a reused pid is not the lead's Claude"
+        );
+    }
+
+    #[test]
+    fn a_claimed_process_names_only_a_lead_loopherd_keeps() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let mut ledger = ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        let mut procs = crate::process::FakeProcs::pane();
+        procs.add(40, "/usr/bin/loopherd", 30, 400);
+        std::fs::remove_file(lead_file(&paths, "lead-h")).unwrap();
+        assert_eq!(calling_lead(&paths, &ledger, &procs, 40).unwrap(), None);
+
+        ledger_with_lead(
+            &paths,
+            "lead-h",
+            Process {
+                pid: 30,
+                start: 300,
+            },
+        );
+        ledger.0.get_mut("lead-h").unwrap().role = None;
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 40).unwrap(),
+            None,
+            "a worker's claimed process is no lead's"
+        );
     }
 
     #[test]
@@ -3364,31 +3540,57 @@ mod tests {
     }
 
     #[test]
-    fn a_private_dir_falls_back_to_the_target_dir_without_runtime_dir_or_home() {
-        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    fn a_private_dir_falls_back_to_the_running_tests_target_dir_then_the_packages() {
+        let package_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let exe = Path::new("/elsewhere/target/debug/deps/loopherd-0123");
+        let runtime_and_home = |var: &str| match var {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1".into()),
+            "HOME" => Some("/home/u".into()),
+            _ => None,
+        };
 
-        assert_eq!(private_dir_parents(|_| None), [target]);
         assert_eq!(
-            private_dir_parents(|var| (var == "CARGO_TARGET_DIR").then(|| "/t".into())),
-            [PathBuf::from("/t")]
+            private_dir_parents(|_| None, Some(exe)),
+            [
+                PathBuf::from("/elsewhere/target/debug/deps"),
+                package_target.clone()
+            ]
+        );
+        assert_eq!(
+            private_dir_parents(|_| None, None),
+            std::slice::from_ref(&package_target)
+        );
+        assert_eq!(
+            private_dir_parents(runtime_and_home, Some(exe)),
+            [
+                PathBuf::from("/run/user/1"),
+                PathBuf::from("/home/u"),
+                PathBuf::from("/elsewhere/target/debug/deps"),
+                package_target,
+            ]
         );
     }
 
-    fn private_dir_parents(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-        let target = var("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    /// Where to look for a private dir. The running test sits in
+    /// `<target>/<profile>/deps/`, so its dir is the target dir however cargo
+    /// was told it.
+    fn private_dir_parents(
+        var: impl Fn(&str) -> Option<OsString>,
+        exe: Option<&Path>,
+    ) -> Vec<PathBuf> {
         ["XDG_RUNTIME_DIR", "HOME"]
             .into_iter()
             .filter_map(&var)
             .map(PathBuf::from)
-            .chain([target])
+            .chain(exe.and_then(Path::parent).map(Path::to_path_buf))
+            .chain([PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")])
             .collect()
     }
 
     /// A dir no world-writable dir holds, unlike the temp dir.
     fn private_dir() -> tempfile::TempDir {
-        for parent in private_dir_parents(|var| std::env::var_os(var)) {
+        let exe = std::env::current_exe().ok();
+        for parent in private_dir_parents(|var| std::env::var_os(var), exe.as_deref()) {
             let Ok(dir) = tempfile::tempdir_in(&parent) else {
                 continue;
             };
@@ -3594,6 +3796,76 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_on_the_serving_machine_cant_read_its_authority_dir_but_one_joined_still_can() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(root.path().join("main/.git/worktrees/app")).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/app");
+        let authority = paths.config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("local.json"), "{}").unwrap();
+        let hidden = |settings: &Value| {
+            let read = json!(format!("Read(/{}/**)", authority.display()));
+            let fs = &settings["sandbox"]["filesystem"]["denyRead"];
+            let denied = fs
+                .as_array()
+                .unwrap()
+                .contains(&json!(authority.display().to_string()));
+            let denied_to_tools = settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .contains(&read);
+            (denied, denied_to_tools)
+        };
+
+        let serving = settings(&paths, "lead-h", "h").unwrap();
+        std::fs::write(authority.join("client.json"), "{}").unwrap();
+        let joined = settings(&paths, "lead-h", "h").unwrap();
+
+        assert_eq!(hidden(&serving), (true, true));
+        assert_eq!(hidden(&joined), (true, true));
+
+        std::fs::write(
+            paths.config_dir().join("config.toml"),
+            "authority = \"https://desk:7443\"\n",
+        )
+        .unwrap();
+        let joined = settings(&paths, "lead-h", "h").unwrap();
+        assert_eq!(hidden(&joined), (false, false));
+    }
+
+    #[test]
+    fn a_lead_written_before_serve_first_runs_cant_read_the_authority_dir_it_makes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(root.path().join("main/.git/worktrees/app")).unwrap();
+        let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/app");
+        let authority = paths.config_dir().join("authority");
+        assert!(!authority.exists());
+
+        let settings = settings(&paths, "lead-h", "h").unwrap();
+
+        assert!(authority.is_dir());
+        let read = json!(format!("Read(/{}/**)", authority.display()));
+        assert!(
+            settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .contains(&read)
+        );
+        let fs = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(
+            fs.contains(&json!(authority.display().to_string())),
+            "{fs:?}"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&authority).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
     fn a_main_checkout_found_through_a_relative_gitdir_is_denied_by_its_plain_path() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("linked");
@@ -3786,7 +4058,8 @@ mod tests {
         procs.set_cmdline(30, &["claude", "--settings", &settings]);
         procs.add(50, "/usr/bin/loopherd", 30, 500);
 
-        let err = calling_lead(&paths, &procs, 50).unwrap_err();
+        let err =
+            calling_lead(&paths, &crate::ledger::MemLedger::default(), &procs, 50).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
@@ -4234,7 +4507,12 @@ mod windows_tests {
             parent: claude.id(),
         };
 
-        let found = calling_lead(&paths, &procs, u32::MAX);
+        let found = calling_lead(
+            &paths,
+            &crate::ledger::MemLedger::default(),
+            &procs,
+            u32::MAX,
+        );
 
         claude.kill().unwrap();
         claude.wait().unwrap();

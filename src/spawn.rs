@@ -33,7 +33,7 @@ const SESSION_LATER: &str = "the Stop hook records it at the member's first stop
 /// How long a new tab's shell gets to run its rc files, apart from `ready_timeout`.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const PROMPT_KEYS: [&str; 4] = ["name", "branch", "worktree", "pane"];
+const PROMPT_KEYS: [&str; 5] = ["name", "branch", "worktree", "pane", "shepherd"];
 
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
@@ -47,6 +47,9 @@ pub struct SpawnRequest {
     pub shell_timeout: Duration,
     pub claude_args: Vec<String>,
     pub member_of: Option<MemberOf>,
+    /// The named shepherd whose pane runs the spawn, recorded on a member
+    /// in no herd so that shepherd's watch reads it.
+    pub shepherd: Option<String>,
 }
 
 /// What the agent's worktree has checked out.
@@ -144,6 +147,9 @@ pub struct MemberOf {
     pub attended: Option<Attended>,
     /// Holds no `max` slot.
     pub no_slot: bool,
+    /// Its released lives fold into one `stats` run.
+    pub fold: bool,
+    pub started_by: Option<crate::ledger::StartedBy>,
 }
 
 /// Prompt text and the flag it came from, which errors name.
@@ -273,6 +279,7 @@ pub fn spawn(
     inherited_workspace: Option<&str>,
     trust: Option<&Trust>,
 ) -> Result<Spawned> {
+    ensure_name_here(ledger, &req.name).context("name")?;
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
         Some(checkout) => Some(checkout.ensure(&req.repo, herdr).context("worktree")?),
@@ -341,6 +348,7 @@ pub fn spawn(
         outcome: None,
         released_at: None,
         herd: req.member_of.as_ref().map(|m| m.herd.clone()),
+        shepherd: req.shepherd.clone().filter(|_| req.member_of.is_none()),
         template: req.member_of.as_ref().and_then(|m| m.template.clone()),
         params: req
             .member_of
@@ -350,7 +358,10 @@ pub fn spawn(
         process: None,
         role: req.member_of.as_ref().and_then(|m| m.role.clone()),
         attended: req.member_of.as_ref().and_then(|m| m.attended.clone()),
+        started_by: req.member_of.as_ref().and_then(|m| m.started_by.clone()),
+        host: None,
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),
+        fold: req.member_of.as_ref().is_some_and(|m| m.fold),
         after_merge: None,
         unsandboxed: None,
         sockets_unblocked: None,
@@ -385,8 +396,8 @@ pub fn spawn(
     // The member is recorded and running, so a failed check is reported, not
     // returned, letting callers finish their bookkeeping for it.
     let unconfirmed = prompt.as_ref().and_then(|text| {
-        let done_before = agent.status != AgentStatus::Idle;
-        ensure_submitted(herdr, &req.name, &tab.pane_id, text, done_before)
+        let not_idle_before = agent.status != AgentStatus::Idle;
+        ensure_submitted(herdr, &req.name, &tab.pane_id, text, not_idle_before)
             .with_context(|| format!("checking {}'s prompt was submitted", req.name))
             .err()
             .map(Unconfirmed::from_check)
@@ -520,6 +531,9 @@ fn render_prompt(
         ("worktree", worktree.as_str()),
         ("pane", tab.pane_id.as_str()),
     ]);
+    // A herd member's shepherd comes with its herd's values; a member in no herd is its adder's.
+    let adder = req.shepherd.as_deref().unwrap_or(crate::context::SHEPHERD);
+    values.entry("shepherd").or_insert(adder);
     let text = template.render(&values)?;
     if let Some(Prompt { source, .. }) = &req.prompt
         && text.trim().is_empty()
@@ -540,7 +554,25 @@ pub fn validate_name(name: &str) -> Result<()> {
     if name == SHEPHERD {
         bail!("{name} is reserved: the shepherd's handoff is handoffs/{SHEPHERD}/");
     }
+    if crate::context::is_shepherd(name) {
+        bail!("{name} is reserved: shepherd-<name> is a shepherd's name");
+    }
     Ok(())
+}
+
+/// Refuses `name` while another host's member holds it, before anything is
+/// started. The herd's host may reuse a retired one, as its stores continue
+/// that name's history; a joined machine's would start over, so it may not.
+pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
+    let entries = ledger.entries().context("ledger")?;
+    match entries
+        .get(name)
+        .filter(|r| !r.retired || ledger.joined())
+        .and_then(|r| r.hosted_elsewhere(ledger.host()))
+    {
+        Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
+        None => Ok(()),
+    }
 }
 
 pub fn ensure_name_free(herdr: &dyn Herdr, name: &str) -> Result<()> {
@@ -563,11 +595,12 @@ pub fn inherited_workspace(
     own_pane: Option<&str>,
     own_lineage: &[Process],
     socket: Option<&Path>,
+    here: Option<&str>,
     env_workspace: Option<String>,
 ) -> Option<String> {
     let moved = |m: &&AgentRecord| own_pane != Some(m.pane_id.as_str());
     own_pane
-        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket))
+        .and_then(|pane| member_of_own_pane(entries, pane, own_lineage, socket, here))
         .filter(moved)
         .map(|member| member.workspace.clone())
         .or(env_workspace)
@@ -685,6 +718,7 @@ mod tests {
             shell_timeout: SHELL_TIMEOUT,
             claude_args: vec![],
             member_of: None,
+            shepherd: None,
         }
     }
 
@@ -879,7 +913,18 @@ mod tests {
             "name: shepherd is reserved: the shepherd's handoff is handoffs/shepherd/"
         );
         assert!(herdr.tabs().is_empty());
-        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).is_ok());
+    }
+
+    #[test]
+    fn a_named_shepherds_name_is_reserved_as_the_shepherds_is() {
+        let herdr = herdr();
+        let err = run(&herdr, &mut MemLedger::default(), &request("shepherd-2")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: shepherd-2 is reserved: shepherd-<name> is a shepherd's name"
+        );
+        assert!(herdr.tabs().is_empty());
+        assert!(run(&herdr, &mut MemLedger::default(), &request("shepherds")).is_ok());
     }
 
     #[test]
@@ -931,6 +976,48 @@ mod tests {
     }
 
     #[test]
+    fn a_name_another_host_holds_is_refused_until_that_member_retires() {
+        let mut ledger = MemLedger::default();
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        ledger.0.get_mut("a").unwrap().host = Some("laptop".into());
+
+        let err = run(&herdr(), &mut ledger, &request("a")).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "name: a runs on laptop; pick another name, or start it there"
+        );
+
+        ledger.0.get_mut("a").unwrap().retired = true;
+        run(&herdr(), &mut ledger, &request("a")).unwrap();
+        assert_eq!(ledger.0["a"].host, None);
+        assert!(!ledger.0["a"].retired);
+    }
+
+    #[test]
+    fn a_joined_machine_never_reuses_a_name_another_host_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired: AgentRecord = serde_json::from_value(serde_json::json!({
+            "name": "a", "pane_id": "w1:p1", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "retired": true, "host": "desk",
+        }))
+        .unwrap();
+        let others = BTreeMap::from([("a".to_string(), retired)]);
+        let ledger = crate::ledger::FileLedger::beside(
+            dir.path().join("ledger.json"),
+            "laptop".into(),
+            others,
+        );
+
+        let err = ensure_name_here(&ledger, "a").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a runs on desk; pick another name, or start it there"
+        );
+    }
+
+    #[test]
     fn workspace_defaults_to_the_inherited_one() {
         let herdr = herdr();
         run(&herdr, &mut MemLedger::default(), &request("a")).unwrap();
@@ -957,6 +1044,7 @@ mod tests {
                     Some(pane),
                     lineage,
                     Some(Path::new(socket)),
+                    None,
                     Some(env.into()),
                 )
             };
@@ -1004,6 +1092,12 @@ mod tests {
         assert_eq!(
             inherited_under(&stranger, &ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
             Some("w1")
+        );
+        ledger.0.get_mut("lead-a").unwrap().host = Some("laptop".into());
+        assert_eq!(
+            inherited(&ledger, &lead.pane_id, "w1", FAKE_SOCKET).as_deref(),
+            Some("w1"),
+            "a member hosted elsewhere"
         );
     }
 
@@ -1615,6 +1709,24 @@ mod tests {
     }
 
     #[test]
+    fn a_member_in_no_herd_pings_the_shepherd_that_spawned_it_else_the_default() {
+        for (adder, pinged) in [
+            (Some("shepherd-caelum"), "ping shepherd-caelum"),
+            (None, "ping shepherd"),
+        ] {
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let req = SpawnRequest {
+                prompt: Some("ping {shepherd}".into()),
+                shepherd: adder.map(str::to_string),
+                ..request("a")
+            };
+            run(&herdr, &mut ledger, &req).unwrap();
+            assert_eq!(herdr.prompts()[0].1, pinged);
+        }
+    }
+
+    #[test]
     fn spawn_records_no_herd_or_template() {
         let mut ledger = MemLedger::default();
         run(&herdr(), &mut ledger, &request("a")).unwrap();
@@ -1631,6 +1743,8 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
+            started_by: None,
         }
     }
 
@@ -1647,6 +1761,24 @@ mod tests {
         assert_eq!(herdr.prompts()[0].1, "a prs 1050");
         assert_eq!(ledger.0["a"].herd.as_deref(), Some("prs"));
         assert_eq!(ledger.0["a"].template.as_deref(), Some("pr"));
+    }
+
+    #[test]
+    fn a_named_shepherds_spawn_records_it_on_a_member_in_no_herd_only() {
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        let by = |name: &str, member_of: Option<MemberOf>| SpawnRequest {
+            shepherd: Some("shepherd-prs".into()),
+            member_of,
+            ..request(name)
+        };
+        run(&herdr, &mut ledger, &by("solo", None)).unwrap();
+        run(&herdr, &mut ledger, &by("a", Some(member_of()))).unwrap();
+        run(&herdr, &mut ledger, &request("plain")).unwrap();
+
+        assert_eq!(ledger.0["solo"].shepherd.as_deref(), Some("shepherd-prs"));
+        assert_eq!(ledger.0["a"].shepherd, None, "its herd names its shepherd");
+        assert_eq!(ledger.0["plain"].shepherd, None);
     }
 
     #[test]

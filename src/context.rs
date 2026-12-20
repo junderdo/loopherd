@@ -22,6 +22,53 @@ use crate::shepherd_resume;
 
 /// The shepherd's handoff file's name; no member may take it.
 pub const SHEPHERD: &str = "shepherd";
+/// The prefix of a named shepherd's herdr and member name, `shepherd-<name>`.
+pub const SHEPHERD_PREFIX: &str = "shepherd-";
+
+/// Whether `name` is a shepherd's: `shepherd` or `shepherd-<name>`.
+pub fn is_shepherd(name: &str) -> bool {
+    name == SHEPHERD || name.starts_with(SHEPHERD_PREFIX)
+}
+
+/// Whether `name` is `shepherd` or `shepherd-<key>` with a key
+/// [`check_shepherd_key`] passes, so it is safe in a state dir's paths.
+pub fn valid_shepherd_name(name: &str) -> bool {
+    match name.strip_prefix(SHEPHERD_PREFIX) {
+        Some(key) => check_shepherd_key(key).is_ok(),
+        None => name == SHEPHERD,
+    }
+}
+
+/// The shepherd a herd file's `shepherd` key names; the default without one.
+pub fn shepherd_named(key: Option<&str>) -> String {
+    match key {
+        Some(key) => format!("{SHEPHERD_PREFIX}{key}"),
+        None => SHEPHERD.into(),
+    }
+}
+
+/// Fails unless `key` can be a herd file's `shepherd`: `shepherd-<key>` must
+/// be a valid member and herdr name.
+pub fn check_shepherd_key(key: &str) -> Result<()> {
+    if key == SHEPHERD {
+        anyhow::bail!("shepherd {key:?}: the default shepherd is the unset key");
+    }
+    if key.starts_with(SHEPHERD_PREFIX) {
+        anyhow::bail!("shepherd {key:?}: name it without the {SHEPHERD_PREFIX} prefix");
+    }
+    let valid = !key.is_empty()
+        && key.len() <= 23
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid {
+        anyhow::bail!(
+            "shepherd {key:?} can't name a shepherd: shepherd-<name> must match \
+             [a-z][a-z0-9_-]{{0,31}}, so the name must be at most 23 of a-z, 0-9, _ and -"
+        );
+    }
+    Ok(())
+}
 pub const DEFAULT_LIMIT: u64 = 250_000;
 pub const DEFAULT_WINDOW: u64 = 200_000;
 /// The largest window of a model loopherd knows.
@@ -686,6 +733,20 @@ impl ShepherdHandoff {
         }
     }
 
+    /// [`ShepherdHandoff::new`] that records `place` for the resume.
+    #[cfg(test)]
+    pub fn resuming(
+        line: &str,
+        session: &str,
+        marker: PathBuf,
+        place: shepherd_resume::Place,
+    ) -> Self {
+        ShepherdHandoff {
+            resume: Some((place, Ok(Process { pid: 1, start: 1 }))),
+            ..ShepherdHandoff::new(line, session, marker)
+        }
+    }
+
     /// Records where the shepherd runs for its resume, warning on `warn` if
     /// that fails, then remembers the session was told, so no later watch
     /// tells it again.
@@ -1013,6 +1074,8 @@ mod tests {
 
     fn member(name: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -1033,6 +1096,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1040,6 +1104,7 @@ mod tests {
             role,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

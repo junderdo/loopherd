@@ -1,0 +1,572 @@
+//! The host loop: runs the requests sent to this machine's herds and
+//! publishes its state files and herdr panes to their logs, as one writer
+//! (D328). On a machine joined to an authority, it sends its own members'
+//! writes instead.
+
+mod mirror;
+pub mod outbox;
+pub mod requests;
+
+use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+
+use crate::authority::Authority;
+use crate::herd_log::HerdLog;
+use crate::herdr::Agent;
+use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
+use crate::lock::{self, Lock};
+use crate::tui::watcher::{Signal, Watch};
+use mirror::Mirror;
+use outbox::Outbox;
+use requests::{Desk, Requests, Writer};
+
+/// How often the publisher reads the state files, which nothing announces a change to.
+const MIRROR_POLL: Duration = Duration::from_secs(1);
+
+pub struct HostLoop<'a> {
+    /// The authority whose herd logs this host answers and publishes to.
+    pub log: &'a dyn HerdLog,
+    /// Who this host answers and publishes as.
+    pub label: Writer,
+    /// This machine's stores, herdr and credentials: requests run with them, and the publisher reads them.
+    pub desk: Desk<'a>,
+    /// herdr's pushes; the publisher asks herdr for pane states only after one.
+    pub watch: Watch,
+    /// Where the runner keeps each herd's place between runs; `None` rereads every log from its start.
+    pub places: Option<PathBuf>,
+    pub request_poll: Duration,
+}
+
+impl HostLoop<'_> {
+    /// Runs requests and publishes until `stop` is set. The two run apart,
+    /// so a long `feed` never holds up the panes; a request running when the
+    /// stop comes finishes and is answered first.
+    pub fn run(&self, stop: Arc<AtomicBool>) {
+        let mut requests =
+            Requests::new(self.label.clone(), self.places.clone()).stopping(stop.clone());
+        let (log, desk, poll) = (self.log, &self.desk, self.request_poll);
+        let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone());
+        std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    for failure in requests.pass(log, desk) {
+                        eprintln!("loopherd: {failure}");
+                    }
+                    std::thread::sleep(poll);
+                }
+            });
+            let published = catch_unwind(AssertUnwindSafe(|| {
+                mirror::run(&mirror, desk.herdr, &self.watch, MIRROR_POLL, &stop)
+            }));
+            // A publisher that panicked stops the runner too, once its request is answered.
+            stop.store(true, Ordering::SeqCst);
+            // A runner that panicked has said so on stderr; stopping goes on as usual.
+            let _ = runner.join();
+            if let Err(panic) = published {
+                resume_unwind(panic);
+            }
+        });
+    }
+}
+
+/// The host loop of a machine joined to an authority, for its own members
+/// of the authority's herds: it keeps the herds' fold on disk for every
+/// other read, runs the requests addressed to this machine, queues its
+/// members' pane states, and sends the outbox.
+pub struct MembersHost<'a> {
+    /// The authority this machine joined.
+    pub log: Arc<dyn HerdLog>,
+    /// Follows a herd's log as this machine, a host of its members; while
+    /// one is open, the authority takes requests addressed to this machine.
+    pub hosting: Arc<Follows>,
+    /// Tells the authority's places on this machine apart: its pin, or its URL's hash.
+    pub key: [u8; 32],
+    pub url: &'a str,
+    pub dirs: Dirs<'a>,
+    /// What requests run with; each pass runs them on this machine's stores as they are then.
+    pub desk: Desk<'a>,
+    /// Where the runner keeps each herd's place between runs; `None` rereads every log from its start.
+    pub places: Option<PathBuf>,
+    /// herdr's pushes; pane states are queued only after one.
+    pub watch: Watch,
+    pub poll: Duration,
+}
+
+impl MembersHost<'_> {
+    /// Passes every `poll`, and at once on a herdr push, until `stop` is
+    /// set; refuses while another holds this machine's host lock.
+    pub fn run(&self, stop: &AtomicBool) -> Result<()> {
+        let _held = take_host_lock(self.dirs.state)?;
+        let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
+        let label = Writer::Device(
+            self.desk
+                .authority
+                .ledger()
+                .host()
+                .unwrap_or_default()
+                .into(),
+        );
+        let mut requests = Requests::addressed(label, self.places.clone());
+        let followed = Following::default();
+        let _stop_following = followed.stopping();
+        let mut rebased = false;
+        let mut said: Vec<String> = vec![];
+        let mut herdr_changed = true;
+        let mut herdrs_panes: Vec<String> = vec![];
+        while !stop.load(Ordering::SeqCst) {
+            let agents = match std::mem::take(&mut herdr_changed) {
+                true => self.desk.herdr.agents().ok(),
+                false => None,
+            };
+            if let Some(agents) = &agents {
+                herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+            }
+            let (mut panes, failed) =
+                self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
+            let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
+            followed.open(&*self.log, &self.hosting, &synced, self.poll);
+            for failure in failed.iter().filter(|f| !said.contains(f)) {
+                eprintln!("loopherd: {failure}");
+            }
+            said = failed;
+            panes.retain(|pane| herdrs_panes.contains(pane));
+            self.watch.show(panes);
+            match self.watch.signals.recv_timeout(self.poll) {
+                Ok(Signal::Invalidated) => herdr_changed = true,
+                Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
+            }
+        }
+        Ok(())
+    }
+
+    /// Syncs the fold, runs the requests addressed here, queues what
+    /// changed, and sends; returns the panes of this machine's unretired
+    /// members and what failed. Until `rebased`, the first fold synced is
+    /// what's taken as last queued.
+    fn pass(
+        &self,
+        fold: &mut JoinedAuthority,
+        requests: &mut Requests,
+        agents: Option<&[Agent]>,
+        rebased: &mut bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut failed = vec![];
+        let synced = fold.sync();
+        if let Err(e) = &synced {
+            failed.push(format!("sync the authority's herds: {e:#}"));
+        }
+        let ran = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Every).and_then(
+            |hosting| {
+                let paths = crate::herd::Paths {
+                    home: self.dirs.home.to_path_buf(),
+                    ..crate::herd::Paths::of(&hosting)?
+                };
+                Ok(requests.pass(&*self.log, &self.desk.on(hosting, &paths)))
+            },
+        );
+        match ran {
+            Ok(ran) => failed.extend(ran),
+            Err(e) => failed.push(format!("run the requests addressed here: {e:#}")),
+        }
+        let outbox = Outbox::in_state(self.dirs.state);
+        let mut panes = vec![];
+        let queued = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Own).and_then(
+            |hosting| {
+                let entries = hosting.ledger().entries()?;
+                let own = entries.values().filter(|r| !r.retired && r.herd.is_some());
+                panes = own.map(|r| r.pane_id.clone()).collect();
+                if synced.is_ok() && !*rebased {
+                    let label = hosting
+                        .ledger()
+                        .host()
+                        .context("this machine has no host label")?;
+                    outbox.rebase(fold.states(), label)?;
+                    *rebased = true;
+                }
+                outbox.queue(&hosting, self.dirs.home, agents)
+            },
+        );
+        if let Err(e) = queued {
+            failed.push(format!("queue this machine's members' writes: {e:#}"));
+        }
+        failed.extend(outbox.send(&*self.log, SystemTime::now()));
+        (panes, failed)
+    }
+}
+
+/// The herds [`MembersHost`] follows as their members' host, one thread
+/// each; the threads stop once this is dropped.
+#[derive(Default)]
+struct Following {
+    herds: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Following {
+    /// Follows each herd of `log` not followed yet, from its `synced`
+    /// cursor, reopening a follow that fails after `poll`.
+    fn open(
+        &self,
+        log: &dyn HerdLog,
+        hosting: &Arc<Follows>,
+        synced: &dyn Fn(&str) -> u64,
+        poll: Duration,
+    ) {
+        let Ok(herds) = log.herds() else {
+            return;
+        };
+        for herd in herds {
+            if !self.herds.borrow_mut().insert(herd.clone()) {
+                continue;
+            }
+            let (hosting, stop, cursor) = (hosting.clone(), self.stop.clone(), synced(&herd));
+            // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
+            std::thread::spawn(move || {
+                let mut follow = hosting(&herd, cursor);
+                while !stop.load(Ordering::SeqCst) {
+                    if follow.next().is_err() {
+                        std::thread::sleep(poll);
+                    }
+                }
+            });
+        }
+    }
+
+    fn stopping(&self) -> impl Drop + use<> {
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        Stop(self.stop.clone())
+    }
+}
+
+/// `$STATE/authority/host.lock`, which [`MembersHost`] holds for its life.
+fn host_lock_path(state: &Path) -> PathBuf {
+    state.join("authority").join("host.lock")
+}
+
+fn take_host_lock(state: &Path) -> Result<Lock> {
+    let path = host_lock_path(state);
+    std::fs::create_dir_all(path.parent().unwrap_or(state))
+        .with_context(|| format!("create {}", state.display()))?;
+    let file = lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    match Lock::try_take(file).with_context(|| format!("lock {}", path.display()))? {
+        Some(held) => Ok(held),
+        None => {
+            let holder =
+                lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+            bail!("another loopherd host{holder} holds {}", path.display())
+        }
+    }
+}
+
+/// Whether a [`MembersHost`] runs for the state in `state`, probed with the
+/// same non-blocking take it uses.
+pub fn members_host_running(state: &Path) -> Result<bool> {
+    let path = host_lock_path(state);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let free = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
+    Ok(free.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herd::Paths;
+    use crate::herd_log::InProcessLog;
+    use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
+    use crate::ledger::Process;
+    use crate::process::Procs;
+    use crate::subagent_view::screens::MAIN_VIEW;
+    use requests::People;
+
+    const PANE: &str = "w9:p9";
+    const NO_PRS: crate::github::fake::FakePrs =
+        crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+
+    fn me() -> Process {
+        let pid = std::process::id();
+        let start = crate::process::ProcFs.start(pid).unwrap();
+        Process { pid, start }
+    }
+
+    fn answer(log: &InProcessLog, herd: &str) -> Option<(String, Value)> {
+        let events = log.read_after(herd, 0).ok()?;
+        let done = events
+            .into_iter()
+            .find(|e| e.body["kind"] == "request.done")?;
+        Some((done.write_id, done.body))
+    }
+
+    #[test]
+    fn the_loop_answers_a_tell_in_the_in_process_log_and_publishes_the_herd() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut authority = EmbeddedAuthority::at(dir.path());
+        authority
+            .herds()
+            .create("alpha", "repo = \"/src/app\"\n", &[])
+            .unwrap();
+        let record = serde_json::from_value(json!({
+            "name": "lh-1", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "herd": "alpha",
+        }))
+        .unwrap();
+        authority.ledger_mut().record(record).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("lh-1");
+        herdr.set_screen(PANE, MAIN_VIEW);
+        let paths = Paths::under(dir.path());
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "rebase"});
+        log.append("alpha", "laptop-1", tell).unwrap();
+        let host = HostLoop {
+            log: &log,
+            label: Writer::Authority,
+            desk: Desk {
+                authority,
+                paths: &paths,
+                herdr: &herdr,
+                procs: &crate::process::ProcFs,
+                process: me(),
+                claude_dir: None,
+                live: |session| session.to_string(),
+                spawn_waiter: |_, _| Ok(()),
+                prs: &NO_PRS,
+                lfs: &crate::lfs_lock::GitLfs,
+                people: People::Local,
+            },
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            places: None,
+            request_poll: Duration::from_millis(10),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let answered = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let answered = loop {
+                    let published = log.snapshot("alpha").ok();
+                    let published =
+                        published.is_some_and(|s| s.state["ledger"]["lh-1"].is_object());
+                    match answer(&log, "alpha") {
+                        Some(done) if published => break Some(done),
+                        _ if Instant::now() > deadline => break None,
+                        _ => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+                stop.store(true, Ordering::SeqCst);
+                answered
+            });
+            host.run(stop.clone());
+            waiting.join().unwrap()
+        });
+
+        let (write_id, body) = answered.expect("the tell is answered and the herd published");
+        assert_eq!(write_id, "authority:done-1");
+        assert_eq!(body["code"], 0);
+        assert_eq!(body["message"], "told lh-1; it's working");
+        assert_eq!(
+            herdr.prompts(),
+            [("lh-1".to_string(), "rebase".to_string())]
+        );
+    }
+
+    /// The `request` bodies `log` holds for `herd`, as `(write_id, verb)`.
+    fn requests(log: &InProcessLog, herd: &str) -> Vec<(String, String)> {
+        let events = log.read_after(herd, 0).unwrap();
+        let requests = events.into_iter().filter(|e| e.body["kind"] == "request");
+        requests
+            .map(|e| (e.write_id, e.body["verb"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    /// Folds each host verb in `herd`'s log into the event its desktop
+    /// publishes once it has applied it.
+    fn publish_as_the_desktop(log: &InProcessLog, herd: &str) {
+        for event in log.read_after(herd, 0).unwrap() {
+            let body = &event.body;
+            let (member, id) = (&body["member"], format!("authority:sync-{}", event.seq));
+            let published = match body["verb"].as_str() {
+                Some("member_set") => {
+                    json!({"kind": "ledger.member_set", "member": member, "record": body["record"]})
+                }
+                Some("pane_state") => {
+                    json!({"kind": "pane.state", "member": member, "state": body["state"]})
+                }
+                _ => continue,
+            };
+            log.append(herd, &id, published).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_starting_host_queues_what_the_authority_lacks_of_its_members_and_nothing_it_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        let record = serde_json::from_value(json!({
+            "name": "pr-7", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "laptop",
+        }))
+        .unwrap();
+        stores.ledger_mut().record(record).unwrap();
+        let entry = crate::report::Entry::new(
+            std::time::SystemTime::now(),
+            crate::report::Body::report(crate::report::Kind::Done, "merged"),
+        );
+        stores.mailboxes().append("pr-7", &entry).unwrap();
+        let outbox = Outbox::in_state(&state);
+        outbox.queue(&stores, root.path(), None).unwrap();
+        // Lost after the queue saw the writes, as a crash between the two would.
+        std::fs::remove_file(state.join("authority/outbox/alpha.jsonl")).unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "authority:sync-1", defined).unwrap();
+        let observed = crate::herd_state::observe(&stores, "alpha", root.path()).unwrap();
+        let set = json!({"kind": "ledger.member_set", "member": "pr-7", "record": observed["ledger"]["pr-7"]});
+        log.append("alpha", "authority:sync-2", set).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("pr-7");
+        let paths = Paths::under(root.path());
+        let host = || MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| host().run(&stop));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let appended = || {
+                requests(&log, "alpha")
+                    .iter()
+                    .any(|(_, v)| v == "mailbox_append")
+            };
+            while !appended() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // A few more passes, so a member_set queued late would be sent too.
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap().unwrap();
+        });
+
+        let verbs: Vec<String> = requests(&log, "alpha")
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        assert!(verbs.contains(&"mailbox_append".to_string()), "{verbs:?}");
+        assert!(!verbs.contains(&"member_set".to_string()), "{verbs:?}");
+    }
+
+    #[test]
+    fn a_joined_hosts_loop_sends_its_members_writes_once_and_holds_the_host_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "authority:sync-1", defined).unwrap();
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        let record = serde_json::from_value(json!({
+            "name": "pr-7", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "laptop",
+        }))
+        .unwrap();
+        stores.ledger_mut().record(record).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("pr-7");
+        let paths = Paths::under(root.path());
+        let host = || MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+        let run_until_sent = |verbs: usize| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| host().run(&stop));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let sent = || requests(&log, "alpha").len() >= verbs;
+                while !(sent() && members_host_running(&state).unwrap())
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let held = members_host_running(&state).unwrap();
+                let second = host().run(&AtomicBool::new(true));
+                stop.store(true, Ordering::SeqCst);
+                running.join().unwrap().unwrap();
+                (held, second)
+            })
+        };
+
+        let (held, second) = run_until_sent(2);
+        let first = requests(&log, "alpha");
+        publish_as_the_desktop(&log, "alpha");
+        // A restart sends what was queued since, after what it sent before.
+        let entry = crate::report::Entry::new(
+            std::time::SystemTime::now(),
+            crate::report::Body::report(crate::report::Kind::Done, "merged"),
+        );
+        stores.mailboxes().append("pr-7", &entry).unwrap();
+        let (held_again, _) = run_until_sent(3);
+
+        assert!(held && held_again);
+        let refused = format!("{:#}", second.unwrap_err());
+        assert!(refused.starts_with("another loopherd host"), "{refused}");
+        assert!(!members_host_running(&state).unwrap());
+        let verbs: Vec<&str> = first.iter().map(|(_, verb)| verb.as_str()).collect();
+        assert_eq!(verbs, ["member_set", "pane_state"]);
+        let again = requests(&log, "alpha");
+        assert_eq!(again[..2], first);
+        assert_eq!(again[2].1, "mailbox_append");
+        assert_eq!(again.len(), 3);
+    }
+}

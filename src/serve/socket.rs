@@ -1,8 +1,10 @@
 //! One log socket: a snapshot or a follow, then writes, per `docs/protocol.md` ("The log socket").
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{Value, json};
@@ -10,7 +12,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
-use super::trust::Role;
+use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 
 pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
@@ -25,17 +27,125 @@ const REVOKE_CHECK: Duration = Duration::from_millis(100);
 const REVOKED: u16 = 4401;
 const INTERNAL: u16 = 1011;
 
-/// The role of the socket's device's person, or `None` once the device is revoked.
-pub type CurrentRole<'a> = &'a dyn Fn() -> anyhow::Result<Option<Role>>;
+/// Who holds the socket's device now, or `None` once the device is revoked.
+pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 
-/// `role` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, role: CurrentRole) {
+/// Which host labels a request may be addressed to in each herd: this
+/// machine's own, and each device with a socket following the herd as its
+/// host. Each device's link to a herd is kept once it drops, with when it
+/// last changed, and every change is signalled.
+pub struct Hosts {
+    pub(super) label: Option<String>,
+    links: Mutex<Links>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Links {
+    by_device_and_herd: BTreeMap<(String, String), Link>,
+    /// Counts changes and wakes, so a waiter sees one made while it wasn't waiting.
+    changes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    sockets: usize,
+    since: SystemTime,
+}
+
+impl Hosts {
+    pub fn new(label: Option<String>) -> Self {
+        Hosts {
+            label,
+            links: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn is_own(&self, device: &str) -> bool {
+        self.label.as_deref() == Some(device)
+    }
+
+    fn connected(&self, host: &str, herd: &str) -> bool {
+        self.is_own(host)
+            || self
+                .link(host, herd)
+                .is_some_and(|(connected, _)| connected)
+    }
+
+    /// Whether `host` follows `herd` as its host, and since when; `None`
+    /// when it hasn't since this `serve` started.
+    pub(super) fn link(&self, host: &str, herd: &str) -> Option<(bool, SystemTime)> {
+        let key = (host.to_string(), herd.to_string());
+        let links = self.links.lock().unwrap();
+        let link = links.by_device_and_herd.get(&key);
+        link.map(|link| (link.sockets > 0, link.since))
+    }
+
+    /// How many changes and wakes there have been, to pass to [`Hosts::wait_for_change`].
+    pub(super) fn changes(&self) -> u64 {
+        self.links.lock().unwrap().changes
+    }
+
+    /// Blocks until a link changes or a wake comes after `seen` [`Hosts::changes`],
+    /// or `timeout` passes.
+    pub(super) fn wait_for_change(&self, seen: u64, timeout: Duration) {
+        let links = self.links.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(links, timeout, |links| links.changes == seen);
+    }
+
+    /// Wakes every [`Hosts::wait_for_change`].
+    pub(super) fn wake(&self) {
+        self.links.lock().unwrap().changes += 1;
+        self.changed.notify_all();
+    }
+
+    fn follow(&self, device: &str, herd: &str) -> Following<'_> {
+        let key = (device.to_string(), herd.to_string());
+        self.relink(&key, 1);
+        Following { hosts: self, key }
+    }
+
+    fn relink(&self, key: &(String, String), by: isize) {
+        let mut links = self.links.lock().unwrap();
+        let link = links.by_device_and_herd.entry(key.clone()).or_insert(Link {
+            sockets: 0,
+            since: SystemTime::now(),
+        });
+        let was = link.sockets > 0;
+        link.sockets = link.sockets.saturating_add_signed(by);
+        if was != (link.sockets > 0) {
+            link.since = SystemTime::now();
+            links.changes += 1;
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// One socket following a herd as a device's host, for as long as it lives.
+struct Following<'a> {
+    hosts: &'a Hosts,
+    key: (String, String),
+}
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        self.hosts.relink(&self.key, -1);
+    }
+}
+
+/// `holder` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
+pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, holder: CurrentHolder, hosts: &Hosts) {
     let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
     let mut session = Session {
         socket,
         herd,
         log,
-        role,
+        holder,
+        hosts,
+        hosting: None,
         follow: None,
         opened: false,
         heard: Instant::now(),
@@ -62,7 +172,10 @@ struct Session<'a> {
     socket: Socket,
     herd: &'a str,
     log: &'a dyn HerdLog,
-    role: CurrentRole<'a>,
+    holder: CurrentHolder<'a>,
+    hosts: &'a Hosts,
+    /// Held while the socket follows the herd as its device's host.
+    hosting: Option<Following<'a>>,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -79,7 +192,7 @@ impl Session<'_> {
             }
             if self.checked.elapsed() > REVOKE_CHECK {
                 self.checked = Instant::now();
-                if let Err(end) = self.current_role() {
+                if let Err(end) = self.current_holder() {
                     return end;
                 }
             }
@@ -142,18 +255,34 @@ impl Session<'_> {
             );
             return self.reply(&frame);
         }
-        if body["kind"] == "request" {
-            let verb = body["verb"].as_str().unwrap_or_default();
-            let role = match self.current_role() {
-                Ok(role) => role,
+        let mut body = body.clone();
+        if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
+            let holder = match self.current_holder() {
+                Ok(holder) => holder,
                 Err(end) => return Some(end),
             };
-            if !role.may(verb) {
-                let message = format!("an operator may not send a {verb:?} request");
+            if let Err(message) = holder.stamp(&mut body) {
+                return self.reply(&error_frame("forbidden", &message, Some(write_id)));
+            }
+            if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
+                let message = format!(
+                    "{} is the authority's own name; only the authority answers as it",
+                    holder.device
+                );
                 return self.reply(&error_frame("forbidden", &message, Some(write_id)));
             }
         }
-        match self.log.append(self.herd, write_id, body.clone()) {
+        if body["kind"] == "request"
+            && let Some(host) = body["host"].as_str()
+            && !self.hosts.connected(host, self.herd)
+            && !self.landed(write_id)
+        {
+            let error = LogError::HostNotConnected(host.into());
+            let mut frame = error_frame(error.code(), &error.to_string(), Some(write_id));
+            frame["host"] = json!(host);
+            return self.reply(&frame);
+        }
+        match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
                 let (seq, duplicate) = match outcome {
                     Appended::New(seq) => (seq, false),
@@ -164,6 +293,18 @@ impl Session<'_> {
             }
             Err(error) => self.refuse(&error, Some(write_id)),
         }
+    }
+
+    /// Whether a write under `write_id` is in the log already, so a retry of
+    /// it is acked as a duplicate rather than refused.
+    fn landed(&self, write_id: &str) -> bool {
+        let events = match self.log.read_after(self.herd, 0) {
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                self.log.read_after(self.herd, compacted)
+            }
+            read => read,
+        };
+        events.is_ok_and(|events| events.iter().any(|e| e.write_id == write_id))
     }
 
     fn snapshot(&mut self) -> Flow {
@@ -190,6 +331,16 @@ impl Session<'_> {
                     return Some(None);
                 };
                 self.follow = Some(last);
+                if message["host"] == true {
+                    let holder = match self.current_holder() {
+                        Ok(holder) => holder,
+                        Err(end) => return Some(end),
+                    };
+                    // An operator's device can't answer, so it hosts nothing.
+                    if holder.role == super::Role::Owner {
+                        self.hosting = Some(self.hosts.follow(&holder.device, self.herd));
+                    }
+                }
                 self.reply(&json!({"type": "caught_up", "cursor": last}))
             }
             Err(error) => self.refuse(&error, None),
@@ -224,10 +375,10 @@ impl Session<'_> {
         }
     }
 
-    /// The device's role now; `Err` holds how the session ends when it is revoked or can't be told.
-    fn current_role(&self) -> Result<Role, End> {
-        match (self.role)() {
-            Ok(Some(role)) => Ok(role),
+    /// Who holds the device now; `Err` holds how the session ends when it is revoked or can't be told.
+    fn current_holder(&self) -> Result<Holder, End> {
+        match (self.holder)() {
+            Ok(Some(holder)) => Ok(holder),
             Ok(None) => Err(Some(REVOKED)),
             Err(_) => Err(Some(INTERNAL)),
         }
@@ -247,6 +398,11 @@ impl Session<'_> {
             LogError::CursorCompacted { cursor, compacted } => {
                 frame["cursor"] = json!(cursor);
                 frame["compacted"] = json!(compacted);
+            }
+            LogError::CaseTwin { held, .. } => frame["held"] = json!(held),
+            LogError::QuotaExceeded { message, .. } => frame["message"] = json!(message),
+            LogError::RateLimited { retry_after_ms, .. } => {
+                frame["retry_after_ms"] = json!(retry_after_ms);
             }
             _ => {}
         }

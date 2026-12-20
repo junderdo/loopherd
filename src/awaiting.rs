@@ -25,7 +25,7 @@ pub fn mark(mailboxes: &dyn Mailboxes, pane: &str, lead: &str) -> Result<()> {
 /// Answers the lead marked on `pane` for the prompt in a UserPromptSubmit
 /// hook's `input`, unless that prompt is a finished background task's or
 /// subagent's, or comes from a pane that isn't the lead's own per the ledger,
-/// as a reused pane id's.
+/// as a reused pane id's or another machine's.
 pub fn prompted(
     ledger: &dyn Ledger,
     mailboxes: &dyn Mailboxes,
@@ -48,10 +48,9 @@ pub fn prompted(
     };
     // The lead can write this directory, so its mark mustn't reach another path.
     crate::spawn::validate_name(&lead).with_context(|| format!("the mark on {pane}"))?;
-    let own = ledger
-        .entries()?
-        .remove(&lead)
-        .is_some_and(|r| !r.retired && r.is_own_pane(pane, lineage));
+    let own = ledger.entries()?.remove(&lead).is_some_and(|r| {
+        !r.retired && r.hosted_elsewhere(ledger.host()).is_none() && r.is_own_pane(pane, lineage)
+    });
     if !own {
         return Ok(());
     }
@@ -199,6 +198,8 @@ mod tests {
 
     fn lead(name: &str, pane: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,
@@ -219,6 +220,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("prs".into()),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -226,6 +228,7 @@ mod tests {
             role: Some(Role::Lead),
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -303,6 +306,32 @@ mod tests {
         assert_eq!(
             entries.last(),
             Some(&Entry::new(at("2026-11-24T23:40:00Z"), Body::Answered {}))
+        );
+    }
+
+    #[test]
+    fn a_prompt_in_a_pane_marked_for_a_lead_hosted_elsewhere_leaves_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        file(
+            dir.path(),
+            Kind::Gate,
+            "Gate request: #9",
+            "2026-11-24T23:22:00Z",
+        );
+        let mut away = lead("lead-h", "p-lead");
+        away.host = Some("laptop".into());
+
+        prompt_in(
+            &ledger_of(vec![away]),
+            dir.path(),
+            "p-lead",
+            "gate #9 passed",
+            "2026-11-24T23:40:00Z",
+        );
+
+        assert_eq!(
+            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            Some(Kind::Gate)
         );
     }
 

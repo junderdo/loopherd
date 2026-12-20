@@ -16,22 +16,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::authority::{
-    Authority, Backed, Backups, Change, Created, Emptied, Gates, Handoffs, Held, HerdPrompt, Herds,
-    Locks, Paused, ShepherdRecord, Stored,
+    Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
+    HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
 };
+use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
 use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
+use crate::host_loop::outbox::Outbox;
+use crate::host_loop::requests::{self, Done, Request};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{SinceHandoff, Skipped};
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
-use crate::watch::WatchLocks;
+use crate::watch::{NoStarts, WatchLocks};
 
 /// The herd's host keeps this; a joined machine only reads it.
 fn on_the_host(what: &str) -> anyhow::Error {
@@ -63,7 +66,7 @@ impl Synced {
 }
 
 /// Where a joined machine keeps what it read from one authority: the
-/// cursors by `D277`'s `$STATE/authority/cursors/<pin prefix>/<herd>`, and
+/// cursors by `D277`'s `$STATE/authority/cursors/<key prefix>/<herd>`, and
 /// its copy of the mailboxes, whose read and watch cursors are its own.
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -71,17 +74,90 @@ pub struct Place {
     pub mailboxes: PathBuf,
     /// This machine's watch cursor per herd: the last `seq` it woke on or passed.
     pub watched: PathBuf,
+    /// The last write the authority refused with `quota_exceeded` or `rate_limited`.
+    refused: PathBuf,
+    /// When every herd was last synced.
+    synced: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Refused {
+    herd: String,
+    at: String,
+    write_id: String,
+    code: String,
+    /// What the authority said of the cap, or that the retries ran out.
+    detail: String,
+}
+
+impl Refused {
+    fn line(&self) -> String {
+        let Refused {
+            herd,
+            at,
+            write_id,
+            code,
+            detail,
+        } = self;
+        format!(
+            "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
+             it isn't kept or sent again\n"
+        )
+    }
 }
 
 impl Place {
-    pub fn new(state: &Path, pin: &[u8; 32]) -> Self {
-        let prefix = &crate::serve::hex(pin)[..16];
+    /// `key` tells the authority apart: its pin, or a hash of its URL when it has none.
+    pub fn new(state: &Path, key: &[u8; 32]) -> Self {
+        let prefix = &crate::serve::hex(key)[..16];
         let authority = state.join("authority");
         Place {
             cursors: authority.join("cursors").join(prefix),
             mailboxes: authority.join("mailboxes").join(prefix),
             watched: authority.join("watched").join(prefix),
+            refused: authority.join("refused").join(prefix),
+            synced: authority.join("synced").join(prefix),
         }
+    }
+
+    fn save_synced(&self, at: SystemTime) -> Result<()> {
+        write_replacing(
+            &self.synced,
+            &humantime::format_rfc3339_seconds(at).to_string(),
+        )
+    }
+
+    /// When every herd was last synced; `None` when they never were.
+    fn load_synced(&self) -> Option<String> {
+        Some(fs::read_to_string(&self.synced).ok()?.trim().to_string())
+    }
+
+    fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
+        let detail = match refusal {
+            LogError::QuotaExceeded { message, .. } => format!(": {message}"),
+            _ => ", retries used up".to_string(),
+        };
+        let refused = Refused {
+            herd: herd.to_string(),
+            at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+            write_id: write_id.to_string(),
+            code: refusal.code().to_string(),
+            detail,
+        };
+        write_replacing(&self.refused, &serde_json::to_string(&refused)?)
+    }
+
+    fn clear_refused(&self) -> Result<()> {
+        match fs::remove_file(&self.refused) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", self.refused.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn load_refused(&self) -> Option<Refused> {
+        serde_json::from_str(&fs::read_to_string(&self.refused).ok()?).ok()
     }
 
     fn cursor(&self, herd: &str) -> PathBuf {
@@ -131,6 +207,8 @@ pub fn catch_up(log: &dyn HerdLog, herd: &str, synced: Option<Synced>) -> Result
 /// authority's log, its reads served from the fold.
 pub struct JoinedAuthority {
     log: Arc<dyn HerdLog>,
+    /// This machine's state dir, which holds its outbox.
+    state: PathBuf,
     place: Place,
     herds: BTreeMap<String, Synced>,
     ledger: FoldLedger,
@@ -144,10 +222,11 @@ pub struct JoinedAuthority {
 }
 
 impl JoinedAuthority {
-    pub fn new(log: Arc<dyn HerdLog>, state: &Path, pin: &[u8; 32]) -> Self {
-        let place = Place::new(state, pin);
+    pub fn new(log: Arc<dyn HerdLog>, state: &Path, key: &[u8; 32]) -> Self {
+        let place = Place::new(state, key);
         JoinedAuthority {
             log,
+            state: state.to_path_buf(),
             mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
             definitions: FoldHerds::default(),
             place,
@@ -162,13 +241,50 @@ impl JoinedAuthority {
     }
 
     /// Reads `log` into this machine's state dir.
-    pub fn from_env(log: Arc<dyn HerdLog>, pin: &[u8; 32]) -> Result<Self> {
+    pub fn from_env(log: Arc<dyn HerdLog>, key: &[u8; 32]) -> Result<Self> {
         let state = crate::authority::state_dir_from_env()?;
-        Ok(Self::new(log, &state, pin))
+        Ok(Self::new(log, &state, key))
     }
 
     pub fn place(&self) -> &Place {
         &self.place
+    }
+
+    /// Has the host run `request` in `herd`, as [`requests::send`] does. A
+    /// write the authority refuses over a cap is kept for `status` until a
+    /// later request is answered; it isn't kept to send again.
+    pub fn send(
+        &self,
+        follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
+        herd: &str,
+        write_id: &str,
+        request: &Request,
+        to: Option<&str>,
+        wait: Duration,
+    ) -> Result<Done> {
+        let sent = requests::send(&*self.log, follow, herd, write_id, request, to, wait);
+        let refusal = sent
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<LogError>());
+        match refusal {
+            Some(
+                refusal @ (LogError::QuotaExceeded {
+                    write_id: refused, ..
+                }
+                | LogError::RateLimited {
+                    write_id: refused, ..
+                }),
+            ) if refused == write_id => {
+                if let Err(e) = self.place.save_refused(herd, write_id, refusal) {
+                    return sent.with_context(|| format!("keep the refusal for status: {e:#}"));
+                }
+            }
+            // A stale line in `status` beats failing a request the host already ran.
+            _ if sent.is_ok() => drop(self.place.clear_refused()),
+            _ => {}
+        }
+        sent
     }
 
     /// Catches every herd on the authority up from its stored cursor, saves
@@ -184,7 +300,19 @@ impl JoinedAuthority {
             herds.insert(herd, synced);
         }
         self.herds = herds;
+        self.place.save_synced(SystemTime::now())?;
         self.rebuild()
+    }
+
+    /// Reads every herd's fold as last saved, for when the authority can't
+    /// be reached; returns when they were synced, `None` when they never were.
+    fn read_saved(&mut self) -> Result<Option<String>> {
+        let Some(synced) = self.place.load_synced() else {
+            return Ok(None);
+        };
+        self.herds = self.place.saved()?;
+        self.rebuild()?;
+        Ok(Some(synced))
     }
 
     /// Each herd's state as last synced.
@@ -192,34 +320,67 @@ impl JoinedAuthority {
         &self.herds
     }
 
+    /// What every herd's fold holds of its members' hosts.
+    fn away(&self) -> HerdsAway {
+        let mut away = HerdsAway::default();
+        for (herd, synced) in &self.herds {
+            away.insert(herd, Away::of(&synced.state));
+        }
+        away
+    }
+
     fn rebuild(&mut self) -> Result<()> {
+        let folded = Folded::of(&self.herds, None)?;
+        for synced in self.herds.values() {
+            copy_mailboxes(&self.place.mailboxes, &synced.state["mailboxes"])?;
+        }
+        self.ledger = FoldLedger {
+            entries: folded.ledger,
+            panes: folded.panes,
+        };
+        self.paused = folded.paused;
+        self.definitions = folded.definitions;
+        self.gates = folded.gates;
+        Ok(())
+    }
+}
+
+/// What the herds' folds hold, as a joined machine's stores read it.
+struct Folded {
+    ledger: BTreeMap<String, AgentRecord>,
+    panes: BTreeMap<String, String>,
+    paused: FoldPaused,
+    definitions: FoldHerds,
+    gates: FoldGates,
+}
+
+impl Folded {
+    /// `herds`' folds; with `home`, a prompt file is also found by its
+    /// `prompt_file` with `~` expanded to it, as an `add` here asks for it.
+    fn of(herds: &BTreeMap<String, Synced>, home: Option<&Path>) -> Result<Folded> {
         let mut ledger = BTreeMap::new();
         let mut paused = BTreeMap::new();
         let mut definitions = BTreeMap::new();
         let mut prompts = BTreeMap::new();
         let mut gates = BTreeMap::new();
         let mut panes = BTreeMap::new();
-        for (herd, synced) in &self.herds {
+        for (herd, synced) in herds {
             let state = &synced.state;
             for (name, record) in state["ledger"].as_object().into_iter().flatten() {
                 let record: AgentRecord = serde_json::from_value(record.clone())
                     .with_context(|| format!("{herd}'s ledger record for {name}"))?;
                 ledger.insert(name.clone(), record);
             }
-            if let Some(pause) = state["paused"].as_object() {
-                let text = |key: &str| pause.get(key).and_then(Value::as_str).map(String::from);
-                paused.insert(
-                    herd.clone(),
-                    Pause {
-                        since: text("since"),
-                        reason: text("reason"),
-                    },
-                );
+            if let Some(pause) = pause_in(state) {
+                paused.insert(herd.clone(), pause);
             }
             if let Some(definition) = state["herd"]["definition"].as_str() {
                 definitions.insert(herd.clone(), definition.to_string());
                 for (file, text) in state["herd"]["prompts"].as_object().into_iter().flatten() {
                     let text = text.as_str().unwrap_or_default().to_string();
+                    if let Some(home) = home {
+                        prompts.insert(crate::herd::expand_home(file, home), text.clone());
+                    }
                     prompts.insert(PathBuf::from(file), text);
                 }
             }
@@ -228,18 +389,205 @@ impl JoinedAuthority {
             for (name, pane) in state["panes"].as_object().into_iter().flatten() {
                 panes.insert(name.clone(), pane.as_str().unwrap_or_default().to_string());
             }
-            copy_mailboxes(&self.place.mailboxes, &state["mailboxes"])?;
         }
-        self.ledger = FoldLedger {
-            entries: ledger,
+        Ok(Folded {
+            ledger,
             panes,
-        };
-        self.paused = FoldPaused(paused);
-        self.definitions.definitions = definitions;
-        self.definitions.prompts = prompts;
-        self.gates = FoldGates(gates);
-        Ok(())
+            paused: FoldPaused(paused),
+            definitions: FoldHerds {
+                definitions,
+                prompts,
+            },
+            gates: FoldGates(gates),
+        })
     }
+}
+
+/// The pause a herd's folded `state` holds.
+fn pause_in(state: &Value) -> Option<Pause> {
+    let pause = state["paused"].as_object()?;
+    let text = |key: &str| pause.get(key).and_then(Value::as_str).map(String::from);
+    Some(Pause {
+        since: text("since"),
+        reason: text("reason"),
+    })
+}
+
+/// Each herd's pause read from its fold's file as last synced, at every read,
+/// so a long-running broker sees a pause the herd's host sets.
+struct SyncedPaused(Place);
+
+impl SyncedPaused {
+    fn herds(&self) -> Result<Vec<String>> {
+        let listed = match fs::read_dir(&self.0.cursors) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            listed => listed.with_context(|| format!("read {}", self.0.cursors.display()))?,
+        };
+        let names = listed.map(|entry| Ok(entry?.file_name().to_string_lossy().to_string()));
+        let names: std::io::Result<Vec<String>> = names.collect();
+        Ok(names?
+            .into_iter()
+            .filter(|h| crate::herd::is_name(h))
+            .collect())
+    }
+}
+
+impl Paused for SyncedPaused {
+    fn read(&self, herd: &str) -> Reading {
+        if !crate::herd::is_name(herd) {
+            return Reading::Unpaused;
+        }
+        let path = self.0.cursor(herd);
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reading::Unpaused,
+            text => text,
+        };
+        let synced = text
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(serde_json::from_str::<Synced>(&text)?))
+            .with_context(|| format!("read {}", path.display()));
+        match synced {
+            Ok(synced) => pause_in(&synced.state).map_or(Reading::Unpaused, Reading::Paused),
+            Err(e) => Reading::Unreadable(e),
+        }
+    }
+
+    fn all(&self) -> Result<Vec<(String, Reading)>> {
+        let readings = self.herds()?.into_iter().map(|herd| {
+            let reading = self.read(&herd);
+            (herd, reading)
+        });
+        Ok(readings
+            .filter(|(_, reading)| !matches!(reading, Reading::Unpaused))
+            .collect())
+    }
+
+    fn write(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn remove(&self, _: &str) -> Result<bool> {
+        Err(on_the_host("its herds' pauses"))
+    }
+
+    fn stored(&self, _: &str) -> Result<Option<Stored>> {
+        Ok(None)
+    }
+
+    fn delete(&self, _: &Stored) -> Result<()> {
+        Err(on_the_host("its herds' pauses"))
+    }
+}
+
+/// What a machine hosting members of an authority's herds reads from the
+/// herds' folds rather than its own files.
+pub struct Fold {
+    pub herds: Arc<dyn Herds>,
+    pub paused: Arc<dyn Paused + Send>,
+    pub gates: Arc<dyn Gates + Send>,
+    /// Every member's record, each naming its host.
+    pub members: BTreeMap<String, AgentRecord>,
+}
+
+impl Place {
+    /// Each herd's fold as this machine last saved it.
+    fn saved(&self) -> Result<BTreeMap<String, Synced>> {
+        let mut herds = BTreeMap::new();
+        let listed = match fs::read_dir(&self.cursors) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            listed => listed
+                .with_context(|| format!("read {}", self.cursors.display()))?
+                .collect::<std::io::Result<Vec<_>>>()?,
+        };
+        for entry in listed {
+            let herd = entry.file_name().to_string_lossy().to_string();
+            if let Some(synced) = crate::herd::is_name(&herd)
+                .then(|| self.load(&herd))
+                .flatten()
+            {
+                herds.insert(herd, synced);
+            }
+        }
+        Ok(herds)
+    }
+
+    /// Each herd's fold as this machine last saved it, read without the
+    /// network. A record naming no host is the herd's host's, `herd_host`.
+    pub fn fold(&self, herd_host: &str, home: &Path) -> Result<Fold> {
+        let herds = self.saved()?;
+        let folded = Folded::of(&herds, Some(home))?;
+        let mut members = folded.ledger;
+        for record in members.values_mut() {
+            record.host.get_or_insert_with(|| herd_host.to_string());
+        }
+        Ok(Fold {
+            herds: Arc::new(folded.definitions),
+            paused: Arc::new(SyncedPaused(self.clone())),
+            gates: Arc::new(folded.gates),
+            members,
+        })
+    }
+}
+
+/// Which members a machine hosting members of an authority's herds reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Members {
+    /// Every host's, so a new member's name and slot are checked against all.
+    Every,
+    /// Only its own, so a pane or name never matches another host's member.
+    Own,
+}
+
+/// This machine's stores as the host of its own members of the herds on
+/// the authority at `url`: its own files, beside the herds' folds as last
+/// synced, read without the network.
+pub fn hosting_from_env(url: &str, members: Members) -> Result<EmbeddedAuthority> {
+    let config = crate::herd::config_dir_from_env().context(crate::dirs::Unset::Config)?;
+    let state = crate::authority::state_dir_from_env()?;
+    let home = crate::dirs::home(crate::dirs::env).context(crate::dirs::Unset::Home)?;
+    let key = crate::serve::pairing_key(&config)?;
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: &home,
+    };
+    hosting(dirs, &key, url, members)
+}
+
+/// Where a machine keeps its state and config, and its home.
+#[derive(Clone, Copy)]
+pub struct Dirs<'a> {
+    pub state: &'a Path,
+    pub config: &'a Path,
+    pub home: &'a Path,
+}
+
+/// [`hosting_from_env`] in `dirs`, paired with the authority `key` tells apart.
+pub fn hosting(
+    dirs: Dirs,
+    key: &[u8; 32],
+    url: &str,
+    members: Members,
+) -> Result<EmbeddedAuthority> {
+    let mut fold = Place::new(dirs.state, key).fold(url_host(url), dirs.home)?;
+    if members == Members::Own {
+        fold.members.clear();
+    }
+    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold))
+}
+
+/// The label of the herd's host whose authority `config_dir` pairs with.
+pub fn herd_host(config_dir: &Path) -> Option<String> {
+    crate::serve::paired_url(config_dir).map(|url| url_host(&url).to_string())
+}
+
+/// The host name in an `https://<host>:<port>` URL.
+pub fn url_host(url: &str) -> &str {
+    let host_port = url.trim_start_matches("https://").trim_end_matches('/');
+    let host = host_port
+        .rsplit_once(':')
+        .map_or(host_port, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Brings each member's mailbox file in `dir` in step with the fold's,
@@ -274,7 +622,8 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
     Ok(())
 }
 
-fn write_replacing(path: &Path, text: &str) -> Result<()> {
+/// Writes `text` to `path` through a `.new` file beside it, so a reader never sees half of it.
+pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut temp = path.as_os_str().to_owned();
@@ -399,6 +748,10 @@ impl Mailboxes for CopiedMailboxes {
 
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
         self.0.peek_reports(ledger, filter)
+    }
+
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)> {
+        self.0.peek_dones(names)
     }
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
@@ -803,6 +1156,10 @@ impl Herdr for PaneStates<'_> {
         Err(no_herdr_here())
     }
 
+    fn rename_agent(&self, _: &str, _: &str) -> Result<herdr::Renamed> {
+        Err(no_herdr_here())
+    }
+
     fn open_plugin_pane(
         &self,
         _: &str,
@@ -829,10 +1186,55 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
+/// Syncs with the authority, then shows its herds. The last refused write,
+/// and each outbox write held by a refusal, are shown either way, since a
+/// cap that refused it may refuse the sync too.
+pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+    let mut out = match authority.sync() {
+        Ok(()) => herds_status(authority, options, format, authority.away())?,
+        Err(e) => {
+            let failed = format!("{e:#}\n");
+            match authority.read_saved() {
+                Ok(Some(since)) => {
+                    let away = authority.away().stale(since);
+                    let out = herds_status(authority, options, format, away)?;
+                    Output {
+                        stderr: failed + &out.stderr,
+                        code: 1,
+                        ..out
+                    }
+                }
+                Ok(None) => Output {
+                    stdout: String::new(),
+                    stderr: failed,
+                    code: 1,
+                },
+                Err(unsaved) => Output {
+                    stdout: String::new(),
+                    stderr: format!("{failed}read the herds last synced: {unsaved:#}\n"),
+                    code: 1,
+                },
+            }
+        }
+    };
+    if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
+        out.stderr.push_str(&line);
+    }
+    for held in Outbox::in_state(&authority.state).held() {
+        out.stderr.push_str(&format!("{held}\n"));
+    }
+    Ok(out)
+}
+
 /// `loopherd status` from the fold: members as the desktop's herdr last
 /// showed them, the herds' pauses, and no task counts, whose sources run on
 /// the herd's host.
-pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> Result<Output> {
+fn herds_status(
+    authority: &JoinedAuthority,
+    options: Options,
+    format: Format,
+    away: HerdsAway,
+) -> Result<Output> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -849,7 +1251,8 @@ pub fn status(authority: &JoinedAuthority, options: Options, format: Format) -> 
         options,
         format,
         Some(&subagents),
-        &WatchLocks::in_dir(&authority.place.mailboxes),
+        &WatchLocks::beside(&authority.mailboxes.0),
+        &away,
     )
 }
 
@@ -862,16 +1265,33 @@ pub type Follows = dyn Fn(&str, u64) -> Box<dyn Follow> + Send + Sync;
 pub struct Wake {
     pub lines: Vec<String>,
     read: BTreeMap<String, u64>,
+    no_starts: Option<NoStarts>,
 }
 
 impl Wake {
-    /// Moves this machine's watch cursor past what woke it; the desktop's is untouched.
+    /// Moves this machine's watch cursor past what woke it, the desktop's
+    /// untouched, and marks the overdue handoffs it named asked.
     pub fn mark_read(&self, place: &Place) -> Result<()> {
         self.read
             .iter()
-            .try_for_each(|(herd, seq)| place.save_watched(herd, *seq))
+            .try_for_each(|(herd, seq)| place.save_watched(herd, *seq))?;
+        self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
     }
 }
+
+/// The machines a joined watch tells a lead's handoff apart by.
+pub struct Hosts<'a> {
+    /// This machine's label.
+    pub here: Option<&'a str>,
+    /// The herd's host, where a record naming no host runs.
+    pub herd_host: &'a str,
+}
+
+/// The overdue handoffs of this machine's own leads, asked whenever the watch has nothing else.
+pub type OwnRestarts<'a> = dyn FnMut() -> Result<Option<NoStarts>> + 'a;
+
+/// How often a watch with `OwnRestarts` stops waiting on the log to ask it.
+const RESTART_POLL: Duration = Duration::from_secs(2);
 
 /// Follows `herds`, every herd on the authority when empty, from this
 /// machine's watch cursor, until a member's report, stop, block or gone,
@@ -883,9 +1303,17 @@ pub fn watch(
     follows: Arc<Follows>,
     herds: &[String],
     timeout: Option<Duration>,
+    hosts: &Hosts,
+    mut restarts: Option<&mut OwnRestarts>,
 ) -> Result<Option<Wake>> {
     authority.sync()?;
+    // Only another machine's shepherd can revive that machine's lead.
+    let mut leads_elsewhere = BTreeMap::new();
+    for record in authority.ledger().entries()?.into_values() {
+        note_lead(&mut leads_elsewhere, record, hosts);
+    }
     let place = authority.place().clone();
+    let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
         .states()
         .iter()
@@ -920,29 +1348,80 @@ pub fn watch(
     }
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut caught_up = BTreeSet::new();
+    let mut publishers = BTreeMap::new();
+    // The host of each request followed here, so its answer needs no read of the log.
+    let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
+    let mut no_starts: Option<NoStarts> = None;
     loop {
-        if !lines.is_empty() && caught_up.len() == heads.len() {
-            return Ok(Some(Wake { lines, read }));
+        if no_starts.is_none()
+            && let Some(restarts) = restarts.as_mut()
+        {
+            no_starts = restarts()?;
+            lines.extend(no_starts.iter().flat_map(NoStarts::lines));
         }
-        let next = match deadline {
-            Some(deadline) => {
-                received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            }
+        if !lines.is_empty() && caught_up.len() == heads.len() {
+            return Ok(Some(Wake {
+                lines,
+                read,
+                no_starts,
+            }));
+        }
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let wait = match (left, restarts.is_some()) {
+            (Some(left), true) => Some(left.min(RESTART_POLL)),
+            (None, true) => Some(RESTART_POLL),
+            (left, false) => left,
+        };
+        let next = match wait {
+            Some(wait) => received.recv_timeout(wait),
             None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let (herd, next) = match next {
             Ok(next) => next,
+            Err(RecvTimeoutError::Timeout) if deadline.is_none_or(|d| Instant::now() < d) => {
+                continue;
+            }
             Err(_) if lines.is_empty() => return Ok(None),
-            Err(_) => return Ok(Some(Wake { lines, read })),
+            Err(_) => {
+                return Ok(Some(Wake {
+                    lines,
+                    read,
+                    no_starts,
+                }));
+            }
         };
         match next {
             Ok(Followed::Event(event)) => {
-                lines.extend(wake_lines(&herd, &event.body));
+                if event.body["kind"] == "ledger.member_set"
+                    && let Ok(record) = serde_json::from_value(event.body["record"].clone())
+                {
+                    note_lead(&mut leads_elsewhere, record, hosts);
+                }
+                if event.body["kind"] == "request" {
+                    let host = event.body["host"].as_str().map(str::to_string);
+                    followed.insert((herd.clone(), event.seq), host);
+                }
+                let mut woken = wake_lines(&herd, &event.body);
+                if let (Some(first), Some(host)) = (
+                    woken.first_mut(),
+                    handed_off_elsewhere(&event.body, &leads_elsewhere),
+                ) {
+                    first.push_str(&format!(" (on {host})"));
+                }
+                let counts = woken.is_empty()
+                    || event.body["kind"] != "request.done"
+                    || answered(&*log, &herd, &event, &followed, &mut publishers);
+                if counts {
+                    lines.extend(woken);
+                }
                 read.insert(herd, event.seq);
             }
             Ok(Followed::CaughtUp(_)) => {
                 caught_up.insert(herd);
+            }
+            Ok(Followed::Restarted(snapshot)) => {
+                read.insert(herd, snapshot.cursor);
             }
             Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
                 let head = heads[&herd];
@@ -952,6 +1431,48 @@ pub fn watch(
             Err(e) => return Err(anyhow::Error::new(e).context(format!("follow {herd}"))),
         }
     }
+}
+
+/// Whether `done` answers its request, read from the log only when it came
+/// before this watch began; an answer whose request can't be read counts for nothing.
+fn answered(
+    log: &dyn HerdLog,
+    herd: &str,
+    done: &Event,
+    followed: &BTreeMap<(String, u64), Option<String>>,
+    publishers: &mut BTreeMap<String, requests::Writer>,
+) -> bool {
+    let Some(seq) = done.body["request"].as_u64() else {
+        return false;
+    };
+    let host = match followed.get(&(herd.to_string(), seq)) {
+        Some(host) => Some(host.clone()),
+        None => requests::request_host(log, herd, seq),
+    };
+    host.is_some_and(|host| {
+        requests::answers_its_request(log, herd, done, host.as_deref(), publishers)
+    })
+}
+
+/// Keeps `leads` to the leads on other machines than this one, each with its host, as `record` says.
+fn note_lead(leads: &mut BTreeMap<String, String>, record: AgentRecord, hosts: &Hosts) {
+    let lead = record.is_lead();
+    let host = (record.host).unwrap_or_else(|| hosts.herd_host.to_string());
+    match lead && Some(host.as_str()) != hosts.here {
+        true => leads.insert(record.name, host),
+        false => leads.remove(&record.name),
+    };
+}
+
+/// The host of the lead whose handoff report `body` appends, when that lead runs on another machine.
+fn handed_off_elsewhere<'a>(body: &Value, leads: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    let entry = serde_json::from_value::<Entry>(body["entry"].clone()).ok()?;
+    let handoff = body["kind"] == "mailbox.appended" && matches!(entry.body, Body::Handoff { .. });
+    let member = body["member"].as_str()?;
+    handoff
+        .then(|| leads.get(member))
+        .flatten()
+        .map(String::as_str)
 }
 
 /// The lines an event of `herd`'s wakes a watch with; none for most.
@@ -966,7 +1487,7 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         "pane.state" if matches!(body["state"].as_str(), Some("blocked" | "gone")) => {
             vec![format!("{member} {} (herd {herd})", text("state"))]
         }
-        "request.done" => vec![format!(
+        "request.done" if !applied_host_verb(body) => vec![format!(
             "request {} done (herd {herd}): exit {}, {}",
             text("verb"),
             body["code"],
@@ -974,6 +1495,12 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         )],
         _ => vec![],
     }
+}
+
+/// A host verb's answer is news only when it failed: every stop hook on a host sends one.
+fn applied_host_verb(body: &Value) -> bool {
+    let verb = body["verb"].as_str().unwrap_or_default();
+    body["code"] == 0 && crate::host_loop::requests::HOST_VERBS.contains(&verb)
 }
 
 fn wakes(entry: &Entry) -> bool {
@@ -998,6 +1525,52 @@ mod tests {
     use crate::report::{Body, Entry, Filter, Kind};
 
     const PIN: [u8; 32] = [0xab; 32];
+
+    #[test]
+    fn a_hosting_store_reads_each_pause_from_the_fold_as_last_synced_not_as_it_started() {
+        let root = TempDir::new().unwrap();
+        let place = Place::new(root.path(), &PIN);
+        let unpaused = json!({"ledger": {}, "paused": null});
+        place
+            .save(
+                "alpha",
+                &Synced {
+                    cursor: 1,
+                    state: unpaused,
+                },
+            )
+            .unwrap();
+        let hosting = EmbeddedAuthority::hosting(
+            root.path(),
+            root.path(),
+            place.fold("desk", root.path()).unwrap(),
+        );
+        assert!(hosting.paused().read("alpha").pause().is_none());
+
+        let since = "2026-12-19T10:00:00Z";
+        let paused = json!({"ledger": {}, "paused": {"since": since, "reason": "lunch"}});
+        place
+            .save(
+                "alpha",
+                &Synced {
+                    cursor: 2,
+                    state: paused,
+                },
+            )
+            .unwrap();
+
+        let pause = hosting.paused().read("alpha").pause().unwrap();
+        assert_eq!(pause.since.as_deref(), Some(since));
+        assert_eq!(pause.reason.as_deref(), Some("lunch"));
+        assert!(hosting.paused().read("beta").pause().is_none());
+        assert_eq!(hosting.paused().all().unwrap().len(), 1);
+
+        fs::write(place.cursor("alpha"), "{").unwrap();
+        assert!(matches!(
+            hosting.paused().read("alpha"),
+            crate::pause::Reading::Unreadable(_)
+        ));
+    }
 
     fn record(name: &str, herd: &str) -> Value {
         json!({
@@ -1243,6 +1816,25 @@ mod watch_tests {
             self.append(herd, body);
         }
 
+        /// Writes `request` as a device would, then `done` answering it under each `(write_id, actor)`.
+        fn requested(&self, herd: &str, request: Value, answers: &[(&str, Value)], done: Value) {
+            let n = self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = format!("phone-request-{n}");
+            let seq = match self.log.append(herd, &id, request).unwrap() {
+                crate::herd_log::Appended::New(seq) | crate::herd_log::Appended::Duplicate(seq) => {
+                    seq
+                }
+            };
+            for (write_id, actor) in answers {
+                let mut done = done.clone();
+                done["request"] = json!(seq);
+                done["actor"] = actor.clone();
+                self.log.append(herd, write_id, done).unwrap();
+            }
+        }
+
         fn mailbox(&self, herd: &str, member: &str, index: u64, entry: Value) {
             let body = json!({"kind": "mailbox.appended", "member": member, "index": index, "entry": entry});
             self.append(herd, body);
@@ -1286,7 +1878,15 @@ mod watch_tests {
 
     fn watched(desktop: &Desktop, state: &Path, herds: &[String]) -> Option<Vec<String>> {
         let mut joined = desktop.joined(state);
-        let wake = watch(&mut joined, desktop.follows(), herds, Some(QUIET)).unwrap()?;
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            herds,
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        )
+        .unwrap()?;
         wake.mark_read(joined.place()).unwrap();
         Some(wake.lines)
     }
@@ -1305,8 +1905,10 @@ mod watch_tests {
         desktop.mailbox("alpha", "lh-1", 2, stop());
         desktop.pane("alpha", "lh-2", "blocked");
         desktop.pane("alpha", "lh-3", "gone");
-        desktop.append(
+        desktop.requested(
             "alpha",
+            json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "hi"}),
+            &[("authority:done-1", Value::Null)],
             json!({"kind": "request.done", "verb": "tell", "code": 0, "message": "told lh-1"}),
         );
 
@@ -1323,6 +1925,164 @@ mod watch_tests {
         );
 
         assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn an_addressed_requests_answer_wakes_a_watch_only_from_the_host_it_names() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let tell = json!({"kind": "request", "verb": "tell", "member": "pr-7", "text": "hi", "host": "laptop"});
+        let done =
+            json!({"kind": "request.done", "verb": "tell", "code": 0, "message": "told pr-7"});
+
+        let not_the_host = [
+            ("authority:done-1", Value::Null),
+            ("phone-done-1", json!({"device": "phone"})),
+        ];
+        desktop.requested("alpha", tell.clone(), &not_the_host, done.clone());
+        let unwoken = watched(&desktop, state.path(), &[]);
+        let the_host = [("laptop-done-1", json!({"device": "laptop"}))];
+        desktop.requested("alpha", tell, &the_host, done);
+
+        assert_eq!(unwoken, None);
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            ["request tell done (herd alpha): exit 0, told pr-7"]
+        );
+    }
+
+    /// The desktop's log, but a read after `fail_at` fails as a dropped link would.
+    struct FailingRead {
+        log: Arc<InProcessLog>,
+        fail_at: u64,
+    }
+
+    impl HerdLog for FailingRead {
+        fn append(
+            &self,
+            herd: &str,
+            id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            self.log.append(herd, id, body)
+        }
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            match cursor == self.fail_at {
+                true => Err(LogError::Transport("connection reset".into())),
+                false => self.log.read_after(herd, cursor),
+            }
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn watched_failing_at(desktop: &Desktop, state: &Path, fail_at: u64) -> Option<Vec<String>> {
+        let log = Arc::new(FailingRead {
+            log: desktop.log.clone(),
+            fail_at,
+        });
+        let mut joined = JoinedAuthority::new(log, state, &PIN);
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        )
+        .unwrap()?;
+        wake.mark_read(joined.place()).unwrap();
+        Some(wake.lines)
+    }
+
+    fn tell_to_laptop() -> Value {
+        json!({"kind": "request", "verb": "tell", "member": "pr-7", "text": "hi", "host": "laptop"})
+    }
+
+    fn laptops_answer(request: u64) -> Value {
+        json!({
+            "kind": "request.done", "verb": "tell", "code": 0, "message": "told pr-7",
+            "request": request, "actor": {"device": "laptop"},
+        })
+    }
+
+    #[test]
+    fn an_answer_to_a_request_the_watch_followed_wakes_it_without_reading_the_request_again() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop.pane("alpha", "lh-1", "idle");
+        desktop
+            .log
+            .append("alpha", "phone-1", tell_to_laptop())
+            .unwrap();
+        desktop
+            .log
+            .append("alpha", "laptop-done-3", laptops_answer(3))
+            .unwrap();
+
+        assert_eq!(
+            watched_failing_at(&desktop, state.path(), 2).unwrap(),
+            ["request tell done (herd alpha): exit 0, told pr-7"]
+        );
+    }
+
+    #[test]
+    fn an_answer_whose_request_cant_be_read_wakes_nothing_and_fails_no_watch() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop
+            .log
+            .append("alpha", "phone-1", tell_to_laptop())
+            .unwrap();
+        desktop.pane("alpha", "lh-2", "blocked");
+        assert!(watched(&desktop, state.path(), &[]).is_some());
+        desktop
+            .log
+            .append("alpha", "laptop-done-2", laptops_answer(2))
+            .unwrap();
+
+        assert_eq!(watched_failing_at(&desktop, state.path(), 1), None);
+    }
+
+    #[test]
+    fn a_host_verbs_answer_wakes_a_watch_only_when_it_failed() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let by_the_desk = [("authority:done-1", Value::Null)];
+        let appending = json!({"kind": "request", "verb": "mailbox_append", "member": "lh-1"});
+        let applied =
+            json!({"kind": "request.done", "verb": "mailbox_append", "code": 0, "message": ""});
+        desktop.requested("alpha", appending, &by_the_desk, applied);
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let pane = json!({"kind": "request", "verb": "pane_state", "member": "lh-1"});
+        let refused = json!({
+            "kind": "request.done", "verb": "pane_state", "code": 2,
+            "message": "refused: lh-1 runs on desktop, not laptop",
+        });
+        desktop.requested("alpha", pane, &[("authority:done-2", Value::Null)], refused);
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            [
+                "request pane_state done (herd alpha): exit 2, refused: lh-1 runs on desktop, not laptop"
+            ]
+        );
     }
 
     #[test]
@@ -1343,10 +2103,143 @@ mod watch_tests {
             desktop.follows(),
             &[],
             Some(Duration::from_secs(10)),
+            &ON_THE_LAPTOP,
+            None,
         );
         appending.join().unwrap();
 
         assert_eq!(wake.unwrap().unwrap().lines, ["lh-1 blocked (herd alpha)"]);
+    }
+
+    fn lead_record(name: &str, host: Option<&str>) -> Value {
+        json!({
+            "name": name, "pane_id": "w1:p0", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "retired": false, "herd": "alpha",
+            "role": "lead", "host": host,
+        })
+    }
+
+    const ON_THE_LAPTOP: Hosts = Hosts {
+        here: Some("laptop"),
+        herd_host: "desktop",
+    };
+
+    #[test]
+    fn another_machines_leads_handoff_is_tagged_with_its_host_and_this_machines_is_not() {
+        let desktop = Desktop::new();
+        let leads = [
+            ("lead-alpha", None),
+            ("lead-alpha-laptop", Some("laptop")),
+            ("lead-alpha-phone", Some("phone")),
+        ];
+        for (name, host) in leads {
+            let record = lead_record(name, host);
+            let set = json!({"kind": "ledger.member_set", "member": name, "record": record});
+            desktop.append("alpha", set);
+        }
+        let state = TempDir::new().unwrap();
+        let mut joined = desktop.joined(state.path());
+        let _ = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        for (name, _) in leads {
+            let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+            desktop.mailbox("alpha", name, 0, handoff);
+        }
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        let lines = wake.unwrap().unwrap().lines;
+
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on desktop)"), "{lines:#?}");
+        assert!(lines[1].ends_with("step 3"), "{lines:#?}");
+        assert!(lines[2].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_lead_recorded_while_the_watch_waits_has_its_handoff_tagged_with_its_host() {
+        let desktop = Arc::new(Desktop::new());
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let later = desktop.clone();
+        let recording = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let record = lead_record("lead-alpha-phone", Some("phone"));
+            let set = json!({"kind": "ledger.member_set", "member": "lead-alpha-phone", "record": record});
+            later.append("alpha", set);
+            let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+            later.mailbox("alpha", "lead-alpha-phone", 0, handoff);
+        });
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(Duration::from_secs(10)),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        recording.join().unwrap();
+
+        let lines = wake.unwrap().unwrap().lines;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn this_machines_lead_overdue_after_its_handoff_wakes_the_watch_once() {
+        let desktop = Desktop::new();
+        let state = TempDir::new().unwrap();
+        let own = TempDir::new().unwrap();
+        let record = lead_record("lead-alpha-laptop", None);
+        let mut ledger = crate::ledger::MemLedger::default();
+        ledger
+            .record(serde_json::from_value(record).unwrap())
+            .unwrap();
+        let mailboxes = FileMailboxes::at(own.path());
+        let handed_off = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let handoff = Entry::new(handed_off, Body::report(Kind::Handoff, "step 3"));
+        mailboxes.append("lead-alpha-laptop", &handoff).unwrap();
+        let herds = ["alpha".to_string()];
+        let watched_here = || {
+            let paused = crate::authority::Unpaused;
+            let mut restarts = crate::watch::OwnRestarts::new(&mailboxes, &ledger, &paused, &herds);
+            let mut poll = || restarts.poll(&mut |w| panic!("{w}"));
+            let mut joined = desktop.joined(state.path());
+            let wake = watch(
+                &mut joined,
+                desktop.follows(),
+                &herds,
+                Some(QUIET),
+                &ON_THE_LAPTOP,
+                Some(&mut poll),
+            )
+            .unwrap()?;
+            wake.mark_read(joined.place()).unwrap();
+            Some(wake.lines)
+        };
+
+        assert_eq!(
+            watched_here().unwrap(),
+            ["lead-alpha-laptop no start after handoff"]
+        );
+        assert_eq!(watched_here(), None);
     }
 
     #[test]
@@ -1384,6 +2277,275 @@ mod status_tests {
         })
     }
 
+    fn refused_lines(joined: &mut JoinedAuthority) -> Vec<String> {
+        let out = status(joined, Options::default(), Format::Text { color: false }).unwrap();
+        out.stderr
+            .lines()
+            .filter(|line| line.contains("refused"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn status_shows_the_last_write_the_authority_refused_until_a_later_one_is_answered() {
+        let log = Arc::new(crate::test_fakes::RefusingLog::new([
+            LogError::QuotaExceeded {
+                write_id: "laptop-1".into(),
+                message: "20 herds per account".into(),
+            },
+        ]));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let follow = crate::test_fakes::answered;
+        let wait = Duration::from_secs(10);
+        let resume = crate::host_loop::requests::Request::Resume;
+
+        let refused = joined.send(&follow, "alpha", "laptop-1", &resume, None, wait);
+        let shown = refused_lines(&mut joined);
+        let answered = joined.send(&follow, "alpha", "laptop-2", &resume, None, wait);
+
+        assert!(refused.is_err());
+        let [line] = &shown[..] else {
+            panic!("{shown:?}")
+        };
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let (day, _) = at.split_once('T').unwrap();
+        assert!(line.starts_with(&format!("herd alpha, {day}T")), "{line}");
+        assert!(
+            line.ends_with(
+                "Z: the authority refused write \"laptop-1\" with quota_exceeded: \
+                 20 herds per account; it isn't kept or sent again"
+            ),
+            "{line}"
+        );
+        assert_eq!(answered.unwrap().code, 0);
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    /// An authority that refuses every read, as a write-rate or socket cap would.
+    struct ReadsRefused;
+
+    impl HerdLog for ReadsRefused {
+        fn append(
+            &self,
+            _: &str,
+            write_id: &str,
+            _: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            Err(too_fast(write_id))
+        }
+        fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+            Err(too_fast(""))
+        }
+        fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+            Err(too_fast(""))
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            Err(too_fast(""))
+        }
+        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+            Err(too_fast(""))
+        }
+    }
+
+    #[test]
+    fn status_shows_an_outbox_write_held_over_a_quota() {
+        let state = TempDir::new().unwrap();
+        let root = state.path();
+        fs::write(root.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let fold = Place::new(root, &[1; 32]).fold("desk", root).unwrap();
+        let mut hosting = EmbeddedAuthority::hosting(root, root, fold);
+        let mut member = record("pr-7");
+        member["host"] = json!("laptop");
+        let member = serde_json::from_value(member).unwrap();
+        hosting.ledger_mut().record(member).unwrap();
+        let outbox = crate::host_loop::outbox::Outbox::in_state(root);
+        outbox.queue(&hosting, root, None).unwrap();
+        let over = LogError::QuotaExceeded {
+            write_id: "laptop-x-1".into(),
+            message: "the herd holds 50 members, its most".into(),
+        };
+        let refusing = crate::test_fakes::RefusingLog::new([over]);
+        outbox.send(&refusing, SystemTime::now());
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let mut joined = JoinedAuthority::new(log, root, &[1; 32]);
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        let held: Vec<&str> = out
+            .stderr
+            .lines()
+            .filter(|l| l.contains("outbox"))
+            .collect();
+        assert_eq!(held.len(), 1, "{}", out.stderr);
+        assert!(
+            held[0].contains("the herd holds 50 members, its most"),
+            "{held:?}"
+        );
+    }
+
+    fn too_fast(write_id: &str) -> LogError {
+        LogError::RateLimited {
+            write_id: write_id.into(),
+            retry_after_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn status_shows_the_saved_refusal_when_the_authority_refuses_its_sync_too() {
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+        let resume = crate::host_loop::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+        let refused = joined.send(
+            &crate::test_fakes::answered,
+            "alpha",
+            "laptop-1",
+            &resume,
+            None,
+            wait,
+        );
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert!(refused.is_err());
+        assert_eq!(out.code, 1);
+        assert_eq!(out.stdout, "");
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        let [sync, saved] = lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(
+            sync,
+            "list the authority's herds: the authority refused the connection with rate_limited; \
+             retry after 60000 ms"
+        );
+        assert!(
+            saved.ends_with(
+                "Z: the authority refused write \"laptop-1\" with rate_limited, retries used up; \
+                 it isn't kept or sent again"
+            ),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_the_follow_after_the_write_landed_is_not_shown_as_a_refused_write() {
+        fn refused_follow(_: &str, _: u64) -> Box<dyn Follow> {
+            struct Refused;
+            impl Follow for Refused {
+                fn next(&mut self) -> Result<Followed, LogError> {
+                    Err(LogError::QuotaExceeded {
+                        write_id: String::new(),
+                        message: "32 sockets per herd".into(),
+                    })
+                }
+            }
+            Box::new(Refused)
+        }
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let resume = crate::host_loop::requests::Request::Resume;
+        let wait = Duration::from_secs(10);
+
+        let sent = joined.send(&refused_follow, "alpha", "laptop-1", &resume, None, wait);
+
+        assert!(sent.is_err());
+        assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+        assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    #[test]
+    fn status_offline_shows_the_fold_last_synced_marked_stale_since_that_sync() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let member =
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")});
+        log.append("alpha", "authority:sync-1", member).unwrap();
+        let state = TempDir::new().unwrap();
+        let before = SystemTime::now() - Duration::from_secs(1);
+        JoinedAuthority::new(log, state.path(), &[1; 32])
+            .sync()
+            .unwrap();
+        let after = SystemTime::now() + Duration::from_secs(1);
+        let mut offline = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+
+        let text = status(
+            &mut offline,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+        let json = status(&mut offline, Options::default(), Format::Json).unwrap();
+
+        assert_eq!(text.code, 1);
+        assert!(
+            text.stderr.starts_with("list the authority's herds: "),
+            "{}",
+            text.stderr
+        );
+        let header = text.stdout.lines().next().unwrap();
+        let since = header.strip_prefix("alpha  stale since ").unwrap();
+        let since = humantime::parse_rfc3339(since).unwrap();
+        assert!(before <= since && since <= after, "{header}");
+        assert!(
+            text.stdout.lines().any(|l| l.contains("lh-1")),
+            "{}",
+            text.stdout
+        );
+        let json: Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(
+            json["herds"][0]["stale_since"].as_str(),
+            header.strip_prefix("alpha  stale since ")
+        );
+    }
+
+    #[test]
+    fn status_offline_with_the_herds_last_synced_unreadable_still_says_why_and_exits_1() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let member =
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")});
+        log.append("alpha", "authority:sync-1", member).unwrap();
+        let state = TempDir::new().unwrap();
+        JoinedAuthority::new(log, state.path(), &[1; 32])
+            .sync()
+            .unwrap();
+        let cursors = Place::new(state.path(), &[1; 32]).cursors;
+        fs::remove_dir_all(&cursors).unwrap();
+        fs::write(&cursors, "not a directory").unwrap();
+        let mut offline = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+
+        let out = status(
+            &mut offline,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert_eq!(out.code, 1);
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        assert!(
+            lines[0].starts_with("list the authority's herds: "),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            lines[1].starts_with("read the herds last synced: "),
+            "{}",
+            out.stderr
+        );
+    }
+
     #[test]
     fn status_shows_each_member_as_the_desktops_herdr_last_did_and_the_herds_pause() {
         let log = Arc::new(InProcessLog::new(herd_state::fold));
@@ -1402,9 +2564,8 @@ mod status_tests {
         append(json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"}));
         let state = TempDir::new().unwrap();
         let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
-        joined.sync().unwrap();
 
-        let out = status(&joined, Options::default(), Format::Json).unwrap();
+        let out = status(&mut joined, Options::default(), Format::Json).unwrap();
 
         assert_eq!(out.code, 0, "{}", out.stderr);
         let json: Value = serde_json::from_str(&out.stdout).unwrap();

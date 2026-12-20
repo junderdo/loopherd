@@ -424,11 +424,18 @@ fn settings_given_doctor_runs_without_home_or_a_config_dir() {
         "warning config and state: not checked: HOME is not set; fix: set HOME\n"
     };
     let checks = stdout(&out);
-    assert!(checks.starts_with(warning), "{checks}");
-    assert!(
-        checks.ends_with(" ok, 1 warnings, 0 failures\n") && checks.lines().count() == 2,
-        "{checks}"
-    );
+    if cfg!(windows) {
+        assert!(checks.starts_with(warning), "{checks}");
+        assert!(
+            checks.ends_with(" ok, 1 warnings, 0 failures\n") && checks.lines().count() == 2,
+            "{checks}"
+        );
+    } else {
+        assert_eq!(
+            checks,
+            format!("{warning}doctor: 16 ok, 1 warnings, 0 failures\n")
+        );
+    }
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -596,6 +603,19 @@ fn doctor_exits_2_when_it_cannot_run() {
     );
 }
 
+/// The `projects` key Claude writes for `dir`: its real path, on Windows
+/// with forward slashes and without the `\\?\` prefix `canonicalize` adds.
+fn claudes_key(dir: &Path) -> String {
+    let real = fs::canonicalize(dir).unwrap().display().to_string();
+    if cfg!(windows) {
+        real.strip_prefix(r"\\?\")
+            .unwrap_or(&real)
+            .replace('\\', "/")
+    } else {
+        real
+    }
+}
+
 #[test]
 fn a_herd_narrows_the_herd_checks_and_an_unknown_one_exits_2() {
     let s = sandbox(Some("0.9.5"));
@@ -610,7 +630,7 @@ fn a_herd_narrows_the_herd_checks_and_an_unknown_one_exits_2() {
     )
     .unwrap();
     fs::write(herds.join("broken.toml"), "colour = 1\n").unwrap();
-    let trusted = fs::canonicalize(&repo).unwrap().display().to_string();
+    let trusted = claudes_key(&repo);
     let projects =
         serde_json::json!({ "projects": { trusted: { "hasTrustDialogAccepted": true } } });
     fs::create_dir_all(s.dir.path().join("claude")).unwrap();
@@ -869,6 +889,32 @@ fn an_unreachable_release_lookup_leaves_doctor_clean() {
     let out = s.doctor(&[]);
     assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     assert!(s.curl_log().contains("/latest"), "{}", s.curl_log());
+}
+
+#[cfg(unix)] // Windows skips the release check: `update` can't run there.
+#[test]
+fn with_only_wget_the_lookup_bounds_each_phase_to_a_third_of_5s_and_one_try() {
+    let s = sandbox(Some("0.9.5"));
+    let only = s.dir.path().join("wget-only");
+    fs::create_dir_all(&only).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", only.join("sh")).unwrap();
+    executable(
+        &only.join("wget"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 4\n",
+            s.dir.path().join("wget.log").display()
+        ),
+    );
+    let settings = s.settings.to_str().unwrap();
+    s.command(&["doctor", "--settings", settings])
+        .env("PATH", &only)
+        .env("LOOPHERD_RELEASE_BASE", "https://releases.test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(s.dir.path().join("wget.log")).unwrap(),
+        "-S --spider --max-redirect=0 --timeout=1.7 --tries=1 https://releases.test/latest\n"
+    );
 }
 
 #[test]

@@ -103,13 +103,14 @@ pub enum How {
 
 /// Opens the view beside the shepherd's recorded pane, else
 /// beside `current`, the pane the action ran from, else in the popup;
-/// `layout` says which side.
+/// `layout` says which side. The view's process gets `env` over herdr's.
 pub fn open(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     shepherd: &dyn ShepherdRecord,
     current: Option<&str>,
     layout: Layout,
+    env: &[(&str, &str)],
 ) -> Result<Opened> {
     let side = layout.view_side();
     let why = match shepherd.place() {
@@ -118,7 +119,7 @@ pub fn open(
             "the recorded shepherd ({}) is in another herdr session",
             place.pane
         ),
-        Some((place, shell)) => match beside_shepherd(herdr, procs, &place, shell, side) {
+        Some((place, shell)) => match beside_shepherd(herdr, procs, &place, shell, side, env) {
             Ok(how) => {
                 return Ok(Opened::BesideShepherd {
                     pane: place.pane,
@@ -129,7 +130,7 @@ pub fn open(
         },
     };
     let why = match current {
-        Some(pane) => match beside(herdr, pane, side, &[(NOTE, &why)]) {
+        Some(pane) => match beside(herdr, pane, side, &noted(&why, env)) {
             Ok(how) => {
                 return Ok(Opened::Beside {
                     pane: pane.into(),
@@ -141,8 +142,15 @@ pub fn open(
         },
         None => why,
     };
-    herdr.open_plugin_pane(VIEW, &Placement::Manifest, &[(NOTE, &why)])?;
+    herdr.open_plugin_pane(VIEW, &Placement::Manifest, &noted(&why, env))?;
     Ok(Opened::Popup { why })
+}
+
+fn noted<'a>(why: &'a str, env: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    [(NOTE, why)]
+        .into_iter()
+        .chain(env.iter().copied())
+        .collect()
 }
 
 /// A pane id outlives its pane, so the pane must still run the recorded
@@ -154,6 +162,7 @@ fn beside_shepherd(
     place: &Place,
     recorded_shell: Option<Process>,
     side: Side,
+    env: &[(&str, &str)],
 ) -> Result<How> {
     let Some(shell) = herdr.shell_pid(&place.pane)? else {
         bail!("its pane has no shell yet, as while herdr resumes its agent");
@@ -187,7 +196,7 @@ fn beside_shepherd(
             }
         }
     }
-    beside(herdr, &place.pane, side, &[])
+    beside(herdr, &place.pane, side, env)
 }
 
 /// Focuses a view already in `pane`'s tab, else splits one off it on
@@ -195,7 +204,9 @@ fn beside_shepherd(
 fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Result<How> {
     let target = herdr.pane(pane)?;
     // A shell pane can carry the view's name; herdr refuses to plugin-focus it.
+    // Unlisted counts as none: the human asked for a view, so one opens.
     if let Some(view) = views_in_tab_of(herdr, &target)
+        .unwrap_or_default()
         .into_iter()
         .find(|view| herdr.focus_plugin_pane(view).is_ok())
     {
@@ -226,13 +237,13 @@ fn beside(herdr: &dyn Herdr, pane: &str, side: Side, env: &[(&str, &str)]) -> Re
     )
 }
 
-fn views_in_tab_of(herdr: &dyn Herdr, target: &Pane) -> Vec<String> {
-    let panes = herdr.panes_in(&target.workspace_id).unwrap_or_default();
-    panes
+fn views_in_tab_of(herdr: &dyn Herdr, target: &Pane) -> Result<Vec<String>> {
+    let panes = herdr.panes_in(&target.workspace_id)?;
+    Ok(panes
         .into_iter()
         .filter(|p| p.tab_id == target.tab_id && p.label.as_deref() == Some(VIEW_TITLE))
         .map(|p| p.id)
-        .collect()
+        .collect())
 }
 
 #[cfg(all(test, unix))]
@@ -323,6 +334,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -354,6 +366,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
         let view = herdr.plugin_pane_ids()[0].clone();
@@ -364,6 +377,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -388,6 +402,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
         let view = herdr.plugin_pane_ids()[0].clone();
@@ -398,6 +413,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&view),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -419,6 +435,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&other),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
         record_shepherd(state.path(), &shepherd, FAKE_SOCKET);
@@ -429,6 +446,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -456,6 +474,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -501,6 +520,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
         let view = herdr.plugin_pane_ids()[0].clone();
@@ -511,6 +531,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -538,6 +559,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -572,6 +594,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -595,6 +618,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -619,6 +643,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -643,6 +668,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -672,6 +698,7 @@ mod tests {
                 EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&current),
                 Layout::SideBySide,
+                &[],
             )
             .unwrap();
 
@@ -695,6 +722,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -721,6 +749,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -749,6 +778,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -773,6 +803,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -799,6 +830,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -820,6 +852,7 @@ mod tests {
                 EmbeddedAuthority::at(state.path()).shepherd(),
                 Some(&current),
                 Layout::SideBySide,
+                &[],
             );
 
             let why = beside_current_why(opened.unwrap(), &current);
@@ -839,6 +872,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -857,6 +891,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -881,6 +916,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some("w1:p77"),
             Layout::SideBySide,
+            &[],
         )
         .unwrap();
 
@@ -908,6 +944,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -942,6 +979,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -972,6 +1010,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -1002,6 +1041,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -1029,6 +1069,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
         let view = herdr.plugin_pane_ids()[0].clone();
@@ -1039,6 +1080,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -1064,6 +1106,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -1088,6 +1131,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             Some(&current),
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 
@@ -1110,6 +1154,7 @@ mod tests {
             EmbeddedAuthority::at(state.path()).shepherd(),
             None,
             Layout::Stacked,
+            &[],
         )
         .unwrap();
 

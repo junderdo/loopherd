@@ -35,7 +35,9 @@ pub fn subagent_hook(
         return Ok(None);
     };
     let entries = ledger.entries()?;
-    let Some(member) = member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket) else {
+    let Some(member) =
+        member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket, ledger.host())
+    else {
         return Ok(None);
     };
     let member = match follow_recorded(ledger, &entries, member, live) {
@@ -132,6 +134,8 @@ mod tests {
 
     fn member(name: &str, pane: &str, session: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,
@@ -152,6 +156,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: Some(SOCKET.into()),
@@ -159,6 +164,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

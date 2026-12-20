@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const TOPICS: [&str; 16] = [
+const TOPICS: [&str; 17] = [
+    "getting-started",
     "tour",
     "setup",
     "install",
@@ -188,5 +189,62 @@ fn the_authority_doc_names_every_authority_command_and_flag() {
                 "the authority doc misses {command}'s {flag}"
             );
         }
+    }
+}
+
+#[test]
+fn the_tour_names_every_command_and_every_authority_command_and_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let tour = stdout(&loopherd(home.path(), &["docs", "tour"]));
+    let commands = subcommands(&stdout(&loopherd(home.path(), &["--help"])));
+    assert!(commands.len() >= 40, "{commands:?}");
+    for command in commands {
+        assert!(
+            tour.contains(&format!("`{command}")),
+            "the tour misses `{command}`"
+        );
+    }
+    let help = stdout(&loopherd(home.path(), &["authority", "--help"]));
+    for command in subcommands(&help) {
+        assert!(
+            tour.contains(&format!("`authority {command}")),
+            "the tour misses `authority {command}`"
+        );
+        let help = stdout(&loopherd(home.path(), &["authority", &command, "--help"]));
+        for flag in long_flags(&help) {
+            assert!(
+                tour.contains(&flag),
+                "the tour misses authority {command}'s {flag}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_getting_started_page_covers_install_start_the_terms_and_the_three_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let page = stdout(&loopherd(home.path(), &["docs", "getting-started"]));
+    assert!(page.lines().count() <= 80, "{} lines", page.lines().count());
+    for needed in [
+        "curl -fsSL https://junderdo.dev/loopherd/install.sh | sh",
+        "scripts/install",
+        "(install.md)",
+        "loopherd doctor",
+        "loopherd init",
+        "`claude`",
+        "loopherd lead",
+        "loopherd feed",
+        "**Herd**",
+        "**Member** (worker)",
+        "**Shepherd**",
+        "**Lead**",
+        "loopherd view",
+        "loopherd start",
+        "loopherd docs tour",
+    ] {
+        assert!(
+            page.contains(needed),
+            "the getting-started page misses {needed:?}"
+        );
     }
 }

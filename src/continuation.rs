@@ -124,9 +124,11 @@ pub fn session_in(transcript: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// A transcript as read when it had `len` bytes and was modified at
-/// `modified`: `last` covers its complete lines, the first `scanned` bytes.
+/// A transcript as read when it was file `id`, had `len` bytes and was
+/// modified at `modified`: `last` covers its complete lines, the first
+/// `scanned` bytes.
 struct Seen {
+    id: Option<FileId>,
     len: u64,
     modified: SystemTime,
     scanned: u64,
@@ -138,8 +140,23 @@ struct Seen {
 /// continued in, or none for a turn or an unusable record.
 type Next = Option<String>;
 
+/// The device and inode a path names, so a file renamed over it is told apart.
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &fs::Metadata) -> Option<FileId> {
+    None
+}
+
 /// Transcripts already read. Claude only appends to them, so a watch tick
-/// reads just what was added since the last one.
+/// reads just what was added since the last one, while the file is the same
+/// one and its modified time hasn't gone back.
 static SEEN: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
 
 /// The session the last `continued-in` record names, when it is a plain file
@@ -150,13 +167,16 @@ fn continued_in(transcript: &Path) -> Option<String> {
         seen().remove(transcript);
         return None;
     };
+    let id = file_id(&meta);
     let len = meta.len();
     let Ok(modified) = meta.modified() else {
         return last_record(&read_from(transcript, 0)?).flatten();
     };
     let (from, earlier) = match seen().get(transcript) {
-        Some(s) if (s.len, s.modified) == (len, modified) => return s.next.clone(),
-        Some(s) if s.len < len => (s.scanned, s.last.clone()),
+        Some(s) if (s.id, s.len, s.modified) == (id, len, modified) => return s.next.clone(),
+        Some(s) if s.id == id && s.modified <= modified && s.len < len => {
+            (s.scanned, s.last.clone())
+        }
         _ => (0, None),
     };
     let bytes = read_from(transcript, from)?;
@@ -170,6 +190,7 @@ fn continued_in(transcript: &Path) -> Option<String> {
     seen().insert(
         transcript.to_path_buf(),
         Seen {
+            id,
             len,
             modified,
             scanned,
@@ -419,6 +440,47 @@ mod tests {
         rewrite_keeping_mtime(&a, &text);
 
         assert_eq!(live_session(c.dir(), "a"), "b");
+    }
+
+    /// Longer than [`Claude::transcript`]'s, and its last line spans where
+    /// that one ended, so a read from there starts mid-record.
+    fn longer_turns(session: &str) -> String {
+        let padding = "x".repeat(500);
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{session}\"}}\n\
+             {{\"type\":\"assistant\",\"sessionId\":\"{session}\",\"text\":\"{padding}\"}}\n"
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_transcript_renamed_over_by_a_longer_file_is_read_whole() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let replacement = a.with_file_name("a.jsonl.tmp");
+        std::fs::write(&replacement, longer_turns("a")).unwrap();
+        std::fs::rename(&replacement, &a).unwrap();
+
+        assert_eq!(live_session(c.dir(), "a"), "a");
+    }
+
+    #[test]
+    fn a_transcript_whose_modified_time_went_back_is_read_whole() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&a, longer_turns("a")).unwrap();
+        let file = std::fs::File::options().write(true).open(&a).unwrap();
+        file.set_modified(modified - std::time::Duration::from_secs(60))
+            .unwrap();
+
+        assert_eq!(live_session(c.dir(), "a"), "a");
     }
 
     #[test]

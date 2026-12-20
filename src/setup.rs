@@ -16,6 +16,9 @@ use crate::herd::SwitchValues;
 pub struct Request<'a> {
     pub config: &'a Path,
     pub again: bool,
+    /// Ask nothing about the lead defaults and name no flag for them, as the
+    /// installers run setup: lead defaults are asked when `init` gives a herd a lead.
+    pub skip_lead_defaults: bool,
     pub lead_defaults: Option<Option<String>>,
     pub context: Option<Option<String>>,
     pub revive_on_startup: Option<Option<String>>,
@@ -27,13 +30,14 @@ pub struct Tty<'a> {
     pub output: &'a mut dyn Write,
 }
 
-const SWITCH_HELP: [(&str, &str); 7] = [
+/// Each lead switch and what turning it on lets a lead do.
+pub const SWITCH_HELP: [(&str, &str); 7] = [
     ("merge", "merge a PR its reviewer verified"),
     ("install", "run scripts/install and loopherd install-hook"),
     ("rebase", "have a member rebase and force-push"),
     (
-        "new_cards",
-        "create cards for minor or out-of-scope findings",
+        "new_tasks",
+        "create tasks for minor or out-of-scope findings",
     ),
     (
         "design_escalation",
@@ -75,7 +79,7 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         .lead_defaults
         .as_ref()
         .is_some_and(SwitchValues::sets_a_switch);
-    let ask_lead = wants(&req.lead_defaults, switches_unset);
+    let ask_lead = !req.skip_lead_defaults && wants(&req.lead_defaults, switches_unset);
     let ask_context = wants(&req.context, context_unset);
     let revive = file.herdr_plugin.as_ref().and_then(|p| p.revive_on_startup);
     let ask_revive = wants(&req.revive_on_startup, revive.is_none());
@@ -89,6 +93,12 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         _ => None,
     };
     let mut lines = vec![];
+    if config::rename_new_cards(req.config)? {
+        lines.push(format!(
+            "renamed [lead_defaults] new_cards to new_tasks in {}",
+            req.config.display()
+        ));
+    }
     if let Some(Some(list)) = &req.lead_defaults {
         config::set_lead_defaults(req.config, list)?;
         lines.push(format!("set the lead defaults: {}", list.trim()));
@@ -103,7 +113,8 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
 
     let Some(tty) = tty else {
         let mut flags = vec![];
-        if switches_unset && !matches!(req.lead_defaults, Some(Some(_))) {
+        if switches_unset && !req.skip_lead_defaults && !matches!(req.lead_defaults, Some(Some(_)))
+        {
             flags.push(LEAD_FLAG);
         }
         if context_unset && !matches!(req.context, Some(Some(_))) {
@@ -152,7 +163,12 @@ fn cap(window: u64) -> u64 {
 }
 
 fn over_cap(limit: Limit, window: u64) -> Option<String> {
-    (limit.of(window) > cap(window)).then(|| {
+    let over = match limit {
+        // Not by its tokens: under 12,500 the floor alone is over the cap.
+        Limit::Percent(percent) => percent > 80,
+        Limit::Tokens(tokens) => tokens > cap(window),
+    };
+    over.then(|| {
         format!(
             "{limit} is over the cap of {}, 80% of the {window}-token window; give {} or 80% or less, or a bigger window",
             cap(window),
@@ -190,14 +206,16 @@ fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
         .window
         .or(file.context_window)
         .unwrap_or(LARGEST_WINDOW);
+    // A stored percentage runs at 80% at most, so only a stored token count can be over the new cap.
+    let stored = |limit: Option<Limit>| limit.filter(|l| matches!(l, Limit::Tokens(_)));
     for (key, limit) in [
         (
             "default_context_limit",
-            context.limit.or(file.default_context_limit),
+            context.limit.or(stored(file.default_context_limit)),
         ),
         (
             "shepherd.context_limit",
-            context.shepherd.or(shepherd(file)),
+            context.shepherd.or(stored(shepherd(file))),
         ),
     ] {
         if let Some(over) = limit.and_then(|limit| over_cap(limit, window)) {
@@ -328,7 +346,7 @@ fn ask(term: &mut Terminal, q: Question) -> Result<Option<Limit>> {
             Limit::Tokens(tokens) => format!("{} tokens", grouped(tokens)),
             Limit::Percent(percent) => format!(
                 "{} tokens ({percent}% of {})",
-                grouped(value.of(q.window)),
+                grouped(value.of(q.window).min(cap(q.window))),
                 grouped(q.window)
             ),
         };
@@ -350,21 +368,21 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// What an unset limit comes to, shown as the whole percentage of `window`
-/// nearest under it.
-fn percent_shown(limit: Option<Limit>, fallback: u64, window: u64) -> (Limit, u64) {
-    let kept = limit.map_or(fallback, |l| l.of(window)).min(cap(window));
+/// How a limit shows at `window` and what it comes to: one over the cap as
+/// the cap, an unset one as the tokens of [`DEFAULT_LIMIT`].
+fn shown_at(limit: Option<Limit>, window: u64) -> (Limit, u64) {
+    let kept = limit
+        .map_or(DEFAULT_LIMIT, |l| l.of(window))
+        .min(cap(window));
     let shown = match limit {
-        Some(Limit::Tokens(tokens)) if tokens > cap(window) => Limit::Tokens(kept),
-        Some(Limit::Percent(percent)) if percent > 80 => Limit::Percent(80),
-        Some(limit) => limit,
-        None => Limit::Percent((kept * 100 / window).clamp(1, 100) as u8),
+        Some(Limit::Percent(percent)) => Limit::Percent(percent.min(80)),
+        Some(Limit::Tokens(_)) | None => Limit::Tokens(kept),
     };
     (shown, kept)
 }
 
 fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> {
-    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving a limit not yet set.")?;
+    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving default_context_limit while unset; the shepherd's, left unset, follows it.")?;
     // Unset, the window comes from each session's model.
     let window = match file.context_window {
         Some(current) => ask(
@@ -386,20 +404,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
         }
     };
     let effective_window = window.or(file.context_window).unwrap_or(LARGEST_WINDOW);
-    let shown_for = |limit: Option<Limit>| {
-        let (shown, kept) = percent_shown(limit, DEFAULT_LIMIT, effective_window);
-        match (limit, file.context_window.or(window)) {
-            (None, None) => (Limit::Tokens(kept), kept),
-            _ => (shown, kept),
-        }
-    };
-    // Enter on an unset limit saves what it echoed: a percentage rounded down
-    // to show would resolve under `kept`.
-    let saved = |shown: Limit, kept: u64| match shown.of(effective_window) == kept {
-        true => shown,
-        false => Limit::Tokens(kept),
-    };
-    let (shown, kept) = shown_for(file.default_context_limit);
+    let (shown, kept) = shown_at(file.default_context_limit, effective_window);
     let limit = ask(
         term,
         Question {
@@ -412,12 +417,9 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             parse: context::limit,
         },
     )?
-    .or(file
-        .default_context_limit
-        .is_none()
-        .then(|| saved(shown, kept)));
+    .or(file.default_context_limit.is_none().then_some(shown));
     let effective_limit = limit.or(file.default_context_limit);
-    let (shown, kept) = shown_for(shepherd(file).or(effective_limit));
+    let (shown, kept) = shown_at(shepherd(file).or(effective_limit), effective_window);
     let shepherd = ask(
         term,
         Question {
@@ -429,8 +431,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             capped: true,
             parse: context::limit,
         },
-    )?
-    .or(shepherd(file).is_none().then(|| saved(shown, kept)));
+    )?;
     Ok(Limits {
         window,
         limit,

@@ -145,6 +145,16 @@ impl std::fmt::Display for AgentBlocked {
 
 impl std::error::Error for AgentBlocked {}
 
+/// How herdr answered `agent rename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Renamed {
+    Done,
+    /// Another agent holds the name; herdr's message names its pane.
+    Taken(String),
+    /// The agent's managed start is still pending, which refuses every rename.
+    LaunchPending,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitOutcome {
     Reached,
@@ -230,6 +240,8 @@ pub trait Herdr {
     /// Shows `label` in place of the Claude's name in `pane_id`'s sidebar row,
     /// or clears it. Display-only: herdr's status for the pane is unchanged.
     fn label_pane(&self, pane_id: &str, label: Option<&str>) -> Result<()>;
+    /// Names the agent in `pane_id` `name`; renaming it to the name it has succeeds.
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<Renamed>;
     /// Opens the loopherd plugin's pane `entrypoint` at `placement` with `env`
     /// set for its process. A popup is refused while another herdr modal is open.
     fn open_plugin_pane(
@@ -1095,6 +1107,15 @@ impl Herdr for CliHerdr {
             .map(drop)
     }
 
+    fn rename_agent(&self, pane_id: &str, name: &str) -> Result<Renamed> {
+        match self.call(&["agent", "rename", pane_id, name])? {
+            Ok(_) => Ok(Renamed::Done),
+            Err(e) if e.code == "agent_name_taken" => Ok(Renamed::Taken(e.message)),
+            Err(e) if e.code == "agent_launch_pending" => Ok(Renamed::LaunchPending),
+            Err(e) => bail!("herdr agent rename: {} ({})", e.message, e.code),
+        }
+    }
+
     // herdr 0.9.5 reads `--source` as an unknown option unless the pane comes
     // first, and prints nothing on success.
     fn label_pane(&self, pane_id: &str, label: Option<&str>) -> Result<()> {
@@ -1454,12 +1475,122 @@ mod tests {
         assert_eq!(socket.as_deref(), Some(expected.as_str()), "{out:?}");
     }
 
+    const SLOW_HERDR: &str = "LOOPHERD_TEST_SLOW_HERDR";
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_herdr_whose_server_doesnt_answer_guesses_no_socket_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let herdr = bin.join("herdr");
+        std::fs::write(&herdr, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_server_in_child",
+            ])
+            .env(SLOW_HERDR, "1")
+            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+            .env("HOME", home.path())
+            .env("HERDR_SESSION", "dev")
+            .env_remove("HERDR_BIN_PATH")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let server = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("server=").map(str::to_string));
+        let unasked = format!("{:?}", Server::NoAnswer { socket: None });
+        assert_eq!(server.as_deref(), Some(unasked.as_str()), "{out:?}");
+    }
+
+    #[test]
+    fn print_cli_herdrs_server_in_child() {
+        if std::env::var_os(SLOW_HERDR).is_some() {
+            let server = CliHerdr.server(Duration::from_millis(200)).unwrap();
+            println!("server={server:?}");
+        }
+    }
+
+    const REFUSING_HERDR: &str = "LOOPHERD_TEST_REFUSING_HERDR";
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_herdr_maps_herdrs_refusals_of_an_unstarted_pane_and_a_booting_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = dir.path().join("herdr");
+        std::fs::write(
+            &herdr,
+            r#"#!/bin/sh
+case "$1 $2" in
+"pane process-info") code=pane_not_found; message="pane w1:p1 not found" ;;
+"agent prompt") code=agent_not_ready; message="agent lead-h is not running" ;;
+*) code=unexpected; message="$*" ;;
+esac
+printf '{"error":{"code":"%s","message":"%s"}}' "$code" "$message" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_refusals_in_child",
+            ])
+            .env(REFUSING_HERDR, "1")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("refused:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "refused: shell_pid PaneNotFound: herdr pane process-info: \
+                 pane w1:p1 not found: herdr has no such pane running",
+                "refused: prompt AgentNotReady: herdr agent prompt: \
+                 agent lead-h is not running: the agent isn't running in its pane yet",
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn print_cli_herdrs_refusals_in_child() {
+        if std::env::var_os(REFUSING_HERDR).is_none() {
+            return;
+        }
+        let kind = |error: &anyhow::Error| match () {
+            () if error.is::<events::PaneNotFound>() => "PaneNotFound",
+            () if error.is::<AgentNotReady>() => "AgentNotReady",
+            () => "unmapped",
+        };
+        let error = CliHerdr.shell_pid("w1:p1").unwrap_err();
+        println!("refused: shell_pid {}: {error:#}", kind(&error));
+        let error = CliHerdr.prompt("lead-h", "hi").unwrap_err();
+        println!("refused: prompt {}: {error:#}", kind(&error));
+    }
+
     #[test]
     fn tests_never_inherit_a_panes_herdr_bin_path() {
         assert_eq!(
             std::env::var_os("HERDR_BIN_PATH").as_deref(),
             Some(std::ffi::OsStr::new("")),
-            ".cargo/config.toml must blank HERDR_BIN_PATH for tests"
+            ".cargo/config.toml must blank HERDR_BIN_PATH for tests; cargo reads it from the \
+             cwd, so run cargo from inside the checkout, not with --manifest-path from elsewhere"
         );
     }
 

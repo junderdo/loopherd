@@ -40,6 +40,8 @@ loopherd's user docs sit beside this file in `references/`; read one when
 its topic comes up. Without the files (this guide read from `loopherd
 --skill`), `loopherd docs <topic>` prints the same text.
 
+- New to loopherd: install, `loopherd start` and the four terms:
+  `references/getting-started.md`.
 - Every command and its flags: `references/tour.md`.
 - Setting up a project and a first herd with `loopherd init`:
   `references/setup.md`.
@@ -50,7 +52,9 @@ its topic comes up. Without the files (this guide read from `loopherd
 - Writing or tailoring a herd file or lead prompt: `references/herd-file.md`.
 - What a project's shepherd runbook holds: `references/runbook.md`.
 - Hosting a herd's authority and joining it from another machine on the
-  LAN, WSL2 included: `references/authority.md`.
+  LAN, WSL2 included: `references/authority.md`. A laptop joins a
+  self-signed host only with the `join … --pin …` command the host's
+  `loopherd authority pair` prints.
 - Detail the cores send you to, read when its event comes: `loopherd docs
   task-life`, `loopherd docs handoffs`, `loopherd docs revive`, `loopherd
   docs notifying`, `loopherd docs merge-guard`, `loopherd docs commands`,
@@ -67,20 +71,23 @@ then `herdr plugin update loopherd`, and restart any open `loopherd view`;
 don't run them yourself (D259).
 
 The human's shepherd only, never a lead or member: also at the start of
-each session, name your herdr agent so the herd view's `s` focuses you
-instead of starting a second shepherd: `herdr agent rename
-"$HERDR_PANE_ID" shepherd`. If herdr answers `agent_name_taken`, another
-shepherd already runs in the pane it names; stop and tell the human. If
-it answers `agent_launch_pending`, find your entry in `herdr agent list`
-(its `pane_id` is `$HERDR_PANE_ID`): if its name is already `shepherd`,
-carry on without a warning, since `s` started you under that name;
-otherwise poll `herdr agent list` every few seconds for up to a minute
-until its `launch_pending` clears, then retry the rename. If the retry
-answers `agent_name_taken`, stop and tell the human, as for the first
-rename: another shepherd started while you waited. If the flag is still set
-after that minute, or the retry fails any other way, warn as for any other
-error. On any other error, carry on and tell the human that
-`s` can't find you (D88, D146).
+each session, run `loopherd shepherd claim` in your herdr pane. It works
+out which shepherd you are, `shepherd` or the `shepherd-<name>` that
+herd files name with `shepherd = "<name>"`, names your herdr agent so the
+herd view's `s` finds you, and prints your name and herds; a warning
+exits 0: tell the human what it says (D336, D351).
+
+- Exit 3: it can't tell which shepherd you are and lists the choices; ask
+  the human which, then run `loopherd shepherd claim --name <name>`.
+- Exit 4: a live shepherd holds the name, in the pane and over the herds
+  it prints; ask the human whether to make you `shepherd-<name>` over
+  some of those herds, and which, or close you. For a split, run
+  `loopherd shepherd claim --split <herd>... [--name <name>]` with the
+  herds they name; it shows each herd-file change and claims the new
+  name. Otherwise stop.
+- Exit 5: another shepherd took the name while you started; stop and
+  tell the human (D88).
+- Any other exit is an error it prints; relay it to the human.
 
 When the human asks you directly for a docs change or another change too
 small for a task and a member, don't edit the files yourself: create a
@@ -153,22 +160,23 @@ Init never launches an agent.
 
 A herd is **unled** when its shepherd does the lead's job: you feed it,
 your watch runs its lead round, and you verify and clean up after its
-workers. When you start running a herd that way, tell the human the herd
-runs unled and that you're doing its lead's job. Never skip, decline or
-retire a lead on your own to save cost; whether a herd has a lead is the
-human's call (D275).
+workers. When you take one on, tell the human the herd runs unled.
+Never skip, decline or retire a lead on your own to save cost; whether a
+herd has a lead is the human's call (D275).
 
-For a herd you run unled, offer `loopherd lead <herd>` (or, when its herd
-file has no `[lead]` table, `loopherd init` to add one) when:
+For an unled herd, offer `loopherd lead <herd>` when:
 
 1. two or more workers are open and a PR waits for review;
 2. the human says they're stepping away;
-3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);
+3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);
 4. a second herd runs.
 
 Offer once per trigger per session. Each offer states its cost, another
 Claude session's tokens, and what it buys: the routine loop runs without
 the human, though merges still need the human unless `merge` is on.
+
+With no `[lead]` table, the human adds one by hand or with `loopherd
+init` on a terminal. Never run init for one: off a terminal it adds none.
 
 ### Several herds on one tracker
 
@@ -198,10 +206,10 @@ it by label (D280):
 
 ### Keepers
 
-Only a herd's keeper's shepherd acts on it (D278): its file's `keeper`,
-else the owner. For a herd someone else keeps, your watch ends its `out of
-work`, `merged` and lead handoff lines `(keeper: <name>)` and sends no
-`[notify]`. Act on no tagged line; the keeper does.
+Only a herd's keeper's shepherd acts (D278): `keeper`, else the
+owner. Others' herds' `out of work` and `merged` end `(keeper: <name>)`,
+no `[notify]`. A lead's handoff lines end `(on <host>)` when it runs
+elsewhere, for that host's shepherd (D389). Act on no tag.
 
 ### A task's life
 
@@ -216,7 +224,8 @@ Read each when its event comes:
 - Handoffs, a member's and your own (on `shepherd handoff`, and when
   resuming from one), and restarting members: `loopherd docs handoffs`.
 - Reviving after a herdr restart, and when `loopherd restart --force` is
-  the human's: `loopherd docs revive`.
+  the human's (only for a lead that handed off on drained): `loopherd docs
+  revive`.
 - Telling the human outside your pane (`[notify]`): `loopherd docs
   notifying`.
 - Keeping a lead with `merge` off from merging: `loopherd docs
@@ -277,10 +286,13 @@ Read each when its event comes:
   anything once the tab is already gone. Close it, then rerun.
 - On Windows never close a member's tab by hand (`herdr tab close`): its
   pane's processes keep running and hold the clone. For a tab retire keeps
-  (busy, moved, several panes), check it is the member's, then run
-  `loopherd retire --close <name> --tab <tab-id>`, which release's error
-  names. It closes that tab and stops what the member's pane started. A
-  lead can't pass `--tab`; it's the shepherd's or the human's.
+  (busy, moved, several panes), the shepherd runs `loopherd retire --close
+  <name> --tab <tab-id>`, which release's error names, only after the human
+  confirms the tab is the member's. It closes that tab and stops what the
+  member's pane started. A lead can't pass `--tab`. A tab whose agent
+  another session named after the member is refused; if it is the member
+  after all, close it by hand, then, if its clone is kept in use, end the
+  processes holding it.
 
 ## Lead
 
@@ -317,9 +329,11 @@ own herd's workers. Its prompt file carries the project's facts.
    lead-review`, read before each review.
 5. **After merge** (`gh pr view <n> --json state`): close out the task in
    the tracker, unblock dependents, run `loopherd feed <herd>` (it runs
-   `after_merge`; do by hand what its note says didn't run), gather the
-   PR's minors and nits if not yet gathered, once any post-merge
-   verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
+   `after_merge`; do by hand what its note says didn't run). If it merged
+   mid-review, the post-merge verification reruns the verifier on the
+   merge commit in a detached worktree under the PR's directory, since
+   feed reaps the member's. Then gather the PR's minors and nits if not
+   yet gathered, once any post-merge verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
    review, `git worktree remove --force` each verify worktree under
    `<scratch>/pr<n>/`, and delete that directory.
 6. **Handoff:** write your handoff with `loopherd handoff <<'EOF'`, which
@@ -351,17 +365,17 @@ What differs from the shepherd:
 - **Switches.** Your prompt lists seven, each `on` or `off`; off means the
   human does it, so ask instead. Each comes from your herd file's `[lead]`,
   else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml` (set by
-  `scripts/install`), else off; `loopherd herds` shows which:
+  `loopherd init` or `loopherd setup`), else off; `loopherd herds` shows which:
 
   | Switch | When on, you may |
   |---|---|
   | `merge` | merge a verified PR |
   | `install` | install loopherd and its hooks while feeding |
   | `rebase` | have a member rebase and force-push |
-  | `new_cards` | create follow-up tasks for minor or out-of-scope findings |
+  | `new_tasks` | create follow-up tasks for minor or out-of-scope findings |
   | `design_escalation` | settle a design question a member raises |
   | `blocked_dialogs` | answer a member's blocking dialog |
-  | `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_cards` on |
+  | `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_tasks` on |
 
   When `merge`, `install` or `rebase` is off, the PreToolUse hook also
   blocks the commands that need it, and with `merge` off your watch tells
@@ -416,7 +430,7 @@ What differs from the shepherd:
   After the `no workers open` form, the question says the herd has no
   work running. Never mark a task ready yourself; the shepherd does it
   once the human approves. The one exception is a qualifying review
-  follow-up with `new_cards` and `follow_ups_ready` on (see Review
+  follow-up with `new_tasks` and `follow_ups_ready` on (see Review
   rounds).
 - **Herd labels.** When herds share your tracker, split by `herd:<name>`
   labels (D280), every task you file, follow-ups included, carries your
@@ -452,10 +466,10 @@ What differs from the shepherd:
   runs `loopherd revive`, which prompts you
   to re-arm whenever nothing holds `watch-<your name>.lock`, whether herdr
   resumed you or revive did, unless your handoff is waiting: then nothing
-  prompts you, and a restart puts you on it. A watch holding it that outlived your Claude
-  is ended first (`ended stale watch pid <n>`). Re-read `loopherd status` and `loopherd reports
-  --all --tail 40` (for a fuller history, `--since <time>` or plain
-  `--all`) and the skill's Lead section (`loopherd --skill --section
+  prompts you, and a restart puts you on it once revive's line
+  for you names no watch-lock fault first (a fault exits 1: `loopherd docs revive`). A watch holding it that outlived your Claude
+  is ended first. Re-read `loopherd status` and `loopherd reports
+  --all --tail 40` (as on each wake) and the skill's Lead section (`loopherd --skill --section
   lead`, not the whole skill), then arm your watch again.
 - **On each wake** re-read `loopherd status` and `loopherd reports --all
   --tail 40` (for a fuller history, `--since <time>` or plain `--all`)
@@ -464,10 +478,8 @@ What differs from the shepherd:
   re-read the Lead section too (`loopherd --skill --section lead`, not the
   whole skill).
 - **Your own handoff.** Past your limit, your Stop hook asks you for a
-  handoff like any member's: stop every background shell
-  and Monitor you started (TaskStop each), your watch among them, write it, report `--kind handoff`, run `loopherd restart
-  --self`, and end your turn; you restart in this pane once that turn
-  stops. Restart a worker when it hands off: wait for its `finished`
+  handoff like any member's: do step 6, every background shell and
+  Monitor included. Restart a worker when it hands off: wait for its `finished`
   line, then `loopherd restart <name>`, which refuses unless it reported a
   handoff since its last start, its last stop since is `finished` with
   nothing in flight, and herdr shows it idle or done. Never with

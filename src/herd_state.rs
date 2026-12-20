@@ -3,7 +3,7 @@
 //! diffs the desktop's files against (D277, `docs/protocol.md` "Events").
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -22,7 +22,25 @@ pub fn empty() -> Value {
         "gates": [],
         "handoffs": {},
         "panes": {},
+        "hosts": {},
+        "waiting": {},
+        "reservations": {},
     })
+}
+
+/// How long a reservation holds its name with no `member_set` for it.
+const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// The host whose reservation holds `member`'s name at `now`, if one does.
+pub fn live_reservation<'a>(state: &'a Value, member: &str, now: SystemTime) -> Option<&'a str> {
+    let reservation = &state["reservations"][member];
+    let at = humantime::parse_rfc3339(reservation["at"].as_str()?).ok()?;
+    let apart = match now.duration_since(at) {
+        Ok(apart) => apart,
+        Err(ahead) => ahead.duration(),
+    };
+    let live = apart < RESERVATION_LIFETIME;
+    live.then(|| reservation["host"].as_str()).flatten()
 }
 
 /// Folds one event into a herd's state. A kind it doesn't know changes nothing.
@@ -37,9 +55,19 @@ pub fn fold(state: &mut Value, event: &Event) {
             state["herd"] = json!({"definition": body["definition"], "prompts": body["prompts"]})
         }
         "herd.removed" => state["herd"] = Value::Null,
-        "ledger.member_set" => state["ledger"][member] = body["record"].clone(),
+        "ledger.member_set" => {
+            state["ledger"][member] = body["record"].clone();
+            remove(&mut state["reservations"], member);
+        }
         "ledger.member_removed" => {
-            for store in ["ledger", "mailboxes", "marks", "handoffs", "panes"] {
+            for store in [
+                "ledger",
+                "mailboxes",
+                "marks",
+                "handoffs",
+                "panes",
+                "waiting",
+            ] {
                 remove(&mut state[store], member);
             }
         }
@@ -70,6 +98,18 @@ pub fn fold(state: &mut Value, event: &Event) {
         "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
         "handoff.set_aside" => remove(&mut state["handoffs"], member),
         "pane.state" => state["panes"][member] = body["state"].clone(),
+        "host.state" => {
+            let host = body["host"].as_str().unwrap_or_default();
+            state["hosts"][host] = json!({"connected": body["connected"], "since": body["since"]})
+        }
+        "wait.set" => {
+            state["waiting"][member] = json!({"step": body["step"], "host": body["host"]})
+        }
+        "wait.cleared" => remove(&mut state["waiting"], member),
+        "reservation" => {
+            state["reservations"][member] =
+                json!({"card": body["card"], "host": body["host"], "at": body["at"]})
+        }
         _ => {}
     }
 }
@@ -313,6 +353,106 @@ mod tests {
         };
         fold(&mut state, &next);
         assert_eq!(state, after);
+    }
+
+    fn reservation(member: &str, host: &str, at: &str) -> Value {
+        json!({"kind": "reservation", "member": member, "card": "1475", "host": host, "at": at})
+    }
+
+    fn at(time: &str) -> SystemTime {
+        humantime::parse_rfc3339(time).unwrap()
+    }
+
+    #[test]
+    fn a_reservation_folds_in_and_its_members_member_set_ends_it() {
+        let reserved = folded(vec![
+            reservation("pr-7", "laptop", "2026-12-19T10:00:00Z"),
+            reservation("pr-8", "desk", "2026-12-19T10:00:00Z"),
+        ]);
+        let set =
+            json!({"kind": "ledger.member_set", "member": "pr-7", "record": {"name": "pr-7"}});
+        let started = folded(vec![
+            reservation("pr-7", "laptop", "2026-12-19T10:00:00Z"),
+            set,
+        ]);
+
+        assert_eq!(
+            reserved["reservations"]["pr-7"],
+            json!({"card": "1475", "host": "laptop", "at": "2026-12-19T10:00:00Z"})
+        );
+        let now = at("2026-12-19T10:10:00Z");
+        assert_eq!(live_reservation(&reserved, "pr-7", now), Some("laptop"));
+        assert_eq!(live_reservation(&reserved, "pr-8", now), Some("desk"));
+        assert_eq!(started["reservations"], json!({}));
+        assert_eq!(live_reservation(&started, "pr-7", now), None);
+    }
+
+    #[test]
+    fn a_reservation_lapses_30_minutes_after_it_was_made() {
+        let state = folded(vec![reservation("pr-7", "laptop", "2026-12-19T10:00:00Z")]);
+
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:29:59Z")),
+            Some("laptop")
+        );
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:30:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reservation_made_30_minutes_or_more_ahead_of_the_readers_clock_holds_nothing() {
+        let state = folded(vec![reservation("pr-7", "laptop", "2026-12-19T10:30:00Z")]);
+
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:00:01Z")),
+            Some("laptop")
+        );
+        assert_eq!(
+            live_reservation(&state, "pr-7", at("2026-12-19T10:00:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hosts_latest_state_is_kept_by_its_label() {
+        let state = folded(vec![
+            json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "T1"}),
+            json!({"kind": "host.state", "host": "laptop", "connected": false, "since": "T2"}),
+            json!({"kind": "host.state", "host": "cloud", "connected": true, "since": "T3"}),
+        ]);
+        assert_eq!(
+            state["hosts"],
+            json!({
+                "laptop": {"connected": false, "since": "T2"},
+                "cloud": {"connected": true, "since": "T3"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_wait_is_set_cleared_and_leaves_with_its_member() {
+        let set = |member: &str| json!({"kind": "wait.set", "member": member, "step": "after_merge", "host": "laptop"});
+        let state = folded(vec![
+            json!({"kind": "ledger.member_set", "member": "ann", "record": {"name": "ann"}}),
+            json!({"kind": "ledger.member_set", "member": "bob", "record": {"name": "bob"}}),
+            set("ann"),
+            set("bob"),
+            json!({"kind": "wait.cleared", "member": "ann"}),
+        ]);
+        assert_eq!(
+            state["waiting"],
+            json!({"bob": {"step": "after_merge", "host": "laptop"}})
+        );
+        let mut state = state;
+        let removed = Event {
+            seq: 9,
+            write_id: "w-9".into(),
+            body: json!({"kind": "ledger.member_removed", "member": "bob"}),
+        };
+        fold(&mut state, &removed);
+        assert_eq!(state["waiting"], json!({}));
     }
 
     #[test]

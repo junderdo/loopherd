@@ -321,26 +321,37 @@ fn sweep_leftovers(link: &Path) {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name();
-        let Some(rest) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(&format!(".{NAME}.")))
-        else {
+        if !entry.file_name().to_str().is_some_and(is_swap_name) {
             continue;
-        };
+        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if (rest.ends_with(".tmp") || rest.ends_with(".old")) && meta.is_symlink() {
+        if meta.is_symlink() {
             let _ = crate::platform::remove_dir_link(&path);
-        } else if (rest.ends_with(".old") || rest.ends_with(".tmp")) && meta.is_dir() {
+        } else if meta.is_dir() {
             if holds_only_our_skill(&path) {
                 let _ = fs::remove_file(path.join("SKILL.md"));
             }
             let _ = fs::remove_dir(&path);
         }
     }
+}
+
+/// A `.loopherd.<pid>-<n>.tmp` or `.old` name, as `replace_old_copy` picks
+/// with `unique()`.
+fn is_swap_name(name: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix(&format!(".{NAME}."))
+        .and_then(|rest| rest.strip_suffix(".tmp").or(rest.strip_suffix(".old")))
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    middle
+        .split_once('-')
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 pub fn uninstall(layout: &Layout) -> Result<Outcome> {
@@ -718,8 +729,8 @@ pub(crate) mod tests {
             "`<herd> failing source",
             "`<herd> recovered <what>`",
             "`<herd> lead saturated waiting on lead: <n>, oldest <m>m`",
-            "`done` or `in review` (slot-holding, not attended)",
-            "verify the `done` ones, and merge or chase the `in review` ones",
+            "`in review` (slot-holding, not attended)",
+            "verify the ones you haven't, and merge or chase the rest",
         ] {
             assert!(watch.contains(line), "lead-watch misses {line:?}");
         }
@@ -940,16 +951,18 @@ pub(crate) mod tests {
             );
         }
         let read = own.find("reports --all --since").unwrap();
-        let write = own.find("Write your handoff to").unwrap();
+        let write = own.find("Write your handoff with").unwrap();
         assert!(read < write, "reading reports comes after writing: {own}");
     }
 
-    /// The step's repo's runbook, then the one the shepherd runs beside, then the handoff (D216).
+    /// The step's repo's runbook, then the one the shepherd runs beside, then the handoff, and
+    /// the runbook the chain picked wins (D216).
     pub(crate) fn assert_fallback_chain(text: &str) {
         let chain = [
             "the procedure in the runbook of the step's repo (the repo its work is in)",
             "else in the runbook of the repo you run in",
             "else the handoff's method",
+            "where the runbook it falls to and the handoff disagree, that runbook wins",
         ];
         let at: Vec<usize> = chain
             .iter()
@@ -1157,6 +1170,7 @@ pub(crate) mod tests {
             "trello",
             "junderdo",
             "loopherd-cards",
+            "loopherd-core",
             "docs/",
             "cargo",
         ] {
@@ -1672,6 +1686,35 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["loopherd"]);
+    }
+
+    #[test]
+    fn install_leaves_symlinks_at_names_loopherd_did_not_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".claude/skills");
+        fs::create_dir_all(&link).unwrap();
+        let mine = [
+            ".loopherd.backup.old",
+            ".loopherd.backup.tmp",
+            ".loopherd.1-x.old",
+            ".loopherd.-1.old",
+            ".loopherd.1-.tmp",
+            ".loopherd.1-2-3.old",
+        ];
+        for name in mine {
+            std::os::unix::fs::symlink(dir.path(), link.join(name)).unwrap();
+        }
+
+        install(&linked(dir.path())).unwrap();
+
+        let mut names: Vec<_> = fs::read_dir(&link)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = mine.iter().chain(&["loopherd"]).copied().collect();
+        expected.sort();
+        assert_eq!(names, expected);
     }
 
     #[test]

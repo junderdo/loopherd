@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::herd::Paths;
@@ -26,10 +27,92 @@ pub struct Trust {
     /// How long an entry that held must go on holding: another Claude may
     /// still save what it read before the write.
     settle: Duration,
+    keys: Keys,
 }
 
-/// [`Trust::settle`] outside tests.
-const SETTLE: Duration = Duration::from_secs(1);
+/// How a platform's Claude spells and looks up `projects` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    Posix,
+    /// Claude looks up one exact `C:/…` key, case-sensitively, but its file
+    /// may hold other spellings of the dir: backslashed or another drive case.
+    Windows,
+}
+
+impl Keys {
+    const HOST: Keys = if cfg!(windows) {
+        Keys::Windows
+    } else {
+        Keys::Posix
+    };
+
+    fn spelled(self, path: &str) -> String {
+        match self {
+            Keys::Posix => path.to_string(),
+            Keys::Windows => windows_key(path),
+        }
+    }
+
+    /// `key` in a form equal for every spelling Claude may have written it in.
+    fn comparable(self, key: &str) -> String {
+        match self {
+            Keys::Posix => key.to_string(),
+            Keys::Windows => windows_comparable(key),
+        }
+    }
+}
+
+/// Whether Claude, looking up a dir's trust as it does, finds it accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trusted {
+    Yes,
+    No,
+    /// Accepted only under this other spelling of the dir or a parent,
+    /// which Claude doesn't look up.
+    Misspelled(String),
+}
+
+/// A dir loopherd trusted, and the `.claude.json` that trust went into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub dir: String,
+    pub config: PathBuf,
+}
+
+/// One entry of the record. A bare dir was recorded before grants named
+/// their file; it is kept bare and taken as granted in the running file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Recorded {
+    Dir(String),
+    Grant(Grant),
+}
+
+impl Recorded {
+    fn is_gone(&self) -> bool {
+        gone(Path::new(self.dir()))
+    }
+
+    fn dir(&self) -> &str {
+        match self {
+            Recorded::Dir(dir) | Recorded::Grant(Grant { dir, .. }) => dir,
+        }
+    }
+
+    fn config<'a>(&'a self, running: &'a Path) -> &'a Path {
+        match self {
+            Recorded::Dir(_) => running,
+            Recorded::Grant(grant) => &grant.config,
+        }
+    }
+}
+
+/// [`Trust::settle`]. Unit tests run no Claude to rewrite the file, so they
+/// don't wait; `grant_between` tests the rewrite.
+const SETTLE: Duration = match cfg!(test) {
+    true => Duration::ZERO,
+    false => Duration::from_secs(1),
+};
 
 /// Why [`Trust::grant`] couldn't make trust hold.
 #[derive(Debug)]
@@ -51,6 +134,7 @@ impl Trust {
             record: paths.state.join("trusted.json"),
             home: Some(paths.home.clone()),
             settle: SETTLE,
+            keys: Keys::HOST,
         }
     }
 
@@ -86,6 +170,7 @@ impl Trust {
             record: root.join("trusted.json"),
             home: None,
             settle: Duration::ZERO,
+            keys: Keys::HOST,
         }
     }
 
@@ -113,21 +198,23 @@ impl Trust {
     }
 
     fn write_until_held(&self, dir: &Path, between: &dyn Fn()) -> Result<bool> {
-        let key = key(dir)?;
-        let _lock = self.lock()?;
+        let key = self.key(dir)?;
+        let _record = self.lock_record()?;
+        let _config = lock(&self.config)?;
         let mut recorded = self.recorded()?;
-        if !recorded.contains(&key) {
-            recorded.push(key.clone());
-            write_json(&self.record, &Value::from(recorded))?;
+        let comparable = |k: &str| self.keys.comparable(k);
+        let same = |r: &Recorded| matches!(r, Recorded::Grant(g) if comparable(&g.dir) == comparable(&key) && g.config == self.config);
+        if !recorded.iter().any(same) {
+            recorded.push(Recorded::Grant(Grant {
+                dir: key.clone(),
+                config: self.config.clone(),
+            }));
+            self.write_record(&recorded)?;
         }
         for _ in 0..WRITES {
-            let mut config = self.read_config()?;
+            let mut config = read_config(&self.config)?;
             let projects = object_at(&mut config, "projects")?;
-            let written = projects
-                .as_object()
-                .and_then(|p| entry_key(p, &key))
-                .unwrap_or_else(|| key.clone());
-            let entry = object_at(projects, &written)?;
+            let entry = object_at(projects, &key)?;
             entry["hasTrustDialogAccepted"] = Value::Bool(true);
             write_json(&self.config, &config)?;
             between();
@@ -142,141 +229,267 @@ impl Trust {
         Ok(false)
     }
 
-    /// Whether Claude has accepted `dir`'s folder trust, whoever wrote it:
+    /// Whether Claude, looking up `dir` under its exact key, finds its folder trust accepted:
     /// Claude trusts a dir under any folder it trusts but the home folder.
-    pub fn trusts(&self, dir: &Path) -> Result<bool> {
-        let config = self.read_config()?;
-        let home = (self.home.as_deref())
-            .and_then(|home| key(home).ok())
-            .map(|home| comparable(&home));
-        let dir = key(dir)?;
-        let trusted = Path::new(&dir)
-            .ancestors()
-            .filter_map(Path::to_str)
-            .map(comparable)
-            .filter(|dir| Some(dir) != home.as_ref())
-            .any(|dir| accepted(&config, &dir));
-        Ok(trusted)
+    pub fn trusts(&self, dir: &Path) -> Result<Trusted> {
+        let config = read_config(&self.config)?;
+        let home = (self.home.as_deref()).and_then(|home| self.key(home).ok());
+        Ok(lookup(&config, &self.key(dir)?, home.as_deref(), self.keys))
     }
 
-    /// Removes `dir`'s whole `projects` entry and loopherd's record of it,
-    /// when loopherd recorded it; any other entry is the human's, left alone.
+    /// Removes `dir`'s whole `projects` entry, from each file it was granted
+    /// in, and loopherd's record of it, when loopherd recorded it; any other
+    /// entry is the human's, left alone. A record naming no file is kept
+    /// unless the running file held the entry, for a sweep under its own.
     pub fn revoke(&self, dir: &Path) -> Result<()> {
-        let key = key(dir)?;
+        let key = self.key(dir)?;
         if !self.record.exists() {
             return Ok(());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock_record()?;
         let mut recorded = self.recorded()?;
         // A record from before keys were made comparable may be spelled otherwise.
-        let Some(recorded_key) = recorded
-            .iter()
-            .find(|r| comparable(r) == comparable(&key))
-            .cloned()
-        else {
-            return Ok(());
-        };
-        let mut config = self.read_config()?;
-        let removed = config
-            .get_mut("projects")
-            .and_then(Value::as_object_mut)
-            .and_then(|projects| projects.remove(&entry_key(projects, &key)?));
-        if removed.is_some() {
-            write_json(&self.config, &config)?;
+        let comparable = |k: &str| self.keys.comparable(k);
+        let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
+        let mut in_running = false;
+        for file in self.configs(recorded.iter().filter(|r| of_dir(r))) {
+            let removed = remove_entries(&file, &[&key], self.keys)?[0];
+            in_running |= removed && file == self.config;
         }
-        recorded.retain(|p| p != &recorded_key);
-        write_json(&self.record, &Value::from(recorded))
+        let before = recorded.len();
+        recorded.retain(|r| !of_dir(r) || matches!(r, Recorded::Dir(_)) && !in_running);
+        if recorded.len() == before {
+            return Ok(());
+        }
+        self.write_record(&recorded)
     }
 
     /// Removes the whole `projects` entry of each recorded dir that is gone,
-    /// and the record of one whose entry was already gone: a Claude saving
-    /// what it read earlier can put an entry back, for the next call to remove.
+    /// from the file it was granted in, and the record of one whose entry was
+    /// already gone: a Claude saving what it read earlier can put an entry
+    /// back, for the next call to remove. A file is written only when it held
+    /// such an entry. A record naming no file is never dropped on a miss, as
+    /// its entry may be in another file; one whose entry is found is named.
     pub fn forget_gone(&self) -> Result<()> {
         if !self.record.exists() {
             return Ok(());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock_record()?;
         let recorded = self.recorded()?;
-        if !recorded.iter().any(|key| gone(key)) {
+        let gone_at: Vec<usize> = (0..recorded.len())
+            .filter(|&i| recorded[i].is_gone())
+            .collect();
+        if gone_at.is_empty() {
             return Ok(());
         }
-        let mut config = self.read_config()?;
-        let mut removed = false;
-        let mut kept = vec![];
-        for key in recorded {
-            if !gone(&key) {
-                kept.push(key);
-                continue;
-            }
-            let projects = config.get_mut("projects").and_then(Value::as_object_mut);
-            if projects.is_some_and(|p| entry_key(p, &key).is_some_and(|k| p.remove(&k).is_some()))
-            {
-                removed = true;
-                kept.push(key);
+        let mut found: Vec<Option<bool>> = vec![None; recorded.len()];
+        let mut failed = None;
+        for file in self.configs(gone_at.iter().map(|&i| &recorded[i])) {
+            let at: Vec<usize> = (gone_at.iter().copied())
+                .filter(|&i| recorded[i].config(&self.config) == file)
+                .collect();
+            let dirs: Vec<&str> = at.iter().map(|&i| recorded[i].dir()).collect();
+            match remove_entries(&file, &dirs, self.keys) {
+                Ok(removed) => at
+                    .iter()
+                    .zip(removed)
+                    .for_each(|(&i, r)| found[i] = Some(r)),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        if removed {
-            write_json(&self.config, &config)?;
+        let mut kept: Vec<Recorded> = vec![];
+        for (r, found) in recorded.into_iter().zip(found) {
+            let r = match (r, found) {
+                (Recorded::Grant(_), Some(false)) => continue,
+                (Recorded::Dir(dir), Some(true)) => Recorded::Grant(Grant {
+                    dir,
+                    config: self.config.clone(),
+                }),
+                (r, _) => r,
+            };
+            if !kept.contains(&r) {
+                kept.push(r);
+            }
         }
-        write_json(&self.record, &Value::from(kept))
+        self.write_record(&kept)?;
+        failed.map_or(Ok(()), Err)
     }
 
-    /// The `projects` key of each recorded dir that is gone while its entry remains.
-    pub fn left_behind(&self) -> Result<Vec<String>> {
+    /// Each recorded dir that is gone while its entry remains in the file it
+    /// was granted in, named by its `projects` key.
+    pub fn left_behind(&self) -> Result<Vec<Grant>> {
         let recorded = self.recorded()?;
-        if recorded.is_empty() {
-            return Ok(vec![]);
+        let gone_dirs: Vec<&Recorded> = recorded.iter().filter(|r| r.is_gone()).collect();
+        let mut left = vec![];
+        for file in self.configs(gone_dirs.iter().copied()) {
+            let config = read_config(&file)?;
+            let Some(projects) = config["projects"].as_object() else {
+                continue;
+            };
+            left.extend(
+                (gone_dirs.iter())
+                    .filter(|r| r.config(&self.config) == file)
+                    .flat_map(|r| entry_keys(projects, r.dir(), self.keys))
+                    .map(|dir| Grant {
+                        dir,
+                        config: file.clone(),
+                    }),
+            );
         }
-        let config = self.read_config()?;
-        let Some(projects) = config["projects"].as_object() else {
-            return Ok(vec![]);
-        };
-        Ok(recorded
-            .iter()
-            .filter(|key| gone(key))
-            .filter_map(|key| entry_key(projects, key))
-            .collect())
+        Ok(left)
     }
 
+    /// Whether the exact `key` Claude reads is accepted.
     fn holds(&self, key: &str) -> Result<bool> {
-        Ok(accepted(&self.read_config()?, &comparable(key)))
+        Ok(accepted(&read_config(&self.config)?, key))
     }
 
-    fn read_config(&self) -> Result<Value> {
-        Ok(read_json(&self.config)?.unwrap_or_else(|| Value::Object(Map::new())))
+    fn key(&self, dir: &Path) -> Result<String> {
+        key(dir, self.keys)
     }
 
-    fn recorded(&self) -> Result<Vec<String>> {
+    fn recorded(&self) -> Result<Vec<Recorded>> {
         let Some(value) = read_json(&self.record)? else {
             return Ok(vec![]);
         };
         serde_json::from_value(value).with_context(|| format!("read {}", self.record.display()))
     }
 
-    /// Serializes every loopherd writing this `.claude.json`, whatever its
-    /// state dir; Claude's own writes aren't stopped by it.
-    fn lock(&self) -> Result<Lock> {
-        let file = self.config.with_file_name(".loopherd-trust.lock");
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    /// Each distinct file `recorded` went into, in the order first named.
+    fn configs<'a>(&self, recorded: impl Iterator<Item = &'a Recorded>) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = vec![];
+        for r in recorded {
+            let file = r.config(&self.config);
+            if !files.iter().any(|f| f == file) {
+                files.push(file.to_path_buf());
+            }
         }
-        let opened =
-            crate::lock::open(&file).with_context(|| format!("open {}", file.display()))?;
-        Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
+        files
+    }
+
+    fn write_record(&self, recorded: &[Recorded]) -> Result<()> {
+        write_json(&self.record, &serde_json::to_value(recorded)?)
+    }
+
+    /// Serializes every loopherd keeping this record, whichever
+    /// `.claude.json` each reads. Taken before any [`lock`].
+    fn lock_record(&self) -> Result<Lock> {
+        lock_file(&self.record.with_file_name(".trusted.lock"))
     }
 }
 
+/// Removes the entries of `dirs` from `file`, under every spelling, writing
+/// it only when one was there, and says for each whether one was there. A
+/// file that no longer exists holds none and is not made again.
+fn remove_entries(file: &Path, dirs: &[&str], keys: Keys) -> Result<Vec<bool>> {
+    if gone(file) {
+        return Ok(vec![false; dirs.len()]);
+    }
+    let _lock = lock(file)?;
+    let mut config = read_config(file)?;
+    let Some(projects) = config.get_mut("projects").and_then(Value::as_object_mut) else {
+        return Ok(vec![false; dirs.len()]);
+    };
+    let found: Vec<Vec<String>> = (dirs.iter())
+        .map(|dir| entry_keys(projects, dir, keys))
+        .collect();
+    for key in found.iter().flatten() {
+        projects.remove(key);
+    }
+    if found.iter().any(|spellings| !spellings.is_empty()) {
+        write_json(file, &config)?;
+    }
+    Ok(found
+        .iter()
+        .map(|spellings| !spellings.is_empty())
+        .collect())
+}
+
+fn read_config(file: &Path) -> Result<Value> {
+    Ok(read_json(file)?.unwrap_or_else(|| Value::Object(Map::new())))
+}
+
+/// Serializes every loopherd writing `config`, a `.claude.json`, whatever
+/// its state dir; Claude's own writes aren't stopped by it.
+fn lock(config: &Path) -> Result<Lock> {
+    lock_file(&config.with_file_name(".loopherd-trust.lock"))
+}
+
+fn lock_file(file: &Path) -> Result<Lock> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let opened = crate::lock::open(file).with_context(|| format!("open {}", file.display()))?;
+    Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
+}
+
+/// The trust dialog's yes option in each wording Claude Code 2.1 has shown
+/// it; a longer one such as `… this folder and its repository` starts with one.
+const TRUST_OPTIONS: [&str; 3] = [
+    "Yes, I trust this folder",
+    "Yes, I trust this repository",
+    "Yes, trust every listed worktree",
+];
+
+/// The yes option of Claude Code 1.0.x's trust dialog, matched only whole:
+/// a question or prompt may offer a longer one.
+const OLD_TRUST_OPTION: &str = "Yes, proceed";
+
+/// How the trust dialog's no option starts, besides a whole `No, exit`.
+const NO_CONTINUING: &str = "No, continue without";
+
+/// What the trust dialog shows in place of yes in a pane too short for it.
+const TOO_SHORT: &str = "To trust this folder, first make the window taller";
+
 /// Whether `screen` shows Claude's dialog asking to trust its folder: its
-/// own option lines, below the screen's last horizontal rule, so the phrase
+/// own lines, below the screen's last horizontal rule, so the phrase
 /// quoted in a transcript or another prompt's content doesn't count.
 pub fn dialog_showing(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
     let below_rule = lines.iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
-    let options: Vec<&str> = lines[below_rule..].iter().map(|l| option(l)).collect();
-    let trusts = options
-        .iter()
-        .any(|o| o.starts_with("Yes, I trust this folder") || *o == "Yes, proceed");
-    trusts && options.contains(&"No, exit")
+    let mut options: Vec<&str> = lines[below_rule..].iter().map(|l| option(l)).collect();
+    while options.last() == Some(&"") {
+        options.pop();
+    }
+    let shown =
+        |labels: &[&str]| (0..options.len()).any(|i| starts_with_one(&options[i..], labels));
+    // A pane too short for the whole dialog scrolls it, its path last.
+    let scrolled = (options.iter().rposition(|o| o.starts_with("Trusting: ")))
+        .is_some_and(|i| options[i..].iter().all(|o| !o.is_empty()));
+    let trusts = shown(&TRUST_OPTIONS) || options.contains(&OLD_TRUST_OPTION);
+    let declines = options.contains(&"No, exit") || shown(&[NO_CONTINUING]);
+    let options_shown = trusts && declines;
+    options_shown || scrolled || shown(&[TOO_SHORT])
+}
+
+/// Whether `lines` start with one of `labels`, wrapped onto as many lines as
+/// a narrow pane needs.
+fn starts_with_one(lines: &[&str], labels: &[&str]) -> bool {
+    let mut text = String::new();
+    for line in lines.iter().take_while(|l| !l.is_empty()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(line);
+        let shows = |label: &&str| {
+            text.strip_prefix(*label)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        if labels.iter().any(shows) {
+            return true;
+        }
+        let wraps = |label: &&str| {
+            label
+                .strip_prefix(text.as_str())
+                .is_some_and(|rest| rest.starts_with(' '))
+        };
+        if !labels.iter().any(wraps) {
+            return false;
+        }
+    }
+    false
 }
 
 fn is_rule(line: &str) -> bool {
@@ -295,14 +508,14 @@ fn option(line: &str) -> &str {
     }
 }
 
-/// Whether a recorded key's dir no longer exists. One that can't be checked counts as there.
-fn gone(key: &str) -> bool {
-    Path::new(key).try_exists().is_ok_and(|exists| !exists)
+/// Whether `path` no longer exists. One that can't be checked counts as there.
+fn gone(path: &Path) -> bool {
+    path.try_exists().is_ok_and(|exists| !exists)
 }
 
 /// The `projects` key Claude uses for `dir`: its real path, through any
 /// symlink. A dir already removed is named through its parent's real path.
-fn key(dir: &Path) -> Result<String> {
+fn key(dir: &Path, keys: Keys) -> Result<String> {
     let dir = std::path::absolute(dir).with_context(|| format!("{}", dir.display()))?;
     let real = dir.canonicalize().ok().or_else(|| {
         let parent = dir.parent()?.canonicalize().ok()?;
@@ -312,11 +525,7 @@ fn key(dir: &Path) -> Result<String> {
     let key = dir
         .to_str()
         .with_context(|| format!("{} is not UTF-8", dir.display()))?;
-    Ok(if cfg!(windows) {
-        windows_key(key)
-    } else {
-        key.to_string()
-    })
+    Ok(keys.spelled(key))
 }
 
 /// A Windows path as Claude writes it: without the `\\?\` prefix
@@ -332,15 +541,6 @@ fn windows_key(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// `key` in a form equal for every spelling Claude may have written it in.
-fn comparable(key: &str) -> String {
-    if cfg!(windows) {
-        windows_comparable(key)
-    } else {
-        key.to_string()
-    }
-}
-
 /// A Windows key with either slash and either drive-letter case made one.
 fn windows_comparable(key: &str) -> String {
     let mut key = windows_key(key);
@@ -350,19 +550,38 @@ fn windows_comparable(key: &str) -> String {
     key
 }
 
-/// The key in `projects` naming the same dir as `key`, however it's spelled.
-fn entry_key(projects: &Map<String, Value>, key: &str) -> Option<String> {
-    let wanted = comparable(key);
-    projects.keys().find(|k| comparable(k) == wanted).cloned()
+/// Every key in `projects` naming the same dir as `key`, however it's spelled.
+fn entry_keys(projects: &Map<String, Value>, key: &str, keys: Keys) -> Vec<String> {
+    let wanted = keys.comparable(key);
+    (projects.keys())
+        .filter(|k| keys.comparable(k) == wanted)
+        .cloned()
+        .collect()
 }
 
-/// Whether `config` holds accepted trust for the dir whose comparable key is `wanted`.
-fn accepted(config: &Value, wanted: &str) -> bool {
-    config["projects"].as_object().is_some_and(|projects| {
-        projects.iter().any(|(k, entry)| {
-            comparable(k) == wanted && entry["hasTrustDialogAccepted"] == Value::Bool(true)
-        })
-    })
+/// Whether `config` holds accepted trust under exactly `key`.
+fn accepted(config: &Value, key: &str) -> bool {
+    config["projects"][key]["hasTrustDialogAccepted"] == Value::Bool(true)
+}
+
+/// Claude's lookup of `dir`'s trust: the exact key of it or a parent other
+/// than `home`. When that finds none, names an accepted other spelling.
+fn lookup(config: &Value, dir: &str, home: Option<&str>, keys: Keys) -> Trusted {
+    let home = home.map(|home| keys.comparable(home));
+    let looked_up: Vec<&str> = (Path::new(dir).ancestors())
+        .filter_map(Path::to_str)
+        .filter(|dir| home.as_deref() != Some(keys.comparable(dir).as_str()))
+        .collect();
+    if looked_up.iter().any(|dir| accepted(config, dir)) {
+        return Trusted::Yes;
+    }
+    let Some(projects) = config["projects"].as_object() else {
+        return Trusted::No;
+    };
+    (looked_up.iter())
+        .flat_map(|dir| entry_keys(projects, dir, keys))
+        .find(|spelling| accepted(config, spelling))
+        .map_or(Trusted::No, Trusted::Misspelled)
 }
 
 /// `value[key]` as an object, made one when missing.
@@ -423,6 +642,10 @@ mod tests {
         Trust::under(root)
     }
 
+    fn dirs(recorded: &[Recorded]) -> Vec<&str> {
+        recorded.iter().map(Recorded::dir).collect()
+    }
+
     fn config(root: &Path) -> Value {
         read_json(&Paths::under(root).claude_json).unwrap().unwrap()
     }
@@ -468,6 +691,7 @@ mod tests {
                 record: root.path().join(format!("state-{n}/trusted.json")),
                 home: None,
                 settle: Duration::ZERO,
+                keys: Keys::HOST,
             })
             .collect();
 
@@ -523,7 +747,7 @@ mod tests {
         assert!(err.downcast_ref::<Untrusted>().is_some(), "{err:#}");
         assert!(format!("{err:#}").contains("/w/a"), "{err:#}");
         let recorded = trust(root.path()).recorded().unwrap();
-        assert_eq!(recorded, ["/w/a"]);
+        assert_eq!(dirs(&recorded), ["/w/a"]);
     }
 
     #[test]
@@ -550,7 +774,7 @@ mod tests {
         let projects = &config(root.path())["projects"];
         assert!(projects.get("/w/a").is_none(), "{projects}");
         assert_eq!(projects["/w/b"]["hasTrustDialogAccepted"], true);
-        assert_eq!(trust.recorded().unwrap(), ["/w/b"]);
+        assert_eq!(dirs(&trust.recorded().unwrap()), ["/w/b"]);
     }
 
     #[test]
@@ -628,21 +852,27 @@ mod tests {
         assert_eq!(trust.recorded().unwrap().len(), 2);
 
         trust.forget_gone().unwrap();
-        assert_eq!(trust.recorded().unwrap(), [kept.to_str().unwrap()]);
+        assert_eq!(dirs(&trust.recorded().unwrap()), [kept.to_str().unwrap()]);
     }
 
     #[test]
-    fn forgetting_a_gone_clone_whose_entry_claude_already_dropped_drops_its_record() {
+    fn forgetting_a_gone_clone_whose_entry_claude_already_dropped_drops_its_record_leaving_the_file()
+     {
         let root = tempfile::tempdir().unwrap();
         let trust = trust(root.path());
         let gone = clone_in(root.path(), "gone");
         trust.grant(&gone).unwrap();
         std::fs::remove_dir(&gone).unwrap();
-        std::fs::write(Paths::under(root.path()).claude_json, r#"{"projects": {}}"#).unwrap();
+        let file = Paths::under(root.path()).claude_json;
+        std::fs::write(&file, r#"{"projects": {}}"#).unwrap();
 
         trust.forget_gone().unwrap();
 
         assert!(trust.recorded().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"projects": {}}"#
+        );
     }
 
     #[test]
@@ -663,7 +893,251 @@ mod tests {
                 .get(gone.to_str().unwrap())
                 .is_none()
         );
-        assert_eq!(trust.recorded().unwrap(), [gone.to_str().unwrap()]);
+        assert_eq!(dirs(&trust.recorded().unwrap()), [gone.to_str().unwrap()]);
+    }
+
+    /// A [`Trust`] recording in `root`, granting in `config_dir`'s
+    /// `.claude.json` as `CLAUDE_CONFIG_DIR` would, else in `root`'s.
+    fn trust_with_config_dir(root: &Path, config_dir: Option<&Path>) -> Trust {
+        Trust {
+            config: config_dir.unwrap_or(root).join(".claude.json"),
+            config_dir: config_dir.map(Path::to_path_buf),
+            record: root.join("trusted.json"),
+            home: None,
+            settle: Duration::ZERO,
+            keys: Keys::HOST,
+        }
+    }
+
+    #[test]
+    fn a_sweep_under_another_claude_config_dir_removes_the_entry_from_the_file_granted_into() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let granting = trust_with_config_dir(root.path(), Some(&config_dir));
+        let sweeping = trust_with_config_dir(root.path(), None);
+        let gone = clone_in(root.path(), "gone");
+        granting.grant(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        sweeping.forget_gone().unwrap();
+
+        let granted = read_json(&config_dir.join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            granted["projects"].get(gone.to_str().unwrap()).is_none(),
+            "{granted}"
+        );
+        assert!(!root.path().join(".claude.json").exists());
+        assert_eq!(sweeping.recorded().unwrap().len(), 1);
+
+        sweeping.forget_gone().unwrap();
+        assert!(sweeping.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn revoking_under_another_claude_config_dir_removes_the_entry_from_the_file_granted_into() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let granting = trust_with_config_dir(root.path(), Some(&config_dir));
+        let revoking = trust_with_config_dir(root.path(), None);
+        let clone = clone_in(root.path(), "clone");
+        granting.grant(&clone).unwrap();
+
+        revoking.revoke(&clone).unwrap();
+
+        let granted = read_json(&config_dir.join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            granted["projects"].get(clone.to_str().unwrap()).is_none(),
+            "{granted}"
+        );
+        assert!(revoking.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn left_behind_under_another_claude_config_dir_names_the_file_granted_into() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let granting = trust_with_config_dir(root.path(), Some(&config_dir));
+        let gone = clone_in(root.path(), "gone");
+        granting.grant(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        let left = trust_with_config_dir(root.path(), None)
+            .left_behind()
+            .unwrap();
+
+        assert_eq!(
+            left,
+            [Grant {
+                dir: gone.to_str().unwrap().to_string(),
+                config: config_dir.join(".claude.json"),
+            }]
+        );
+    }
+
+    /// A record from before grants named their file: `dirs` bare, with
+    /// their entries in `config_dir`'s `.claude.json`.
+    fn unnamed_records(root: &Path, config_dir: &Path, dirs: &[&str]) {
+        std::fs::write(
+            root.join("trusted.json"),
+            serde_json::json!(dirs).to_string(),
+        )
+        .unwrap();
+        let projects: Map<String, Value> = (dirs.iter())
+            .map(|dir| {
+                (
+                    dir.to_string(),
+                    serde_json::json!({"hasTrustDialogAccepted": true}),
+                )
+            })
+            .collect();
+        let entries = serde_json::json!({ "projects": projects });
+        write_json(&config_dir.join(".claude.json"), &entries).unwrap();
+    }
+
+    #[test]
+    fn a_record_naming_no_file_survives_a_sweep_under_another_config_dir_and_doctor_names_it() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let gone = clone_in(root.path(), "gone");
+        let gone = gone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[gone]);
+        std::fs::remove_dir(gone).unwrap();
+        let granted = std::fs::read_to_string(config_dir.join(".claude.json")).unwrap();
+        let sweeping = trust_with_config_dir(root.path(), None);
+
+        sweeping.forget_gone().unwrap();
+
+        assert_eq!(dirs(&sweeping.recorded().unwrap()), [gone]);
+        let after = std::fs::read_to_string(config_dir.join(".claude.json")).unwrap();
+        assert_eq!(after, granted);
+        let left = trust_with_config_dir(root.path(), Some(&config_dir))
+            .left_behind()
+            .unwrap();
+        assert_eq!(
+            left,
+            [Grant {
+                dir: gone.to_string(),
+                config: config_dir.join(".claude.json"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_sweep_removing_an_unnamed_records_entry_names_its_file_so_a_later_miss_drops_it() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let gone = clone_in(root.path(), "gone");
+        let gone = gone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[gone]);
+        std::fs::remove_dir(gone).unwrap();
+        let under_config_dir = trust_with_config_dir(root.path(), Some(&config_dir));
+
+        under_config_dir.forget_gone().unwrap();
+
+        let granted = read_json(&config_dir.join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        assert!(granted["projects"].get(gone).is_none(), "{granted}");
+        assert_eq!(
+            under_config_dir.recorded().unwrap(),
+            [Recorded::Grant(Grant {
+                dir: gone.to_string(),
+                config: config_dir.join(".claude.json"),
+            })]
+        );
+
+        trust_with_config_dir(root.path(), None)
+            .forget_gone()
+            .unwrap();
+        assert!(under_config_dir.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn revoking_a_record_naming_no_file_under_another_config_dir_keeps_it_for_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = clone_in(root.path(), "clone");
+        let clone = clone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[clone]);
+        let under_config_dir = trust_with_config_dir(root.path(), Some(&config_dir));
+
+        trust_with_config_dir(root.path(), None)
+            .revoke(Path::new(clone))
+            .unwrap();
+        assert_eq!(dirs(&under_config_dir.recorded().unwrap()), [clone]);
+
+        under_config_dir.revoke(Path::new(clone)).unwrap();
+        let granted = read_json(&config_dir.join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        assert!(granted["projects"].get(clone).is_none(), "{granted}");
+        assert!(under_config_dir.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn granting_a_dir_recorded_without_a_file_records_the_file_it_went_into() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = clone_in(root.path(), "clone");
+        unnamed_records(root.path(), root.path(), &[clone.to_str().unwrap()]);
+        let granting = trust_with_config_dir(root.path(), Some(&config_dir));
+
+        granting.grant(&clone).unwrap();
+
+        let named = Recorded::Grant(Grant {
+            dir: clone.to_str().unwrap().to_string(),
+            config: config_dir.join(".claude.json"),
+        });
+        assert!(granting.recorded().unwrap().contains(&named));
+    }
+
+    #[test]
+    fn a_sweep_of_a_grant_whose_config_dir_is_gone_drops_its_record_and_makes_no_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let gone = clone_in(root.path(), "gone");
+        trust_with_config_dir(root.path(), Some(&config_dir))
+            .grant(&gone)
+            .unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::remove_dir_all(&config_dir).unwrap();
+        let sweeping = trust_with_config_dir(root.path(), None);
+
+        sweeping.forget_gone().unwrap();
+
+        assert!(sweeping.recorded().unwrap().is_empty());
+        assert!(!config_dir.exists());
+    }
+
+    #[test]
+    fn a_dir_granted_in_two_config_files_is_recorded_for_each() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = clone_in(root.path(), "clone");
+        trust_with_config_dir(root.path(), Some(&config_dir))
+            .grant(&clone)
+            .unwrap();
+        let home = trust_with_config_dir(root.path(), None);
+        home.grant(&clone).unwrap();
+
+        home.revoke(&clone).unwrap();
+
+        for file in [
+            config_dir.join(".claude.json"),
+            root.path().join(".claude.json"),
+        ] {
+            let config = read_json(&file).unwrap().unwrap();
+            assert!(
+                config["projects"].get(clone.to_str().unwrap()).is_none(),
+                "{}: {config}",
+                file.display()
+            );
+        }
+        assert!(home.recorded().unwrap().is_empty());
     }
 
     #[test]
@@ -698,6 +1172,7 @@ mod tests {
 
         let left = trust.left_behind().unwrap();
 
+        let left: Vec<&str> = left.iter().map(|g| g.dir.as_str()).collect();
         assert_eq!(left, [gone.to_str().unwrap()]);
         let after = std::fs::read_to_string(Paths::under(root.path()).claude_json).unwrap();
         assert_eq!(after, before);
@@ -707,14 +1182,66 @@ mod tests {
     #[test]
     fn the_trust_dialog_is_recognized_by_its_own_options_in_each_wording() {
         let rule = "\u{2500}".repeat(40);
+        let box_rule = "\u{2500}".repeat(44);
+        let learn = " Files here can run code without asking. Learn more: \
+                     https://code.claude.com/docs/en/permissions";
         for screen in [
             format!(
-                "\u{276f} earlier work\n{rule}\n Accessing workspace:\n\n /w/a\n\n \
-                 \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm\n"
+                "$ claude\n\n{rule}\n Trust this folder?\n\n /w/a\n\n{learn}\n\n \
+                 \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm \u{b7} esc to cancel\n"
             ),
-            "Trust this folder?\n\u{276f} 1. Yes, proceed\n  2. No, exit\n".to_string(),
-            "\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n\u{2502}   2. No, exit \u{2502}\n"
-                .to_string(),
+            format!(
+                "$ claude\n\n{rule}\n Trust this repository?\n\n /w/main\n Opened from /w/worktrees/a\n\n\
+                 {learn}\n\n \u{276f} No, exit\n   Yes, I trust this repository\n\n \
+                 enter to confirm \u{b7} esc to cancel\n"
+            ),
+            format!(
+                "{rule}\n Trust every worktree listed in this folder, now or later?\n\n /w\n\n \
+                 \u{276f} No, exit\n   Yes, trust every listed worktree\n"
+            ),
+            format!(
+                "{rule}\n Trust this repository?\n\n /w/main\n\n \u{276f} No, continue without \
+                 trusting the repository\n   Yes, I trust this repository\n"
+            ),
+            format!(
+                "{rule}\n Accessing workspace:\n\n /w/a\n\n \u{276f} No, exit\n   \
+                 Yes, I trust this folder\n\n enter to confirm\n"
+            ),
+            format!(
+                "\u{256d}{box_rule}\u{256e}\n\u{2502} Do you trust the files in this folder? \u{2502}\n\
+                 \u{2502} /w/a \u{2502}\n\u{2502} \u{276f} 1. Yes, proceed \u{2502}\n\
+                 \u{2502}   2. No, exit \u{2502}\n\u{2570}{box_rule}\u{256f}\n"
+            ),
+        ] {
+            assert!(dialog_showing(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_trust_dialog_is_recognized_wrapped_in_a_narrow_pane() {
+        let rule = "\u{2500}".repeat(21);
+        for (yes, folder) in [
+            ("Yes, I trust this", "folder"),
+            ("Yes, I trust", "this folder"),
+        ] {
+            let screen = format!(
+                "{rule}\n Trust this folder?\n\n \u{2502} /w/a\n\n Files here can run\n code without\n \
+                 asking.\n Learn more\n\n \u{276f} No, exit\n   {yes}\n   {folder}\n\n \
+                 enter to confirm \u{b7}\n esc to cancel\n"
+            );
+            assert!(dialog_showing(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_trust_dialog_is_recognized_in_a_pane_too_short_for_its_options() {
+        let footer = " enter to confirm \u{b7} esc to cancel\n Trusting: /w/a\n";
+        for screen in [
+            format!(" \u{276f} No, exit\n{footer}"),
+            format!(" \u{276f} Yes, I trust this folder\n{footer}"),
+            " Trusting: /w/a\n".to_string(),
+            " Trusting: /w/proj/work\n trees/a\n\n".to_string(),
+            " To trust this folder, first make the window taller\n".to_string(),
         ] {
             assert!(dialog_showing(&screen), "{screen}");
         }
@@ -739,6 +1266,26 @@ mod tests {
             ),
             format!(
                 " \u{276f} No, exit\n   Yes, I trust this folder\n{rule}\n \u{276f} 1. Yes\n  2. No\n"
+            ),
+            format!(" Trusting: /w/a\n{rule}\n \u{276f} 1. Yes\n  2. No\n"),
+            format!(
+                "{rule}\n Managed settings require approval\n \u{276f} 1. Yes, I trust these settings\n  \
+                 2. No, exit Claude Code\n"
+            ),
+            format!("{rule}\n \u{276f} 1. No, exit\n  2. Yes, I accept\n"),
+            format!(
+                "{rule}\n Ship it?\n \u{276f} 1. Yes, proceed\n   2. No, cancel\n   3. Type something.\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes, proceed with the release\n   2. No, wait\n"),
+            format!(
+                "{rule}\n Bash command\n  cat <<'EOF'\n  Yes, proceed\n  EOF\n Do you want to proceed?\n\
+                 \u{276f} 1. Yes\n  2. Yes, and don't ask again\n  \
+                 3. No, and tell Claude what to do differently (esc)\n"
+            ),
+            format!("{rule}\n \u{276f} 1. Yes,\n    proceed\n   2. No, thanks\n"),
+            format!(
+                "{rule}\n \u{276f} 1. Yes, I trust this folder\n   2. No, and tell Claude what to do \
+                 differently (esc)\n"
             ),
         ] {
             assert!(!dialog_showing(&screen), "{screen}");
@@ -787,9 +1334,121 @@ mod windows_keys {
 
         let backslashed = keys[0].replace('/', "\\");
         let claudes =
-            serde_json::json!({"projects": {backslashed: {"hasTrustDialogAccepted": true}}});
+            serde_json::json!({"projects": {&backslashed: {"hasTrustDialogAccepted": true}}});
         std::fs::write(&file, claudes.to_string()).unwrap();
-        assert!(trust.trusts(&dir).unwrap());
+        assert_eq!(
+            trust.trusts(&dir).unwrap(),
+            Trusted::Misspelled(backslashed)
+        );
+    }
+
+    fn windows_trust(root: &Path) -> Trust {
+        Trust {
+            keys: Keys::Windows,
+            ..Trust::under(root)
+        }
+    }
+
+    /// A dir under `root`, and the exact key Claude reads for it.
+    fn windows_clone(root: &Path) -> (PathBuf, String) {
+        let dir = root.join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let key = key(&dir, Keys::Windows).unwrap();
+        (dir, key)
+    }
+
+    fn projects(root: &Path) -> Value {
+        let text = std::fs::read_to_string(root.join("claude.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["projects"].clone()
+    }
+
+    fn write_projects(root: &Path, projects: Value) {
+        let config = serde_json::json!({ "projects": projects });
+        std::fs::write(root.join("claude.json"), config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_windows_grant_writes_the_exact_key_over_another_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({ &backslashed: {"hasTrustDialogAccepted": false} }),
+        );
+
+        windows_trust(root.path()).grant(&dir).unwrap();
+
+        assert_eq!(projects(root.path())[&key]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn a_windows_revoke_removes_every_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let trust = windows_trust(root.path());
+        trust.grant(&dir).unwrap();
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({
+                &key: {"hasTrustDialogAccepted": true},
+                &backslashed: {"hasTrustDialogAccepted": true},
+            }),
+        );
+
+        trust.revoke(&dir).unwrap();
+
+        assert_eq!(projects(root.path()), serde_json::json!({}));
+        assert!(trust.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_windows_sweep_of_a_gone_clone_removes_every_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let trust = windows_trust(root.path());
+        trust.grant(&dir).unwrap();
+        let backslashed = key.replace('/', "\\");
+        write_projects(
+            root.path(),
+            serde_json::json!({
+                &key: {"hasTrustDialogAccepted": true},
+                &backslashed: {"hasTrustDialogAccepted": true},
+            }),
+        );
+        std::fs::remove_dir(&dir).unwrap();
+
+        trust.forget_gone().unwrap();
+
+        assert_eq!(projects(root.path()), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_windows_lookup_takes_only_the_exact_key_and_names_another_spelling() {
+        let accepted =
+            |key: &str| serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": true} }});
+        let windows = |config: &Value| lookup(config, "C:/Users/me/repo", None, Keys::Windows);
+
+        assert_eq!(windows(&accepted("C:/Users/me/repo")), Trusted::Yes);
+        assert_eq!(windows(&accepted("C:/Users/me")), Trusted::Yes);
+        for other in [r"C:\Users\me\repo", "c:/Users/me/repo", r"c:\Users\me"] {
+            assert_eq!(
+                windows(&accepted(other)),
+                Trusted::Misspelled(other.to_string()),
+                "{other}"
+            );
+        }
+        assert_eq!(windows(&accepted("D:/Users/me/repo")), Trusted::No);
+        assert_eq!(
+            lookup(
+                &accepted("c:/Users/me"),
+                "C:/Users/me/repo",
+                Some("C:/Users/me"),
+                Keys::Windows
+            ),
+            Trusted::No
+        );
     }
 
     #[test]

@@ -9,7 +9,8 @@ settings loopherd writes for you to `<config dir>/sandbox/<you>.json`
 worktree, your own `handoffs/<you>/` in loopherd's state dir, and temp
 files; writes elsewhere, herd files, `config.toml`, those settings,
 `~/.claude`, `reports/` (every mailbox, yours included), other agents'
-handoffs, `paused/`, `shepherd.json` and the ledger among them, fail
+handoffs, `paused/`, each shepherd's record (`shepherd.json`,
+`shepherd-<name>.json`) and the ledger among them, fail
 (`Read-only file system`, or a denied command or Edit). Your file tools,
 and Bash's redirects, `cat` and `tee`, can't write the state dir at all,
 so write your handoff with `loopherd handoff`. A plain `loopherd reports`

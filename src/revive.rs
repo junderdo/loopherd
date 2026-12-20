@@ -105,8 +105,9 @@ pub fn revive(
     let _only_revive = req.locks.revive(req.lock_timeout)?;
     let began = SystemTime::now();
     let mut agents = settled_agents(herdr, req).context("settle")?;
-    // Shared, so leads herdr hasn't resumed for want of a client wait it out once.
-    let ready_by = Instant::now() + req.settle_timeout;
+    // Shared, so leads herdr hasn't resumed for want of a client wait it out once;
+    // started at the first wait, so entries before it don't spend it.
+    let unstarted_by = std::cell::OnceCell::new();
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
         agent.session_id = agent.session_id.take().map(|s| live(&s));
@@ -128,8 +129,10 @@ pub fn revive(
         let only = entries
             .remove(name)
             .ok_or_else(|| anyhow!("{name} is not in the ledger"))?;
+        crate::retire::refuse_hosted_elsewhere(&only, ledger.host())?;
         entries = BTreeMap::from([(name.clone(), only)]);
     }
+    entries.retain(|_, r| r.hosted_elsewhere(ledger.host()).is_none());
     if let Some(here) = &req.startup {
         entries.retain(|_, r| r.socket.as_ref() == Some(here));
     }
@@ -170,6 +173,7 @@ pub fn revive(
             pane_id,
             tab_id,
             workspace_id,
+            workspace_label,
             session_id,
             unsandboxed,
             sockets_unblocked,
@@ -194,6 +198,7 @@ pub fn revive(
                 current.pane_id = pane_id.clone();
                 current.tab_id = Some(tab_id.clone());
                 current.workspace = workspace_id.clone();
+                current.workspace_label = Some(workspace_label.clone());
                 current.session_id = session_id
                     .clone()
                     .or(current.session_id.take())
@@ -233,7 +238,7 @@ pub fn revive(
         let restarting = match &mut claim {
             Claim::Running => Some(Restarting::Running),
             // Taken only now, so a waiter can restart a waiting handoff while revive resumes the lead.
-            Claim::Waiter { held } => match restart_lock(req, &record.name, "restart") {
+            Claim::Waiter { held } => match restart_lock(req, &record.name) {
                 Ok(None) => Some(Restarting::Running),
                 Ok(Some(lock)) => {
                     *held = (!req.dry_run).then_some(lock);
@@ -277,7 +282,7 @@ pub fn revive(
                 req,
                 &record,
                 handoff.as_ref(),
-                ready_by,
+                &unstarted_by,
                 waiting,
                 &mut outcome,
             ),
@@ -303,10 +308,14 @@ pub fn revive(
             }
         }
         warnings.extend(handoff_warnings);
-        let restart = kept_path() != path_before || broker::restart_owed(&req.paths, &record.name);
+        let path_changed = kept_path() != path_before;
+        let restart = path_changed || broker::restart_owed(&req.paths, &record.name);
+        // A running restart refuses a second, and leaves this one owed if it fails.
+        let restarting = path_changed && broker::restart_under_way(&req.paths, &record.name);
         if record.is_lead()
             && !record.retired
             && !req.dry_run
+            && !restarting
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
@@ -364,10 +373,10 @@ enum Claim {
 }
 
 fn claim_restart(req: &ReviveRequest, name: &str) -> Result<Claim> {
-    if restart_lock(req, name, "waiter")?.is_none() {
+    if waiter_lock(req, name)?.is_none() {
         return Ok(Claim::Waiter { held: None });
     }
-    Ok(match restart_lock(req, name, "restart")? {
+    Ok(match restart_lock(req, name)? {
         None => Claim::Running,
         // A dry run only looks, so it leaves a real restart free to run.
         Some(_) if req.dry_run => Claim::Free { _held: None },
@@ -375,8 +384,15 @@ fn claim_restart(req: &ReviveRequest, name: &str) -> Result<Claim> {
     })
 }
 
-fn restart_lock(req: &ReviveRequest, name: &str, kind: &str) -> Result<Option<Lock>> {
-    restart::take(&req.paths.state, name, kind)
+fn waiter_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
+    restart::take(&req.paths.state, name, "waiter")
+}
+
+fn restart_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
+    match req.dry_run {
+        true => restart::take(&req.paths.state, name, "restart"),
+        false => restart::take_for_revive(&req.paths.state, name),
+    }
 }
 
 fn restarted(
@@ -515,7 +531,7 @@ fn rearm_lead(
     req: &ReviveRequest,
     record: &AgentRecord,
     handoff: Option<&Handoff>,
-    ready_by: Instant,
+    unstarted_by: &std::cell::OnceCell<Instant>,
     waiting: Option<bool>,
     outcome: &mut Outcome,
 ) -> Vec<String> {
@@ -534,18 +550,24 @@ fn rearm_lead(
         return warnings;
     };
     let name = &record.name;
-    let waiting = waiting.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
-    let handoff_waiting = |warnings: &mut Vec<String>| {
-        *waiting.get_or_init(|| {
-            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, name).unwrap_or_else(
-                |error| {
-                    warnings.push(format!(
-                        "can't tell whether its handoff is waiting: {error:#}"
-                    ));
-                    false
-                },
-            )
+    let waiting = waiting.map_or_else(std::cell::OnceCell::new, |w| {
+        std::cell::OnceCell::from(Ok(w))
+    });
+    let read_waiting = || {
+        waiting.get_or_init(|| {
+            restart::handoff_waiting(&*req.mailboxes, &*req.handoffs, name)
+                .map_err(|error| format!("{error:#}"))
         })
+    };
+    // Warned of only where the answer decides the line, so not beside a running watch.
+    let handoff_waiting = |warnings: &mut Vec<String>| match read_waiting() {
+        Ok(waits) => *waits,
+        Err(error) => {
+            warnings.push(format!(
+                "can't tell whether its handoff is waiting: {error}"
+            ));
+            false
+        }
     };
     let handed_off_waiting = |fault: Option<Rearm>| Rearm::HandoffWaiting {
         lead: record.is_lead(),
@@ -565,15 +587,13 @@ fn rearm_lead(
     };
     // Nothing is typed to a lead whose handoff waits, so its pane needn't have started.
     if let (true, Some(pane)) = (alive, pane)
-        && !handoff_waiting(&mut warnings)
+        && read_waiting() != &Ok(true)
     {
         // A dry run only looks: it doesn't wait.
-        let by = if req.dry_run {
-            Instant::now()
-        } else {
-            ready_by
-        };
+        let looked = std::cell::OnceCell::from(Instant::now());
+        let by = if req.dry_run { &looked } else { unstarted_by };
         if let Err(error) = started_pane(herdr, req, pane, by) {
+            handoff_waiting(&mut warnings);
             *rearm = match req.dry_run {
                 true => Rearm::Unchecked(error),
                 false => Rearm::Failed(error),
@@ -659,7 +679,7 @@ fn rearm_lead(
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match prompt_when_ready(herdr, req, name, ready_by).and_then(|()| match pane {
+            Ok(_) => match prompt_when_ready(herdr, req, name).and_then(|()| match pane {
                 // A live lead's status before the re-arm isn't read, so it may be done.
                 Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
                 None => Ok(()),
@@ -681,14 +701,18 @@ fn rearm_lead(
     warnings
 }
 
-/// Waits until `by` for herdr to start `pane`. After a restart herdr lists
-/// an agent it will resume with its session, but starts its pane only once a
-/// client attaches, answering `pane_not_found` for it until then.
-fn started_pane(herdr: &dyn Herdr, req: &ReviveRequest, pane: &str, by: Instant) -> Result<()> {
+/// Waits until `by`, set `settle_timeout` away by the first wait, for herdr to start
+/// `pane`: after a restart it answers `pane_not_found` until a client attaches.
+fn started_pane(
+    herdr: &dyn Herdr,
+    req: &ReviveRequest,
+    pane: &str,
+    by: &std::cell::OnceCell<Instant>,
+) -> Result<()> {
     loop {
         match herdr.shell_pid(pane) {
             Err(error) if error.is::<PaneNotFound>() && herdr.pane(pane).is_ok() => {
-                if Instant::now() >= by {
+                if Instant::now() >= *by.get_or_init(|| Instant::now() + req.settle_timeout) {
                     let waited = match req.dry_run {
                         true => "yet".to_string(),
                         false => {
@@ -707,14 +731,10 @@ fn started_pane(herdr: &dyn Herdr, req: &ReviveRequest, pane: &str, by: Instant)
     }
 }
 
-/// Prompts `name`, waiting until `by` while herdr refuses it as not running,
-/// as while a resumed Claude boots in a pane herdr has just started.
-fn prompt_when_ready(
-    herdr: &dyn Herdr,
-    req: &ReviveRequest,
-    name: &str,
-    by: Instant,
-) -> Result<()> {
+/// Prompts `name`, waiting up to `settle_timeout` while herdr refuses it as
+/// not running, as while a resumed Claude boots in a pane herdr has just started.
+fn prompt_when_ready(herdr: &dyn Herdr, req: &ReviveRequest, name: &str) -> Result<()> {
+    let by = Instant::now() + req.settle_timeout;
     loop {
         match herdr.prompt(name, REARM_PROMPT) {
             Err(error) if error.is::<AgentNotReady>() && Instant::now() < by => {
@@ -971,22 +991,37 @@ impl Rearm {
     }
 }
 
-/// Why `record`, started in a clone, can't resume under `trust`: its
-/// sessions are kept in another config dir than the one its tab would get.
+/// Why `record`, started in a clone, can't resume under `trust`: its session
+/// isn't in the config dir its tab would get. Where the session is beats the
+/// record, since a pane may inherit the herdr server's `CLAUDE_CONFIG_DIR`.
 fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Option<anyhow::Error> {
     let started = record.claude_config_dir.as_ref()?;
     let here = trust.session_dir()?;
-    (*started != here).then(|| {
-        anyhow!(
-            "{} keeps its sessions in {}, but this loopherd would start it with {}, \
+    let session = record.session_id.as_deref()?;
+    let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let kept_in = |dir: &Path| crate::continuation::transcript_of(dir, session).is_some();
+    if resolved(started) == resolved(&here) || kept_in(&here) {
+        return None;
+    }
+    let name = &record.name;
+    if kept_in(started) {
+        return Some(anyhow!(
+            "{name} keeps its sessions in {}, but this loopherd would start it with {}, \
              where claude --resume finds no conversation; revive it with \
              CLAUDE_CONFIG_DIR={}",
-            record.name,
             started.display(),
             here.display(),
             started.display()
-        )
-    })
+        ));
+    }
+    Some(anyhow!(
+        "{name}'s session {session} is neither in {}, recorded at spawn, nor in {}, \
+         which this loopherd would start it with; its tab likely took CLAUDE_CONFIG_DIR \
+         from the herdr server's environment, so revive it with CLAUDE_CONFIG_DIR set \
+         to the dir whose projects/ holds that session",
+        started.display(),
+        here.display()
+    ))
 }
 
 enum Outcome {
@@ -1009,6 +1044,7 @@ enum Outcome {
         pane_id: String,
         tab_id: String,
         workspace_id: String,
+        workspace_label: String,
         session_id: Option<String>,
         blocked: bool,
         rearm: Rearm,
@@ -1115,14 +1151,21 @@ impl Outcome {
 /// loopherd keeps where the lead can't write. The ledger, which it can,
 /// speaks for a lead started before that was kept only when `adopt` names
 /// it: the human's `revive --name`, which a sandboxed lead can't run, since
-/// it writes the lead's settings to the config dir.
+/// it writes the lead's settings to the config dir. `running` says whether
+/// the lead's Claude is up, which `--name` leaves alone.
 fn kept_lead(
     paths: &Paths,
     record: &AgentRecord,
     adopt: Option<&str>,
+    running: bool,
 ) -> Result<Option<(sandbox::Lead, PathBuf)>> {
     let name = &record.name;
     let adopted = adopt == Some(name.as_str());
+    let quit_first = if running {
+        "quit its Claude, then "
+    } else {
+        ""
+    };
     let lead = match sandbox::Lead::kept(paths, name) {
         // A record kept before leads' MCP flags were loopherd's may still hold them.
         Ok(Some(lead)) => sandbox::Lead {
@@ -1130,13 +1173,19 @@ fn kept_lead(
             ..lead
         },
         Ok(None) if !record.is_lead() => return Ok(None),
+        // Only a lead's own ledger entry may stand in for its kept record.
+        Err(e) if !record.is_lead() => bail!(
+            "{name} is a worker under a lead's name whose kept {name}.lead.json can't be \
+             read; loopherd doctor says how to fix it: {e:#}"
+        ),
         Ok(None) if !adopted => bail!(
             "{name} is a lead loopherd kept no record of, so its ledger entry alone \
-             says how to start it; if that entry is yours, run loopherd revive --name {name}"
+             says how to start it; if that entry is yours, {quit_first}run loopherd revive \
+             --name {name}"
         ),
         Err(e) if !adopted => bail!(
             "{name}'s kept record can't be read, so its ledger entry alone says how to start \
-             it; if that entry is yours, run loopherd revive --name {name}: {e:#}"
+             it; if that entry is yours, {quit_first}run loopherd revive --name {name}: {e:#}"
         ),
         Ok(None) | Err(_) => sandbox::Lead {
             herd: record
@@ -1211,7 +1260,8 @@ fn revive_one(
         return alive(agents, record)
             .unwrap_or_else(|| Outcome::Skipped("revive on startup is off".into()));
     }
-    let lead = match kept_lead(&req.paths, record, req.name.as_deref()) {
+    let running = alive(agents, record).is_some();
+    let lead = match kept_lead(&req.paths, record, req.name.as_deref(), running) {
         Ok(lead) => lead,
         Err(error) => {
             return Outcome::Failed {
@@ -1254,8 +1304,7 @@ fn revive_one(
     let workspace = match recorded_workspace(herdr, record) {
         Ok(Some(w)) => w,
         Ok(None) => {
-            let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
-            return Outcome::Skipped(format!("workspace {shown} gone"));
+            return Outcome::Skipped(format!("workspace {} gone", shown_workspace(record)));
         }
         Err(error) => {
             return Outcome::Failed {
@@ -1264,10 +1313,27 @@ fn revive_one(
             };
         }
     };
+    // With no socket, the ID may be another herdr's, such as the dev session's w1.
+    if record.socket.is_none() && record.workspace_label.is_none() {
+        return Outcome::Skipped(format!(
+            "workspace {} is labeled {}, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there",
+            workspace.id, workspace.label
+        ));
+    }
     // A relabel and an ID reused after a restart look alike; say which workspace it chose.
     if let Some(label) = &record.workspace_label
         && *label != workspace.label
     {
+        if record.socket.is_none() {
+            return Outcome::Skipped(format!(
+                "workspace {} is labeled {}, not {label}, \
+                 and no herdr socket is recorded to show it's the same workspace; \
+                 label it {label} again to resume there",
+                workspace.id, workspace.label
+            ));
+        }
         warnings.push(format!(
             "workspace {} is labeled {} now, not {label}; resuming there",
             workspace.id, workspace.label
@@ -1407,6 +1473,7 @@ fn revive_one(
             pane_id,
             tab_id,
             workspace_id: workspace.id,
+            workspace_label: workspace.label,
             session_id: agent.session_id,
             blocked: false,
             rearm: Rearm::NotSent,
@@ -1418,6 +1485,7 @@ fn revive_one(
             pane_id,
             tab_id,
             workspace_id: workspace.id,
+            workspace_label: workspace.label,
             session_id: None,
             blocked: true,
             rearm: Rearm::NotSent,
@@ -1437,6 +1505,15 @@ fn revive_one(
                 error,
             }
         }
+    }
+}
+
+/// `record`'s workspace for a message: its ID and label, as `w9 (loopherd)`.
+pub(crate) fn shown_workspace(record: &AgentRecord) -> String {
+    match (record.workspace.as_str(), &record.workspace_label) {
+        ("", Some(label)) => label.clone(),
+        (id, Some(label)) => format!("{id} ({label})"),
+        (id, None) => id.to_string(),
     }
 }
 
@@ -1558,6 +1635,8 @@ mod tests {
 
     fn record(name: &str, cwd: &Path) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -1578,6 +1657,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: None,
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1585,6 +1665,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -1741,6 +1822,9 @@ mod tests {
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let herdr = herdr();
         let started_under = root.path().join("started-under");
+        let project = started_under.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-w1.jsonl"), "").unwrap();
         let config_dir = root.path().join("claude-config");
         let mut req = request();
         req.paths.claude_json = config_dir.join(".claude.json");
@@ -1756,8 +1840,44 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_ne!(code, 0, "{out}");
-        assert!(out.contains(started_under.to_str().unwrap()), "{out}");
+        let advice = format!("CLAUDE_CONFIG_DIR={}", started_under.display());
+        assert!(out.contains(&advice), "{out}");
         assert!(out.contains(config_dir.to_str().unwrap()), "{out}");
+        assert!(herdr.tabs().is_empty());
+        assert!(!req.paths.claude_json.exists());
+    }
+
+    #[test]
+    fn a_clone_worker_whose_session_is_in_neither_dir_is_refused_without_advising_the_recorded_one()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let recorded = root.path().join("home/.claude");
+        std::fs::create_dir_all(&recorded).unwrap();
+        let config_dir = root.path().join("claude-config");
+        let project = config_dir.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-other.jsonl"), "").unwrap();
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(recorded.clone()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("neither in"), "{out}");
+        assert!(out.contains("herdr server's environment"), "{out}");
+        let advice = format!("CLAUDE_CONFIG_DIR={}", recorded.display());
+        assert!(!out.contains(&advice), "{out}");
         assert!(herdr.tabs().is_empty());
         assert!(!req.paths.claude_json.exists());
     }
@@ -1784,6 +1904,63 @@ mod tests {
 
         assert_eq!(code, 0, "{out}");
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_clone_worker_whose_session_lives_in_loopherds_config_dir_resumes_whatever_was_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let config_dir = root.path().join("claude-config");
+        let project = config_dir.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-w1.jsonl"), "").unwrap();
+        let mut req = request();
+        req.paths.claude_json = config_dir.join(".claude.json");
+        req.paths.claude_config_dir = Some(config_dir.clone());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(root.path().join("home/.claude")),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_clone_worker_started_under_loopherds_config_dir_spelled_another_way_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let config_dir = root.path().join("claude-config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&config_dir, &link).unwrap();
+        let dotted = root.path().join("claude-config/../claude-config");
+        for started_under in [link, dotted] {
+            let herdr = herdr();
+            let mut req = request();
+            req.paths.claude_json = config_dir.join(".claude.json");
+            req.paths.claude_config_dir = Some(config_dir.clone());
+            let worker = AgentRecord {
+                repo: repo.clone(),
+                worktree: Some(clone.clone()),
+                claude_config_dir: Some(started_under.clone()),
+                ..record("w1", &clone)
+            };
+            let mut ledger = ledger([worker]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 0, "{}: {out}", started_under.display());
+            assert_eq!(herdr.tabs().len(), 1);
+        }
     }
 
     #[test]
@@ -2042,6 +2219,36 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_revived_kept_or_not() {
+        for kept in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr();
+            let req = request();
+            let worker =
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"";
+            let record = match kept {
+                true => kept_worker(&req, worker, cwd.path()),
+                false => unkept_worker(&req, worker, cwd.path()),
+            };
+            let mut ledger = ledger([record]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 1, "{kept}: {out}");
+            assert!(
+                out.starts_with(
+                    "failed w1: sandbox: w1 can't start with merge_guard = \"credentials\": its \
+                     workers must run sandboxed, or it could have one merge or force-push as \
+                     you, and [worker] sandbox is \"off\", not \"require\"; run loopherd herd \
+                     set h worker.sandbox '\"require\"'"
+                ),
+                "{kept}: {out}"
+            );
+            assert!(herdr.started().is_empty(), "{kept}");
+        }
+    }
+
+    #[test]
     fn an_unkept_workers_recorded_launch_flags_are_dropped_and_written_afresh() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -2256,6 +2463,33 @@ mod tests {
             vec!["--resume", "live", "--model", "opus"]
         );
         assert_eq!(ledger.0["a"].session_id.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_is_left_alone_and_refused_by_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let away = AgentRecord {
+            host: Some("laptop".into()),
+            ..record("a", cwd.path())
+        };
+        let mut ledger = ledger([away]);
+
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        let named = ReviveRequest {
+            name: Some("a".into()),
+            ..request()
+        };
+        let refused = revive(&herdr, &herdr_server(), &mut ledger, &named, &|s| {
+            s.to_string()
+        });
+
+        assert_eq!((out.as_str(), code), ("", 0));
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "refused: a runs on laptop; run it there"
+        );
+        assert!(herdr.started().is_empty());
     }
 
     #[test]
@@ -2563,7 +2797,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[("w3", "loopherd")]);
         let mut ledger = ledger([record("a", cwd.path())]);
         let (out, code) = run(&herdr, &mut ledger, &request());
-        assert_eq!(out, "skipped a: workspace loopherd gone");
+        assert_eq!(out, "skipped a: workspace w1 (loopherd) gone");
         assert_eq!(code, 0);
         assert!(herdr.tabs().is_empty());
         assert!(herdr.started().is_empty());
@@ -2586,7 +2820,10 @@ mod tests {
     fn resumes_in_its_workspace_after_herdr_relabels_it_naming_the_new_label() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
-        let mut ledger = ledger([record("a", cwd.path())]);
+        let mut ledger = ledger([AgentRecord {
+            socket: Some(crate::herdr::fake::FAKE_SOCKET.into()),
+            ..record("a", cwd.path())
+        }]);
         let (out, _) = run(&herdr, &mut ledger, &request());
         assert_eq!(
             out,
@@ -2594,6 +2831,65 @@ mod tests {
              resuming there\n\
              resumed a w1:p1"
         );
+    }
+
+    #[test]
+    fn a_resume_records_the_workspace_s_new_label_so_the_next_one_doesn_t_warn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
+        let mut ledger = ledger([AgentRecord {
+            socket: Some(crate::herdr::fake::FAKE_SOCKET.into()),
+            ..record("a", cwd.path())
+        }]);
+        run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            ledger.0["a"].workspace_label.as_deref(),
+            Some("prototype-37-sky-labels")
+        );
+
+        let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
+        let (out, _) = run(&herdr, &mut ledger, &request());
+        assert_eq!(out, "resumed a w1:p1");
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_and_no_label_skips_its_workspace_id() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([AgentRecord {
+            workspace_label: None,
+            ..record("a", cwd.path())
+        }]);
+        let before = ledger.0.clone();
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w1 is labeled loopherd-dev, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there"
+        );
+        assert_eq!(code, 0);
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_skips_its_workspace_id_under_another_label() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let before = ledger.0.clone();
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w1 is labeled loopherd-dev, not loopherd, \
+             and no herdr socket is recorded to show it's the same workspace; \
+             label it loopherd again to resume there"
+        );
+        assert_eq!(code, 0);
+        assert!(herdr.tabs().is_empty());
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
     }
 
     #[test]
@@ -2791,6 +3087,25 @@ mod tests {
         let mut herdr = herdr();
         herdr.socket = Some("/run/dev.sock".into());
         let (_, member) = view_beside_member(&herdr, cwd.path(), "/run/dev.sock");
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!(out, format!("resumed a {member}"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn never_resumes_a_member_in_a_pane_a_view_recorded_on_its_socket_by_another_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        let link = run_dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let mut herdr = herdr();
+        herdr.socket = Some(link);
+        let (_, member) = view_beside_member(&herdr, cwd.path(), socket.to_str().unwrap());
         let mut ledger = ledger([record("a", cwd.path())]);
 
         let (out, _) = run(&herdr, &mut ledger, &request());
@@ -3226,6 +3541,33 @@ mod tests {
     }
 
     #[test]
+    fn revive_marks_the_restart_lock_it_held_as_a_revives_for_a_waiter() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = request();
+        hand_off(&req, "lead-h", Some("overloaded"));
+        let _waiter = restart::take(&req.paths.state, "lead-h", "waiter")
+            .unwrap()
+            .unwrap();
+
+        run(&herdr, &mut ledger, &req);
+
+        assert!(req.paths.state.join("restarts/lead-h.revive").is_file());
+    }
+
+    #[test]
+    fn a_dry_run_leaves_no_revive_mark_on_the_restart_lock() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = ReviveRequest {
+            dry_run: true,
+            ..request()
+        };
+
+        run(&herdr, &mut ledger, &req);
+
+        assert!(!req.paths.state.join("restarts/lead-h.revive").exists());
+    }
+
+    #[test]
     fn a_lead_restarted_while_revive_runs_is_not_prompted() {
         let (_cwd, mut herdr, mut ledger) = alive_lead();
         let req = request();
@@ -3296,6 +3638,87 @@ mod tests {
             )
         );
         assert!(herdr.prompts().is_empty());
+    }
+
+    /// Runs `name`'s restart against `ledger`, which never moves its session.
+    fn restart_unmoved(
+        herdr: &FakeHerdr,
+        ledger: &mut MemLedger,
+        req: &ReviveRequest,
+        name: &str,
+        resume_only: bool,
+    ) -> Result<String> {
+        let restart = restart::RestartRequest {
+            live: &|s| s.to_string(),
+            name,
+            force: false,
+            resume_only,
+            own_pane: None,
+            own_lineage: &[],
+            pane_shell: &|_| Ok(None),
+            state: &req.paths.state,
+            mailboxes: &*req.mailboxes,
+            handoffs: &*req.handoffs,
+            paths: &req.paths,
+            procs: &FakeProcs::pane(),
+            caller: None,
+            settle_timeout: Duration::from_millis(20),
+            poll: Duration::from_millis(1),
+        };
+        restart::restart(herdr, ledger, &restart, SystemTime::now())
+    }
+
+    #[test]
+    fn after_a_timed_out_restart_and_its_resume_prompt_only_run_revive_prompts_normally() {
+        for (name, is_lead) in [("lead-h", true), ("w-1", false)] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr().with_live_agent(Some(name), Some(&format!("sess-{name}")), "w1:p4");
+            let mut member = match is_lead {
+                true => lead(name, cwd.path()),
+                false => record(name, cwd.path()),
+            };
+            if is_lead {
+                let settings = crate::sandbox::settings_file(&own_paths(), name);
+                member.claude_args = vec![
+                    "--settings".into(),
+                    settings.display().to_string(),
+                    "--strict-mcp-config".into(),
+                    "--mcp-config".into(),
+                    settings.with_extension("mcp.json").display().to_string(),
+                ];
+            }
+            member.pane_id = "w1:p4".into();
+            member.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
+            let mut ledger = ledger([member]);
+            let req = request();
+            hand_off(&req, name, None);
+
+            let timed_out = restart_unmoved(&herdr, &mut ledger, &req, name, false).unwrap_err();
+            assert!(
+                format!("{timed_out:#}").contains(&format!(
+                    "run: loopherd restart --resume-prompt-only '{name}'"
+                )),
+                "{timed_out:#}"
+            );
+            restart_unmoved(&herdr, &mut ledger, &req, name, true).unwrap();
+            let before = herdr.prompts().len();
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert!(!out.contains("handed off"), "{name}: {out}");
+            assert_eq!(code, 0, "{name}: {out}");
+            let after = herdr.prompts()[before..].to_vec();
+            match is_lead {
+                true => {
+                    assert_eq!(out, "alive lead-h w1:p4 (prompted to re-arm its watch)");
+                    assert_eq!(after, rearmed("lead-h"));
+                }
+                false => {
+                    assert_eq!(out, "alive w-1 w1:p4");
+                    assert!(after.is_empty(), "{after:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3422,6 +3845,21 @@ mod tests {
     fn a_re_arm_prompt_whose_enter_is_swallowed_is_submitted_by_another() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.swallow_enters(1);
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p4 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.submits(), vec!["lead-h".to_string()]);
+    }
+
+    #[test]
+    fn a_lead_done_before_its_re_arm_doesnt_take_its_done_for_a_prompt_left_in_its_box() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        herdr.set_status("lead-h", AgentStatus::Done);
         herdr.swallow_enters(1);
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let (out, code) = run(&herdr, &mut ledger, &request());
@@ -4236,6 +4674,249 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_lead_whose_watch_lock_cant_be_read_fails_and_is_named_for_a_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let not_a_dir = state.path().join("locks");
+        fs::write(&not_a_dir, "").unwrap();
+        let herdr = lead_herdr(Some(20));
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(&not_a_dir),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "alive lead-h w1:p1 (re-arm failed: open {}: Not a directory (os error 20); \
+                     run loopherd revive --name lead-h; lead-h handed off, \
+                     so not prompted: loopherd restart lead-h once its herd resumes)",
+                    not_a_dir.join("watch-lead-h.lock").display()
+                )
+                .as_str(),
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_lock_a_non_watch_takes_from_its_ended_stale_watch_fails() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; not prompted to re-arm: \
+                 its watch lock names pid 5000, which isn't a loopherd watch, so revive left it alone; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_lock_revive_cant_judge_after_ending_its_stale_watch_fails() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        // A waiting lead's pane isn't waited on: once to judge the stale watch, then the new holder.
+        herdr.fail_shell_pid_of = Some(("w1:p1".into(), 1));
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/usr/bin/vim", 1, 500);
+        procs.set_cmdline(5000, &["vim"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 can't judge who took its watch lock: can't read pane w1:p1's shell: \
+                 herdr pane process-info failed; run loopherd revive --name lead-h; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_lead_whose_pane_herdr_hasnt_started_judges_its_locks_new_holder_as_in_a_new_tab() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        herdr.resume_pending("w1:p1", None, 0);
+        let mut procs = lead_pane_with(4242, 1, &["loopherd", "watch"]);
+        procs.add(5000, "/home/u/.local/bin/loopherd", 20, 500);
+        procs.set_cmdline(5000, &["loopherd", "watch", "h"]);
+        let req = ReviveRequest {
+            terminate: terminate_and_rewatch,
+            ..request()
+        };
+        let (out, code) = revive_waiting_lead(&herdr, &procs, state.path(), req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 its watch lock passed to stale watch pid 5000; run loopherd revive --name lead-h; \
+                 lead-h handed off, so not prompted: loopherd restart lead-h once its herd resumes)",
+                1
+            )
+        );
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_pane_closes_after_herdr_started_it_has_its_watch_judged_as_in_a_new_tab() {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let mut herdr = lead_herdr(Some(20));
+        herdr.close_after_shell_pid_reads = Some(("w1:p1".into(), 1));
+        let procs = lead_pane_with(4242, 20, &["loopherd", "watch"]);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            terminate: terminate_watch,
+            ..request()
+        };
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (ended stale watch pid 4242; re-arm failed: \
+                 agent lead-h not found; run loopherd revive --name lead-h)",
+                1
+            )
+        );
+        assert_eq!(terminated(), [4242]);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_watch_runs_is_not_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits()
+    {
+        let state = tempfile::tempdir().unwrap();
+        run_watch(state.path(), "lead-h", 4242);
+        let herdr = lead_herdr(Some(20));
+        let procs = lead_pane_with(4242, 20, &["loopherd", "watch"]);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        fs::create_dir(state.path().join("lead-h.jsonl")).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &procs, &mut ledger, &req, &|s| s.to_string())
+            .unwrap()
+            .report();
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (watch running)", 0)
+        );
+    }
+
+    #[test]
+    fn a_lead_without_a_watch_is_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = lead_herdr(Some(20));
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let flat = state.path().join("lead-h.jsonl");
+        fs::create_dir(&flat).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "warning lead-h: can't tell whether its handoff is waiting: \
+                     could not read {}: isn't a plain file\n\
+                     alive lead-h w1:p1 (prompted to re-arm its watch)",
+                    flat.display()
+                )
+                .as_str(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_herdr_hasnt_started_is_warned_of_a_mailbox_that_cant_say_whether_its_handoff_waits()
+     {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = lead_herdr(Some(20));
+        herdr.resume_pending("w1:p1", None, 0);
+        let req = ReviveRequest {
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(state.path())),
+            watch_locks: WatchLocks::in_dir(state.path()),
+            settle_timeout: Duration::from_millis(50),
+            ..request()
+        };
+        hand_off(&req, "lead-h", None);
+        let flat = state.path().join("lead-h.jsonl");
+        fs::create_dir(&flat).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let (out, code) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "warning lead-h: can't tell whether its handoff is waiting: \
+                     could not read {}: isn't a plain file\n\
+                     alive lead-h w1:p1 (re-arm failed: herdr hasn't started pane w1:p1 \
+                     to resume its Claude after 50ms; it does once a client attaches; \
+                     run loopherd revive --name lead-h)",
+                    flat.display()
+                )
+                .as_str(),
+                1
+            )
+        );
+    }
+
+    #[test]
     fn a_lock_held_only_by_a_read_only_probe_is_not_a_watch_to_end() {
         let state = tempfile::tempdir().unwrap();
         let lock = crate::watch::lead_lock_path(state.path(), "lead-h");
@@ -4405,14 +5086,8 @@ mod tests {
             None
         );
         assert_eq!(
-            sandbox::check_running(
-                &req.paths,
-                "lead-h",
-                "h",
-                &revived.claude_args,
-                revived.sockets_unblocked.as_deref()
-            )
-            .unwrap(),
+            sandbox::check_running(&req.paths, &crate::process::FakeProcs::pane(), revived, "h")
+                .unwrap(),
             sandbox::Running::Sandboxed(vec![])
         );
     }
@@ -4556,6 +5231,73 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_under_a_lead_name_with_an_unreadable_lead_record_fails_even_when_named() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([AgentRecord {
+            herd: Some("h".into()),
+            ..record("lead-h", cwd.path())
+        }]);
+        std::fs::create_dir_all(worktree_path(&own_repo(), "lead-h")).unwrap();
+        let file = own_paths().config_dir().join("sandbox/lead-h.lead.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"herd\": \"h\", \"ar").unwrap();
+        let named = ReviveRequest {
+            name: Some("lead-h".into()),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &named);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.starts_with(&format!(
+                "failed lead-h: sandbox: lead-h is a worker under a lead's name whose kept \
+                 lead-h.lead.json can't be read; loopherd doctor says how to fix it: parse {}",
+                file.display()
+            )),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+        assert!(sandbox::Lead::kept(&own_paths(), "lead-h").is_err());
+        assert!(!broker::restart_owed(&own_paths(), "lead-h"));
+    }
+
+    #[test]
+    fn a_running_lead_whose_kept_record_is_corrupt_is_told_to_quit_before_revive_names_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([unkept_lead("lead-h", cwd.path())]);
+        let file = own_paths().config_dir().join("sandbox/lead-h.lead.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"herd\": \"h\", \"ar").unwrap();
+        let running = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+
+        let (out, code) = run(&running, &mut ledger, &request());
+
+        assert_eq!(code, 1);
+        assert!(
+            out.starts_with(&format!(
+                "failed lead-h: sandbox: lead-h's kept record can't be read, so its ledger entry \
+                 alone says how to start it; if that entry is yours, quit its Claude, then run \
+                 loopherd revive --name lead-h: parse {}",
+                file.display()
+            )),
+            "{out}"
+        );
+
+        let quit = herdr();
+        let named = ReviveRequest {
+            name: Some("lead-h".into()),
+            ..request()
+        };
+        let (out, code) = run(&quit, &mut ledger, &named);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(quit.started().len(), 1);
+        assert!(broker::lead_env(&own_paths(), "lead-h").is_ok());
+    }
+
+    #[test]
     fn a_lead_revived_on_prefer_without_its_sandbox_is_flagged_in_the_ledger() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -4684,7 +5426,7 @@ mod tests {
             },
             ..windows_request("sandbox = \"prefer\"")
         };
-        broker::owe_restart(&req.paths, "lead-h").unwrap();
+        broker::testing::owe_restart(&req.paths, "lead-h");
 
         let (out, code) = run(&herdr, &mut ledger, &req);
 
@@ -4765,25 +5507,15 @@ mod tests {
 
     #[test]
     fn a_credentials_lead_whose_workers_sandbox_isnt_required_is_not_revived_under_either_mode() {
-        for worker in ["off", "prefer"] {
+        for (table, worker) in [
+            ("[worker]\nsandbox = \"off\"\n", "off"),
+            ("[worker]\nsandbox = \"prefer\"\n", "prefer"),
+            ("", "off"),
+        ] {
             for mode in ["require", "prefer"] {
-                let cwd = tempfile::tempdir().unwrap();
-                let herdr = herdr();
-                let mut ledger = ledger([lead("lead-h", cwd.path())]);
-                let req = request();
-                std::fs::write(
-                    req.paths.herds_dir().join("h.toml"),
-                    format!(
-                        "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
-                         sandbox = \"{mode}\"\n[worker]\nsandbox = \"{worker}\"\n",
-                        own_repo()
-                    ),
-                )
-                .unwrap();
+                let (herdr, out, code) = revive_credentials_lead(mode, table);
 
-                let (out, code) = run(&herdr, &mut ledger, &req);
-
-                assert_eq!(code, 1, "{worker} {mode}: {out}");
+                assert_eq!(code, 1, "{table:?} {mode}: {out}");
                 assert!(
                     out.starts_with(&format!(
                         "failed lead-h: sandbox: lead-h can't start with merge_guard = \
@@ -4791,11 +5523,40 @@ mod tests {
                          merge or force-push as you, and [worker] sandbox is \"{worker}\", not \
                          \"require\"; run loopherd herd set h worker.sandbox '\"require\"'"
                     )),
-                    "{worker} {mode}: {out}"
+                    "{table:?} {mode}: {out}"
                 );
-                assert!(herdr.started().is_empty(), "{worker} {mode}");
+                assert!(herdr.started().is_empty(), "{table:?} {mode}");
             }
         }
+    }
+
+    #[test]
+    fn a_credentials_lead_whose_workers_sandbox_is_required_is_not_refused_for_its_workers() {
+        for mode in ["require", "prefer"] {
+            let (_, out, _) = revive_credentials_lead(mode, "[worker]\nsandbox = \"require\"\n");
+
+            assert!(!out.contains("[worker] sandbox is"), "{mode}: {out}");
+        }
+    }
+
+    /// Revives a credentials lead under lead sandbox `mode`, its herd's
+    /// `[worker]` written as `worker`.
+    fn revive_credentials_lead(mode: &str, worker: &str) -> (FakeHerdr, String, i32) {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 sandbox = \"{mode}\"\n{worker}",
+                own_repo()
+            ),
+        )
+        .unwrap();
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        (herdr, out, code)
     }
 
     #[test]
@@ -5170,6 +5931,35 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 1, "{out}");
+        assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    #[test]
+    fn a_changed_path_during_a_running_restart_neither_retries_nor_fails() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-old", cwd.path())]);
+        let old = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        std::fs::write(
+            own_paths().config_dir().join("sandbox/lead-old.lead.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let restarting = broker::testing::hold_restart(&own_paths(), "lead-old");
+        let req = ReviveRequest {
+            restart_broker: |_, _, _| panic!("a running restart refuses a second"),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("warning"), "{out}");
+        drop(restarting);
         assert!(broker::restart_owed(&own_paths(), "lead-old"));
     }
 
@@ -6253,6 +7043,100 @@ mod tests {
 
         assert_eq!(out, "alive lead-h w1:p1 (prompted to re-arm its watch)");
         assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_late_named_lead_still_waits_for_herdr_to_start_its_pane() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = dev_herdr();
+        for lead in ["lead-a", "lead-b"] {
+            let pane = herdr.add_tab("w1", lead, Path::new("/tmp"), false);
+            herdr = herdr.with_live_agent(Some(lead), Some(&format!("sess-{lead}")), &pane);
+        }
+        herdr.resume_pending("w1:p2", Some(3), 0);
+        let mut ledger = ledger([
+            dev(lead("lead-a", cwd.path())),
+            dev(lead("lead-b", cwd.path())),
+        ]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(50),
+            broker: |_, _| {
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(true)
+            },
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-a w1:p1 (prompted to re-arm its watch)\n\
+                 alive lead-b w1:p2 (prompted to re-arm its watch)",
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_starts_late_in_the_wait_still_has_time_to_boot() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", Some(12), 12);
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(200),
+            poll_interval: Duration::from_millis(10),
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_lead_whose_claude_never_boots_fails_its_re_arm_once_its_boot_wait_ends() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let herdr = alive_lead_herdr();
+        herdr.resume_pending("w1:p1", Some(0), u32::MAX);
+        let mut ledger = ledger([dev(lead("lead-h", cwd.path()))]);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(20),
+            ..startup(state.path())
+        };
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (re-arm failed: agent w1:p1 is no longer the pane \
+                 foreground process: the agent isn't running in its pane yet; \
+                 run loopherd revive --name lead-h)",
+                1
+            )
+        );
     }
 
     #[test]

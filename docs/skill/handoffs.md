@@ -27,7 +27,8 @@ window (`context_limit = "65%"`). `loopherd setup --context` sets
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
 `shepherd.self_restart`, `shepherd.self_restart_quiet`,
-`herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`, `view.theme`, `view.layout` or
+`herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`,
+`lead_defaults.regate_rounds`, `view.theme`, `view.layout` or
 `context_windows.<model>`; change them only when the human says so. A
 broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
@@ -36,7 +37,9 @@ per session naming the file; fix it (`loopherd herds` validates both).
 Before handing off, a member that verifies PRs removes the `<scratch>/pr<n>/`
 directories of PRs that already merged or closed (see After merge in `loopherd docs task-life`): first
 gather a merged PR's minors and nits if not yet gathered, once any
-post-merge verification finishes, then stop (TaskStop) every background
+post-merge verification finishes (if one is still running, skip that
+PR's cleanup and list its directory under State as needing that
+verification rerun), then stop (TaskStop) every background
 shell or Monitor still running for that PR's
 review, then remove its worktrees and the directory. It also lists
 each one still in use by absolute path under State, naming each PR's
@@ -73,10 +76,24 @@ lines, a `start` from it should follow within three minutes, else your watch say
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
-forcing it is the human's, only as `loopherd docs revive` says. A lead getting ready for a revive
-keeps its watch armed, so its handoff gets no `finished` and no `start`: its
-stops read `paused` while the watch runs. Don't restart it; after the
-revive, the human forces its restart only as `loopherd docs revive` says. For anyone else, wait for its `finished` line, then `loopherd
+forcing it is the human's, only as `loopherd docs revive` says. A lead on a joined machine is restarted there, by that machine's
+shepherd (`loopherd restart <lead>` runs there for its own leads, D389).
+
+A lead getting ready for a revive keeps its watch armed, so its handoff
+gets no `finished` and no `start`, and its stops read `paused` while the
+watch runs. Your watch prints no line for a lead's pauses, so look for the
+sign in `loopherd reports --all <lead>`: a `handoff` whose text starts
+`for revive:`, followed by `paused` stops, is a lead getting ready for a
+revive. Leave it: don't restart it; after the revive it is left or told to
+re-arm, since only a lead that handed off on `<herd> drained` is forced
+(`loopherd docs revive`). A `handoff` without that label, followed by
+`paused` stops and no `finished` or `start`, is a lead that ran `restart
+--self` with its watch up (or forgot the label): `loopherd tell` it to
+stop its watch and background shells and end its turn, so the waiter
+restarts it, or run `loopherd restart <name>` once its stop reads
+`finished`.
+
+For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
 sends `/clear`, waits for the ledger to follow the new session, and prompts
 the member to read its handoff, which it moves to `prev.md` beside it so no
@@ -96,7 +113,10 @@ herdr socket can't be restarted, nor is it ever asked for a handoff. If
 restart times out waiting for the new session, its `/clear` may be queued
 behind a running turn, or the SessionStart hook isn't installed: it sent no
 handoff prompt, left the handoff where it was, and prints the `loopherd
-tell` line to send once the pane shows a cleared session.
+restart --resume-prompt-only <name>` line to run once the pane shows a
+cleared session. That sends no `/clear`, only the handoff prompt, and sets
+the handoff aside and records the start as a restart does, so no later
+restart or revive replays it.
 
 Restart also refuses, even with `--force`, a member whose pane shows a
 subagent's view (prompt line `❯ Message @…`, or a picker whose selected
@@ -169,8 +189,16 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    reports from an attended member other than its `done`, and reports an earlier wake already
    printed (so marked read) that you never acted on. `reports --all`
    marks nothing read, so it takes nothing from the next watch.
-3. Write your handoff to `$XDG_STATE_HOME/loopherd/handoffs/shepherd/handoff.md`
-   (`~/.local/state` when it's unset; no member may be named `shepherd`), in the outline above: what each
+3. Write your handoff with `loopherd handoff <<'EOF'` from your pane. It
+   writes `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`
+   (`~/.local/state` when it's unset), where `<you>` is the name
+   `loopherd shepherd claim` gave you, `shepherd` or `shepherd-<name>`, and
+   stamps that name in its first line; it prints the path. If it says
+   your pane is not a member (no watch has recorded you yet, and herdr
+   left your pane unnamed), write the file yourself at
+   `$XDG_STATE_HOME/loopherd/handoffs/<you>/handoff.md`, `<you>` being
+   `shepherd` unless `shepherd claim` named you otherwise. No member may
+   take a shepherd's name. Write it in the outline above: what each
    member is doing and what you owe it (verifications running, PRs to
    check after merge, and whether each PR's minors and nits are gathered),
    with each report from step 2 listed under State,
@@ -180,12 +208,15 @@ model isn't in the table, have the human set its `context_windows.<model>`. When
    > Run `/clear`, then send any message (e.g. `go`), and I resume from it.
    >
    > If I don't, paste this after the `/clear` instead:
-   > `continue as the loopherd shepherd from /home/<you>/.local/state/loopherd/handoffs/shepherd/handoff.md`
+   > `continue as the loopherd shepherd from <the path loopherd handoff printed>`
 
    and end your turn. Never `/clear` yourself. The watch that told you
    recorded your pane, Claude and session, so the first `/clear` of this
-   session after your handoff is written moves it to `handoffs/shepherd/prev.md` and adds the
-   resume to the new session's context.
+   session after your handoff is written moves it to `handoffs/<you>/prev.md` and adds the
+   resume, which names you, to the new session's context. Each shepherd
+   has its own record, `shepherd.json` for the default and
+   `shepherd-<name>.json` for a named one, so two shepherds hand off and
+   restart side by side.
 
    Self-restart is on unless `config.toml` sets
    `[shepherd] self_restart = false`
@@ -216,5 +247,5 @@ read the shepherd runbook of the repo you run in and of each repo your herds
 sit in (the herd file's `repo =`), where each has one (`docs/agents/shepherd.md`
 unless that repo's AGENTS.md says otherwise), and carry on from its next
 steps, each by the procedure in the runbook of the step's repo (the repo its work is in), else in the runbook of the repo
-you run in, else the handoff's method. Where a runbook and the handoff
-disagree, that runbook wins.
+you run in, else the handoff's method; where the runbook it falls to and the
+handoff disagree, that runbook wins.

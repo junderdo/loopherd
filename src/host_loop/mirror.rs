@@ -1,4 +1,4 @@
-//! Keeps each served herd's log in step with the desktop's state files and herdr panes (D277).
+//! Keeps each herd log this host publishes in step with its state files and herdr panes (D277).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,6 +13,7 @@ use crate::authority::Authority;
 use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state;
 use crate::herdr::{Agent, AgentStatus, Herdr};
+use crate::host_loop::requests::{Publishers, Writer};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -30,7 +31,7 @@ pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, st
         }
         let pass = mirror.pass(agents.as_deref());
         for failure in &pass.failed {
-            eprintln!("loopherd authority serve: {failure}");
+            eprintln!("loopherd: {failure}");
         }
         // herdr refuses a whole subscribe that names one pane it no longer has.
         let mut panes = pass.panes;
@@ -45,9 +46,11 @@ pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, st
 }
 
 pub struct Mirror<'a> {
-    pub authority: &'a dyn Authority,
-    pub log: &'a dyn HerdLog,
-    pub home: &'a Path,
+    authority: &'a dyn Authority,
+    log: &'a dyn HerdLog,
+    home: &'a Path,
+    writer: Writer,
+    publishers: Publishers,
 }
 
 /// What one [`Mirror::pass`] did.
@@ -59,10 +62,27 @@ pub struct Pass {
     pub failed: Vec<String>,
 }
 
-impl Mirror<'_> {
+impl<'a> Mirror<'a> {
+    pub fn new(
+        authority: &'a dyn Authority,
+        log: &'a dyn HerdLog,
+        home: &'a Path,
+        writer: Writer,
+    ) -> Self {
+        Mirror {
+            authority,
+            log,
+            home,
+            writer,
+            publishers: Publishers::default(),
+        }
+    }
+
     /// Appends each herd's differences from its log's fold: every defined
-    /// herd, and every herd that has a log. `agents` is herdr's latest
-    /// answer; with `None`, pane states stay as the log holds them.
+    /// herd, and every herd with a log, so a removal reaches it, except one
+    /// another writer publishes, which is that writer's to keep.
+    /// `agents` is herdr's latest answer; with `None`, pane states stay as
+    /// the log holds them.
     pub fn pass(&self, agents: Option<&[Agent]>) -> Pass {
         let mut pass = Pass::default();
         let mut herds = BTreeSet::new();
@@ -71,7 +91,19 @@ impl Mirror<'_> {
             Err(e) => pass.failed.push(format!("the herd definitions: {e:#}")),
         }
         match self.log.herds() {
-            Ok(names) => herds.extend(names),
+            Ok(names) => {
+                let logged: Vec<String> = names
+                    .into_iter()
+                    .filter(|herd| !herds.contains(herd))
+                    .collect();
+                for herd in logged {
+                    match self.publishers.others(&self.writer, self.log, &herd) {
+                        Ok(false) => drop(herds.insert(herd)),
+                        Ok(true) => {}
+                        Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+                    }
+                }
+            }
             Err(e) => pass.failed.push(format!("the logs: {e}")),
         }
         for herd in herds {
@@ -93,19 +125,27 @@ impl Mirror<'_> {
             Err(e) => return Err(anyhow!(e)),
         };
         let mut observed = herd_state::observe(self.authority, herd, self.home)?;
-        let panes = add_panes(&mut observed, &folded, agents);
-        for (n, body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
+        let here = self.authority.ledger().host();
+        let panes = add_panes(&mut observed, &folded, agents, here);
+        for (n, mut body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
+            body["actor"] = Value::from("host");
             self.log
-                .append(herd, &format!("authority:{prefix}-{n}"), body)
+                .append(herd, &self.writer.id(&format!("{prefix}-{n}")), body)
                 .map_err(|e| anyhow!(e))?;
         }
         Ok(panes)
     }
 }
 
-/// Sets each member's pane state: herdr's for an unretired member when
-/// `agents` has its answer, else the one the log holds.
-fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> Vec<String> {
+/// Sets each member's pane state: herdr's for an unretired member hosted
+/// `here` when `agents` has its answer, else the one the log holds. A member
+/// hosted elsewhere keeps the handoff the log holds too, as no file here has it.
+pub(super) fn add_panes(
+    observed: &mut Value,
+    folded: &Value,
+    agents: Option<&[Agent]>,
+    here: Option<&str>,
+) -> Vec<String> {
     let mut panes = vec![];
     let members: Vec<(String, Value)> = observed["ledger"]
         .as_object()
@@ -115,7 +155,10 @@ fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> 
         .collect();
     for (name, record) in members {
         let pane = record["pane_id"].as_str().unwrap_or_default();
-        let live = record["retired"] != true && !pane.is_empty();
+        let hosted_here = record["host"]
+            .as_str()
+            .is_none_or(|host| Some(host) == here);
+        let live = hosted_here && record["retired"] != true && !pane.is_empty();
         if live {
             panes.push(pane.to_string());
         }
@@ -125,6 +168,10 @@ fn add_panes(observed: &mut Value, folded: &Value, agents: Option<&[Agent]>) -> 
         };
         if !state.is_null() {
             observed["panes"][&name] = state;
+        }
+        let handoff = &folded["handoffs"][&name];
+        if !hosted_here && !handoff.is_null() {
+            observed["handoffs"][&name] = handoff.clone();
         }
     }
     panes
@@ -161,7 +208,17 @@ mod tests {
 
     impl Desk {
         fn new() -> Desk {
+            Desk::in_dir(tempfile::tempdir().unwrap())
+        }
+
+        fn hosting_as(label: &str) -> Desk {
             let dir = tempfile::tempdir().unwrap();
+            let config = format!("host = \"{label}\"\n");
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            Desk::in_dir(dir)
+        }
+
+        fn in_dir(dir: tempfile::TempDir) -> Desk {
             let authority = EmbeddedAuthority::at(dir.path());
             authority.herds().create("alpha", DEFINITION, &[]).unwrap();
             Desk {
@@ -177,11 +234,12 @@ mod tests {
         }
 
         fn mirror(&self) -> Mirror<'_> {
-            Mirror {
-                authority: &self.authority,
-                log: &self.log,
-                home: self.dir.path(),
-            }
+            Mirror::new(
+                &self.authority,
+                &self.log,
+                self.dir.path(),
+                Writer::Authority,
+            )
         }
 
         fn events(&self) -> Vec<(String, Value)> {
@@ -245,6 +303,21 @@ mod tests {
     }
 
     #[test]
+    fn every_event_the_mirror_appends_names_the_host_as_its_actor() {
+        let mut desk = Desk::new().with_member("ann");
+        desk.after(|a| {
+            a.paused()
+                .write("alpha", "2026-12-17T10:00:00Z", Some("lunch"))
+                .unwrap()
+        });
+        let events = desk.events();
+        assert!(events.len() > 2, "{events:?}");
+        for (_, body) in events {
+            assert_eq!(body["actor"], "host", "{body}");
+        }
+    }
+
+    #[test]
     fn a_herds_first_events_are_adopted_and_fold_to_its_definition() {
         let desk = Desk::new();
         desk.pass();
@@ -253,11 +326,64 @@ mod tests {
             events,
             [(
                 "authority:adopt-1".to_string(),
-                json!({"kind": "herd.defined", "definition": DEFINITION, "prompts": {}})
+                json!({"kind": "herd.defined", "actor": "host", "definition": DEFINITION, "prompts": {}})
             )]
         );
         let state = desk.log.snapshot("alpha").unwrap().state;
         assert_eq!(state["herd"]["definition"], DEFINITION);
+    }
+
+    #[test]
+    fn a_device_publishing_to_a_remote_authority_writes_under_its_own_name() {
+        let desk = Desk::new();
+        let publish = || {
+            let desktop = Writer::Device("desktop".into());
+            let mirror = Mirror::new(&desk.authority, &desk.log, desk.dir.path(), desktop);
+            assert!(mirror.pass(None).failed.is_empty());
+        };
+        publish();
+        desk.authority
+            .paused()
+            .write("alpha", "2026-12-17T10:00:00Z", None)
+            .unwrap();
+        publish();
+        let ids: Vec<String> = desk.events().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["desktop-adopt-1", "desktop-sync-2"]);
+    }
+
+    #[test]
+    fn a_herd_another_writer_adopted_is_left_to_it_and_one_adopted_here_is_published_removed() {
+        let desk = Desk::new();
+        let published = json!({"kind": "herd.defined", "actor": "host", "definition": DEFINITION, "prompts": {}});
+        desk.log
+            .append("gamma", "desktop-adopt-1", published)
+            .unwrap();
+        desk.pass();
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        desk.pass();
+
+        let gamma = desk.log.read_after("gamma", 0).unwrap();
+        assert_eq!(gamma.len(), 1, "{gamma:?}");
+        let removed = desk.events().pop().unwrap();
+        assert_eq!(
+            removed,
+            (
+                "authority:sync-2".to_string(),
+                json!({"kind": "herd.removed", "actor": "host"})
+            )
+        );
+    }
+
+    #[test]
+    fn a_herd_a_client_wrote_to_first_is_still_published_removed_once_removed_here() {
+        let desk = Desk::new();
+        let resume = json!({"kind": "request", "verb": "resume"});
+        desk.log.append("alpha", "laptop-1", resume).unwrap();
+        desk.pass();
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        desk.pass();
+        let (_, last) = desk.events().pop().unwrap();
+        assert_eq!(last, json!({"kind": "herd.removed", "actor": "host"}));
     }
 
     #[test]
@@ -275,7 +401,7 @@ mod tests {
             [(
                 "authority:sync-3".to_string(),
                 json!({
-                    "kind": "mailbox.appended",
+                    "kind": "mailbox.appended", "actor": "host",
                     "member": "ann",
                     "index": 0,
                     "entry": {"at": "1970-01-01T00:00:00.000000000Z", "kind": "done", "text": "shipped"},
@@ -295,14 +421,16 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&paused),
-            [json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": "lunch"})]
+            [
+                json!({"kind": "paused.set", "actor": "host", "since": "2026-12-17T10:00:00Z", "reason": "lunch"})
+            ]
         );
         let cleared = desk.after(|a| {
             a.paused().remove("alpha").unwrap();
         });
         assert_eq!(
             appended_bodies(&cleared),
-            [json!({"kind": "paused.cleared"})]
+            [json!({"kind": "paused.cleared", "actor": "host"})]
         );
     }
 
@@ -320,7 +448,7 @@ mod tests {
         assert_eq!(
             appended_bodies(&events),
             [json!({
-                "kind": "herd.defined",
+                "kind": "herd.defined", "actor": "host",
                 "definition": edited,
                 "prompts": {"alpha-lead.md": "lead well"},
             })]
@@ -349,7 +477,7 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&removed),
-            [json!({"kind": "ledger.member_removed", "member": "ann"})]
+            [json!({"kind": "ledger.member_removed", "actor": "host", "member": "ann"})]
         );
         let state = desk.log.snapshot("alpha").unwrap().state;
         assert_eq!(
@@ -369,14 +497,14 @@ mod tests {
         assert_eq!(
             appended_bodies(&set),
             [
-                json!({"kind": "marks.set", "member": "ann", "mark": "blocked", "text": ""}),
-                json!({"kind": "marks.set", "member": "ann", "mark": "merges", "text": "pr 7"}),
+                json!({"kind": "marks.set", "actor": "host", "member": "ann", "mark": "blocked", "text": ""}),
+                json!({"kind": "marks.set", "actor": "host", "member": "ann", "mark": "merges", "text": "pr 7"}),
             ]
         );
         let removed = desk.after(|a| a.mailboxes().marks().remove("ann", "blocked").unwrap());
         assert_eq!(
             appended_bodies(&removed),
-            [json!({"kind": "marks.removed", "member": "ann", "mark": "blocked"})]
+            [json!({"kind": "marks.removed", "actor": "host", "member": "ann", "mark": "blocked"})]
         );
         snapshot_is_the_stores(&desk);
     }
@@ -409,7 +537,7 @@ mod tests {
         let mut desk = Desk::new();
         let gates = desk.dir.path().join("gates");
         let rotate =
-            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.1.jsonl")).unwrap();
+            || std::fs::rename(gates.join("alpha.jsonl"), gates.join("alpha.jsonl.1")).unwrap();
         desk.after(|a| {
             for head in ["a", "b"] {
                 a.gates().record("alpha", &gate_run(head)).unwrap();
@@ -426,8 +554,8 @@ mod tests {
         assert_eq!(
             appended_bodies(&second),
             [
-                json!({"kind": "gates.trimmed", "count": 2}),
-                json!({"kind": "gates.recorded", "index": 1, "run": gate_run("d")}),
+                json!({"kind": "gates.trimmed", "actor": "host", "count": 2}),
+                json!({"kind": "gates.recorded", "actor": "host", "index": 1, "run": gate_run("d")}),
             ]
         );
         snapshot_is_the_stores(&desk);
@@ -445,7 +573,7 @@ mod tests {
         assert_eq!(kinds(&written), ["handoff.written"]);
         let body = written[0].1.as_object().unwrap();
         let fields: Vec<&str> = body.keys().map(String::as_str).collect();
-        assert_eq!(fields, ["kind", "member", "written_at"]);
+        assert_eq!(fields, ["kind", "member", "written_at", "actor"]);
         assert!(body["written_at"].as_str().unwrap().ends_with('Z'));
         let handoff = desk.authority.handoffs().find("ann").unwrap();
         let aside = desk.after(|a| {
@@ -453,7 +581,7 @@ mod tests {
         });
         assert_eq!(
             appended_bodies(&aside),
-            [json!({"kind": "handoff.set_aside", "member": "ann"})]
+            [json!({"kind": "handoff.set_aside", "actor": "host", "member": "ann"})]
         );
     }
 
@@ -468,16 +596,12 @@ mod tests {
         let desk = Desk::new().with_member("ann");
         let logs = desk.dir.path().join("authority/log");
         let mirror_into = |log: &dyn HerdLog| {
-            let pass = Mirror {
-                authority: &desk.authority,
-                log,
-                home: desk.dir.path(),
-            }
-            .pass(None);
+            let pass =
+                Mirror::new(&desk.authority, log, desk.dir.path(), Writer::Authority).pass(None);
             assert!(pass.failed.is_empty(), "{:?}", pass.failed);
         };
         let first = {
-            let log = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+            let log = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
             mirror_into(&log);
             events_in(&log)
         };
@@ -486,7 +610,7 @@ mod tests {
                 .iter()
                 .all(|(id, _)| id.starts_with("authority:adopt-"))
         );
-        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        let restarted = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
         mirror_into(&restarted);
         assert_eq!(events_in(&restarted), first);
         drop(restarted);
@@ -494,7 +618,7 @@ mod tests {
             .paused()
             .write("alpha", "2026-12-17T10:00:00Z", None)
             .unwrap();
-        let restarted = super::super::JournaledLog::open(&logs, herd_state::fold).unwrap();
+        let restarted = crate::serve::JournaledLog::open(&logs, herd_state::fold).unwrap();
         mirror_into(&restarted);
         let after = events_in(&restarted).split_off(first.len());
         let id = format!("authority:sync-{}", first.len() + 1);
@@ -502,8 +626,69 @@ mod tests {
             after,
             [(
                 id,
-                json!({"kind": "paused.set", "since": "2026-12-17T10:00:00Z", "reason": null})
+                json!({"kind": "paused.set", "actor": "host", "since": "2026-12-17T10:00:00Z", "reason": null})
             )]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_gets_no_pane_state_here_and_its_pane_is_not_watched() {
+        let mut desk = Desk::hosting_as("desktop");
+        for (name, host) in [("ann", "laptop"), ("bobby", "desktop")] {
+            let record = AgentRecord {
+                host: Some(host.into()),
+                ..member(name)
+            };
+            desk.authority.ledger_mut().record(record).unwrap();
+        }
+
+        let pass = desk.mirror().pass(Some(&[]));
+
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        assert_eq!(pass.panes, ["w1:p5"]);
+        let panes: Vec<Value> = desk
+            .events()
+            .into_iter()
+            .filter(|(_, body)| body["kind"] == "pane.state")
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(
+            panes,
+            [json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"})]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_keeps_the_handoff_and_pane_state_its_host_sent() {
+        let desk = Desk::hosting_as("desktop");
+        let record = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("ann")
+        };
+        let mut authority = EmbeddedAuthority::at(desk.dir.path());
+        authority.ledger_mut().record(record).unwrap();
+        desk.pass();
+        let sent = [
+            json!({"kind": "handoff.written", "member": "ann", "written_at": "2026-12-17T10:00:00Z"}),
+            json!({"kind": "pane.state", "member": "ann", "state": "working"}),
+        ];
+        for (n, body) in sent.into_iter().enumerate() {
+            desk.log
+                .append("alpha", &format!("authority:sent-{n}"), body)
+                .unwrap();
+        }
+        let before = desk.events().len();
+
+        desk.pass();
+
+        assert_eq!(desk.events().split_off(before), []);
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(
+            (&state["handoffs"]["ann"], &state["panes"]["ann"]),
+            (
+                &json!({"written_at": "2026-12-17T10:00:00Z"}),
+                &json!("working")
+            )
         );
     }
 
@@ -575,9 +760,9 @@ mod tests {
         assert_eq!(
             seen,
             [
-                json!({"kind": "pane.state", "member": "ann", "state": "working"}),
-                json!({"kind": "pane.state", "member": "bobby", "state": "gone"}),
-                json!({"kind": "pane.state", "member": "ann", "state": "blocked"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "working"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"}),
+                json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "blocked"}),
             ]
         );
     }

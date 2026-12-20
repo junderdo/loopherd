@@ -28,8 +28,8 @@ use ratatui::{Frame, Terminal};
 use crate::authority::{Authority, ShepherdRecord};
 use crate::herd;
 use crate::herd_view::{Member, Options, RunningSubagent, Stray};
-use crate::herdr::Herdr;
 use crate::herdr::events::Subscriber;
+use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::Ledger;
 use crate::pause::Pauses;
 use crate::shepherd_pane::{self, Summoned, Switch, ViewPane};
@@ -68,6 +68,9 @@ const HEADINGS: [&str; 6] = ["NAME", "STATUS", "", "PR", "BRANCH", "PANE"];
 const GAUGE: usize = 3;
 /// The branch's leading characters the list must show for the detail to go beside it.
 const BRANCH_SHOWN: usize = 8;
+
+/// A member's STATUS suffix while a lead's reviewer checks its PR.
+const REVIEWER_RUNNING: &str = " · reviewer running";
 /// The narrowest detail that goes beside the list.
 const DETAIL_BESIDE_MIN_WIDTH: u16 = 40;
 
@@ -78,7 +81,8 @@ pub enum Request {
     Read(Options),
     Focus(String),
     SaveTheme(Palette),
-    Shepherd,
+    /// `s`, with the selected row's herd.
+    Shepherd(Option<String>),
     SwitchLayout,
 }
 
@@ -86,7 +90,8 @@ pub enum Response {
     Read(Options, Result<Box<(Read, Mail, Outlines, Gates)>>),
     Focus(String, Result<()>),
     SavedTheme(Result<()>),
-    Shepherd(Result<Summoned>),
+    /// The shepherd `s` brought up, and how.
+    Shepherd(String, Result<Summoned>),
     SwitchedLayout(Result<Switch>),
 }
 
@@ -99,6 +104,9 @@ pub struct Dirs {
     pub config: PathBuf,
     /// The pane `s` splits a shepherd off; `None` in a popup, which has no pane.
     pub view_pane: Option<ViewPane>,
+    /// The view's workspace cwd, which picks the shepherd `s` brings up
+    /// when the selected row is in no herd.
+    pub cwd: PathBuf,
 }
 
 pub fn serve(
@@ -135,13 +143,18 @@ pub fn serve(
             Response::Focus(pane, result)
         }
         Request::SaveTheme(palette) => save_theme(&dirs.config, palette),
-        Request::Shepherd => Response::Shepherd(shepherd_pane::summon(
-            herdr,
-            &crate::process::ProcFs,
-            authority.shepherd(),
-            dirs.view_pane.as_ref(),
-            crate::config::view_layout(&dirs.config).0,
-        )),
+        Request::Shepherd(herd) => {
+            let name = shepherd_pane::shepherd_for(&dirs.herds, herd.as_deref(), &dirs.cwd);
+            let named = (name != crate::context::SHEPHERD).then(|| authority.shepherd().of(&name));
+            let summoned = shepherd_pane::summon(
+                herdr,
+                &crate::process::ProcFs,
+                named.as_deref().unwrap_or(authority.shepherd()),
+                dirs.view_pane.as_ref(),
+                crate::config::view_layout(&dirs.config).0,
+            );
+            Response::Shepherd(name, summoned)
+        }
         Request::SwitchLayout => {
             Response::SwitchedLayout(switch_layout(herdr, authority.shepherd(), dirs))
         }
@@ -457,29 +470,28 @@ impl App {
             Response::Focus(pane, Err(e)) => self.message = Some(format!("focus {pane}: {e:#}")),
             Response::SavedTheme(Ok(())) => {}
             Response::SavedTheme(Err(e)) => self.message = Some(format!("save theme: {e:#}")),
-            Response::Shepherd(result) => {
+            Response::Shepherd(name, result) => {
                 self.summoning = false;
                 self.quit = self.quit_after_summon;
-                self.message = Some(match result {
-                    Ok(Summoned::Focused(pane)) => format!("focused the shepherd in {pane}"),
-                    Ok(Summoned::Started(pane)) => format!("started the shepherd in {pane}"),
+                let how = match result {
+                    Ok(Summoned::Focused(pane)) => format!("live in {pane}"),
+                    Ok(Summoned::Started(pane)) => format!("started in {pane}"),
                     Ok(Summoned::Unfocused(pane, e)) => {
-                        format!("started the shepherd in {pane}; focus failed: {e}")
+                        format!("started in {pane}; focus failed: {e}")
                     }
                     Ok(Summoned::Unprompted(pane, why)) => {
-                        format!("started the shepherd in {pane}, but {why}")
+                        format!("started in {pane}, but {why}")
                     }
                     Ok(Summoned::Elsewhere(place)) => format!(
-                        "the shepherd's Claude (pid {}) runs in {} on {}; not starting another",
+                        "its Claude (pid {}) runs in {} on {}; not starting another",
                         place.process.pid,
                         place.pane,
                         place.socket.display()
                     ),
-                    Ok(Summoned::NoPane) => {
-                        "no live shepherd; open the view as a pane to start one".into()
-                    }
-                    Err(e) => format!("shepherd: {e:#}"),
-                })
+                    Ok(Summoned::NoPane) => "not live; open the view as a pane to start it".into(),
+                    Err(e) => format!("{e:#}"),
+                };
+                self.message = Some(format!("s: {name}, {how}"));
             }
             Response::SwitchedLayout(result) => {
                 self.message = Some(match result {
@@ -516,7 +528,7 @@ impl App {
             KeyCode::Char('s') if self.summoning => {}
             KeyCode::Char('s') => {
                 self.summoning = true;
-                return Some(Request::Shepherd);
+                return Some(Request::Shepherd(self.selected_herd()));
             }
             KeyCode::Char('v') => return Some(Request::SwitchLayout),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
@@ -557,10 +569,18 @@ impl App {
         ])
         .areas(inner);
         frame.render_widget(self.banner(banner.width), banner);
-        let panels = self.panels(now);
-        let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
-        let least = panels.iter().map(|p| p.least).max().unwrap_or(0);
         let room = body.width.saturating_sub(DETAIL_BESIDE_MIN_WIDTH);
+        let least = |panels: &[Panel]| panels.iter().map(|p| p.least).max().unwrap_or(0);
+        let mut panels = self.panels(now, true);
+        // A reviewer starting shouldn't push the detail under the list.
+        if least(&panels) > room {
+            let unmarked = self.panels(now, false);
+            if least(&unmarked) <= room {
+                panels = unmarked;
+            }
+        }
+        let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
+        let least = least(&panels);
         match self.detail(now) {
             Some(detail) if panels.iter().any(|p| p.table) && least <= room => {
                 let [list, side] =
@@ -757,19 +777,38 @@ impl App {
                 out[(body.x + x, body.y + y)] = page[(x, scroll + y)].clone();
             }
         }
-        if self.read.is_some() && self.targets().is_empty() {
+        if let Some(line) = self.at_rest() {
             let below = Rect {
                 y: body.y + height.min(body.height),
                 height: body.height.saturating_sub(height),
                 ..body
             };
-            self.draw_quiet(out, below, body.height >= QUIET_SHEEP_MIN_HEIGHT);
+            // The sheep, a blank and the line, else the line alone.
+            let fits = below.height >= SHEEP.len() as u16 + 2;
+            let sheep = fits && body.height >= QUIET_SHEEP_MIN_HEIGHT;
+            self.draw_quiet(out, below, line, sheep);
         }
     }
 
-    /// A grazing sheep from the install splash over `the herd is quiet`,
-    /// centered in `area`.
-    fn draw_quiet(&self, out: &mut Buffer, area: Rect, sheep: bool) {
+    /// The line under the sheep when nothing is at work: the view shows no
+    /// agent, or only idle leads of herds that are all paused.
+    fn at_rest(&self) -> Option<&'static str> {
+        let read = self.read.as_ref()?;
+        let targets = self.targets();
+        if targets.is_empty() {
+            return Some("the herd is quiet");
+        }
+        let idle_lead = |t: &Target| {
+            matches!(t, Target::Member(m)
+                if m.lead && matches!(m.status, AgentStatus::Idle | AgentStatus::Done))
+        };
+        let herds = &read.view.herds;
+        let paused = !herds.is_empty() && herds.iter().all(|h| h.paused.is_some());
+        (paused && targets.iter().all(idle_lead)).then_some("the herd is paused")
+    }
+
+    /// A grazing sheep from the install splash over `line`, centered in `area`.
+    fn draw_quiet(&self, out: &mut Buffer, area: Rect, line: &'static str, sheep: bool) {
         let mut lines: Vec<Line> = vec![];
         if sheep {
             let width = SHEEP.iter().map(|r| r.chars().count()).max().unwrap_or(0);
@@ -780,7 +819,7 @@ impl App {
             );
             lines.push(Line::default());
         }
-        lines.push(Line::styled("the herd is quiet", self.theme.label()));
+        lines.push(Line::styled(line, self.theme.label()));
         let [area] = Layout::vertical([Constraint::Length(lines.len() as u16)])
             .flex(Flex::Center)
             .areas(area);
@@ -854,6 +893,20 @@ impl App {
         self.targets().iter().map(Target::key).collect()
     }
 
+    /// The herd whose section holds the selected row.
+    fn selected_herd(&self) -> Option<String> {
+        let Some(Key::Member(name)) = &self.selected_key else {
+            return None;
+        };
+        let read = self.read.as_ref()?;
+        let herd = read
+            .view
+            .herds
+            .iter()
+            .find(|h| h.members.iter().any(|m| &m.name == name))?;
+        Some(herd.name.clone())
+    }
+
     /// A focus request for the selected agent, or the reason there's none.
     fn focus(&mut self) -> Option<Request> {
         let targets = self.targets();
@@ -901,13 +954,13 @@ impl App {
     fn notes(&self, now: Instant) -> Vec<String> {
         let mut notes = vec![];
         if let Some(read) = &self.read {
-            if sections(&read.view)
-                .iter()
-                .any(|(_, m)| m.iter().any(|m| m.gone))
-            {
-                notes.push(
-                    "gone: no live agent matches it; `loopherd revive` can bring it back".into(),
-                );
+            let sections = sections(&read.view);
+            let shown = || sections.iter().flat_map(|(_, m)| m.iter());
+            if shown().any(|m| m.gone) {
+                notes.push(crate::status::GONE_LEGEND.into());
+            }
+            if shown().any(|m| m.session_mismatch) {
+                notes.push(crate::status::SESSION_MISMATCH_LEGEND.into());
             }
             // Before herdr's problem, since the notes keep the newest when cut.
             notes.extend(self.mail.warnings.iter().cloned());
@@ -934,7 +987,9 @@ impl App {
         notes
     }
 
-    fn panels(&self, now: Instant) -> Vec<Panel> {
+    /// The herd tables and strays; `marked` adds [`REVIEWER_RUNNING`] to
+    /// each STATUS a lead's reviewer checks.
+    fn panels(&self, now: Instant, marked: bool) -> Vec<Panel> {
         let Some(read) = &self.read else {
             return vec![];
         };
@@ -972,10 +1027,10 @@ impl App {
                         if let Some(gate) = self.gates.status(m) {
                             cells[1] = format!("{} · {gate}", cells[1]);
                         }
-                        if reviews.values().any(|name| *name == m.name) {
-                            cells[1] = format!("{} · reviewer running", cells[1]);
+                        if marked && reviews.values().any(|name| *name == m.name) {
+                            cells[1].push_str(REVIEWER_RUNNING);
                         }
-                        let pr = self.mail.pr(&m.name);
+                        let pr = self.mail.pr(m);
                         cells.insert(
                             2,
                             pr.map(|pr| format!("#{}", pr.number)).unwrap_or_default(),
@@ -1216,7 +1271,7 @@ type Reviews<'a> = BTreeMap<&'a str, &'a str>;
 fn reviews<'a>(members: &'a [Member], mail: &Mail) -> Reviews<'a> {
     let mut prs: BTreeMap<u64, Option<&str>> = BTreeMap::new();
     for m in members {
-        if let Some(pr) = mail.pr(&m.name) {
+        if let Some(pr) = mail.pr(m) {
             prs.entry(pr.number)
                 .and_modify(|shared| *shared = None)
                 .or_insert(Some(m.name.as_str()));
@@ -1294,15 +1349,55 @@ fn catch_stop_signals() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn exit_on_hangup() -> Result<()> {
-    Ok(())
+fn exit_on_hangup() -> Result<impl FnOnce()> {
+    Ok(|| {})
+}
+
+/// How long an error waits for the hangup that may have caused it.
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+
+/// Sets [`STOP_SIGNAL`] to SIGHUP if `tty` hangs up within [`HANGUP_GRACE`],
+/// returning early if a stop signal lands first.
+#[cfg(unix)]
+fn await_hangup(tty: std::os::fd::RawFd) {
+    let deadline = Instant::now() + HANGUP_GRACE;
+    while STOP_SIGNAL.load(Ordering::Relaxed) == 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if hung_up(tty, left) {
+            STOP_SIGNAL.store(libc::SIGHUP, Ordering::Relaxed);
+            return;
+        }
+        // macOS can wake on unread input.
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+/// Whether `fd` reports a hangup within `timeout`; a signal ends the wait early.
+#[cfg(unix)]
+fn hung_up(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
+    // macOS watches only the bits in `events`; Linux ignores POLLHUP there
+    // and reports it regardless.
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: pollfd is a valid, live pollfd for the duration of the call.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+    ready > 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Exits the process 128 + SIGHUP once the terminal hangs up. crossterm's
 /// reader spins on a hung-up tty and never returns to the loop, and a dead
-/// terminal has nothing to restore.
+/// terminal has nothing to restore. Returns [`await_hangup`] on the watched
+/// tty, whose fd stays open for the life of the process.
 #[cfg(unix)]
-fn exit_on_hangup() -> Result<()> {
+fn exit_on_hangup() -> Result<impl FnOnce()> {
     use std::io::IsTerminal;
     use std::os::fd::AsRawFd;
 
@@ -1316,27 +1411,14 @@ fn exit_on_hangup() -> Result<()> {
         .map_or(std::io::stdin().as_raw_fd(), |f| f.as_raw_fd());
     std::thread::spawn(move || {
         let _tty = tty;
-        // macOS watches only the bits in `events`; Linux ignores POLLHUP there
-        // and reports it regardless.
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLHUP,
-            revents: 0,
-        };
-        let hung_up = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
-        loop {
-            // SAFETY: pollfd is a valid, live pollfd for the duration of the call.
-            let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
-            if ready > 0 && pollfd.revents & hung_up != 0 {
-                break;
-            }
+        while !hung_up(fd, Duration::MAX) {
             // macOS can wake on unread input; crossterm drains it meanwhile.
             std::thread::sleep(TICK);
         }
         // SAFETY: _exit takes no pointers.
         unsafe { libc::_exit(128 + libc::SIGHUP) };
     });
-    Ok(())
+    Ok(move || await_hangup(fd))
 }
 
 /// Runs the TUI until `q`, Ctrl+C, SIGTERM or SIGHUP, reading again on each
@@ -1357,7 +1439,7 @@ where
     A: Authority + Send + 'static,
 {
     catch_stop_signals()?;
-    exit_on_hangup()?;
+    let await_hangup = exit_on_hangup()?;
     let config = dirs.config.clone();
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
@@ -1372,13 +1454,28 @@ where
         &config,
     );
     let restored = ratatui::try_restore();
-    // A stop signal wins over a terminal error: herdr going down hangs the tty up.
-    let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+    // A hung read keeps the reader thread blocked; exiting the process ends it.
+    settle(result, restored, &STOP_SIGNAL, await_hangup)
+}
+
+/// The loop's exit once the terminal is restored. A stop signal wins over an
+/// error from the loop or the restore: herdr going down hangs the tty up, which
+/// can fail a draw before SIGHUP lands, so an error first awaits the hangup.
+fn settle(
+    result: Result<i32>,
+    restored: std::io::Result<()>,
+    stop: &AtomicI32,
+    await_hangup: impl FnOnce(),
+) -> Result<i32> {
+    let failed = result.is_err() || restored.is_err();
+    if failed && stop.load(Ordering::Relaxed) == 0 {
+        await_hangup();
+    }
+    let signal = stop.load(Ordering::Relaxed);
     if signal != 0 {
         return Ok(128 + signal);
     }
     restored?;
-    // A hung read keeps the reader thread blocked; exiting the process ends it.
     result
 }
 
@@ -1492,7 +1589,7 @@ mod tests {
             branch: Some("feat/x".into()),
             ..entry("w", None)
         };
-        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let member = crate::herd_view::member(&record, None, None, |r| r.branch.clone());
         let ledger = MemLedger([("w".to_string(), record)].into(), vec![]);
 
         let heads = branch_heads(&ledger)(&member);
@@ -1579,7 +1676,7 @@ mod tests {
             branch: Some("feat/x".into()),
             ..entry("w", None)
         };
-        let member = crate::herd_view::member(&record, None, |r| r.branch.clone());
+        let member = crate::herd_view::member(&record, None, None, |r| r.branch.clone());
         (
             MemLedger([("w".to_string(), record)].into(), vec![]),
             member,
@@ -1588,6 +1685,8 @@ mod tests {
 
     fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,
@@ -1608,6 +1707,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1615,6 +1715,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -1673,6 +1774,25 @@ mod tests {
         let request = app.tick(now).expect("first read is due");
         app.apply(serve_quiet(request, herdr, ledger), now).unwrap();
         app
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_shows_its_status_with_the_mismatch() {
+        let now = Instant::now();
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("a"), "w1:pa", AgentStatus::Working))
+            .with_raw_agent(agent(Some("b"), "w1:pb", AgentStatus::Blocked))
+            .with_raw_agent(Agent {
+                session_id: Some("sess-new".into()),
+                ..agent(Some("c"), "w1:pc", AgentStatus::Idle)
+            });
+        let shown = text(&render(&app(&herdr, &ledger(), now), now)).join("\n");
+        assert!(shown.contains("○ c     idle, session mismatch "), "{shown}");
+        assert!(
+            shown.contains(crate::status::SESSION_MISMATCH_LEGEND),
+            "{shown}"
+        );
+        assert!(shown.contains(crate::status::GONE_LEGEND), "{shown}");
     }
 
     fn paused_app(pause: &str, now: Instant) -> App {
@@ -1741,10 +1861,34 @@ max = 3
 
     /// The app after one read with herd files and pauses under `root`.
     fn app_in(root: &std::path::Path, herdr: &FakeHerdr, ledger: &MemLedger, now: Instant) -> App {
+        let mail = quiet_mail(ledger).path().to_path_buf();
+        app_in_with_mail(root, herdr, ledger, &mail, now)
+    }
+
+    fn app_in_with_mail(
+        root: &std::path::Path,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        mail: &std::path::Path,
+        now: Instant,
+    ) -> App {
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
+        app.apply(serve_under(root, mail, request, herdr, ledger), now)
+            .unwrap();
+        app
+    }
+
+    /// `request` served with herd files and pauses under `root`.
+    fn serve_under(
+        root: &std::path::Path,
+        mail: &std::path::Path,
+        request: Request,
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+    ) -> Response {
         let dirs = Dirs {
-            local_mailboxes: quiet_mail(ledger).path().into(),
+            local_mailboxes: mail.into(),
             herds: herd::Paths::under(root),
             config: root.join("config.toml"),
             ..nowhere()
@@ -1752,9 +1896,7 @@ max = 3
         let authority = MemAuthority::new(ledger.clone())
             .paused_in(&root.join("paused"))
             .herds_in(root);
-        app.apply(serve_in(request, herdr, authority, &dirs), now)
-            .unwrap();
-        app
+        serve_in(request, herdr, authority, &dirs)
     }
 
     /// The top border of the box titled `herd`.
@@ -1898,7 +2040,7 @@ max = 3
         let terminal = render_at(&app, now, 250, 30);
         assert!(
             title_row(&terminal, "loopherd-ui").starts_with(
-                "│╭ loopherd-ui  ⏸ freeze  merge install rebase cards design dialogs ready ╮╭ b "
+                "│╭ loopherd-ui  ⏸ freeze  merge install rebase tasks design dialogs ready ╮╭ b "
             ),
             "{:#?}",
             lines(&terminal)
@@ -1917,7 +2059,7 @@ max = 3
         let terminal = render_tall(&app, now);
         assert!(
             title_row(&terminal, "prs")
-                .starts_with("│╭ prs  merge install rebase cards design dialogs ready ─"),
+                .starts_with("│╭ prs  merge install rebase tasks design dialogs ready ─"),
             "{:#?}",
             lines(&terminal)
         );
@@ -1933,7 +2075,7 @@ max = 3
         assert!(on("install"), "from lead_defaults");
         assert!(dim("rebase"), "the herd file over lead_defaults");
         assert!(
-            dim("cards") && dim("design") && dim("dialogs") && dim("ready"),
+            dim("tasks") && dim("design") && dim("dialogs") && dim("ready"),
             "off when neither sets it"
         );
     }
@@ -1992,6 +2134,7 @@ max = 3
             herds: plain_herds(),
             config: "/nonexistent/config.toml".into(),
             view_pane: None,
+            cwd: "/repo".into(),
         }
     }
 
@@ -2582,15 +2725,18 @@ max = 3
     }
 
     #[test]
-    fn a_members_pr_comes_from_its_latest_done_report_in_a_column_before_branch() {
+    fn a_members_pr_is_the_first_link_in_its_newest_linked_done_in_a_column_before_branch() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);
         post(mail.path(), "b", done("https://github.com/o/r/pull/9 old"));
         post(
             mail.path(),
             "b",
-            done("on https://github.com/o/r/pull/600, opened https://github.com/o/r/pull/630."),
+            done(
+                "Opened https://github.com/o/r/pull/630 (stacked on https://github.com/o/r/pull/600).",
+            ),
         );
+        post(mail.path(), "b", done("fixed the blockers"));
         post(mail.path(), "a", done("no link here"));
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
@@ -2735,7 +2881,10 @@ max = 3
         let mut lead = entry("lead", Some("prs"));
         lead.role = Some(crate::ledger::Role::Lead);
         ledger.0.insert(lead.name.clone(), lead);
-        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        ledger.0.insert("d".into(), entry("d", Some("prs")));
+        let herdr = herdr()
+            .with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("d"), "w1:pd", AgentStatus::Idle));
         let now = Instant::now();
         let mail = quiet_mail(&ledger);
         post(mail.path(), "b", done("https://github.com/o/r/pull/630"));
@@ -2759,7 +2908,7 @@ max = 3
         post(mail.path(), "lead", reviewer("r4", "Recheck (PR#630)"));
         post(mail.path(), "lead", reviewer("r5", "Review PR 5"));
         post(mail.path(), "a", done("https://github.com/o/r/pull/5"));
-        post(mail.path(), "lead", done("https://github.com/o/r/pull/5"));
+        post(mail.path(), "d", done("https://github.com/o/r/pull/5"));
 
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
         let rows = text(&render_at(&app, now, 120, 30));
@@ -2797,6 +2946,98 @@ max = 3
         );
         assert!(row("✓ c").contains(" in review "), "{rows:#?}");
         assert!(!row("✓ c").contains("reviewer running"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_leads_done_quoting_a_workers_pr_leaves_the_pr_and_its_reviewer_to_the_worker() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        post(
+            mail.path(),
+            "lead",
+            done("a's https://github.com/o/r/pull/630 is ready"),
+        );
+        post(
+            mail.path(),
+            "lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 630".into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            }),
+        );
+
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 120, 30);
+        let rows = text(&terminal);
+
+        let row = |start: &str| {
+            rows.iter()
+                .find(|r| r.starts_with(start))
+                .unwrap_or_else(|| panic!("{start} in {rows:#?}"))
+        };
+        assert!(
+            row("↳ reviewer").starts_with("↳ reviewer  Review PR 630 → a  0s"),
+            "{rows:#?}"
+        );
+        assert!(row("⠋ a").contains(" · reviewer running "), "{rows:#?}");
+        assert!(row("⠋ a").contains("#630"), "{rows:#?}");
+        assert!(!row("○ lead").contains("#630"), "{rows:#?}");
+        while !selected(&render_at(&app, now, 120, 30)).starts_with("○ lead") {
+            app.press(KeyCode::Down, now);
+        }
+        let shown = pane_text(&render_at(&app, now, 120, 30), "lead");
+        assert!(!shown.iter().any(|l| l.starts_with("pr ")), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_reviewers_sub_row_and_its_members_mark_go_once_its_subagent_stop_lands() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        let reviewer = report::Subagent {
+            id: "r1".into(),
+            agent_type: "reviewer".into(),
+            description: Some("Review PR 630".into()),
+            session: Some("sess-lead".into()),
+            meta: None,
+        };
+        post(mail.path(), "lead", Body::SubagentStart(reviewer.clone()));
+        let rows = |mail: &std::path::Path| {
+            text(&render_at(
+                &app_with_mail(&herdr, &ledger, mail, now),
+                now,
+                120,
+                30,
+            ))
+        };
+        let running = rows(mail.path());
+        assert!(
+            running.iter().any(|r| r.contains("Review PR 630 → a")),
+            "{running:#?}"
+        );
+
+        post(mail.path(), "lead", Body::SubagentStop(reviewer));
+        let stopped = rows(mail.path());
+
+        assert!(!stopped.iter().any(|r| r.contains("→ a")), "{stopped:#?}");
+        assert!(
+            !stopped.iter().any(|r| r.contains("reviewer running")),
+            "{stopped:#?}"
+        );
     }
 
     #[test]
@@ -2900,6 +3141,150 @@ max = 3
         let shown = text(&terminal);
         assert!(shown.iter().any(|l| l == "the herd is quiet"), "{shown:#?}");
         assert!(!shown.iter().any(|l| l.contains("▄█▄")), "{shown:#?}");
+    }
+
+    /// Herd files for `herds`, each led by an idle `<herd>-lead`, pausing those marked.
+    fn led_herds(herds: &[(&str, bool)]) -> (tempfile::TempDir, FakeHerdr, MemLedger) {
+        let files: Vec<(&str, &str)> = herds.iter().map(|(h, _)| (*h, "repo = \"/r\"\n")).collect();
+        let root = config_dir(&files, None);
+        std::fs::create_dir(root.path().join("paused")).unwrap();
+        let mut herdr = FakeHerdr::new(&[("w1", "main")]);
+        let mut ledger = MemLedger::default();
+        for (herd, paused) in herds {
+            if *paused {
+                let pause = r#"{"since": "2026-11-05T09:00:00Z"}"#;
+                std::fs::write(root.path().join(format!("paused/{herd}")), pause).unwrap();
+            }
+            let mut lead = entry(&format!("{herd}-lead"), Some(herd));
+            lead.role = Some(crate::ledger::Role::Lead);
+            herdr = herdr.with_raw_agent(agent(Some(&lead.name), &lead.pane_id, AgentStatus::Idle));
+            ledger.0.insert(lead.name.clone(), lead);
+        }
+        (root, herdr, ledger)
+    }
+
+    fn shows_paused(terminal: &Terminal<TestBackend>) -> bool {
+        text(terminal)
+            .iter()
+            .any(|l| l.contains("the herd is paused") || l.contains("▄█▄"))
+    }
+
+    #[test]
+    fn a_paused_herd_whose_lead_is_idle_or_done_grazes_a_sheep_over_the_herd_is_paused() {
+        for status in [AgentStatus::Idle, AgentStatus::Done] {
+            let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+            herdr.set_status("prs-lead", status);
+            let now = Instant::now();
+
+            let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+            let shown = lines(&terminal);
+            let (_, lead_row) = pos(&terminal, "prs-lead");
+            let (_, top) = pos(&terminal, SHEEP[0]);
+            assert!(top > lead_row + 1, "{status:?}: {shown:#?}");
+            for (i, row) in SHEEP.iter().enumerate() {
+                assert!(shown[top as usize + i].contains(row), "{shown:#?}");
+            }
+            let (x, y) = pos(&terminal, "the herd is paused");
+            assert_eq!(y, top + 5, "{shown:#?}");
+            assert!(x.abs_diff(72 - x - 18) <= 1, "centered: {shown:#?}");
+            assert!(!shown.iter().any(|l| l.contains("the herd is quiet")));
+        }
+    }
+
+    #[test]
+    fn a_paused_herd_whose_lead_is_working_shows_no_sheep() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        herdr.set_status("prs-lead", AgentStatus::Working);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn a_paused_herd_with_an_open_worker_shows_no_sheep() {
+        let (root, herdr, mut ledger) = led_herds(&[("prs", true)]);
+        let worker = entry("prs-1", Some("prs"));
+        let herdr = herdr.with_raw_agent(agent(Some("prs-1"), &worker.pane_id, AgentStatus::Idle));
+        ledger.0.insert(worker.name.clone(), worker);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn of_two_herds_with_idle_leads_only_one_paused_shows_no_sheep() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true), ("docs", false)]);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 72, 36);
+
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn a_listed_stray_sends_the_paused_herds_sheep_away() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let herdr = herdr.with_raw_agent(agent(None, "w2:p7", AgentStatus::Idle));
+        let now = Instant::now();
+        let mut app = app_in(root.path(), &herdr, &ledger, now);
+        let mail = quiet_mail(&ledger);
+
+        let request = app.press(KeyCode::Char('x'), now).expect("x rereads");
+        app.apply(
+            serve_under(root.path(), mail.path(), request, &herdr, &ledger),
+            now,
+        )
+        .unwrap();
+
+        let terminal = render_at(&app, now, 72, 36);
+        assert!(text(&terminal).iter().any(|l| l.contains("w2:p7")));
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn under_10_rows_of_body_the_paused_herd_shows_only_its_line() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+
+        let terminal = render_at(&app_in(root.path(), &herdr, &ledger, now), now, 120, 13);
+
+        let shown = text(&terminal);
+        assert!(
+            shown.iter().any(|l| l.contains("the herd is paused")),
+            "{shown:#?}"
+        );
+        assert!(!shown.iter().any(|l| l.contains("▄█▄")), "{shown:#?}");
+    }
+
+    #[test]
+    fn under_the_leads_detail_the_paused_line_shows_and_the_sheep_only_whole() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+        let app = app_in(root.path(), &herdr, &ledger, now);
+        for (width, height) in [(80, 24), (120, 15), (120, 19), (120, 20)] {
+            let shown = text(&render_at(&app, now, width, height));
+            assert!(
+                shown.iter().any(|l| l.contains("the herd is paused")),
+                "{width}x{height}: {shown:#?}"
+            );
+        }
+        for width in [72, 80, 120] {
+            for height in 13..=36 {
+                let shown = text(&render_at(&app, now, width, height));
+                let rows = SHEEP
+                    .iter()
+                    .filter(|r| shown.iter().any(|l| l.contains(r.trim())));
+                assert!(
+                    [0, SHEEP.len()].contains(&rows.count()),
+                    "{width}x{height}: {shown:#?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3738,6 +4123,83 @@ max = 3
     }
 
     #[test]
+    fn a_stop_signal_wins_over_an_error_from_the_loop_or_the_restore() {
+        let restore_failed = || Err(std::io::Error::other("restore failed"));
+        for (result, restored) in [
+            (Err(anyhow!("draw: EIO")), Ok(())),
+            (Ok(0), restore_failed()),
+            (Err(anyhow!("draw: EIO")), restore_failed()),
+        ] {
+            let stop = AtomicI32::new(libc::SIGHUP);
+            let code = settle(result, restored, &stop, || {});
+            assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
+        }
+    }
+
+    #[test]
+    fn an_error_waits_for_a_hangup_that_lands_after_it() {
+        let restore_failed = || Err(std::io::Error::other("restore failed"));
+        for (result, restored) in [
+            (Err(anyhow!("draw: EIO")), Ok(())),
+            (Ok(0), restore_failed()),
+        ] {
+            let stop = AtomicI32::new(0);
+            let late_sighup = || stop.store(libc::SIGHUP, Ordering::Relaxed);
+            let code = settle(result, restored, &stop, late_sighup);
+            assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
+        }
+    }
+
+    #[test]
+    fn an_error_with_no_hangup_is_the_exit() {
+        let stop = AtomicI32::new(0);
+        let code = settle(Err(anyhow!("draw: EIO")), Ok(()), &stop, || {});
+        assert_eq!(format!("{:#}", code.unwrap_err()), "draw: EIO");
+        let code = settle(
+            Ok(0),
+            Err(std::io::Error::other("restore failed")),
+            &stop,
+            || {},
+        );
+        assert_eq!(format!("{:#}", code.unwrap_err()), "restore failed");
+    }
+
+    #[test]
+    fn a_clean_exit_does_not_wait_for_a_hangup() {
+        let stop = AtomicI32::new(0);
+        let code = settle(Ok(0), Ok(()), &stop, || panic!("waited for a hangup"));
+        assert_eq!(code.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_tty_reports_a_hangup_once_its_other_end_closes() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        // SAFETY: posix_openpt returns a new fd or -1, checked before it is owned.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: master is a valid fd that nothing else owns.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: grantpt, unlockpt and ptsname take the open master's fd;
+        // ptsname's buffer is copied before any other call can reuse it.
+        let name = unsafe {
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+            std::ffi::CStr::from_ptr(libc::ptsname(master.as_raw_fd())).to_owned()
+        };
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name.to_str().unwrap())
+            .unwrap();
+
+        assert!(!hung_up(tty.as_raw_fd(), Duration::from_millis(20)));
+        drop(master);
+        assert!(hung_up(tty.as_raw_fd(), Duration::from_secs(5)));
+    }
+
+    #[test]
     fn sigterm_and_sighup_set_the_stop_signal_instead_of_killing_the_process() {
         catch_stop_signals().unwrap();
         for signal in [libc::SIGHUP, libc::SIGTERM] {
@@ -3995,6 +4457,32 @@ max = 3
         );
     }
 
+    #[test]
+    fn a_long_pause_reason_widens_the_list_but_never_stacks_the_detail() {
+        let now = Instant::now();
+        let reason = "hold every merge until the release branch is cut, tagged, \
+                      published and announced, then resume the herd";
+        let app = paused_app(
+            &format!(r#"{{"since": "2026-11-05T09:00:00Z", "reason": "{reason}"}}"#),
+            now,
+        );
+
+        // The unpaused threshold holds: 39 columns go through the 6-column branch.
+        let beside = render_at(&app, now, 81, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 40, "{:#?}", lines(&beside));
+        let narrow = render_at(&app, now, 80, 20);
+        assert_eq!(pos(&narrow, "╭ b ").0, 1, "stacked: {:#?}", lines(&narrow));
+
+        // All the room goes to the list, leaving the detail its 40 columns.
+        let wide = render_at(&app, now, 140, 20);
+        assert_eq!(pos(&wide, "╭ b ").0, 99, "{:#?}", lines(&wide));
+        assert!(
+            title_row(&wide, "prs").starts_with("│╭ prs  ⏸ hold every merge until the release"),
+            "the reason shows until the list's edge cuts it: {:#?}",
+            lines(&wide)
+        );
+    }
+
     /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
     /// list needs 71 columns whole and 41 to show the columns through
     /// `feat/LH-`, and `b`'s detail selected.
@@ -4041,6 +4529,58 @@ max = 3
             "the branch keeps its head: {:#?}",
             lines(&terminal)
         );
+    }
+
+    #[test]
+    fn a_reviewer_running_mark_that_would_stack_the_detail_drops_and_keeps_the_pr_and_branch() {
+        let now = Instant::now();
+        let mut ledger = ledger();
+        let worktree = on("feat/LH-533-a-long-branch");
+        let a = ledger.0.get_mut("a").unwrap();
+        a.repo = worktree.path().into();
+        a.worktree = Some(worktree.path().into());
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", done("https://github.com/o/r/pull/630"));
+        post(
+            mail.path(),
+            "lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 630".into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            }),
+        );
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+
+        // 92 columns keep the unmarked list's columns through `feat/LH-` beside the detail.
+        let narrow = lines(&render_at(&app, now, 92, 20));
+        assert!(narrow[2].contains("╮╭"), "{narrow:#?}");
+        assert!(
+            narrow
+                .iter()
+                .any(|r| r.contains("⠋ a            working           #630  feat/LH-││")),
+            "{narrow:#?}"
+        );
+        assert!(
+            narrow.iter().any(|r| r.contains("Review PR 630 → a")),
+            "{narrow:#?}"
+        );
+        assert!(
+            !narrow.iter().any(|r| r.contains("reviewer running")),
+            "{narrow:#?}"
+        );
+
+        let wide = lines(&render_at(&app, now, 160, 20));
+        assert!(wide[2].contains("╮╭"), "{wide:#?}");
+        let a = wide.iter().find(|r| r.contains("⠋ a ")).unwrap();
+        assert!(a.contains(" working · reviewer running "), "{wide:#?}");
+        assert!(a.contains(" #630  feat/LH-533-a-long-branch "), "{wide:#?}");
     }
 
     #[test]
@@ -5429,7 +5969,130 @@ max = 3
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
-        assert!(shown.contains("focused the shepherd"), "{shown}");
+        assert!(shown.contains("s: shepherd, live in w1:ps"), "{shown}");
+    }
+
+    /// Herd `caelumwise` names `shepherd-caelum` and `loopherd-cards` the
+    /// default; each has a member, and `c` is in no herd.
+    struct TwoShepherds {
+        root: tempfile::TempDir,
+        ledger: MemLedger,
+    }
+
+    fn two_shepherds() -> TwoShepherds {
+        let root = config_dir(
+            &[
+                (
+                    "caelumwise",
+                    "repo = \"/src/caelum\"\nshepherd = \"caelum\"\n",
+                ),
+                ("loopherd-cards", "repo = \"/src/cards\"\n"),
+            ],
+            None,
+        );
+        let mut ledger = MemLedger::default();
+        for e in [
+            entry("cw-1", Some("caelumwise")),
+            entry("lc-1", Some("loopherd-cards")),
+            entry("c", None),
+        ] {
+            ledger.0.insert(e.name.clone(), e);
+        }
+        TwoShepherds { root, ledger }
+    }
+
+    impl TwoShepherds {
+        /// The view in pane `view`, its workspace at `cwd`.
+        fn dirs(&self, view: Option<&str>, cwd: &str) -> Dirs {
+            Dirs {
+                herds: herd::Paths::under(self.root.path()),
+                cwd: cwd.into(),
+                ..shepherd_dirs(view)
+            }
+        }
+
+        /// What `s` shows with `member`'s row selected.
+        fn press_s(&self, herdr: &FakeHerdr, member: &str, dirs: &Dirs) -> String {
+            let now = Instant::now();
+            let mut app = app_in(self.root.path(), herdr, &self.ledger, now);
+            select_member(&mut app, member, now);
+            let request = app.press(KeyCode::Char('s'), now).unwrap();
+            let authority = MemAuthority::new(self.ledger.clone()).herds_in(self.root.path());
+            app.apply(serve_in(request, herdr, authority, dirs), now)
+                .unwrap();
+            lines(&render_tall(&app, now)).concat()
+        }
+    }
+
+    fn both_shepherds_live() -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main"), ("w7", "caelum")])
+            .with_live_agent(Some("shepherd"), None, "w1:p5")
+            .with_live_agent(Some("shepherd-caelum"), None, "w7:pZ")
+    }
+
+    #[test]
+    fn s_focuses_the_shepherd_the_selected_rows_herd_names() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+        let dirs = world.dirs(Some("w1:pv"), "/src/cards");
+
+        let shown = world.press_s(&herdr, "cw-1", &dirs);
+
+        assert_eq!(herdr.focused(), ["w7:pZ"]);
+        assert!(
+            shown.contains("s: shepherd-caelum, live in w7:pZ"),
+            "{shown}"
+        );
+
+        let shown = world.press_s(&herdr, "lc-1", &dirs);
+
+        assert_eq!(herdr.focused(), ["w7:pZ", "w1:p5"]);
+        assert!(shown.contains("s: shepherd, live in w1:p5"), "{shown}");
+        assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn s_on_a_row_in_no_herd_brings_up_the_shepherd_of_the_herds_the_views_cwd_holds() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+
+        let shown = world.press_s(&herdr, "c", &world.dirs(None, "/src/caelum/docs"));
+
+        assert_eq!(herdr.focused(), ["w7:pZ"]);
+        assert!(
+            shown.contains("s: shepherd-caelum, live in w7:pZ"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn s_on_a_row_in_no_herd_with_a_cwd_no_herd_holds_brings_up_the_default() {
+        let world = two_shepherds();
+        let herdr = both_shepherds_live();
+
+        let shown = world.press_s(&herdr, "c", &world.dirs(None, "/tmp"));
+
+        assert_eq!(herdr.focused(), ["w1:p5"]);
+        assert!(shown.contains("s: shepherd, live in w1:p5"), "{shown}");
+    }
+
+    #[test]
+    fn s_with_the_herds_shepherd_not_live_starts_it_by_name_beside_the_view() {
+        let world = two_shepherds();
+        let herdr =
+            FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("shepherd"), None, "w1:p5");
+        let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
+
+        let shown = world.press_s(&herdr, "cw-1", &world.dirs(Some(&view), "/src/cards"));
+
+        let [split] = herdr.splits().try_into().unwrap();
+        assert_eq!(split.from, view);
+        let [started] = herdr.started().try_into().unwrap();
+        assert_eq!(started.name, "shepherd-caelum");
+        assert!(
+            shown.contains(&format!("s: shepherd-caelum, started in {}", split.pane)),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -5447,13 +6110,16 @@ max = 3
             (view.as_str(), Side::Left)
         );
         assert!(
-            shown.contains(&format!("started the shepherd in {}", split.pane)),
+            shown.contains(&format!("s: shepherd, started in {}", split.pane)),
             "{shown}"
         );
         let shown = press_shepherd(&mut app, &herdr, &ledger, &dirs);
         assert_eq!(herdr.started().len(), 1);
         assert_eq!(herdr.focused().last(), Some(&split.pane));
-        assert!(shown.contains("focused the shepherd"), "{shown}");
+        assert!(
+            shown.contains(&format!("s: shepherd, live in {}", split.pane)),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -5488,7 +6154,7 @@ max = 3
 
         assert_eq!(herdr.focused(), ["w1:ps"]);
         assert_eq!(herdr.mutations(), 0);
-        assert!(shown.contains("focused the shepherd in w1:ps"), "{shown}");
+        assert!(shown.contains("s: shepherd, live in w1:ps"), "{shown}");
     }
 
     #[test]
@@ -5540,7 +6206,7 @@ max = 3
 
         assert_eq!(herdr.mutations(), 0);
         assert!(
-            shown.contains("open the view as a pane to start one"),
+            shown.contains("s: shepherd, not live; open the view as a pane to start it"),
             "{shown}"
         );
     }
@@ -5652,6 +6318,16 @@ max = 3
         fn app(&self, herdr: &FakeHerdr, now: Instant) -> App {
             app_in(self.root.path(), herdr, &self.ledger, now)
         }
+
+        /// The app with each worker started and then reporting done.
+        fn app_reviewing(&self, herdr: &FakeHerdr, now: Instant) -> App {
+            let mail = tempfile::tempdir().unwrap();
+            for name in ["lh-1", "lh-2"] {
+                post(mail.path(), name, Body::Start { resumed: false });
+                post(mail.path(), name, done("PR open"));
+            }
+            app_in_with_mail(self.root.path(), herdr, &self.ledger, mail.path(), now)
+        }
     }
 
     fn gate_herdr(lead: AgentStatus, workers: AgentStatus) -> FakeHerdr {
@@ -5726,12 +6402,44 @@ max = 3
     }
 
     #[test]
+    fn a_workers_reviewer_running_mark_follows_its_gate_text() {
+        let world = gate_world();
+        busy_lane(&world);
+        let now = Instant::now();
+        let mail = tempfile::tempdir().unwrap();
+        post(mail.path(), "lh-1", done("https://github.com/o/r/pull/7"));
+        post(
+            mail.path(),
+            "prs-lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 7".into()),
+                session: Some("sess-prs-lead".into()),
+                meta: None,
+            }),
+        );
+        let herdr = gate_herdr(AgentStatus::Idle, AgentStatus::Done);
+
+        let app = app_in_with_mail(world.root.path(), &herdr, &world.ledger, mail.path(), now);
+
+        let terminal = render_at(&app, now, 220, 30);
+        let rows = lines(&terminal);
+        assert!(
+            rows.iter()
+                .any(|r| r
+                    .contains(" lh-1             in review · gate running 2m · reviewer running ")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
     fn a_herd_whose_members_all_wait_while_gates_are_open_says_it_waits_on_gates() {
         let world = gate_world();
         busy_lane(&world);
         let now = Instant::now();
 
-        let waiting = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
+        let waiting = world.app_reviewing(&gate_herdr(AgentStatus::Idle, AgentStatus::Done), now);
         let working = world.app(&gate_herdr(AgentStatus::Idle, AgentStatus::Working), now);
 
         let terminal = render_tall(&waiting, now);

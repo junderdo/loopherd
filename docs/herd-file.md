@@ -30,6 +30,14 @@ lock_wait_timeout = 24
 # shepherd acts on this herd and whose watch sends its notifications.
 # Optional; default the authority's owner person (D278).
 # keeper = "alice"
+# The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd
+# set <herd> shepherd <name>`; only its watch reads the herd. Optional;
+# unset, the default shepherd, `shepherd` (D336, D354).
+# shepherd = "caelum"
+# The herd's gh account, which a prompt's or check's {gh_account} fills
+# with where a machine's [gh_accounts] names none. Optional; unset, the
+# first `gh auth token --user <login>` in a template's check (D308, D388).
+# gh_account = "alice"
 
 # What `loopherd feed` starts.
 [queue]
@@ -59,7 +67,7 @@ gh issue list --repo my-org/my-app --state open --json number,title,labels --jq 
 max = 3
 # Claimable tasks at or below this count as running low; unset, twice max.
 # low_at = 6
-# Feed starts no member while this many wait on the lead (done or in review).
+# Feed starts no member while this many wait on the lead (in review).
 # Unset, feed never holds for the lead; `max` stays the ceiling. 2 is a good start.
 # max_waiting = 2
 
@@ -75,11 +83,15 @@ branch = "{type}/{number}-{slug}"
 # Exits 0 once the member's task is finished, so feed retires it and frees
 # its slot. Placeholder values arrive shell-quoted.
 done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | grep -qx CLOSED"
+# A task whose PR never merges, such as a throwaway prototype, is done once
+# that PR is open as a draft instead (or, on a board, once its card is in Review):
+# done = "gh pr list --repo my-org/my-app --head {branch} --draft --json number --jq 'length > 0' | grep -qx true"
 # Exits 0 once its work is merged; the lead's watch wakes on it. A
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 # The member's first message. Besides params it takes {name}, {branch},
-# {worktree} and {pane}. `prompt_file = "<file>"`, beside the herd file,
+# {worktree}, {pane}, {requested_by}, who asked for it (D325), and {shepherd},
+# the herdr name of the herd's shepherd (D355). `prompt_file = "<file>"`, beside the herd file,
 # works too.
 prompt = '''
 You're {name}, working GitHub issue #{number} of my-org/my-app on branch
@@ -108,6 +120,8 @@ then `loopherd report --kind question "<the exact question>"`.
 # args = ["--model", "sonnet"]   # after the herd's args
 # attended = true                # the human sits in the member's pane; only `add` starts one
 # slot = false                   # its members hold no `max` slot
+# fold = true                    # `stats` folds a member's released lives,
+#                                # such as batch grill rounds, into one run
 # A command printing a task's card, run in `repo` before feed starts its
 # member. A `locks: <path>[, <glob>…]` line in what it prints names the Git
 # LFS locks to take first, all or none, among the paths .gitattributes marks
@@ -130,12 +144,16 @@ prompt_file = "my-app-lead.md"
 merge = false              # merge a verified PR
 install = false            # install loopherd and its hooks while feeding
 rebase = false             # have a member rebase and force-push
-new_cards = false          # create follow-up tasks for minor or out-of-scope findings
+new_tasks = false          # create follow-up tasks for minor or out-of-scope findings (was new_cards, still read)
 design_escalation = false  # settle a design question a member raises
 blocked_dialogs = false    # answer a member's blocking dialog
-follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_cards
+follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_tasks
 # Review rounds on one PR before it asks the human; default 3.
 review_rounds = 3
+# How many times `loopherd land` gates a PR again when its base moved while
+# its gate ran, before waking the lead; default 2, and 0 merges without
+# checking the base's tip.
+regate_rounds = 2
 # The checks `loopherd gate <sha>` runs on a PR's head merged with its base,
 # outside the lead's sandbox.
 gate = ["npm run lint", "npm test"]
@@ -179,7 +197,9 @@ Edit a herd file with `loopherd herd set <herd> <key> <value>` (and
 ## The lead's prompt
 
 `my-app-lead.md`, beside the herd file. `{name}`, `{herd}`, `{worktree}`,
-`{switches}` and `{review_rounds}` are filled when the lead starts. Keep
+`{switches}`, `{review_rounds}`, `{gh_account}` (the herd's recorded
+account, as for a template) and `{shepherd}` (the herd's shepherd's herdr
+name) are filled when the lead starts. Keep
 the project's specifics here (its tracker, merge line, after-merge steps);
 the loopherd skill carries the loop itself.
 

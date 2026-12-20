@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
@@ -7,18 +8,117 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::client::{Follower, Pairing, Refusal, exchange};
+use super::client::{Certificate, Follower, Pairing, Refusal, exchange};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
     Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
     herd_log_conformance,
 };
+use crate::ledger::AgentRecord;
 use crate::platform;
 
 const TOKEN: &str = "tok-laptop-0123456789";
 
 herd_log_conformance!(served);
+
+/// A journaled log in a dir kept as long as the log is.
+struct Journaled {
+    log: JournaledLog,
+    _dir: TempDir,
+}
+
+impl HerdLog for Journaled {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.log.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.log.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.log.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.log.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.log.compact(herd, through)
+    }
+}
+
+fn journaled(fold: Fold) -> Box<dyn HerdLog> {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), fold).unwrap();
+    Box::new(Journaled { log, _dir: dir })
+}
+
+/// A journaled log that restarts from its journals before every read, so each read sees only what replay folds back.
+struct Restarting {
+    log: std::sync::Mutex<Option<JournaledLog>>,
+    fold: Fold,
+    dir: TempDir,
+}
+
+impl Restarting {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<JournaledLog>> {
+        self.log.lock().unwrap()
+    }
+
+    fn restarted(&self) -> std::sync::MutexGuard<'_, Option<JournaledLog>> {
+        let mut log = self.held();
+        drop(log.take());
+        *log = Some(JournaledLog::open(self.dir.path(), self.fold).unwrap());
+        log
+    }
+}
+
+impl HerdLog for Restarting {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.held().as_ref().unwrap().append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.restarted().as_ref().unwrap().read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.restarted().as_ref().unwrap().snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.restarted().as_ref().unwrap().herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.held().as_ref().unwrap().compact(herd, through)
+    }
+}
+
+fn restarting(fold: Fold) -> Box<dyn HerdLog> {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), fold).unwrap();
+    Box::new(Restarting {
+        log: std::sync::Mutex::new(Some(log)),
+        fold,
+        dir,
+    })
+}
+
+mod journaled_conformance {
+    use crate::herd_log::herd_log_conformance;
+
+    herd_log_conformance!(super::journaled);
+}
+
+mod journaled_across_restarts_conformance {
+    use crate::herd_log::herd_log_conformance;
+
+    herd_log_conformance!(super::restarting);
+}
 
 /// A log reached only through a pinned TLS socket; compaction goes to the served log, which the socket doesn't carry.
 struct Placement {
@@ -54,7 +154,7 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
     let dir = TempDir::new().unwrap();
     let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(fold));
     let running = serve_with_token(dir.path(), served.clone(), TOKEN);
-    let remote = RemoteLog::new(running.addrs()[0], running.fingerprint(), TOKEN).unwrap();
+    let remote = client(&running, TOKEN);
     Box::new(Placement {
         remote,
         served,
@@ -101,7 +201,8 @@ fn served_log(dir: &Path) -> (Arc<dyn HerdLog>, Running) {
 }
 
 fn client(running: &Running, token: &str) -> RemoteLog {
-    RemoteLog::new(running.addrs()[0], running.fingerprint(), token).unwrap()
+    let pin = Certificate::Pinned(running.fingerprint());
+    RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
 }
 
 #[test]
@@ -204,23 +305,380 @@ fn a_herd_name_no_file_can_hold_is_refused_and_the_journal_keeps_writing() {
     assert_eq!(log.append("alpha", "a1", json!(2)), Ok(Appended::New(1)));
 }
 
+fn case_twin(herd: &str, held: &str) -> Result<Appended, LogError> {
+    Err(LogError::CaseTwin {
+        herd: herd.into(),
+        held: held.into(),
+    })
+}
+
 #[test]
 fn a_herd_named_like_a_held_one_in_another_case_is_refused_even_after_a_restart() {
+    for (first, second) in [("web", "Web"), ("Web", "web")] {
+        let dir = TempDir::new().unwrap();
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        assert_eq!(log.append(first, "w1", json!(1)), Ok(Appended::New(1)));
+        assert_eq!(log.append(second, "w1", json!(2)), case_twin(second, first));
+        assert_eq!(log.herds().unwrap(), vec![first.to_string()]);
+        drop(log);
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        assert_eq!(
+            log.compact(second, 0),
+            Err(LogError::CaseTwin {
+                herd: second.into(),
+                held: first.into()
+            })
+        );
+        assert_eq!(log.append(first, "w2", json!(3)), Ok(Appended::New(2)));
+    }
+}
+
+#[test]
+fn a_remote_client_hears_a_case_twin_refusal_as_one() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> =
+        Arc::new(JournaledLog::open(&dir.path().join("log"), bodies).unwrap());
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let remote = client(&running, TOKEN);
+    assert_eq!(remote.append("web", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(
+        remote.append("Web", "w1", json!(2)),
+        case_twin("Web", "web")
+    );
+}
+
+#[test]
+fn the_case_twin_refusal_says_so() {
+    let refusal = LogError::CaseTwin {
+        herd: "Web".into(),
+        held: "web".into(),
+    };
+    assert_eq!(refusal.code(), "bad_herd_name");
+    assert_eq!(
+        refusal.to_string(),
+        r#""Web" differs only in case from the herd "web", which this authority holds"#
+    );
+}
+
+fn journal_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| {
+            let extension = Path::new(name).extension();
+            extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn herds_one_filesystem_could_fold_together_keep_files_of_their_own_across_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let herds = [
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "stra\u{df}e",
+        "strasse",
+        "\u{17f}t",
+        "st",
+        "\u{131}d",
+        "id",
+    ];
+    {
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        for (n, herd) in herds.iter().enumerate() {
+            assert_eq!(
+                log.append(herd, "w1", json!(n)),
+                Ok(Appended::New(1)),
+                "{herd}"
+            );
+        }
+    }
+    let files = journal_files(dir.path());
+    assert_eq!(files.len(), herds.len(), "{files:?}");
+    assert!(files.iter().all(|name| name.is_ascii()), "{files:?}");
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    for (n, herd) in herds.iter().enumerate() {
+        assert_eq!(log.snapshot(herd).unwrap().state, json!([n]), "{herd}");
+    }
+}
+
+#[test]
+fn a_herd_named_as_a_windows_device_journals_under_a_name_windows_takes() {
+    let dir = TempDir::new().unwrap();
+    let herds = [
+        "con",
+        "nul.txt",
+        "aux",
+        "prn",
+        "com1",
+        "lpt9.log",
+        "trailing.",
+    ];
+    {
+        let log = JournaledLog::open(dir.path(), bodies).unwrap();
+        for herd in herds {
+            assert_eq!(log.append(herd, "w1", json!(herd)), Ok(Appended::New(1)));
+        }
+    }
+    let devices = ["con", "prn", "aux", "nul", "com1", "lpt9"];
+    for name in journal_files(dir.path()) {
+        let base = name.split('.').next().unwrap().to_lowercase();
+        assert!(!devices.contains(&base.as_str()), "{name}");
+        let stem = Path::new(&name).file_stem().unwrap().to_str().unwrap();
+        assert!(!stem.ends_with('.'), "{name}");
+    }
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let mut held = log.herds().unwrap();
+    held.sort();
+    let mut expected: Vec<String> = herds.iter().map(|herd| herd.to_string()).collect();
+    expected.sort();
+    assert_eq!(held, expected);
+}
+
+#[test]
+fn backslash_and_colon_names_are_refused_on_every_platform() {
     let dir = TempDir::new().unwrap();
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
-    assert_eq!(log.append("web", "w1", json!(1)), Ok(Appended::New(1)));
-    assert_eq!(
-        log.append("Web", "w1", json!(2)),
-        Err(LogError::BadHerdName("Web".into()))
-    );
-    assert_eq!(log.herds().unwrap(), vec!["web".to_string()]);
-    drop(log);
+    for herd in ["a\\b", "c:d", "e*f"] {
+        assert_eq!(
+            log.append(herd, "w1", json!(1)),
+            Err(LogError::BadHerdName(herd.into()))
+        );
+    }
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+}
+
+fn line(write_id: &str, body: Value) -> String {
+    format!("{}\n", json!({"write_id": write_id, "body": body}))
+}
+
+#[test]
+fn twins_journaled_on_a_case_sensitive_filesystem_both_keep_writing_to_their_own_files() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("Web.jsonl"), line("u1", json!("upper"))).unwrap();
+    std::fs::write(dir.path().join("web.jsonl"), line("l1", json!("lower"))).unwrap();
+    // A filesystem that folds case wrote one file, so the twins never existed.
+    if journal_files(dir.path()).len() != 2 {
+        return;
+    }
     let log = JournaledLog::open(dir.path(), bodies).unwrap();
     assert_eq!(
-        log.compact("Web", 0),
-        Err(LogError::BadHerdName("Web".into()))
+        log.append("Web", "u2", json!("upper")),
+        Ok(Appended::New(2))
     );
-    assert_eq!(log.append("web", "w2", json!(3)), Ok(Appended::New(2)));
+    assert_eq!(
+        log.append("web", "l2", json!("lower")),
+        Ok(Appended::New(2))
+    );
+    assert!(matches!(
+        log.append("WEB", "w1", json!(1)),
+        Err(LogError::CaseTwin { .. })
+    ));
+    assert_eq!(journal_files(dir.path()), ["Web.jsonl", "web.jsonl"]);
+    let upper = std::fs::read_to_string(dir.path().join("Web.jsonl")).unwrap();
+    assert_eq!(
+        upper,
+        line("u1", json!("upper")) + &line("u2", json!("upper"))
+    );
+}
+
+#[test]
+fn two_files_journaling_one_herd_refuse_start_naming_both() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("Web.jsonl"), line("a", json!(1))).unwrap();
+    std::fs::write(dir.path().join("%57eb.journal"), line("b", json!(2))).unwrap();
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.contains("Web.jsonl") && refused.contains("%57eb.journal"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_journal_from_before_escaping_names_its_herd_literally_and_keeps_taking_its_writes() {
+    let dir = TempDir::new().unwrap();
+    let long = "\u{732b}".repeat(23);
+    for herd in ["a%41", "loopherd-core", long.as_str()] {
+        let path = dir.path().join(format!("{herd}.{}", "jsonl"));
+        std::fs::write(path, line("w1", json!(herd))).unwrap();
+    }
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    for herd in ["a%41", "loopherd-core", long.as_str()] {
+        assert_eq!(
+            log.append(herd, "w2", json!(herd)),
+            Ok(Appended::New(2)),
+            "{herd}"
+        );
+    }
+    assert_eq!(log.append("aA", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(journal_files(dir.path()).len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_journal_from_before_escaping_listed_in_nfd_takes_its_herds_nfc_writes() {
+    let dir = TempDir::new().unwrap();
+    let listed = format!("cafe\u{301}.{}", "jsonl");
+    std::fs::write(dir.path().join(&listed), line("w1", json!(1))).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(
+        log.append("caf\u{e9}", "w2", json!(2)),
+        Ok(Appended::New(2))
+    );
+    assert_eq!(journal_files(dir.path()), [listed]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_journal_from_before_escaping_named_in_nfd_keeps_its_herd_apart_from_the_nfc_one() {
+    let dir = TempDir::new().unwrap();
+    let nfd = format!("cafe\u{301}.{}", "jsonl");
+    let nfc = format!("caf\u{e9}.{}", "jsonl");
+    std::fs::write(dir.path().join(&nfd), line("w1", json!("nfd"))).unwrap();
+    std::fs::write(dir.path().join(&nfc), line("w1", json!("nfc"))).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(
+        log.append("cafe\u{301}", "w2", json!(2)),
+        Ok(Appended::New(2))
+    );
+    assert_eq!(
+        log.append("caf\u{e9}", "w2", json!(2)),
+        Ok(Appended::New(2))
+    );
+    assert_eq!(journal_files(dir.path()), [nfd, nfc]);
+}
+
+#[test]
+fn a_new_herd_whose_journal_name_would_be_too_long_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let long = "\u{732b}".repeat(27);
+    assert_eq!(
+        log.append(&long, "w1", json!(1)),
+        Err(LogError::BadHerdName(long.clone()))
+    );
+    assert_eq!(journal_files(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+fn an_escaped_journal_name_this_authority_never_writes_refuses_start() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("web%zz.journal"), line("a", json!(1))).unwrap();
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("web%zz.journal"), "{refused}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_journal_whose_name_is_not_utf8_refuses_start_naming_it() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"\xff.jsonl"[..], &b"web\xfe.journal"[..]] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
+        std::fs::write(&path, line("a", json!(1))).unwrap();
+        let refused = JournaledLog::open(dir.path(), bodies)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("not a UTF-8 name"), "{refused}");
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
+    }
+}
+
+#[test]
+fn an_empty_journal_left_by_a_crash_is_removed_and_blocks_no_twin() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("%46ull.journal"), "").unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+    assert_eq!(log.append("full", "w1", json!(1)), Ok(Appended::New(1)));
+    assert_eq!(journal_files(dir.path()), ["full.journal"]);
+}
+
+#[test]
+fn two_spellings_of_one_dir_are_one_authority() {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join("log");
+    let _first = JournaledLog::open(&journal, bodies).unwrap();
+    let refused = JournaledLog::open(&journal.join("."), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("another authority"), "{refused}");
+}
+
+#[test]
+fn a_journal_that_cannot_open_fails_only_its_write_and_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.append("alpha", "a1", json!(1)), Ok(Appended::New(1)));
+    std::fs::create_dir(dir.path().join("beta.journal")).unwrap();
+    assert!(matches!(
+        log.append("beta", "b1", json!(1)),
+        Err(LogError::Internal(_))
+    ));
+    assert_eq!(log.herds().unwrap(), vec!["alpha".to_string()]);
+    assert_eq!(log.append("alpha", "a2", json!(2)), Ok(Appended::New(2)));
+    std::fs::remove_dir(dir.path().join("beta.journal")).unwrap();
+    assert_eq!(log.append("beta", "b1", json!(1)), Ok(Appended::New(1)));
+}
+
+#[test]
+fn a_first_write_memory_refuses_leaves_no_journal_behind() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert!(matches!(
+        log.append("Web", "", json!(1)),
+        Err(LogError::BadWriteId(_))
+    ));
+    assert_eq!(journal_files(dir.path()), Vec::<String>::new());
+    assert_eq!(log.append("web", "w1", json!(1)), Ok(Appended::New(1)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_journal_write_refuses_every_herd_until_restart() {
+    let dir = TempDir::new().unwrap();
+    let full = dir.path().join(format!("full.{}", "jsonl"));
+    std::fs::write(&full, line("f0", json!(0))).unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert_eq!(log.append("alpha", "a1", json!(1)), Ok(Appended::New(1)));
+    std::fs::remove_file(&full).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+    assert!(matches!(
+        log.append("full", "f1", json!(1)),
+        Err(LogError::Internal(_))
+    ));
+    let broken = LogError::Internal("a journal write failed; restart the authority".into());
+    assert_eq!(log.append("alpha", "a2", json!(2)), Err(broken.clone()));
+    assert_eq!(log.herds(), Err(broken));
+}
+
+#[test]
+fn a_whole_last_line_that_is_no_journal_line_refuses_start_with_or_without_its_newline() {
+    for ending in ["", "\n"] {
+        let dir = TempDir::new().unwrap();
+        let text = line("a1", json!(1)) + r#"{"neither": 1}"# + ending;
+        std::fs::write(dir.path().join("alpha.jsonl"), &text).unwrap();
+        let refused = JournaledLog::open(dir.path(), bodies)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("alpha.jsonl:2"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("alpha.jsonl")).unwrap(),
+            text
+        );
+    }
 }
 
 #[test]
@@ -231,29 +689,90 @@ fn a_second_authority_on_the_same_dir_is_refused() {
     assert!(second.is_err());
 }
 
+const LOCK_CHILD: &str = "serve::tests::lock_child";
+
+/// Not a check: the other process the lock tests spawn, which opens `LOOPHERD_TEST_LOCK_DIR`'s journal and says how it went.
 #[test]
-fn a_dropped_authority_frees_its_dir_while_other_threads_spawn_processes() {
+#[ignore = "run by the lock tests as their second process"]
+fn lock_child() {
+    let Some(dir) = std::env::var_os("LOOPHERD_TEST_LOCK_DIR") else {
+        return;
+    };
+    match JournaledLog::open(Path::new(&dir), bodies) {
+        Ok(_log) => {
+            println!("LOCK taken");
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        }
+        Err(e) => println!("LOCK refused: {e:#}"),
+    }
+}
+
+fn spawn_lock_child(dir: &Path) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([LOCK_CHILD, "--exact", "--ignored", "--nocapture"])
+        .env("LOOPHERD_TEST_LOCK_DIR", dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The child's `LOCK …` line, read as soon as it is printed.
+fn lock_line(child: &mut std::process::Child) -> String {
+    use std::io::BufRead;
+    let stdout = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+    stdout
+        .lines()
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("LOCK "))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_journal_another_process_serves_is_refused_until_it_exits() {
     let dir = TempDir::new().unwrap();
-    let program = std::env::current_exe().unwrap();
-    let spawners: Vec<_> = (0..2)
-        .map(|_| {
-            let program = program.clone();
-            std::thread::spawn(move || {
-                for _ in 0..150 {
-                    std::process::Command::new(&program)
-                        .arg("--list")
-                        .status()
-                        .unwrap();
-                }
-            })
-        })
-        .collect();
-    for _ in 0..500 {
-        drop(JournaledLog::open(dir.path(), bodies).unwrap());
-    }
-    for s in spawners {
-        s.join().unwrap();
-    }
+    let mut child = spawn_lock_child(dir.path());
+    assert_eq!(lock_line(&mut child), "LOCK taken");
+    let refused = JournaledLog::open(dir.path(), bodies)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("another authority"), "{refused}");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(JournaledLog::open(dir.path(), bodies).is_ok());
+}
+
+#[test]
+fn a_journal_this_process_serves_is_refused_to_another_process() {
+    let dir = TempDir::new().unwrap();
+    let _log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let mut child = spawn_lock_child(dir.path());
+    let said = lock_line(&mut child);
+    child.wait().unwrap();
+    assert!(
+        said.starts_with("LOCK refused: another authority"),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dropped_authority_frees_its_dir_while_a_child_it_spawned_still_runs() {
+    let dir = TempDir::new().unwrap();
+    let log = JournaledLog::open(dir.path(), bodies).unwrap();
+    let inherited = log.lock_file().try_clone().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(inherited)
+        .spawn()
+        .unwrap();
+    drop(log);
+    let reopened = JournaledLog::open(dir.path(), bodies);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(reopened.is_ok(), "{:#}", reopened.err().unwrap());
 }
 
 #[test]
@@ -264,7 +783,7 @@ fn a_last_line_cut_short_by_a_crash_is_dropped_on_restart() {
         log.append("alpha", "a1", json!(1)).unwrap();
         log.append("alpha", "a2", json!(2)).unwrap();
     }
-    let journal = dir.path().join("alpha.jsonl");
+    let journal = dir.path().join("alpha.journal");
     let mut text = std::fs::read_to_string(&journal).unwrap();
     text.push_str(r#"{"write_id":"a3","bo"#);
     std::fs::write(&journal, text).unwrap();
@@ -278,8 +797,10 @@ fn trust(dir: &Path) -> Trust {
 }
 
 fn pair(running: &Running, code: &str, device: &str) -> Result<String, Refusal> {
-    let pairing = Pairing::connect(running.addrs()[0]).map_err(Refusal::transport)?;
-    assert_eq!(pairing.fingerprint(), running.fingerprint());
+    let pairing = Pairing::connect(running.addrs()[0].into(), Some(running.fingerprint()))
+        .map_err(Refusal::transport)?;
+    let pin = Certificate::Pinned(running.fingerprint());
+    assert_eq!(pairing.certificate(), pin);
     pairing.pair(code, device)
 }
 
@@ -371,6 +892,28 @@ fn a_device_name_in_use_is_refused_and_the_code_stays_good_for_another() {
 }
 
 #[test]
+fn a_revoked_devices_name_pairs_again_only_for_its_own_person_so_no_one_inherits_its_members() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    assert!(trust(dir.path()).revoke("laptop").unwrap());
+    let bobs = trust(dir.path())
+        .issue(SystemTime::now(), Some("bob"))
+        .unwrap()
+        .code;
+
+    assert_eq!(
+        refused_with(pair(&running, &bobs, "laptop")),
+        "device_name_taken"
+    );
+    assert!(pair(&running, &bobs, "bobs-laptop").is_ok());
+    let owners = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    assert!(pair(&running, &owners, "laptop").is_ok());
+}
+
+#[test]
 fn a_device_name_outside_the_rules_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -422,6 +965,185 @@ fn a_request_with_no_token_is_unauthorized() {
     );
 }
 
+const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+/// `request` (a method and path) with `headers`, and the status and JSON body it is refused with.
+fn refusal(running: &Running, request: &str, headers: &str) -> (u16, String) {
+    let mut stream = client(running, TOKEN).tls_stream().unwrap();
+    let request =
+        format!("{request} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n");
+    let (status, reply) = exchange(&mut stream, &request).unwrap();
+    (
+        status,
+        reply["code"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+fn bearer(token: &str) -> String {
+    format!("Authorization: Bearer {token}\r\n")
+}
+
+#[test]
+fn a_request_with_no_token_is_unauthorized_before_any_route_answers() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    for request in [
+        "GET /v1/nowhere",
+        "DELETE /v1/herds",
+        "GET /v1/pair",
+        "GET /v1/herds/a%3Ab/log",
+        "GET /v1/herds/alpha/log",
+    ] {
+        assert_eq!(
+            refusal(&running, request, ""),
+            (401, "unauthorized".into()),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn the_log_upgrade_with_a_missing_or_unpaired_token_is_unauthorized() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let unpaired = bearer("not-a-paired-token") + UPGRADE;
+    for headers in [UPGRADE.to_string(), unpaired] {
+        assert_eq!(
+            refusal(&running, "GET /v1/herds/alpha/log", &headers),
+            (401, "unauthorized".into())
+        );
+    }
+}
+
+#[test]
+fn each_refusal_before_an_upgrade_has_its_status() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let token = bearer(TOKEN);
+    let upgrade = token.clone() + UPGRADE;
+    let refused = [
+        ("GET /v1/herds/a%3Ab/log", &upgrade, 400, "bad_herd_name"),
+        ("GET /v1/herds/a%5Cb/log", &upgrade, 400, "bad_herd_name"),
+        (
+            "GET /v1/herds/%2Ehidden/log",
+            &upgrade,
+            400,
+            "bad_herd_name",
+        ),
+        ("GET /v1/nowhere", &token, 404, "not_found"),
+        ("DELETE /v1/herds", &token, 405, "method_not_allowed"),
+        ("GET /v1/herds/alpha/log", &token, 426, "bad_message"),
+    ];
+    for (request, headers, status, code) in refused {
+        assert_eq!(
+            refusal(&running, request, headers),
+            (status, code.to_string()),
+            "{request}"
+        );
+    }
+}
+
+/// A log that fails every call.
+struct Failing;
+
+impl HerdLog for Failing {
+    fn append(&self, _: &str, _: &str, _: Value) -> Result<Appended, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+
+    fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+        Err(LogError::Internal("disk gone".into()))
+    }
+}
+
+#[test]
+fn a_failing_log_answers_500_internal() {
+    let dir = TempDir::new().unwrap();
+    let running = serve_with_token(dir.path(), Arc::new(Failing), TOKEN);
+    assert_eq!(
+        refusal(&running, "GET /v1/herds", &bearer(TOKEN)),
+        (500, "internal".into())
+    );
+}
+
+#[test]
+fn the_identity_is_written_whole_under_its_own_names() {
+    let dir = TempDir::new().unwrap();
+    Identity::load_or_create(dir.path()).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["cert.pem", "identity.lock", "key.pem"]);
+}
+
+#[test]
+fn first_starts_at_once_make_one_matching_pair() {
+    let dir = TempDir::new().unwrap();
+    let starts = 4;
+    let barrier = std::sync::Barrier::new(starts);
+    let fingerprints: Vec<[u8; 32]> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..starts)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let identity = Identity::load_or_create(dir.path()).unwrap();
+                    identity.server_config().unwrap();
+                    identity.fingerprint
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let kept = Identity::load_or_create(dir.path()).unwrap().fingerprint;
+    assert!(fingerprints.iter().all(|f| *f == kept));
+}
+
+#[test]
+fn a_lone_key_beside_a_certificate_temp_is_called_a_failed_first_start() {
+    let dir = TempDir::new().unwrap();
+    Identity::load_or_create(dir.path()).unwrap();
+    std::fs::rename(dir.path().join("cert.pem"), dir.path().join("cert.pem.tmp")).unwrap();
+    let refused = Identity::load_or_create(dir.path())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("failed first start"), "{refused}");
+}
+
+#[test]
+fn a_lone_certificate_or_key_refuses_start_and_is_left_as_it_was() {
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        let dir = TempDir::new().unwrap();
+        Identity::load_or_create(dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join(lost)).unwrap();
+        let before = std::fs::read(dir.path().join(kept)).unwrap();
+        let refused = Identity::load_or_create(dir.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            refused.contains(kept) && refused.contains(lost),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), before);
+        assert!(!dir.path().join(lost).exists());
+    }
+}
+
 #[test]
 fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent() {
     let dir = TempDir::new().unwrap();
@@ -439,7 +1161,7 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
         let _ = stream.read_to_end(&mut plaintext);
         plaintext
     });
-    let refused = RemoteLog::new(addr, paired.fingerprint, TOKEN)
+    let refused = RemoteLog::new(addr.into(), Certificate::Pinned(paired.fingerprint), TOKEN)
         .unwrap()
         .herds();
     assert!(
@@ -449,11 +1171,47 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
     assert_eq!(heard.join().unwrap(), Vec::<u8>::new());
 }
 
+/// A ledger of one unretired member per herd in `herds`, stamped `host`.
+fn live_in(herds: &[&str], host: Option<&str>) -> BTreeMap<String, AgentRecord> {
+    let member = |herd: &&str| {
+        let record = json!({
+            "name": format!("{herd}-1"), "pane_id": "p", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T00:00:00Z", "retired": false, "herd": herd, "host": host,
+        });
+        (format!("{herd}-1"), serde_json::from_value(record).unwrap())
+    };
+    herds.iter().map(member).collect()
+}
+
 fn joining(
     running: &Running,
     config_dir: &Path,
-    live: &[String],
+    live: &[&str],
     typed: &str,
+) -> (anyhow::Result<()>, String) {
+    joining_as(running, config_dir, &live_in(live, None), typed, false)
+}
+
+/// Joins `running` with `--pin` set to its own fingerprint, as `pair` prints it.
+fn joining_as(
+    running: &Running,
+    config_dir: &Path,
+    members: &BTreeMap<String, AgentRecord>,
+    typed: &str,
+    host: bool,
+) -> (anyhow::Result<()>, String) {
+    let pin = super::hex(&running.fingerprint());
+    joining_pinned(running, config_dir, members, typed, host, Some(&pin))
+}
+
+fn joining_pinned(
+    running: &Running,
+    config_dir: &Path,
+    members: &BTreeMap<String, AgentRecord>,
+    typed: &str,
+    host: bool,
+    pin: Option<&str>,
 ) -> (anyhow::Result<()>, String) {
     let url = format!("https://{}", running.addrs()[0]);
     let mut out = Vec::new();
@@ -462,7 +1220,9 @@ fn joining(
             url: &url,
             device: "laptop-2",
             config_dir,
-            live_herds: live,
+            members,
+            host,
+            pin,
         },
         &mut typed.as_bytes(),
         &mut out,
@@ -471,7 +1231,101 @@ fn joining(
 }
 
 #[test]
-fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
+fn join_without_a_pin_refuses_a_self_signed_certificate_before_asking_for_the_code() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let presented = super::hex(&running.fingerprint());
+    for host in [false, true] {
+        let laptop = TempDir::new().unwrap();
+        let (joined, said) =
+            joining_pinned(&running, laptop.path(), &BTreeMap::new(), "", host, None);
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert!(
+            refusal.contains("doesn't chain to a root this machine trusts"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("loopherd authority pair"), "{refusal}");
+        assert!(refusal.contains("--pin"), "{refusal}");
+        assert!(!refusal.contains(&presented), "{refusal}");
+        assert!(!said.contains(&presented), "{said}");
+        assert!(!said.contains("pairing code"), "{said}");
+        assert!(!laptop.path().join("authority/client.json").exists());
+    }
+}
+
+#[test]
+fn join_takes_a_pin_of_64_hex_digits_in_either_case_and_refuses_any_other() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pin = super::hex(&running.fingerprint());
+    for bad in [
+        &pin[..62],
+        &format!("{pin}00"),
+        &format!("+{}", &pin[1..]),
+        "",
+        &format!("{}zz", &pin[..62]),
+    ] {
+        let laptop = TempDir::new().unwrap();
+        let (joined, said) = joining_pinned(
+            &running,
+            laptop.path(),
+            &BTreeMap::new(),
+            "",
+            false,
+            Some(bad),
+        );
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert!(refusal.contains("64 hex"), "{bad:?}: {refusal}");
+        assert!(!said.contains("pairing code"), "{said}");
+    }
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let laptop = TempDir::new().unwrap();
+    let upper = pin.to_uppercase();
+    let (joined, said) = joining_pinned(
+        &running,
+        laptop.path(),
+        &BTreeMap::new(),
+        &format!("{code}\n"),
+        false,
+        Some(&upper),
+    );
+    joined.unwrap();
+    let client_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(laptop.path().join("authority/client.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(client_json["pin"], pin, "{said}");
+}
+
+#[test]
+fn join_refuses_a_certificate_other_than_the_pin_without_sending_the_code() {
+    let dir = TempDir::new().unwrap();
+    let laptop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let presented = super::hex(&running.fingerprint());
+    let other = "ab".repeat(32);
+    let (joined, said) = joining_pinned(
+        &running,
+        laptop.path(),
+        &BTreeMap::new(),
+        "",
+        false,
+        Some(&other),
+    );
+    let refusal = format!("{:#}", joined.unwrap_err());
+    assert!(refusal.contains("isn't the one --pin names"), "{refusal}");
+    assert!(refusal.contains("the code wasn't sent"), "{refusal}");
+    assert!(!refusal.contains(&presented), "{refusal}");
+    assert!(!said.contains(&presented), "{said}");
+    assert!(!said.contains("pairing code"), "{said}");
+    assert!(!laptop.path().join("authority/client.json").exists());
+}
+
+#[test]
+fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -482,7 +1336,7 @@ fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
     let (joined, said) = joining(&running, laptop.path(), &[], &format!("{code}\n"));
     joined.unwrap();
     let pin = super::hex(&running.fingerprint());
-    assert!(said.contains(&pin), "{said}");
+    assert!(said.contains("matches --pin"), "{said}");
     let file = laptop.path().join("authority/client.json");
     assert_eq!(platform::mode_of(&file).unwrap() & 0o777, 0o600);
     let client_json: Value =
@@ -495,6 +1349,10 @@ fn join_shows_and_pins_the_certificate_and_keeps_the_token_owner_only() {
     assert_eq!(client_json["url"], url);
     let config = laptop.path().join("config.toml");
     assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
+    assert_eq!(
+        crate::config::read(&config).unwrap().host.as_deref(),
+        Some("laptop-2")
+    );
 }
 
 #[test]
@@ -502,13 +1360,89 @@ fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let live = ["alpha".to_string(), "beta".to_string()];
-    let (joined, said) = joining(&running, laptop.path(), &live, "");
+    let (joined, said) = joining(&running, laptop.path(), &["alpha", "beta"], "");
     let refusal = format!("{:#}", joined.unwrap_err());
     assert!(refusal.contains("alpha, beta"), "{refusal}");
     assert_eq!(said, "");
     assert!(!laptop.path().join("authority").exists());
     assert!(!laptop.path().join("config.toml").exists());
+}
+
+#[test]
+fn a_rejoin_under_another_device_refuses_naming_the_members_that_carry_the_old_one() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let carried = live_in(&["alpha", "beta"], Some("laptop"));
+    let labelled = |laptop: &Path| {
+        std::fs::write(laptop.join("config.toml"), "host = \"laptop\"\n").unwrap();
+    };
+    let paired = |laptop: &Path| {
+        std::fs::create_dir_all(laptop.join("authority")).unwrap();
+        let client = r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#;
+        std::fs::write(laptop.join("authority/client.json"), client).unwrap();
+    };
+    type Setup<'a> = &'a dyn Fn(&Path);
+    let cases: [(Setup, bool); 2] = [(&labelled, false), (&paired, true)];
+    for (setup, host) in cases {
+        let laptop = TempDir::new().unwrap();
+        setup(laptop.path());
+        let before = std::fs::read_dir(laptop.path()).unwrap().count();
+
+        let (joined, said) = joining_as(&running, laptop.path(), &carried, "", host);
+
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert_eq!(
+            refusal,
+            "joining as laptop-2 would leave this machine's unretired members on laptop \
+             looking hosted elsewhere: alpha-1, beta-1; retire them, or join with --device laptop",
+            "host {host}"
+        );
+        assert_eq!(said, "");
+        assert_eq!(std::fs::read_dir(laptop.path()).unwrap().count(), before);
+    }
+}
+
+#[test]
+fn rejoining_as_the_herds_host_leaves_its_laptops_members_alone() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    std::fs::write(desktop.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let laptops = live_in(&["alpha"], Some("laptop"));
+
+    let (joined, _) = joining_as(
+        &running,
+        desktop.path(),
+        &laptops,
+        &format!("{code}\n"),
+        true,
+    );
+
+    joined.unwrap();
+}
+
+#[test]
+fn joining_as_the_host_of_live_herds_pairs_and_names_the_authority_as_the_one_it_hosts_on() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let live = live_in(&["alpha"], None);
+    let (joined, said) = joining_as(&running, desktop.path(), &live, &format!("{code}\n"), true);
+    joined.unwrap();
+    assert!(said.contains("loopherd host"), "{said}");
+    let config = desktop.path().join("config.toml");
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(crate::config::hosted_authority(&config).unwrap(), Some(url));
+    assert_eq!(crate::config::joined_authority(&config).unwrap(), None);
+    assert_eq!(super::joined(desktop.path()).unwrap().device, "laptop-2");
 }
 
 #[test]
@@ -553,7 +1487,7 @@ fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
         .issue(SystemTime::now(), None)
         .unwrap()
         .code;
-    let pairing = Pairing::connect(running.addrs()[0]).unwrap();
+    let pairing = Pairing::connect(running.addrs()[0].into(), Some(running.fingerprint())).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let token = pairing.pair(&code, "phone").unwrap();
     assert!(client(&running, &token).herds().is_ok());
@@ -645,7 +1579,7 @@ fn serving_moves_devices_without_a_person_to_one_owner_person_once() {
         &[("laptop", TOKEN), ("phone", "tok-phone-0123456789")],
     );
     drop(start_on(dir.path()));
-    let first = devices_json(dir.path());
+    let first = paired_elsewhere(devices_json(dir.path()));
     let people = first["people"].as_array().unwrap();
     assert_eq!(people.len(), 1, "{first}");
     assert_eq!(people[0]["name"], super::trust::default_person_name());
@@ -660,7 +1594,15 @@ fn serving_moves_devices_without_a_person_to_one_owner_person_once() {
     assert_eq!(carried, [owner, owner]);
 
     drop(start_on(dir.path()));
-    assert_eq!(devices_json(dir.path()), first);
+    assert_eq!(paired_elsewhere(devices_json(dir.path())), first);
+}
+
+/// `devices` without the serving machine's own device, which each start pairs anew.
+fn paired_elsewhere(mut devices: Value) -> Value {
+    if let Some(list) = devices["devices"].as_array_mut() {
+        list.retain(|d| d["local"] != true);
+    }
+    devices
 }
 
 fn start_on(dir: &Path) -> Running {
@@ -728,7 +1670,8 @@ fn people_lists_each_person_with_their_paired_devices() {
     assert_eq!(alice.devices, ["phone"]);
     let owner = person(&people, &super::trust::default_person_name());
     assert_eq!(owner.person.role, Role::Owner);
-    assert_eq!(owner.devices, ["laptop"]);
+    let own = super::host_label(Some(dir.path())).unwrap();
+    assert_eq!(owner.devices, ["laptop".to_string(), own]);
 }
 
 #[test]
@@ -858,7 +1801,8 @@ fn request(verb: &str) -> Value {
 }
 
 #[test]
-fn a_request_whose_verb_the_persons_role_does_not_allow_is_refused_and_appends_nothing() {
+fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_appending_nothing()
+{
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
     let operator = client(
@@ -866,19 +1810,35 @@ fn a_request_whose_verb_the_persons_role_does_not_allow_is_refused_and_appends_n
         &paired(&running, dir.path(), Some("alice"), "phone"),
     );
     let owner = client(&running, TOKEN);
-    for verb in ["tell", "feed", "pause", "resume", "mark_read"] {
+    let host_verbs = [
+        "member_set",
+        "member_removed",
+        "mailbox_append",
+        "mark_set",
+        "mark_removed",
+        "handoff_written",
+        "handoff_set_aside",
+        "pane_state",
+    ];
+    for verb in ["tell", "feed", "pause", "resume", "mark_read", "reserve"]
+        .into_iter()
+        .chain(host_verbs)
+    {
         let write_id = format!("op-{verb}");
         assert!(
             operator.append("alpha", &write_id, request(verb)).is_ok(),
             "{verb}"
         );
     }
-    let refused = operator.append("alpha", "op-stub", request("stub_shape"));
-    assert!(
-        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
-        "{refused:?}"
-    );
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 5);
+    for verb in ["stub_shape", "add", "retire"] {
+        let write_id = format!("op-{verb}");
+        let refused = operator.append("alpha", &write_id, request(verb));
+        assert!(
+            matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+            "{verb}: {refused:?}"
+        );
+    }
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 14);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -954,6 +1914,7 @@ fn followed_through(follower: &mut Follower, head: u64) -> Vec<u64> {
             Followed::Event(event) => seqs.push(event.seq),
             Followed::CaughtUp(cursor) if cursor >= head => return seqs,
             Followed::CaughtUp(_) => {}
+            other => panic!("{other:?}"),
         }
     }
 }
@@ -1008,5 +1969,2099 @@ fn a_follower_hands_back_a_cursor_the_log_refuses_without_retrying() {
     assert_eq!(
         refused.unwrap_err(),
         LogError::CursorAhead { cursor: 7, head: 1 }
+    );
+}
+
+#[test]
+fn a_follower_from_below_the_compaction_restarts_from_a_snapshot_and_follows_on() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    for n in 1..=4 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    log.compact("alpha", 3).unwrap();
+    let mut follower = client(&running, TOKEN).follow("alpha", 1);
+
+    let restarted = follower.next().unwrap();
+    log.append("alpha", "w-5", json!(5)).unwrap();
+
+    let snapshot = Snapshot {
+        cursor: 4,
+        state: json!([1, 2, 3, 4]),
+    };
+    assert_eq!(restarted, Followed::Restarted(snapshot));
+    assert_eq!(followed_through(&mut follower, 5), [5]);
+}
+
+/// A log whose appends and compactions in [`SteppedLog::at_once`] reach the
+/// serving socket's poll together, so a test decides what the poll can see.
+struct SteppedLog {
+    inner: InProcessLog,
+    step: std::sync::Mutex<()>,
+}
+
+impl SteppedLog {
+    fn at_once(&self, step: impl FnOnce(&InProcessLog)) {
+        let _held = self.step.lock().unwrap();
+        step(&self.inner);
+    }
+}
+
+impl HerdLog for SteppedLog {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        let _held = self.step.lock().unwrap();
+        self.inner.compact(herd, through)
+    }
+}
+
+/// A raw socket following `alpha` from 0, read through its `caught_up`.
+fn caught_up_socket(running: &Running) -> super::client::Socket {
+    let mut socket = client(running, TOKEN).socket("alpha").unwrap();
+    let follow = json!({"type": "follow", "cursor": 0}).to_string();
+    socket.send(tungstenite::Message::text(follow)).unwrap();
+    while !socket.read().unwrap().to_string().contains("caught_up") {}
+    let tcp = &socket.get_ref().sock;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket
+}
+
+fn stepped_log(dir: &Path) -> (Arc<SteppedLog>, Running) {
+    let log = Arc::new(SteppedLog {
+        inner: InProcessLog::new(bodies),
+        step: std::sync::Mutex::new(()),
+    });
+    let running = serve_with_token(dir, log.clone(), TOKEN);
+    (log, running)
+}
+
+#[test]
+fn an_open_follow_overtaken_by_compaction_is_closed_with_cursor_compacted() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    log.append("alpha", "w-2", json!(2)).unwrap();
+    let mut socket = caught_up_socket(&running);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-3", json!(3)).unwrap();
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+
+    let mut frame: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    frame.as_object_mut().unwrap().remove("message");
+    assert_eq!(
+        frame,
+        json!({"type": "error", "code": "cursor_compacted", "cursor": 2, "compacted": 3})
+    );
+    let tungstenite::Message::Close(close) = socket.read().unwrap() else {
+        panic!("the socket stayed open");
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4410));
+}
+
+#[test]
+fn a_follower_overtaken_by_compaction_restarts_from_a_snapshot_and_follows_on() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    log.append("alpha", "w-2", json!(2)).unwrap();
+    let mut follower = client(&running, TOKEN).follow("alpha", 0);
+    assert_eq!(followed_through(&mut follower, 2), [1, 2]);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-3", json!(3)).unwrap();
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+    let restarted = follower.next().unwrap();
+    log.append("alpha", "w-5", json!(5)).unwrap();
+
+    let snapshot = Snapshot {
+        cursor: 4,
+        state: json!([1, 2, 3, 4]),
+    };
+    assert_eq!(restarted, Followed::Restarted(snapshot));
+    assert_eq!(followed_through(&mut follower, 5), [5]);
+}
+
+#[test]
+fn an_open_follow_at_the_compacted_seq_keeps_following() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = stepped_log(dir.path());
+    for n in 1..=3 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    let mut socket = caught_up_socket(&running);
+
+    log.at_once(|log| {
+        log.append("alpha", "w-4", json!(4)).unwrap();
+        log.compact("alpha", 3).unwrap();
+    });
+
+    let frame: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(
+        frame,
+        json!({"type": "event", "seq": 4, "write_id": "w-4", "body": 4})
+    );
+}
+
+#[test]
+fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in_the_body() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let phone = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "phone"),
+    );
+    let mut forged = request("tell");
+    forged["actor"] = json!({"person": "p-owner", "device": "laptop"});
+    phone.append("alpha", "phone-1", forged).unwrap();
+    phone
+        .append("alpha", "phone-2", json!({"kind": "note", "actor": "kept"}))
+        .unwrap();
+
+    let alice = person(&trust(dir.path()).people().unwrap(), "alice")
+        .person
+        .id
+        .clone();
+    let bodies: Vec<Value> = log
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.body)
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({"kind": "request", "verb": "tell", "actor": {"person": alice, "device": "phone", "role": "operator"}}),
+            json!({"kind": "note", "actor": "kept"}),
+        ]
+    );
+}
+
+#[test]
+fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_operator() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "phone"),
+    );
+    let owner = client(&running, TOKEN);
+    let answer = json!({
+        "kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": "told",
+        "actor": {"person": "p-forged", "device": "desktop"},
+    });
+
+    let refused = operator.append("alpha", "phone-done-1", answer.clone());
+    assert!(
+        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{refused:?}"
+    );
+    owner.append("alpha", "laptop-done-1", answer).unwrap();
+
+    let events = log.read_after("alpha", 0).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let owner_id = trust(dir.path())
+        .people()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.person.role == Role::Owner)
+        .unwrap()
+        .person
+        .id;
+    assert_eq!(
+        events[0].body["actor"],
+        json!({"person": owner_id, "device": "laptop", "role": "owner"})
+    );
+}
+
+/// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
+/// carries, through the client, on herd names of its own, against one
+/// authority that all of them share. The race already runs through the client
+/// above; a second copy's 8000 connections would exhaust Windows' ephemeral ports.
+mod on_one_shared_authority {
+    use std::sync::{Arc, OnceLock};
+
+    use tempfile::TempDir;
+
+    use super::{RemoteLog, Running, TOKEN, client, serve_with_token};
+    use crate::herd_log::conformance::fresh_herds;
+    use crate::herd_log::{HerdLog, InProcessLog, bodies, herd_log_conformance};
+
+    fn shared() -> RemoteLog {
+        static SERVED: OnceLock<(Running, TempDir)> = OnceLock::new();
+        let (running, _) = SERVED.get_or_init(|| {
+            let dir = TempDir::new().unwrap();
+            let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+            (serve_with_token(dir.path(), log, TOKEN), dir)
+        });
+        client(running, TOKEN)
+    }
+
+    herd_log_conformance!(wire without racing: |_fold| fresh_herds(Box::new(shared())), if true);
+}
+
+fn over_quota(write_id: &str) -> LogError {
+    LogError::QuotaExceeded {
+        write_id: write_id.into(),
+        message: "20 herds per account".into(),
+    }
+}
+
+fn too_fast(write_id: &str, retry_after_ms: u64) -> LogError {
+    LogError::RateLimited {
+        write_id: write_id.into(),
+        retry_after_ms,
+    }
+}
+
+fn frame_after(socket: &mut super::client::Socket, sent: Value) -> Value {
+    socket
+        .send(tungstenite::Message::text(sent.to_string()))
+        .unwrap();
+    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+#[test]
+fn quota_exceeded_and_rate_limited_are_frames_naming_the_write_and_the_socket_stays_open() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(crate::test_fakes::RefusingLog::new([
+        over_quota("w1"),
+        too_fast("w1", 250),
+    ]));
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let write = json!({"type": "write", "write_id": "w1", "body": 1});
+
+    let frames = [
+        frame_after(&mut socket, write.clone()),
+        frame_after(&mut socket, write.clone()),
+        frame_after(&mut socket, write),
+    ];
+
+    assert_eq!(
+        frames,
+        [
+            json!({"type": "error", "code": "quota_exceeded", "write_id": "w1", "message": "20 herds per account"}),
+            json!({"type": "error", "code": "rate_limited", "write_id": "w1", "retry_after_ms": 250,
+                   "message": "the authority refused write \"w1\" with rate_limited; retry after 250 ms"}),
+            json!({"type": "ack", "write_id": "w1", "seq": 1, "duplicate": false}),
+        ]
+    );
+}
+
+#[test]
+fn the_client_reads_quota_exceeded_and_rate_limited_as_refusals_of_its_write() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(crate::test_fakes::RefusingLog::new([
+        over_quota("w1"),
+        too_fast("w2", 250),
+    ]));
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let remote = client(&running, TOKEN);
+
+    let refusals = [
+        remote.append("alpha", "w1", json!(1)),
+        remote.append("alpha", "w2", json!(2)),
+    ];
+
+    assert_eq!(refusals, [Err(over_quota("w1")), Err(too_fast("w2", 250))]);
+}
+
+/// A fake authority that answers its one connection's upgrade with `status` and the error `body`.
+fn refusing_upgrades(dir: &Path, status: &'static str, body: Value) -> RemoteLog {
+    let identity = super::Identity::load_or_create(dir).unwrap();
+    let config = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).unwrap() == 1 {
+            head.push(byte[0]);
+        }
+        let body = body.to_string();
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut tls, reply.as_bytes()).unwrap();
+        tls.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls);
+    });
+    RemoteLog::new(
+        addr.into(),
+        Certificate::Pinned(identity.fingerprint),
+        TOKEN,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_upgrade_refused_with_403_quota_exceeded_or_429_rate_limited_refuses_the_write_it_was_for() {
+    let quota_dir = TempDir::new().unwrap();
+    let rate_dir = TempDir::new().unwrap();
+    let over_quota_authority = refusing_upgrades(
+        quota_dir.path(),
+        "403 Forbidden",
+        json!({"code": "quota_exceeded", "message": "20 herds per account"}),
+    );
+    let too_fast_authority = refusing_upgrades(
+        rate_dir.path(),
+        "429 Too Many Requests",
+        json!({"code": "rate_limited", "message": "slow down", "retry_after_ms": 250}),
+    );
+
+    let refusals = [
+        over_quota_authority.append("alpha", "w1", json!(1)),
+        too_fast_authority.append("alpha", "w2", json!(2)),
+    ];
+
+    assert_eq!(refusals, [Err(over_quota("w1")), Err(too_fast("w2", 250))]);
+}
+
+#[test]
+fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_its_tell() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::host_loop::HostLoop;
+    use crate::host_loop::requests::{Desk, Done, People, Request, Writer};
+    use crate::process::Procs;
+
+    let desk_dir = TempDir::new().unwrap();
+    let mut stores = EmbeddedAuthority::at(desk_dir.path());
+    for herd in ["alpha", "beta"] {
+        stores
+            .herds()
+            .create(herd, "repo = \"/src/app\"\n", &[])
+            .unwrap();
+    }
+    let member = serde_json::from_value(json!({
+        "name": "lh-1", "pane_id": "w9:p9", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-17T00:00:00Z", "herd": "alpha",
+    }))
+    .unwrap();
+    stores.ledger_mut().record(member).unwrap();
+    let herdr = crate::herdr::fake::FakeHerdr::new(&[("w9", "desk")]).with_agent("lh-1");
+    herdr.set_screen("w9:p9", crate::subagent_view::screens::MAIN_VIEW);
+    let paths = crate::herd::Paths::under(desk_dir.path());
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+
+    let remote_dir = TempDir::new().unwrap();
+    write_devices(
+        remote_dir.path(),
+        &[("desktop", "tok-desktop"), ("laptop", "tok-laptop")],
+    );
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: remote_dir.path().join("authority"),
+        log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = client(&running, "tok-desktop");
+    let laptop = client(&running, "tok-laptop");
+    let host = HostLoop {
+        log: &desktop,
+        label: Writer::Device("desktop".into()),
+        desk: Desk {
+            authority: stores,
+            paths: &paths,
+            herdr: &herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Remote,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: Some(desk_dir.path().join("authority/host")),
+        request_poll: Duration::from_millis(10),
+    };
+
+    let laptop_state = TempDir::new().unwrap();
+    let mut joined = crate::joined::JoinedAuthority::new(
+        Arc::new(laptop.clone()),
+        laptop_state.path(),
+        &[7; 32],
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let (herds, members, done) = std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || host.run(stopping));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while joined.herds().names().unwrap_or_default().len() < 2 && Instant::now() < deadline {
+            let _ = joined.sync();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let herds = joined.herds().names().unwrap();
+        let members = joined.ledger().entries().unwrap();
+        let follow =
+            |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+        let tell = Request::Tell {
+            member: "lh-1".into(),
+            text: "rebase".into(),
+        };
+        let done = joined.send(
+            &follow,
+            "alpha",
+            "laptop-1",
+            &tell,
+            None,
+            Duration::from_secs(20),
+        );
+        stop.store(true, Ordering::SeqCst);
+        (herds, members, done)
+    });
+
+    assert_eq!(herds, ["alpha", "beta"]);
+    assert!(members.contains_key("lh-1"));
+    assert_eq!(
+        done.unwrap(),
+        Done {
+            code: 0,
+            message: "told lh-1; it's working".into(),
+            unreached: false,
+        }
+    );
+    assert_eq!(
+        herdr.prompts(),
+        [("lh-1".to_string(), "rebase".to_string())]
+    );
+}
+
+#[test]
+fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::host_loop::outbox::Outbox;
+    use crate::host_loop::requests::{Desk, People, Writer};
+    use crate::host_loop::{HostLoop, MembersHost};
+    use crate::joined::{Dirs, JoinedAuthority, Members};
+    use crate::process::Procs;
+    use crate::report::Kind;
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds().create("alpha", JOINED_HERD, &[]).unwrap();
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk.clone(),
+            paths: &desk_paths,
+            herdr: &desk_herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+
+    let laptop_dir = TempDir::new().unwrap();
+    let (state, config) = (
+        laptop_dir.path().join("state"),
+        laptop_dir.path().join("config"),
+    );
+    let repo = laptop_dir.path().join("app");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n[repos]\nalpha = {repo:?}\n");
+    std::fs::write(config.join("config.toml"), joined).unwrap();
+    let key = running.fingerprint();
+    let laptop_log: Arc<dyn HerdLog> = Arc::new(client(&running, "tok-laptop"));
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: laptop_dir.path(),
+    };
+    let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
+    let outbox = Outbox::in_state(&state);
+    let add = crate::herd::AddRequest {
+        herd: "alpha".into(),
+        template: "pr".into(),
+        params: vec!["7".into()],
+        claude_args: vec![],
+        ready_timeout: Duration::from_secs(60),
+        return_pane: None,
+        focus: false,
+        sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+        requester: None,
+    };
+
+    let link = Arc::new(Cuttable::new(laptop_log.clone()));
+    let hosting_log = client(&running, "tok-laptop");
+    let hosting: Arc<crate::joined::Follows> = Arc::new(move |herd: &str, cursor: u64| {
+        Box::new(hosting_log.follow_as_host(herd, cursor)) as Box<dyn Follow>
+    });
+    let desk_paths = crate::herd::Paths::under(laptop_dir.path());
+    let laptop = || MembersHost {
+        log: link.clone(),
+        hosting: hosting.clone(),
+        key,
+        url: &url,
+        dirs,
+        desk: crate::test_fakes::desk(
+            EmbeddedAuthority::new(&state, Some(&config)),
+            &desk_paths,
+            &laptop_herdr,
+            People::Remote,
+        ),
+        places: None,
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        poll: Duration::from_millis(10),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let laptop_stop = AtomicBool::new(false);
+    let mut on_laptop = vec![];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || desktop.run(stopping));
+        let _stop_on_panic = StopOnDrop(&stop);
+        let mut fold = JoinedAuthority::new(laptop_log.clone(), &state, &key);
+        while !fold.states().contains_key("alpha") && Instant::now() < deadline {
+            let _ = fold.sync();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let hosting_laptop = scope.spawn(|| laptop().run(&laptop_stop));
+        let _stop_laptop_on_panic = StopOnDrop(&laptop_stop);
+
+        let mut adding = crate::joined::hosting(dirs, &key, &url, Members::Every).unwrap();
+        let laptop_paths = crate::herd::Paths {
+            home: laptop_dir.path().to_path_buf(),
+            ..crate::herd::Paths::of(&adding).unwrap()
+        };
+        let mailboxes = adding.mailboxes().shared();
+        let locks = laptop_paths.locks();
+        let added = crate::herd::add(
+            &laptop_herdr,
+            adding.ledger_mut(),
+            &locks,
+            &*mailboxes,
+            &laptop_paths,
+            &add,
+            Some("w1"),
+        )
+        .unwrap();
+        assert_eq!(added.name, "pr-7");
+        outbox.queue(&adding, dirs.home, None).unwrap();
+        let on_desk = || desk.ledger().entries().unwrap().contains_key("pr-7");
+        while !on_desk() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        link.cut(true);
+        let reporting = crate::joined::hosting(dirs, &key, &url, Members::Own).unwrap();
+        let reporter = crate::report::Reporter {
+            own_pane: None,
+            own_lineage: &[],
+            own_socket: None,
+            as_name: Some("pr-7"),
+        };
+        let ledger = reporting.ledger();
+        crate::report::report(
+            ledger,
+            reporting.mailboxes(),
+            &reporter,
+            Kind::Done,
+            "merged",
+            SystemTime::now(),
+        )
+        .unwrap();
+        outbox.queue(&reporting, dirs.home, None).unwrap();
+        // Passes of the laptop's host, each failing to send.
+        std::thread::sleep(Duration::from_millis(300));
+        let (while_cut, _) = desk.mailboxes().history("pr-7").unwrap();
+        assert!(
+            while_cut.iter().all(|e| e.report().is_none()),
+            "{while_cut:?}"
+        );
+
+        link.cut(false);
+        let reached = || {
+            let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+            let reported = history.iter().any(|e| e.report().is_some());
+            let answers = answers(&*served);
+            let fold = served
+                .snapshot("alpha")
+                .map(|s| s.state)
+                .unwrap_or_default();
+            let published = fold["mailboxes"]["pr-7"]
+                .as_array()
+                .is_some_and(|m| m.len() == history.len());
+            reported && published && !answers.is_empty() && answers.iter().all(Option::is_some)
+        };
+        while !reached() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        laptop_stop.store(true, Ordering::SeqCst);
+        hosting_laptop.join().unwrap().unwrap();
+        on_laptop = reporting.mailboxes().history("pr-7").unwrap().0;
+        let head = written(&*served, "alpha");
+        std::fs::remove_file(state.join("authority/outbox/alpha.sent")).unwrap();
+        assert_eq!(
+            outbox.send(&*laptop_log, SystemTime::now()),
+            Vec::<String>::new()
+        );
+        assert_eq!(written(&*served, "alpha"), head);
+        // Past a mirror pass, so the desktop runs and publishes anything sent twice.
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::SeqCst);
+    });
+
+    let ledger = desk.ledger().entries().unwrap();
+    assert_eq!(ledger["pr-7"].host.as_deref(), Some("laptop"));
+    let (history, _) = desk.mailboxes().history("pr-7").unwrap();
+    assert_eq!(history, on_laptop);
+    let reports: Vec<_> = history.iter().filter_map(|e| e.report()).collect();
+    assert_eq!(reports, [(Kind::Done, "merged")]);
+    let events = served.read_after("alpha", 0).unwrap();
+    let published = |kind: &str| {
+        let of_worker = events.iter().filter(|e| e.body["member"] == "pr-7");
+        of_worker
+            .filter(|e| e.body["kind"] == kind)
+            .map(|e| e.write_id.starts_with("authority:"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(published("ledger.member_set"), [true]);
+    assert_eq!(published("mailbox.appended"), vec![true; history.len()]);
+    let reports_sent = events.iter().filter(|e| {
+        let body = &e.body;
+        body["verb"] == "mailbox_append" && body["entry"].to_string().contains("merged")
+    });
+    assert_eq!(reports_sent.count(), 1);
+    let answers = answers(&*served);
+    assert!(
+        !answers.is_empty() && answers.iter().all(|code| *code == Some(0)),
+        "{answers:?}"
+    );
+}
+
+/// A link to an authority that can be cut: while cut, every call fails as unreachable.
+struct Cuttable {
+    log: Arc<dyn HerdLog>,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl Cuttable {
+    fn new(log: Arc<dyn HerdLog>) -> Self {
+        Cuttable {
+            log,
+            cut: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.store(cut, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn up(&self) -> Result<&dyn HerdLog, LogError> {
+        match self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(LogError::Transport("the connection was cut".into())),
+            false => Ok(&*self.log),
+        }
+    }
+}
+
+impl HerdLog for Cuttable {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.up()?.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.up()?.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.up()?.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.up()?.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.up()?.compact(herd, through)
+    }
+}
+
+/// Sets its flag when dropped, so a panic in a scope stops the loops it would wait for.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+const JOINED_HERD: &str = r#"
+repo = "/src/app"
+
+[template.pr]
+params = ["number"]
+name = "pr-{number}"
+prompt = "You're {name} in {herd}. Review PR {number}."
+"#;
+
+/// alpha's requests, each with the code of its `request.done`, if answered.
+fn answers(log: &dyn HerdLog) -> Vec<Option<i64>> {
+    let events = log.read_after("alpha", 0).unwrap_or_default();
+    let code = |seq: u64| {
+        let done = events
+            .iter()
+            .find(|e| e.body["kind"] == "request.done" && e.body["request"].as_u64() == Some(seq));
+        done.and_then(|e| e.body["code"].as_i64())
+    };
+    let requests = events.iter().filter(|e| e.body["kind"] == "request");
+    requests.map(|e| code(e.seq)).collect()
+}
+
+#[test]
+fn a_request_addressed_to_a_host_is_taken_only_while_that_host_follows_the_herd_as_its_host() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let (log, running) = served_log(dir.path());
+    write_devices(dir.path(), &[("laptop", TOKEN), ("phone", "tok-phone")]);
+    let (phone, laptop) = (client(&running, "tok-phone"), client(&running, TOKEN));
+    phone
+        .append("alpha", "phone-0", json!({"kind": "note"}))
+        .unwrap();
+    let to = |host: &str| json!({"kind": "request", "verb": "resume", "host": host});
+    let refused = |write_id: &str| match phone.append("alpha", write_id, to("laptop")) {
+        Err(LogError::HostNotConnected(host)) => host == "laptop",
+        _ => false,
+    };
+
+    let first = refused("phone-1");
+    let mut watching = laptop.follow("alpha", 0);
+    while !matches!(watching.next(), Ok(Followed::CaughtUp(_))) {}
+    let while_watched = refused("phone-2");
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let taken = phone.append("alpha", "phone-3", to("laptop"));
+    let own = phone.append("alpha", "phone-4", to("desk"));
+    hosting.drop_connection();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tries = 0;
+    while !refused(&format!("phone-after-{tries}")) && Instant::now() < deadline {
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(first && while_watched);
+    assert!(taken.is_ok() && own.is_ok(), "{taken:?} {own:?}");
+    assert!(
+        Instant::now() < deadline,
+        "still taken after the host's socket dropped"
+    );
+    let hosts: Vec<Value> = log
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.body.get("host").cloned())
+        .collect();
+    assert_eq!(hosts.len(), 2 + tries);
+}
+
+#[test]
+fn a_client_sending_to_a_host_that_isnt_connected_is_refused_at_once_with_code_2() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    laptop
+        .append("alpha", "laptop-0", json!({"kind": "note"}))
+        .unwrap();
+    let follow = |herd: &str, cursor: u64| Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>;
+    let resume = crate::host_loop::requests::Request::Resume;
+    let wait = Duration::from_secs(600);
+
+    let started = Instant::now();
+    let done = crate::host_loop::requests::send(
+        &laptop,
+        &follow,
+        "alpha",
+        "laptop-1",
+        &resume,
+        Some("cloud"),
+        wait,
+    )
+    .unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(done.code, 2);
+    assert_eq!(done.message, "refused: host cloud is not connected");
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another_hosts_member() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::host_loop::MembersHost;
+    use crate::host_loop::requests::{People, Request, send};
+    use crate::joined::Dirs;
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(
+        desk_dir.path(),
+        &[("laptop", "tok-laptop"), ("phone", "tok-phone")],
+    );
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let definition = json!({"kind": "herd.defined", "definition": JOINED_HERD, "prompts": {}});
+    served
+        .append("alpha", "authority:adopt-1", definition)
+        .unwrap();
+    let lh_1 = json!({"kind": "ledger.member_set", "member": "lh-1", "record": hosted_member("lh-1", None)});
+    served.append("alpha", "authority:adopt-2", lh_1).unwrap();
+
+    let laptop_dir = TempDir::new().unwrap();
+    let (state, config) = (
+        laptop_dir.path().join("state"),
+        laptop_dir.path().join("config"),
+    );
+    std::fs::create_dir_all(&config).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    std::fs::write(
+        config.join("config.toml"),
+        format!("authority = {url:?}\nhost = \"laptop\"\n"),
+    )
+    .unwrap();
+    let mut own = EmbeddedAuthority::new(&state, Some(&config));
+    let pr_7 = serde_json::from_value(hosted_member("pr-7", Some("laptop"))).unwrap();
+    own.ledger_mut().record(pr_7).unwrap();
+    let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w9", "lap")]).with_agent("pr-7");
+    laptop_herdr.set_screen("w9:p9", crate::subagent_view::screens::MAIN_VIEW);
+    let laptop_log = client(&running, "tok-laptop");
+    let hosting_log = laptop_log.clone();
+    let laptop_paths = crate::herd::Paths::under(laptop_dir.path());
+    let laptop = MembersHost {
+        log: Arc::new(laptop_log),
+        hosting: Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(hosting_log.follow_as_host(herd, cursor)) as Box<dyn Follow>
+        }),
+        key: running.fingerprint(),
+        url: &url,
+        dirs: Dirs {
+            state: &state,
+            config: &config,
+            home: laptop_dir.path(),
+        },
+        desk: crate::test_fakes::desk(own, &laptop_paths, &laptop_herdr, People::Remote),
+        places: Some(state.join("places")),
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        poll: Duration::from_millis(10),
+    };
+    let phone = client(&running, "tok-phone");
+    let tell = |member: &str, write_id: &str| {
+        let follow =
+            |herd: &str, cursor: u64| Box::new(phone.follow(herd, cursor)) as Box<dyn Follow>;
+        let request = Request::Tell {
+            member: member.into(),
+            text: "rebase".into(),
+        };
+        let wait = Duration::from_secs(20);
+        send(
+            &phone,
+            &follow,
+            "alpha",
+            write_id,
+            &request,
+            Some("laptop"),
+            wait,
+        )
+        .unwrap()
+    };
+
+    let stop = AtomicBool::new(false);
+    let (told, again, elsewhere) = std::thread::scope(|scope| {
+        let telling = scope.spawn(|| {
+            let _stop_when_done = StopOnDrop(&stop);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut told = tell("pr-7", "phone-1");
+            let mut tries = 0;
+            while told.code == 2 && Instant::now() < deadline {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                told = tell("pr-7", &format!("phone-1-{tries}"));
+            }
+            let again = tell("pr-7", &format!("phone-1-{tries}"));
+            let elsewhere = tell("lh-1", "phone-2");
+            (told, again, elsewhere)
+        });
+        laptop.run(&stop).unwrap();
+        telling.join().unwrap()
+    });
+
+    assert_eq!(
+        (told.code, told.message.as_str()),
+        (0, "told pr-7; it's working")
+    );
+    assert_eq!(again, told);
+    assert_eq!(
+        laptop_herdr.prompts(),
+        [("pr-7".to_string(), "rebase".to_string())]
+    );
+    assert_eq!(elsewhere.code, 2);
+    // A desktop record names no host, so the laptop's fold gives it the authority URL's.
+    assert_eq!(
+        elsewhere.message,
+        "refused: lh-1 runs on 127.0.0.1, not laptop"
+    );
+    let events = served.read_after("alpha", 0).unwrap();
+    let answers: Vec<&str> = events
+        .iter()
+        .filter(|e| e.body["kind"] == "request.done")
+        .map(|e| e.write_id.as_str())
+        .collect();
+    assert!(
+        answers.len() == 2 && answers.iter().all(|id| id.starts_with("laptop-done-")),
+        "{answers:?}"
+    );
+}
+
+fn hosted_member(name: &str, host: Option<&str>) -> Value {
+    json!({
+        "name": name, "pane_id": "w9:p9", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": host,
+    })
+}
+
+#[test]
+fn a_retry_of_an_addressed_request_that_landed_is_a_duplicate_once_its_host_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    laptop
+        .append("alpha", "laptop-0", json!({"kind": "note"}))
+        .unwrap();
+    let resume = json!({"kind": "request", "verb": "resume", "host": "laptop"});
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let first = laptop.append("alpha", "laptop-1", resume.clone()).unwrap();
+    hosting.drop_connection();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut probes = 0;
+    let mut gone = || {
+        probes += 1;
+        let probe = laptop.append("alpha", &format!("laptop-probe-{probes}"), resume.clone());
+        matches!(probe, Err(LogError::HostNotConnected(_)))
+    };
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let retried = laptop.append("alpha", "laptop-1", resume);
+
+    assert!(matches!(first, Appended::New(_)), "{first:?}");
+    assert_eq!(retried.unwrap(), Appended::Duplicate(2));
+}
+
+#[test]
+fn an_operators_hosting_follow_does_not_connect_its_device() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "alices-laptop"),
+    );
+    let owner = client(&running, TOKEN);
+    owner
+        .append("alpha", "laptop-0", json!({"kind": "note"}))
+        .unwrap();
+    let mut hosting = operator.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+
+    let to_alice = json!({"kind": "request", "verb": "resume", "host": "alices-laptop"});
+    let refused = owner.append("alpha", "laptop-1", to_alice);
+
+    assert!(
+        matches!(&refused, Err(LogError::HostNotConnected(host)) if host == "alices-laptop"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn serve_pairs_its_own_cli_as_its_label_anew_at_each_start_revoking_a_device_so_named() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    write_devices(
+        dir.path(),
+        &[("laptop", TOKEN), ("desk", "tok-desk-paired")],
+    );
+
+    let first = start_on(dir.path());
+    let local = super::local(dir.path()).unwrap();
+    let read = local.log.herds();
+    let token = |dir: &Path| {
+        let text = std::fs::read_to_string(dir.join("authority/local.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first_token = token(dir.path());
+    drop(first);
+    let _second = start_on(dir.path());
+    let trust = trust(dir.path());
+
+    assert_eq!(local.device, "desk");
+    assert!(read.is_ok(), "{read:?}");
+    assert!(trust.authorize("tok-desk-paired").unwrap().is_none());
+    assert!(trust.authorize(&first_token).unwrap().is_none());
+    let holder = trust.authorize(&token(dir.path())).unwrap().unwrap();
+    assert_eq!((holder.device.as_str(), holder.role), ("desk", Role::Owner));
+    let own: Vec<String> = (trust.devices().unwrap().into_iter())
+        .filter(|d| d.local)
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(own, ["desk"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(dir.path().join("authority/local.json")).unwrap();
+        assert_eq!(file.permissions().mode() & 0o077, 0);
+    }
+}
+
+#[test]
+fn no_pairing_takes_the_authoritys_own_name_even_once_its_device_is_revoked() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let (_log, running) = served_log(dir.path());
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+
+    let paired = refused_with(pair(&running, &code, "desk"));
+    assert!(trust(dir.path()).revoke("desk").unwrap());
+    let revoked = refused_with(pair(&running, &code, "desk"));
+
+    assert_eq!(
+        (paired.as_str(), revoked.as_str()),
+        ("device_exists", "device_exists")
+    );
+    assert!(pair(&running, &code, "desk-2").is_ok());
+}
+
+#[test]
+fn the_authoritys_own_device_may_send_a_request_but_never_answer_one() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let (log, _running) = served_log(dir.path());
+    let local = super::local(dir.path()).unwrap();
+    let resume = json!({"kind": "request", "verb": "resume"});
+    let sent = local.log.append("alpha", "desk-1", resume).unwrap();
+    let done = json!({"kind": "request.done", "request": 1, "code": 0, "message": "resumed"});
+
+    let answered = local.log.append("alpha", "desk-2", done);
+
+    assert_eq!(sent, Appended::New(1));
+    assert!(
+        matches!(&answered, Err(LogError::Transport(m)) if m.starts_with("forbidden: desk is the authority's own name")),
+        "{answered:?}"
+    );
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+const ADDRESSED_HERD: &str = r#"
+repo = "/src/app"
+workspace = "lap"
+
+[template.pr]
+params = ["number"]
+name = "pr-{number}"
+prompt = "You're {name} in {herd}. Review PR {number}."
+"#;
+
+/// What an operation printed, both streams in order.
+#[derive(Default)]
+struct Printed(Vec<String>);
+
+impl crate::broker::Sink for Printed {
+    fn out(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+
+    fn err(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+}
+
+/// The desktop, serving herd `alpha`, and a laptop joined to it, as a test
+/// drives them while both run.
+struct Pair<'a> {
+    desk: &'a crate::authority::EmbeddedAuthority,
+    desk_herdr: &'a crate::herdr::fake::FakeHerdr,
+    laptop_herdr: &'a crate::herdr::fake::FakeHerdr,
+    served: &'a dyn HerdLog,
+    /// Runs an operation on the desktop as its CLI does, with what it printed.
+    on_desk: &'a dyn Fn(&crate::broker::Op) -> (i32, Vec<String>),
+    /// pr-7's record in the laptop's own ledger.
+    on_laptop: &'a dyn Fn() -> Option<AgentRecord>,
+    /// With `true`, cuts the laptop's follows of the herds as their host, as
+    /// a network drop would, and keeps them cut until called with `false`.
+    cut_laptop: &'a dyn Fn(bool),
+    /// `loopherd status` on the desktop, as text.
+    status_on_desk: &'a dyn Fn() -> String,
+}
+
+impl Pair<'_> {
+    /// Adds pr-7 on the laptop from the desktop, once the laptop is connected,
+    /// and waits for the laptop to publish it; returns the add's answer.
+    fn add_on_laptop(&self, deadline: Instant) -> (i32, Vec<String>) {
+        let not_connected = |(code, lines): &(i32, Vec<String>)| {
+            *code == 2 && lines.iter().any(|l| l.ends_with("is not connected"))
+        };
+        let mut added = (self.on_desk)(&add_on("laptop"));
+        while not_connected(&added) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            added = (self.on_desk)(&add_on("laptop"));
+        }
+        while self.on_desk_record().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        added
+    }
+
+    /// pr-7's record in the desktop's ledger.
+    fn on_desk_record(&self) -> Option<AgentRecord> {
+        use crate::authority::Authority;
+        self.desk.ledger().entries().unwrap().remove("pr-7")
+    }
+}
+
+fn add_on(host: &str) -> crate::broker::Op {
+    crate::broker::Op::Add {
+        herd: "alpha".into(),
+        template: "pr".into(),
+        params: vec!["7".into()],
+        claude_args: vec![],
+        dry_run: false,
+        ready_timeout_secs: 5,
+        no_focus: false,
+        host: Some(host.into()),
+    }
+}
+
+/// Runs `drive` with the desktop serving herd `alpha`, defined as
+/// `definition`, and a laptop joined to it, both running.
+fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::addressed::Addressed;
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::broker::{Caller, Ctx, Op};
+    use crate::host_loop::requests::{Desk, People, Writer};
+    use crate::host_loop::{HostLoop, MembersHost};
+    use crate::joined::{Dirs, Members};
+    use crate::process::Procs;
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds().create("alpha", definition, &[]).unwrap();
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::ProcFs.start(pid).unwrap(),
+    };
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let desktop = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk.clone(),
+            paths: &desk_paths,
+            herdr: &desk_herdr,
+            procs: &crate::process::ProcFs,
+            process,
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+    let elsewhere = Addressed::serving(desk_dir.path().to_path_buf(), "desk".into());
+    let on_desk = |op: &Op| -> (i32, Vec<String>) {
+        let (mut authority, a) = (desk.clone(), desk.clone());
+        let mut ctx = Ctx {
+            herdr: &desk_herdr,
+            ledger: authority.ledger_mut(),
+            shepherd: a.shepherd(),
+            mailboxes: a.mailboxes(),
+            handoffs: a.handoffs(),
+            paused: a.paused(),
+            locks: a.locks(),
+            gates: a.gates(),
+            paths: &desk_paths,
+            procs: &crate::process::ProcFs,
+            claude_dir: None,
+            caller: Caller {
+                pane: None,
+                socket: None,
+                lineage: vec![],
+                workspace: None,
+                process,
+                lead: None,
+                requested: None,
+                requester: None,
+            },
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: Some(&elsewhere),
+            reserve: None,
+        };
+        let mut printed = Printed::default();
+        let code = crate::broker::run(&mut ctx, None, op, &mut printed).unwrap();
+        (code, printed.0)
+    };
+    let laptop_dir = TempDir::new().unwrap();
+    let (state, config) = (
+        laptop_dir.path().join("state"),
+        laptop_dir.path().join("config"),
+    );
+    let repo = laptop_dir.path().join("app");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    let joined = format!("authority = {url:?}\nhost = \"laptop\"\n[repos]\nalpha = {repo:?}\n");
+    std::fs::write(config.join("config.toml"), joined).unwrap();
+    let key = running.fingerprint();
+    let dirs = Dirs {
+        state: &state,
+        config: &config,
+        home: laptop_dir.path(),
+    };
+    let laptop_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "lap")]);
+    let hosting_log = Arc::new(client(&running, "tok-laptop"));
+    let cut = Arc::new(AtomicBool::new(false));
+    let cutting = cut.clone();
+    let laptop_paths = crate::herd::Paths::under(laptop_dir.path());
+    let laptop = MembersHost {
+        log: Arc::new(client(&running, "tok-laptop")),
+        hosting: Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(CutFollow {
+                log: hosting_log.clone(),
+                herd: herd.into(),
+                cursor,
+                cut: cutting.clone(),
+                follow: None,
+            }) as Box<dyn Follow>
+        }),
+        key,
+        url: &url,
+        dirs,
+        desk: crate::test_fakes::desk(
+            EmbeddedAuthority::new(&state, Some(&config)),
+            &laptop_paths,
+            &laptop_herdr,
+            People::Remote,
+        ),
+        places: Some(state.join("places")),
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        poll: Duration::from_millis(10),
+    };
+    let on_laptop = || {
+        crate::joined::hosting(dirs, &key, &url, Members::Own)
+            .and_then(|a| a.ledger().entries())
+            .unwrap_or_default()
+            .remove("pr-7")
+    };
+
+    let cut_laptop = |on: bool| {
+        cut.store(on, std::sync::atomic::Ordering::SeqCst);
+        // Wakes each follow blocked on its next frame, so it sees the cut.
+        let nudge = format!(
+            "test-nudge-{}",
+            served.read_after("alpha", 0).unwrap().len()
+        );
+        served
+            .append("alpha", &nudge, json!({"kind": "nudge"}))
+            .unwrap();
+    };
+    let status_on_desk = || {
+        let pauses = crate::pause::Pauses {
+            store: desk.paused(),
+            herds: desk.herds(),
+        };
+        let ledger = desk.ledger();
+        let away = crate::away::read(Some(&elsewhere), ledger, None);
+        let out = crate::status::status(
+            &desk_herdr,
+            ledger,
+            &pauses,
+            None,
+            crate::herd_view::Options::default(),
+            crate::status::Format::Text { color: false },
+            None,
+            &desk.watch_locks(),
+            &away,
+        );
+        out.unwrap().stdout
+    };
+    let (desk_stop, laptop_stopped) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let laptop_stop = &laptop_stopped;
+    std::thread::scope(|scope| {
+        let stopping = desk_stop.clone();
+        scope.spawn(move || desktop.run(stopping));
+        let _stop_desk = StopOnDrop(&desk_stop);
+        scope.spawn(move || laptop.run(laptop_stop));
+        let _stop_laptop = StopOnDrop(laptop_stop);
+        drive(&Pair {
+            desk: &desk,
+            desk_herdr: &desk_herdr,
+            laptop_herdr: &laptop_herdr,
+            served: &*served,
+            on_desk: &on_desk,
+            on_laptop: &on_laptop,
+            cut_laptop: &cut_laptop,
+            status_on_desk: &status_on_desk,
+        });
+    });
+}
+
+/// A follow of a herd's log as its host that, while `cut` is set, drops its
+/// socket and fails each read, then follows on from where it stopped.
+struct CutFollow {
+    log: Arc<RemoteLog>,
+    herd: String,
+    cursor: u64,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    follow: Option<Follower>,
+}
+
+impl Follow for CutFollow {
+    fn next(&mut self) -> Result<Followed, LogError> {
+        if self.cut.load(std::sync::atomic::Ordering::SeqCst) {
+            self.follow = None;
+            return Err(LogError::Transport("cut".into()));
+        }
+        let (log, herd, cursor) = (&self.log, &self.herd, self.cursor);
+        let follow = self
+            .follow
+            .get_or_insert_with(|| log.follow_as_host(herd, cursor));
+        let next = follow.next();
+        match &next {
+            Ok(Followed::Event(event)) => self.cursor = event.seq,
+            Ok(Followed::CaughtUp(cursor)) => self.cursor = *cursor,
+            Ok(Followed::Restarted(snapshot)) => self.cursor = snapshot.cursor,
+            Err(_) => {}
+        }
+        next
+    }
+}
+
+#[test]
+fn the_desktop_adds_a_member_on_a_laptop_retires_it_there_and_is_refused_one_on_an_unconnected_host()
+ {
+    use crate::broker::Op;
+
+    desk_and_laptop(ADDRESSED_HERD, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        let on_desk_after_add = pair.on_desk_record();
+        let retire = Op::Retire {
+            name: "pr-7".into(),
+            close: false,
+            force: true,
+            tab: None,
+        };
+        let retired = (pair.on_desk)(&retire);
+        let unconnected = (pair.on_desk)(&add_on("C"));
+
+        assert_eq!(added.0, 0, "{added:?}");
+        let member = (pair.on_laptop)().expect("pr-7 is on the laptop");
+        assert_eq!(member.host.as_deref(), Some("laptop"));
+        assert!(
+            crate::herdr::Herdr::agents(pair.laptop_herdr)
+                .unwrap()
+                .iter()
+                .any(|a| a.name.as_deref() == Some("pr-7"))
+        );
+        assert_eq!(pair.desk_herdr.mutations(), 0);
+        let recorded = on_desk_after_add.expect("the laptop published pr-7 to the desk");
+        assert_eq!(recorded.host.as_deref(), Some("laptop"));
+        assert_eq!(retired.0, 0, "{retired:?}");
+        assert!(member_retired((pair.on_laptop)()), "{retired:?}");
+        assert_eq!(
+            unconnected,
+            (2, vec!["refused: host C is not connected".to_string()])
+        );
+        let requests: Vec<String> = pair
+            .served
+            .read_after("alpha", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.body["kind"] == "request" && e.body["host"] == "laptop")
+            .map(|e| e.write_id)
+            .collect();
+        assert!(
+            !requests.is_empty() && requests.iter().all(|id| id.starts_with("desk-")),
+            "{requests:?}"
+        );
+    });
+}
+
+#[test]
+fn feed_on_the_desktop_reaps_a_merged_member_on_the_laptop_there() {
+    let repo = TempDir::new().unwrap();
+    let definition = ADDRESSED_HERD.replace("\"/src/app\"", &format!("{:?}", repo.path()))
+        + "done = \"true\"\nmerged = \"true\"\n\
+           [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n";
+
+    desk_and_laptop(&definition, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        assert_eq!(added.0, 0, "{added:?}");
+        let feed = crate::broker::Op::Feed {
+            herd: "alpha".into(),
+            dry_run: false,
+            ready_timeout_secs: 5,
+        };
+        let (code, lines) = (pair.on_desk)(&feed);
+        while !member_retired(pair.on_desk_record()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(code, 0, "{lines:?}");
+        assert!(lines[0].starts_with("retired pr-7"), "{lines:?}");
+        let member = (pair.on_laptop)().expect("pr-7 is on the laptop");
+        assert_eq!(member.outcome, Some(crate::ledger::Outcome::Merged));
+        assert!(member_retired(pair.on_desk_record()));
+        assert_eq!(pair.desk_herdr.mutations(), 0);
+    });
+}
+
+#[test]
+fn feed_on_the_desktop_waits_while_the_laptop_is_disconnected_then_runs_after_merge_once() {
+    let repo = TempDir::new().unwrap();
+    let definition = "after_merge = [\"echo ran >> after-merge.log\"]\n".to_string()
+        + &ADDRESSED_HERD.replace("\"/src/app\"", &format!("{:?}", repo.path()))
+        + "done = \"test -f merged\"\nmerged = \"test -f merged\"\n\
+           [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 2\n";
+    let ran = || std::fs::read_to_string(repo.path().join("after-merge.log")).ok();
+
+    desk_and_laptop(&definition, |pair| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let added = pair.add_on_laptop(deadline);
+        assert_eq!(added.0, 0, "{added:?}");
+        let feed = crate::broker::Op::Feed {
+            herd: "alpha".into(),
+            dry_run: false,
+            ready_timeout_secs: 5,
+        };
+        (pair.cut_laptop)(true);
+        host_state(pair.served, "alpha", "laptop", false);
+        std::fs::write(repo.path().join("merged"), "").unwrap();
+
+        let (code, away) = (pair.on_desk)(&feed);
+        let status = (pair.status_on_desk)();
+        let ran_while_away = ran();
+        (pair.cut_laptop)(false);
+        host_state(pair.served, "alpha", "laptop", true);
+        let (_, back) = (pair.on_desk)(&feed);
+        let (_, reaped) = (pair.on_desk)(&feed);
+        while !member_retired(pair.on_desk_record()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(code, 0, "{away:?}");
+        let waiting = |line: &str| {
+            line.starts_with("waiting: after_merge for pr-7, laptop disconnected since ")
+        };
+        assert!(away.iter().any(|l| waiting(l)), "{away:?}");
+        assert_eq!(ran_while_away, None);
+        assert!(status.lines().any(|l| waiting(l.trim())), "{status}");
+        let row = status.lines().find(|l| l.contains("pr-7")).unwrap();
+        assert!(row.contains("on laptop, unreachable since "), "{row}");
+        assert!(back.iter().any(|l| l == "after_merge pr-7: ok"), "{back:?}");
+        assert!(reaped[0].starts_with("retired pr-7"), "{reaped:?}");
+        assert_eq!(ran().as_deref(), Some("ran\n"));
+        assert!(member_retired(pair.on_desk_record()));
+        let waits = &pair.served.snapshot("alpha").unwrap().state["waiting"];
+        assert_eq!(*waits, json!({}));
+    });
+}
+
+fn member_retired(record: Option<AgentRecord>) -> bool {
+    record.is_some_and(|r| r.retired)
+}
+
+#[test]
+fn unpairing_the_serving_machines_cli_stops_its_token_and_frees_no_name() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let (token, revoked) = trust.pair_local("desk", SystemTime::now()).unwrap();
+
+    trust.unpair_local().unwrap();
+
+    assert!(!revoked);
+    assert!(trust.authorize(&token).unwrap().is_none());
+    assert!(trust.devices().unwrap().iter().all(|d| !d.local));
+}
+
+/// How many events `herd`'s log holds, leaving out the host states `serve`
+/// publishes on its own, at times a test doesn't set.
+pub(super) fn written(log: &dyn HerdLog, herd: &str) -> usize {
+    let events = log.read_after(herd, 0).unwrap();
+    events
+        .iter()
+        .filter(|e| e.body["kind"] != "host.state")
+        .count()
+}
+
+/// `herd`'s `hosts` once it has `host`'s entry with `connected`, waiting up to 10s.
+fn host_state(log: &dyn HerdLog, herd: &str, host: &str, connected: bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = log.snapshot(herd).unwrap().state;
+        if state["hosts"][host]["connected"] == connected || Instant::now() > deadline {
+            return state["hosts"].clone();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn host_states(log: &dyn HerdLog, herd: &str) -> Vec<Value> {
+    let events = log.read_after(herd, 0).unwrap();
+    let states = events
+        .into_iter()
+        .filter(|e| e.body["kind"] == "host.state");
+    states.map(|e| e.body).collect()
+}
+
+fn member_on(herd: &str, name: &str, host: &str, retired: bool) -> Value {
+    let mut record = hosted_member(name, Some(host));
+    record["herd"] = json!(herd);
+    record["retired"] = json!(retired);
+    json!({"kind": "ledger.member_set", "member": name, "record": record})
+}
+
+#[test]
+fn a_hosts_connection_is_published_to_each_herd_with_an_unretired_member_on_it() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    log.append(
+        "beta",
+        "authority:adopt-1",
+        member_on("beta", "lh-2", "laptop", true),
+    )
+    .unwrap();
+    log.append(
+        "gamma",
+        "authority:adopt-1",
+        member_on("gamma", "lh-3", "desk", false),
+    )
+    .unwrap();
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let laptop = client(&running, TOKEN);
+
+    let before = SystemTime::now();
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let connected = host_state(&*log, "alpha", "laptop", true);
+    hosting.drop_connection();
+    drop(hosting);
+    let gone = host_state(&*log, "alpha", "laptop", false);
+
+    assert_eq!(connected["laptop"]["connected"], true, "{connected}");
+    assert_eq!(gone["laptop"]["connected"], false, "{gone}");
+    let since = |hosts: &Value| {
+        let text = hosts["laptop"]["since"].as_str().unwrap().to_string();
+        humantime::parse_rfc3339(&text).unwrap()
+    };
+    assert!(since(&connected) >= before - Duration::from_secs(1));
+    assert!(since(&gone) >= since(&connected));
+    let published: Vec<Value> = host_states(&*log, "alpha")
+        .iter()
+        .map(|body| body["connected"].clone())
+        .collect();
+    assert_eq!(
+        published,
+        [false, true, false],
+        "unseen since serve started, then each change"
+    );
+    assert_eq!(host_states(&*log, "beta"), Vec::<Value>::new());
+    assert_eq!(host_states(&*log, "gamma"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_host_the_log_says_went_before_serve_started_keeps_when_it_went() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let went = json!({"kind": "host.state", "host": "laptop", "connected": false, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", went).unwrap();
+    // The publisher passes herds in order, so zeta's state means alpha's pass is done.
+    log.append(
+        "zeta",
+        "authority:adopt-1",
+        member_on("zeta", "lh-2", "laptop", false),
+    )
+    .unwrap();
+
+    let _running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    host_state(&*log, "zeta", "laptop", false);
+
+    let hosts = log.snapshot("alpha").unwrap().state["hosts"].clone();
+    assert_eq!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z", "{hosts}");
+    assert_eq!(host_states(&*log, "alpha").len(), 1);
+}
+
+#[test]
+fn a_host_that_reconnects_is_published_with_when_it_did_though_the_log_says_connected() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let was = json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", was).unwrap();
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let laptop = client(&running, TOKEN);
+
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let hosts = loop {
+        let hosts = log.snapshot("alpha").unwrap().state["hosts"].clone();
+        let fresh = hosts["laptop"]["connected"] == true
+            && hosts["laptop"]["since"] != "2026-12-01T00:00:00Z";
+        if fresh || Instant::now() > deadline {
+            break hosts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(hosts["laptop"]["connected"], true, "{hosts}");
+    assert_ne!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z", "{hosts}");
+}
+
+#[test]
+fn a_host_the_log_says_is_connected_but_isnt_since_serve_started_is_published_disconnected() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    log.append(
+        "alpha",
+        "authority:adopt-1",
+        member_on("alpha", "lh-1", "laptop", false),
+    )
+    .unwrap();
+    let was = json!({"kind": "host.state", "host": "laptop", "connected": true, "since": "2026-12-01T00:00:00Z"});
+    log.append("alpha", "authority:host-2", was).unwrap();
+
+    let _running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let hosts = host_state(&*log, "alpha", "laptop", false);
+
+    assert_eq!(hosts["laptop"]["connected"], false, "{hosts}");
+    assert_ne!(hosts["laptop"]["since"], "2026-12-01T00:00:00Z");
+}
+
+/// Runs a feed of herd `alpha` on the machine whose stores are `authority`,
+/// reserving through `reserve`, as `lead`'s broker runs it when one is
+/// named; with what it printed.
+fn feed_on(
+    authority: &crate::authority::EmbeddedAuthority,
+    herdr: &crate::herdr::fake::FakeHerdr,
+    reserve: &dyn crate::feed::Reserve,
+    lead: Option<&str>,
+) -> (i32, Vec<String>) {
+    use crate::authority::Authority;
+
+    let paths = crate::herd::Paths::of(authority).unwrap();
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let process = crate::ledger::Process {
+        pid,
+        start: crate::process::Procs::start(&crate::process::ProcFs, pid).unwrap(),
+    };
+    let (mut stores, a) = (authority.clone(), authority.clone());
+    let mut ctx = crate::broker::Ctx {
+        herdr,
+        ledger: stores.ledger_mut(),
+        shepherd: a.shepherd(),
+        mailboxes: a.mailboxes(),
+        handoffs: a.handoffs(),
+        paused: a.paused(),
+        locks: a.locks(),
+        gates: a.gates(),
+        paths: &paths,
+        procs: &crate::process::ProcFs,
+        claude_dir: None,
+        caller: crate::broker::Caller {
+            pane: None,
+            socket: None,
+            lineage: vec![],
+            workspace: None,
+            process,
+            lead: lead.map(|name| crate::feed::ForLead {
+                name: name.into(),
+                herd: "alpha".into(),
+            }),
+            requested: None,
+            requester: None,
+        },
+        live: |session| session.to_string(),
+        spawn_waiter: |_, _| Ok(()),
+        prs: &prs,
+        lfs: &crate::lfs_lock::GitLfs,
+        elsewhere: None,
+        reserve: Some(reserve),
+    };
+    let feed = crate::broker::Op::Feed {
+        herd: "alpha".into(),
+        dry_run: false,
+        ready_timeout_secs: 5,
+    };
+    let mut printed = Printed::default();
+    let code = crate::broker::run(&mut ctx, None, &feed, &mut printed).unwrap();
+    (code, printed.0)
+}
+
+/// A desk serving herd `alpha` and a laptop paired with it, each with its
+/// own herdr and copy of the herd file, reserving through the desk's runner.
+struct TwoDevices {
+    desk: crate::authority::EmbeddedAuthority,
+    laptop: crate::authority::EmbeddedAuthority,
+    desk_herdr: crate::herdr::fake::FakeHerdr,
+    laptop_herdr: crate::herdr::fake::FakeHerdr,
+    through_loopback: crate::addressed::Addressed,
+    through_pairing: crate::addressed::Addressed,
+}
+
+impl TwoDevices {
+    fn feed_desk(&self, lead: Option<&str>) -> (i32, Vec<String>) {
+        feed_on(&self.desk, &self.desk_herdr, &self.through_loopback, lead)
+    }
+
+    fn feed_laptop(&self, lead: Option<&str>) -> (i32, Vec<String>) {
+        feed_on(
+            &self.laptop,
+            &self.laptop_herdr,
+            &self.through_pairing,
+            lead,
+        )
+    }
+
+    /// Records `lead` of herd `alpha` on the machine whose stores are
+    /// `authority`, with its launch record, as `loopherd lead` starts one.
+    fn launch(authority: &crate::authority::EmbeddedAuthority, lead: &str) {
+        use crate::authority::Authority;
+
+        let paths = crate::herd::Paths::of(authority).unwrap();
+        let kept = crate::sandbox::Lead {
+            herd: "alpha".into(),
+            args: vec![],
+            path: None,
+        };
+        let no_sandbox = || {
+            Err(crate::sandbox::Unavailable {
+                why: "none here".into(),
+                fix: "none".into(),
+            })
+        };
+        crate::sandbox::prepare(&paths, lead, &kept, no_sandbox).unwrap();
+        let record: AgentRecord = serde_json::from_value(json!({
+            "name": lead, "pane_id": "w1:p-lead", "session_id": null, "repo": "/src/app",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T09:00:00Z", "herd": "alpha", "role": "lead",
+        }))
+        .unwrap();
+        authority.clone().ledger_mut().record(record).unwrap();
+    }
+
+    /// The members started in either herdr, sorted.
+    fn started(&self) -> Vec<String> {
+        let mut started: Vec<String> = [&self.laptop_herdr, &self.desk_herdr]
+            .into_iter()
+            .flat_map(|herdr| crate::herdr::Herdr::agents(herdr).unwrap())
+            .filter_map(|agent| agent.name)
+            .collect();
+        started.sort();
+        started
+    }
+}
+
+/// Herd `alpha`'s file, its queue printing `source` into template `pr`,
+/// which names each member `pr-<number>`.
+fn queue_herd(repo: &Path, source: &str, max: u32) -> String {
+    format!(
+        "repo = {repo:?}\nworkspace = \"app\"\n\
+         [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review {{number}}\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = {source:?}\nmax = {max}\n"
+    )
+}
+
+/// Runs `drive` on a desk serving herd `alpha`, defined by `definition`, and
+/// a laptop paired with it whose `config.toml` is `laptop_config`, while the
+/// desk's runner answers; with the host each reservation logged names.
+fn two_devices(
+    definition: &str,
+    laptop_config: &str,
+    drive: impl FnOnce(&TwoDevices),
+) -> Vec<Value> {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::addressed::Addressed;
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herdr::fake::FakeHerdr;
+    use crate::host_loop::HostLoop;
+    use crate::host_loop::requests::{Desk, People, Writer};
+
+    let desk_dir = TempDir::new().unwrap();
+    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let desk = EmbeddedAuthority::at(desk_dir.path());
+    desk.herds().create("alpha", definition, &[]).unwrap();
+    let laptop_dir = TempDir::new().unwrap();
+    std::fs::write(laptop_dir.path().join("config.toml"), laptop_config).unwrap();
+    let laptop = EmbeddedAuthority::at(laptop_dir.path());
+    laptop.herds().create("alpha", definition, &[]).unwrap();
+    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: desk_dir.path().join("authority"),
+        log: served.clone(),
+        head_timeout: super::HEAD_TIMEOUT,
+    })
+    .unwrap();
+    let (address, key) = (running.addrs()[0], running.fingerprint());
+    let pairing = Box::new(move || {
+        Ok(super::Joined {
+            url: format!("https://{address}"),
+            device: "laptop".into(),
+            key,
+            log: RemoteLog::new(address.into(), Certificate::Pinned(key), "tok-laptop")?,
+        })
+    });
+    let devices = TwoDevices {
+        desk: desk.clone(),
+        laptop,
+        desk_herdr: FakeHerdr::new(&[("w1", "app")]),
+        laptop_herdr: FakeHerdr::new(&[("w1", "app")]),
+        through_loopback: Addressed::serving(desk_dir.path().to_path_buf(), "desk".into()),
+        through_pairing: Addressed::new("laptop".into(), pairing, "check the authority", false),
+    };
+    let desk_paths = crate::herd::Paths::under(desk_dir.path());
+    let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+    let pid = std::process::id();
+    let runner_herdr = FakeHerdr::new(&[("w1", "app")]);
+    let runner = HostLoop {
+        log: &*served,
+        label: Writer::Authority,
+        desk: Desk {
+            authority: desk,
+            paths: &desk_paths,
+            herdr: &runner_herdr,
+            procs: &crate::process::ProcFs,
+            process: crate::ledger::Process {
+                pid,
+                start: crate::process::Procs::start(&crate::process::ProcFs, pid).unwrap(),
+            },
+            claude_dir: None,
+            live: |session| session.to_string(),
+            spawn_waiter: |_, _| Ok(()),
+            prs: &prs,
+            lfs: &crate::lfs_lock::GitLfs,
+            people: People::Local,
+        },
+        watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let stopping = stop.clone();
+        scope.spawn(move || runner.run(stopping));
+        let _stop = StopOnDrop(&stop);
+        drive(&devices);
+    });
+    served
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "reservation")
+        .map(|e| e.body["host"].clone())
+        .collect()
+}
+
+#[test]
+fn two_feeds_from_two_devices_for_the_same_card_start_one_member() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+    let mut fed = vec![];
+
+    let reservations = two_devices(&definition, "", |devices| {
+        fed.push(devices.feed_laptop(None));
+        fed.push(devices.feed_desk(None));
+        assert_eq!(devices.started(), ["pr-7"]);
+    });
+
+    let (on_laptop, on_desk) = (&fed[0], &fed[1]);
+    assert_eq!(on_laptop.0, 0, "{on_laptop:?}");
+    assert_eq!(on_laptop.1[0], "added pr-7", "{on_laptop:?}");
+    assert_eq!(on_desk.0, 0, "{on_desk:?}");
+    assert_eq!(
+        on_desk.1[0], "skipped pr-7: reserved by laptop",
+        "{on_desk:?}"
+    );
+    assert_eq!(reservations, [json!("laptop")]);
+}
+
+#[test]
+fn a_desk_lead_and_a_laptop_lead_feeding_one_queue_of_three_cards_start_each_once() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "printf '1\\n2\\n3\\n'", 2)
+        + "[lead]\nprompt = \"lead\"\nsandbox = \"prefer\"\n";
+    let laptop_config = "host = \"laptop\"\n[max]\nalpha = 1\n";
+    let mut fed = vec![];
+
+    let reservations = two_devices(&definition, laptop_config, |devices| {
+        TwoDevices::launch(&devices.laptop, "lead-alpha-laptop");
+        TwoDevices::launch(&devices.desk, "lead-alpha");
+        fed.push(devices.feed_laptop(Some("lead-alpha-laptop")));
+        fed.push(devices.feed_desk(Some("lead-alpha")));
+        assert_eq!(devices.started(), ["pr-1", "pr-2", "pr-3"], "{fed:?}");
+    });
+
+    assert_eq!(
+        fed[0],
+        (
+            0,
+            vec![
+                "added pr-1".to_string(),
+                "skipped: no slot pr-2".into(),
+                "skipped: no slot pr-3".into(),
+                "alpha: 0 retired, 1 added, 2 skipped, 0 errors".into(),
+            ]
+        )
+    );
+    assert_eq!(
+        fed[1],
+        (
+            0,
+            vec![
+                "skipped pr-1: reserved by laptop".to_string(),
+                "added pr-2".into(),
+                "added pr-3".into(),
+                "alpha: 0 retired, 2 added, 1 skipped, 0 errors".into(),
+            ]
+        )
+    );
+    assert_eq!(
+        reservations,
+        [json!("laptop"), json!("desk"), json!("desk")]
     );
 }

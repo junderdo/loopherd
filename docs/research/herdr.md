@@ -92,6 +92,10 @@ All commands return JSON over the socket API.
 Gotchas from the bundled skill (`herdr --skill`):
 - `agent prompt` refuses a `blocked` agent (`agent_blocked`); `--wait` can
   return `agent_prompt_stalled` if no activity appears within 5 s.
+- `agent prompt` also refuses a not-yet-running agent (`agent_not_ready`),
+  undocumented for `prompt`, and types nothing then: checked 2026-12-18,
+  herdr 0.9.5, by prompting a numbered marker in a loop during `agent
+  start`; only the first accepted marker reached the pane ([D344](../decisions/D344.md)).
 - `idle`/`done` don't prove an unrecognized dialog isn't showing.
 - A pane moved between workspaces gets a new ID — track agents by name.
 - Remote connection failures don't prove a mutation wasn't applied.
@@ -272,9 +276,13 @@ check`.
 
 - herdr reads `$HERDR_CONFIG_PATH`, else `herdr/config.toml` in
   `$XDG_CONFIG_HOME`, else `~/.config/herdr/config.toml` (a debug build
-  uses `herdr-dev`). On Windows the last step is `%APPDATA%\herdr\config.toml`
-  (`platform_config_dir` in `src/config/io.rs`, LH-1196), the dir its socket
-  lives in. `herdr --default-config` prints the defaults, each
+  uses `herdr-dev`). On Windows the step after `$XDG_CONFIG_HOME` is
+  `%APPDATA%\herdr`, else `%USERPROFILE%\AppData\Roaming\herdr`, else
+  `$HOME/.config/herdr`, else `herdr` in the temp dir
+  (`platform_config_dir` in `src/config/io.rs` L45-58, LH-1196, LH-1210);
+  its socket lives in the same dir. loopherd's `install-herdr-keys` stops at
+  `%APPDATA%`: with it unset, it fails with "APPDATA is not set" rather
+  than following herdr's later fallbacks. `herdr --default-config` prints the defaults, each
   `[keys]` binding as a commented `# field = "key"` line.
 - `[[keys.command]]` takes `key`, `type` (`shell`, `pane`, `popup`,
   `plugin_action`), `command` and an optional `description`.

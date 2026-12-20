@@ -38,9 +38,11 @@ shepherd`.
    `max`, is the claimable count at or below which a lead's watch says the
    herd is `running low` (D116).
    An optional `[queue] max_waiting = <n>`, unset by default, makes feed start
-   no member while n or more of the herd's members wait on the lead (done or
-   in review); `max` stays the ceiling. A held feed prints `held spawns:
-   waiting on lead: <n>, max_waiting: <n>` (D246).
+   no member while n or more of the herd's members wait on the lead (in
+   review); `max` stays the ceiling. A held feed prints `held spawns:
+   waiting on lead: <n>, max_waiting: <n>`, with `unknown` for `<n>` when
+   herdr's agent list can't be read, and still reports malformed lines
+   (D246).
    An optional top-level `stalled_after = <minutes>`, default 30 and at
    least 1, is how long a member may sit idle on a paused stop before a
    watch says it `stalled` (D152).
@@ -84,9 +86,10 @@ shepherd`.
    oldest first within a member; then a lead's `failing` and `recovered`,
    then its `running low` (either form) and `out of work`, then its
    `interrupted` and `merged`, by member in name order, then its
-   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's own `out of
-   work` lines for unled herds, and a `drained` line, print only on a poll
-   nothing else woke, alone but for a due `shepherd handoff`. The first
+   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's whole round
+   for unled herds (`merged`, `claimable`, `failing`, `interrupted`, `out of
+   work` and the rest), and a `drained` line, print only on a poll nothing
+   else woke, alone but for a due `shepherd handoff`. The first
    watch after an install, or over members a herd-scoped watch skipped,
    prints every unread stop change since; judge each against `reports
    --all`. A line ending `(keeper: <name>)` is another person's herd
@@ -108,14 +111,14 @@ shepherd`.
    | `<member> finished` | Turn ended with nothing in flight, after a `done` or `question`. |
    | `<member> finished  no report` | The same, with no `done` or `question` since its last finish or start. |
    | `<member> failed  rate_limit` | Turn ended on an API error; it may need a nudge once that clears. |
-   | `<member> merged` | A lead's watch, and the shepherd's for an unled herd it reads (D275): the worker's template `merged` check passes and its `done` doesn't, or its herd's after_merge is still due; for an attended member, done or not. Run the after-merge steps, then feed. The shepherd's watch prints it too for an attended member of a led herd it reads once that herd's lead, on the shepherd's herdr, has held no watch lock on two rounds in a row, and nothing else for that herd (D243). Both watches key it `<member> merged since <created>`, and each skips one the other's fired file holds, so it prints once. |
+   | `<member> merged` | A lead's watch, and the shepherd's for an unled herd it reads (D275): the worker's template `merged` check passes and its `done` doesn't, or its herd's after_merge is still due; for an attended member, done or not. Run the after-merge steps, then feed. The shepherd's watch prints it too for an attended member of a led herd it reads once that herd's lead, on the shepherd's herdr, has held no watch lock on two rounds in a row of one run of the shepherd's watch, and nothing else for that herd (D243). The count restarts with each run, so a run that wakes before its second round (a minute or more in) never gets there; the grill's own close-out prompt announces the merge then, and nothing does for a grill that can't prompt (D345). Both watches key it `<member> merged since <created>`, and each skips one the other's fired file holds; the shepherd's also drops it if the lead's watch armed during its round of checks. So it prints once, unless a lead's watch armed after that finishes its own check before the shepherd's wake is marked read (D343). |
    | `<grill> merged`, or a grill's `<card> merged and closed out: …` prompt | An attended grill's PR merged (D243). If its herd is unled, or its lead stopped on `<herd> drained` (its drain handoff, then `done`, in `loopherd reports --all <lead>`), move its card to Done if it isn't, then run `loopherd feed <herd>` until its `after_merge` has run and the grill is reaped, paused or not. Otherwise the lead does this; leave it. |
    | `<name> claimable` | A lead's watch, and the shepherd's for an unled herd (D275): feed would spawn this member. Feed. |
-   | `<herd> failing  source "<command>": <stderr line>` | A lead's watch, and the shepherd's for an unled herd (D275; for a led herd whose lead isn't watching, only the `<member> merged` form, as that row says): the herd's source failed (also `<herd> failing  backlog "<command>": …` for its `backlog`, and `<herd> failing  <member> done "<command>": …` for a member's `done` or `merged` check), with its last stderr line. Once per streak; one cut off by the 60s round is no event. Fix the cause, or tell the shepherd (the shepherd tells the human). |
+   | `<herd> failing  source "<command>": <stderr line>` | A lead's watch, and the shepherd's for an unled herd (D275; for a led herd whose lead isn't watching, only the `<member> merged` form, as that row says): the herd's source failed (also `<herd> failing  backlog "<command>": …` for its `backlog`, and `<herd> failing  <member> done "<command>": …` for a member's `done` or `merged` check), with its last stderr line. Once per streak, per watch: the shepherd's watch says an attended member's `merged` failing once more if its lead's watch said it and then stopped (D343); one cut off by the 60s round is no event. Fix the cause, or tell the shepherd (the shepherd tells the human). |
    | `<herd> recovered  source` | As for `failing`: what last printed `failing` passes again (also `<herd> recovered  backlog` and `<herd> recovered  <member> done`). A later failure prints `failing` again. A member that retires mid-streak gets none. |
    | `<herd> running low  <n> claimable, <m> unready` | A lead's watch, and the shepherd's for an unled herd (D275): the herd's `backlog` lists unready tasks and claimable (as `status` counts it) is at or below `[queue] low_at` (default `2 × max`). Once per streak: it prints again only after claimable rises above `low_at` or unready reaches 0. A paused herd prints none and keeps its streak. Triage (see `loopherd --skill --section lead`). |
    | `<herd> running low  0 claimable, <m> unready, no workers open` | As above, from the same watches, but claimable is 0 and no worker is open, so nothing runs (D80). Prints even mid-streak of the plain form, and in its place when both start together. Once per streak: it prints again only after a worker opens (even one that opened and retired while no watch ran), claimable rises above 0, or unready reaches 0. A paused herd prints none and keeps its streak. Triage (see `loopherd --skill --section lead`). |
-   | `<herd> lead saturated  waiting on lead: <n>, oldest <m>m` | A lead's watch for its herd, and the shepherd's for an unled herd: the herd's members in `done` or `in review` (slot-holding, not attended) reach `[queue] max_waiting`, or, with it unset, every slot-holding member waits. Once per streak; a line `<herd> lead no longer saturated` ends it. A poll that can't read herdr's statuses keeps the streak as it was. |
+   | `<herd> lead saturated  waiting on lead: <n>, oldest <m>m` | A lead's watch for its herd, and the shepherd's for an unled herd: the herd's members `in review` (slot-holding, not attended) reach `[queue] max_waiting`, or, with it unset, every slot-holding member that isn't gone waits. Once per streak; a line `<herd> lead no longer saturated` ends it. A poll that can't read herdr, or that finds one of the herd's own slot-holding members `unknown`, keeps the streak as it was. A lead acts on it as `loopherd docs lead-watch` says. The shepherd, for an unled herd, verifies its members in review and gives the human their PR links to merge; past that it is tuning information and needs no action (D246). |
    | `<herd> out of work` | The herd isn't paused, claimable is 0, its `backlog` lists nothing unready (or it has none), and no worker is open. A lead's watch prints it for its herd; the shepherd's, every 60s, for each unled herd with a herd file it reads. Once per streak: it prints again only after claimable or unready rises above 0 or a worker opens, even one that opened and retired while no watch ran. The shepherd's doesn't repeat what a retired lead's watch already said. A paused herd prints none and keeps its streak. A lead reports it (see `loopherd --skill --section lead`); the shepherd tells the human, who pauses the herd or files and approves work. |
    | `<herd> unrecorded lock  LFS lock <id> on <path>, taken <time>, …` | A lead's watch, and the shepherd's for an unled herd: the LFS server lists a lock on the herd's repo as this git user's, but loopherd's lock ledger has no entry for it, so it may be yours from another herd or machine (D299). Once per lock. loopherd never unlocks it: tell the human, who asks whoever took it or unlocks it by id. `loopherd doctor` lists them too. |
    | `<member> interrupted` | A lead's watch, and the shepherd's for an unled herd (D275): the feed running the worker's `after_merge` died before noting it. Feed, which notes it, then read the note. |
@@ -123,15 +126,17 @@ shepherd`.
    | `<member> waiting-lock <path> held by <holder> since <time>  ask the holder to unlock it, wait, or confirm a --force unlock` | In its 60s round, a lead's watch for its herd, and the shepherd's for an unled herd: a card was refused a lock before it started (`<member>` is the member it would start; it holds no slot and isn't claimable), or a member's `loopherd lock` was refused mid-work and it ended its turn waiting. `<holder>` is `<herd>/<member>` from this host's lock ledger, else the LFS server's owner name. Once per wait, sent as a `lock_wait` notification. The round polls the path, 30s after the wait starts then backing off to every 10 minutes; once it frees, a card is claimable again and a member is told to run `loopherd lock` again. A waiting member never prints `stalled`. Tell the human (a lead reports it): they ask the holder, let it wait, or unlock it with `--force` themselves; never run `--force` yourself. Past the herd's `lock_wait_timeout` (default 24h) it prints once more as `<member> question  waited <n>h on a lock: …`, a question for the human (D299, D316). |
    | `<member> blocked  permission: Bash rm …` | A dialog only the human answers: tell them, with the reason when the line has one (the tool and what it would run, redacted). loopherd never answers it. `view`'s detail shows the reason, or the pane's last lines when there is none. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
-   | `<lead> no start after handoff` | Your watch only: the lead's last `handoff` has no `start` three minutes on. Restart it (`loopherd docs handoffs`), unless its herd is paused. Once per handoff. |
+   | `<lead> no start after handoff` | Your watch only: the lead's last `handoff` has no `start` three minutes on (checked once a minute). Restart it (`loopherd docs handoffs`), unless its herd is paused. Once per handoff. Ending `(on <host>)`, the lead runs on that machine, whose shepherd acts on it. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then asks for a handoff, it has moved that one to `prev.md` (it predates your report): write it again and report `--kind handoff`, then end your turn, still without `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |
-   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. Write your own handoff (steps 2 and 3 of Your own handoff in `loopherd docs handoffs`), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An open attended member's `merged` then arrives as its grill's close-out prompt, not a watch line, until a watch runs again (D140, D243). |
+   | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. A herd counts here only through an open lead or slot-holding member: an unpaused unled herd with neither (only slot-less members open, or none) doesn't hold this off, though it may still have claimable tasks, while its slot-less members' flight still does (D362). Write your own handoff (steps 2 and 3 of Your own handoff in `loopherd docs handoffs`), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An open attended member's `merged` then prints no watch line until a watch runs again (D140, D243): it arrives as its grill's close-out prompt when that grill's prompt sends one, and nothing announces it otherwise (a grill `loopherd init` wrote sends none), so check that grill's PR yourself. |
    | `shepherd handoff 171k over 160k` | Your own watch only, once per session: your context is past your limit. Hand off (Your own handoff in `loopherd docs handoffs`). |
 
    For an unled herd, your watch runs its lead's round every 60s (D275),
    taking over what a retired lead of the herd already printed so it isn't
-   said twice, and you act
+   said twice. A herd whose `loopherd lead` is still starting on your machine, whose lead's
+   role is from another loopherd version, or whose retired lead's watch is
+   still armed counts as led and gets no round (D396). You act
    on it as a lead would: after-merge steps then feed on `merged`, feed on
    `claimable`, triage or tell the human on `running low`, fix the cause or
    tell the human on `failing`, feed again on `interrupted`.
@@ -171,8 +176,9 @@ shepherd`.
    gathered too. Gather from every round's review file, not only the last
    one, into one follow-up and one nit comment, each routed as below.
    First check for everything an earlier gathering can leave: a follow-up
-   citing PR <n>, a question to the human listing its follow-up minors, its minors in the
-   member's next PR's scope, and a nit comment on it; file only what's
+   citing PR <n>, a question to the human listing its follow-up minors, a
+   comment routing its minors into the member's next PR, and a nit comment
+   on PR <n>; file only what's
    missing, since a restart before the handoff leaves no record of a
    gathering.
    Later rounds don't repeat
@@ -199,9 +205,10 @@ shepherd`.
    findings fail a round, and only they go back to the member while it
    fails, in the PR comment above. Minor findings from any round never
    hold the merge: they go to one follow-up task per PR (a lead with
-   `new_cards` off lists the follow-up minors in a question to the human
+   `new_tasks` off lists the follow-up minors in a question to the human
    instead), or, when the member has a next PR in the same card's stack,
-   into that PR's scope. Nits go on the PR as a comment marked
+   into that PR's scope, recorded in a comment on the card naming PR <n>
+   (on PR <n> itself where the tracker has no comments). Nits go on the PR as a comment marked
    non-blocking and are not tasks; the PR doesn't wait on them.
 
    Triage each finding before it leaves the review file: sort it into
@@ -211,24 +218,38 @@ shepherd`.
    already fixed on the head, or already covered by an open card, and its
    reason names that ground, plus the card if covered. Every re-sort and
    every drop carries a one-line reason. In rounds after the first, a raise
-   must be an unfixed earlier blocker or a new correctness or safety bug in
-   the fix diff. A round whose blocking findings are all downgraded or
+   must be an unfixed earlier finding the reviewer labelled blocking,
+   whether you forwarded, downgraded or dropped it, or a new correctness or
+   safety bug in the fix diff. A round whose blocking findings are all downgraded or
    dropped passes. There is no fix-now bucket: minors go to the follow-up as
    above. The blocking comment lists what goes back, then each downgraded or
-   dropped finding with its reason. The one gathered nit comment lists each
-   minor's follow-up, each nit and each drop with its reason; there is no
-   separate triage comment. The human reverses a triage call by telling the
-   shepherd.
+   dropped finding with its reason, unnumbered. The one gathered nit comment
+   lists each minor's follow-up, each nit and each drop with its reason;
+   there is no separate triage comment. The merge question reuses that
+   triage: it lists only the follow-ups, nits and drops the gathering
+   sorted, never a review file's own labels. Triage a passing round's
+   minors and nits before deciding it passes: a finding raised to blocking
+   fails the round, so forward it numbered as a failing round's and start
+   the next round; gather only once nothing is raised. That raise never applies to a finding a `## Pushback` ruling froze. The human reverses a
+   triage call by telling the shepherd.
+   A finding ruled in a review file's `## Pushback` is never re-sorted or
+   dropped on any ground: a rejected one is forwarded as blocking with its
+   ruling, and one accepted on (b) stays a minor through the gathering and
+   is never raised back as an unfixed earlier blocker. Only the human
+   reverses a ruling, by telling the shepherd.
 
    When a round fails, number each blocking finding you forward
-   `<round>.<k>` (`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the `loopherd tell` says: fix each, or
-   reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the
-   finding is wrong: the code doesn't fail as its scenario says, or (b) it
-   isn't blocking under the bar above. Cost is never a ground. The member
-   posts one such line per finding in a PR comment before its next `done`,
-   which says how many it fixed and how many it pushed back on; save that
-   comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an
-   unchanged head still starts a round, with an empty fix diff.
+   `<round>.<k>` (`1.1`, `1.2`, …) in `review-<round>-blocking.md`, and the
+   `loopherd tell` says, in these words: "Fix each finding in the blocking
+   comment, or reply on the PR `won't fix <id>: <reason>`; a reason counts
+   only if (a) the finding is wrong: the code doesn't fail as its scenario
+   says, or (b) it isn't blocking: it's neither inside the acceptance
+   criteria nor a correctness or safety bug the PR introduces. Cost is never
+   a ground. Post one such line per finding you push back on, all in one PR
+   comment, before your next `done`, and say in that `done` how many you
+   fixed and how many you pushed back on." Save the member's comment as
+   `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an unchanged head
+   still starts a round, with an empty fix diff.
 
    Each round after the first checks the previous round's blocking
    findings and the diff since that round's head, not the whole PR: hand
@@ -236,9 +257,13 @@ shepherd`.
    and `review-<round - 1>-blocking.md`, which holds the ids the pushback
    names, and `git diff <its head sha>..<new head>`, and give it a
    narrower bar:
-   is each previous blocking finding fixed, or its pushback accepted on ground
-   (a) or (b), and does the fix diff introduce a new correctness or safety
-   bug? Its `<b> blocking` counts only those. Its review file gets a
+   is each previous forwarded blocking finding fixed, or its pushback
+   accepted on ground (a) or (b), and does the fix diff introduce a new
+   correctness or safety bug? Its `<b> blocking` counts only those. A
+   previous blocking finding is one forwarded with a `<round>.<k>` id, not
+   one the review file labels blocking: the reviewer skips each finding you
+   downgraded or dropped. Raising one back is a re-sort whose reason says
+   why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze. Its review file gets a
    `## Pushback` section ruling each pushback `accepted` or `rejected`, with a
    reason. Accepted on (a), the finding is dropped; accepted on (b), it
    becomes a minor in that round's file, gathered as above. Rejected, it
@@ -251,7 +276,7 @@ shepherd`.
    current review file carries it. Every answered round counts toward
    `review_rounds`, a pushback-only one included. After round 3, start no
    other round: ask the human whether to merge as-is, narrow the scope, or
-   change approach, listing the open blocking findings from the last
+   change approach, listing the open forwarded blocking findings from the last
    review file, with each rejected pushback's reason and ruling beside its
    finding.
 5. **After merge** (confirm with `gh pr view <n> --json state`): close out
@@ -267,7 +292,10 @@ shepherd`.
    that PR's review, then `git worktree remove --force` each verify worktree
    under `<scratch>/pr<n>/`, then delete that directory. A shell left waiting
    on a file there never finishes and holds your stops open. Same for a PR
-   closed unmerged, except that it gathers nothing.
+   closed unmerged, except that it gathers nothing, and a follow-up already
+   gathered for it is closed with it: close its follow-up task, withdraw
+   its follow-up question to the human, or `loopherd tell` the member to
+   drop its minors from the next PR's scope.
 6. **Triage** a herd running low on ready work (D60, D116). A lead's
    triage arrives as its `question`: relay it to the human. In an unled
    herd, act when `status` shows claimable at or below `low_at` (as

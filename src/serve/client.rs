@@ -1,21 +1,25 @@
-//! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was paired with.
+//! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was pinned to, or, for an authority paired through this machine's roots, any certificate that chains to one.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    StreamOwned,
+};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::ClientHandshake;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
-use super::identity::{fingerprint_of, provider};
+use super::tls::{fingerprint_of, provider};
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,31 +29,92 @@ const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 const RECONNECT_TRIES: u32 = 5;
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
+/// Where an authority listens, and the name its certificate is checked against.
+#[derive(Clone, Debug)]
+pub struct Address {
+    socket: SocketAddr,
+    /// `<host>:<port>` as the URL gave it, for `Host` headers.
+    host_port: String,
+    name: ServerName<'static>,
+}
+
+impl Address {
+    /// The authority at `https://<host>:<port>`, its host looked up now.
+    pub fn of_url(url: &str) -> Result<Self> {
+        let host_port = url.trim_start_matches("https://").trim_end_matches('/');
+        let socket = host_port
+            .to_socket_addrs()
+            .with_context(|| format!("look up {host_port}"))?
+            .next()
+            .with_context(|| format!("{host_port} has no address"))?;
+        let host = host_port
+            .rsplit_once(':')
+            .map_or(host_port, |(host, _)| host)
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        Ok(Address {
+            socket,
+            host_port: host_port.to_string(),
+            // A scoped IPv6 literal such as fe80::1%2 is no server name; its address still is.
+            name: ServerName::try_from(host.to_string())
+                .unwrap_or_else(|_| ServerName::IpAddress(socket.ip().into())),
+        })
+    }
+}
+
+impl From<SocketAddr> for Address {
+    fn from(socket: SocketAddr) -> Self {
+        Address {
+            socket,
+            host_port: socket.to_string(),
+            name: ServerName::IpAddress(socket.ip().into()),
+        }
+    }
+}
+
+/// How a client knows its authority's certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certificate {
+    /// Only the certificate with this SHA-256, as paired: a self-signed authority.
+    Pinned([u8; 32]),
+    /// Any certificate for the authority's host that chains to a root this machine trusts.
+    Public,
+}
+
 #[derive(Clone)]
 pub struct RemoteLog {
-    addr: SocketAddr,
+    address: Address,
     token: String,
     tls: Arc<ClientConfig>,
 }
 
 type Stream = StreamOwned<ClientConnection, TcpStream>;
-type Socket = WebSocket<Stream>;
+pub(super) type Socket = WebSocket<Stream>;
 
 impl RemoteLog {
-    pub fn new(addr: SocketAddr, pin: [u8; 32], token: impl Into<String>) -> Result<Self> {
+    pub fn new(
+        address: Address,
+        certificate: Certificate,
+        token: impl Into<String>,
+    ) -> Result<Self> {
         Ok(RemoteLog {
-            addr,
+            address,
             token: token.into(),
-            tls: client_config(Some(pin))?,
+            tls: client_config(Some(certificate))?,
         })
     }
 
     pub(super) fn tls_stream(&self) -> Result<Stream, LogError> {
-        tls_stream(self.addr, &self.tls)
+        tls_stream(&self.address, &self.tls)
     }
 
     pub(super) fn socket(&self, herd: &str) -> Result<Socket, LogError> {
-        let mut request = format!("wss://{}{}", self.addr, log_path(herd))
+        self.open(herd, None)
+    }
+
+    /// Opens a socket to `herd`'s log; a refusal of the upgrade names `write_id`, the write it was opened for.
+    fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
+        let mut request = format!("wss://{}{}", self.address.host_port, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
         request.headers_mut().insert(
@@ -60,7 +125,7 @@ impl RemoteLog {
         );
         let stream = self.tls_stream()?;
         let (socket, _) =
-            tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, None))?;
+            tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, write_id))?;
         Ok(socket)
     }
 }
@@ -72,18 +137,30 @@ impl RemoteLog {
             log: self.clone(),
             herd: herd.to_string(),
             cursor,
+            hosting: false,
             socket: None,
+        }
+    }
+
+    /// Follows as [`RemoteLog::follow`] does, as a host of `herd`'s members:
+    /// while it's open, requests addressed to this device are taken.
+    pub fn follow_as_host(&self, herd: &str, cursor: u64) -> Follower {
+        Follower {
+            hosting: true,
+            ..self.follow(herd, cursor)
         }
     }
 }
 
 /// One herd's log followed over the socket. When the socket drops it opens
 /// another from the last event it handed out, so it neither misses nor
-/// repeats one.
+/// repeats one. When compaction drops the events it still owes, it hands out
+/// the herd's snapshot and follows on after that.
 pub struct Follower {
     log: RemoteLog,
     herd: String,
     cursor: u64,
+    hosting: bool,
     socket: Option<Socket>,
 }
 
@@ -99,10 +176,11 @@ impl Follower {
             Some(socket) => socket,
             None => {
                 let mut socket = self.log.socket(&self.herd)?;
-                send(
-                    &mut socket,
-                    &json!({"type": "follow", "cursor": self.cursor}),
-                )?;
+                let mut follow = json!({"type": "follow", "cursor": self.cursor});
+                if self.hosting {
+                    follow["host"] = json!(true);
+                }
+                send(&mut socket, &follow)?;
                 self.socket.insert(socket)
             }
         };
@@ -148,6 +226,12 @@ impl Follow for Follower {
                     tries += 1;
                     std::thread::sleep(RECONNECT_BACKOFF * tries);
                 }
+                Err(LogError::CursorCompacted { .. }) => {
+                    self.socket = None;
+                    let snapshot = self.log.snapshot(&self.herd)?;
+                    self.cursor = snapshot.cursor;
+                    return Ok(Followed::Restarted(snapshot));
+                }
                 Err(e) => {
                     self.socket = None;
                     return Err(e);
@@ -160,7 +244,7 @@ impl Follow for Follower {
 
 impl HerdLog for RemoteLog {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        let mut socket = self.socket(herd)?;
+        let mut socket = self.open(herd, Some(write_id))?;
         send(
             &mut socket,
             &json!({"type": "write", "write_id": write_id, "body": body}),
@@ -212,7 +296,7 @@ impl HerdLog for RemoteLog {
     fn herds(&self) -> Result<Vec<String>, LogError> {
         let request = format!(
             "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            self.addr, self.token
+            self.address.host_port, self.token
         );
         let (status, reply) = exchange(&mut self.tls_stream()?, &request).map_err(transport)?;
         if status != 200 {
@@ -228,28 +312,55 @@ impl HerdLog for RemoteLog {
     }
 }
 
-/// An authority seen once, before any pin: the certificate it showed, for the human to check before the code is sent on a connection pinned to it.
+/// An authority seen once, before any pairing, its certificate checked as
+/// `join` requires before the code is asked for (D370).
 pub struct Pairing {
-    addr: SocketAddr,
-    fingerprint: [u8; 32],
+    address: Address,
+    certificate: Certificate,
 }
 
 impl Pairing {
-    pub fn connect(addr: SocketAddr) -> Result<Self> {
-        let mut stream = tls_stream(addr, &client_config(None)?)?;
+    /// Connects and checks the certificate against `pin`, or without one
+    /// through this machine's roots. A refusal never names the fingerprint
+    /// the server presented, so it can't be pasted back as a pin.
+    pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
+        let mut stream = tls_stream(&address, &client_config(None)?)?;
         stream.conn.complete_io(&mut stream.sock)?;
-        let fingerprint = match stream.conn.peer_certificates() {
-            Some([leaf, ..]) => fingerprint_of(leaf),
-            _ => anyhow::bail!("the authority showed no certificate"),
+        let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
+            anyhow::bail!("the authority showed no certificate");
+        };
+        let certificate = match pin {
+            Some(pin) if fingerprint_of(leaf) == pin => Ok(Certificate::Pinned(pin)),
+            Some(_) => Err(
+                "its certificate isn't the one --pin names, so the code wasn't sent; \
+                 check the pin against what `loopherd authority pair` printed on the authority's machine"
+                    .to_string(),
+            ),
+            None => match trusted_roots() {
+                Some(roots) => roots
+                    .verify_server_cert(leaf, intermediates, &address.name, &[], UnixTime::now())
+                    .map(|_| Certificate::Public)
+                    .map_err(|e| e.to_string()),
+                None => Err("this machine trusts no root certificates".to_string()),
+            }
+            .map_err(|why| {
+                format!(
+                    "its certificate doesn't chain to a root this machine trusts ({why}); \
+                     run `loopherd authority pair` on the authority's machine, \
+                     then the `loopherd authority join … --pin …` command it prints"
+                )
+            }),
         };
         stream.conn.send_close_notify();
         let _ = stream.conn.complete_io(&mut stream.sock);
-        Ok(Pairing { addr, fingerprint })
+        Ok(Pairing {
+            address,
+            certificate: certificate.map_err(anyhow::Error::msg)?,
+        })
     }
 
-    /// The SHA-256 of the certificate this connection was shown: the pin to keep.
-    pub fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
+    pub fn certificate(&self) -> Certificate {
+        self.certificate
     }
 
     /// Trades `code` for a token paired as `device`, per `docs/protocol.md`'s `POST /v1/pair`.
@@ -257,11 +368,11 @@ impl Pairing {
         let body = json!({ "code": code, "device": device }).to_string();
         let request = format!(
             "POST /v1/pair HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.addr,
+            self.address.host_port,
             body.len()
         );
-        let pinned = client_config(Some(self.fingerprint)).map_err(Refusal::transport)?;
-        let mut stream = tls_stream(self.addr, &pinned).map_err(Refusal::transport)?;
+        let checked = client_config(Some(self.certificate)).map_err(Refusal::transport)?;
+        let mut stream = tls_stream(&self.address, &checked).map_err(Refusal::transport)?;
         let (status, reply) = exchange(&mut stream, &request).map_err(Refusal::transport)?;
         match (status, reply["token"].as_str()) {
             (200, Some(token)) => Ok(token.to_string()),
@@ -299,27 +410,45 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-fn client_config(pin: Option<[u8; 32]>) -> Result<Arc<ClientConfig>> {
+/// A client checking the server's certificate as `certificate` says, or, with none, accepting whichever it shows.
+fn client_config(certificate: Option<Certificate>) -> Result<Arc<ClientConfig>> {
     let provider = provider();
-    let verifier = Arc::new(Pinned {
-        fingerprint: pin,
-        provider: provider.clone(),
-    });
-    let tls = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let fingerprint = match certificate {
+        Some(Certificate::Public) => {
+            let roots = trusted_roots().context("this machine trusts no root certificates")?;
+            return Ok(Arc::new(
+                builder.with_webpki_verifier(roots).with_no_client_auth(),
+            ));
+        }
+        Some(Certificate::Pinned(pin)) => Some(pin),
+        None => None,
+    };
+    let tls = builder
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    Ok(Arc::new(tls))
+        .with_custom_certificate_verifier(Arc::new(Pinned {
+            fingerprint,
+            provider,
+        }));
+    Ok(Arc::new(tls.with_no_client_auth()))
 }
 
-fn tls_stream(addr: SocketAddr, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
-    let tcp =
-        retry_port_clashes(|| TcpStream::connect(addr), CONNECT_BACKOFF).map_err(transport)?;
+/// The machine's trusted roots, or `SSL_CERT_FILE`'s and `SSL_CERT_DIR`'s when set; `None` when there are none.
+fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .ok()
+}
+
+fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
+    let tcp = retry_port_clashes(|| TcpStream::connect(address.socket), CONNECT_BACKOFF)
+        .map_err(transport)?;
     tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
-    let name = ServerName::try_from("localhost").map_err(transport)?;
-    let conn = ClientConnection::new(tls.clone(), name).map_err(transport)?;
+    let conn = ClientConnection::new(tls.clone(), address.name.clone()).map_err(transport)?;
     Ok(StreamOwned::new(conn, tcp))
 }
 
@@ -403,10 +532,21 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
     let message = frame["message"].as_str().unwrap_or_default().to_string();
     let write_id = write_id.unwrap_or_default().to_string();
     match frame["code"].as_str().unwrap_or_default() {
-        "bad_herd_name" => LogError::BadHerdName(herd.to_string()),
+        "bad_herd_name" => match frame["held"].as_str() {
+            Some(held) => LogError::CaseTwin {
+                herd: herd.to_string(),
+                held: held.to_string(),
+            },
+            None => LogError::BadHerdName(herd.to_string()),
+        },
         "unknown_herd" => LogError::UnknownHerd(herd.to_string()),
         "bad_write_id" => LogError::BadWriteId(write_id),
         "write_id_reused" => LogError::WriteIdReused(write_id),
+        "quota_exceeded" => LogError::QuotaExceeded { write_id, message },
+        "rate_limited" => LogError::RateLimited {
+            write_id,
+            retry_after_ms: frame["retry_after_ms"].as_u64().unwrap_or_default(),
+        },
         "cursor_ahead" => LogError::CursorAhead {
             cursor: frame["cursor"].as_u64().unwrap_or_default(),
             head: frame["head"].as_u64().unwrap_or_default(),
@@ -415,6 +555,9 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
             cursor: frame["cursor"].as_u64().unwrap_or_default(),
             compacted: frame["compacted"].as_u64().unwrap_or_default(),
         },
+        "host_not_connected" => {
+            LogError::HostNotConnected(frame["host"].as_str().unwrap_or_default().into())
+        }
         "internal" => LogError::Internal(message),
         code => LogError::Transport(format!("{code}: {message}")),
     }

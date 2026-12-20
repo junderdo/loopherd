@@ -3,11 +3,13 @@
 #
 # Takes no options. Installs a released loopherd as ~/.local/bin/loopherd, its
 # Claude hooks and skill, then, like scripts/install, offers the agent types,
-# the mattpocock-skills plugin, the herdr plugin and its key bindings, asking
-# on /dev/tty, runs `loopherd setup` and, last, `loopherd doctor`.
+# the mattpocock-skills plugin, the herdr plugin and its key bindings, and
+# allow rules for the shepherd's loopherd commands, asking
+# on /dev/tty, runs `loopherd setup`, prints a summary of what it chose and,
+# last, runs `loopherd doctor`.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, also asks none of the offers, saying so: it refreshes only the agent
-# types loopherd installed and names the skills plugin's update, as
+# types and allow rules loopherd installed and names the skills plugin's update, as
 # `scripts/install --update` does. LOOPHERD_VERSION=vX.Y.Z pins a
 # release; LOOPHERD_RELEASE_BASE replaces
 # https://github.com/junderdo/loopherd/releases. Unless it does, the installed
@@ -39,6 +41,13 @@ target() {
     *) die "no loopherd release for $(uname -s) $arch; releases are built for: $supported" ;;
   esac
   echo "$arch-$os"
+}
+
+# Lead defaults are asked by init, once a herd gets a lead. A pinned release
+# from before --skip-lead-defaults refuses it as a usage error, exit 2.
+run_setup() {
+  "$bin_dir/loopherd" setup --skip-lead-defaults </dev/null && return 0
+  [ $? -eq 2 ] && "$bin_dir/loopherd" setup </dev/null
 }
 
 need_tools() {
@@ -141,11 +150,11 @@ run_extras() {
   if [ "$1" = splash ]; then
     bash "$extras" splash <"$tty"
   elif [ -n "$updating" ]; then
-    bash "$extras" offers update update no no "$bin_dir/loopherd" <"$tty" ||
+    bash "$extras" offers update update no no update "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to update (said above); the rest of the install is unaffected"
   else
     LOOPHERD_EXTRAS_NO_TERMINAL="run this installer again in a terminal to be asked" \
-      LOOPHERD_EXTRAS_RELEASE=$tag bash "$extras" offers ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
+      LOOPHERD_EXTRAS_RELEASE=$tag LOOPHERD_EXTRAS_SUMMARY="$work/extras-summary" bash "$extras" offers ask ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to install (said above); the rest of the install is unaffected"
   fi
 }
@@ -182,13 +191,18 @@ main() {
   run_extras splash || exit
 
   mkdir -p "$bin_dir"
-  tmp=$(mktemp "$bin_dir/.loopherd.XXXXXX")
-  trap 'rm -rf "$work" "$tmp"' EXIT
-  cp "$work/loopherd" "$tmp"
-  chmod 755 "$tmp"
-  # A rename, so a running loopherd or a hook mid-call never sees a half-copied file.
-  mv -f "$tmp" "$bin_dir/loopherd"
-  say "installed $bin_dir/loopherd"
+  # An unchanged binary keeps its file, whose dev/ino brokers and doctor follow to spot a new one.
+  if [ -x "$bin_dir/loopherd" ] && command -v cmp >/dev/null && cmp -s "$work/loopherd" "$bin_dir/loopherd"; then
+    say "$bin_dir/loopherd is unchanged"
+  else
+    tmp=$(mktemp "$bin_dir/.loopherd.XXXXXX")
+    trap 'rm -rf "$work" "$tmp"' EXIT
+    cp "$work/loopherd" "$tmp"
+    chmod 755 "$tmp"
+    # A rename, so a running loopherd or a hook mid-call never sees a half-copied file.
+    mv -f "$tmp" "$bin_dir/loopherd"
+    say "installed $bin_dir/loopherd"
+  fi
   tag=$(installed_tag "$version")
 
   # </dev/null: under `curl | sh` stdin is this script. Setup reads /dev/tty.
@@ -196,10 +210,13 @@ main() {
   run_extras offers
   # Only once the hooks are in, so a failed install leaves the old record and update retries it.
   record_install "$tag" || unrecord_install
-  "$bin_dir/loopherd" setup </dev/null || say "setup failed; run loopherd setup once config.toml is fixed"
+  run_setup || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
-  say "next: loopherd herds"
+  # An update offers no extras, so the summary says none were offered.
+  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" --release "$tag" \
+    --extras "$work/extras-summary" </dev/null || say "couldn't print the summary"
+  say "next: loopherd start"
   # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
   "$bin_dir/loopherd" doctor </dev/null || true
 }

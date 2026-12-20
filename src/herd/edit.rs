@@ -6,14 +6,19 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
-use super::{Fix, Paths, check, one_default};
-use crate::line_ending::LineEnding;
+use super::{
+    CredentialsRefusal, Fix, HerdFile, NEW_CARDS, Paths, check, lead_defaults_or_off, one_default,
+    one_new_tasks, rename_new_cards,
+};
+use crate::authority::{Backed, Backups};
+use crate::line_ending;
 
 /// The value at dotted `key` in `herd`'s file, as TOML; an error when unset.
 pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
     let herds = &*paths.definitions;
-    let doc = parse(&herds.read(herd)?, &herds.location(herd)?)?;
+    let mut doc = parse(&herds.read(herd)?, &herds.location(herd)?)?;
     let keys = parse_key(key)?;
+    as_new_tasks(&mut doc, &keys)?;
     let mut item = doc.as_item();
     for k in &keys {
         item = match item.as_table_like().and_then(|t| t.get(k.get())) {
@@ -34,10 +39,22 @@ pub fn get(paths: &Paths, herd: &str, key: &str) -> Result<String> {
 pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
     let keys = parse_key(key)?;
     let (last, parents) = keys.split_last().context("empty key")?;
-    let mut value: Value = value
-        .parse()
-        .with_context(|| format!("{value} is not a TOML value; quote a string"))?;
-    edit(paths, herd, |doc| {
+    let parsed = value.parse::<Value>();
+    // A shepherd's name is a plain word, so it may go unquoted, even one TOML reads as a scalar.
+    let word = key == "shepherd"
+        && match &parsed {
+            Ok(v) => v.is_bool() || v.is_integer() || v.is_float(),
+            Err(_) => true,
+        };
+    let mut value: Value = match parsed {
+        _ if word => Value::from(value),
+        Ok(value) => value,
+        Err(e) => {
+            return Err(e).with_context(|| format!("{value} is not a TOML value; quote a string"));
+        }
+    };
+    edit(paths, herd, None, |doc| {
+        as_new_tasks(doc, &keys)?;
         let mut table = doc.as_table_mut() as &mut dyn TableLike;
         for k in parents {
             let item = table.entry_format(k).or_insert_with(|| {
@@ -69,7 +86,8 @@ pub fn set(paths: &Paths, herd: &str, key: &str, value: &str) -> Result<()> {
 pub fn unset(paths: &Paths, herd: &str, key: &str) -> Result<bool> {
     let keys = parse_key(key)?;
     let (last, parents) = keys.split_last().context("empty key")?;
-    edit(paths, herd, |doc| {
+    edit(paths, herd, None, |doc| {
+        as_new_tasks(doc, &keys)?;
         let mut table = Some(doc.as_table_mut() as &mut dyn TableLike);
         for k in parents {
             table = table
@@ -98,10 +116,12 @@ pub fn rewrite(paths: &Paths, herd: &str, was: &str, now: &str) -> Result<()> {
 
 /// Applies `change` to `herd`'s definition under its lock and, when it
 /// returns true, replaces the definition with the result, once that passes
-/// the checks `loopherd herds` makes.
+/// the checks `loopherd herds` makes. Given `backups`, the definition is
+/// backed up only once the result passes, so a refused change leaves none.
 pub(super) fn edit(
     paths: &Paths,
     herd: &str,
+    backups: Option<&mut Backups>,
     change: impl FnOnce(&mut DocumentMut) -> Result<bool>,
 ) -> Result<bool> {
     paths.definitions.update(
@@ -111,7 +131,13 @@ pub(super) fn edit(
             if !change(&mut doc)? {
                 return Ok(None);
             }
-            checked(paths, herd, file, original, &doc.to_string()).map(Some)
+            let text = checked(paths, herd, file, original, &doc.to_string())?;
+            if let Some(backups) = backups {
+                paths
+                    .definitions
+                    .back_up(Backed::Definition(herd), backups)?;
+            }
+            Ok(Some(text))
         }),
     )
 }
@@ -119,16 +145,49 @@ pub(super) fn edit(
 /// `text` in the line ending of `original`, which `file` held, once it
 /// passes the checks `loopherd herds` makes.
 fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -> Result<String> {
-    let text = LineEnding::of(original).apply(text);
-    // A file that was already invalid needs its own fix, whatever the edit.
-    let fix = match check(herd, original, paths, Fix::Commands) {
-        Ok(_) => Fix::Edit,
-        Err(_) => Fix::Commands,
-    };
-    check(herd, &text, paths, fix)
-        .and_then(|parsed| one_default(paths, herd, &parsed))
+    let text = line_ending::restore(original, text);
+    check_edit(paths, herd, original, &text)
+        .and_then(|parsed| introduces_no_second_default(paths, herd, original, &parsed))
         .with_context(|| format!("refused, {} is unchanged", file.display()))?;
     Ok(text)
+}
+
+/// Refuses an edit that leaves `herd` a second default on its repo, unless
+/// `original` was one already: that conflict isn't the edit's to block.
+fn introduces_no_second_default(
+    paths: &Paths,
+    herd: &str,
+    original: &str,
+    edited: &HerdFile,
+) -> Result<()> {
+    let refused = one_default(paths, herd, edited);
+    let already = toml::from_str::<HerdFile>(original)
+        .is_ok_and(|was| one_default(paths, herd, &was).is_err());
+    match already {
+        true => Ok(()),
+        false => refused,
+    }
+}
+
+/// `check` of `text`, an edit of `original`. A credentials refusal says what
+/// the edit must leave, unless `original` already broke the same rule: then
+/// only commands that fix the file as it stands can clear it.
+fn check_edit(paths: &Paths, herd: &str, original: &str, text: &str) -> Result<HerdFile> {
+    let defaults = lead_defaults_or_off(paths);
+    let refusal =
+        match check(herd, text, paths, &defaults).map_err(|e| e.downcast::<CredentialsRefusal>()) {
+            Ok(parsed) => return Ok(parsed),
+            Err(Err(other)) => return Err(other),
+            Err(Ok(refusal)) => refusal,
+        };
+    let already = check(herd, original, paths, &defaults)
+        .err()
+        .is_some_and(|e| {
+            e.downcast_ref::<CredentialsRefusal>()
+                .is_some_and(|was| was.rule.same_as(refusal.rule))
+        });
+    let fix = if already { Fix::Commands } else { Fix::Edit };
+    Err(CredentialsRefusal { fix, ..refusal }.into())
 }
 
 fn parse(text: &str, file: &Path) -> Result<DocumentMut> {
@@ -136,8 +195,30 @@ fn parse(text: &str, file: &Path) -> Result<DocumentMut> {
         .with_context(|| file.display().to_string())
 }
 
+/// For `lead.new_tasks`, renames `doc`'s `lead.new_cards` first, so the
+/// edit lands on the one switch rather than beside it; refuses a `[lead]`
+/// that sets both.
+fn as_new_tasks(doc: &mut DocumentMut, keys: &[Key]) -> Result<()> {
+    if !matches!(keys, [lead, switch] if lead.get() == "lead" && switch.get() == "new_tasks") {
+        return Ok(());
+    }
+    one_new_tasks(&doc.to_string(), "lead")?;
+    if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
+        rename_new_cards(lead);
+    }
+    Ok(())
+}
+
+/// Dotted `key`, with `lead.new_cards` read as `lead.new_tasks`.
 fn parse_key(key: &str) -> Result<Vec<Key>> {
-    Key::parse(key).with_context(|| format!("{key:?} is not a dotted key"))
+    let mut keys = Key::parse(key).with_context(|| format!("{key:?} is not a dotted key"))?;
+    if let [lead, switch] = keys.as_mut_slice()
+        && lead.get() == "lead"
+        && switch.get() == NEW_CARDS
+    {
+        *switch = Key::new("new_tasks");
+    }
+    Ok(keys)
 }
 
 #[cfg(all(test, unix))]
@@ -228,6 +309,48 @@ merge = false
     }
 
     #[test]
+    fn new_cards_and_new_tasks_name_one_lead_switch_written_as_new_tasks() {
+        let (_dir, paths) = herds(HERD);
+        set(&paths, "h", "lead.new_cards", "true").unwrap();
+        assert_eq!(
+            text(&paths),
+            HERD.replace("merge = false", "merge = false\nnew_tasks = true")
+        );
+        assert_eq!(get(&paths, "h", "lead.new_cards").unwrap(), "true");
+        assert!(unset(&paths, "h", "lead.new_cards").unwrap());
+        assert_eq!(text(&paths), HERD);
+
+        let old = HERD.replace("merge = false", "new_cards = false # mine\nmerge = false");
+        let (_dir, paths) = herds(&old);
+        assert_eq!(get(&paths, "h", "lead.new_tasks").unwrap(), "false");
+        set(&paths, "h", "lead.new_tasks", "true").unwrap();
+        assert_eq!(
+            text(&paths),
+            old.replace("new_cards = false", "new_tasks = true")
+        );
+
+        let (_dir, paths) = herds(&old);
+        assert!(unset(&paths, "h", "lead.new_tasks").unwrap());
+        assert_eq!(text(&paths), HERD);
+    }
+
+    #[test]
+    fn a_lead_setting_new_tasks_and_new_cards_refuses_their_edit_and_keeps_both() {
+        let both = HERD.replace(
+            "merge = false",
+            "new_tasks = false\nnew_cards = true\nmerge = false",
+        );
+        let (_dir, paths) = herds(&both);
+        for key in ["lead.new_tasks", "lead.new_cards"] {
+            let err = format!("{:#}", set(&paths, "h", key, "true").unwrap_err());
+            assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+            let err = format!("{:#}", unset(&paths, "h", key).unwrap_err());
+            assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        }
+        assert_eq!(text(&paths), both);
+    }
+
+    #[test]
     fn set_writes_a_leads_review_rounds() {
         let (_dir, paths) = herds(HERD);
         set(&paths, "h", "lead.review_rounds", "5").unwrap();
@@ -236,6 +359,26 @@ merge = false
             crate::herd::lead_config(&paths, "h").unwrap().review_rounds,
             5
         );
+    }
+
+    #[test]
+    fn set_and_unset_take_a_leads_regate_rounds_zero_included() {
+        let (_dir, paths) = herds(HERD);
+        let rounds = || crate::herd::lead_regate_rounds(&paths, "h").unwrap();
+        set(&paths, "h", "lead.regate_rounds", "0").unwrap();
+        assert_eq!(get(&paths, "h", "lead.regate_rounds").unwrap(), "0");
+        assert_eq!(rounds(), 0);
+
+        let config = crate::herd::config_file(&paths);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "[lead_defaults\n").unwrap();
+        assert_eq!(rounds(), 0, "the herd file's own value, config.toml broken");
+        fs::remove_file(&config).unwrap();
+
+        assert!(unset(&paths, "h", "lead.regate_rounds").unwrap());
+        assert_eq!(rounds(), crate::herd::DEFAULT_REGATE_ROUNDS);
+        let err = set(&paths, "h", "lead.regate_rounds", "-1").unwrap_err();
+        assert!(format!("{err:#}").contains("regate_rounds"), "{err:#}");
     }
 
     #[test]
@@ -294,6 +437,58 @@ merge = false
         )
         .unwrap();
         set(&paths, "h", "default", "false").unwrap();
+    }
+
+    #[test]
+    fn set_of_another_key_on_a_herd_already_a_second_default_goes_through() {
+        let (_dir, paths) = herds(&format!("default = true\n{HERD}"));
+        let other = "default = true\nrepo = \"/src/repo\"\n";
+        fs::write(paths.herds_dir().join("other.toml"), other).unwrap();
+
+        set(&paths, "h", "queue.max", "3").unwrap();
+
+        assert!(text(&paths).contains("max = 3"), "{}", text(&paths));
+    }
+
+    #[test]
+    fn set_names_a_herds_shepherd_bare_or_quoted_and_unset_returns_it_to_the_default() {
+        let (_dir, paths) = herds("repo = \"/src/repo\"\n");
+
+        set(&paths, "h", "shepherd", "caelum").unwrap();
+        assert_eq!(
+            text(&paths),
+            "repo = \"/src/repo\"\nshepherd = \"caelum\"\n"
+        );
+        set(&paths, "h", "shepherd", "\"cards\"").unwrap();
+        assert_eq!(text(&paths), "repo = \"/src/repo\"\nshepherd = \"cards\"\n");
+        for word in ["true", "7", "nan"] {
+            set(&paths, "h", "shepherd", word).unwrap();
+            let expected = format!("repo = \"/src/repo\"\nshepherd = \"{word}\"\n");
+            assert_eq!(text(&paths), expected);
+        }
+
+        assert!(unset(&paths, "h", "shepherd").unwrap());
+        assert_eq!(text(&paths), "repo = \"/src/repo\"\n");
+    }
+
+    #[test]
+    fn set_refuses_a_shepherd_name_that_cant_name_a_herdr_agent() {
+        let (_dir, paths) = herds("repo = \"/src/repo\"\n");
+        for (value, expected) in [
+            ("Caelum", "shepherd-<name> must match [a-z][a-z0-9_-]{0,31}"),
+            (
+                "a-name-longer-than-23-chars",
+                "at most 23 of a-z, 0-9, _ and -",
+            ),
+            ("\"\"", "at most 23 of a-z, 0-9, _ and -"),
+            ("shepherd", "the default shepherd is the unset key"),
+            ("shepherd-x", "name it without the shepherd- prefix"),
+            ("[1]", "invalid type"),
+        ] {
+            let err = format!("{:#}", set(&paths, "h", "shepherd", value).unwrap_err());
+            assert!(err.contains(expected), "{value}: {err}");
+            assert_eq!(text(&paths), "repo = \"/src/repo\"\n", "{value}");
+        }
     }
 
     const CREDENTIALS_HERD: &str = r#"repo = "/src/repo"
@@ -416,6 +611,25 @@ sandbox = "require"
     }
 
     #[test]
+    fn a_credentials_refusal_on_a_herd_invalid_for_another_reason_gives_advice_for_the_edit() {
+        let duplicated = format!("{CREDENTIALS_HERD}mcp_servers = [\"github\", \"github\"]\n");
+        let (_dir, paths) = herds(&duplicated);
+        let err = format!(
+            "{:#}",
+            set(&paths, "h", "lead.unix_sockets", "\"all\"").unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "make the edit leave lead.merge = true, or only one of lead.unix_sockets = \
+                 \"all\" and lead.merge_guard = \"credentials\""
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("run loopherd herd unset"), "{err}");
+        assert_eq!(text(&paths), duplicated);
+    }
+
+    #[test]
     fn set_and_unset_write_through_the_herd_definitions() {
         let (_dir, mut paths) = herds(HERD);
         let file = paths.herds_dir().join("h.toml");
@@ -485,14 +699,14 @@ sandbox = "require"
     }
 
     #[test]
-    fn a_mixed_file_takes_its_first_lines_ending() {
+    fn a_mixed_file_keeps_each_untouched_lines_ending_and_ends_new_ones_as_most_do() {
         let (_dir, paths) = herds("repo = \"/r\"\r\n\nworkspace = \"a\"\n");
         set(&paths, "h", "workspace", "\"b\"").unwrap();
-        assert_eq!(text(&paths), "repo = \"/r\"\r\n\r\nworkspace = \"b\"\r\n");
+        assert_eq!(text(&paths), "repo = \"/r\"\r\n\nworkspace = \"b\"\n");
 
         let (_dir, paths) = herds("repo = \"/r\"\n\r\nworkspace = \"a\"\r\n");
         set(&paths, "h", "workspace", "\"b\"").unwrap();
-        assert_eq!(text(&paths), "repo = \"/r\"\n\nworkspace = \"b\"\n");
+        assert_eq!(text(&paths), "repo = \"/r\"\n\r\nworkspace = \"b\"\r\n");
     }
 
     #[test]
@@ -541,8 +755,8 @@ sandbox = "require"
         assert_ne!(fs::metadata(&file).unwrap().ino(), before);
         assert_eq!(
             fs::read_dir(paths.herds_dir()).unwrap().count(),
-            2,
-            "h.toml and its lock"
+            3,
+            "h.toml, its lock and the folder's lock"
         );
     }
 
@@ -591,6 +805,7 @@ sandbox = "require"
                 format!("\"lead {{herd}} {round}\"")
             );
         }
-        crate::herd::check("h", &text(&paths), &paths, crate::herd::Fix::Edit).unwrap();
+        let defaults = crate::herd::lead_defaults_or_off(&paths);
+        crate::herd::check("h", &text(&paths), &paths, &defaults).unwrap();
     }
 }

@@ -264,6 +264,58 @@ pub fn report(
 
 const DIR: &str = "reports";
 
+/// The time of `name`'s latest report since its latest start, if it is a done
+/// report; an unreadable mailbox says none. A restart after a handoff in the
+/// run spawned at `spawned` doesn't end the search, and the handoff it
+/// answered, with any note between them, doesn't count.
+pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) -> Option<String> {
+    let Ok((mut entries, _)) = mailboxes.history(name) else {
+        return None;
+    };
+    // An older release may still append to the flat file, which reads first.
+    entries.sort_by(|a, b| a.at.cmp(&b.at));
+    let mut answered = false;
+    for (i, e) in entries.iter().enumerate().rev() {
+        match (&e.body, e.report()) {
+            (Body::Start { resumed: false }, _) if handoff_restart(&entries[..i], spawned) => {
+                answered = true;
+            }
+            (Body::Start { .. }, _) => return None,
+            (_, Some((Kind::Note, _))) if answered => {}
+            (_, Some((Kind::Handoff, _))) if answered => answered = false,
+            (_, Some((kind, _))) => return (kind == Kind::Done).then(|| e.at.clone()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a non-resumed start after `before`, entries in mailbox order,
+/// restarted the run spawned at `spawned` (its ledger `created`) from a
+/// handoff: its latest report other than a note, looking past revives, is a
+/// handoff from that run. A respawn after release can follow an earlier run's
+/// handoff too.
+pub fn handoff_restart(before: &[Entry], spawned: &str) -> bool {
+    let Ok(spawned) = humantime::parse_rfc3339_weak(spawned) else {
+        return false;
+    };
+    before
+        .iter()
+        .rev()
+        .find_map(|e| match (&e.body, e.report()) {
+            (Body::Start { resumed: true }, _) => None,
+            (Body::Start { .. }, _) => Some(None),
+            (_, Some((Kind::Note, _))) => None,
+            (_, Some((kind, _))) => Some(Some((kind, e))),
+            _ => None,
+        })
+        .flatten()
+        .is_some_and(|(kind, e)| {
+            kind == Kind::Handoff
+                && humantime::parse_rfc3339_weak(&e.at).is_ok_and(|at| at >= spawned)
+        })
+}
+
 /// The members' mailboxes and the cursors that read them.
 pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// Whether `name` has a mailbox in either layout.
@@ -288,6 +340,9 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// [`Mailboxes::reports`], leaving the cursor where it was until the
     /// caller saves `Pending`, once what was read is safely out.
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)>;
+    /// The unread `done` reports of `names`, by time, on a cursor of their
+    /// own that never passes their other reports nor reads behind `reports`'.
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)>;
     /// Each of `names` with an unread `stop`, `blocked` or `gone` entry,
     /// with its whole mailbox so a stop can be judged against what came
     /// before. Saving `Pending` marks everything read on the watch cursor,
@@ -316,6 +371,10 @@ impl FileMailboxes {
         FileMailboxes {
             dir: dir.to_path_buf(),
         }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 }
 
@@ -351,6 +410,10 @@ impl Mailboxes for FileMailboxes {
 
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
         reports_with(ledger, &self.dir, filter, Locked::Take)
+    }
+
+    fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)> {
+        unread_dones(&self.dir, names)
     }
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
@@ -539,6 +602,7 @@ impl Marks for FileMarks<'_> {
 
     fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
         let given_up = Instant::now() + wait;
+        let mut pause = Duration::from_millis(1);
         loop {
             if let Some(held) = self.try_hold(member, kind)? {
                 return Ok(held);
@@ -553,7 +617,8 @@ impl Marks for FileMarks<'_> {
                     humantime::format_duration(wait)
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
     }
 
@@ -697,12 +762,39 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         {
             return Err(not_plain());
         }
+        // A FIFO with no reader refuses a nonblocking write open.
+        #[cfg(unix)]
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENXIO)
+                && (path.symlink_metadata())
+                    .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type())) =>
+        {
+            return Err(not_plain());
+        }
+        // Windows refuses to open a directory before its type can be checked.
+        #[cfg(windows)]
+        Err(e)
+            if e.kind() == ErrorKind::PermissionDenied
+                && path.symlink_metadata().is_ok_and(|m| m.is_dir()) =>
+        {
+            return Err(not_plain());
+        }
         file => file?,
     };
-    if !file.metadata()?.is_file() || links(&file)? != 1 {
+    refuse_unless_plain(file)
+}
+
+/// Refuses `file` unless it is a plain file with one name. One with none was
+/// removed between its open and this check, so it is refused as missing.
+fn refuse_unless_plain(file: fs::File) -> std::io::Result<fs::File> {
+    if !file.metadata()?.is_file() {
         return Err(not_plain());
     }
-    Ok(file)
+    match links(&file)? {
+        0 => Err(std::io::Error::new(ErrorKind::NotFound, Removed)),
+        1 => Ok(file),
+        _ => Err(not_plain()),
+    }
 }
 
 #[cfg(unix)]
@@ -730,13 +822,29 @@ impl std::fmt::Display for NotPlain {
 
 impl std::error::Error for NotPlain {}
 
+/// Whether `e` refused a link, FIFO, hard link or directory at the path,
+/// which no change of mode lets through.
+pub fn refused_as_not_plain(e: &anyhow::Error) -> bool {
+    (e.chain())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
+        .any(|inner| inner.is::<NotPlain>())
+}
+
+#[derive(Debug)]
+struct Removed;
+
+impl std::fmt::Display for Removed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("was removed as it was opened")
+    }
+}
+
+impl std::error::Error for Removed {}
+
 /// How to fix a mailbox file at `path` that `e` couldn't read. A link, FIFO,
 /// hard link or directory there is refused whatever its mode, so it has to go.
 pub fn unreadable_fix(path: impl std::fmt::Display, e: &anyhow::Error) -> String {
-    let not_plain = (e.chain())
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.get_ref())
-        .any(|inner| inner.is::<NotPlain>());
-    if not_plain {
+    if refused_as_not_plain(e) {
         format!("remove or replace {path} with a plain file")
     } else {
         format!("make {path} readable")
@@ -921,28 +1029,37 @@ fn ends_in_newline(file: &mut fs::File) -> std::io::Result<bool> {
 /// The non-retired member of the herdr at `socket` that a process with
 /// `$HERDR_PANE_ID` set to `own_pane` and `lineage` as itself and its ancestors runs in. Pane ids repeat across herdr sessions,
 /// so an entry recorded without a socket matches only a caller that has none
-/// either.
+/// either, and one hosted on a machine other than `here` matches none.
 pub fn member_of_own_pane<'a>(
     entries: &'a BTreeMap<String, AgentRecord>,
     own_pane: &str,
     lineage: &[Process],
     socket: Option<&Path>,
+    here: Option<&str>,
 ) -> Option<&'a AgentRecord> {
-    entries
-        .values()
-        .find(|e| !e.retired && e.is_own_pane(own_pane, lineage) && e.socket.as_deref() == socket)
+    entries.values().find(|e| {
+        !e.retired
+            && e.hosted_elsewhere(here).is_none()
+            && e.is_own_pane(own_pane, lineage)
+            && e.socket.as_deref() == socket
+    })
 }
 
-/// The non-retired member of the herdr at `socket` in the pane herdr now
-/// calls `pane`, which a move to another workspace changes.
+/// The non-retired member of the herdr at `socket`, hosted `here`, in the
+/// pane herdr now calls `pane`, which a move to another workspace changes.
 pub fn member_in<'a>(
     entries: &'a BTreeMap<String, AgentRecord>,
     pane: &str,
     socket: Option<&Path>,
+    here: Option<&str>,
 ) -> Option<&'a AgentRecord> {
-    entries
-        .values()
-        .find(|e| !e.retired && e.pane_id == pane && e.socket.as_deref() == socket)
+    entries.values().find(|e| {
+        !e.retired
+            && e.hosted_elsewhere(here).is_none()
+            && e.pane_id == pane
+            && e.socket.is_some() == socket.is_some()
+            && e.on_herdr(socket)
+    })
 }
 
 pub fn reporter(ledger: &dyn Ledger, who: &Reporter) -> Result<String> {
@@ -957,12 +1074,18 @@ pub fn reporter(ledger: &dyn Ledger, who: &Reporter) -> Result<String> {
         return Ok(entry.name.clone());
     }
     let pane = who.own_pane.context("no HERDR_PANE_ID; pass --as <name>")?;
-    member_of_own_pane(&entries, pane, who.own_lineage, who.own_socket)
-        .map(|e| e.name.clone())
-        .ok_or_else(|| match who.own_socket {
-            Some(socket) => anyhow!("pane {pane} of {} is not a member", socket.display()),
-            None => anyhow!("pane {pane} is not a member"),
-        })
+    member_of_own_pane(
+        &entries,
+        pane,
+        who.own_lineage,
+        who.own_socket,
+        ledger.host(),
+    )
+    .map(|e| e.name.clone())
+    .ok_or_else(|| match who.own_socket {
+        Some(socket) => anyhow!("pane {pane} of {} is not a member", socket.display()),
+        None => anyhow!("pane {pane} is not a member"),
+    })
 }
 
 #[derive(Default)]
@@ -974,12 +1097,16 @@ pub struct Read {
 }
 
 impl Read {
-    /// Keeps only the entries `keep` passes, and their lines.
-    pub fn retain(&mut self, keep: impl Fn(&str, &Entry) -> bool) {
-        self.entries.retain(|(name, entry)| keep(name, entry));
-        self.lines = (self.entries.iter())
-            .flat_map(|(name, entry)| render(name, entry))
-            .collect();
+    /// The lines with each member that records who started it named `<member> (by <person>)`.
+    pub fn lines_naming_starters(&self, members: &BTreeMap<String, AgentRecord>) -> Vec<String> {
+        (self.entries.iter())
+            .flat_map(
+                |(name, entry)| match members.get(name).and_then(|m| m.started_by.as_ref()) {
+                    Some(started_by) => render(&format!("{name} (by {})", started_by.name), entry),
+                    None => render(name, entry),
+                },
+            )
+            .collect()
     }
 }
 
@@ -1089,6 +1216,25 @@ fn reports_with(
     let read = Read {
         lines: found
             .iter()
+            .flat_map(|(name, entry)| render(name, entry))
+            .collect(),
+        warnings,
+        entries: found,
+    };
+    Ok((read, pending))
+}
+
+fn unread_dones(dir: &Path, names: &[String]) -> Result<(Read, Pending)> {
+    let names: Vec<String> = mailboxes(dir)?
+        .into_iter()
+        .filter(|n| names.contains(n))
+        .collect();
+    let ((mut found, warnings), pending) = Cursor::Done.read(dir, &names, Locked::Take, |e| {
+        matches!(e.body, Body::Done { .. })
+    })?;
+    found.sort_by(|(_, a), (_, b)| a.at.cmp(&b.at));
+    let read = Read {
+        lines: (found.iter())
             .flat_map(|(name, entry)| render(name, entry))
             .collect(),
         warnings,
@@ -1531,12 +1677,14 @@ fn counted(n: u32, what: &str) -> Option<String> {
     }
 }
 
-/// How far into each member's file a reader has read, in bytes. `reports`
-/// and `watch` each keep their own.
+/// How far into each member's file a reader has read, in bytes. `reports`,
+/// the watch's wakes and its attended members' dones each keep their own.
 #[derive(Clone, Copy)]
 enum Cursor {
     Reports,
     Watch,
+    /// `done` reports alone, starting no earlier than `Reports`, which has shown what it passed.
+    Done,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1547,6 +1695,7 @@ impl Cursor {
         match self {
             Cursor::Reports => ".cursor",
             Cursor::Watch => ".watch-cursor",
+            Cursor::Done => ".done-cursor",
         }
     }
 
@@ -1591,6 +1740,10 @@ impl Cursor {
                 self.load(dir)?
             }
         };
+        let floor = match self {
+            Cursor::Done => Cursor::Reports.load(dir)?,
+            Cursor::Reports | Cursor::Watch => Offsets::default(),
+        };
         for name in names {
             let segments = match segments(dir, name) {
                 Ok((segments, warning)) => {
@@ -1606,7 +1759,8 @@ impl Cursor {
             for Segment { key, bytes } in segments {
                 let from = offsets.read_to(&key);
                 // Past the end: the file was truncated or replaced, so all of it is new.
-                let start = if from > bytes.len() { 0 } else { from };
+                let in_file = |offset| if offset > bytes.len() { 0 } else { offset };
+                let start = in_file(from).max(in_file(floor.read_to(&key)));
                 read.extend_from_slice(&bytes[..start]);
                 unread.extend_from_slice(&bytes[start..]);
                 pending.moves.push((key, from, bytes.len()));
@@ -1672,6 +1826,19 @@ mod portable_tests {
         assert_ne!(rewritten, first);
         assert_eq!(removed, None);
     }
+
+    #[test]
+    fn a_directory_at_a_mailbox_path_is_fixed_by_removing_or_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(mailbox_path(dir.path(), "lh-1")).unwrap();
+
+        let e = FileMailboxes::at(dir.path()).history("lh-1").unwrap_err();
+
+        assert_eq!(
+            unreadable_fix("the mailbox", &e),
+            "remove or replace the mailbox with a plain file"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1681,6 +1848,8 @@ mod tests {
 
     fn member(name: &str, pane: &str, herd: Option<&str>, retired: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,
@@ -1701,6 +1870,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(Into::into),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -1708,6 +1878,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -2091,6 +2262,43 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[test]
+    fn reports_name_who_started_each_member_that_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut started = member("lh-1", "w1:p1", None, false);
+        started.started_by = Some(crate::ledger::StartedBy {
+            person: "p-alice".into(),
+            name: "alice".into(),
+        });
+        let ledger = ledger(vec![started, member("lh-2", "w1:p2", None, false)]);
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Done,
+            "PR #9",
+            "2026-11-01T10:00:00Z",
+        );
+        send(
+            &ledger,
+            dir.path(),
+            "lh-2",
+            Kind::Note,
+            "hi",
+            "2026-11-01T11:00:00Z",
+        );
+
+        let read = reports(&ledger, dir.path(), &UNREAD).unwrap();
+
+        assert_eq!(
+            read.lines_naming_starters(&ledger.entries().unwrap()),
+            [
+                "lh-1 (by alice) done 2026-11-01 10:00 UTC PR #9",
+                "lh-2 note 2026-11-01 11:00 UTC hi",
+            ]
+        );
     }
 
     #[test]
@@ -2769,14 +2977,19 @@ mod tests {
         let target = dir.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
         fs::create_dir(dir.path().join("lh-1")).unwrap();
-        fs::hard_link(&target, dir.path().join("lh-1/mailbox.jsonl")).unwrap();
+        let mailbox = dir.path().join("lh-1/mailbox.jsonl");
+        fs::hard_link(&target, &mailbox).unwrap();
         let entry = Entry::new(at("2026-11-01T10:00:00Z"), Body::report(Kind::Note, "hi"));
 
         let err = FileMailboxes::at(dir.path())
             .append("lh-1", &entry)
             .unwrap_err();
 
-        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", mailbox.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
@@ -2797,18 +3010,37 @@ mod tests {
     }
 
     #[test]
+    fn a_file_removed_as_it_is_opened_is_refused_as_missing_not_as_not_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch-lead.fired");
+        fs::write(&path, "resumed\n").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let err = refuse_unless_plain(file).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
+        assert_eq!(err.to_string(), "was removed as it was opened");
+    }
+
+    #[test]
     fn a_mark_append_refuses_a_hard_link_and_leaves_it_whole() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("settings.json");
         fs::write(&target, "the human's settings").unwrap();
-        fs::hard_link(&target, dir.path().join("watch-lead.fired")).unwrap();
+        let mark = dir.path().join("watch-lead.fired");
+        fs::hard_link(&target, &mark).unwrap();
 
         let err = FileMailboxes::at(dir.path())
             .marks()
             .append("watch-lead", "fired", "resumed\n")
             .unwrap_err();
 
-        assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{}: isn't a plain file", mark.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "the human's settings");
     }
 
@@ -3128,6 +3360,39 @@ mod tests {
             reports(&ledger, dir.path(), &UNREAD).unwrap().lines,
             ["lh-1 note 2026-11-01 10:00 UTC new"]
         );
+    }
+
+    #[test]
+    fn a_replaced_file_shorter_than_the_reports_cursor_gives_its_done_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![member("lh-1", "w1:p1", None, false)]);
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Note,
+            "a long first report, longer than the done after it",
+            "2026-11-01T09:00:00Z",
+        );
+        reports(&ledger, dir.path(), &UNREAD).unwrap();
+        std::fs::remove_file(mailbox_path(dir.path(), "lh-1")).unwrap();
+        send(
+            &ledger,
+            dir.path(),
+            "lh-1",
+            Kind::Done,
+            "x",
+            "2026-11-01T10:00:00Z",
+        );
+        let names = ["lh-1".to_string()];
+        let read = || {
+            let (read, pending) = unread_dones(dir.path(), &names).unwrap();
+            pending.save().unwrap();
+            read.lines
+        };
+
+        assert_eq!(read(), ["lh-1 done 2026-11-01 10:00 UTC x"]);
+        assert!(read().is_empty(), "gave the done twice");
     }
 
     #[test]
@@ -3719,5 +3984,35 @@ mod tests {
             at("2026-11-01T09:00:00Z"),
         );
         assert_eq!(name.unwrap(), "zzz-live");
+    }
+
+    #[test]
+    fn a_report_skips_a_member_hosted_elsewhere_in_the_same_pane_and_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_herdr = |mut m: AgentRecord| {
+            m.socket = Some("/run/herdr.sock".into());
+            m
+        };
+        let mut away = on_herdr(member("aaa-away", "w1:p3", None, false));
+        away.host = Some("laptop".into());
+        let ledger = ledger(vec![
+            away,
+            on_herdr(member("zzz-here", "w1:p3", None, false)),
+        ]);
+        let who = Reporter {
+            own_pane: Some("w1:p3"),
+            own_socket: Some(Path::new("/run/herdr.sock")),
+            as_name: None,
+            own_lineage: &[],
+        };
+        let name = report(
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &who,
+            Kind::Note,
+            "hi",
+            at("2026-11-01T09:00:00Z"),
+        );
+        assert_eq!(name.unwrap(), "zzz-here");
     }
 }

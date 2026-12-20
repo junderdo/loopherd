@@ -138,6 +138,8 @@ pub struct Runs {
 pub trait Github {
     fn view(&self, pr: u64) -> Result<View>;
     fn runs(&self, sha: &str) -> Result<Runs>;
+    /// The commit `branch` is at now.
+    fn tip(&self, branch: &str) -> Result<String>;
     fn merge(&self, pr: u64, sha: &str) -> Result<()>;
 }
 
@@ -152,7 +154,10 @@ pub struct Owner {
 
 #[derive(Debug)]
 pub enum Gated {
-    Passed,
+    /// With the base commit the gate merged with.
+    Passed {
+        base: String,
+    },
     Failed(String),
     /// The broker refused the gate.
     Unrun(String),
@@ -168,6 +173,9 @@ pub trait Herd {
     fn merges(&self) -> bool;
     /// Whether the herd sets a `[lead] gate`.
     fn gates(&self) -> bool;
+    /// How many times a land gates again when its base's tip moved while
+    /// its gate ran; 0 skips the tip check.
+    fn regate_rounds(&self) -> u32;
     fn owner(&self, branch: &str) -> Option<Owner>;
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated>;
     /// Files a question for the human, as the lead's own.
@@ -209,35 +217,20 @@ pub fn land(
         true => None,
         false => herd.owner(&view.head_branch),
     };
-    let gated = match owner.is_some_and(|o| o.attended) {
+    let attended = owner.is_some_and(|o| o.attended);
+    if !attended && !herd.gates() {
+        return wake(
+            herd,
+            "its checks passed, but the herd sets no [lead] gate, so land ran none; \
+             gate it as before"
+                .into(),
+        );
+    }
+    let gated = match attended {
         true => "its checks",
-        false if !herd.gates() => {
-            return wake(
-                herd,
-                "its checks passed, but the herd sets no [lead] gate, so land ran none; \
-                 gate it as before"
-                    .into(),
-            );
-        }
-        false => match retried(herd, clock, |h| h.gate(sha, &view.base)) {
-            Retried::Done(Gated::Passed) => "its checks and gate",
-            Retried::Done(Gated::Failed(out)) => {
-                return wake(herd, format!("its gate failed: {out}"));
-            }
-            Retried::Done(Gated::Unrun(why)) => {
-                return wake(herd, format!("its gate didn't run: {why}"));
-            }
-            Retried::Done(Gated::Interrupted(why)) => {
-                return wake(
-                    herd,
-                    format!("its gate was interrupted before it decided: {why}"),
-                );
-            }
-            Retried::Stopped => return Ending::Stopped,
-            Retried::GaveUp(e) => return wake(herd, format!("no broker took its gate: {e:#}")),
-        },
+        false => "its checks and gate",
     };
-    match still_ready(pr, sha, &view.base, github, clock) {
+    match gated_on_the_tip(pr, sha, &view.base, attended, github, herd, clock) {
         Ok(()) => {}
         Err(Waited::Stopped) => return Ending::Stopped,
         Err(Waited::Woken(why)) => return wake(herd, why),
@@ -270,15 +263,70 @@ enum Waited {
     Woken(String),
 }
 
+/// Gates `sha` on `base` until the commit a passing gate merged with is
+/// still the base's tip, gating again at most [`Herd::regate_rounds`] times;
+/// an attended PR runs no gate, only the re-read.
+fn gated_on_the_tip(
+    pr: u64,
+    sha: &str,
+    base: &str,
+    attended: bool,
+    github: &dyn Github,
+    herd: &mut dyn Herd,
+    clock: &mut dyn Clock,
+) -> Result<(), Waited> {
+    if attended {
+        return still_ready(pr, sha, base, None, github, clock).map(drop);
+    }
+    let rounds = herd.regate_rounds();
+    let mut regates = 0;
+    loop {
+        let tested = gate(sha, base, herd, clock)?;
+        let checked = (rounds > 0).then_some(tested.as_str());
+        let Some(tip) = still_ready(pr, sha, base, checked, github, clock)? else {
+            return Ok(());
+        };
+        if regates == rounds {
+            return Err(Waited::Woken(format!(
+                "its base moved from {tested} to {tip} while its gate ran; gate it again"
+            )));
+        }
+        regates += 1;
+    }
+}
+
+/// The base commit `sha`'s gate merged with, once a broker took it and it passed.
+fn gate(
+    sha: &str,
+    base: &str,
+    herd: &mut dyn Herd,
+    clock: &mut dyn Clock,
+) -> Result<String, Waited> {
+    match retried(herd, clock, |h| h.gate(sha, base)) {
+        Retried::Done(Gated::Passed { base }) => Ok(base),
+        Retried::Done(Gated::Failed(out)) => Err(Waited::Woken(format!("its gate failed: {out}"))),
+        Retried::Done(Gated::Unrun(why)) => {
+            Err(Waited::Woken(format!("its gate didn't run: {why}")))
+        }
+        Retried::Done(Gated::Interrupted(why)) => Err(Waited::Woken(format!(
+            "its gate was interrupted before it decided: {why}"
+        ))),
+        Retried::Stopped => Err(Waited::Stopped),
+        Retried::GaveUp(e) => Err(Waited::Woken(format!("no broker took its gate: {e:#}"))),
+    }
+}
+
 /// The re-read after the gate: a check that failed or went pending, or a
-/// head or base that moved, while it ran blocks the merge.
+/// head or base that moved, while it ran blocks the merge. Given the
+/// `gated` base commit, a base tip that moved from it is returned.
 fn still_ready(
     pr: u64,
     sha: &str,
     base: &str,
+    gated: Option<&str>,
     github: &dyn Github,
     clock: &mut dyn Clock,
-) -> Result<(), Waited> {
+) -> Result<Option<String>, Waited> {
     let mut unread = 0;
     loop {
         match read(pr, sha, github) {
@@ -295,7 +343,22 @@ fn still_ready(
                     view.base
                 )));
             }
-            Ok(Read::Ready(_)) => return Ok(()),
+            Ok(Read::Ready(_)) => {
+                let Some(gated) = gated else { return Ok(None) };
+                match github.tip(base) {
+                    Ok(tip) if tip.eq_ignore_ascii_case(gated) => return Ok(None),
+                    Ok(tip) => return Ok(Some(tip)),
+                    Err(e) => {
+                        unread += 1;
+                        if unread >= UNREAD_LIMIT {
+                            return Err(Waited::Woken(format!(
+                                "its base's tip can't be read: {e:#}"
+                            )));
+                        }
+                        clock.sleep(POLL);
+                    }
+                }
+            }
             Ok(Read::Pending) => {
                 return Err(Waited::Woken(
                     "its checks went pending again while its gate ran".into(),
@@ -413,12 +476,13 @@ fn retried<T>(
 }
 
 /// GitHub through gh, run in the herd's repo with the broker's environment:
-/// a `credentials` lead's narrowed token.
+/// a `credentials` lead's narrowed token, unless a token is given.
 pub struct GhCli {
     repo: PathBuf,
     /// Origin's `owner/repo` on github.com, so gh never picks another remote.
     slug: Option<String>,
     program: PathBuf,
+    token: Option<String>,
 }
 
 const VIEW_FIELDS: &str = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository";
@@ -430,7 +494,13 @@ impl GhCli {
             repo,
             slug,
             program: "gh".into(),
+            token: None,
         }
+    }
+
+    /// Runs gh as `token`'s account, when given, in place of the environment's.
+    pub fn with_token(self, token: Option<String>) -> GhCli {
+        GhCli { token, ..self }
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
@@ -451,6 +521,9 @@ impl GhCli {
         let mut gh = Command::new(&self.program);
         gh.args(args);
         gh.current_dir(&self.repo).env("GH_PROMPT_DISABLED", "1");
+        if let Some(token) = &self.token {
+            gh.env("GH_TOKEN", token);
+        }
         let shown = format!("gh {}", args.join(" "));
         let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
             .with_context(|| format!("run {shown}"))?
@@ -491,6 +564,10 @@ impl Github for GhCli {
             "run", "list", "--commit", sha, "--json", fields, "--limit", "100",
         ];
         parse_runs(&self.gh(&args)?)
+    }
+
+    fn tip(&self, branch: &str) -> Result<String> {
+        parse_ref(&self.api(&format!("git/ref/heads/{}", path_escaped(branch)))?)
     }
 
     fn merge(&self, pr: u64, sha: &str) -> Result<()> {
@@ -654,6 +731,33 @@ fn check(entry: RollupJson) -> Check {
     Check { name, state }
 }
 
+/// `branch` with every byte a URL path can't hold as is percent-encoded,
+/// its `/` kept, so a `#` or `%` in it reaches GitHub.
+fn path_escaped(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn parse_ref(json: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Ref {
+        object: Object,
+    }
+    #[derive(Deserialize)]
+    struct Object {
+        sha: String,
+    }
+    let read: Ref = serde_json::from_str(json).context("read the branch's ref")?;
+    Ok(read.object.sha)
+}
+
 fn parse_runs(json: &str) -> Result<Runs> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -693,7 +797,8 @@ pub struct BrokerHerd<'a> {
 
 impl BrokerHerd<'_> {
     /// `op`'s answer from the lead's broker, or why it refused or failed
-    /// it; a busy, stopped or unreachable broker errs, to be asked again.
+    /// it; a busy or unreachable broker, or one that stopped before starting
+    /// it, errs, to be asked again.
     fn call(&self, op: &Op) -> Result<Result<(String, String, i32), Declined>> {
         match Client::for_lead(self.paths, self.lead).call(op) {
             Ok(answer) => Ok(Ok(answer)),
@@ -725,6 +830,12 @@ impl Herd for BrokerHerd<'_> {
         crate::herd::lead_gate(self.paths, self.herd).is_ok_and(|gate| !gate.is_empty())
     }
 
+    /// The built-in rounds when unreadable, keeping the tip check.
+    fn regate_rounds(&self) -> u32 {
+        crate::herd::lead_regate_rounds(self.paths, self.herd)
+            .unwrap_or(crate::herd::DEFAULT_REGATE_ROUNDS)
+    }
+
     fn owner(&self, branch: &str) -> Option<Owner> {
         let entries = self.ledger.entries().ok()?;
         let record = entries.into_values().find(|r| {
@@ -732,9 +843,8 @@ impl Herd for BrokerHerd<'_> {
                 && r.herd.as_deref() == Some(self.herd)
                 && r.branch.as_deref() == Some(branch)
         })?;
-        let merged = crate::herd::lead_checks(self.paths, self.herd)
+        let merged = crate::herd::member_checks(self.paths, self.herd)
             .ok()?
-            .0
             .merged;
         Some(Owner {
             attended: record.attended.is_some(),
@@ -748,7 +858,12 @@ impl Herd for BrokerHerd<'_> {
             base: Some(base.into()),
         };
         Ok(match self.call(&op)? {
-            Ok((_, _, 0)) => Gated::Passed,
+            Ok((out, _, 0)) => match crate::broker::gated_base(&out) {
+                Some(base) => Gated::Passed { base: base.into() },
+                None => Gated::Interrupted(format!(
+                    "its broker passed it without naming the base it merged with: {out}"
+                )),
+            },
             Ok((out, err, _)) => Gated::Failed([out, err].join("\n").trim().to_string()),
             Err(Declined::Failed(why)) => Gated::Interrupted(why),
             Err(refused) => Gated::Unrun(refused.to_string()),
@@ -783,12 +898,20 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const BASE: &str = "b000000000000000000000000000000000000000";
+
+    fn passed(base: &str) -> Gated {
+        Gated::Passed { base: base.into() }
+    }
 
     /// GitHub answering each `view` with the next of `views`, then the last
     /// again; a `None` fails the read.
     struct FakeGithub {
         views: RefCell<Vec<Option<View>>>,
         runs: RefCell<Vec<Runs>>,
+        /// Each `tip` read's answer in turn, then the last again; a `None` fails the read.
+        tips: RefCell<Vec<Option<String>>>,
+        tips_read: RefCell<Vec<String>>,
         merged: RefCell<Vec<(u64, String)>>,
         merge_fails: bool,
     }
@@ -802,6 +925,8 @@ mod tests {
             FakeGithub {
                 views: RefCell::new(views),
                 runs: RefCell::new(vec![Runs::default()]),
+                tips: RefCell::new(vec![Some(BASE.into())]),
+                tips_read: RefCell::new(vec![]),
                 merged: RefCell::new(vec![]),
                 merge_fails: false,
             }
@@ -809,6 +934,11 @@ mod tests {
 
         fn merges(&self) -> Vec<(u64, String)> {
             self.merged.borrow().clone()
+        }
+
+        fn with_tips(self, tips: &[&str]) -> FakeGithub {
+            *self.tips.borrow_mut() = tips.iter().map(|t| Some(t.to_string())).collect();
+            self
         }
     }
 
@@ -829,6 +959,11 @@ mod tests {
             Ok(next(&self.runs))
         }
 
+        fn tip(&self, branch: &str) -> Result<String> {
+            self.tips_read.borrow_mut().push(branch.into());
+            next(&self.tips).context("gh api: HTTP 502")
+        }
+
         fn merge(&self, pr: u64, sha: &str) -> Result<()> {
             if self.merge_fails {
                 bail!("gh pr merge: Head branch was modified");
@@ -841,6 +976,7 @@ mod tests {
     struct FakeHerd {
         merges: bool,
         gates: bool,
+        regate_rounds: u32,
         owner: Option<Owner>,
         /// Each gate's answer in turn; `None` is no broker to take it.
         gate_answers: Vec<Option<Gated>>,
@@ -856,6 +992,7 @@ mod tests {
             FakeHerd {
                 merges: true,
                 gates: true,
+                regate_rounds: 2,
                 owner: Some(Owner {
                     attended: false,
                     merged_check: true,
@@ -887,6 +1024,10 @@ mod tests {
             self.gates
         }
 
+        fn regate_rounds(&self) -> u32 {
+            self.regate_rounds
+        }
+
         fn owner(&self, _: &str) -> Option<Owner> {
             self.owner
         }
@@ -894,7 +1035,7 @@ mod tests {
         fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
             self.gated.push((sha.into(), base.into()));
             match self.gate_answers.is_empty() {
-                true => Ok(Gated::Passed),
+                true => Ok(passed(BASE)),
                 false => self.gate_answers.remove(0).context("no broker is running"),
             }
         }
@@ -1062,6 +1203,112 @@ mod tests {
             assert_eq!(herd.gated, [(SHA.to_string(), "main".to_string())]);
             assert_eq!(github.merges(), Vec::<(u64, String)>::new(), "{why}");
         }
+    }
+
+    const MOVED: [&str; 4] = [
+        "b100000000000000000000000000000000000000",
+        "b200000000000000000000000000000000000000",
+        "b300000000000000000000000000000000000000",
+        "b400000000000000000000000000000000000000",
+    ];
+
+    #[test]
+    fn a_base_tip_still_at_the_gated_commit_merges_after_one_gate() {
+        let github = FakeGithub::answering(vec![green()]).with_tips(&[BASE]);
+        let mut herd = FakeHerd {
+            gate_answers: vec![Some(passed(BASE))],
+            ..FakeHerd::merging()
+        };
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(herd.gated.len(), 1);
+        assert_eq!(*github.tips_read.borrow(), ["main"]);
+        assert_eq!(github.merges(), [(12, SHA.to_string())]);
+    }
+
+    #[test]
+    fn a_base_tip_that_moved_once_while_the_gate_ran_is_gated_again_then_merges() {
+        let github = FakeGithub::answering(vec![green()]).with_tips(&[MOVED[1]]);
+        let mut herd = FakeHerd {
+            gate_answers: vec![Some(passed(MOVED[0])), Some(passed(MOVED[1]))],
+            ..FakeHerd::merging()
+        };
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(ending, Ending::Merged);
+        let gate = (SHA.to_string(), "main".to_string());
+        assert_eq!(herd.gated, [gate.clone(), gate]);
+        assert_eq!(github.merges(), [(12, SHA.to_string())]);
+        assert_eq!(herd.woken, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_base_tip_moving_under_every_gate_wakes_the_lead_after_the_last_regate() {
+        let github =
+            FakeGithub::answering(vec![green()]).with_tips(&[MOVED[1], MOVED[2], MOVED[3]]);
+        let mut herd = FakeHerd {
+            gate_answers: (MOVED[..3].iter()).map(|b| Some(passed(b))).collect(),
+            ..FakeHerd::merging()
+        };
+
+        let ending = run(&github, &mut herd);
+
+        let text = format!(
+            "PR 12 at 0123456789ab: its base moved from {} to {} while its gate ran; \
+             gate it again; not merged",
+            MOVED[2], MOVED[3]
+        );
+        assert_eq!(ending, Ending::Woke(text.clone()));
+        assert_eq!(herd.woken, [text]);
+        assert_eq!(herd.gated.len(), 3, "the gate and two regates");
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn regate_rounds_set_the_regates_and_zero_merges_with_the_base_moved_unread() {
+        let github = FakeGithub::answering(vec![green()]).with_tips(&[MOVED[1]]);
+        let mut herd = FakeHerd {
+            regate_rounds: 0,
+            gate_answers: vec![Some(passed(MOVED[0]))],
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(run(&github, &mut herd), Ending::Merged);
+        assert_eq!(herd.gated.len(), 1);
+        assert_eq!(*github.tips_read.borrow(), Vec::<String>::new());
+
+        let github = FakeGithub::answering(vec![green()]).with_tips(&[MOVED[1], MOVED[2]]);
+        let mut herd = FakeHerd {
+            regate_rounds: 1,
+            gate_answers: vec![Some(passed(MOVED[0])), Some(passed(MOVED[1]))],
+            ..FakeHerd::merging()
+        };
+
+        let ending = run(&github, &mut herd);
+
+        let why = format!("its base moved from {} to {}", MOVED[1], MOVED[2]);
+        assert!(
+            matches!(&ending, Ending::Woke(text) if text.contains(&why)),
+            "{ending:?}"
+        );
+        assert_eq!(herd.gated.len(), 2);
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
+    fn an_unreadable_base_tip_is_read_again_then_merges() {
+        let github = FakeGithub::answering(vec![green()]);
+        *github.tips.borrow_mut() = vec![None, None, Some(BASE.into())];
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(herd.gated.len(), 1);
+        assert_eq!(github.tips_read.borrow().len(), 3);
     }
 
     #[test]
@@ -1316,7 +1563,7 @@ mod tests {
     fn a_gate_waits_out_a_restarting_broker_then_merges() {
         let github = FakeGithub::answering(vec![green()]);
         let mut herd = FakeHerd {
-            gate_answers: vec![None, None, Some(Gated::Passed)],
+            gate_answers: vec![None, None, Some(passed(BASE))],
             ..FakeHerd::merging()
         };
 
@@ -1391,7 +1638,29 @@ mod tests {
             repo: dir.into(),
             slug: Some("o/r".into()),
             program,
+            token: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_given_runs_every_gh_call_as_its_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = GhCli {
+            token: Some("lapuser-token".into()),
+            ..fake_gh(
+                dir.path(),
+                "echo \"$GH_TOKEN\" >> \"$(dirname \"$0\")/tokens\"\n",
+            )
+        };
+
+        gh.merge(12, "abc").unwrap();
+        gh.api("pulls/12").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tokens")).unwrap(),
+            "lapuser-token\nlapuser-token\n"
+        );
     }
 
     #[cfg(unix)]
@@ -1435,6 +1704,25 @@ esac
              api repos/o/r/actions/runs/5/jobs?per_page=100\n\
              api repos/o/r/actions/runs/6/jobs?per_page=100\n\
              api repos/o/r/commits/abc/status?per_page=100\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_reads_a_branch_s_tip_from_its_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            r#"echo '{"ref":"refs/heads/stack/base","object":{"sha":"abc","type":"commit"}}'
+"#,
+        );
+
+        assert_eq!(gh.tip("stack/base").unwrap(), "abc");
+        gh.tip("fix#12 100%").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("args")).unwrap(),
+            "api repos/o/r/git/ref/heads/stack/base\n\
+             api repos/o/r/git/ref/heads/fix%2312%20100%25\n"
         );
     }
 

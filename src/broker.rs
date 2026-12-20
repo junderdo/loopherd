@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
@@ -27,11 +27,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{Authority, Gates, Handoffs, Locks, Paused, ShepherdRecord};
+use crate::away::{Away, Wait};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
 use crate::herd::{AddRequest, Paths};
 use crate::herdr::Herdr;
+use crate::host_loop::requests::{self, Done};
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
 #[cfg(windows)]
@@ -67,6 +69,9 @@ pub enum Op {
         /// Leaves focus where it is after starting an attended member.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_focus: bool,
+        /// The machine to start the member on, when that isn't this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Prompt {
         name: String,
@@ -75,6 +80,9 @@ pub enum Op {
     Restart {
         name: String,
         force: bool,
+        /// Skips the `/clear`, for a pane a timed-out restart already cleared.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_only: bool,
     },
     /// The lead restarting itself once its turn after its handoff ends.
     RestartSelf,
@@ -154,6 +162,71 @@ pub struct Ctx<'a> {
     pub prs: &'a dyn PullRequests,
     /// Where a leaving member's Git LFS locks are freed (D299).
     pub lfs: &'a dyn crate::lfs_lock::LockServers,
+    /// How this machine reaches the hosts of members on other machines; `None` refuses them.
+    pub elsewhere: Option<&'a dyn Elsewhere>,
+    /// Where a feed reserves each name before it spawns; `None` on a herd with no authority.
+    pub reserve: Option<&'a dyn crate::feed::Reserve>,
+}
+
+/// A lead's step on a member whose host is disconnected waits for it (D328 item 8).
+pub const WAITING_EXIT: i32 = 6;
+
+/// While `host` is disconnected, records in `herd`'s log that `step` for
+/// `member` waits for it and returns the line saying so; once it's back,
+/// clears any such wait and returns `None`, so the step goes ahead.
+fn wait_for_host(
+    elsewhere: &dyn Elsewhere,
+    herd: &str,
+    member: &str,
+    host: &str,
+    step: &str,
+) -> Result<Option<String>> {
+    let away = elsewhere.away(herd)?;
+    let Some(since) = away.disconnected_since(host) else {
+        if away.waiting(member).is_some() {
+            elsewhere.set_waiting(herd, member, None)?;
+        }
+        return Ok(None);
+    };
+    let wait = Wait {
+        step: step.into(),
+        host: host.into(),
+    };
+    if away.waiting(member) != Some(&wait) {
+        elsewhere.set_waiting(herd, member, Some(&wait))?;
+    }
+    let line = crate::away::waiting_line(step, member, host, since);
+    Ok(Some(format!("{line}; try it again on a later pass")))
+}
+
+/// Has the machine that hosts a member run a request for it, through the
+/// authority this machine serves or joined.
+pub trait Elsewhere {
+    /// This machine's host label.
+    fn label(&self) -> &str;
+    /// Whether this machine serves the authority, rather than reaching a remote one.
+    fn serves(&self) -> bool;
+    /// Whether this machine is joined to its authority, where `retire`,
+    /// `release` and `restart` steer its own members alone.
+    fn joined(&self) -> bool {
+        false
+    }
+    /// Has `host` run `request` in `herd`, waiting up to `wait` for its answer.
+    fn send(
+        &self,
+        herd: &str,
+        host: &str,
+        request: &requests::Request,
+        wait: Duration,
+    ) -> Result<Done>;
+    /// What `herd`'s log holds of its members' hosts and the steps waiting for them.
+    fn away(&self, _herd: &str) -> Result<Away> {
+        Ok(Away::default())
+    }
+    /// Records in `herd`'s log that `wait` holds a step for `member`; `None` clears it.
+    fn set_waiting(&self, _herd: &str, _member: &str, _wait: Option<&Wait>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The session a Claude session lives on in, after any continuations.
@@ -188,6 +261,8 @@ pub struct Caller {
     pub lead: Option<ForLead>,
     /// When the broker's request was made; `None` run directly.
     pub requested: Option<SystemTime>,
+    /// Whose request `serve` runs this for; `None` is the host's own person.
+    pub requester: Option<crate::requester::Requester>,
 }
 
 /// Takes an operation's output as it is made.
@@ -252,6 +327,127 @@ impl Op {
         }
     }
 
+    /// The herd, host and request that carry this operation out on another
+    /// machine, for a member that machine hosts or an add placed there;
+    /// `None` runs it on this one, labelled `here`.
+    fn elsewhere(
+        &self,
+        ctx: &Ctx,
+        here: &str,
+    ) -> Result<Option<(String, String, requests::Request)>> {
+        if let Op::Add {
+            herd,
+            template,
+            params,
+            claude_args,
+            dry_run,
+            ready_timeout_secs,
+            host: Some(host),
+            ..
+        } = self
+            && host != here
+        {
+            if !claude_args.is_empty() {
+                bail!(
+                    "refused: an add on {host} takes its command line from the herd file alone; \
+                     drop the Claude arguments"
+                );
+            }
+            let request = requests::Request::Add {
+                template: template.clone(),
+                params: params.clone(),
+                dry_run: *dry_run,
+                ready_timeout: *ready_timeout_secs,
+            };
+            return Ok(Some((herd.clone(), host.clone(), request)));
+        }
+        let (name, request) = match self {
+            Op::Tell { name, text } => (
+                name,
+                requests::Request::Tell {
+                    member: name.clone(),
+                    text: text.clone(),
+                },
+            ),
+            Op::Retire {
+                name, close, force, ..
+            } => (
+                name,
+                requests::Request::Retire {
+                    member: name.clone(),
+                    close: *close,
+                    force: *force,
+                },
+            ),
+            Op::Release {
+                name,
+                keep_branch,
+                drop_branch,
+            } => (
+                name,
+                requests::Request::Release {
+                    member: name.clone(),
+                    keep_branch: *keep_branch,
+                    drop_branch: *drop_branch,
+                },
+            ),
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => (
+                name,
+                requests::Request::Restart {
+                    member: name.clone(),
+                    force: *force,
+                    resume_only: *resume_only,
+                },
+            ),
+            _ => return Ok(None),
+        };
+        let entries = ctx.ledger.entries()?;
+        let Some(record) = entries.get(name) else {
+            return Ok(None);
+        };
+        let Some(host) = record
+            .hosted_elsewhere(ctx.ledger.host())
+            .filter(|host| *host != here)
+        else {
+            return Ok(None);
+        };
+        if let Op::Retire { tab: Some(_), .. } = self {
+            bail!("refused: {name} runs on {host}, and --tab names a tab on this machine");
+        }
+        let herd = record.herd.clone().with_context(|| {
+            format!("refused: {name} runs on {host} in no herd, so no request reaches it")
+        })?;
+        Ok(Some((herd, host.to_string(), request)))
+    }
+
+    /// How long to wait for another machine to answer this operation: within
+    /// a lead's own wait in its broker, whose lane it holds meanwhile.
+    fn elsewhere_wait(&self, ctx: &Ctx) -> Duration {
+        let wait = match self {
+            Op::Add {
+                ready_timeout_secs, ..
+            } => ELSEWHERE_WAIT.max(Duration::from_secs(
+                (*ready_timeout_secs).min(MAX_READY_TIMEOUT_SECS) + 300,
+            )),
+            _ => ELSEWHERE_WAIT,
+        };
+        match &ctx.caller.lead {
+            Some(_) => {
+                let remote =
+                    crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
+                wait.min(
+                    self.answer_within(remote)
+                        .saturating_sub(Duration::from_secs(10)),
+                )
+            }
+            None => wait,
+        }
+    }
+
     /// How long a lead waits for its broker to answer, `remote` being the
     /// broker's git timeout.
     fn answer_within(&self, remote: Duration) -> Duration {
@@ -278,6 +474,48 @@ impl Op {
 
     /// Carries the operation out, returning its exit code.
     fn carry_out(&self, ctx: &mut Ctx, sink: &mut dyn Sink) -> Result<i32> {
+        if let (
+            Op::Add {
+                host: Some(host), ..
+            },
+            None,
+        ) = (self, ctx.elsewhere)
+        {
+            bail!("refused: --host {host}: this machine has no host label to reach {host} from");
+        }
+        let steers = |e: &dyn Elsewhere| {
+            !e.joined()
+                || !matches!(
+                    self,
+                    Op::Retire { .. } | Op::Release { .. } | Op::Restart { .. }
+                )
+        };
+        if let Some(elsewhere) = ctx.elsewhere.filter(|e| steers(*e))
+            && let Some((herd, host, request)) = self.elsewhere(ctx, elsewhere.label())?
+        {
+            if matches!(self, Op::Add { .. }) && ctx.caller.lead.is_some() {
+                bail!(
+                    "refused: a lead adds members on its herd's host alone, where its broker \
+                     checks their worktrees; the shepherd may add one on {host}"
+                );
+            }
+            if ctx.caller.lead.is_some()
+                && let Op::Tell { name, .. }
+                | Op::Retire { name, .. }
+                | Op::Release { name, .. }
+                | Op::Restart { name, .. } = self
+                && let Some(line) = wait_for_host(elsewhere, &herd, name, &host, self.command())?
+            {
+                sink.err(&line);
+                return Ok(WAITING_EXIT);
+            }
+            let done = elsewhere.send(&herd, &host, &request, self.elsewhere_wait(ctx))?;
+            match done.code {
+                0 => sink.out(&done.message),
+                _ => sink.err(&done.message),
+            }
+            return Ok(done.code);
+        }
         match self {
             Op::Tell { name, text } => {
                 let told = crate::tell::tell(ctx.herdr, name, text, crate::tell::WORKING_TIMEOUT)?;
@@ -297,6 +535,7 @@ impl Op {
                 dry_run,
                 ready_timeout_secs,
                 no_focus,
+                ..
             } => {
                 let req = AddRequest {
                     herd: herd.clone(),
@@ -307,6 +546,7 @@ impl Op {
                     return_pane: ctx.caller.pane.clone(),
                     focus: !no_focus,
                     sandbox: crate::sandbox::probe,
+                    requester: ctx.caller.requester.clone(),
                 };
                 add(ctx, &req, *dry_run, sink)
             }
@@ -316,7 +556,11 @@ impl Op {
                 sink.out(&format!("prompted {name}"));
                 Ok(0)
             }
-            Op::Restart { name, force } => restart(ctx, name, *force, sink),
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => restart(ctx, name, *force, *resume_only, sink),
             Op::RestartSelf => {
                 let caller = &ctx.caller;
                 let state = ctx.paths.state.as_path();
@@ -413,6 +657,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
             now: SystemTime::now(),
         }),
         &crate::watch::WatchLocks::in_state(&ctx.paths.state),
+        &crate::away::read(ctx.elsewhere, &*ctx.ledger, Some(herd)),
     )?;
     if !out.stdout.is_empty() {
         sink.out(out.stdout.trim_end_matches('\n'));
@@ -508,7 +753,10 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
-    let checked = format!("gate {sha} merged with {} {}", merged.base, merged.base_sha);
+    for left in &merged.left {
+        sink.out(&format!("warning: {left}"));
+    }
+    let checked = checked_line(&sha, &merged.base, &merged.base_sha);
     let failure = match merged.conflicts.is_empty() {
         false => Some(format!(
             "it doesn't merge cleanly; conflicts in:\n{}",
@@ -553,6 +801,21 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+fn checked_line(sha: &str, base: &str, base_sha: &str) -> String {
+    format!("gate {sha} merged with {base} {base_sha}")
+}
+
+/// The base commit the gate that answered `out` merged with, read from
+/// its [`checked_line`]; a branch name holds no space.
+pub fn gated_base(out: &str) -> Option<&str> {
+    let merged = out.lines().find_map(|line| {
+        let (_, merged) = line.strip_prefix("gate ")?.split_once(" merged with ")?;
+        Some(merged)
+    })?;
+    let (_, base_sha) = merged.split_once(' ')?;
+    base_sha.split_once(':').map(|(base_sha, _)| base_sha)
 }
 
 /// Why `sha`'s changes to `lockable` paths fail the gate: any its member
@@ -668,7 +931,9 @@ fn own_record(
 }
 
 /// The longest ready timeout a lead may ask for.
-const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
+pub(crate) const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
+/// How long another machine has to answer a request sent for one of its members.
+pub(crate) const ELSEWHERE_WAIT: Duration = Duration::from_secs(600);
 
 /// Long enough for `scripts/install` to build a release binary.
 const AFTER_MERGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -703,6 +968,10 @@ fn feed_request<'a>(
         lead: caller.lead.clone(),
         sandbox: crate::sandbox::probe,
         lfs: ctx.lfs,
+        requester: caller.requester.clone(),
+        // Only an authority this machine serves takes its ledger writes for another host's member.
+        elsewhere: ctx.elsewhere.filter(|e| e.serves()),
+        reserve: ctx.reserve.filter(|_| !dry_run),
     })
 }
 
@@ -721,6 +990,7 @@ fn feed(
         let mut fed =
             crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
         drop(lock);
+        crate::feed::send_elsewhere(&req, &mut fed);
         for line in &fed.lines {
             sink.out(line);
         }
@@ -783,7 +1053,13 @@ fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> R
     Ok(code)
 }
 
-fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Result<i32> {
+fn restart(
+    ctx: &mut Ctx,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+    sink: &mut dyn Sink,
+) -> Result<i32> {
     let (herdr, procs) = (ctx.herdr, ctx.procs);
     let pane_shell = |pane: &str| -> Result<Option<Process>> {
         Ok(herdr.shell_pid(pane)?.and_then(|pid| {
@@ -795,6 +1071,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
     let req = RestartRequest {
         name,
         force,
+        resume_only,
         own_pane: caller.pane.as_deref(),
         own_lineage: &caller.lineage,
         pane_shell: &pane_shell,
@@ -802,6 +1079,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
         mailboxes: ctx.mailboxes,
         handoffs: ctx.handoffs,
         paths: ctx.paths,
+        procs: ctx.procs,
         caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -826,6 +1104,9 @@ fn retire(
 ) -> Result<i32> {
     use crate::ledger::Outcome;
     use crate::retire::{refuse_own_lead, refuse_unfinished, retire_and_close};
+    if let Some(record) = ctx.ledger.entries()?.get(name) {
+        crate::retire::refuse_hosted_elsewhere(record, ctx.ledger.host())?;
+    }
     let caller = &ctx.caller;
     let pane = caller.pane.as_deref().map(|id| tool_hook::Pane {
         id,
@@ -975,6 +1256,7 @@ impl Ctx<'_> {
             caller.pane.as_deref(),
             &caller.lineage,
             caller.socket.as_deref(),
+            self.ledger.host(),
             caller.workspace.clone(),
         ))
     }
@@ -1157,6 +1439,11 @@ pub struct Host<'a> {
     /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process, with
     /// status [`LEASH_ABANDONED`].
     pub leash: Option<u32>,
+    /// The `PATH` the broker took on from its lead's launch record as it
+    /// started. It pays off a restart owed for that `PATH`, or for none named.
+    pub path: Option<String>,
+    pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
+    pub reserve: Option<&'a (dyn crate::feed::Reserve + Sync)>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -1241,9 +1528,11 @@ pub fn serve<A: Authority + Clone + Send>(
         text: format!("{remote}\n{MARKS}\n{binary}"),
     };
     record.write();
-    // Its process took on the lead's PATH as it started, which is what a restart owed is for.
     // Before its pid: a restart that reads the pid then owes itself again, after this clears it.
-    let _ = std::fs::remove_file(owed_file(paths, lead));
+    pay_off_restart(paths, lead, |owed| match owed {
+        Owed::Any => true,
+        Owed::Path(path) => *path == host.path,
+    });
     write_replacing(&pid_file(paths, lead), &std::process::id().to_string())?;
     let _pid = RemovedOnExit(pid_file(paths, lead));
     let herd = sandbox::Lead::kept(paths, lead)?
@@ -1740,11 +2029,20 @@ impl Broker<'_> {
             return false;
         }
         let started = replies.join(format!("{id}.started"));
-        if let Err(e) = std::fs::write(&started, start_mark(op)) {
-            let why = format!(
-                "the broker couldn't mark {} started, so it didn't run it: {e}",
-                op.command()
-            );
+        let marked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&started)
+            .and_then(|mut file| file.write_all(&start_mark(op)));
+        if let Err(e) = marked {
+            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                interrupted_by_a_dead_broker(self.lead, op)
+            } else {
+                format!(
+                    "the broker couldn't mark {} started, so it didn't run it: {e}",
+                    op.command()
+                )
+            };
             write_reply(replies, id, &Reply::Failed(why));
             requests.remove(name);
             return true;
@@ -1770,7 +2068,7 @@ impl Broker<'_> {
         op: &Op,
         id: &str,
     ) -> Reply {
-        match self.refusal(ledger, op) {
+        match self.refusal(ledger, mailboxes, op) {
             Ok(Some(why)) => return Reply::Refused(why),
             Ok(None) => {}
             Err(e) => return Reply::Failed(format!("{e:#}")),
@@ -1799,6 +2097,8 @@ impl Broker<'_> {
             spawn_waiter: self.host.spawn_waiter,
             prs: self.host.prs,
             lfs: self.host.lfs,
+            elsewhere: self.host.elsewhere.map(|e| e as &dyn Elsewhere),
+            reserve: self.host.reserve.map(|r| r as &dyn crate::feed::Reserve),
         };
         let mut kept = Kept::default();
         let carried = op.carry_out(&mut ctx, &mut kept);
@@ -1839,12 +2139,18 @@ impl Broker<'_> {
                 herd: self.herd.into(),
             }),
             requested: None,
+            requester: None,
         })
     }
 
     /// Why `op` is outside the lead's reach: its own herd's unretired
     /// workers, and the templates of its herd's file.
-    fn refusal(&self, ledger: &dyn Ledger, op: &Op) -> Result<Option<String>> {
+    fn refusal(
+        &self,
+        ledger: &dyn Ledger,
+        mailboxes: &dyn Mailboxes,
+        op: &Op,
+    ) -> Result<Option<String>> {
         let (lead, herd) = (self.lead, self.herd);
         let target = match op.reach() {
             Reach::Herd(other) if other != herd => {
@@ -1898,6 +2204,9 @@ impl Broker<'_> {
         if target == SHEPHERD {
             return Ok(Some(format!("{target} is the shepherd; {reach}")));
         }
+        if crate::context::is_shepherd(target) {
+            return Ok(Some(format!("{target} is a shepherd; {reach}")));
+        }
         if target == lead {
             let hint = match op {
                 Op::Restart { .. } => "; it restarts itself with loopherd restart --self",
@@ -1918,7 +2227,7 @@ impl Broker<'_> {
             None => Some(format!("{target} is in no herd; {reach}")),
             Some(other) if other != herd => Some(format!("{target} is in herd {other}; {reach}")),
             Some(_) if record.is_lead() => Some(format!("{target} is a lead; {reach}")),
-            // A tell is how the lead sends a grill's failing PR back to it (D250).
+            // A tell, once its PR is up, is how the lead sends a grill's failing PR back to it (D250).
             Some(_)
                 if record.attended.is_some()
                     && !matches!(op, Op::Read { .. } | Op::Tell { .. }) =>
@@ -1931,6 +2240,17 @@ impl Broker<'_> {
                 Some(format!(
                     "{target} is attended: the human works in its pane, so {lead} leaves it to them \
                  for its whole life; {what_remains} (D112)"
+                ))
+            }
+            Some(_)
+                if record.attended.is_some()
+                    && matches!(op, Op::Tell { .. })
+                    && crate::report::done_since_start(mailboxes, target, &record.created)
+                        .is_none() =>
+            {
+                Some(format!(
+                    "{target} is attended and hasn't reported done since its start; tell it only \
+                     once its PR is up (D112/D250)"
                 ))
             }
             Some(_) if record.may_be_lead() => Some(format!(
@@ -2474,7 +2794,7 @@ pub enum Declined {
     /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
     Busy(String),
     Refused(String),
-    /// It ran and erred.
+    /// It ran and erred, or may have partly run before its broker stopped.
     Failed(String),
 }
 
@@ -2593,6 +2913,19 @@ impl Client {
                 };
             }
             if stopped {
+                // The lock again after the mark: a broker revived meanwhile, which takes the
+                // lock before marking, may have marked it itself and will answer it.
+                let marked = self.replies.join(format!("{id}.started")).exists();
+                if held(&self.lock) || live_stop(&self.stop, &self.restart).is_some() {
+                    continue;
+                }
+                if marked {
+                    return Err(Declined::Failed(format!(
+                        "{}; the shepherd's loopherd revive --name {lead} starts the broker again",
+                        interrupted_by_a_dead_broker(lead, op)
+                    ))
+                    .into());
+                }
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -2704,7 +3037,10 @@ pub fn find_lead(
     pane: Option<&tool_hook::Pane>,
     shepherd: impl FnOnce() -> bool,
 ) -> Option<Found> {
-    if let Some(lead) = sandbox::calling_lead(paths, procs, me).ok().flatten() {
+    if let Some(lead) = sandbox::calling_lead(paths, ledger, procs, me)
+        .ok()
+        .flatten()
+    {
         return Some(Found::Lineage(lead));
     }
     if shepherd() {
@@ -2731,25 +3067,51 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// a broker already serves `lead`, and waits until it serves. Fails, naming
 /// the holder, when the lock stays held with nothing recorded in it.
 pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
-    let exe = runnable_exe().with_context(|| {
+    start_from(
+        paths,
+        lead,
+        std::env::current_exe(),
+        &|path| path.exists(),
+        &mut |exe| spawn(paths, lead, exe).map(|_| ()),
+    )
+}
+
+fn start_from(
+    paths: &Paths,
+    lead: &str,
+    current_exe: std::io::Result<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+    spawn: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<bool> {
+    let exe = runnable_from(current_exe, exists).with_context(|| {
         format!("{lead}'s broker can't start; run loopherd revive --name {lead} to try again")
     })?;
     start_with(paths, lead, &process::ProcFs, START_TIMEOUT, &mut || {
-        spawn(paths, lead, &exe).map(|_| ())
+        spawn(&exe)
     })
 }
 
-/// This binary, or `loopherd` on PATH once a reinstall has moved a new one over it.
+/// This binary, or once a reinstall has moved a new one over it, the file now at its
+/// path, or `loopherd` on PATH when that is gone too.
 pub fn runnable_exe() -> Result<PathBuf> {
+    runnable_from(std::env::current_exe(), &|path| path.exists())
+}
+
+fn runnable_from(
+    current_exe: std::io::Result<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf> {
     Ok(runnable(
-        std::env::current_exe().context("find the loopherd binary")?,
+        current_exe.context("find the loopherd binary")?,
+        exists,
     ))
 }
 
-fn runnable(exe: PathBuf) -> PathBuf {
-    match exe.to_string_lossy().ends_with(DELETED) {
-        true => PathBuf::from("loopherd"),
-        false => exe,
+fn runnable(exe: PathBuf, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    match exe.to_string_lossy().strip_suffix(DELETED) {
+        Some(path) if exists(Path::new(path)) => path.into(),
+        Some(_) => PathBuf::from("loopherd"),
+        None => exe,
     }
 }
 
@@ -2823,7 +3185,8 @@ fn start_with(
         }
         if Instant::now() >= given_up {
             let recorded = serving_pid(paths, lead);
-            let pid = recorded.filter(|&pid| is_broker(procs, pid, lead));
+            let cmdline = recorded.and_then(|pid| procs.cmdline(pid));
+            let pid = recorded.filter(|_| cmdline.as_deref().is_some_and(|a| is_broker(a, lead)));
             let (holder, fix) = match pid {
                 Some(pid) => (
                     format!("pid {pid}"),
@@ -2832,7 +3195,7 @@ fn start_with(
                 None => (
                     format!(
                         "a process that recorded no pid{}",
-                        not_a_broker(recorded, lead)
+                        not_a_broker(recorded, cmdline.is_some(), lead)
                     ),
                     format!(
                         "stop it yourself (pgrep -f 'loopherd broker {lead}' finds it), then run \
@@ -3170,7 +3533,7 @@ pub fn inherited_lock() -> Option<std::fs::File> {
 
 /// `file` as `lead`'s lock, when it is that lock file and holds its flock.
 fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
-    let held = FileId::of_meta(&file.metadata().ok()?)?;
+    let held = FileId::of_file(&file)?;
     if Some(held) != FileId::of(&lock_file(paths, lead)) {
         return None;
     }
@@ -3219,16 +3582,16 @@ fn restart_broker_with(
 ) -> Result<()> {
     validate_name(lead)?;
     // Held until it returns: what makes its stop live, to brokers and to leads in any pid namespace.
+    // Records this process, as a lead holding the lock can't, so a lead's hold hides no restart owed.
     let restart = restart_file(paths, lead);
-    let Some(_restarting) = take_lock_at(&restart)? else {
+    let Some(_restarting) = take_lock_at(&restart, Lock::try_take)? else {
         bail!(
             "another loopherd broker-restart {lead} is running, or a process (a sandboxed lead's \
              loopherd, say) holds {} locked",
             restart.display()
         );
     };
-    let owed = owed_file(paths, lead);
-    write_replacing(&owed, "")?;
+    owe_any_restart(paths, lead)?;
     let stop = stop_file(paths, lead);
     // A killed restart's leftover, which a broker given its pid would obey.
     let _ = std::fs::remove_file(&stop);
@@ -3237,13 +3600,16 @@ fn restart_broker_with(
     let old = loop {
         if !running(paths, lead) {
             let started = start().with_context(|| format!("start {lead}'s broker"))?;
-            let _ = std::fs::remove_file(&owed);
+            pay_off_restart(paths, lead, |owed| matches!(owed, Owed::Any));
             sink.out(&format!("started {lead}'s broker: pid {}", started.pid()));
             warn_of_another_binary(paths, lead, started, exe, path, sink);
             return Ok(());
         }
         let recorded = serving_pid(paths, lead);
-        if let Some(pid) = recorded.filter(|&pid| is_broker(procs, pid, lead)) {
+        let cmdline = recorded.and_then(|pid| procs.cmdline(pid));
+        if let Some(pid) =
+            recorded.filter(|_| cmdline.as_deref().is_some_and(|a| is_broker(a, lead)))
+        {
             break pid;
         }
         if Instant::now() >= given_up {
@@ -3253,13 +3619,13 @@ fn restart_broker_with(
                  loopherd that holds it locked. Stop such a broker yourself (pgrep -f 'loopherd \
                  broker {lead}' finds it); with none to find, the lock is the lead's, so run \
                  loopherd broker-restart {lead} again once its loopherd command ends",
-                not_a_broker(recorded, lead)
+                not_a_broker(recorded, cmdline.is_some(), lead)
             );
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     // Again: a broker that was still starting as this began has cleared it since.
-    write_replacing(&owed, "")?;
+    owe_any_restart(paths, lead)?;
     // What a new broker would fail on at once, so the old one isn't stopped for nothing.
     lead_env(paths, lead).with_context(|| {
         format!(
@@ -3301,7 +3667,7 @@ fn restart_broker_with(
              no broker"
         )
     })?;
-    let _ = std::fs::remove_file(&owed);
+    pay_off_restart(paths, lead, |owed| matches!(owed, Owed::Any));
     sink.out(&format!(
         "restarted {lead}'s broker: pid {old} stopped, pid {} serves",
         new.pid()
@@ -3394,19 +3760,26 @@ fn serving_pid(paths: &Paths, lead: &str) -> Option<u32> {
     alive(pid).then_some(pid)
 }
 
-/// Whether `pid` runs as `lead`'s broker: a killed broker's pid file outlives it, and the
-/// kernel may hand its pid to any process.
-fn is_broker(procs: &dyn Procs, pid: u32, lead: &str) -> bool {
-    procs
-        .cmdline(pid)
-        .is_some_and(|args| args.windows(2).any(|w| w[0] == "broker" && w[1] == lead))
+/// Whether a recorded pid's `args` are `lead`'s broker's: a killed broker's pid file outlives
+/// it, and the kernel may hand its pid to any process. A `--check` probe isn't the broker.
+fn is_broker(args: &[String], lead: &str) -> bool {
+    matches!(args, [_, verb, name] if verb == "broker" && name == lead)
 }
 
 /// Notes a `recorded` pid that isn't `lead`'s broker, so a holder said to record none doesn't
 /// contradict the pid file.
-fn not_a_broker(recorded: Option<u32>, lead: &str) -> String {
+fn not_a_broker(recorded: Option<u32>, readable: bool, lead: &str) -> String {
     recorded
-        .map(|pid| format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})"))
+        .map(|pid| {
+            if readable {
+                format!(" (pid {pid}, which its pid file names, isn't loopherd broker {lead})")
+            } else {
+                format!(
+                    " (its pid file names pid {pid}, but couldn't read pid {pid}'s command \
+                     line, so can't tell whether it is loopherd broker {lead})"
+                )
+            }
+        })
         .unwrap_or_default()
 }
 
@@ -3494,8 +3867,14 @@ pub struct FileId {
 
 impl FileId {
     /// The file at `path`, following links.
+    #[cfg(unix)]
     pub fn of(path: &Path) -> Option<FileId> {
         FileId::of_meta(&std::fs::metadata(path).ok()?)
+    }
+
+    #[cfg(unix)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        FileId::of_meta(&file.metadata().ok()?)
     }
 
     #[cfg(unix)]
@@ -3506,35 +3885,57 @@ impl FileId {
         })
     }
 
-    /// `None`: std has no stable file id on Windows.
+    /// The file at `path`, following links: its volume serial and file index.
     #[cfg(windows)]
-    fn of_meta(_: &std::fs::Metadata) -> Option<FileId> {
-        None
+    pub fn of(path: &Path) -> Option<FileId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // Access 0 reads metadata only, so no sharing mode refuses it, even a running exe's.
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        FileId::of_file(&file)
+    }
+
+    #[cfg(windows)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        let id = crate::platform::file_id(file).ok()?;
+        Some(FileId {
+            dev: id.volume.into(),
+            ino: id.index,
+        })
     }
 }
 
 /// The binary `lead`'s broker recorded; `None` from one that predates recording it.
-pub fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
+fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
     match recorded(paths, lead) {
         Recorded::Binary(binary) => Some(binary),
-        Recorded::Unwritten | Recorded::NoBuild => None,
+        Recorded::Unwritten | Recorded::Unreadable | Recorded::NoBuild => None,
     }
 }
 
 /// What `lead`'s broker lock record says of its build, from one read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
-    /// Missing or empty, as from a broker just started or exiting.
+    /// Empty, as from a broker just started or exiting.
     Unwritten,
+    /// Still not text once reads give up settling, or gone, so it will never name a build.
+    Unreadable,
     /// Written by a broker that predates recording its build.
     NoBuild,
     Binary(Binary),
 }
 
 pub fn recorded(paths: &Paths, lead: &str) -> Recorded {
-    let Some(text) = read_record(&lock_file(paths, lead)).filter(|t| !t.trim().is_empty()) else {
-        return Recorded::Unwritten;
+    let Some(text) = read_record(&lock_file(paths, lead)) else {
+        return Recorded::Unreadable;
     };
+    if text.trim().is_empty() {
+        return Recorded::Unwritten;
+    }
     let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
     let binary = || {
         let (dev, ino) = field(FILE)?.split_once(' ')?;
@@ -3576,7 +3977,7 @@ fn read_record(lock: &Path) -> Option<String> {
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
 /// it saw empty in small pieces, and a clear landing between them cut the record.
-fn read_at_once(lock: &Path) -> Option<String> {
+fn read_at_once(lock: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(lock).ok()?;
     let mut bytes = vec![0; RECORD_READ_SIZE];
@@ -3593,26 +3994,29 @@ fn read_at_once(lock: &Path) -> Option<String> {
         }
     }
     bytes.truncate(len);
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
 /// Far past any record, so a whole one comes from a single `read`.
 const RECORD_READ_SIZE: usize = 64 * 1024;
 
-/// Reads until two reads agree on whole lines. Past [`RECORD_SETTLES_WITHIN`]
-/// two agreeing back-to-back reads suffice, whole or not, with a millisecond
-/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked.
-fn read_until_settled(mut read: impl FnMut() -> Option<String>) -> Option<String> {
+/// Reads until two reads agree on whole lines of text. Past [`RECORD_SETTLES_WITHIN`]
+/// two agreeing back-to-back reads of text suffice, whole or not, with a millisecond
+/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked, and
+/// is `None` if it isn't UTF-8.
+fn read_until_settled(mut read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
     let started = Instant::now();
     let mut text = read()?;
     loop {
         let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
-        let whole = again.ends_with('\n') || !again.contains('\n');
+        let whole = again.ends_with(b"\n") || !again.contains(&b'\n');
+        // A read torn inside a multibyte character, as of a non-ASCII path.
+        let utf8 = std::str::from_utf8(&again).is_ok();
         let waited = started.elapsed();
-        let agree = again == text;
+        let agree = again == text && utf8;
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
-            return Some(again);
+            return String::from_utf8(again).ok();
         }
         text = if waited >= RECORD_SETTLES_WITHIN {
             std::thread::sleep(Duration::from_millis(1));
@@ -3647,10 +4051,13 @@ fn held(lock: &Path) -> bool {
 const LOCK_GRACE: Duration = Duration::from_secs(1);
 
 fn take_lock(paths: &Paths, lead: &str) -> Result<Option<Lock>> {
-    take_lock_at(&lock_file(paths, lead))
+    take_lock_at(&lock_file(paths, lead), Lock::try_take_keeping_contents)
 }
 
-fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
+fn take_lock_at(
+    path: &Path,
+    take: fn(std::fs::File) -> std::io::Result<Option<Lock>>,
+) -> Result<Option<Lock>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -3665,8 +4072,7 @@ fn take_lock_at(path: &Path) -> Result<Option<Lock>> {
         let attempt = file
             .try_clone()
             .with_context(|| format!("open {}", path.display()))?;
-        let lock = Lock::try_take_keeping_contents(attempt)
-            .with_context(|| format!("lock {}", path.display()))?;
+        let lock = take(attempt).with_context(|| format!("lock {}", path.display()))?;
         if lock.is_some() || Instant::now() >= given_up {
             return Ok(lock);
         }
@@ -3685,7 +4091,9 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(".started"))
-            .is_some_and(|id| in_flight.contains_key(&format!("{id}.json")));
+            .map(|id| format!("{id}.json"))
+            // A listed request keeps its mark, so a dead broker's request is never run again.
+            .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -3726,6 +4134,8 @@ impl HeldNotes {
     }
 
     fn hold(&self, id: &str, why: &str) {
+        // Keep this a plain delegation: the lock test drives hold_with, so a write
+        // inlined here would escape it.
         self.hold_with(id, why, write_replacing);
     }
 
@@ -3885,6 +4295,16 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
     gates.into_values().collect()
 }
 
+/// Why `op`, which a broker of `lead` marked started and then stopped without
+/// answering, is answered failed rather than run again: it may have partly run.
+fn interrupted_by_a_dead_broker(lead: &str, op: &Op) -> String {
+    format!(
+        "{lead}'s request to {} was marked started by a broker that stopped before \
+         answering it, so it may have partly run and is not run again",
+        op.command()
+    )
+}
+
 /// What a request's start mark holds: a gate's rev, which the lane reads
 /// once the request is withdrawn or answered by a failure.
 fn start_mark(op: &Op) -> Vec<u8> {
@@ -4024,19 +4444,102 @@ fn owed_file(paths: &Paths, lead: &str) -> PathBuf {
 /// Whether a restart of `lead`'s broker failed, or never began, with no broker
 /// serving since; not while a restart is under way.
 pub fn restart_owed(paths: &Paths, lead: &str) -> bool {
-    let restart = restart_file(paths, lead);
     // Probed on both sides, so a restart that ends or begins around the read isn't counted owed.
-    !restarting(&restart) && owed_file(paths, lead).exists() && !restarting(&restart)
+    !restart_under_way(paths, lead)
+        && owed_file(paths, lead).exists()
+        && !restart_under_way(paths, lead)
 }
 
-/// Marks a restart of `lead`'s broker owed, as keeping a lead's changed `PATH` does.
-pub fn owe_restart(paths: &Paths, lead: &str) -> Result<()> {
+/// Whether a `broker-restart` of `lead` runs: its lock is held by the live process recorded in
+/// it. A lead can lock the file but not write it, and in its own pid namespace sees no holder.
+pub fn restart_under_way(paths: &Paths, lead: &str) -> bool {
+    let restart = restart_file(paths, lead);
+    // A restart records itself a moment after it takes the lock.
+    let given_up = Instant::now() + RECORD_GRACE;
+    loop {
+        if !restarting(&restart) {
+            return false;
+        }
+        if crate::lock::live_holder(&restart).is_some() {
+            return true;
+        }
+        if Instant::now() >= given_up {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// How long a restart that just took its lock may take to record itself in it.
+const RECORD_GRACE: Duration = Duration::from_millis(50);
+
+/// What a restart owed is for, as its file records it.
+enum Owed {
+    /// Any broker that starts pays it off: a restart begun, or one an older loopherd owed.
+    Any,
+    /// Only a broker that took on this kept `PATH` pays it off.
+    Path(Option<String>),
+}
+
+/// Marks a restart of `lead`'s broker owed until one serves `path`, as
+/// keeping a lead's changed `PATH` does.
+pub fn owe_restart(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> {
     validate_name(lead)?;
     let owed = owed_file(paths, lead);
     if let Some(dir) = owed.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    write_replacing(&owed, "")
+    write_replacing(&owed, &serde_json::to_string(&path)?)
+}
+
+/// Moves a restart owed for another `PATH` onto `path`, the one a launch
+/// record keeps now: the other was never kept, or was replaced since.
+pub fn owe_restart_for_kept(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> {
+    validate_name(lead)?;
+    let text = std::fs::read_to_string(owed_file(paths, lead)).unwrap_or_default();
+    match serde_json::from_str::<Option<String>>(&text) {
+        Ok(owed) if owed.as_deref() != path => owe_restart(paths, lead, path),
+        _ => Ok(()),
+    }
+}
+
+/// Marks a restart owed until any broker starts, keeping one owed for a `PATH`.
+fn owe_any_restart(paths: &Paths, lead: &str) -> Result<()> {
+    let owed = owed_file(paths, lead);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&owed)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("create {}", owed.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Clears the restart owed to `lead` when `paid` says so; one owed afresh meanwhile stays.
+fn pay_off_restart(paths: &Paths, lead: &str, paid: impl FnOnce(&Owed) -> bool) {
+    static CLAIMS: AtomicU64 = AtomicU64::new(0);
+    let owed = owed_file(paths, lead);
+    let n = CLAIMS.fetch_add(1, Ordering::Relaxed);
+    let claimed = owed.with_extension(format!("restart-owed.{}-{n}", std::process::id()));
+    // Taken aside first, so an owe landing while this reads it isn't removed with it.
+    if std::fs::rename(&owed, &claimed).is_err() {
+        return;
+    }
+    let text = std::fs::read_to_string(&claimed).unwrap_or_default();
+    let what = serde_json::from_str(&text).map_or(Owed::Any, Owed::Path);
+    if !paid(&what) {
+        // A link, not a rename: it fails rather than replace a restart owed since.
+        match std::fs::hard_link(&claimed, &owed) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::rename(&claimed, &owed);
+            }
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_file(&claimed);
 }
 
 /// Names the pid of the broker `broker-restart` is stopping; in the config
@@ -4049,14 +4552,50 @@ fn stop_file(paths: &Paths, lead: &str) -> PathBuf {
 pub mod testing {
     /// Leaves `lead` a restart owed, as one that failed or never began does.
     pub fn owe_restart(paths: &crate::herd::Paths, lead: &str) {
-        super::owe_restart(paths, lead).unwrap();
+        std::fs::create_dir_all(super::dir(paths)).unwrap();
+        super::owe_any_restart(paths, lead).unwrap();
     }
 
     /// Holds `lead`'s restart lock, as a `broker-restart` under way does.
     pub fn hold_restart(paths: &crate::herd::Paths, lead: &str) -> crate::lock::Lock {
-        super::take_lock_at(&super::restart_file(paths, lead))
-            .unwrap()
-            .unwrap()
+        super::take_lock_at(
+            &super::restart_file(paths, lead),
+            crate::lock::Lock::try_take,
+        )
+        .unwrap()
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lead-h.lock");
+        let record = "300\nmarks\nversion 0.2.10 (981c45fc)\nbinary /usr/local/bin/loopherd\nfile 2080 123456\n";
+        std::fs::write(&lock, "").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broker = std::thread::spawn({
+            let (stop, lock) = (stop.clone(), lock.clone());
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&lock, record).unwrap();
+                    std::fs::write(&lock, "").unwrap();
+                }
+            }
+        });
+
+        let fragments: Vec<Vec<u8>> = (0..100_000)
+            .filter_map(|_| read_at_once(&lock))
+            .filter(|text| !text.is_empty() && text != record.as_bytes())
+            .collect();
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        broker.join().unwrap();
+        assert_eq!(fragments, Vec::<Vec<u8>>::new());
     }
 }
 
@@ -4074,11 +4613,36 @@ mod tests {
 
     #[test]
     fn a_binary_a_reinstall_replaced_runs_as_loopherd_on_path() {
-        let gone = PathBuf::from("/home/u/.local/bin/loopherd (deleted)");
+        let replaced = PathBuf::from("/home/u/.local/bin/loopherd (deleted)");
         let here = PathBuf::from("/home/u/.local/bin/loopherd");
+        let installed = |path: &Path| path == Path::new("/home/u/.local/bin/loopherd");
+        let nothing = |_: &Path| false;
 
-        assert_eq!(runnable(gone), PathBuf::from("loopherd"));
-        assert_eq!(runnable(here.clone()), here);
+        assert_eq!(runnable(replaced.clone(), &installed), here);
+        assert_eq!(runnable(replaced, &nothing), PathBuf::from("loopherd"));
+        assert_eq!(runnable(here.clone(), &nothing), here);
+    }
+
+    #[test]
+    fn a_start_from_a_replaced_binary_spawns_the_reinstalled_file() {
+        let world = World::new();
+        let replaced = PathBuf::from("/repo/target/release/loopherd (deleted)");
+        let installed = |path: &Path| path == Path::new("/repo/target/release/loopherd");
+        let mut spawned = Vec::new();
+
+        let started = start_from(
+            &world.paths,
+            "lead-h",
+            Ok(replaced),
+            &installed,
+            &mut |exe| {
+                spawned.push(exe.to_path_buf());
+                Ok(())
+            },
+        );
+
+        assert!(started.unwrap());
+        assert_eq!(spawned, [PathBuf::from("/repo/target/release/loopherd")]);
     }
 
     #[test]
@@ -4176,12 +4740,32 @@ mod tests {
             self.serve_spawning(herdr, poll, ledger, no_waiter)
         }
 
+        /// A broker reaching other machines' members through `elsewhere`.
+        fn serve_reaching(
+            &self,
+            herdr: FakeHerdr,
+            elsewhere: Arc<Sends>,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_with(herdr, POLL, self.ledger(), no_waiter, Some(elsewhere))
+        }
+
         fn serve_spawning<L: Ledger + Clone + Send + 'static>(
             &self,
             herdr: FakeHerdr,
             poll: Duration,
             ledger: L,
             spawn_waiter: SpawnWaiter,
+        ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
+            self.serve_with(herdr, poll, ledger, spawn_waiter, None)
+        }
+
+        fn serve_with<L: Ledger + Clone + Send + 'static>(
+            &self,
+            herdr: FakeHerdr,
+            poll: Duration,
+            ledger: L,
+            spawn_waiter: SpawnWaiter,
+            elsewhere: Option<Arc<Sends>>,
         ) -> JoinHandle<(Result<Served>, FakeHerdr)> {
             let paths = self.paths.clone();
             let serving = std::thread::spawn(move || {
@@ -4195,6 +4779,9 @@ mod tests {
                         paused: &paused,
                         gates: &gates,
                         spawn_waiter,
+                        path: kept_path(&paths),
+                        elsewhere: elsewhere.as_deref().map(|e| e as &(dyn Elsewhere + Sync)),
+                        reserve: None,
                         ..host(&herdr)
                     },
                     &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
@@ -4273,6 +4860,12 @@ mod tests {
         }
     }
 
+    /// The `PATH` lead-h's broker takes on from its launch record, as `loopherd broker` does.
+    fn kept_path(paths: &Paths) -> Option<String> {
+        let kept = sandbox::Lead::kept(paths, "lead-h").ok().flatten()?;
+        kept.path.filter(|p| !p.is_empty())
+    }
+
     /// Root writes past file modes, so nothing is read-only to it.
     fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions.
@@ -4296,6 +4889,9 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             follow: None,
             leash: None,
+            path: None,
+            elsewhere: None,
+            reserve: None,
         }
     }
 
@@ -4323,7 +4919,7 @@ mod tests {
         client: Option<&Client>,
         op: &Op,
     ) -> Result<(i32, Kept)> {
-        run_with_locks(herdr, world, client, op, &crate::lfs_lock::GitLfs)
+        run_with_locks(herdr, world, client, op, &crate::lfs_lock::GitLfs, None)
     }
 
     /// Like [`run_here`], with LFS locks on `lfs`.
@@ -4333,6 +4929,7 @@ mod tests {
         client: Option<&Client>,
         op: &Op,
         lfs: &dyn crate::lfs_lock::LockServers,
+        elsewhere: Option<&dyn Elsewhere>,
     ) -> Result<(i32, Kept)> {
         let mut ledger = world.ledger();
         let mut ctx = Ctx {
@@ -4355,15 +4952,447 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs,
+            elsewhere,
+            reserve: None,
         };
         let mut kept = Kept::default();
         let code = run(&mut ctx, client, op, &mut kept)?;
         Ok((code, kept))
+    }
+
+    /// A machine labelled `desk` that answers each request it is handed to send with `done`.
+    struct Sends {
+        done: requests::Done,
+        sent: Mutex<Vec<(String, String, requests::Request)>>,
+        waits: Mutex<Vec<Duration>>,
+        joined: bool,
+        /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
+        fold: Mutex<serde_json::Value>,
+    }
+
+    impl Sends {
+        fn answering(code: i32, message: &str) -> Self {
+            Sends {
+                done: requests::Done {
+                    code,
+                    message: message.into(),
+                    unreached: false,
+                },
+                sent: Mutex::default(),
+                waits: Mutex::default(),
+                joined: false,
+                fold: Mutex::default(),
+            }
+        }
+
+        /// Folds in that laptop is `connected`, as `serve` publishes it.
+        fn laptop(&self, connected: bool) {
+            let body = serde_json::json!({
+                "kind": "host.state", "host": "laptop", "connected": connected,
+                "since": "2026-12-19T10:00:00Z",
+            });
+            self.fold_in(body);
+        }
+
+        fn fold_in(&self, body: serde_json::Value) {
+            let event = crate::herd_log::Event {
+                seq: 0,
+                write_id: String::new(),
+                body,
+            };
+            crate::herd_state::fold(&mut self.fold.lock().unwrap(), &event);
+        }
+
+        fn waiting(&self) -> serde_json::Value {
+            self.fold.lock().unwrap()["waiting"].clone()
+        }
+
+        fn waits(&self) -> Vec<Duration> {
+            self.waits.lock().unwrap().clone()
+        }
+
+        fn sent(&self) -> Vec<(String, String, requests::Request)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Elsewhere for Sends {
+        fn label(&self) -> &str {
+            "desk"
+        }
+
+        fn serves(&self) -> bool {
+            true
+        }
+
+        fn joined(&self) -> bool {
+            self.joined
+        }
+
+        fn send(
+            &self,
+            herd: &str,
+            host: &str,
+            request: &requests::Request,
+            wait: Duration,
+        ) -> Result<Done> {
+            self.waits.lock().unwrap().push(wait);
+            let sent = (herd.into(), host.into(), request.clone());
+            self.sent.lock().unwrap().push(sent);
+            Ok(self.done.clone())
+        }
+
+        fn away(&self, herd: &str) -> Result<Away> {
+            assert_eq!(herd, "h");
+            Ok(Away::of(&self.fold.lock().unwrap()))
+        }
+
+        fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+            assert_eq!(herd, "h");
+            self.fold_in(crate::away::wait_body(member, wait));
+            Ok(())
+        }
+    }
+
+    fn reaching(world: &World, elsewhere: &Sends, op: &Op) -> Result<(i32, Kept)> {
+        let herdr = FakeHerdr::new(&[]);
+        let lfs = &crate::lfs_lock::GitLfs;
+        run_with_locks(&herdr, world, None, op, lfs, Some(elsewhere))
+    }
+
+    fn on(host: &str, name: &str) -> AgentRecord {
+        let mut record = member(name, Some("h"));
+        record.host = Some(host.into());
+        record
+    }
+
+    #[test]
+    fn a_joined_machine_tells_a_member_elsewhere_but_retires_releases_and_restarts_only_its_own() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let joined = Sends {
+            joined: true,
+            ..Sends::answering(0, "told lh-1; it's working")
+        };
+        let steering = [
+            retire_op("lh-1", true, false),
+            release_op("lh-1", false),
+            Op::Restart {
+                name: "lh-1".into(),
+                force: true,
+                resume_only: false,
+            },
+        ];
+
+        let told = reaching(&world, &joined, &tell("lh-1", "rebase")).unwrap();
+        let refused: Vec<String> = steering
+            .iter()
+            .map(|op| format!("{:#}", reaching(&world, &joined, op).err().unwrap()))
+            .collect();
+
+        assert_eq!(told.0, 0);
+        assert_eq!(joined.sent().len(), 1, "{:?}", joined.sent());
+        for refusal in refused {
+            assert!(refusal.contains("lh-1 runs on laptop"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_members_verbs_go_to_the_machine_hosting_it_and_its_answer_is_theirs() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(0, "told lh-1; it's working");
+        let ops = [
+            tell("lh-1", "rebase"),
+            retire_op("lh-1", true, false),
+            release_op("lh-1", false),
+            Op::Restart {
+                name: "lh-1".into(),
+                force: true,
+                resume_only: false,
+            },
+        ];
+
+        let ran: Vec<(i32, Vec<String>)> = ops
+            .iter()
+            .map(|op| reaching(&world, &laptop, op).map(|(code, kept)| (code, kept.out)))
+            .collect::<Result<_>>()
+            .unwrap();
+
+        let told = (0, vec!["told lh-1; it's working".to_string()]);
+        assert_eq!(ran, vec![told; 4]);
+        let member = || "lh-1".to_string();
+        let to_laptop = |request| ("h".to_string(), "laptop".to_string(), request);
+        assert_eq!(
+            laptop.sent(),
+            [
+                to_laptop(requests::Request::Tell {
+                    member: member(),
+                    text: "rebase".into(),
+                }),
+                to_laptop(requests::Request::Retire {
+                    member: member(),
+                    close: true,
+                    force: false,
+                }),
+                to_laptop(requests::Request::Release {
+                    member: member(),
+                    keep_branch: false,
+                    drop_branch: false,
+                }),
+                to_laptop(requests::Request::Restart {
+                    member: member(),
+                    force: true,
+                    resume_only: false,
+                }),
+            ]
+        );
+        assert!(!world.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn a_leads_broker_sends_its_herds_member_elsewhere_and_refuses_anothers_and_an_add() {
+        let world = World::new();
+        world.herd("g");
+        world.add(on("laptop", "lh-1"));
+        let mut other = on("laptop", "lh-9");
+        other.herd = Some("g".into());
+        world.add(other);
+        let laptop = Arc::new(Sends::answering(0, "told lh-1; it's working"));
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some("laptop".into()),
+        };
+
+        let told = world.client().call(&tell("lh-1", "rebase")).unwrap();
+        let elsewhere = world.client().call(&tell("lh-9", "rebase")).unwrap_err();
+        let added = world.client().call(&add).unwrap_err();
+
+        assert_eq!(told.0, "told lh-1; it's working");
+        assert_eq!(
+            format!("{elsewhere:#}"),
+            "lead-h's broker refused tell: lh-9 is in herd g; lead-h reaches only herd h's workers"
+        );
+        assert!(
+            format!("{added:#}").contains("refused: a lead adds members on its herd's host alone"),
+            "{added:#}"
+        );
+        assert_eq!(laptop.sent().len(), 1);
+        // Within the 120s the lead waits for a tell, whose lane the broker holds meanwhile.
+        assert!(
+            laptop.waits()[0] < Duration::from_secs(120),
+            "{:?}",
+            laptop.waits()
+        );
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_leads_step_on_a_member_whose_host_is_disconnected_waits_and_runs_on_a_later_try() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Arc::new(Sends::answering(0, "told lh-1; it's working"));
+        laptop.laptop(false);
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+
+        let away = world.client().call(&tell("lh-1", "rebase")).unwrap();
+        let wait_while_away = laptop.waiting();
+        laptop.laptop(true);
+        let back = world.client().call(&tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!(
+            away,
+            (
+                String::new(),
+                "waiting: tell for lh-1, laptop disconnected since 2026-12-19T10:00:00Z; \
+                 try it again on a later pass"
+                    .to_string(),
+                WAITING_EXIT
+            )
+        );
+        assert_eq!(
+            wait_while_away,
+            serde_json::json!({"lh-1": {"step": "tell", "host": "laptop"}})
+        );
+        assert_eq!(back.0, "told lh-1; it's working");
+        assert_eq!(laptop.sent().len(), 1);
+        assert_eq!(laptop.waiting(), serde_json::json!({}));
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_persons_step_on_a_member_whose_host_is_disconnected_is_sent_and_refused_at_once() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(2, "refused: host laptop is not connected");
+        laptop.laptop(false);
+
+        let (code, kept) = reaching(&world, &laptop, &tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!(code, 2);
+        assert_eq!(kept.err, ["refused: host laptop is not connected"]);
+        assert_eq!(laptop.sent().len(), 1);
+        assert_eq!(laptop.waiting(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn an_add_placed_on_another_machine_this_one_cant_reach_is_refused_not_started_here() {
+        let world = World::new();
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some("laptop".into()),
+        };
+
+        let refused = run_here(&FakeHerdr::new(&[]), &world, None, &add)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "refused: --host laptop: this machine has no host label to reach laptop from"
+        );
+        assert!(!world.ledger().entries().unwrap().contains_key("pr-7"));
+    }
+
+    #[test]
+    fn a_refusal_from_the_members_host_is_printed_as_an_error_with_its_code() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::answering(2, "refused: host laptop is not connected");
+
+        let (code, kept) = reaching(&world, &laptop, &tell("lh-1", "rebase")).unwrap();
+
+        assert_eq!((code, kept.out), (2, vec![]));
+        assert_eq!(kept.err, ["refused: host laptop is not connected"]);
+    }
+
+    #[test]
+    fn a_member_on_this_machine_or_named_by_its_own_label_runs_here() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        world.add(on("desk", "lh-2"));
+        let desk = Sends::answering(0, "sent");
+
+        let ran: Vec<String> = ["lh-1", "lh-2"]
+            .iter()
+            .map(
+                |name| match reaching(&world, &desk, &tell(name, "rebase")) {
+                    Ok((_, kept)) => kept.out.join("\n"),
+                    Err(e) => format!("{e:#}"),
+                },
+            )
+            .collect();
+
+        assert_eq!(desk.sent(), []);
+        // This machine's herdr has neither, so each tell fails here rather than answering "sent".
+        assert!(ran.iter().all(|r| r != "sent" && !r.is_empty()), "{ran:?}");
+    }
+
+    #[test]
+    fn an_add_placed_on_another_machine_sends_its_template_and_takes_no_claude_arguments() {
+        let world = World::new();
+        let laptop = Sends::answering(0, "added pr-7");
+        let add = |host: &str, claude_args: Vec<String>| Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args,
+            dry_run: false,
+            ready_timeout_secs: 30,
+            no_focus: false,
+            host: Some(host.into()),
+        };
+
+        let mut slow = add("laptop", vec![]);
+        if let Op::Add {
+            ready_timeout_secs, ..
+        } = &mut slow
+        {
+            *ready_timeout_secs = 900;
+        }
+        let added = reaching(&world, &laptop, &add("laptop", vec![]));
+        reaching(&world, &laptop, &slow).unwrap();
+        let with_args = reaching(&world, &laptop, &add("laptop", vec!["--model".into()]));
+
+        assert_eq!(added.unwrap().1.out, ["added pr-7"]);
+        assert_eq!(
+            format!("{:#}", with_args.err().unwrap()),
+            "refused: an add on laptop takes its command line from the herd file alone; \
+             drop the Claude arguments"
+        );
+        assert_eq!(
+            laptop.sent()[0],
+            (
+                "h".to_string(),
+                "laptop".to_string(),
+                requests::Request::Add {
+                    template: "pr".into(),
+                    params: vec!["7".into()],
+                    dry_run: false,
+                    ready_timeout: 30,
+                }
+            )
+        );
+        assert_eq!(laptop.sent().len(), 2);
+        // Ten minutes, or its ready timeout with five minutes to spare.
+        assert_eq!(
+            laptop.waits(),
+            [Duration::from_secs(600), Duration::from_secs(1200)]
+        );
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_in_no_herd_or_retired_with_a_tab_here_is_refused() {
+        let world = World::new();
+        let mut herdless = on("laptop", "lh-1");
+        herdless.herd = None;
+        world.add(herdless);
+        world.add(on("laptop", "lh-2"));
+        let laptop = Sends::answering(0, "sent");
+        let with_tab = Op::Retire {
+            name: "lh-2".into(),
+            close: true,
+            force: false,
+            tab: Some("w1:t1".into()),
+        };
+
+        let herdless = reaching(&world, &laptop, &tell("lh-1", "rebase"))
+            .err()
+            .unwrap();
+        let tabbed = reaching(&world, &laptop, &with_tab).err().unwrap();
+
+        assert_eq!(
+            format!("{herdless:#}"),
+            "refused: lh-1 runs on laptop in no herd, so no request reaches it"
+        );
+        assert_eq!(
+            format!("{tabbed:#}"),
+            "refused: lh-2 runs on laptop, and --tab names a tab on this machine"
+        );
+        assert_eq!(laptop.sent(), []);
     }
 
     fn member(name: &str, herd: Option<&str>) -> AgentRecord {
@@ -4406,6 +5435,10 @@ mod tests {
 
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             (
@@ -4434,6 +5467,7 @@ mod tests {
                 Op::Restart {
                     name: target.into(),
                     force: false,
+                    resume_only: false,
                 },
                 Op::Read {
                     name: target.into(),
@@ -4461,6 +5495,7 @@ mod tests {
         let forced = Op::Restart {
             name: "lh-1".into(),
             force: true,
+            resume_only: false,
         };
         assert_eq!(
             format!("{:#}", world.client().call(&forced).unwrap_err()),
@@ -4512,6 +5547,7 @@ mod tests {
             Op::Restart {
                 name: "grill-1".into(),
                 force: false,
+                resume_only: false,
             },
             retire_op("grill-1", true, false),
             release_op("grill-1", false),
@@ -4529,6 +5565,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
         assert_eq!(
             format!("{:#}", world.client().call(&add).unwrap_err()),
@@ -4542,11 +5579,28 @@ mod tests {
         assert_eq!(herdr.calls(), 0);
     }
 
+    /// Appends `body` to `name`'s mailbox, `minute` minutes after a fixed time.
+    fn post(world: &World, name: &str, minute: u64, body: Body) {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + minute * 60);
+        FileMailboxes::in_state(world.paths.state_dir())
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
+    }
+
+    fn done() -> Body {
+        Body::report(Kind::Done, "PR 7 is up")
+    }
+
+    const UNDONE: &str = "lead-h's broker refused tell: lh-1 is attended and hasn't reported \
+                          done since its start; tell it only once its PR is up (D112/D250)";
+
     #[test]
     fn a_lead_s_broker_tells_an_attended_member_what_holds_up_its_pr() {
         let world = World::new();
         with_grill(&world);
         world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
         let serving = world.serve(telling_herdr());
 
         let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
@@ -4555,6 +5609,42 @@ mod tests {
         world.retire("lead-h");
         let (_, herdr) = serving.join().unwrap();
         assert!(herdr.calls() > 0);
+    }
+
+    #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_that_has_not_reported_done() {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        let serving = world.serve(telling_herdr());
+
+        let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", told.unwrap_err()), UNDONE);
+        world.retire("lead-h");
+        let (_, herdr) = serving.join().unwrap();
+        assert_eq!(herdr.calls(), 0);
+    }
+
+    #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_restarted_since_its_done() {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
+        post(&world, "lh-1", 2, Body::Start { resumed: true });
+        let serving = world.serve(telling_herdr());
+
+        let before = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+        post(&world, "lh-1", 3, done());
+        let after = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", before.unwrap_err()), UNDONE);
+        assert_eq!(after.unwrap().2, 0);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
     }
 
     #[test]
@@ -4679,7 +5769,7 @@ mod tests {
         fn run(&self, op: &Op) -> Kept {
             let herdr = FakeHerdr::new(&[]);
             let me = self.server.as_user("me");
-            run_with_locks(&herdr, &self.world, None, op, &me)
+            run_with_locks(&herdr, &self.world, None, op, &me, None)
                 .unwrap()
                 .1
         }
@@ -4795,6 +5885,10 @@ mod tests {
         let reach = "lead-h reaches only herd h's workers";
         for (target, why) in [
             ("shepherd", format!("shepherd is the shepherd; {reach}")),
+            (
+                "shepherd-caelum",
+                format!("shepherd-caelum is a shepherd; {reach}"),
+            ),
             ("lh-9", format!("lh-9 is in herd g; {reach}")),
             ("lh-8", format!("lh-8 is in no herd; {reach}")),
             ("lead-x", format!("lead-x is a lead; {reach}")),
@@ -4948,11 +6042,14 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
 
         let req = feed_request(&ctx, "h", false, 60).unwrap();
@@ -4994,11 +6091,14 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -5008,6 +6108,61 @@ mod tests {
         let why = "refused: lh-9 isn't a member of lead-h's herd, and lead-h runs this loopherd";
         assert_eq!(format!("{:#}", close.unwrap_err()), why);
         assert_eq!(format!("{:#}", release.unwrap_err()), why);
+    }
+
+    #[test]
+    fn a_retire_of_a_member_hosted_elsewhere_is_refused_before_asking_herdr_of_its_session() {
+        let world = World::new();
+        let mut away = member("lh-9", Some("h"));
+        away.host = Some("laptop".into());
+        away.socket = Some("/run/other/herdr.sock".into());
+        world.add(away);
+        let herdr = FakeHerdr::new(&[]);
+        let mut ledger = world.ledger();
+        let mut ctx = Ctx {
+            shepherd: &crate::authority::MemShepherd::default(),
+            herdr: &herdr,
+            ledger: &mut ledger,
+            paths: &world.paths,
+            mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
+            handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
+            paused: &crate::pause::FilePaused::new(&world.paths.paused),
+            locks: &world.paths.locks(),
+            gates: &crate::gate_runs::FileGates::new(world.paths.state_dir()),
+            procs: &crate::process::ProcFs,
+            claude_dir: None,
+            caller: Caller {
+                requested: None,
+                pane: None,
+                socket: None,
+                lineage: vec![],
+                workspace: None,
+                process: me(),
+                lead: None,
+                requester: None,
+            },
+            live: same_session,
+            spawn_waiter: no_waiter,
+            prs: &NO_PRS,
+            lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
+        };
+        let mut kept = Kept::default();
+
+        for op in [
+            retire_op("lh-9", false, false),
+            retire_op("lh-9", true, false),
+            retire_op("lh-9", true, true),
+        ] {
+            let err = op.carry_out(&mut ctx, &mut kept).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "refused: lh-9 runs on laptop; run it there"
+            );
+        }
+        assert!(!world.ledger().entries().unwrap()["lh-9"].retired);
+        assert_eq!(herdr.calls(), 0);
     }
 
     #[test]
@@ -5044,11 +6199,14 @@ mod tests {
                 workspace: None,
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -5107,11 +6265,14 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -5166,11 +6327,14 @@ mod tests {
                     name: "lead-h".into(),
                     herd: "h".into(),
                 }),
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -5595,6 +6759,7 @@ mod tests {
             "h",
             None,
             &crate::watch::WatchLocks::in_state(&world.paths.state),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));
@@ -6788,6 +7953,51 @@ mod tests {
     }
 
     #[test]
+    fn a_request_a_dead_broker_marked_started_is_answered_failed_and_not_run_again() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let op = tell("lh-1", "hi");
+        hand_over(&world, "0-001", &op);
+        std::fs::write(replies.join("0-001.started"), start_mark(&op)).unwrap();
+        let serving = world.serve(telling_herdr());
+
+        let answer = answer_to(&world, "0-001");
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(
+            matches!(&answer, Reply::Failed(why) if why.contains("broker that stopped")),
+            "{answer:?}"
+        );
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn an_old_start_mark_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.started", "0-002.started"] {
+            let mark = std::fs::File::create(replies.path().join(name)).unwrap();
+            mark.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.started").exists());
+        assert!(!replies.path().join("0-002.started").exists());
+    }
+
+    #[test]
     fn an_old_reply_is_kept_while_its_request_is_still_listed() {
         let replies = tempfile::tempdir().unwrap();
         let long_ago = SystemTime::now() - REPLY_KEPT * 2;
@@ -7139,25 +8349,37 @@ mod tests {
                 std::thread::sleep(POLL);
             }
             let client = world.client();
+            // Bounded without panicking: a panic here waits on the serving thread, which
+            // exits only once retired, so a missing note would hang instead of failing.
+            let given_up = Instant::now() + Duration::from_secs(10);
+            let noted = |count: usize| {
+                while vanished().len() < count && Instant::now() < given_up {
+                    std::thread::sleep(POLL);
+                }
+                vanished().len() >= count
+            };
 
             for n in 0..4 {
                 if n == 2 {
-                    while vanished().is_empty() {
-                        std::thread::sleep(POLL);
+                    if !noted(1) {
+                        break;
                     }
                     moved.store(true, Ordering::SeqCst);
                 }
                 assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
             }
-            while vanished().len() < 2 {
-                std::thread::sleep(POLL);
-            }
+            noted(2);
 
             world.retire("lead-h");
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
         let vanished = vanished();
-        assert_eq!(vanished.len(), 2, "{vanished:?}");
+        assert!(!vanished.is_empty(), "no note for the vanish at loopherd");
+        assert_eq!(
+            vanished.len(),
+            2,
+            "no note for the vanish at loopherd-2: {vanished:?}"
+        );
         assert!(vanished[1].contains("loopherd-2"), "{vanished:?}");
     }
 
@@ -7266,6 +8488,63 @@ mod tests {
         );
         assert!(!why.contains("to replace it"), "{why}");
         assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_broker_runs_as_exactly_loopherd_broker_and_its_lead() {
+        assert!(is_broker(
+            &argv(&["/any/path/loopherd", "broker", "lead-h"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["sh", "-c", "sleep 3", "broker", "lead-h"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["loopherd", "broker", "lead-h", "--check"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
+            &argv(&["loopherd", "broker", "lead-x"]),
+            "lead-h"
+        ));
+    }
+
+    #[test]
+    fn a_lock_held_past_the_wait_with_an_unreadable_pid_recorded_says_it_cant_tell() {
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &crate::process::FakeProcs::default(),
+            Duration::from_millis(50),
+            &mut || Ok(()),
+        );
+
+        let error = started.unwrap_err();
+        let held = error.downcast_ref::<LockHeld>().expect("a LockHeld");
+        assert_eq!(held.pid, None);
+        let why = format!("{error:#}");
+        assert!(
+            why.contains(&format!(
+                "couldn't read pid {0}'s command line, so can't tell whether it is loopherd \
+                 broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("isn't loopherd broker"), "{why}");
     }
 
     #[test]
@@ -7426,6 +8705,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -7486,6 +8766,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
 
         let (out, _, code) = world.client().call(&add).unwrap();
@@ -7532,6 +8813,7 @@ mod tests {
             dry_run,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -7588,6 +8870,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
         let err = world.client().call(&same).unwrap_err();
         let lead_g = crate::worktree::worktree_path(&repo, "lead-g");
@@ -7819,6 +9102,7 @@ mod tests {
             dry_run: true,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         }
     }
 
@@ -7962,6 +9246,7 @@ mod tests {
         let restart = Op::Restart {
             name: "lh-1".into(),
             force: false,
+            resume_only: false,
         };
         let prompt = Op::Prompt {
             name: "lh-1".into(),
@@ -8169,6 +9454,7 @@ mod tests {
             dry_run: false,
             ready_timeout_secs: 60,
             no_focus: false,
+            host: None,
         };
 
         let (_, _, fed) = client.call(&feed("h")).unwrap();
@@ -8266,11 +9552,14 @@ mod tests {
                 workspace: Some("w1".into()),
                 process: me(),
                 lead: None,
+                requester: None,
             },
             live: same_session,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let mut kept = Kept::default();
 
@@ -8654,30 +9943,36 @@ mod tests {
     }
 
     #[test]
-    fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("lead-h.lock");
-        let record = "300\nmarks\nversion 0.2.10 (981c45fc)\nbinary /usr/local/bin/loopherd\nfile 2080 123456\n";
-        std::fs::write(&lock, "").unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let broker = std::thread::spawn({
-            let (stop, lock) = (stop.clone(), lock.clone());
-            move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::fs::write(&lock, record).unwrap();
-                    std::fs::write(&lock, "").unwrap();
-                }
-            }
-        });
+    fn a_read_torn_mid_character_is_read_again_until_it_settles() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(match reads.get() {
+                1 => b"30\nbinary /zo\xc3".to_vec(),
+                _ => "30\nbinary /zo\u{eb}\n".into(),
+            })
+        };
 
-        let fragments: Vec<String> = (0..100_000)
-            .filter_map(|_| read_at_once(&lock))
-            .filter(|text| !text.is_empty() && text != record)
-            .collect();
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nbinary /zo\u{eb}\n")
+        );
+    }
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        broker.join().unwrap();
-        assert_eq!(fragments, Vec::<String>::new());
+    #[test]
+    fn a_read_torn_mid_character_past_the_settle_bound_is_still_read_again() {
+        let started = Instant::now();
+        let read = || {
+            Some(match started.elapsed() < RECORD_SETTLES_WITHIN * 2 {
+                true => b"30\nbinary /zo\xc3".to_vec(),
+                false => "30\nbinary /zo\u{eb}\n".into(),
+            })
+        };
+
+        assert_eq!(
+            read_until_settled(read).as_deref(),
+            Some("30\nbinary /zo\u{eb}\n")
+        );
     }
 
     #[test]
@@ -8686,12 +9981,12 @@ mod tests {
         let read = || {
             reads.set(reads.get() + 1);
             Some(match reads.get() {
-                1 => "30\nfailed 1 2\n".to_string(),
+                1 => "30\nfailed 1 2\n".into(),
                 2 => {
                     std::thread::sleep(RECORD_SETTLES_WITHIN + Duration::from_millis(10));
-                    "30\nfailed 1 3".to_string()
+                    "30\nfailed 1 3".into()
                 }
-                _ => "30\nfailed 1 345\n".to_string(),
+                _ => "30\nfailed 1 345\n".into(),
             })
         };
 
@@ -8717,7 +10012,7 @@ mod tests {
             changed.set((version, Instant::now()));
             let text = format!("30\nfailed 1 {version}");
             reads.borrow_mut().push(text.clone());
-            Some(text)
+            Some(text.into_bytes())
         };
 
         let settled = read_until_settled(read);
@@ -8934,6 +10229,41 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+        assert!(!stop_file(&world.paths, "lead-h").exists());
+    }
+
+    #[test]
+    fn a_broker_restart_whose_pid_file_names_an_unreadable_pid_asks_it_nothing_and_says_why() {
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        std::fs::write(
+            pid_file(&world.paths, "lead-h"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        let err = restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &crate::process::FakeProcs::default(),
+            Duration::from_millis(50),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || panic!("no new broker starts while the lock is held"),
+        )
+        .unwrap_err();
+
+        let why = format!("{err:#}");
+        assert!(
+            why.contains(&format!(
+                "couldn't read pid {}'s command line, so can't tell whether it is loopherd \
+                 broker lead-h",
+                std::process::id()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("isn't loopherd broker"), "{why}");
         assert!(!stop_file(&world.paths, "lead-h").exists());
     }
 
@@ -9416,6 +10746,35 @@ mod tests {
         assert!(restart_owed(&world.paths, "lead-h"));
     }
 
+    /// Locks `lead`'s restart file through a read-only fd, as a sandboxed lead's loopherd can.
+    fn hold_restart_read_only(paths: &Paths, lead: &str) -> Lock {
+        drop(testing::hold_restart(paths, lead));
+        let file = std::fs::File::open(restart_file(paths, lead)).unwrap();
+        Lock::try_take_keeping_contents(file).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_lead_holding_the_restart_lock_does_not_hide_a_restart_owed() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+
+        let _held = hold_restart_read_only(&world.paths, "lead-h");
+
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_killed_restarts_record_does_not_make_a_leads_hold_a_restart() {
+        let world = World::new();
+        testing::owe_restart(&world.paths, "lead-h");
+        let _held = hold_restart_read_only(&world.paths, "lead-h");
+        // This pid with another start: the killed restart's, since reused.
+        let record = format!("{} 1\n", std::process::id());
+        std::fs::write(restart_file(&world.paths, "lead-h"), record).unwrap();
+
+        assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
     #[test]
     fn a_broker_that_starts_serving_pays_off_a_restart_owed() {
         let world = World::new();
@@ -9431,6 +10790,78 @@ mod tests {
         }
         world.retire("lead-h");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_serving_the_path_a_restart_is_owed_for_pays_it_off() {
+        let world = World::new();
+        let path = kept_path(&world.paths);
+        assert!(path.is_some(), "the test's PATH keeps no entry");
+        owe_restart(&world.paths, "lead-h", path.as_deref()).unwrap();
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while restart_owed(&world.paths, "lead-h") {
+            assert!(Instant::now() < given_up, "the restart is still owed");
+            std::thread::sleep(POLL);
+        }
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_restart_owed_for_a_path_never_kept_is_owed_for_the_one_kept_next() {
+        let world = World::new();
+        // A keep that owed its PATH, then died or failed before writing it.
+        owe_restart(&world.paths, "lead-h", Some("/never/kept")).unwrap();
+        world.launch("lead-h", "h");
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while restart_owed(&world.paths, "lead-h") {
+            assert!(Instant::now() < given_up, "the restart is still owed");
+            std::thread::sleep(POLL);
+        }
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_that_read_the_old_path_leaves_a_restart_owed_for_a_newer_one() {
+        let world = World::new();
+        // The broker read the kept PATH before a revive kept a new one and owed it.
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        // Its pid is written once it has settled what it owes.
+        let pid = pid_file(&world.paths, "lead-h");
+        wait_for("the broker to record its pid", || pid.exists());
+        assert!(restart_owed(&world.paths, "lead-h"));
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn a_broker_restart_whose_start_finds_a_broker_on_the_old_path_leaves_the_newer_one_owed() {
+        let world = World::new();
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || Ok(Started::Another(4242)),
+        )
+        .unwrap();
+
+        assert!(restart_owed(&world.paths, "lead-h"));
     }
 
     #[test]
@@ -9503,9 +10934,7 @@ mod tests {
     fn a_lead_waits_out_the_gap_while_a_restart_holds_its_lock_whatever_pids_it_sees() {
         let world = World::new();
         world.add(member("lh-1", Some("h")));
-        let restarting = take_lock_at(&restart_file(&world.paths, "lead-h"))
-            .unwrap()
-            .unwrap();
+        let restarting = testing::hold_restart(&world.paths, "lead-h");
         // The old broker's pid, which a lead in its own pid namespace can't see.
         std::fs::write(stop_file(&world.paths, "lead-h"), "999999").unwrap();
         std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
@@ -9747,9 +11176,10 @@ mod tests {
         new.unwrap().join().unwrap().0.unwrap();
     }
 
-    /// A green PR 12 from `feat/x` at `head`.
+    /// A green PR 12 from `feat/x` at `head`, onto `main` at `base`.
     struct GreenPr {
         head: String,
+        base: String,
         merged: Mutex<Vec<u64>>,
     }
 
@@ -9772,6 +11202,10 @@ mod tests {
 
         fn runs(&self, _: &str) -> Result<crate::land::Runs> {
             Ok(crate::land::Runs::default())
+        }
+
+        fn tip(&self, _: &str) -> Result<String> {
+            Ok(self.base.clone())
         }
 
         fn merge(&self, pr: u64, _: &str) -> Result<()> {
@@ -9849,6 +11283,7 @@ mod tests {
         );
         let github = GreenPr {
             head: head.clone(),
+            base: head.clone(),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();
@@ -9919,6 +11354,84 @@ mod tests {
         broker.join().unwrap();
     }
 
+    /// A broker that takes the first request handed over, marks it started
+    /// when `marks`, and dies without answering it.
+    fn dying_broker(world: &World, marks: bool) -> JoinHandle<()> {
+        let held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        std::thread::spawn(move || {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            let name = loop {
+                let name = std::fs::read_dir(&requests)
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .find(|n| n.ends_with(".json"));
+                match name {
+                    Some(name) => break name,
+                    None => {
+                        assert!(Instant::now() < given_up, "no request was handed over");
+                        std::thread::sleep(POLL);
+                    }
+                }
+            };
+            if marks {
+                let id = name.trim_end_matches(".json");
+                std::fs::write(replies.join(format!("{id}.started")), "").unwrap();
+            }
+            drop(held);
+        })
+    }
+
+    fn gate_through_broker(world: &World, head: &str) -> Result<crate::land::Gated> {
+        use crate::land::Herd;
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        }
+        .gate(head, "main")
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_after_starting_it_reads_as_interrupted() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, true);
+
+        let gated = gate_through_broker(&world, &head).unwrap();
+
+        dying.join().unwrap();
+        assert!(
+            matches!(&gated, crate::land::Gated::Interrupted(why)
+                if why.contains("a broker that stopped") && why.contains("revive --name lead-h")),
+            "{gated:?}"
+        );
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_before_starting_it_is_asked_again() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, false);
+
+        let gated = gate_through_broker(&world, &head);
+
+        dying.join().unwrap();
+        let err = format!("{:#}", gated.unwrap_err());
+        assert!(
+            err.contains("broker stopped before answering gate"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_land_s_lead_side_retries_an_unreachable_broker_and_ends_with_its_lead() {
         use crate::land::Herd;
@@ -9961,6 +11474,7 @@ mod tests {
         let serving = world.serve(FakeHerdr::new(&[]));
         let github = GreenPr {
             head: head.clone(),
+            base: crate::worktree::testing::head_of(&world.repos.path().join("seed"), "main"),
             merged: Mutex::new(vec![]),
         };
         let ledger = world.ledger();
@@ -10158,6 +11672,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(None, pr)]
         );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_lead_s_add_and_gate_still_work_while_another_herd_also_claims_the_default() {
+        let (world, repo) = gating_world(&["true"]);
+        let herd = |lead: &str| {
+            format!(
+                "repo = {repo:?}\ndefault = true\n\
+                 [template.pr]\nparams = [\"n\"]\nname = \"pr-{{n}}\"\nprompt = \"go\"\n{lead}"
+            )
+        };
+        let lead = "[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\ngate = [\"true\"]\n";
+        std::fs::write(world.paths.herds_dir().join("h.toml"), herd(lead)).unwrap();
+        std::fs::write(world.paths.herds_dir().join("g.toml"), herd("")).unwrap();
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[("w1", "main")]));
+        let add = Op::Add {
+            herd: "h".into(),
+            template: "pr".into(),
+            params: vec!["7".into()],
+            claude_args: vec![],
+            dry_run: true,
+            ready_timeout_secs: 60,
+            no_focus: false,
+            host: None,
+        };
+
+        let (added, _, add_code) = world.client().call(&add).unwrap();
+        let (gated, _, gate_code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(add_code, 0, "{added}");
+        assert_eq!((gate_code, gated.ends_with(": pass")), (0, true), "{gated}");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }
@@ -10433,6 +11981,46 @@ mod tests {
         let (out, _, second) = world.client().call(&gate(&plain)).unwrap();
 
         assert_eq!((first, second), (0, 0), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_names_what_an_older_gate_left_that_wouldnt_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (world, repo) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let gate_path = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_path.with_file_name(".loopherd-gate-lead-h.making");
+        let stuck = making.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let called = world.client().call(&gate(&pr));
+        let moved = std::fs::read_dir(making.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| {
+                p.to_string_lossy()
+                    .contains(".loopherd-gate-lead-h.making.removing-")
+            })
+            .unwrap();
+        std::fs::set_permissions(moved.join("stuck"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let (out, _, code) = called.unwrap();
+        assert_eq!(code, 0, "{out}");
+        let warning = format!(
+            "warning: {} was moved to {}",
+            making.display(),
+            moved.display()
+        );
+        assert!(out.contains(&warning), "{out}");
+        assert!(out.contains("delete it by hand"), "{out}");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

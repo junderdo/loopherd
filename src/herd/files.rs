@@ -37,6 +37,19 @@ impl FileHerds {
     fn dir(&self) -> Result<&Path> {
         Ok(self.dir.as_deref().ok_or(NoConfigDir)?)
     }
+
+    /// Waits for the one lock every prompt write takes. It sits in the herds
+    /// folder rather than beside each prompt, so a removed prompt leaves no
+    /// lock named for it and a symlinked prompt's target folder gets none.
+    fn prompts_lock(&self) -> Result<Lock> {
+        wait_for(&self.dir()?.join(".prompts.lock"))
+    }
+
+    /// Waits for the one lock every definition write takes, so a check
+    /// across herd files, such as one default per repo, sees no write half done.
+    fn definitions_lock(&self) -> Result<Lock> {
+        wait_for(&self.dir()?.join(".herds.lock"))
+    }
 }
 
 impl Herds for FileHerds {
@@ -89,7 +102,9 @@ impl Herds for FileHerds {
         let file = self.location(herd)?;
         // Renaming over a symlink would replace it, so edit its target.
         let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
-        let _lock = lock(&file)?;
+        let _all = self.definitions_lock()?;
+        // A target symlinked from another config dir is outside that dir's folder lock.
+        let _file = lock_beside(&file)?;
         let original =
             fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
         match change(&original, &file)? {
@@ -101,7 +116,7 @@ impl Herds for FileHerds {
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool> {
         let path = self.prompt_location(file);
         let target = fs::canonicalize(&path).with_context(|| format!("read {}", path.display()))?;
-        let _lock = lock(&target)?;
+        let _lock = self.prompts_lock()?;
         let original =
             fs::read_to_string(&target).with_context(|| format!("read {}", path.display()))?;
         match change(&original, &path)? {
@@ -133,7 +148,7 @@ impl Herds for FileHerds {
     fn remove_prompt(&self, file: &Path, written: &str) -> Result<()> {
         let path = self.prompt_location(file);
         let read = || format!("read {}", path.display());
-        let _lock = lock(&fs::canonicalize(&path).with_context(read)?)?;
+        let _lock = self.prompts_lock()?;
         if fs::read_to_string(&path).with_context(read)? != written {
             bail!("{}: changed since written", path.display());
         }
@@ -360,10 +375,13 @@ fn replace(file: &Path, text: &str) -> Result<()> {
 }
 
 /// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
-fn lock(file: &Path) -> Result<Lock> {
+fn lock_beside(file: &Path) -> Result<Lock> {
     let name = file.file_name().context("file has no name")?;
-    let path = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
-    let opened = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    wait_for(&file.with_file_name(format!(".{}.lock", name.to_string_lossy())))
+}
+
+fn wait_for(path: &Path) -> Result<Lock> {
+    let opened = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
     Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
@@ -402,13 +420,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_update_of_one_herd_waits_for_an_update_of_another_and_reads_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = std::sync::Arc::new(FileHerds::new(dir.path()));
+        let folder = dir.path().join("herds");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.toml"), "a\n").unwrap();
+        fs::write(folder.join("b.toml"), "b\n").unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+
+        let writing_a = {
+            let herds = herds.clone();
+            std::thread::spawn(move || {
+                herds.update(
+                    "a",
+                    Box::new(move |_, _| {
+                        inside.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        Ok(Some("a, default\n".into()))
+                    }),
+                )
+            })
+        };
+        entered.recv().unwrap();
+        let mut seen = String::new();
+        herds
+            .update(
+                "b",
+                Box::new(|_, file| {
+                    seen = fs::read_to_string(file.with_file_name("a.toml"))?;
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+
+        assert!(writing_a.join().unwrap().unwrap());
+        assert_eq!(seen, "a, default\n");
+    }
+
+    #[test]
     fn a_prompt_update_waits_for_the_prompt_lock_and_reads_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let herds = FileHerds::new(dir.path());
         let prompt = dir.path().join("herds/h-lead.md");
         fs::create_dir(prompt.parent().unwrap()).unwrap();
         fs::write(&prompt, "on main\n").unwrap();
-        let held = lock(&prompt).unwrap();
+        let held = herds.prompts_lock().unwrap();
 
         let updating = std::thread::spawn(move || {
             herds.update_prompt(
@@ -464,6 +521,31 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_herd_file_backs_up_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let herds_dir = dir.path().join("herds");
+        fs::create_dir(&herds_dir).unwrap();
+        let original = herds_dir.join("h.toml");
+        fs::write(&original, "original\n").unwrap();
+        let writable = fs::metadata(&original).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&original, read_only).unwrap();
+        let now = humantime::parse_rfc3339("2026-11-24T10:00:00Z").unwrap();
+
+        herds
+            .back_up(Backed::Definition("h"), &mut Backups::new(now))
+            .unwrap();
+
+        let backup = herds_dir.join("h.toml.bak-2026-11-24T10-00-00Z");
+        assert!(fs::metadata(&backup).unwrap().permissions().readonly());
+        // Windows won't delete a read-only file, so the temp dir couldn't clean up.
+        fs::set_permissions(&original, writable.clone()).unwrap();
+        fs::set_permissions(&backup, writable).unwrap();
+    }
+
+    #[test]
     fn removing_a_prompt_that_no_longer_reads_as_written_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
         let herds = FileHerds::new(dir.path());
@@ -484,5 +566,54 @@ mod tests {
             .remove_prompt(Path::new("h-lead.md"), "on trunk\nedited by hand\n")
             .unwrap();
         assert!(!prompt.exists());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn removing_a_new_prompt_leaves_no_lock_named_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let herds_dir = dir.path().join("herds");
+        fs::create_dir(&herds_dir).unwrap();
+        fs::write(herds_dir.join("h.toml"), "on main\n").unwrap();
+        herds
+            .create_prompt(Path::new("h-grill.md"), "grill on trunk\n")
+            .unwrap();
+
+        herds
+            .remove_prompt(Path::new("h-grill.md"), "grill on trunk\n")
+            .unwrap();
+
+        assert_eq!(names_in(&herds_dir), [".prompts.lock", "h.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updating_a_symlinked_prompt_leaves_nothing_beside_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let dotfiles = dir.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir(dir.path().join("herds")).unwrap();
+        fs::write(dotfiles.join("lead.md"), "on main\n").unwrap();
+        let prompt = dir.path().join("herds/h-lead.md");
+        std::os::unix::fs::symlink(dotfiles.join("lead.md"), &prompt).unwrap();
+
+        let updated = herds.update_prompt(
+            Path::new("h-lead.md"),
+            Box::new(|_, _| Ok(Some("on trunk\n".into()))),
+        );
+
+        assert!(updated.unwrap());
+        assert_eq!(fs::read_to_string(&prompt).unwrap(), "on trunk\n");
+        assert_eq!(names_in(&dotfiles), ["lead.md"]);
     }
 }

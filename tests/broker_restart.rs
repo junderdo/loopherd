@@ -5,10 +5,12 @@
 mod brokers;
 mod fakes;
 
+#[cfg(target_os = "linux")]
+use brokers::holders_of;
 use brokers::{Broker, LEASH_ENV, held, leashed};
 #[cfg(unix)]
 use fakes::copied;
-use fakes::{executable, own_start, path_with, sh_path};
+use fakes::{executable, path_with, sh_path, start_of};
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Read};
@@ -30,11 +32,21 @@ struct World {
     root: tempfile::TempDir,
     /// lead-k's Claude as the ledger records it, as JSON.
     process: String,
+    /// The process standing in for lead-k's live Claude, if it has one.
+    claude: Option<Child>,
 }
 
 impl World {
     fn new() -> World {
-        World::with_lead_process(alive())
+        let claude = idle_child();
+        let process = format!(
+            r#"{{"pid": {}, "start": {}}}"#,
+            claude.id(),
+            start_of(claude.id())
+        );
+        let mut world = World::with_lead_process(process);
+        world.claude = Some(claude);
+        world
     }
 
     fn with_lead_process(process: String) -> World {
@@ -60,7 +72,11 @@ impl World {
                 sh_path(&root.path().join("hold"))
             ),
         );
-        World { root, process }
+        World {
+            root,
+            process,
+            claude: None,
+        }
     }
 
     fn broker(&self) -> Broker {
@@ -114,6 +130,10 @@ impl Drop for World {
         while self.serving() && Instant::now() < given_up {
             std::thread::sleep(Duration::from_millis(20));
         }
+        if let Some(claude) = &mut self.claude {
+            let _ = claude.kill();
+            let _ = claude.wait();
+        }
     }
 }
 
@@ -131,13 +151,21 @@ fn ledger(retired: bool, process: &str) -> String {
     )
 }
 
-/// This test process, as the ledger records a live lead's Claude.
-fn alive() -> String {
-    format!(
-        r#"{{"pid": {}, "start": {}}}"#,
-        std::process::id(),
-        own_start()
-    )
+/// A child that waits on its stdin, standing in for a lead's live Claude: not
+/// this test, which would make every loopherd it runs that lead's own.
+fn idle_child() -> Child {
+    #[cfg(unix)]
+    let mut idle = Command::new("/bin/sh");
+    #[cfg(unix)]
+    idle.args(["-c", "read line"]);
+    #[cfg(windows)]
+    let mut idle = Command::new("cmd");
+    #[cfg(windows)]
+    idle.args(["/c", "set /p line="]);
+    idle.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// This test's pid with a start it never had: a lead's Claude that exited.
@@ -846,6 +874,32 @@ fn notes(world: &World) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn the_startup_check_fails_naming_a_config_toml_the_broker_cant_read() {
+    let world = World::new();
+    let config = world.config();
+    fs::create_dir_all(config.join("sandbox")).unwrap();
+    fs::write(
+        config.join("sandbox/lead-k.lead.json"),
+        r#"{"herd": "k", "args": []}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(config.join("herds")).unwrap();
+    fs::write(config.join("herds/k.toml"), "repo = \"/\"\n").unwrap();
+    let out = world.run(None, &["broker", "lead-k", "--check"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::write(config.join("config.toml"), "[max]\nk = 0\n").unwrap();
+
+    let out = world.run(None, &["broker", "lead-k", "--check"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
+}
+
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_the_next_install() {
@@ -956,11 +1010,15 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
     world.install_from(&starting);
     assert_eq!(world.read_as_lead(), "served\n");
 
-    let given_up = Instant::now() + Duration::from_secs(10);
-    while world.recorded_file() != Some(file_id(&installed)) {
+    // Ends on the broker's move or its note, either way; the minute only catches a hang,
+    // as under load each of its two startup checks may take the 10s it allows.
+    let given_up = Instant::now() + Duration::from_secs(60);
+    while world.recorded_file() != Some(file_id(&installed)) && notes(&world).is_empty() {
         assert!(Instant::now() < given_up, "the newest install never served");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.recorded_file(), Some(file_id(&installed)));
     assert_ne!(file_id(&installed), file_id(&starting));
     assert_eq!(world.read_as_lead(), "served\n");
 }
@@ -1302,7 +1360,7 @@ fn state_and_parent(pid: u32) -> Option<(String, u32)> {
     Some((state, parent))
 }
 
-#[cfg(unix)] // /proc
+#[cfg(target_os = "linux")] // /proc
 /// Children of `pid` left as zombies.
 fn zombies_of(pid: u32) -> Vec<u32> {
     fs::read_dir("/proc")
@@ -1314,23 +1372,7 @@ fn zombies_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(unix)] // /proc
-/// Processes other than this test with `path` open.
-fn holders_of(path: &Path) -> Vec<u32> {
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid != std::process::id())
-        .filter(|pid| {
-            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
-                fds.filter_map(Result::ok)
-                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
-            })
-        })
-        .collect()
-}
-
-#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+#[cfg(target_os = "linux")] // /proc
 #[test]
 fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let world = World::new();

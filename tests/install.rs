@@ -38,14 +38,15 @@ impl Sandbox {
         fs::create_dir_all(&fake_bin).unwrap();
         let log = dir.path().join("log");
         // Answers no min-herdr, as a loopherd too old to, so the installer
-        // never reads the host's herdr version.
+        // never reads the host's herdr version. Its install-summary is the real one.
         let built = dir.path().join("target/release/loopherd");
         fs::create_dir_all(built.parent().unwrap()).unwrap();
         executable(
             &built,
             format!(
-                "#!/bin/sh\n[ \"$1\" != min-herdr ] || exit 2\necho \"new $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
+                "#!/bin/sh\n[ \"$1\" != min-herdr ] || exit 2\n[ \"$1\" != install-summary ] || exec '{real}' \"$@\"\necho \"new $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ ! -f \"{exits}/$1\" ] || exit \"$(cat \"{exits}/$1\")\"\n",
                 log.display(),
+                real = env!("CARGO_BIN_EXE_loopherd"),
                 exits = dir.path().join("exits").display(),
             ),
         );
@@ -128,6 +129,30 @@ impl Sandbox {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Runs install on a pty, typing `typed` to its questions, or None where
+    /// util-linux `script` isn't available.
+    fn install_typing(&self, args: &[&str], typed: &str) -> Option<String> {
+        let mut cmd = pty(&format!("exec {INSTALL} --no-splash {}", args.join(" ")))?;
+        cmd.env("HOME", &self.home)
+            .env("PATH", &self.path)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("XDG_STATE_HOME")
+            .env("LOOPHERD_CONFIG_DIR", self.config())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(typed.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+    }
+
     fn bin_dir_entries(&self) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(self.home.join(".local/bin"))
             .unwrap()
@@ -156,7 +181,7 @@ fn install_copies_the_build_into_place_then_runs_install_hook() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
     assert_eq!(sandbox.bin_dir_entries(), ["loopherd"]);
 }
@@ -205,6 +230,189 @@ fn install_prints_a_failing_doctor_last_and_still_succeeds() {
 }
 
 #[test]
+fn install_names_loopherd_start_next_before_doctor() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("install: next: loopherd start\n{DOCTOR_FAILS}")),
+        "{stdout}"
+    );
+}
+
+/// The block `scripts/install --settings <settings>` prints when only the
+/// skills plugin is installed and the other extras come out as `agents`,
+/// `herdr` (plugin and keys) and `allows`.
+fn source_summary(
+    sandbox: &Sandbox,
+    settings: &Path,
+    agents: &str,
+    herdr: &str,
+    allows: &str,
+) -> String {
+    let s = settings.display();
+    let dir = settings.parent().unwrap().display();
+    let bin = sandbox.installed();
+    [
+        "install: summary".to_string(),
+        format!("  binary: {}; to update: loopherd update", bin.display()),
+        format!("  hooks: no, in {s}; to add: loopherd install-hook --settings {s}"),
+        format!("  agent types: {agents}; to add: scripts/install --with-agents --settings {s}"),
+        format!(
+            "  mattpocock-skills plugin: yes; to remove: CLAUDE_CONFIG_DIR={dir} claude plugin uninstall mattpocock-skills@claude-plugins-official"
+        ),
+        format!("  herdr plugin: {herdr}; to add: scripts/install --with-herdr-plugin"),
+        format!("  herdr key bindings: {herdr}; to add: loopherd install-herdr-keys"),
+        format!("  allow rules: {allows}; to add: loopherd install-allows --settings {s}"),
+        "  handoff limits: limit default, shepherd default, window from each model; to change: loopherd setup --context".to_string(),
+        "  startup revive: off; to change: loopherd setup --revive-on-startup".to_string(),
+        "install: next: loopherd start\n".to_string(),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn piped_install_prints_a_summary_of_each_choice_before_next_and_doctor() {
+    let sandbox = Sandbox::new(false);
+    let settings = sandbox.dir.path().join("claude/settings.json");
+
+    let out = sandbox.install(&["--settings", settings.to_str().unwrap()]);
+
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let block = source_summary(&sandbox, &settings, "skipped", "skipped", "skipped");
+    assert!(
+        stdout.contains(&format!("{block}{DOCTOR_FAILS}")),
+        "{block}\n---\n{stdout}"
+    );
+}
+
+#[test]
+fn enter_through_install_on_a_terminal_summarises_the_defaults() {
+    let sandbox = Sandbox::new(false);
+    let settings = sandbox.dir.path().join("claude/settings.json");
+
+    let Some(stdout) =
+        sandbox.install_typing(&["--settings", settings.to_str().unwrap()], "\n\n\n\n\n")
+    else {
+        return;
+    };
+
+    let block = source_summary(&sandbox, &settings, "no", "skipped", "no");
+    assert!(stdout.contains(&block), "{block}\n---\n{stdout}");
+}
+
+#[test]
+fn install_with_one_extra_summarises_the_others_as_no() {
+    let sandbox = Sandbox::new(false);
+    let settings = sandbox.dir.path().join("claude/settings.json");
+
+    let out = sandbox.install(&["--with-skills", "--settings", settings.to_str().unwrap()]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let block = source_summary(&sandbox, &settings, "no", "no", "no");
+    assert!(stdout.contains(&block), "{block}\n---\n{stdout}");
+}
+
+#[test]
+fn update_summarises_the_extras_as_not_offered() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--update", "--settings", "/tmp/s.json"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("  agent types: not offered; to add: scripts/install --with-agents --settings /tmp/s.json\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("install: next: loopherd start"), "{stdout}");
+}
+
+#[test]
+fn the_summary_says_agent_types_partly_when_a_file_of_yours_is_kept() {
+    let sandbox = Sandbox::new(false);
+    let settings = sandbox.dir.path().join("claude/settings.json");
+    let agents = sandbox.dir.path().join("claude/agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("builder.md"), "mine\n").unwrap();
+
+    let out = sandbox.install(&["--with-agents", "--settings", settings.to_str().unwrap()]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("  agent types: partly; to add: scripts/install --with-agents"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn the_summary_says_yes_to_allow_rules_the_settings_already_hold() {
+    let sandbox = Sandbox::new(false);
+    let settings = sandbox.dir.path().join("claude/settings.json");
+    let added = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["install-allows", "--settings", settings.to_str().unwrap()])
+        .env("XDG_STATE_HOME", sandbox.dir.path().join("state"))
+        .env("HOME", &sandbox.home)
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+
+    let out = sandbox.install(&["--no-extras", "--settings", settings.to_str().unwrap()]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("  allow rules: yes; to remove: loopherd install-allows --remove"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_config_it_cant_read_leaves_the_rest_of_the_summary() {
+    let sandbox = Sandbox::new(false);
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(
+        sandbox.config().join("config.toml"),
+        "default_context_limit = [\n",
+    )
+    .unwrap();
+
+    let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("  agent types: no; to add:"), "{stdout}");
+    assert!(
+        stdout.contains("  handoff limits: unreadable ("),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn install_remove_prints_no_summary() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--remove", "--settings", "/tmp/s.json"]);
+
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("install: summary"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn install_remove_names_no_next_step() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--remove", "--settings", "/tmp/s.json"]);
+
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("next:"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn install_succeeds_when_doctor_cannot_run() {
     let sandbox = Sandbox::new(false);
     sandbox.exits("doctor", 2);
@@ -237,8 +445,60 @@ fn install_remove_runs_no_doctor() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --remove --settings /tmp/s.json\n"
+        "new install-hook --remove --settings /tmp/s.json\nnew install-allows --remove --settings /tmp/s.json\n"
     );
+}
+
+#[test]
+fn with_allows_runs_install_allows_and_asks_nothing_else() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--with-allows", "--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&sandbox.log).unwrap(),
+        "new install-hook --settings /tmp/s.json\nnew install-allows --settings /tmp/s.json\nnew doctor --settings /tmp/s.json\n"
+    );
+}
+
+#[test]
+fn update_refreshes_the_allows_only_through_install_allows_update() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--update", "--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(
+        log.contains("new install-allows --settings /tmp/s.json --update\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn without_a_terminal_install_skips_the_allows_naming_with_allows() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&["--settings", "/tmp/s.json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("add --with-allows"), "{stdout}");
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(!log.contains("install-allows"), "{log}");
+}
+
+#[test]
+fn with_allows_beside_no_extras_or_update_is_an_error_that_builds_nothing() {
+    for other in ["--no-extras", "--update"] {
+        let sandbox = Sandbox::new(false);
+
+        let out = sandbox.install(&["--with-allows", other]);
+
+        assert_eq!(out.status.code(), Some(2), "{other}: {out:?}");
+        assert!(!sandbox.installed().exists(), "{other}");
+    }
 }
 
 #[test]
@@ -484,12 +744,40 @@ fn a_marker_less_clone_in_the_trust_ledger_warns_and_records_itself() {
 }
 
 #[test]
-fn a_marker_less_clone_at_a_worktree_layout_path_warns_and_records_itself() {
+fn a_second_clone_at_a_worktree_layout_path_records_itself_without_a_note() {
     let sandbox = Sandbox::new(false);
     let main = repo_fixture(&sandbox);
     let dest = sandbox.dir.path().join("main-worktrees/feat");
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
     let clone = clone_at(&sandbox, &main, &dest);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&clone)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("loopherd clone"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_marker_less_clone_with_a_trust_grant_warns_and_records_itself() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("member"));
+    let dir = sandbox.home.join(".local/state/loopherd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("trusted.json"),
+        serde_json::json!([{"dir": clone, "config": sandbox.home.join(".claude.json")}])
+            .to_string(),
+    )
+    .unwrap();
 
     let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
 
@@ -665,6 +953,262 @@ fn a_clone_whose_marked_checkout_has_another_origin_records_itself_with_a_warnin
         String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
         "{out:?}"
     );
+}
+
+#[test]
+fn a_clone_whose_checkout_has_a_relative_local_origin_records_the_checkout() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    git(
+        sandbox.dir.path(),
+        &["init", "--quiet", "--bare", "origin.git"],
+    );
+    git(&main, &["remote", "set-url", "origin", "../origin.git"]);
+    let clone = clone_fixture(&sandbox, &main);
+    let absolute = format!("{}/../origin.git", main.display());
+    git(&clone, &["remote", "set-url", "origin", &absolute]);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&main)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_bare_repos_worktree_install_records_its_own_tree_with_a_warning() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let project = sandbox.dir.path().join("proj");
+    let bare = project.join(".bare");
+    git(
+        sandbox.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            main.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    fs::write(project.join(".git"), "gitdir: ./.bare\n").unwrap();
+    git(&project, &["worktree", "add", "--quiet", "wt"]);
+    let worktree = fs::canonicalize(project.join("wt")).unwrap();
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox
+            .record()
+            .unwrap()
+            .starts_with(&record_for(&worktree)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "{} is a worktree of the bare repo",
+            worktree.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_separate_git_dir_checkouts_worktree_records_its_own_tree_with_a_warning() {
+    let sandbox = Sandbox::new(false);
+    let tree = sandbox.dir.path().join("exp/sepwt");
+    copy_scripts(&tree);
+    let gitdir = sandbox.dir.path().join("exp/sep.git");
+    git(
+        sandbox.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            gitdir.to_str().unwrap(),
+            tree.to_str().unwrap(),
+        ],
+    );
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "init"]);
+    git(&tree, &["worktree", "add", "--quiet", "../wt"]);
+    let worktree = fs::canonicalize(sandbox.dir.path().join("exp/wt")).unwrap();
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox
+            .record()
+            .unwrap()
+            .starts_with(&record_for(&worktree)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "{} is a worktree whose main checkout",
+            worktree.display()
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_submodules_worktree_install_records_the_submodules_tree() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let superproject = sandbox.dir.path().join("super");
+    fs::create_dir_all(&superproject).unwrap();
+    git(&superproject, &["init", "--quiet"]);
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            main.to_str().unwrap(),
+            "loopherd",
+        ],
+    );
+    let submodule = fs::canonicalize(superproject.join("loopherd")).unwrap();
+    let worktree = sandbox.dir.path().join("subwt");
+    git(
+        &submodule,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox
+            .record()
+            .unwrap()
+            .starts_with(&record_for(&submodule)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "install: recorded {} for loopherd update, not this tree",
+            submodule.display()
+        )),
+        "{out:?}"
+    );
+}
+
+/// `main` and a symlink to it, the path a human may reach their checkout by.
+fn symlinked_checkout(sandbox: &Sandbox) -> PathBuf {
+    let main = repo_fixture(sandbox);
+    let link = sandbox.dir.path().join("link");
+    std::os::unix::fs::symlink(&main, &link).unwrap();
+    link
+}
+
+#[test]
+fn a_main_checkout_reached_through_a_symlink_records_that_path_without_a_note() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+
+    let out = run_script_in(&sandbox, &link, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&link)),
+        "{:?}",
+        sandbox.record()
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("not this tree"),
+        "{out:?}"
+    );
+}
+
+/// The record a main checkout install made through `link`, then an install-hook that fails.
+fn failing_after_a_symlinked_install(sandbox: &Sandbox, link: &Path) {
+    let record = format!("{}commit = \"0123abc\"\n", record_for(link));
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(sandbox.config().join("install.toml"), record).unwrap();
+    sandbox.exits("install-hook", 1);
+}
+
+#[test]
+fn a_failed_worktree_install_keeps_the_commit_a_symlinked_main_checkout_recorded() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+    let main = fs::canonicalize(&link).unwrap();
+    let worktree = sandbox.dir.path().join("worktrees/feat");
+    git(
+        &link,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feat",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    failing_after_a_symlinked_install(&sandbox, &link);
+
+    let out = run_script_in(&sandbox, &worktree, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!("{}commit = \"0123abc\"\n", record_for(&main))
+    );
+}
+
+#[test]
+fn a_failed_clone_install_keeps_the_commit_a_symlinked_main_checkout_recorded() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+    let main = fs::canonicalize(&link).unwrap();
+    let clone = clone_fixture(&sandbox, &main);
+    failing_after_a_symlinked_install(&sandbox, &link);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sandbox.record().unwrap(),
+        format!("{}commit = \"0123abc\"\n", record_for(&main))
+    );
+}
+
+#[test]
+fn a_failed_install_through_a_symlink_keeps_the_recorded_commit() {
+    let sandbox = Sandbox::new(false);
+    let link = symlinked_checkout(&sandbox);
+    let record = format!("{}commit = \"0123abc\"\n", record_for(&link));
+    fs::create_dir_all(sandbox.config()).unwrap();
+    fs::write(sandbox.config().join("install.toml"), &record).unwrap();
+    sandbox.exits("install-hook", 1);
+
+    let out = run_script_in(&sandbox, &link, &["--no-extras"]);
+
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sandbox.record().unwrap(), record);
 }
 
 #[test]
@@ -1174,7 +1718,7 @@ fn no_splash_is_consumed_and_not_passed_to_install_hook() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
 }
 
@@ -1342,7 +1886,7 @@ fn install_without_the_splash_file_still_installs() {
     );
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook --settings /tmp/s.json\nnew setup\nnew doctor --settings /tmp/s.json\n"
+        "new install-hook --settings /tmp/s.json\nnew setup --skip-lead-defaults\nnew doctor --settings /tmp/s.json\n"
     );
 }
 
@@ -1931,7 +2475,7 @@ fn update_runs_plain_setup_then_doctor_and_installs_no_agent_types_without_a_led
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(&sandbox.log).unwrap(),
-        "new install-hook\nnew setup\nnew doctor\n"
+        "new install-hook\nnew install-allows --update\nnew setup --skip-lead-defaults\nnew doctor\n"
     );
     assert!(!sandbox.home.join(".claude/agents").exists());
     assert!(sandbox.record().is_some());
@@ -1962,7 +2506,7 @@ fn update_says_nothing_about_the_skills_plugin_when_it_isnt_installed() {
 
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("mattpocock-skills"), "{stdout}");
+    assert!(!stdout.contains("claude plugin update"), "{stdout}");
 }
 
 #[test]
@@ -2030,6 +2574,7 @@ fn update_with_an_extra_or_a_setup_flag_is_an_error_that_builds_nothing() {
         "--with-skills",
         "--with-herdr-plugin",
         "--with-herdr-keys",
+        "--with-allows",
         "--lead-defaults",
         "--context",
         "--revive-on-startup",

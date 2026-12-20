@@ -11,8 +11,8 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, RawString, Table, TableLike, Value};
 
 use crate::context::{self, Limit, check_limit, check_tokens};
-use crate::herd::SwitchValues;
-use crate::line_ending::LineEnding;
+use crate::herd::{self, SwitchValues};
+use crate::line_ending;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -31,18 +31,40 @@ pub struct ConfigFile {
     pub view: Option<ViewConfig>,
     pub doctor: Option<DoctorConfig>,
     pub authority: Option<AuthoritySetting>,
+    /// This machine's host label, which its members' ledger records carry;
+    /// unset, its hostname.
+    pub host: Option<String>,
+    /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
+    #[serde(default)]
+    pub repos: BTreeMap<String, String>,
+    /// The `gh` login a herd's members use on this machine, by herd.
+    #[serde(default)]
+    pub gh_accounts: BTreeMap<String, String>,
+    /// A herd's queue `max` on this machine, by herd, over its herd file's.
+    #[serde(default)]
+    pub max: BTreeMap<String, u32>,
     /// Read and checked by `notify`, so a broken table can't cost the rest.
     #[serde(rename = "notify")]
     _notify: Option<toml::Value>,
 }
 
-/// `authority`: `"embedded"`, the `https://` URL of an authority this machine joined, or the `[authority]` table of one it serves.
+impl ConfigFile {
+    /// Whether this machine joined another machine's authority.
+    pub fn joined(&self) -> bool {
+        matches!(self.authority, Some(AuthoritySetting::Joined(_)))
+    }
+}
+
+/// `authority`: `"embedded"`, the `https://` URL of an authority this
+/// machine joined, or an `[authority]` table: one that `listen`s serves an
+/// authority, and one naming a `url` hosts its herds on that remote authority.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "toml::Value")]
 pub enum AuthoritySetting {
     Embedded,
     Joined(String),
     Serves(AuthorityConfig),
+    Hosts(String),
 }
 
 impl TryFrom<toml::Value> for AuthoritySetting {
@@ -52,10 +74,20 @@ impl TryFrom<toml::Value> for AuthoritySetting {
         match value {
             toml::Value::String(s) if s == "embedded" => Ok(AuthoritySetting::Embedded),
             toml::Value::String(s) if s.starts_with("https://") => Ok(AuthoritySetting::Joined(s)),
-            table @ toml::Value::Table(_) => table
-                .try_into()
-                .map(AuthoritySetting::Serves)
-                .map_err(|e: toml::de::Error| e.message().to_string()),
+            table @ toml::Value::Table(_) => {
+                let table: AuthorityConfig = table
+                    .try_into()
+                    .map_err(|e: toml::de::Error| e.message().to_string())?;
+                match table.url {
+                    None => Ok(AuthoritySetting::Serves(table)),
+                    Some(_) if !table.listen.is_empty() => Err(
+                        "[authority] either listens, serving one, or names the url of a remote one, not both"
+                            .into(),
+                    ),
+                    Some(url) if url.starts_with("https://") => Ok(AuthoritySetting::Hosts(url)),
+                    Some(url) => Err(format!("[authority] url must be an https:// URL, got {url:?}")),
+                }
+            }
             other => Err(format!(
                 "authority must be \"embedded\", an https:// URL or an [authority] table, got {other}"
             )),
@@ -68,6 +100,7 @@ impl TryFrom<toml::Value> for AuthoritySetting {
 pub struct AuthorityConfig {
     #[serde(default)]
     pub listen: Vec<SocketAddr>,
+    url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -107,6 +140,17 @@ pub fn read(config: &Path) -> Result<ConfigFile> {
     check(&read_text(config)?).with_context(|| config.display().to_string())
 }
 
+/// Whether `config_dir`'s `config.toml` joins an authority or hosts its
+/// herds on a remote one, so this machine reaches it through a pairing.
+pub fn paired(config_dir: &Path) -> bool {
+    matches!(
+        read(&config_dir.join("config.toml")).map(|f| f.authority),
+        Ok(Some(
+            AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_)
+        ))
+    )
+}
+
 /// The addresses `[authority] listen` names, none when `config` has no such table.
 pub fn authority_listen(config: &Path) -> Result<Vec<SocketAddr>> {
     match read(config)?.authority {
@@ -123,18 +167,58 @@ pub fn joined_authority(config: &Path) -> Result<Option<String>> {
     }
 }
 
+/// The URL of the remote authority this machine hosts its herds on, from `[authority] url`.
+pub fn hosted_authority(config: &Path) -> Result<Option<String>> {
+    match read(config)?.authority {
+        Some(AuthoritySetting::Hosts(url)) => Ok(Some(url)),
+        _ => Ok(None),
+    }
+}
+
+/// Writes `[authority] url = "<url>"`, replacing an earlier join or host; refuses on a machine that serves.
+pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
+    edit(config, |doc| {
+        if doc
+            .get("authority")
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.contains_key("listen"))
+        {
+            bail!(
+                "this machine serves an authority ([authority] in {}), so it doesn't host on one",
+                config.display()
+            );
+        }
+        doc.remove("authority");
+        let mut table = Table::new();
+        table.insert("url", toml_edit::value(url));
+        doc.insert("authority", Item::Table(table));
+        Ok(())
+    })
+}
+
 /// Writes `authority = "<url>"`, replacing an earlier join; refuses on a machine whose `[authority]` table serves.
 pub fn set_joined_authority(config: &Path, url: &str) -> Result<()> {
     edit(config, |doc| {
         match doc.get("authority") {
             Some(item) if item.is_table_like() => bail!(
-                "this machine serves an authority ([authority] in {}), so it doesn't join one",
+                "this machine serves an authority or hosts its herds on one ([authority] in {}), so it doesn't join one",
                 config.display()
             ),
             Some(_) => {}
             None => lift_header(doc),
         }
         replace_value(doc.as_table_mut(), "authority", Value::from(url));
+        Ok(())
+    })
+}
+
+/// Writes `host = "<label>"`, replacing an earlier one.
+pub fn set_host(config: &Path, label: &str) -> Result<()> {
+    edit(config, |doc| {
+        if doc.get("host").is_none() {
+            lift_header(doc);
+        }
+        replace_value(doc.as_table_mut(), "host", Value::from(label));
         Ok(())
     })
 }
@@ -161,7 +245,8 @@ pub fn self_restart_quiet(config: &Path) -> Result<u64> {
 }
 
 pub const SELF_RESTART_QUIET_DEFAULT: u64 = 5;
-/// Ends the window before the self-restart's 30-minute give-up.
+/// Ends the window before the self-restart's 30-minute give-up, unless a pause
+/// in the waiter's checks restarts it.
 const QUIET_RANGE: std::ops::RangeInclusive<u64> = 1..=25;
 
 fn check_quiet(minutes: Option<u64>) -> Result<()> {
@@ -174,11 +259,12 @@ fn check_quiet(minutes: Option<u64>) -> Result<()> {
 }
 
 /// Whether doctor looks up the latest release; on unless set false, which
-/// holds even when another key keeps `config` from loading.
+/// holds even when another key keeps `config` from loading. Off when `config`
+/// can't be read or isn't TOML, since it may set it false.
 pub fn release_check(config: &Path) -> bool {
     let Ok(file) = read_text(config).and_then(|text| Ok(toml::from_str::<toml::Table>(&text)?))
     else {
-        return true;
+        return false;
     };
     let set = file.get("doctor").and_then(|d| d.get("release_check"));
     set.and_then(toml::Value::as_bool) != Some(false)
@@ -225,21 +311,63 @@ pub fn view_layout(config: &Path) -> (Layout, Option<String>) {
 /// Refuses, changing nothing, when the result would be an invalid config.
 pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     let on = switch_list(on)?;
+    set_lead_switches(
+        config,
+        &SwitchValues::NAMES.map(|name| (name, on.contains(&name))),
+    )
+}
+
+/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave.
+pub fn lead_defaults_after_set(config: &Path, on: &str) -> Result<SwitchValues> {
+    let on = switch_list(on)?;
+    let mut defaults = lead_defaults(config)?.unwrap_or_default();
+    for name in SwitchValues::NAMES {
+        defaults.set(name, on.contains(&name));
+    }
+    Ok(defaults)
+}
+
+/// Sets each named switch in `[lead_defaults]`, leaving the others as they are.
+pub fn set_lead_switches(config: &Path, switches: &[(&str, bool)]) -> Result<()> {
     edit(config, |doc| {
         let table = doc
             .entry("lead_defaults")
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_like_mut()
             .context("lead_defaults is not a table")?;
-        for name in SwitchValues::NAMES {
-            replace_value(table, name, Value::from(on.contains(&name)));
+        herd::rename_new_cards(table);
+        for &(name, on) in switches {
+            replace_value(table, name, Value::from(on));
         }
         Ok(())
     })
 }
 
+/// Renames `[lead_defaults]`'s `new_cards` to `new_tasks` where it stands,
+/// keeping its comments; false, writing nothing, when it has none. Refuses
+/// a table that also sets `new_tasks`.
+pub fn rename_new_cards(config: &Path) -> Result<bool> {
+    let doc: DocumentMut = read_text(config)?
+        .parse()
+        .with_context(|| config.display().to_string())?;
+    let has = (doc.get("lead_defaults").and_then(Item::as_table_like))
+        .is_some_and(|table| table.contains_key(herd::NEW_CARDS));
+    if has {
+        edit(config, |doc| {
+            if let Some(table) = doc
+                .get_mut("lead_defaults")
+                .and_then(Item::as_table_like_mut)
+            {
+                herd::rename_new_cards(table);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(has)
+}
+
 /// The keys `config get`, `set` and `unset` take.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "context_window",
     "default_context_limit",
     "shepherd.context_limit",
@@ -248,6 +376,7 @@ pub const KEYS: [&str; 10] = [
     "herdr_plugin.revive_on_startup",
     "doctor.release_check",
     "lead_defaults.review_rounds",
+    "lead_defaults.regate_rounds",
     "view.theme",
     "view.layout",
 ];
@@ -285,6 +414,10 @@ pub fn get(config: &Path, key: &str) -> Result<Option<String>> {
                 .map(|on| on.to_string()));
         }
         "context_window" => file.context_window,
+        "lead_defaults.regate_rounds" => file
+            .lead_defaults
+            .and_then(|d| d.regate_rounds)
+            .map(u64::from),
         key if let Some(model) = model_of(key) => file.context_windows.get(model).copied(),
         _ => file
             .lead_defaults
@@ -598,7 +731,7 @@ fn edit(config: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> R
         doc.decor_mut().set_prefix(comments);
     }
     change(&mut doc)?;
-    let text = LineEnding::of(&original).apply(&doc.to_string());
+    let text = line_ending::restore(&original, &doc.to_string());
     check(&text).with_context(|| format!("refused, {} is unchanged", config.display()))?;
     let written = || format!("write {}", config.display());
     let dir = config.parent().context("config.toml has no directory")?;
@@ -658,6 +791,7 @@ fn read_text(config: &Path) -> Result<String> {
 }
 
 fn check(text: &str) -> Result<ConfigFile> {
+    herd::one_new_tasks(text, "lead_defaults")?;
     let file: ConfigFile = toml::from_str(text)?;
     let shepherd = file.shepherd.as_ref().and_then(|s| s.context_limit);
     check_limit("default_context_limit", file.default_context_limit)?;
@@ -667,6 +801,9 @@ fn check(text: &str) -> Result<ConfigFile> {
     }
     check_limit("shepherd.context_limit", shepherd)?;
     check_quiet(file.shepherd.as_ref().and_then(|s| s.self_restart_quiet))?;
+    if let Some((herd, max)) = file.max.iter().find(|(_, max)| **max < 1) {
+        bail!("max.{herd} must be at least 1, got {max}");
+    }
     Ok(file)
 }
 
@@ -689,11 +826,12 @@ mod tests {
             merge: Some(merge),
             install: Some(install),
             rebase: Some(false),
-            new_cards: Some(false),
+            new_tasks: Some(false),
             design_escalation: Some(false),
             blocked_dialogs: Some(false),
             follow_ups_ready: Some(false),
             review_rounds: None,
+            regate_rounds: None,
         }
     }
 
@@ -862,7 +1000,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "# mine\r\ncontext_window = 1000000\r\n\r\n[lead_defaults]\r\n\
-             merge = true\r\ninstall = false\r\nrebase = false\r\nnew_cards = false\r\n\
+             merge = true\r\ninstall = false\r\nrebase = false\r\nnew_tasks = false\r\n\
              design_escalation = false\r\nblocked_dialogs = false\r\nfollow_ups_ready = false\r\n"
         );
     }
@@ -888,6 +1026,66 @@ mod tests {
         let err = format!("{:#}", set_lead_defaults(&path, "merge").unwrap_err());
         assert!(err.contains("context_window"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "context_window = 1\n");
+    }
+
+    #[test]
+    fn lead_defaults_setting_new_tasks_and_new_cards_are_refused_naming_both() {
+        let (_dir, path) = config_with(Some(
+            "[lead_defaults]\nnew_tasks = true\nnew_cards = false\n",
+        ));
+        let err = format!("{:#}", read(&path).unwrap_err());
+        assert!(
+            err.contains(
+                "lead_defaults: set one of new_tasks and new_cards, its old name, not both"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn writing_lead_defaults_renames_new_cards_in_place_keeping_its_comments() {
+        let (_dir, path) = config_with(Some(
+            "[lead_defaults]\nmerge = true\n# file follow-ups\nnew_cards = true # mine\nrebase = true\n",
+        ));
+        set_lead_switches(&path, &[("merge", false)]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nmerge = false\n# file follow-ups\nnew_tasks = true # mine\nrebase = true\n"
+        );
+        set_lead_switches(&path, &[("new_tasks", false)]).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\nnew_tasks = false # mine\n")
+        );
+    }
+
+    #[test]
+    fn renaming_new_cards_beside_new_tasks_is_refused_and_keeps_both() {
+        let both = "[lead_defaults]\nnew_tasks = false\nnew_cards = true # mine\n";
+        let (_dir, path) = config_with(Some(both));
+        let err = format!("{:#}", rename_new_cards(&path).unwrap_err());
+        assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        let err = format!(
+            "{:#}",
+            set_lead_switches(&path, &[("merge", true)]).unwrap_err()
+        );
+        assert!(err.contains("set one of new_tasks and new_cards"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), both);
+    }
+
+    #[test]
+    fn renaming_new_cards_reports_whether_there_was_one() {
+        let (_dir, path) = config_with(Some("[lead_defaults]\nnew_cards = false\n"));
+        assert!(rename_new_cards(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nnew_tasks = false\n"
+        );
+        assert!(!rename_new_cards(&path).unwrap());
+        let (_dir, missing) = config_with(None);
+        assert!(!rename_new_cards(&missing).unwrap());
+        assert!(!missing.exists());
     }
 }
 
@@ -1061,6 +1259,24 @@ mod key_tests {
         assert!(unset(&path, key).unwrap());
         assert_eq!(get(&path, key).unwrap(), None);
         assert_eq!(lead_defaults(&path).unwrap().unwrap().merge, Some(true));
+    }
+
+    #[test]
+    fn lead_regate_rounds_take_zero_and_round_trip_through_set_get_and_unset() {
+        let (_dir, path) = config_with("[lead_defaults]\nmerge = true\n");
+        let key = "lead_defaults.regate_rounds";
+        set(&path, key, "0").unwrap();
+        assert_eq!(get(&path, key).unwrap().as_deref(), Some("0"));
+        assert_eq!(
+            lead_defaults(&path).unwrap().unwrap().regate_rounds,
+            Some(0)
+        );
+        assert!(unset(&path, key).unwrap());
+        assert_eq!(get(&path, key).unwrap(), None);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[lead_defaults]\nmerge = true\n"
+        );
     }
 
     #[test]
@@ -1562,6 +1778,79 @@ mod authority_tests {
             joined_authority(&config).unwrap().as_deref(),
             Some("https://other.lan:7443")
         );
+    }
+
+    #[test]
+    fn a_hosting_machine_names_its_remote_authority_and_is_joined_to_nothing() {
+        let (_dir, config) = file("[authority]\nurl = \"https://cloud.example:443\"\n");
+        assert_eq!(
+            hosted_authority(&config).unwrap().as_deref(),
+            Some("https://cloud.example:443")
+        );
+        assert_eq!(joined_authority(&config).unwrap(), None);
+        assert_eq!(authority_listen(&config).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn an_authority_table_that_both_listens_and_names_a_url_or_names_one_not_https_is_refused() {
+        for text in [
+            "[authority]\nurl = \"https://cloud.example:443\"\nlisten = [\"0.0.0.0:7443\"]\n",
+            "[authority]\nurl = \"http://cloud.example:443\"\n",
+        ] {
+            let (_dir, config) = file(text);
+            assert!(read(&config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hosting_replaces_a_join_with_the_table_and_is_refused_on_a_machine_that_serves() {
+        let (_dir, config) =
+            file("authority = \"https://desktop.lan:7443\"\n\n[view]\ntheme = \"dark\"\n");
+        set_hosted_authority(&config, "https://cloud.example:443").unwrap();
+        assert_eq!(
+            hosted_authority(&config).unwrap().as_deref(),
+            Some("https://cloud.example:443")
+        );
+        assert_eq!(joined_authority(&config).unwrap(), None);
+        assert!(
+            fs::read_to_string(&config)
+                .unwrap()
+                .contains("theme = \"dark\"")
+        );
+
+        let text = "[authority]\nlisten = [\"0.0.0.0:7443\"]\n";
+        let (_dir, serving) = file(text);
+        assert!(set_hosted_authority(&serving, "https://cloud.example:443").is_err());
+        assert_eq!(fs::read_to_string(&serving).unwrap(), text);
+    }
+
+    #[test]
+    fn setting_the_host_writes_it_and_keeps_the_rest() {
+        let (_dir, config) = file("# mine\n\n[view]\ntheme = \"dark\"\n");
+        set_host(&config, "laptop-2").unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "# mine\nhost = \"laptop-2\"\n\n[view]\ntheme = \"dark\"\n"
+        );
+        set_host(&config, "laptop-3").unwrap();
+        assert_eq!(read(&config).unwrap().host.as_deref(), Some("laptop-3"));
+    }
+
+    #[test]
+    fn a_host_names_each_herds_repo_and_gh_account_there() {
+        let (_dir, config) = file(
+            "host = \"laptop-2\"\n\n[repos]\nalpha = \"~/src/alpha\"\n\n[gh_accounts]\nalpha = \"me-work\"\n",
+        );
+        let file = read(&config).unwrap();
+        assert_eq!(file.repos["alpha"], "~/src/alpha");
+        assert_eq!(file.gh_accounts["alpha"], "me-work");
+    }
+
+    #[test]
+    fn a_hosts_max_for_a_herd_must_be_at_least_1() {
+        let (_dir, config) = file("[max]\nalpha = 3\nbeta = 0\n");
+        let err = format!("{:#}", read(&config).unwrap_err());
+        assert!(err.ends_with("max.beta must be at least 1, got 0"), "{err}");
     }
 
     #[test]

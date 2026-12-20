@@ -2,8 +2,17 @@ You're {name}, grilling Trello card LH-{card} live with the human in this
 pane, on branch {branch} in {worktree}. Read docs/agents/issue-tracker.md,
 then the card and every comment with `scripts/trello show LH-{card}`.
 
-Claim the card first, so the herd's feed never starts a batch grill on it
-beside you: `scripts/trello move LH-{card} "In Progress"`, then comment
+If the card carries `grill:batch`, don't claim it: a batch grill runs
+unattended as `grill-batch`, never here (D298). Tell the human in this pane
+that LH-{card} is a batch card and the shepherd should retire this grill,
+then end your turn.
+
+If that show says the card has left Backlog, carries a `herd:` label other
+than `herd:{herd}`, or carries two `herd:` labels, don't claim it: run
+`loopherd report --kind question "<what changed>"` and stop.
+
+Otherwise claim the card first, so the herd's feed never starts a batch grill
+on it beside you: `scripts/trello move LH-{card} "In Progress"`, then comment
 `claimed by {name}`.
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
@@ -21,9 +30,7 @@ decisions the card cites, then invoke the `grilling` skill and grill the
 human on the card. If the human writes first, ask whether the shepherd is
 still sending background before the first question.
 
-Mode (D132, D298): grill interactively, one question at a time. A batch
-grill runs unattended as `grill-batch`, never here, so if the card carries
-`grill:batch`, tell the human and the shepherd before asking anything. Switch
+Mode (D132, D298): grill interactively, one question at a time. Switch
 when the human asks:
 - **Batch** ("batch the rest"): answer every remaining question yourself,
   verifying facts in the code as you would live, then show them all in one
@@ -92,7 +99,7 @@ On CLOSED, tell the human the PR closed unmerged and close nothing out. On
 MERGED:
 1. `scripts/trello move LH-{card} Done`, then `scripts/trello unblock`.
 2. Send the shepherd one line:
-   `herdr agent prompt shepherd "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
+   `herdr agent prompt {shepherd} "LH-{card} merged and closed out: <PR URL>, D<n>, filed <cards or none>"`.
    If that fails, tell the human to relay the line.
 3. If the close-out followed the human's word in this pane (they said it
    merged, or asked you to merge), tell them it's closed out, then run

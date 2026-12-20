@@ -349,20 +349,27 @@ mod os {
     /// Only this session's processes are asked: services run in session 0,
     /// and asking them, lsass among them, to be read is what EDR flags.
     pub fn working_in(dir: &Path) -> WorkingIn {
+        let given = dir;
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let roots = super::CloneRoots::of(given, &dir);
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
         for (pid, _, image) in snapshot() {
-            if mine.is_none() || session(pid) != mine {
-                continue;
+            match super::classify(mine, session(pid)) {
+                super::Scan::Skip => {}
+                super::Scan::Unread => working.unread += 1,
+                super::Scan::Walk => match cwd(pid) {
+                    Some(cwd) if within(&cwd, &dir, &roots) => {
+                        working.named.push(format!("{image} (pid {pid})"))
+                    }
+                    Some(_) => {}
+                    None => working.unread += 1,
+                },
             }
-            match cwd(pid) {
-                Some(cwd) if within(&cwd, &dir) => {
-                    working.named.push(format!("{image} (pid {pid})"))
-                }
-                Some(_) => {}
-                None => working.unread += 1,
-            }
+        }
+        if !matches!(mine, Some(1..)) {
+            // An empty snapshot must still not read as nothing working there.
+            working.unread = working.unread.max(1);
         }
         working
     }
@@ -375,8 +382,8 @@ mod os {
 
     /// Whether `cwd` is `dir` or under it, both as their final paths, since
     /// a cwd keeps the spelling it was set with: short names, any case.
-    fn within(cwd: &Path, dir: &Path) -> bool {
-        std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
+    fn within(cwd: &Path, dir: &Path, roots: &super::CloneRoots) -> bool {
+        roots.may_hold(cwd) && std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir))
     }
 
     /// Ends `pid` at once: Windows has no signal to ask it to stop.
@@ -731,6 +738,102 @@ pub struct WorkingIn {
 #[cfg(windows)]
 pub use os::{alive, working_in};
 
+/// What the clone-holder scan does with one process, given loopherd's
+/// session and the process's (`None` where it can't be read).
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum Scan {
+    Skip,
+    Walk,
+    Unread,
+}
+
+/// Unreadable sessions count as unread, never as nothing working there. In
+/// session 0 (a service, an SSH login, a CI runner) no process is walked,
+/// since every service shares it.
+#[cfg(any(windows, test))]
+fn classify(mine: Option<u32>, theirs: Option<u32>) -> Scan {
+    match (mine, theirs) {
+        (None | Some(0), _) | (_, None) => Scan::Unread,
+        (Some(mine), Some(theirs)) if mine != theirs => Scan::Skip,
+        _ => Scan::Walk,
+    }
+}
+
+/// The drive or share a Windows path starts with, case folded, parsed from
+/// its spelling so it reads the same on every OS. `Other` is any other start.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum Root {
+    Disk(u8),
+    Share(String),
+    Other,
+}
+
+#[cfg(any(windows, test))]
+impl Root {
+    fn of(path: &Path) -> Self {
+        let path = path.to_string_lossy();
+        let verbatim = ["\\\\?\\", "\\\\.\\"]
+            .iter()
+            .find_map(|start| path.strip_prefix(start));
+        match verbatim {
+            Some(rest) => match rest.get(..4) {
+                Some(unc) if unc.eq_ignore_ascii_case("UNC\\") => Self::share(&rest[4..], &['\\']),
+                _ => Self::disk(rest),
+            },
+            None => match path.strip_prefix(['\\', '/']) {
+                Some(rest) => rest
+                    .strip_prefix(['\\', '/'])
+                    .map_or(Self::Other, |rest| Self::share(rest, &['\\', '/'])),
+                None => Self::disk(&path),
+            },
+        }
+    }
+
+    fn disk(path: &str) -> Self {
+        match path.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+                Self::Disk(letter.to_ascii_uppercase())
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn share(path: &str, separators: &[char]) -> Self {
+        let mut parts = path.split(separators);
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+                Self::Share(format!("{server}\\{share}").to_lowercase())
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The drives or shares a clone is reached by: as given and as canonicalized,
+/// which differ for a mapped or `subst` drive.
+#[cfg(any(windows, test))]
+struct CloneRoots([Root; 2]);
+
+#[cfg(any(windows, test))]
+impl CloneRoots {
+    fn of(given: &Path, canonical: &Path) -> Self {
+        Self([Root::of(given), Root::of(canonical)])
+    }
+
+    /// Whether `cwd` may be inside the clone, judged from its spelling alone:
+    /// canonicalizing a cwd on a disconnected drive or slow share stalls.
+    fn may_hold(&self, cwd: &Path) -> bool {
+        let cwd = Root::of(cwd);
+        cwd == Root::Other
+            || self
+                .0
+                .iter()
+                .any(|root| *root == Root::Other || *root == cwd)
+    }
+}
+
 /// `pid` and every process started under it, each with its start, so
 /// [`stop_tree`] later ends none whose pid was reused.
 #[cfg(windows)]
@@ -1023,14 +1126,12 @@ pub fn is_herdr(exe: &Path) -> bool {
     })
 }
 
-const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code/";
-const CLAUDE_CODE_WRAPPER: &str = "@anthropic-ai/claude-code/cli-wrapper.cjs";
-
 /// A native install runs from `…/claude/versions/`; an npm install runs the
-/// package's own `bin/claude.exe`, or its platform package's `claude` when
-/// postinstall didn't place that, or in versions before 2.1.113 is `node`
-/// running its `cli.js`, often through npm's `bin/claude` symlink. `node`
-/// running `cli-wrapper.cjs` only launches the platform package's Claude.
+/// package's own `bin/claude.exe` or its platform package's `claude`, or in
+/// versions before 2.1.113 is `node` running its `cli.js`, often through npm's
+/// `bin/claude` symlink. `node …/cli-wrapper.cjs`, the fallback invoked by hand
+/// when postinstall didn't run or couldn't place the binary, only launches the
+/// platform package's `claude`.
 fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let dirs: Vec<_> = exe
         .parent()
@@ -1059,7 +1160,7 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
     // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let resolved = script.and_then(|s| procs.resolve(pid, s));
-    let names_wrapper = |path: &str| package_path(path).ends_with(CLAUDE_CODE_WRAPPER);
+    let names_wrapper = |path: &str| in_claude_code(path).as_deref() == Some("cli-wrapper.cjs");
     if script.is_some_and(|s| names_wrapper(s))
         || resolved
             .as_ref()
@@ -1072,7 +1173,27 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
 }
 
 fn names_claude_code(path: &str) -> bool {
-    package_path(path).contains(CLAUDE_CODE_PACKAGE)
+    in_claude_code(path).is_some()
+}
+
+/// The part of `path` after its last `@anthropic-ai/claude-code/` folder.
+fn in_claude_code(path: &str) -> Option<String> {
+    let path = package_path(path);
+    let parts: Vec<_> = path.split('/').collect();
+    let at = parts
+        .windows(3)
+        .rposition(|w| w[0] == "@anthropic-ai" && unretired(w[1]) == "claude-code")?;
+    Some(parts[at + 2..].join("/"))
+}
+
+/// npm's update moves a package folder it replaces to `.<name>-<hash>`
+/// before deleting it, under any process still running from it.
+fn unretired(folder: &str) -> &str {
+    folder
+        .strip_prefix('.')
+        .and_then(|f| f.rsplit_once('-'))
+        .filter(|(_, hash)| hash.len() == 8 && hash.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map_or(folder, |(name, _)| name)
 }
 
 fn package_path(path: &str) -> std::borrow::Cow<'_, str> {
@@ -1090,8 +1211,9 @@ fn is_platform_package_claude(exe: &Path) -> bool {
         p.and_then(Path::file_name).and_then(|n| n.to_str())
     }
     let package = exe.parent();
-    matches!(named(Some(exe)), Some("claude" | "claude.exe"))
-        && named(package).is_some_and(|n| n.starts_with("claude-code-"))
+    let file = named(Some(exe)).map(|n| n.strip_suffix(" (deleted)").unwrap_or(n));
+    matches!(file, Some("claude" | "claude.exe"))
+        && named(package).is_some_and(|n| unretired(n).starts_with("claude-code-"))
         && named(package.and_then(Path::parent)) == Some("@anthropic-ai")
 }
 
@@ -1233,6 +1355,91 @@ mod tests {
         let started = |pid| Some(if pid == 20 { 100 } else { u64::from(pid) });
 
         assert_eq!(pids(&tree_of(10, &LISTED, started, 100)), [10, 30]);
+    }
+
+    #[test]
+    fn when_loopherds_own_session_is_unreadable_every_process_is_unread() {
+        assert_eq!(classify(None, Some(1)), Scan::Unread);
+        assert_eq!(classify(None, None), Scan::Unread);
+    }
+
+    #[test]
+    fn when_loopherd_runs_in_session_0_every_process_is_unread() {
+        assert_eq!(classify(Some(0), Some(0)), Scan::Unread);
+        assert_eq!(classify(Some(0), Some(1)), Scan::Unread);
+    }
+
+    #[test]
+    fn a_process_whose_session_is_unreadable_is_counted_as_unread() {
+        assert_eq!(classify(Some(1), None), Scan::Unread);
+    }
+
+    #[test]
+    fn a_process_in_another_session_is_skipped() {
+        assert_eq!(classify(Some(1), Some(0)), Scan::Skip);
+        assert_eq!(classify(Some(1), Some(2)), Scan::Skip);
+    }
+
+    #[test]
+    fn a_process_in_loopherds_own_session_is_walked() {
+        assert_eq!(classify(Some(1), Some(1)), Scan::Walk);
+    }
+
+    fn may_hold(clone: &str, canonical: &str, cwd: &str) -> bool {
+        CloneRoots::of(Path::new(clone), Path::new(canonical)).may_hold(Path::new(cwd))
+    }
+
+    #[test]
+    fn a_cwd_on_the_clones_drive_is_a_candidate_in_any_case() {
+        assert!(may_hold(r"C:\", r"C:\", r"C:\x"));
+        assert!(may_hold(r"C:\", r"C:\", r"c:\x"));
+        assert!(may_hold(r"C:\wt\m", r"\\?\C:\wt\m", r"C:\wt\m\src"));
+    }
+
+    #[test]
+    fn a_cwd_on_another_drive_or_a_share_is_skipped() {
+        assert!(!may_hold(r"C:\", r"C:\", r"D:\y"));
+        assert!(!may_hold(r"C:\", r"C:\", r"\\server\share\z"));
+        assert!(!may_hold(r"C:\wt\m", r"\\?\C:\wt\m", r"\\?\D:\y"));
+    }
+
+    #[test]
+    fn a_cwd_on_the_clones_share_is_a_candidate_in_any_case() {
+        assert!(may_hold(
+            r"\\SERVER\share\b",
+            r"\\SERVER\share\b",
+            r"\\server\share\a"
+        ));
+        assert!(may_hold(
+            r"\\server\share\b",
+            r"\\?\UNC\server\share\b",
+            r"//Server/Share/a"
+        ));
+    }
+
+    #[test]
+    fn a_cwd_on_another_share_of_the_clones_server_is_skipped() {
+        assert!(!may_hold(
+            r"\\server\share\b",
+            r"\\server\share\b",
+            r"\\server\other\a"
+        ));
+    }
+
+    #[test]
+    fn a_cwd_spelled_by_the_clones_mapped_drive_or_its_share_is_a_candidate() {
+        let (clone, canonical) = (r"Z:\wt\m", r"\\?\UNC\server\share\wt\m");
+
+        assert!(may_hold(clone, canonical, r"Z:\wt\m\src"));
+        assert!(may_hold(clone, canonical, r"\\server\share\wt\m"));
+        assert!(!may_hold(clone, canonical, r"C:\x"));
+    }
+
+    #[test]
+    fn a_cwd_or_clone_with_no_drive_or_share_is_always_a_candidate() {
+        assert!(may_hold(r"C:\", r"C:\", r"\\?\Volume{1}\x"));
+        assert!(may_hold(r"C:\", r"C:\", r"relative\x"));
+        assert!(may_hold(r"\\?\Volume{1}\m", r"\\?\Volume{1}\m", r"D:\y"));
     }
 
     #[test]
@@ -1436,18 +1643,48 @@ mod tests {
     }
 
     #[cfg(windows)]
-    struct Impersonating(windows_sys::Win32::Foundation::HANDLE);
+    struct Token(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: the token was opened by the test that holds it and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    /// This thread impersonating a token; dropping it reverts, then closes the token.
+    #[cfg(windows)]
+    struct Impersonating {
+        _token: Token,
+    }
 
     #[cfg(windows)]
     impl Drop for Impersonating {
         fn drop(&mut self) {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::Security::RevertToSelf;
-            // SAFETY: undoes this thread's impersonation and closes the token once.
-            unsafe {
-                RevertToSelf();
-                CloseHandle(self.0);
+            // SAFETY: undoes this thread's impersonation.
+            unsafe { windows_sys::Win32::Security::RevertToSelf() };
+        }
+    }
+
+    /// Why opening `pid` as `ProcFs` does fails, or `None` where it opens.
+    #[cfg(windows)]
+    fn refused_opening(pid: u32) -> Option<std::io::Error> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if !handle.is_null() {
+                CloseHandle(handle);
             }
+            handle.is_null().then(std::io::Error::last_os_error)
         }
     }
 
@@ -1456,7 +1693,7 @@ mod tests {
     #[cfg(windows)]
     fn refusing_child() -> (Killed, Impersonating) {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LUID};
         use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
         use windows_sys::Win32::Security::{
             ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
@@ -1493,35 +1730,36 @@ mod tests {
         // SeDebugPrivilege opens any process whatever its DACL, and an elevated
         // runner holds it, so this thread drops it by impersonating a copy without it.
         let (mut token, mut copy): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let mut debug = LUID {
-            LowPart: 0,
-            HighPart: 0,
+        // SAFETY: OpenProcessToken writes only the out-pointer it is given.
+        let opened = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut token,
+            )
         };
-        // SAFETY: each call writes only the out-pointer it is given; handles are closed below.
-        unsafe {
-            assert_ne!(
-                OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_DUPLICATE | TOKEN_QUERY,
-                    &mut token
-                ),
-                0
-            );
-            let duplicated = DuplicateTokenEx(
-                token,
+        assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+        let token = Token(token);
+        // SAFETY: as above, for DuplicateTokenEx; `token` is open.
+        let duplicated = unsafe {
+            DuplicateTokenEx(
+                token.0,
                 TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY,
                 std::ptr::null(),
                 SecurityImpersonation,
                 TokenImpersonation,
                 &mut copy,
-            );
-            CloseHandle(token);
-            assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
-            assert_ne!(
-                LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut debug),
-                0
-            );
-        }
+            )
+        };
+        assert_ne!(duplicated, 0, "{}", std::io::Error::last_os_error());
+        let copy = Token(copy);
+        let mut debug = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: LookupPrivilegeValueW writes only the LUID it is given.
+        let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut debug) };
+        assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
         let removed = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
@@ -1533,7 +1771,7 @@ mod tests {
         // A token without the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, which is fine.
         let ok = unsafe {
             AdjustTokenPrivileges(
-                copy,
+                copy.0,
                 0,
                 &removed,
                 0,
@@ -1543,39 +1781,39 @@ mod tests {
         };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
         // SAFETY: a null thread means this one; `copy` is an impersonation token.
-        let ok = unsafe { SetThreadToken(std::ptr::null(), copy) };
+        let ok = unsafe { SetThreadToken(std::ptr::null(), copy.0) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-        let impersonating = Impersonating(copy);
-        (child, impersonating)
+        (child, Impersonating { _token: copy })
     }
 
     #[test]
     #[cfg(windows)]
     fn a_process_that_refuses_access_reads_no_command_line() {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        };
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         let (child, impersonating) = refusing_child();
 
-        // SAFETY: OpenProcess takes no pointers; a non-null handle is closed at once.
-        let refused = unsafe {
-            let handle = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                child.0.id(),
-            );
-            if !handle.is_null() {
-                CloseHandle(handle);
-            }
-            handle.is_null().then(std::io::Error::last_os_error)
-        };
+        let refused = refused_opening(child.0.id());
         let read = ProcFs.cmdline(child.0.id());
         drop(impersonating);
 
         let refused = refused.expect("the child's empty DACL refuses opening it");
         assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
         assert_eq!(read, None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn every_listed_process_reads_a_command_line_or_none_where_it_cannot_be_opened() {
+        let listed = os::listed();
+
+        assert!(!listed.is_empty());
+        for (pid, _) in listed {
+            let refused = refused_opening(pid);
+            let read = ProcFs.cmdline(pid);
+            if let Some(refused) = refused {
+                assert_eq!(read, None, "pid {pid}, refused with {refused}");
+            }
+        }
     }
 
     #[test]
@@ -1782,8 +2020,9 @@ mod tests {
         assert!(is_top_level(&p, 30));
     }
 
-    /// Without postinstall, npm's `node …/claude-code/cli-wrapper.cjs`
-    /// spawns the platform package's native binary and waits on it.
+    /// `node …/claude-code/cli-wrapper.cjs`, run by hand when postinstall
+    /// didn't run or couldn't place the binary, spawns the platform package's
+    /// native binary and waits on it.
     #[test]
     fn a_claude_run_from_its_platform_package_is_the_claude_not_its_node_wrapper() {
         let wrapper = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs";
@@ -1804,6 +2043,62 @@ mod tests {
                 start: 300
             })
         );
+    }
+
+    /// An npm update moves the old package aside to `.<name>-<hash>`,
+    /// then deletes it, under the running Claude.
+    #[test]
+    fn a_platform_package_claude_replaced_while_running_is_still_the_claude() {
+        let wrapper = "/usr/lib/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs";
+        let native = "/usr/lib/node_modules/@anthropic-ai/.claude-code-KQvZwdgF/node_modules/\
+                      @anthropic-ai/claude-code-linux-x64/claude (deleted)";
+        let mut p = FakeProcs::default();
+        p.add(10, "/usr/bin/herdr", 1, 100);
+        p.add(20, "/bin/bash", 10, 200);
+        p.add(25, NODE, 20, 250);
+        p.set_cmdline(25, &["node", wrapper]);
+        p.add(30, native, 25, 300);
+        p.add(40, "/bin/sh", 30, 400);
+
+        assert_eq!(
+            nearest_claude(&p, &lineage(&p, 40)),
+            Some(Process {
+                pid: 30,
+                start: 300
+            })
+        );
+    }
+
+    #[test]
+    fn a_wrapper_whose_package_an_update_moved_aside_is_still_not_a_claude() {
+        let retired = "/usr/lib/node_modules/@anthropic-ai/.claude-code-KQvZwdgF";
+        let native = format!("{retired}/node_modules/@anthropic-ai/claude-code-linux-x64/claude");
+        let mut p = FakeProcs::default();
+        p.add(10, "/usr/bin/herdr", 1, 100);
+        p.add(20, "/bin/bash", 10, 200);
+        p.add(25, NODE, 20, 250);
+        p.set_cmdline(25, &["node", "cli-wrapper.cjs"]);
+        p.link("cli-wrapper.cjs", &format!("{retired}/cli-wrapper.cjs"));
+        p.add(30, &native, 25, 300);
+
+        assert!(!is_claude(&p, 25, Path::new(NODE)));
+        assert!(is_top_level(&p, 30));
+    }
+
+    #[test]
+    fn an_npm_claude_whose_package_an_update_moved_aside_is_still_claude() {
+        let p = FakeProcs::default();
+        let replaced = [
+            "/usr/lib/node_modules/@anthropic-ai/.claude-code-KQvZwdgF/bin/claude.exe (deleted)",
+            "/srv/app/node_modules/@anthropic-ai/.claude-code-Z7KuAYIT/bin/claude.exe (deleted)",
+            "/srv/app/node_modules/@anthropic-ai/.claude-code-linux-x64-YaAfIIvo/claude (deleted)",
+        ];
+        let other = "/srv/app/node_modules/@anthropic-ai/.sdk-Z7KuAYIT/bin/claude.exe (deleted)";
+
+        for exe in replaced {
+            assert!(is_claude(&p, 1, Path::new(exe)), "{exe}");
+        }
+        assert!(!is_claude(&p, 1, Path::new(other)));
     }
 
     #[test]

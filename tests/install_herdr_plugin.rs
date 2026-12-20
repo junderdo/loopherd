@@ -159,9 +159,14 @@ case "$*" in
     ! (: </dev/tty) 2>/dev/null || echo "listed with a terminal" >> '{stub_dir}/list-tty'
     [ ! -e '{stub_dir}/list-fails' ] || exit 1
     cat '{stub_dir}/list.json' 2>/dev/null || echo '{{"id":"cli:plugin","result":{{"plugins":[],"type":"plugin_list"}}}}' ;;
+  "plugin install --help")
+    cat '{stub_dir}/install-help' 2>/dev/null || echo 'Usage: herdr plugin install <source>' ;;
   "plugin install"* | "plugin update"*)
     [ ! -e '{stub_dir}/fails' ] || {{ echo "herdr: no network" >&2; exit 1; }}
     [ ! -e '{stub_dir}/updated.json' ] || mv '{stub_dir}/updated.json' '{stub_dir}/list.json'
+    case "$*" in
+      "plugin install"*) [ -e '{stub_dir}/list.json' ] || [ -e '{stub_dir}/preview-declined' ] || cp '{stub_dir}/fresh.json' '{stub_dir}/list.json' ;;
+    esac
     echo "herdr says: done" ;;
 esac
 "#
@@ -183,6 +188,7 @@ exec "$@"
 "#
             ),
         );
+        fs::write(stub.join("fresh.json"), plugin_list(&github_entry("0.3.0"))).unwrap();
         Sandbox {
             dir,
             root,
@@ -216,6 +222,15 @@ exec "$@"
     /// supports; without it, loopherd is a release too old to say.
     fn supports_herdr_from(&self, min: &str) {
         fs::write(self.stub.join("min-herdr"), format!("{min}\n")).unwrap();
+    }
+
+    /// Makes the stub's `plugin install --help` name `--ref`, as herdr 0.9.4 and later do.
+    fn installs_at_a_ref(&self) {
+        fs::write(
+            self.stub.join("install-help"),
+            "Usage: herdr plugin install <source> [--ref <REF>]\n",
+        )
+        .unwrap();
     }
 
     fn herdr_version(&self, version: &str) {
@@ -276,8 +291,14 @@ exec "$@"
     /// Runs the installer with no terminal: stdin isn't one, and in a new
     /// session there's no /dev/tty either.
     fn run(&self, args: &[&str]) -> Output {
-        let mut cmd = self.command(&self.root.join("scripts/install"), &self.path());
-        cmd.args(args).stdin(Stdio::null());
+        self.run_on(&self.path(), args, &[])
+    }
+
+    fn run_on(&self, path: &str, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        let mut cmd = self.command(&self.root.join("scripts/install"), path);
+        cmd.args(args)
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null());
         // SAFETY: setsid is async-signal-safe and touches no memory.
         unsafe {
             cmd.pre_exec(|| {
@@ -305,8 +326,9 @@ exec "$@"
         self.shell_on_terminal(path, &shell, answers)
     }
 
-    /// Runs `shell` on a pty under `path`, typing `answers`, and returns what
-    /// it printed; None where util-linux `script` isn't available.
+    /// Runs `shell` on a pty under `path`, typing `answers` then a no to the
+    /// allow rules, the last offer, and returns what it printed; None where
+    /// util-linux `script` isn't available.
     fn shell_on_terminal(&self, path: &str, shell: &str, answers: &str) -> Option<String> {
         let util_linux = Command::new("script")
             .arg("--version")
@@ -334,7 +356,7 @@ exec "$@"
             .stdin
             .take()
             .unwrap()
-            .write_all(answers.as_bytes())
+            .write_all(format!("{answers}\n").as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -357,7 +379,7 @@ fn yes_on_a_terminal_installs_the_plugin_and_prints_herdrs_result() {
     };
 
     assert!(
-        out.contains("Install loopherd's herdr plugin (junderdo/loopherd/herdr-plugin)? [y/N]"),
+        out.contains("Install loopherd's herdr plugin (junderdo/loopherd/herdr-plugin)? [Y/n]"),
         "{out}"
     );
     assert_eq!(sandbox.changes(), [INSTALL]);
@@ -381,10 +403,21 @@ fn the_plugin_question_comes_after_the_agent_types_and_skills() {
 }
 
 #[test]
+fn enter_on_a_terminal_installs_the_plugin() {
+    let sandbox = Sandbox::new();
+
+    let Some(_) = sandbox.on_terminal("") else {
+        return;
+    };
+
+    assert_eq!(sandbox.changes(), [INSTALL]);
+}
+
+#[test]
 fn no_on_a_terminal_installs_nothing() {
     let sandbox = Sandbox::new();
 
-    let Some(out) = sandbox.on_terminal("") else {
+    let Some(out) = sandbox.on_terminal("n") else {
         return;
     };
 
@@ -403,7 +436,7 @@ fn an_older_plugin_is_offered_an_update() {
 
     assert!(
         out.contains(
-            "Update loopherd's herdr plugin (installed 0.2.9, this checkout 0.3.0)? [y/N]"
+            "Update loopherd's herdr plugin (installed 0.2.9, this checkout 0.3.0)? [Y/n]"
         ),
         "{out}"
     );
@@ -477,6 +510,76 @@ fn a_plugin_from_another_github_source_is_left_without_asking() {
             sandbox.changes()
         );
     }
+}
+
+/// Whether the installer, run under `path`, leaves the file
+/// `LOOPHERD_EXTRAS_PLUGIN_MARK` names, as install.ps1 asks it to.
+fn marks_the_plugin(sandbox: &Sandbox, path: &str, args: &[&str]) -> bool {
+    let mark = sandbox.dir.path().join("plugin-mark");
+    let out = sandbox.run_on(path, args, &[("LOOPHERD_EXTRAS_PLUGIN_MARK", &mark)]);
+    assert!(out.status.success(), "{out:?}");
+    mark.exists()
+}
+
+#[test]
+fn an_installed_plugin_is_marked() {
+    let sandbox = Sandbox::new();
+
+    assert!(marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+}
+
+#[test]
+fn a_plugin_already_installed_and_left_as_is_is_marked() {
+    let sandbox = Sandbox::new();
+    sandbox.installed("0.3.0", "github");
+
+    assert!(marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+}
+
+/// herdr exits 0 when its own install preview is declined, installing nothing.
+#[test]
+fn an_install_that_leaves_no_plugin_is_not_marked() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("preview-declined"), "").unwrap();
+
+    assert!(!marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+    assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")]);
+}
+
+#[test]
+fn a_failed_plugin_install_is_not_marked() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.stub.join("fails"), "").unwrap();
+
+    assert!(!marks_the_plugin(
+        &sandbox,
+        &sandbox.path(),
+        &["--with-herdr-plugin"]
+    ));
+}
+
+#[test]
+fn without_herdr_on_path_the_plugin_is_not_marked() {
+    let sandbox = Sandbox::new();
+    let bare = path_without_herdr(&sandbox.dir.path().join("bare-bin"));
+    fs::remove_file(sandbox.fake_bin.join("herdr")).unwrap();
+    let path = format!("{}:{bare}", sandbox.fake_bin.display());
+
+    assert!(!marks_the_plugin(&sandbox, &path, &["--with-herdr-plugin"]));
 }
 
 #[test]
@@ -605,6 +708,22 @@ fn without_a_terminal_or_the_flag_nothing_is_asked_or_installed() {
     assert!(
         out.contains(
             "skipped loopherd's herdr plugin (no terminal); add --with-herdr-plugin to install it"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn without_a_terminal_or_the_flag_an_older_plugin_is_not_updated() {
+    let sandbox = Sandbox::new();
+    sandbox.installed("0.2.9", "github");
+
+    let out = sandbox.install(&[]);
+
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(
+        out.contains(
+            "skipped loopherd's herdr plugin 0.2.9 (no terminal); add --with-herdr-plugin to update it"
         ),
         "{out}"
     );
@@ -1372,6 +1491,46 @@ fn on_a_terminal_herdr_runs_that_ask_nothing_get_no_terminal_for_stdin() {
             fs::read_to_string(sandbox.stub.join("read-the-terminal")).unwrap_or_default(),
             "",
             "{run}"
+        );
+    }
+}
+
+#[test]
+fn a_release_installs_herdr_calls_that_ask_nothing_get_no_terminal_for_stdin() {
+    let fresh_at_a_ref = Sandbox::new();
+    fresh_at_a_ref.installs_at_a_ref();
+    let fresh_without_a_ref = Sandbox::new();
+    let older_without_plugin_update = Sandbox::new();
+    older_without_plugin_update.installed("0.2.9", "github");
+    older_without_plugin_update.herdr_version("0.9.3");
+    for (sandbox, versions_read) in [
+        (fresh_at_a_ref, 0),
+        (fresh_without_a_ref, 1),
+        (older_without_plugin_update, 2),
+    ] {
+        let shell = format!(
+            "LOOPHERD_EXTRAS_RELEASE=v0.3.0 exec '{}' --with-herdr-plugin",
+            sandbox.root.join("scripts/install").display()
+        );
+
+        let Some(said) = sandbox.shell_on_terminal(&sandbox.path(), &shell, "") else {
+            return;
+        };
+
+        let calls = sandbox.herdr_calls();
+        assert!(
+            calls.contains(&"herdr plugin install --help".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| *c == "herdr --version").count(),
+            versions_read,
+            "{calls:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.stub.join("read-the-terminal")).unwrap_or_default(),
+            "",
+            "{said}"
         );
     }
 }

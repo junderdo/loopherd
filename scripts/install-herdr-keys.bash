@@ -30,8 +30,12 @@ offer_herdr_keys() {
   fi
   if [[ "$want" == ask ]]; then
     read -r -p "Add herdr key bindings for loopherd's plugin (prefix+m: herd view, prefix+shift+m: view beside shepherd)? [y/N] " answer || answer=
-    [[ "$answer" == [yY]* ]] || { echo "skipped herdr key bindings"; return 0; }
+    [[ "$answer" == [yY]* ]] || { echo "skipped herdr key bindings"; record_extra herdr-keys no; return 0; }
   fi
-  "$loopherd" install-herdr-keys ||
+  if "$loopherd" install-herdr-keys; then
+    record_extra herdr-keys yes
+  else
+    record_extra herdr-keys failed
     echo "install: herdr key bindings failed; the rest of the install is unaffected" >&2
+  fi
 }

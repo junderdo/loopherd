@@ -27,7 +27,9 @@ pub fn permission_hook(
         return Ok(None);
     };
     let entries = ledger.entries()?;
-    let Some(member) = member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket) else {
+    let Some(member) =
+        member_of_own_pane(&entries, pane.id, pane.lineage, pane.socket, ledger.host())
+    else {
         return Ok(None);
     };
     note_block_reason(mailboxes, &member.name, &reason, now)?;

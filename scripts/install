@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/install --update [--settings <file>] [install-hook args...]
        scripts/install [--no-splash]
                        [[--with-agents] [--with-skills] [--with-herdr-plugin]
-                        [--with-herdr-keys] [--lead-defaults [<switches>]]
+                        [--with-herdr-keys] [--with-allows] [--lead-defaults [<switches>]]
                         [--context [<values>]]
                         [--revive-on-startup [true|false]] | --no-extras]
                        [--settings <file>] [install-hook args...]
@@ -16,17 +16,18 @@ Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart,
 SubagentStop and PermissionRequest hooks and the loopherd skill.
 On a terminal it then offers loopherd's agent types (builder, reviewer,
 researcher, scout), the mattpocock-skills plugin, loopherd's herdr
-plugin and herdr key bindings for that plugin's actions, each default no,
-then runs `loopherd setup`, which asks, while
-config.toml leaves them unset, which lead switches are on wherever a herd
-file's [lead] doesn't set them, the context window and handoff limits, and
+plugin, herdr key bindings for that plugin's actions, and allow rules
+for the shepherd's routine loopherd commands (the skills and herdr
+plugins default yes, the rest no), then runs `loopherd setup`, which asks, while
+config.toml leaves them unset, the context window and handoff limits and
 whether herdr's startup hook also resumes members (alive leads' brokers
-start either way). Last, unless --remove, it runs
-`loopherd doctor` (against --settings when given), whose failures don't
-fail the install.
+start either way). It asks no lead switches: `loopherd init` asks those
+once a herd gets a lead. Last, unless --remove, it prints a summary of
+each choice with the command that changes it, then runs `loopherd doctor`
+(against --settings when given), whose failures don't fail the install.
 Other arguments go to `loopherd install-hook`. --remove takes out the
-hooks and skill but still installs the binary, so it still records the
-source install for `loopherd update`.
+hooks and skill, and the allow rules loopherd added, but still installs
+the binary, so it still records the source install for `loopherd update`.
 
   scripts/install                      hooks in ~/.claude/settings.json, skill in ~/.agents/skills linked from ~/.claude/skills
   scripts/install --settings <file>    hooks in <file>, skill in .agents/skills beside it linked from skills/
@@ -36,6 +37,8 @@ source install for `loopherd update`.
   scripts/install --with-herdr-plugin  also install or update loopherd's herdr plugin, asking nothing else
   scripts/install --with-herdr-keys    also bind prefix+m and prefix+shift+m to the plugin's views in herdr's
                                        config.toml, asking nothing else
+  scripts/install --with-allows        also allow the shepherd's routine loopherd commands in the settings file,
+                                       asking nothing else (loopherd install-allows)
   scripts/install --lead-defaults      ask about the lead switches again, current values as defaults
   scripts/install --lead-defaults merge,install
                                        turn those lead switches on and the rest off (or: none), asking nothing else
@@ -47,10 +50,10 @@ source install for `loopherd update`.
                                        set it (or: false), asking nothing else
   scripts/install --no-extras          install no extras and run no setup, without the questions
   scripts/install --update             reinstall after a git pull: no splash, and offers none of a fresh
-                                       install's extras; refreshes loopherd's agent types only if it installed
-                                       them, prints the update command for an installed mattpocock-skills
-                                       plugin, then runs plain loopherd setup, which asks only about settings
-                                       still unset
+                                       install's extras; refreshes loopherd's agent types and allow rules only
+                                       where it installed them, prints the update command for an installed mattpocock-skills
+                                       plugin, then runs loopherd setup, which asks only about settings
+                                       still unset, lead switches aside
   scripts/install -h, --help           print this and exit
 
 Values given with --lead-defaults, --context or --revive-on-startup are set right after the
@@ -71,6 +74,7 @@ agents=ask
 skills=ask
 herdr_plugin=ask
 herdr_keys=ask
+allows=ask
 setup_args=()
 no_extras=
 updating=
@@ -99,6 +103,7 @@ for arg in "$@"; do
     --with-skills) skills=yes ;;
     --with-herdr-plugin) herdr_plugin=yes ;;
     --with-herdr-keys) herdr_keys=yes ;;
+    --with-allows) allows=yes ;;
     --no-extras) no_extras=1 ;;
     --update) updating=1 ;;
     --lead-defaults | --context | --revive-on-startup) setup_args+=("$arg") want_value=$arg ;;
@@ -114,22 +119,23 @@ done
 setup=ask
 [[ ${#setup_args[@]} -eq 0 ]] || setup=given
 if [[ -n "$updating" ]]; then
-  [[ -z "$no_extras$removing" && "$agents$skills$herdr_plugin$herdr_keys$setup" == askaskaskaskask ]] || { echo "install: --update can't go with --no-extras, --remove, --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
-  splash= agents=update skills=update herdr_plugin=no herdr_keys=no
+  [[ -z "$no_extras$removing" && "$agents$skills$herdr_plugin$herdr_keys$allows$setup" == askaskaskaskaskask ]] || { echo "install: --update can't go with --no-extras, --remove, --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --with-allows, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
+  splash= agents=update skills=update herdr_plugin=no herdr_keys=no allows=update
 elif [[ -n "$no_extras" ]]; then
-  [[ "$agents$skills$herdr_plugin$herdr_keys$setup" == askaskaskaskask ]] || { echo "install: --no-extras can't go with --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
-  agents=no skills=no herdr_plugin=no herdr_keys=no setup=no
-elif [[ "$agents$skills$herdr_plugin$herdr_keys$setup" != askaskaskaskask ]]; then
+  [[ "$agents$skills$herdr_plugin$herdr_keys$allows$setup" == askaskaskaskaskask ]] || { echo "install: --no-extras can't go with --with-agents, --with-skills, --with-herdr-plugin, --with-herdr-keys, --with-allows, --lead-defaults, --context or --revive-on-startup" >&2; exit 2; }
+  agents=no skills=no herdr_plugin=no herdr_keys=no allows=no setup=no
+elif [[ "$agents$skills$herdr_plugin$herdr_keys$allows$setup" != askaskaskaskaskask ]]; then
   # Naming one extra means just those, with no questions.
   [[ "$agents" == yes ]] || agents=no
   [[ "$skills" == yes ]] || skills=no
   [[ "$herdr_plugin" == yes ]] || herdr_plugin=no
   [[ "$herdr_keys" == yes ]] || herdr_keys=no
+  [[ "$allows" == yes ]] || allows=no
   [[ "$setup" == given ]] || setup=no
 fi
-[[ -z "$removing" ]] || agents=no skills=no herdr_plugin=no herdr_keys=no setup=no
+[[ -z "$removing" ]] || agents=no skills=no herdr_plugin=no herdr_keys=no allows=no setup=no
 
-lead_switches=(merge install rebase new_cards design_escalation blocked_dialogs follow_ups_ready)
+lead_switches=(merge install rebase new_tasks design_escalation blocked_dialogs follow_ups_ready)
 trim() { local s=${1#"${1%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
 # Checked here too, so a typo fails before anything is built or installed.
 if [[ -n "$lead_set" && "$(trim "$lead_list")" != none ]]; then
@@ -173,39 +179,54 @@ if ! [[ -x "$bin_dir/loopherd" ]] || ! cmp -s "$built" "$bin_dir/loopherd"; then
   trap - EXIT
 fi
 
-# Succeeds when $1 sits where worktree_path (src/worktree.rs) puts a clone of an existing checkout.
-clone_layout_repo() {
-  local parent base repo
-  parent=$(dirname "$1")
-  base=$(basename "$parent")
-  case "$base" in
-    worktrees) repo=$(dirname "$parent")/$(basename "$(dirname "$parent")") ;;
-    *-worktrees) repo=$(dirname "$parent")/${base%-worktrees} ;;
-    *) return 1 ;;
-  esac
-  [[ -d "$repo/.git" ]]
-}
-
 trusted_clone() {
-  jq -e --arg tree "$1" 'index($tree) != null' \
+  jq -e --arg tree "$1" 'any(.[]; if type == "string" then . == $tree else .dir == $tree end)' \
     "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/trusted.json" >/dev/null 2>&1
 }
 
+# The main checkout of the repo whose common dir is $1, when git agrees it is one.
+main_tree() {
+  local common=$1 tree
+  # A submodule's common dir names its tree in core.worktree; a --separate-git-dir one names none.
+  if tree=$(git --git-dir="$common" config --get core.worktree); then
+    tree=$(cd "$common" && cd "$tree" && pwd -P) || return 1
+  else
+    tree=$(dirname "$common")
+  fi
+  [[ "$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" == "$common" &&
+    "$(git -C "$tree" rev-parse --show-toplevel 2>/dev/null)" == "$tree" ]] || return 1
+  printf '%s\n' "$tree"
+}
+
+# remote.origin.url of $1, with a local path made absolute against $1 and resolved.
+origin_of() {
+  local url
+  url=$(git -C "$1" config --local --get remote.origin.url) || return 0
+  [[ "$url" == *:* || "$url" == /* ]] || url=$1/$url
+  [[ ! -d "$url" ]] || url=$(cd "$url" && pwd -P)
+  printf '%s\n' "$url"
+}
+
 # The checkout update follows: this tree's main checkout, which a linked worktree or
-# member clone would otherwise hide once it's removed (D253).
+# member clone would otherwise hide once it's removed (D253, D348).
 resolve_checkout() {
-  local tree gitdir common marked origin_here origin_marked
-  tree=$(cd "$root" && pwd -P)
+  local gitdir common main marked
   checkout=$tree
   gitdir=$(git -C "$root" rev-parse --path-format=absolute --git-dir 2>/dev/null) || return 0
   common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
   if [[ "$gitdir" != "$common" ]]; then
-    checkout=$(dirname "$common")
+    if [[ "$(git --git-dir="$common" config --bool core.bare)" == true ]]; then
+      echo "install: $tree is a worktree of the bare repo $common, which has no main checkout; recording $tree" >&2
+    elif main=$(main_tree "$common"); then
+      checkout=$main
+    else
+      echo "install: $tree is a worktree whose main checkout can't be found from $common; recording $tree" >&2
+    fi
     return 0
   fi
   marked=$(git -C "$root" config --local --get loopherd.checkout) || marked=
   if [[ -z "$marked" ]]; then
-    if trusted_clone "$tree" || clone_layout_repo "$tree"; then
+    if trusted_clone "$tree"; then
       echo "install: $tree looks like a loopherd clone with no loopherd.checkout marker; recording $tree" >&2
     fi
     return 0
@@ -214,9 +235,7 @@ resolve_checkout() {
     echo "install: $tree is a loopherd clone of $marked, which is not a checkout; recording $tree" >&2
     return 0
   fi
-  origin_here=$(git -C "$root" config --local --get remote.origin.url) || origin_here=
-  origin_marked=$(git -C "$marked" config --local --get remote.origin.url) || origin_marked=
-  if [[ "$origin_here" != "$origin_marked" ]]; then
+  if [[ "$(origin_of "$root")" != "$(origin_of "$marked")" ]]; then
     echo "install: $tree is a loopherd clone of $marked, whose origin differs; recording $tree" >&2
     return 0
   fi
@@ -227,7 +246,10 @@ resolve_checkout() {
 record=
 if [[ -z "$settings" ]]; then
   config=${LOOPHERD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/loopherd}
+  tree=$(cd "$root" && pwd -P)
   resolve_checkout
+  # The path the human reached this checkout by, so a symlinked one keeps its old record.
+  [[ "$checkout" != "$tree" ]] || checkout=$root
   escaped=${checkout//\\/\\\\}
   record=$(printf 'kind = "source"\ncheckout = "%s"' "${escaped//\"/\\\"}")
 fi
@@ -246,21 +268,38 @@ write_record() {
   fi
   record= # so the commit's write after the hooks doesn't warn again
 }
+# The checkout a source record $1 names, resolved, so its spellings through a symlink match.
+recorded_checkout() {
+  local line
+  [[ "$(sed -n 1p "$1" 2>/dev/null)" == 'kind = "source"' ]] || return 1
+  line=$(sed -n 2p "$1")
+  [[ "$line" == 'checkout = "'*'"' ]] || return 1
+  line=${line#'checkout = "'}
+  line=${line%'"'}
+  line=${line//'\"'/'"'}
+  line=${line//'\\'/'\'}
+  cd "$line" 2>/dev/null && pwd -P
+}
 # The binary is now this checkout's build, so a failure below mustn't leave update on another path.
 # A commit recorded for this checkout stays, so update retries the install.
 if [[ -n "$record" ]]; then
   kept=
-  [[ "$(head -n 2 "$config/install.toml" 2>/dev/null)" != "$record" ]] ||
+  [[ "$(recorded_checkout "$config/install.toml")" != "$(cd "$checkout" && pwd -P)" ]] ||
     kept=$(grep -m 1 '^commit = ' "$config/install.toml") || kept=
   write_record "$kept"
-  [[ -z "$record" || "$checkout" == "$(cd "$root" && pwd -P)" ]] ||
+  [[ -z "$record" || "$checkout" == "$root" ]] ||
     echo "install: recorded $checkout for loopherd update, not this tree"
 fi
 
 # The ${..+..} form: bash before 4.4 calls an empty array unbound under set -u.
 "$bin_dir/loopherd" install-hook ${args[@]+"${args[@]}"}
+[[ -z "$removing" ]] || "$bin_dir/loopherd" install-allows --remove ${settings:+--settings "$settings"}
 
-"$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$bin_dir/loopherd" "$settings"
+extras_summary=$(mktemp)
+trap 'rm -f "$extras_summary"' EXIT
+summary_file=$extras_summary
+[[ -z "$updating" ]] || summary_file=
+LOOPHERD_EXTRAS_SUMMARY=$summary_file "$root/scripts/install-extras" offers "$agents" "$skills" "$herdr_plugin" "$herdr_keys" "$allows" "$bin_dir/loopherd" "$settings"
 
 # Only once hook and extras succeed, so a failed install leaves the commit before it and update retries it.
 if [[ -n "$record" ]]; then
@@ -268,6 +307,12 @@ if [[ -n "$record" ]]; then
   write_record "${commit:+commit = \"$commit\"}"
 fi
 
-[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+[[ "$setup" != ask ]] || "$bin_dir/loopherd" setup --skip-lead-defaults || echo "install: setup failed; run loopherd setup once config.toml is fixed" >&2
+if [[ -z "$removing" ]]; then
+  # An update offers no extras, so the summary says none were offered.
+  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" ${summary_file:+--extras "$summary_file"} \
+    ${settings:+--settings "$settings"} || echo "install: couldn't print the summary" >&2
+  echo "install: next: loopherd start"
+fi
 # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
 [[ -n "$removing" ]] || "$bin_dir/loopherd" doctor ${settings:+--settings "$settings"} || true

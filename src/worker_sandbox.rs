@@ -82,6 +82,9 @@ pub fn to_resume(paths: &Paths, record: &AgentRecord) -> Result<Option<Member>> 
     let (Some(herd), Some(template)) = (&record.herd, &record.template) else {
         return Ok(None);
     };
+    if !record.may_be_lead() {
+        refuse_unsandboxed_in_credentials_herd(paths, &record.name, herd)?;
+    }
     let on = herd::worker(paths, herd).is_ok_and(|w| w.sandbox != WorkerSandbox::Off);
     Ok((on && !record.may_be_lead()).then(|| Member {
         herd: herd.clone(),
@@ -200,6 +203,7 @@ pub fn prepare(
 ) -> Result<Launch> {
     let worker = herd_worker(paths, name, &member.herd)?;
     if worker.sandbox == WorkerSandbox::Off {
+        refuse_unsandboxed_in_credentials_herd(paths, name, &member.herd)?;
         return Ok(Launch::Off);
     }
     let Judged {
@@ -353,6 +357,23 @@ fn refuse_lead_name(name: &str, herd: &str, template: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses worker `name` of herd `herd` when the herd guards its lead by
+/// credentials with its workers' sandbox off, so it would hold the human's gh.
+fn refuse_unsandboxed_in_credentials_herd(paths: &Paths, name: &str, herd: &str) -> Result<()> {
+    // An unreadable herd file fails where each caller reads it.
+    let Ok(worker) = herd::worker(paths, herd) else {
+        return Ok(());
+    };
+    if worker.sandbox == WorkerSandbox::Off && herd::guards_by_credentials(paths, herd)? {
+        let why = herd::credentials_with_workers_unrequired(herd, worker.sandbox);
+        return Err(NotStarted(format!(
+            "{name} can't start with merge_guard = \"credentials\": {why}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Why `add` or `feed` would see herd member `req` refused by its sandbox
 /// before checking out its worktree, if they would. Writes nothing.
 pub fn refusal(
@@ -368,7 +389,9 @@ pub fn refusal(
     else {
         return Ok(None);
     };
-    if let Err(e) = refuse_lead_name(&req.name, herd, template) {
+    let refused = refuse_lead_name(&req.name, herd, template)
+        .and_then(|()| refuse_unsandboxed_in_credentials_herd(paths, &req.name, herd));
+    if let Err(e) = refused {
         return Ok(Some(e.to_string()));
     }
     let worker = herd::worker(paths, herd)?;
@@ -609,6 +632,7 @@ pub fn spawn(
     }) = &req.member_of
     {
         refuse_lead_name(&req.name, herd, template)?;
+        refuse_unsandboxed_in_credentials_herd(paths, &req.name, herd)?;
     }
     let sandbox_off =
         |herd: &str| herd::worker(paths, herd).is_ok_and(|w| w.sandbox == WorkerSandbox::Off);
@@ -647,6 +671,7 @@ pub fn spawn(
         Err(e) => {
             return Err(match fresh.map(|f| f.remove(&req.repo)) {
                 Some(Err(left)) => e.context(format!("{left:#}")),
+                Some(Ok(Some(moved_aside))) => e.context(moved_aside),
                 _ => e,
             });
         }
@@ -710,7 +735,8 @@ struct Fresh {
 }
 
 impl Fresh {
-    fn remove(self, repo: &Path) -> Result<()> {
+    /// The warning names a clone's moved-aside copy that wouldn't delete.
+    fn remove(self, repo: &Path) -> Result<Option<String>> {
         let removed = match &self.branch {
             Some(branch) => crate::worktree::remove_worktree_and_branch(repo, &self.dir, branch),
             None => crate::worktree::remove_worktree(repo, &self.dir),
@@ -807,6 +833,13 @@ pub fn running_unsandboxed(
 /// warnings; refuses what `prepare` would.
 pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<String>, Vec<String>)> {
     let name = &record.name;
+    let herd = match Member::kept(paths, name)? {
+        Some(member) => Some(member.herd),
+        None => record.herd.clone().filter(|_| !record.may_be_lead()),
+    };
+    if let Some(herd) = &herd {
+        refuse_unsandboxed_in_credentials_herd(paths, name, herd)?;
+    }
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let mcp_unlocked = !record
         .claude_args
@@ -984,6 +1017,8 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             "ledger.lock",
             "shepherd.json",
             "shepherd.json.lock",
+            "shepherd-*.json",
+            "shepherd-*.json.lock",
         ]
         .map(|file| file_rule(&state.join(file))),
     );
@@ -999,6 +1034,9 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             }));
         }
     }
+    deny.extend(
+        crate::sandbox::serving_authority(config).map(|dir| crate::sandbox::read_rule(&dir)),
+    );
     let mut allow = vec!["WebFetch(domain:*)".to_string()];
     allow.extend(own.iter().map(|dir| edit_rule(dir)));
     let paths_of = |list: &[PathBuf]| -> Vec<String> {
@@ -1013,7 +1051,7 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             "filesystem": {
                 "allowWrite": paths_of(&allow_write),
                 "denyWrite": paths_of(&deny_write),
-                "denyRead": [paths.locks_dir().display().to_string()],
+                "denyRead": paths_of(&crate::sandbox::unreadable(paths)),
             },
         },
         "permissions": {
@@ -1223,6 +1261,34 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_on_the_serving_machine_cant_read_its_authority_dir() {
+        let h = herd("sandbox = \"require\"");
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+        let authority = h.paths.config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("local.json"), "{}").unwrap();
+
+        prepare(
+            &h.paths,
+            "w1",
+            &member(Some(&worktree)),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap();
+
+        let settings = read_json(&settings_file(&h.paths, "w1"));
+        let deny_read = strings(&settings["sandbox"]["filesystem"]["denyRead"]);
+        assert!(
+            deny_read.contains(&authority.display().to_string()),
+            "{deny_read:?}"
+        );
+        let deny = strings(&settings["permissions"]["deny"]);
+        let read = format!("Read(/{}/**)", authority.display());
+        assert!(deny.contains(&read), "{deny:?}");
+    }
+
+    #[test]
     fn a_workers_file_tools_are_denied_the_config_dir_git_hooks_and_the_state_dir_but_its_own() {
         let h = herd("sandbox = \"require\"");
         let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
@@ -1248,6 +1314,8 @@ mod tests {
             format!("Edit(/{})", git.join("config").display()),
             format!("Edit(/{})", state.join("ledger.json").display()),
             format!("Edit(/{})", state.join("shepherd.json").display()),
+            format!("Edit(/{})", state.join("shepherd-*.json").display()),
+            format!("Edit(/{})", state.join("shepherd-*.json.lock").display()),
             format!("Edit(/{}/**)", state.join("paused").display()),
             format!("Edit(/{}/**)", state.join("broker").display()),
             format!("Edit(/{}/**)", state.join("locks").display()),
@@ -2161,7 +2229,8 @@ mod tests {
         ];
         assert_eq!(deny_read[..12], hidden);
         let locks = h.paths.locks_dir().display().to_string();
-        assert_eq!(deny_read.last(), Some(&locks));
+        let authority = h.paths.config_dir().join("authority").display().to_string();
+        assert_eq!(deny_read[deny_read.len() - 2..], [locks, authority]);
         let deny = strings(&settings["permissions"]["deny"]);
         for rule in [
             "Read(//home/me/.ssh/**)",
@@ -2295,6 +2364,33 @@ mod tests {
                 "{mode}"
             );
             assert!(!h.paths.config_dir().join("sandbox").exists(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_credentials_herds_worker_with_its_sandbox_off_or_unset_isnt_started() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let h = credentials_herd(worker);
+
+            let err = prepare(
+                &h.paths,
+                "w1",
+                &member(Some(&worktree_of(&h))),
+                ArgsFrom::Fresh,
+                &blocked,
+            )
+            .unwrap_err();
+
+            assert!(err.downcast_ref::<NotStarted>().is_some(), "{worker}");
+            assert_eq!(
+                format!("{err:#}"),
+                "w1 can't start with merge_guard = \"credentials\": its workers must run \
+                 sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set h worker.sandbox \
+                 '\"require\"', or loopherd herd set h lead.merge_guard '\"hook\"'",
+                "{worker}"
+            );
+            assert!(!h.paths.config_dir().join("sandbox").exists(), "{worker}");
         }
     }
 
@@ -2441,11 +2537,12 @@ mod tests {
             let settings = read_json(&settings_file(&h.paths, "w1"));
             assert_eq!(settings.get("env"), None, "{lead}");
             assert_eq!(settings["sandbox"]["filesystem"].get("allowRead"), None);
-            assert!(
-                !settings["permissions"]["deny"]
-                    .to_string()
-                    .contains("Read(")
-            );
+            let authority = h.paths.config_dir().join("authority");
+            let reads: Vec<String> = strings(&settings["permissions"]["deny"])
+                .into_iter()
+                .filter(|rule| rule.starts_with("Read("))
+                .collect();
+            assert_eq!(reads, [format!("Read(/{}/**)", authority.display())]);
         }
     }
 
@@ -2615,6 +2712,8 @@ mod tests {
         let file = settings_file(&h.paths, "w1");
         std::fs::write(&file, "{}").unwrap();
         AgentRecord {
+            started_by: None,
+            host: None,
             name: "w1".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -2639,6 +2738,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: Some("h".into()),
+            shepherd: None,
             template: Some("t".into()),
             params: None,
             socket: None,
@@ -2646,6 +2746,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

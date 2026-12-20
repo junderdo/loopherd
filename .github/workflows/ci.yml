@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 # A main push falls back to run_id, not ref: a shared group would cancel a queued pending run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -40,17 +43,56 @@ jobs:
     name: check (ubuntu-latest)
     needs: changes
     runs-on: ubuntu-latest
-    steps: &check-steps
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Shared with release.yml's check.
+        with:
+          shared-key: linux-check
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - run: target/debug/loopherd --version
+
+  windows:
+    name: check (windows-2025, ${{ matrix.shard }})
+    needs: changes
+    # A main push runs Linux alone: main pushes normally come from PRs, which ran
+    # Windows, and minutes cost. Nothing enforces that, and main can move after a PR's run.
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docs-only != 'true'
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        # init's tests take as long as all the others together, so it runs alone.
+        shard: [init, rest]
+    steps:
       # Tests compare bytes against the checked-in files, so keep LF on Windows too.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --no-fail-fast
-      - run: cargo run -q --locked -- --version
+        with:
+          key: ${{ matrix.shard }}
+      - if: matrix.shard == 'init'
+        run: cargo fmt --check
+      - if: matrix.shard == 'init'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo test (${{ matrix.shard }})
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if ($env:SHARD -eq 'init') {
+            cargo test --locked --no-fail-fast --test init
+          } else {
+            $tests = Get-ChildItem tests -Filter *.rs | Where-Object BaseName -ne init | ForEach-Object { '--test'; $_.BaseName }
+            cargo test --locked --no-fail-fast --bins @tests
+          }
+      # Not cargo run: without the Windows dev-dependency's windows-sys features it
+      # rebuilds the dependencies and overwrites the binary the live step's tests use.
+      - if: matrix.shard == 'rest'
+        run: ./target/debug/loopherd.exe --version
       - name: Live smoke test against herdr's Windows build
-        if: runner.os == 'Windows'
+        if: matrix.shard == 'rest'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,12 +115,3 @@ jobs:
           }
           if (-not $running) { throw "herdr server did not start" }
           cargo test --locked --test windows_live -- --nocapture
-
-  windows:
-    name: check (windows-2025)
-    needs: changes
-    # A main push runs Linux alone: main pushes normally come from PRs, which ran
-    # Windows, and minutes cost. Nothing enforces that, and main can move after a PR's run.
-    if: github.event_name == 'pull_request' && needs.changes.outputs.docs-only != 'true'
-    runs-on: windows-2025
-    steps: *check-steps

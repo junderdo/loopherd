@@ -329,6 +329,8 @@ pub(crate) mod tests {
 
     fn member(name: &str, pane: &str, role: Option<Role>) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: pane.into(),
             env_pane_id: None,
@@ -349,6 +351,7 @@ pub(crate) mod tests {
             outcome: None,
             released_at: None,
             herd: Some("cards".into()),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -356,6 +359,7 @@ pub(crate) mod tests {
             role,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,

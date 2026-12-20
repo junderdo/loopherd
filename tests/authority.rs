@@ -32,6 +32,11 @@ impl Machine {
         self.0.path().join("bin")
     }
 
+    /// The only roots the machine trusts: none until a test writes some.
+    fn roots(&self) -> PathBuf {
+        self.0.path().join("roots.pem")
+    }
+
     fn loopherd(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
         command
@@ -40,8 +45,11 @@ impl Machine {
             .env("XDG_STATE_HOME", self.0.path().join("state"))
             .env("PATH", fakes::path_with([self.bin()]))
             .env("HERDR_SOCKET_PATH", self.0.path().join("no-herdr.sock"))
+            .env("SSL_CERT_FILE", self.roots())
+            .env_remove("SSL_CERT_DIR")
             .env_remove("HERDR_BIN_PATH")
             .env_remove("HERDR_PANE_ID")
+            .env_remove("LOOPHERD_BROKER_OF")
             .env("USER", "dana")
             .env("USERNAME", "dana");
         command
@@ -88,8 +96,18 @@ impl Drop for Served {
 }
 
 fn serve(desktop: &Machine) -> (Served, String) {
+    serve_on(desktop, "127.0.0.1:0")
+}
+
+/// Serves as `desktop`, the label its own CLI's device takes, unless its config names another.
+fn serve_on(desktop: &Machine, listen: &str) -> (Served, String) {
+    let config = desktop.config().join("config.toml");
+    if !config.exists() {
+        std::fs::create_dir_all(desktop.config()).unwrap();
+        std::fs::write(&config, "host = \"desktop\"\n").unwrap();
+    }
     let mut child = desktop
-        .command(&["serve", "--listen", "127.0.0.1:0"])
+        .command(&["serve", "--listen", listen])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -116,6 +134,14 @@ fn code_in(said: &str) -> String {
         .to_string()
 }
 
+/// The pin in the `join … --pin <hex>` command `pair` printed.
+fn pin_in(said: &str) -> String {
+    said.split_once("--pin ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no --pin in {said}"))
+        .to_string()
+}
+
 fn read_json(path: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -129,6 +155,7 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     let (said, err, code) = desktop.run(&["pair"], "");
     assert_eq!(code, Some(0), "{err}");
     let pairing_code = code_in(&said);
+    let pin = pin_in(&said);
     assert!(said.contains("10 minutes"), "{said}");
     let pairing = desktop.config().join("authority/pairing.json");
     let pending = std::fs::read_to_string(&pairing).unwrap();
@@ -141,7 +168,7 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     assert_eq!(keys, ["code_sha256", "expires_at", "person"]);
 
     let (said, err, code) = laptop.run(
-        &["join", &url, "--device", "laptop"],
+        &["join", &url, "--device", "laptop", "--pin", &pin],
         &format!("{pairing_code}\n"),
     );
     assert_eq!(code, Some(0), "{said}{err}");
@@ -149,21 +176,32 @@ fn a_laptop_pairs_joins_is_listed_and_is_revoked() {
     let client = read_json(&laptop.config().join("authority/client.json"));
     assert_eq!(client["device"], "laptop");
     let config = std::fs::read_to_string(laptop.config().join("config.toml")).unwrap();
-    assert_eq!(config, format!("authority = \"{url}\"\n"));
+    assert_eq!(
+        config,
+        format!("authority = \"{url}\"\nhost = \"laptop\"\n")
+    );
     assert!(!pairing.exists());
 
     let (said, err, code) = desktop.run(&["devices"], "");
     assert_eq!(code, Some(0), "{err}");
-    let line = said.lines().next().unwrap_or_default();
-    assert!(line.starts_with("laptop  dana  paired 20"), "{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines.len() == 2
+            && lines[0].starts_with("desktop  dana  paired 20")
+            && lines[0].ends_with("  this machine")
+            && lines[1].starts_with("laptop  dana  paired 20")
+            && !lines[1].ends_with("this machine"),
+        "{said}"
+    );
 
     assert_eq!(
         desktop.run(&["revoke", "laptop"], ""),
         ("revoked laptop\n".into(), String::new(), Some(0))
     );
-    assert_eq!(
-        desktop.run(&["devices"], ""),
-        ("no paired devices\n".into(), String::new(), Some(0))
+    let (said, _, _) = desktop.run(&["devices"], "");
+    assert!(
+        said.lines().count() == 1 && said.starts_with("desktop  "),
+        "{said}"
     );
     let (_, err, code) = desktop.run(&["revoke", "laptop"], "");
     assert_eq!(code, Some(1));
@@ -177,7 +215,7 @@ fn join(desktop: &Machine, url: &str, person: Option<&str>, device: &str) {
     assert_eq!(code, Some(0), "{err}");
     let laptop = Machine::new();
     let (said, err, code) = laptop.run(
-        &["join", url, "--device", device],
+        &["join", url, "--device", device, "--pin", &pin_in(&said)],
         &format!("{}\n", code_in(&said)),
     );
     assert_eq!(code, Some(0), "{said}{err}");
@@ -204,7 +242,7 @@ fn pair_for_a_person_lists_them_with_their_role_github_login_and_devices() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(
         said,
-        "dana  owner  devices desk\nalice  owner  github alice-gh  devices alice-phone\n"
+        "dana  owner  devices desktop, desk\nalice  owner  github alice-gh  devices alice-phone\n"
     );
 }
 
@@ -219,7 +257,7 @@ fn serve_moves_devices_from_before_people_to_an_owner_named_from_user_once() {
     drop(serve(&desktop));
     let (said, err, code) = desktop.run(&["people"], "");
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(said, "dana  owner  devices laptop\n");
+    assert_eq!(said, "dana  owner  devices laptop, desktop\n");
 }
 
 #[test]
@@ -296,13 +334,7 @@ fn report(desktop: &Machine, kind: &str, text: &str) {
 }
 
 fn join_from(laptop: &Machine, desktop: &Machine, url: &str) {
-    let (said, err, code) = desktop.run(&["pair"], "");
-    assert_eq!(code, Some(0), "{err}");
-    let (said, err, code) = laptop.run(
-        &["join", url, "--device", "laptop"],
-        &format!("{}\n", code_in(&said)),
-    );
-    assert_eq!(code, Some(0), "{said}{err}");
+    paired_with(desktop, laptop, url, true);
 }
 
 /// `status --json` on `laptop` once it shows `lh-1` with `status`, within ten seconds.
@@ -321,6 +353,29 @@ fn status_once(laptop: &Machine, status: &str) -> Value {
 }
 
 #[test]
+fn a_joined_laptops_herds_shows_its_own_max_for_a_herd() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(
+        desktop.config().join("herds/alpha.toml"),
+        "repo = \"/r\"\n[template.pr]\nparams = [\"n\"]\nprompt = \"go\"\n\
+         [queue]\ntemplate = \"pr\"\nsource = \"true\"\nmax = 1\n",
+    )
+    .unwrap();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{joined}[max]\nalpha = 3\n")).unwrap();
+
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("(template pr, max 1,"), "{out}");
+    assert!(out.contains("\n  max: 3 (this host)\n"), "{out}");
+}
+
+#[test]
 fn a_joined_laptop_reads_the_desktops_herds_live() {
     let desktop = desktop_with_a_herd();
     let laptop = Machine::new();
@@ -334,6 +389,7 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
     let (out, err, code) = laptop.run_loopherd(&["herds"], "");
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.starts_with("alpha  repo /r"), "{out}");
+    assert!(out.contains("\n  shepherd shepherd\n"), "{out}");
 
     let (out, err, code) = laptop.run_loopherd(&["reports"], "");
     assert_eq!(code, Some(0), "{err}");
@@ -358,7 +414,11 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
     let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
     assert_eq!(code, Some(2), "{out}{err}");
 
-    let desktops_cursors = ["reports/.cursor", "reports/.watch-cursor"];
+    let desktops_cursors = [
+        "reports/.cursor",
+        "reports/.watch-cursor",
+        "reports/.done-cursor",
+    ];
     for cursor in desktops_cursors {
         assert!(!desktop.state().join(cursor).exists(), "{cursor}");
     }
@@ -369,19 +429,13 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
 }
 
 #[test]
-fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_authority() {
+fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_authority() {
     let desktop = desktop_with_a_herd();
     let laptop = Machine::new();
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 13] = [
-        &["spawn", "--name", "x"],
-        &["add", "alpha", "pr", "7"],
-        &["retire", "lh-1"],
-        &["release", "lh-1"],
-        &["revive"],
-        &["lead", "alpha"],
+    let refused: [&[&str]; 7] = [
         &["restart", "lh-1"],
         &["view"],
         &["init"],
@@ -405,7 +459,33 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
             "{args:?}"
         );
     }
+    // Synced, so the desktop's lh-1 is known here as another host's.
+    let (_, err, code) = laptop.run_loopherd(&["status"], "");
+    assert_eq!(code, Some(0), "{err}");
+    for verb in ["retire", "release"] {
+        let (out, err, code) = laptop.run_loopherd(&[verb, "lh-1"], "");
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{verb}: {err}");
+        assert!(
+            err.ends_with("lh-1 runs on 127.0.0.1; run it there\n"),
+            "{verb}: {err}"
+        );
+    }
+    // A lead starts here from the herd file the fold holds (D369).
+    let (out, err, code) = laptop.run_loopherd(&["lead", "alpha"], "");
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        ("", "loopherd lead: herd: alpha has no [lead]\n", Some(1))
+    );
     assert!(desktop.config().join("herds/alpha.toml").is_file());
+    let (out, err, code) = laptop.run_loopherd(&["shepherd", "claim", "--split", "alpha"], "");
+    let said = format!(
+        "loopherd shepherd claim: `shepherd claim --split` writes herd files, which stay on the \
+         herd's host; this machine is joined to {url} (D277)\n"
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        ("", said.as_str(), Some(1))
+    );
 
     let config = laptop.config().join("config.toml");
     let joined = std::fs::read_to_string(&config).unwrap();
@@ -461,7 +541,298 @@ fn a_joined_laptop_refuses_the_hosts_commands_keeps_hooks_silent_and_checks_the_
     assert_ne!(code, Some(0));
 
     let (out, err, code) = laptop.run_loopherd(&["status"], "");
-    assert_eq!((out.as_str(), code), ("", Some(1)));
+    assert_eq!(code, Some(1));
+    // What it last synced, marked stale.
+    assert!(out.starts_with("alpha  stale since "), "{out}");
+    assert!(out.contains("lh-1"), "{out}");
     let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
     assert!(err.starts_with(unreachable), "{err}");
+}
+
+#[test]
+fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let paused = desktop.state().join("paused/alpha");
+
+    let (out, err, code) = laptop.run_loopherd(&["pause", "alpha", "--reason", "lunch"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.starts_with("alpha now paused"), "{out:?}");
+    assert!(paused.exists(), "{out}");
+
+    let (out, err, code) = laptop.run_loopherd(&["resume", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!paused.exists(), "{out}");
+
+    let (out, err, code) = laptop.run_loopherd(&["tell", "nobody", "hi"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("has no herd member named nobody"), "{err}");
+    let (out, err, code) = laptop.run_loopherd(&["feed", "gamma"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
+}
+
+/// The desktop's ledger record of `name` once `holds` is true of it, within twenty seconds.
+fn desktop_record_once(desktop: &Machine, name: &str, holds: impl Fn(&Value) -> bool) -> Value {
+    let start = Instant::now();
+    loop {
+        // Read again on a miss: serve replaces the file, which Windows may refuse mid-rename.
+        let text = std::fs::read_to_string(desktop.state().join("ledger.json"));
+        let ledger: Value = text
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if holds(&ledger[name]) {
+            return ledger[name].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{ledger}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_laptop_retires_its_own_worker_and_the_desktop_shows_it_once_loopherd_host_sends_it() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let worker = r#"{"pr-7": {"name": "pr-7", "pane_id": "w1:p1", "session_id": "s7",
+        "repo": "/laptop/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+        "host": "laptop"}}"#;
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), worker).unwrap();
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"status server\") echo '{\"status\": \"running\"}' ;;\n  \"agent list\") echo '{\"result\": {\"agents\": []}}' ;;\n  *) exit 1 ;;\nesac\n",
+    );
+    let hosting = laptop
+        .loopherd(&["host"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _hosting = Served(hosting);
+    desktop_record_once(&desktop, "pr-7", |r| r["host"] == "laptop");
+
+    let (out, err, code) = laptop.run_loopherd(&["retire", "pr-7"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let record = desktop_record_once(&desktop, "pr-7", |r| r["retired"] == true);
+    assert_eq!(record["host"], "laptop");
+}
+
+/// A certificate authority that a test's machines can trust, standing in for the public roots.
+struct TestRoot(rcgen::CertifiedIssuer<'static, rcgen::KeyPair>);
+
+impl TestRoot {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        TestRoot(rcgen::CertifiedIssuer::self_signed(params, key).unwrap())
+    }
+
+    fn trusted_by(&self, machine: &Machine) {
+        std::fs::write(machine.roots(), self.0.pem()).unwrap();
+    }
+
+    /// Gives `desktop`'s `serve` a fresh certificate for 127.0.0.1 signed by this root.
+    fn certify(&self, desktop: &Machine) {
+        let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        let params = rcgen::CertificateParams::new(names).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.0).unwrap();
+        let authority = desktop.config().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(authority.join("key.pem"), key.serialize_pem()).unwrap();
+    }
+}
+
+/// Pairs `laptop` with `desktop`, passing `pair`'s `--pin` when `pinned`; what `join` said.
+fn paired_with(desktop: &Machine, laptop: &Machine, url: &str, pinned: bool) -> String {
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+    let mut args = vec!["join", url, "--device", "laptop"];
+    if pinned {
+        args.extend(["--pin", &pin]);
+    }
+    let (said, err, code) = laptop.run(&args, &format!("{}\n", code_in(&said)));
+    assert_eq!(code, Some(0), "{said}{err}");
+    said
+}
+
+fn listen_address(url: &str) -> &str {
+    url.strip_prefix("https://").unwrap()
+}
+
+#[test]
+fn an_authority_whose_certificate_chains_to_a_trusted_root_is_joined_without_a_pin() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify(&desktop);
+    let (served, url) = serve(&desktop);
+
+    let said = paired_with(&desktop, &laptop, &url, false);
+    assert!(
+        said.contains("chains to a root this machine trusts"),
+        "{said}"
+    );
+    assert!(!said.contains("sha256"), "{said}");
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client.get("pin"), None, "{client}");
+
+    drop(served);
+    root.certify(&desktop);
+    let (served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(
+        code,
+        Some(0),
+        "a renewed certificate from the same root: {out}{err}"
+    );
+
+    drop(served);
+    let authority = desktop.config().join("authority");
+    std::fs::remove_file(authority.join("cert.pem")).unwrap();
+    std::fs::remove_file(authority.join("key.pem")).unwrap();
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_ne!(code, Some(0), "a self-signed certificate: {out}{err}");
+    assert!(err.contains("invalid peer certificate"), "{err}");
+}
+
+#[test]
+fn a_self_signed_authority_is_pinned_and_refused_once_it_shows_another_certificate_even_a_trusted_one()
+ {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    let (served, url) = serve(&desktop);
+
+    let said = paired_with(&desktop, &laptop, &url, true);
+    assert!(said.contains("matches --pin"), "{said}");
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client["pin"].as_str().map(str::len), Some(64), "{client}");
+
+    drop(served);
+    root.certify(&desktop);
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("isn't the paired one"), "{err}");
+}
+
+#[test]
+fn pair_prints_the_laptops_join_command_with_the_pin_and_no_bare_fingerprint() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+
+    let (said, err, code) = desktop.run(&["pair", "--url", "https://desk.lan:7443"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+    assert_eq!(pin.len(), 64, "{said}");
+    assert!(pin.bytes().all(|b| b.is_ascii_hexdigit()), "{said}");
+    assert!(
+        said.contains(&format!(
+            "on a laptop, run: loopherd authority join https://desk.lan:7443 --pin {pin}\n"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("certificate sha256"), "{said}");
+
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        said.contains(&format!(
+            "on a laptop, run: loopherd authority join https://<host>:<port> --pin {pin}\n"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("no phone link: set [authority] listen"),
+        "{said}"
+    );
+    assert!(!said.contains("certificate sha256"), "{said}");
+
+    let laptop = Machine::new();
+    paired_with(&desktop, &laptop, &url, true);
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client["pin"], pin, "{client}");
+}
+
+#[test]
+fn a_join_without_a_pin_refuses_a_self_signed_authority_pointing_at_pair() {
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+
+    let (out, err, code) = laptop.run(
+        &["join", &url, "--device", "laptop"],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("doesn't chain to a root this machine trusts"),
+        "{err}"
+    );
+    assert!(err.contains("loopherd authority pair"), "{err}");
+    assert!(!out.contains(&pin) && !err.contains(&pin), "{out}{err}");
+    assert!(!out.contains("pairing code"), "{out}");
+    assert!(!laptop.config().join("authority/client.json").exists());
+}
+
+#[test]
+fn a_pin_pins_even_a_trusted_certificate_and_a_rejoin_that_switches_mode_says_so() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let client_json = laptop.config().join("authority/client.json");
+
+    let said = paired_with(&desktop, &laptop, &url, false);
+    assert!(!said.contains("was pinned"), "{said}");
+    assert_eq!(read_json(&client_json).get("pin"), None);
+
+    desktop.run(&["revoke", "laptop"], "");
+    let said = paired_with(&desktop, &laptop, &url, true);
+    let pin = read_json(&client_json)["pin"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 64);
+    assert!(
+        said.contains(&format!(
+            "{url} was trusted through the roots; now pinned to {pin}\n"
+        )),
+        "{said}"
+    );
+
+    desktop.run(&["revoke", "laptop"], "");
+    let said = paired_with(&desktop, &laptop, &url, false);
+    assert!(
+        said.contains(&format!(
+            "{url} was pinned to {pin}; now trusted through this machine's roots\n"
+        )),
+        "{said}"
+    );
+    assert_eq!(read_json(&client_json).get("pin"), None);
+}
+
+#[test]
+fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
+    let desktop = Machine::new();
+    let (_, said, code) = desktop.run(&["serve"], "");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("no address to listen on"), "{said}");
+    assert!(!desktop.state().join("authority").exists());
 }

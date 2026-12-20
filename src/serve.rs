@@ -1,14 +1,16 @@
 //! `loopherd authority serve`: herd logs over TLS, on the wire `docs/protocol.md` describes.
 
 mod client;
+mod host_states;
 mod http;
 mod identity;
 mod join;
 mod journal;
-mod mirror;
+mod phone;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod trust;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -24,21 +26,24 @@ use serde_json::json;
 
 use crate::herd_log::HerdLog;
 #[cfg(test)]
-use client::RemoteLog;
+pub(crate) use client::{Certificate, RemoteLog};
 use identity::Identity;
 pub use identity::hex;
-pub use join::{Join, Joined, default_device_name, join, joined, live_herds, paired_url};
+pub use join::{
+    Join, Joined, default_device_name, host_label, join, joined, local, paired_device, paired_url,
+    pairing_key,
+};
 pub use journal::JournaledLog;
-pub use mirror::{Mirror, run as mirror};
-use trust::Refused;
+pub use phone::{lan_ip, phone_url, qr};
+#[cfg(test)]
+pub(crate) use trust::token_sha256;
+use trust::{Holder, Refused};
 pub use trust::{Person, Role, Trust, default_person_name};
 
 /// How long a connection may take to send its request head.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// How often the mirror reads the state files, which nothing announces a change to.
-pub const MIRROR_POLL: Duration = Duration::from_secs(1);
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,
@@ -53,14 +58,18 @@ pub struct Running {
     fingerprint: [u8; 32],
     stop: Arc<AtomicBool>,
     accepting: Vec<JoinHandle<()>>,
+    publishing: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 pub fn start(config: Config) -> Result<Running> {
     let identity = Identity::load_or_create(&config.dir)?;
-    let trust = Trust::at(config.dir);
+    let label = host_label(config.dir.parent());
+    let trust = Trust::at(config.dir.clone());
     trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
+        hosts: socket::Hosts::new(label),
         trust,
         log: config.log,
         head_timeout: config.head_timeout,
@@ -74,7 +83,23 @@ pub fn start(config: Config) -> Result<Running> {
         .iter()
         .map(TcpListener::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
+    match (&shared.hosts.label, addrs.first()) {
+        (Some(label), Some(addr)) => join::pair_local(
+            &shared.trust,
+            &config.dir,
+            label,
+            wake_address(*addr),
+            &identity.fingerprint,
+        ),
+        _ => join::unpair_local(&shared.trust, &config.dir),
+    }
+    .context("pair this machine's own CLI")?;
     let stop = Arc::new(AtomicBool::new(false));
+    let (publishing, stopping, started) = (shared.clone(), stop.clone(), SystemTime::now());
+    let publishing = thread::spawn(move || {
+        let Shared { log, hosts, .. } = &*publishing;
+        host_states::run(log.as_ref(), hosts, started, &stopping)
+    });
     let accepting = listeners
         .into_iter()
         .map(|listener| {
@@ -87,6 +112,8 @@ pub fn start(config: Config) -> Result<Running> {
         fingerprint: identity.fingerprint,
         stop,
         accepting,
+        publishing: Some(publishing),
+        shared,
     })
 }
 
@@ -115,8 +142,13 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.shared.hosts.wake();
         for addr in &self.addrs {
             let _ = TcpStream::connect(wake_address(*addr));
+        }
+        // Joined so no host.state lands in the log once the serve has stopped.
+        if let Some(publishing) = self.publishing.take() {
+            let _ = publishing.join();
         }
     }
 }
@@ -149,6 +181,7 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
 
 struct Shared {
     tls: Arc<ServerConfig>,
+    hosts: socket::Hosts,
     trust: Trust,
     log: Arc<dyn HerdLog>,
     head_timeout: Duration,
@@ -174,44 +207,80 @@ impl Shared {
                     tungstenite::protocol::Role::Server,
                     None,
                 );
-                let role = || self.trust.authorize(&upgrade.token);
-                socket::run(socket, &upgrade.herd, self.log.as_ref(), &role);
+                let holder = || self.trust.authorize(&upgrade.token);
+                socket::run(
+                    socket,
+                    &upgrade.herd,
+                    self.log.as_ref(),
+                    &holder,
+                    &self.hosts,
+                );
             }
             Err(failure) => failure.send(&mut stream),
         }
     }
 
+    /// Every path but pairing and the phone page's files needs a paired device's token, checked before any route answers.
     fn dispatch(
         &self,
         stream: &mut Conn,
         head: &http::Head,
     ) -> Result<Option<Upgrade>, http::Failure> {
-        let path = head.path.split('?').next().unwrap_or_default();
+        let (path, query) = head.path.split_once('?').unwrap_or((&head.path, ""));
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        match (head.method.as_str(), segments.as_slice()) {
-            ("POST", ["v1", "pair"]) => {
-                let paired = self.pair(stream, head)?;
-                http::reply_json(stream, 200, &paired);
-                return Ok(None);
-            }
-            ("GET", _) => {}
-            _ => {
-                return Err(http::Failure::new(
-                    405,
-                    "method_not_allowed",
-                    "the authority reads over GET and pairs over POST /v1/pair",
-                ));
-            }
+        let method = head.method.as_str();
+        if let ("POST", ["v1", "pair"]) = (method, segments.as_slice()) {
+            let paired = self.pair(stream, head)?;
+            http::reply_json(stream, 200, &paired);
+            return Ok(None);
         }
-        match segments.as_slice() {
-            ["v1", "herds"] => {
-                self.authorize(head)?;
+        if let ("GET", Some(asset)) = (method, phone::asset(path)) {
+            http::reply_asset(stream, asset.content_type, asset.body);
+            return Ok(None);
+        }
+        let (token, holder) = self.authorize(head)?;
+        match (method, segments.as_slice()) {
+            ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
+                let sent = http::read_body(stream, head)
+                    .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
+                let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &holder, &sent)?;
+                http::reply_json(stream, 200, &sent);
+                Ok(None)
+            }
+            ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
                 http::reply_json(stream, 200, &json!({ "herds": herds }));
                 Ok(None)
             }
-            ["v1", "herds", raw, "log"] => self.upgrade(head, raw).map(Some),
-            _ => Err(http::Failure::new(404, "not_found", "no such path")),
+            ("GET", ["v1", "herds", raw, "log"]) => {
+                let herd = herd_name(raw)?;
+                let key = http::websocket_key(head).ok_or_else(|| {
+                    http::Failure::new(426, "bad_message", "the log is a WebSocket")
+                })?;
+                Ok(Some(Upgrade { herd, key, token }))
+            }
+            ("GET", ["v1", "phone", "state"]) => {
+                let since = http::query_value(query, "since");
+                let state = phone::state(self.log.as_ref(), since.as_deref())?;
+                self.authorize(head)?;
+                http::reply_json(stream, 200, &state);
+                Ok(None)
+            }
+            ("GET", ["v1", "phone", "herds", raw, "requests", seq]) => {
+                let seq = seq
+                    .parse()
+                    .map_err(|_| http::Failure::new(404, "not_found", "no such path"))?;
+                let answer = phone::answer(self.log.as_ref(), &herd_name(raw)?, seq)?;
+                self.authorize(head)?;
+                http::reply_json(stream, 200, &answer);
+                Ok(None)
+            }
+            ("GET", _) => Err(http::Failure::new(404, "not_found", "no such path")),
+            _ => Err(http::Failure::new(
+                405,
+                "method_not_allowed",
+                "the authority reads over GET, and pairs and takes the phone's requests over POST",
+            )),
         }
     }
 
@@ -245,27 +314,27 @@ impl Shared {
                 "device_exists",
                 format!("a device named {device} is already paired; revoke it first"),
             )),
+            Ok(Err(Refused::OwnName)) => Err(http::Failure::new(
+                409,
+                "device_exists",
+                format!("{device} is the authority's own name; pair under another"),
+            )),
+            Ok(Err(Refused::NameOfAnother)) => Err(http::Failure::new(
+                409,
+                "device_name_taken",
+                format!("{device} was another person's device; pick another name"),
+            )),
             Err(e) => Err(internal(format!("{e:#}"))),
         }
     }
 
-    fn upgrade(&self, head: &http::Head, raw: &str) -> Result<Upgrade, http::Failure> {
-        let token = self.authorize(head)?;
-        let herd = http::percent_decode(raw)
-            .filter(|herd| crate::herd::is_name(herd))
-            .ok_or_else(|| http::Failure::new(400, "bad_herd_name", "that is not a herd name"))?;
-        let key = http::websocket_key(head)
-            .ok_or_else(|| http::Failure::new(426, "bad_message", "the log is a WebSocket"))?;
-        Ok(Upgrade { herd, key, token })
-    }
-
-    /// The request's bearer token, if a paired device holds it.
-    fn authorize(&self, head: &http::Head) -> Result<String, http::Failure> {
+    /// The request's bearer token and who holds it, if a paired device does.
+    fn authorize(&self, head: &http::Head) -> Result<(String, Holder), http::Failure> {
         let token = http::bearer_token(head).ok_or_else(|| {
             http::Failure::new(401, "unauthorized", "send Authorization: Bearer <token>")
         })?;
         match self.trust.authorize(token).map_err(internal)? {
-            Some(_) => Ok(token.to_string()),
+            Some(holder) => Ok((token.to_string(), holder)),
             None => Err(http::Failure::new(
                 401,
                 "unauthorized",
@@ -282,6 +351,19 @@ struct Upgrade {
 }
 
 type Conn = StreamOwned<ServerConnection, TcpStream>;
+
+/// A herd named by one percent-encoded path segment, under the journal's stricter rule whatever log is served.
+fn herd_name(raw: &str) -> Result<String, http::Failure> {
+    http::percent_decode(raw)
+        .filter(|herd| crate::herd::is_name(herd) && journal::is_journal_name(herd))
+        .ok_or_else(|| {
+            http::Failure::new(
+                400,
+                "bad_herd_name",
+                "a herd name is not empty, doesn't start with '.', has no control character or any of \\/:*?\"<>|, and is at most 200 bytes",
+            )
+        })
+}
 
 fn internal(error: impl std::fmt::Display) -> http::Failure {
     http::Failure::new(500, "internal", format!("the authority failed: {error}"))

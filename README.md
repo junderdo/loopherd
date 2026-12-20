@@ -32,6 +32,12 @@ for yourself. The herds run themselves in between.
 - **Revival and handoff**: a ledger of each member's task and Claude
   session, so a reboot or closed tab loses nothing, and a member near its
   context limit hands off to a fresh session.
+- **Across machines**: a herd can span machines through an
+  [authority](docs/authority.md). The herd's host serves it and
+  prints a code with `loopherd authority pair`; a laptop joins with
+  `authority join --pin`, then runs members
+  and its own lead from the herd's one queue, and a phone page steers it
+  on the LAN.
 - **One view** of every member across repos, sorted by what needs you,
   with each member's PR, gates, subagents, and why it's blocked.
 
@@ -41,8 +47,9 @@ for yourself. The herds run themselves in between.
   offers each herd what newer init writes (`loopherd herd upgrade`), unless
   `--version` names a release older than v0.2.1, the first with
   `herd upgrade`.
-- The release installer asks about each extra as it installs: agent types,
-  the `mattpocock-skills` plugin, the herdr plugin and its key bindings.
+- The release installer asks about each extra as it installs: [agent
+  types](docs/install.md#agent-types), the `mattpocock-skills` plugin, the
+  herdr plugin and its key bindings.
 - The view lists each member's running subagents, and `view.layout` (or
   `v` in the view) puts the shepherd beside it or below it.
 - The context window comes from each session's model; limits take `250k`
@@ -57,8 +64,8 @@ for yourself. The herds run themselves in between.
 - `status` and the view show a worker that reported `done` and has stopped
   as `in review`, not herdr's `done`. The view's `PR` column shows each
   member's PR. A lead's reviewer row names the member whose PR its
-  description names (as `PR <n>`), when only that member holds it, and
-  that member's status adds `· reviewer running`.
+  description names (as `PR <n>`), when only that member of its herd holds
+  it, and that member's status adds `· reviewer running`.
 - A member blocked on a permission prompt says why (`permission: <tool>
   <target>`) in `watch`, its notification and the view, through the new
   `PermissionRequest` hook that `install-hook` adds.
@@ -86,11 +93,12 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
 It installs the latest release as `~/.local/bin/loopherd` (put
 `~/.local/bin` on `PATH`), adds loopherd's Claude hooks and skill (backing
 up `settings.json` first), runs `loopherd setup`, and finishes with
-`loopherd doctor`. It takes no options: it asks about each extra (agent
-types, skills, the herdr plugin, herdr key bindings) as it installs; all
-but the agent types need [`jq`](https://jqlang.github.io/jq/download/), and
-it skips them without it. When the herdr on `PATH` is older than
-loopherd supports, or its version can't be read, it warns and skips the
+`loopherd doctor`. It takes no options: it asks about each extra ([agent
+types](docs/install.md#agent-types), skills, the herdr plugin, herdr key
+bindings) as it installs; all but the agent types need
+[`jq`](https://jqlang.github.io/jq/download/), and it skips them without
+it. When the herdr on `PATH` is older than loopherd supports, or its
+version can't be read, it warns and skips the
 herdr plugin and key bindings. With no terminal it installs loopherd and its
 hooks and skips the extras.
 Unattended installs of the extras go through `scripts/install`'s flags,
@@ -126,7 +134,9 @@ says so and prints both ways to install the release:
   `$env:LOCALAPPDATA\Programs\loopherd\vX.Y.Z`, run `cmd /c rmdir bin` then
   `cmd /c mklink /J bin vX.Y.Z` in `$env:LOCALAPPDATA\Programs\loopherd`,
   then `loopherd install-hook`. This leaves the install record on the
-  earlier release, so `loopherd update` offers the release again.
+  earlier release, so `loopherd update` offers the release again, and
+  skips the refresh of agent types and skills and `loopherd setup`. The
+  one-line install is the route that keeps `loopherd update` working.
 
 From source (needs `git`, [Rust](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/)):
@@ -142,7 +152,11 @@ plugin and its key bindings, and the rest are in
 
 ## A first herd
 
-With herdr running, in a repo's main checkout:
+New here? Run `loopherd start`: each run offers the next setup step.
+[docs/getting-started.md](docs/getting-started.md) (also `loopherd docs
+getting-started`) says what each step does and defines the terms.
+
+By hand, with herdr running, in a repo's main checkout:
 
 ```bash
 cd ~/code/my-app && claude        # accept the trust dialog once, then exit
@@ -158,7 +172,8 @@ checks the herd file. Run `loopherd lead` yourself, or ask the shepherd to.
 
 **When you're unsure how to do something, ask your shepherd.** The shepherd
 is the Claude session you work in beside the herd. `s` in `loopherd view`
-focuses it, or starts one beside the view when there's none; with the herdr
+focuses the selected herd's shepherd, or starts it beside the view when it
+isn't live; with the herdr
 plugin's key bindings, `prefix+shift+m` opens the view beside it. It reads
 loopherd's guide (`loopherd --skill`), so ask it things like "how do I pause
 a herd?" or "why didn't feed spawn anything?", and it can run the commands
@@ -174,6 +189,8 @@ by hand.
   `setup`, uninstalling, the herdr plugin.
 - [docs/setup.md](docs/setup.md): setting up a repo, the lead's sandbox,
   hand-written herd files.
+- [docs/authority.md](docs/authority.md): a herd across machines, pairing
+  and joining its authority, people and roles, the phone page.
 - [docs/tour.md](docs/tour.md): every command, grouped by what it's for.
   `loopherd --help` and `loopherd <command> --help` give every flag.
 - `loopherd --skill`: the guide the shepherd and leads follow.

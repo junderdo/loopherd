@@ -9,19 +9,23 @@ runs the herd, such as a desktop
 
 This page covers what ships today: starting the server on the host, pairing
 another machine with it, listing and removing paired machines, the people
-they belong to, and reading the host's herds from the joined machine
-(`herds`, `status`, `reports`, `watch`). Steering them from there (`tell`,
-`feed`, `pause`, `resume`) comes in a later release; until then those act
-on the joined machine's own herds.
+they belong to, reading and steering the host's herds from the joined
+machine, running members and a lead of its own there with `loopherd host`,
+publishing to a remote authority, and a phone page for steering from a
+phone on the LAN.
 
 Commands run on the host unless a step says otherwise. Every command here
 also answers `--help`.
 
 ## 1. Pick the host
 
-The host is the machine whose herdr runs the herd's members: the one with
-the repo, the credentials and the herd files. It must stay on and awake
-while other machines use it (see [Keep the host up](#keep-the-host-up)).
+The host is the machine with the herd files, the repo, the credentials and
+the herd's main lead. Joined machines can run members and a lead of their
+own ([Read the host's herds](#8-read-the-hosts-herds-from-the-joined-machine)).
+Every herd file change stays on the host; each joined machine keeps its own
+members' records and sends them through `loopherd host`. The host must stay
+on and awake while other machines use it (see
+[Keep the host up](#keep-the-host-up)).
 
 A machine either hosts an authority or joins one, never both.
 
@@ -71,8 +75,18 @@ loopherd authority pair
 
 ```text
 pairing code A7YV-MRK9-JZXP-TFS6 for dana (owner), good once for 10 minutes
-certificate sha256 fd730dea…f631bd
+on a laptop, run: loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
+on a phone, open https://192.168.1.20:7443/phone#code=A7YV-MRK9-JZXP-TFS6, or scan:
+<a QR code of that link>
 ```
+
+A laptop runs that `join` command and types the code at its prompt
+(below); a phone scans the QR ([Steer from a phone](#9-steer-from-a-phone)).
+The `--pin` is the host's certificate fingerprint. The code stays out of
+the command, so it never lands in shell history. With no address to put
+in the command (no `[authority] listen` and no `--url`), `pair` prints
+`https://<host>:<port>` in its place for you to fill in, beside the hint
+on setting one.
 
 The code is a one-time password for one machine. It is good for one
 pairing and for 10 minutes, and a new `pair` replaces it. A running
@@ -93,45 +107,78 @@ name already in use picks that person. See
 
 ## 5. Join: `join` on the other machine
 
-On the machine that joins, give the host's address: its LAN IP or a name
-this machine can resolve, with the port, as `https://<host>:<port>`.
+On the machine that joins, run the command `pair` printed. It names the
+host's address, its LAN IP or a name this machine can resolve with the
+port, and the host's certificate fingerprint as `--pin`
+([D370](decisions/D370.md)):
 
 ```bash
-loopherd authority join https://192.168.1.20:7443
+loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 ```
 
-`join` connects first and prints the fingerprint of the certificate the
-host showed it:
+`join` connects first and checks the certificate the host showed against
+the pin, then asks for the code:
 
 ```text
-https://192.168.1.20:7443 shows certificate sha256 fd730dea…f631bd
-check it matches what `loopherd authority pair` printed there before typing the code
+https://192.168.1.20:7443's certificate matches --pin
 pairing code:
 ```
 
-**Compare the two fingerprints before typing the code.** If they match,
-you are talking to your host. If they differ, something else answered at
-that address: press Ctrl-C and don't type the code. Then type the code
-(case and dashes don't matter) and press Enter:
+Type the code (case and dashes don't matter) and press Enter:
 
 ```text
 joined https://192.168.1.20:7443 as laptop
 ```
 
-`join` then keeps the certificate's fingerprint and this machine's token in
-the config dir's `authority/client.json`, and sets
-`authority = "https://192.168.1.20:7443"` in its `config.toml`. Every
-later connection to the host refuses any other certificate. A later `join`
-doesn't use the kept one: it trusts no earlier fingerprint, so compare the
-fingerprints again on every `join`, re-pairing included.
+If the certificate isn't the pinned one, something else answered at that
+address: `join` refuses before asking for the code, so the code isn't
+sent. `--pin` takes exactly 64 hex digits, in either case.
+
+`join` then keeps the pin and this machine's token in the config dir's
+`authority/client.json`, and sets `authority = "https://192.168.1.20:7443"`
+and `host = "<device name>"` in its `config.toml`. Every later connection
+to the host refuses any other certificate. A later `join` doesn't use the
+kept pin; it checks only the `--pin` it is given.
+
+Without `--pin`, `join` accepts only a certificate that chains to a root
+this machine trusts and names the URL's host, such as a cloud authority's.
+It keeps no pin; later connections accept any certificate for that host
+that chains to a trusted root, so the authority can renew it:
+
+```text
+https://<host>:<port>'s certificate chains to a root this machine trusts
+pairing code:
+```
+
+Any other certificate, such as `serve`'s self-signed one, is refused
+before the code prompt, with the reason it didn't chain and a pointer to
+`loopherd authority pair` and its `join … --pin …` command. The refusal
+never shows the fingerprint the server presented: only the host's own
+`pair` output is worth pinning. A certificate that chains to a trusted
+root is still pinned when you pass `--pin`.
+
+A re-join to the same URL that changes how the certificate is trusted
+says so, then goes on:
+
+```text
+https://192.168.1.20:7443 was pinned to fd730dea…f631bd; now trusted through this machine's roots
+https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730dea…f631bd
+```
 
 - **The device name** is how the host lists this machine. It defaults to
   the hostname; pass `--device <name>` to pick another (letters, digits,
-  `-`, `_` and `.`, up to 64).
+  `-`, `_` and `.`, up to 64). It is also this machine's host label, the
+  `host` a member running here records in the ledger (D328). The serving
+  machine's label is its own `config.toml` `host`, defaulting to its
+  hostname; a record without `host` runs on its herd's host. Each machine
+  acts on the panes, worktrees and herdr of its own members only:
+  `status` shows another host's member as `on <host>`, and `retire` or
+  `release` of one refuses with `<name> runs on <host>; run it there`.
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
-  `--device`, or `revoke` the old one first.
+  `--device`, or `revoke` the old one first. The name of another person's
+  revoked device fails with `device_name_taken`; pick another.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -147,10 +194,14 @@ loopherd authority devices
 ```
 
 ```text
+desk    dana  paired 2026-12-19T09:02:41Z  this machine
 laptop  dana  paired 2026-12-17T19:36:10Z
 ```
 
 Each line is the device, the person it belongs to, and when it paired.
+`this machine` marks the device `serve` pairs its own CLI as, anew at each
+start, which sends requests for members on other machines; no pairing
+takes its name.
 
 To unpair one, such as a lost laptop:
 
@@ -216,9 +267,12 @@ existed move to the owner person, so a host with one human sees no change.
 Each herd has one keeper: the person its herd file's `keeper` names, by
 name or ID, or the owner person when it names no one. Any shepherd may
 watch any herd, but only the keeper's acts on it. On the host, whose own
-commands are the owner person's, a shepherd's watch tags `out of work`,
-`merged` and a lead's handoff lines with `(keeper: <name>)` for a herd
-someone else keeps, and its watches send no `[notify]` for that herd.
+commands are the owner person's, a shepherd's watch tags `out of work`
+and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
+its watches send no `[notify]` for that herd. A lead's `handoff` and `no
+start after handoff` lines are the lead's own machine's shepherd's, whoever
+keeps the herd ([D389](decisions/D389.md)); every other machine's watch
+ends them `(on <host>)`.
 Give a herd a keeper on the host:
 
 ```bash
@@ -231,6 +285,16 @@ the owner's shepherd keeps the herd. Once more than one person shares the
 authority, `doctor` warns of each herd without `merge_guard =
 "credentials"`: its members push and merge with the host's credentials,
 whoever asked.
+
+### Who started a member
+
+Each request a joined machine sends carries the person and device its
+token belongs to, and a member a request feeds records that person as
+who started it; a member started on the host records the owner person
+([D325](decisions/D325.md)). `loopherd status` shows `<member> by <name>`,
+`loopherd reports` `<member> (by <name>)`, and a prompt's `{requested_by}`
+names them, with their linked GitHub login. Only the person who started an
+attended member, or an owner, may `tell` it from a joined machine.
 
 ## 8. Read the host's herds from the joined machine
 
@@ -252,26 +316,312 @@ live ([D322](decisions/D322.md)):
 
 `loopherd doctor` adds an `authority` check that the host answers.
 
-Commands that start, stop or change members or herd files run only on the
-host, and refuse here, naming the host:
+These run on the host from the joined machine
+([D324](decisions/D324.md)): `serve` runs each once, there, with the
+host's herdr and credentials, and the joined machine prints what it
+printed and exits with its code:
+
+- **`loopherd tell <member> <text>`**, to a member of any of the host's herds.
+- **`loopherd feed <herd>`**, with `--dry-run` and `--ready-timeout`.
+- **`loopherd pause <herd>`** or `--all`, with `--reason`, and
+  **`loopherd resume <herd>`** or `--all`: one request per herd.
 
 ```text
-loopherd spawn: `spawn` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+$ loopherd pause alpha --reason lunch
+alpha now paused since 2026-12-17T12:00:00Z — lunch
 ```
 
-They are `spawn`, `add`, `retire`, `release`, `revive`, `lead`, `restart`,
-`view`, `init` and `herd set`, `unset`, `upgrade` and `remove`. `read`
-refuses too: it shows a member's screen, which never leaves the host. No
-members run on a joined machine, so its Claude hooks do nothing.
+A command that loses its connection sends its request again, and the host
+still runs it only once. One that gets no answer in 10 minutes stops
+waiting; the host still runs it, and `watch` shows when it's done.
+
+A joined machine runs its own members of the host's herds
+([D328](decisions/D328.md)): `loopherd add <herd> <template> <param>…` or
+`loopherd spawn` starts the member in this machine's herdr, its record
+naming this machine's `host` label. Its record, reports, marks and handoff
+live in this machine's state dir, as on any machine, and its Claude hooks
+work as there; the herd's file, its pause and the other hosts' members come
+from what this machine last read from the host, with no network needed.
+`add` refuses a name another host's member holds, and counts that host's
+members against the queue's `max`. Each such command queues the writes it
+made for the host in `$STATE/authority/outbox/<herd>.jsonl`; a `spawn`
+outside any herd queues nothing. Hooks, `report` and `handoff` see only this
+machine's members, so a pane id the host's member also has never matches it.
+
+`loopherd host` sends the outbox, keeping running until stopped:
+
+```sh
+loopherd host
+```
+
+Each second, and at once when herdr shows a change, it reads the host's
+herds into this machine's copy, queues its members' pane states from this
+machine's herdr, and sends each herd's queued writes in order, one at a
+time ([D363](decisions/D363.md)):
+
+- **Offline.** Commands and hooks only queue, so they never wait on the
+  network. A write that can't reach the host holds up the rest of its herd
+  until the next pass; on reconnect the outbox goes out in order.
+- **Restart.** `<herd>.sent`, beside the outbox, counts the writes the host
+  acked, so a restart sends only what's after it. A write sent twice is
+  acked as a duplicate and applied once. On start, `loopherd host` also
+  queues whatever the host's copy of this machine's members lacks.
+- **Refused for good.** A write the host refuses, or answers with code 2,
+  is dropped without holding up the rest; `loopherd host` prints it and
+  `doctor` warns of each one.
+- **Refused for now.** `rate_limited` sends the write again after
+  `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
+  until the host takes it. `status` shows the held write.
+It refuses on a machine that isn't joined, and when `config.toml`'s `host`
+isn't the device it paired as. `doctor` fails on a joined machine with live
+members of its own while no `loopherd host` runs.
+
+`retire`, `release` and `revive` run here for this machine's own members,
+offline too, and queue their writes for `loopherd host` to send
+([D372](decisions/D372.md)). On a member hosted elsewhere they refuse,
+naming its host:
+
+```text
+loopherd retire: refused: lh-1 runs on 192.168.1.20; run it there
+```
+
+Commands that change herd files, and `restart`, run only on the host, and
+refuse here, naming the host:
+
+```text
+loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
+```
+
+They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
+`remove`. `read` refuses too: it shows
+a member's screen, which never leaves the host.
+
+A joined machine may run its own lead of a herd, beside the host's
+([D369](decisions/D369.md), [D384](decisions/D384.md)):
+
+```sh
+loopherd lead <herd>    # starts lead-<herd>-<host> here
+```
+
+- **Name.** The host's lead stays `lead-<herd>`; a joined machine's is
+  `lead-<herd>-<host>`, which must fit a member name (at most 32 of a-z,
+  0-9, `_` and `-`), else `lead` refuses and says to set a shorter `host`.
+  Its record carries `host = <label>` and reaches the host through
+  `loopherd host`'s outbox.
+- **One per host.** A second `lead` on the same host refuses, naming the
+  first. Another host's lead doesn't count.
+- **Feed.** In that lead, `feed` runs here: it runs the herd's `[queue]`
+  source in this machine's repo (`[repos]`), reserves each name through
+  `serve` (D379), and starts members in this machine's herdr; members on
+  other hosts it leaves without a line. A pause on the herd's host stops it
+  once `loopherd host` syncs. A person's `feed` here stays a request the
+  host runs.
+- **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
+  runs.
+- **Merging.** Its `gate` and `land` run here, and `land` merges as this
+  machine's account for the herd: `[gh_accounts] <herd>`, else the herd's
+  recorded one, with that account's `gh auth token`. Without it, `land`
+  reports `<login> isn't logged in to gh on <host>` and merges nothing. Its
+  prompt's `{gh_account}` fills the same way ([D388](decisions/D388.md)).
+- **Checks.** A template's `done` and `merged` may write `{gh_account}`,
+  filled on the machine that runs the check: this machine's account here,
+  the recorded one on the herd's host. The herd records its login as the
+  herd file's top-level `gh_account = "<login>"`, which `init` writes and
+  `herd upgrade`'s `gh-account` change adds when it rewrites the checks.
+- **`after_merge` and `install`** run here, for this machine's own members.
+  The herd's host's feed leaves a member to its host's lead: `left <name>:
+  <lead> reaps it on <host>`.
+- **Credentials guard.** `lead` refuses a herd whose `[lead]` has
+  `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
+  merge for a credentials-guarded herd (D114); its token stays on <herd
+  host>`.
+- **Its shepherd.** Only this machine can revive the lead's pane, so this
+  machine's shepherd acts on its `handoff` and `no start after handoff`
+  lines ([D389](decisions/D389.md)). Keep a shepherd's `loopherd watch`
+  running here over the herd: it asks `<lead> no start after handoff` of
+  this machine's leads, and ends other machines' leads' handoffs `(on
+  <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
+  a herd with a lead here. `loopherd restart <lead>` runs here for a lead
+  this machine hosts; every other `restart` stays the herd's host's.
+
+A machine's `config.toml` says where a herd's members find their repo and
+which gh account they act as on it ([D328](decisions/D328.md),
+[D350](decisions/D350.md)):
+
+```toml
+[repos]
+alpha = "~/src/alpha"   # else the herd's repo, ~ expanded on this machine
+
+[gh_accounts]
+alpha = "lapuser"       # a joined machine's {gh_account}; else the herd's recorded account
+
+[max]
+alpha = 2               # this machine's queue max for alpha; else the herd's max
+```
+
+Every machine's feed counts only its own unretired members against `max`,
+the herd's host's included ([D369](decisions/D369.md) item 5). `loopherd
+herds` shows a `[max]` entry as `max: <n> (this host)`.
+
+On a joined machine, `add` refuses when the repo isn't a directory there:
+`alpha's repo <path> isn't on laptop; clone it there or set [repos] alpha
+in config.toml`. `add --host <label>` starts the member on that machine
+while its `loopherd host` runs, from any machine, and the herd's host
+sends that member's `tell`, `retire`, `release` and `restart` there, and
+feed's notes and retire as `note` and `reap`; with
+`serve` down it says to start `loopherd authority serve`. `spawn` and
+`lead` take only this machine's label: a spawned member is in no herd, and
+a lead starts on the machine that runs `lead`.
+
+While a machine hosting members is disconnected, the herd's host waits for
+it ([D382](decisions/D382.md)). Feed leaves a member's `after_merge` and
+retire for its next run, and a lead's `tell`, `retire`, `release` or
+`restart` on one exits 6, running nothing; the member keeps its slot.
+`status`, on any machine, says so:
+
+```text
+alpha
+  pr-7  on laptop, unreachable since 2026-12-19T10:00:00Z  ...
+  waiting: after_merge for pr-7, laptop disconnected since 2026-12-19T10:00:00Z
+```
+
+A command you run for such a member is refused at once: `refused: host
+laptop is not connected`.
+
+### Joining a herd as another person
+
+A member on another person's machine pushes, opens PRs and comments on the
+tracker as that person, with their machine's credentials
+([D350](decisions/D350.md)). Before adding members there, that person:
+
+1. **Logs gh in** as the account the members act as: `gh auth login`.
+2. **Names that account** for the herd, unless it is the herd's recorded one,
+   and points the herd at their clone:
+
+   ```toml
+   [gh_accounts]
+   <herd> = "<login>"
+
+   [repos]
+   <herd> = "~/src/<repo>"
+   ```
+
+3. **Gets push access** to the herd's GitHub repo as a collaborator. Forks
+   aren't supported: members push their branches to the herd's repo itself.
+4. **Sets up the herd's tracker credentials** on their machine, as their
+   own, so claims and comments show as them; loopherd never copies them
+   between hosts, and the herd's host keeps its own. Where they go is the
+   tracker's: a token file in loopherd's config dir, an env var, or the
+   tracker CLI's own login. The herd's repo says which in its tracker doc,
+   such as `docs/agents/issue-tracker.md`. Without them, every claim and
+   comment a member makes on this machine fails.
+
+Their machine hosts members without being promoted: an operator's device
+writes its own members' stores on the herd's host, and nothing else
+([D369](decisions/D369.md) item 8). Adding, retiring, releasing or
+restarting a member there from another machine is still an owner's.
+
+Every gh account in a template's prompt is written `{gh_account}`, which
+`add` fills with this machine's account. `loopherd herds` shows it as
+`gh account: <login> (this host)`. `add` refuses, before the member starts:
+
+- when gh holds no token for the account:
+  `<login> isn't logged in to gh on <host>; run gh auth login, or set
+  [gh_accounts] <herd> in config.toml`;
+- a template whose prompt runs `gh auth token --user <X>` or assigns
+  `--assignee <X>` for another login: `template <t>'s prompt names <X>;
+  write {gh_account} so it pushes as <login> on <host>`. `@me` and
+  placeholders such as `{requested_by}` are fine.
+
+`doctor` on a joined machine checks each herd set up there (a `[repos]` or
+`[gh_accounts]` entry, or a live member) whose prompts use `{gh_account}`.
+`herd <herd> gh account` fails when gh lacks the account. It warns when
+GitHub says the account can't push to the repo, or when it couldn't ask.
+
+## 9. Steer from a phone
+
+`serve` also serves a phone page at `https://<host>:<port>/phone`, on the
+same addresses and certificate ([D332](decisions/D332.md)). It shows each
+herd's members with their state and host, the latest reports, the queue's
+template and slots, and whether the herd is paused, updating as they
+change. From it you can tell a member, answer a member's question, feed a
+herd, and pause or resume one. Each runs on the host as the joined
+machine's commands do. It never shows a member's screen.
+
+1. On the host, run `loopherd authority pair` (with `--person <name>` for
+   someone else's phone) and scan the QR with the phone's camera.
+2. The browser warns that the certificate isn't trusted, since it is
+   self-signed. Open its details and check the SHA-256 fingerprint matches
+   the `--pin` in the `join` command `pair` printed, then go on.
+3. Name the phone (letters, digits, `-`, `_` and `.`) and tap **Pair**.
+
+The phone keeps its token in the browser's storage for that page. List it
+with `loopherd authority devices` and remove it with `loopherd authority
+revoke <name>`; the page stops getting data at once and asks to pair again.
+
+`pair` builds the link from the first `[authority] listen` address that
+isn't loopback, naming
+a `0.0.0.0` one by the address this machine's network traffic leaves from.
+When that isn't the one the phone reaches, such as on WSL2 without mirrored
+networking, or when `serve` was started with `--listen` alone, give it:
+
+```bash
+loopherd authority pair --url https://192.168.1.20:7443
+```
+
+Telling the shepherd, pausing a single member, and feeding a named card
+aren't on the page yet.
+
+## Host on a remote authority
+
+A host can publish its herds to an authority it doesn't run, such as a
+cloud one, instead of serving them itself
+([D279](decisions/D279.md), [D334](decisions/D334.md)). The herds, their
+members and every command stay on the host; the authority only stores.
+
+On the host, pair with `--host`. It pairs even while herds are live, and
+sets `[authority] url` in config.toml instead of joining:
+
+```sh
+loopherd authority join https://<authority>:<port> --host
+```
+
+`--host` checks the certificate the same way: pass the `--pin` that
+`pair` printed for a self-signed authority, and none for one that chains
+to a trusted root.
+
+Then keep the host loop running, as you would `serve`:
+
+```sh
+loopherd host
+```
+
+It publishes the herds' state and members' pane states, and runs the
+`tell`, `feed`, `pause`, `resume` and `mark_read` requests other machines
+send, each once, answering under this machine's device name. It keeps its
+place in the state dir, so a restart neither skips nor repeats a request.
+Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
+starts no other, and exits. Only a crash during a run may repeat it.
+Other machines `join` the same authority as in step 5.
+
+- The host can't read the authority's people, so each request runs under
+  this host's name, in the role the authority stamped on it. An attended
+  member takes a `tell` only from an owner; a member fed through this host
+  records no `started_by`. The authority also checks each sender's role
+  against the verb.
+- Pair the host as an owner's device: an operator's device can't answer
+  requests, and the host logs each answer the authority refuses.
+- The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
 
 ## Keep the host up
 
 Joined machines reach the herd only through the host's `serve`. When the
 host sleeps, shuts down, loses its network, or `serve` stops, every
-connection to it drops. Then `herds`, `status`, `reports` and `watch` on a
+connection to it drops. Then `herds`, `reports` and `watch` on a
 joined machine, and `join`, fail with the authority unreachable and the
 reason, such as `Connection refused` (nothing listens at that port) or
-`Connection timed out`:
+`Connection timed out`. `status` says the same, then shows the herds as
+this machine last synced them, each marked `stale since <T>`, and exits 1:
 
 ```text
 loopherd status: list the authority's herds: the authority is unreachable: Connection refused (os error 111)
@@ -349,14 +699,15 @@ which lets every port in. Prefer the one-port rule above.
 
 ### Check it from the joining machine
 
-With `serve` running in WSL, run `join` from the other machine against
-the host's Windows LAN address:
+With `serve` running in WSL, run `pair` there with
+`--url https://<Windows LAN address>:<port>`, then run the `join` command
+it prints from the other machine:
 
 ```bash
-loopherd authority join https://192.168.1.20:7443
+loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 ```
 
-- **It prints the certificate's fingerprint:** the LAN reaches `serve`.
+- **It says the certificate matches `--pin`:** the LAN reaches `serve`.
   Go on with the code, or press Ctrl-C at the prompt to stop there; a code
   is spent only by a pairing that succeeds.
 - **`Connection refused` at once:** the host answered, but nothing listens

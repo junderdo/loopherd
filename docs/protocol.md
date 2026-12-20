@@ -18,31 +18,59 @@ write IDs. Clients act on the desktop through `request` events (below).
 
 ## Transport and addressing
 
-- TLS only, with the server's self-signed certificate. A client pins the
-  SHA-256 fingerprint of the leaf certificate's DER bytes when it pairs, and
-  refuses any other certificate. There is no plain-text or unauthenticated
-  mode.
+- TLS only. There is no plain-text or unauthenticated mode. A client
+  trusts an authority's certificate one of two ways, settled when it pairs
+  (D330):
+  - **Public.** Joined without `--pin`: the certificate chains to a root
+    the client's machine trusts and names the URL's host. The client keeps no pin and accepts
+    any certificate that does, so the authority can renew it. A cloud
+    authority is reached this way. The roots are the system's, or those in
+    `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set.
+  - **Pinned.** Joined with `--pin`, as a self-signed `serve` must be
+    (D370). The client pins the SHA-256 fingerprint of the leaf
+    certificate's DER bytes and refuses any other certificate, even one
+    that chains to a trusted root.
+- The client checks a public certificate against the URL's host, sends a
+  host name (not an IP address) as the TLS server name, and sends the URL's
+  `<host>:<port>` as `Host`. An IPv6 host is bracketed: `https://[::1]:7443`.
 - A server listens only on the interfaces given in its config or flags.
 - Every path starts with `/v1`. A breaking change takes a new prefix.
 - A herd is addressed by its name, the same name as its herd file
   (`herd::is_name`: not empty, no `/`, no leading `.`), percent-encoded as
-  one path segment.
+  one path segment. `loopherd authority serve` also refuses a name with a
+  control character or any of `\ / : * ? " < > |`, or over 200 bytes
+  (D390), with HTTP 400 `bad_herd_name` before the upgrade. Its first write
+  refuses a new herd whose name differs only in case from one it holds, or
+  whose escaped journal name would pass 240 bytes, with `bad_herd_name`:
+  a frame on the socket, carrying the held herd as `held` for a case twin,
+  or HTTP 400 from the phone's request.
+- Every request but `POST /v1/pair` and a `GET` of the phone page's files
+  needs a paired device's token before anything else is checked: without
+  one it is `unauthorized` (401), before any `not_found`, `method_not_allowed`,
+  `bad_herd_name` or `bad_message`.
 
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
 | `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
+| `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
+| `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
+| `/v1/phone/herds/<herd>/requests/<seq>` | `GET` | The answer to a request |
+| `/phone`, `/phone.js`, `/phone.css` | `GET` | The phone page itself (no bearer token) |
 
 ## Devices and tokens
 
 - `loopherd authority pair` on the server prints a one-time code and the
-  certificate's fingerprint. The code is good for one pairing and expires
+  command a laptop runs, `loopherd authority join <base> --pin <sha256>`,
+  its pin the certificate's fingerprint (`https://<host>:<port>` stands for
+  the base when `pair` knows none). The code is good for one pairing and expires
   after 10 minutes; a new `pair` replaces it. Only its SHA-256 and expiry
   are kept, in the config dir's `authority/pairing.json`, which `serve`
   reads. A wrong code, or a pairing refused with `device_exists`, leaves it
-  good. A terminal QR of it
-  comes with the phone page (LH-731, D277).
+  good. `pair` also prints the phone page's link with the code in its
+  fragment, `https://<host>:<port>/phone#code=<code>`, and a terminal QR of
+  it ([The phone page](#the-phone-page)).
 - The code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
   Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
@@ -56,12 +84,18 @@ write IDs. Clients act on the desktop through `request` events (below).
   `authority/devices.json`.
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
-- `loopherd authority join https://<host>:<port>` connects, prints the
-  certificate's fingerprint for the human to compare with `pair`'s, then
-  asks for the code and sends it on a new connection pinned to that
-  certificate. It keeps the token, the pin and the device name in the config
-  dir's `authority/client.json`, owner-only, and sets `authority = "<url>"`
-  in `config.toml` (D312).
+- `loopherd authority join https://<host>:<port> [--pin <sha256>]`
+  connects and checks the certificate before asking for the code (D370).
+  With `--pin`, 64 hex digits in either case, the leaf's fingerprint must
+  match it, chained or not; a mismatch is refused without sending the code.
+  Without `--pin`, the certificate must be public; any other is refused,
+  pointing at `pair`'s command. Neither refusal shows the presented
+  fingerprint. `join` then sends the code on a new connection checked the
+  same way: against the roots, or pinned. It keeps the token, the device
+  name and, when pinned, the pin in the config dir's
+  `authority/client.json`, owner-only, and sets `authority = "<url>"` in
+  `config.toml` (D312). A re-join whose kept pairing for the URL had the
+  other mode prints the switch and goes on.
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
@@ -71,7 +105,19 @@ write IDs. Clients act on the desktop through `request` events (below).
   can't check its token, because the devices file can't be read, closes
   with `1011`.
 - Device names are unique among paired devices. Pairing with a name in use
-  is refused with `device_exists`; revoke the old device first.
+  is refused with `device_exists`; revoke the old device first. A revoked
+  device's name pairs again only for its own person, since a member's
+  `host` names its device; anyone else's pairing with it is refused with
+  `device_name_taken`.
+- **The serving machine's own device.** At each start `serve` pairs its own
+  CLI as its host label under the owner person, with a new token, and keeps
+  `{"url", "device", "token", "pin"}` owner-only in
+  `<config>/authority/local.json`, its `url` the first `listen` address,
+  through loopback when it is unspecified. The earlier token stops working, and a device another
+  pairing gave that name is revoked. A pairing with the name is refused
+  with `device_exists`, even once that device is revoked. The device sends
+  requests as any owner's does, but a `request.done` from it is refused
+  with `forbidden`: only `serve` answers as its label.
 
 ## People and roles
 
@@ -110,11 +156,24 @@ beside the devices:
   can't be made an operator or removed, and a herd's `keeper` can't be
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
-  requests D277 names: `tell`, `feed`, `pause`, `resume` and `mark_read`.
-  Every other verb is an owner's. A write whose body is
+  requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
+  `reserve`, as feeding is (D369 item 8), and the eight host verbs, which the runner limits to the sending device's
+  own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
+  An operator's `request.done` is refused the same way: only an owner's
+  device answers a request (D334).
+- **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
+  `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
+  from the sending token, replacing any `actor` the body carried (D278,
+  D325, D334, D367). A host that can't read the authority's people runs a
+  request in the stamped `role`, an operator's when the `actor` has none it
+  knows, and as no person of its own, so its own people never widen what
+  a request may steer. Only a request with no `actor`, written on the
+  host itself, runs as the host's owner. The events
+  `serve` writes from the desktop's files carry `"actor": "host"`, since a
+  file change can't say who made it.
 
 ## Events
 
@@ -130,9 +189,11 @@ An event is one JSON object:
 - `write_id` comes from the client that wrote the event, or from the
   authority for events it wrote itself (below).
 - `body` is the change itself, any JSON value. The log orders and stores
-  bodies without reading them. A served herd's bodies are objects with a
+  bodies without reading them. An authority may refuse a body holding a
+  number it can't store exactly, with `bad_message` naming the
+  `write_id`; the cloud authority refuses one above 2^53 (D342). A served herd's bodies are objects with a
   `kind`, listed under [Herd state](#herd-state) below; `request` and
-  `request.done` are specified by the last card of D277's stack.
+  `request.done` under [Requests](#requests).
 - A herd's log exists from its first event. A served herd's first events
   hold the state the server adopted from its files, with authority write
   IDs (below).
@@ -145,7 +206,7 @@ An event is one JSON object:
 desktop's files (D277, D318). Every second, and at once when herdr pushes
 an event, it reads each herd's stores, diffs them against the log's
 snapshot, and appends one event per difference. It serves every defined
-herd, and every herd that has a log. `src/herd_state.rs` is this section
+herd, and every herd that has a log but another writer's (below). `src/herd_state.rs` is this section
 in code: the fold, the reading and the diff.
 
 **The fold.** A herd's state is one JSON object keyed by sub-store. A
@@ -161,14 +222,23 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
   "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
-  "panes": {"<member>": "working"}
+  "panes": {"<member>": "working"},
+  "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
+  "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
+  "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}}
 }
 ```
 
 `herd` and `paused` are `null` when there is none. `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
-ones included. The other per-member keys hold only members in `ledger`,
-and only those with something to hold.
+ones included; a record's `host`, when set, is the label of the machine it
+runs on, and only that machine sets its `panes` entry. `reservations` holds
+each name's latest reservation until that name's `ledger.member_set`; one
+whose `at` is 30 minutes or more from the reader's clock, either way, is no
+longer live, which each reader checks, as the fold never reads a clock
+(D379). The other per-member keys hold only members in `ledger`,
+and only those with something to hold. `hosts` and `waiting` are
+described under [Host states](#host-states).
 
 **Events.** Every body names its `kind`; `member` is a ledger name.
 
@@ -176,8 +246,8 @@ and only those with something to hold.
 |---|---|---|
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
-| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record` |
-| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs` and `panes` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs`, `panes` and `waiting` |
 | `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
 | `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
@@ -188,6 +258,10 @@ and only those with something to hold.
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time | `hosts[host]` becomes `{connected, since}` |
+| `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
+| `wait.cleared` | `member` | `member` leaves `waiting` |
+| `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -195,6 +269,14 @@ and only those with something to hold.
   is never used twice. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
+- **A host on a remote authority** (D334): `loopherd host` does the same as
+  a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
+  device name it paired as.
+- **Whose herds.** A writer publishes the herds defined on its machine, and
+  every other herd with a log, so a herd removed there is published as
+  removed, except another writer's: one whose log holds another writer's
+  `adopt-<n>` or `sync-<n>` events and none of its own. `serve` neither
+  mirrors such a herd nor runs its requests.
 - **Mailboxes** only grow. A rewritten one is sent from its first changed
   entry, at that `index`; one that only shrank has no event and stays as
   folded.
@@ -217,6 +299,215 @@ and only those with something to hold.
 - **Never served**: locks (the host's) and the shepherd record (each
   device's shepherd keeps its own).
 
+### Host states
+
+`serve` keeps each host's connection to each herd and publishes it there
+(D328 item 8, D382), so every device reads the same answer.
+
+- **Connected** means a socket of that device follows the herd's log as its
+  host ([The log socket](#the-log-socket)); the label is the one requests
+  are addressed to. The serving machine's own label is never published.
+- **When.** A herd gets a `host.state` for each host its unretired members'
+  records name, once when `serve` first sees the herd and again each time
+  the connection changes, and only when its fold's `hosts` entry differs.
+  `since` is when the connection last changed; a host not seen since
+  `serve` started is disconnected since then, unless the fold already says
+  it is disconnected, whose `since` is kept. `serve` appends them under
+  `authority:host-<n>`, numbered from the last `seq` its snapshot held.
+- **Waits.** A step the herd's host leaves for a member until its host
+  comes back is a `wait.set`, which the herd's host writes through its own
+  device as it finds the host gone, and a `wait.cleared` once the host is
+  back. The steps are feed's `after_merge` and `retire`, and a lead's
+  `tell`, `retire`, `release` and `restart`. A wait whose host is connected
+  means nothing; readers show only those whose host is disconnected.
+- **Readers.** `status`, on the serving machine from its own `serve` and on
+  a joined machine from its fold, reads each member against its own herd's
+  `hosts`, since a herd left with no member on a host stops getting its
+  states. It shows a member on a disconnected host as
+  `on <host>, unreachable since <T>`, and each wait under its herd as
+  `waiting: <step> for <member>, <host> disconnected since <T>`; `--json`
+  gives `unreachable_since` on the member and `waiting` on the herd. A
+  joined machine that can't reach the authority shows the fold it last
+  synced, each herd marked `stale since <T>` (`stale_since` in JSON), the
+  time of that sync, and exits 1.
+
+### Requests
+
+A client acts on the desktop by writing a `request` event to a herd's log
+(D277, D324). `serve` runs each once on the desktop, with its own herdr,
+stores and credentials, and appends a `request.done` answering it.
+
+| `verb` | Other fields | Runs on the desktop |
+|---|---|---|
+| `tell` | `member`, a member of this herd; `text` | `loopherd tell <member> <text>` |
+| `feed` | `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd feed <herd>` with them |
+| `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
+| `resume` | | `loopherd resume <herd>` |
+| `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
+| `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
+| `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
+| `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
+| `restart` | `member`; `force`, a boolean | `loopherd restart <member>`, with `--force` as given |
+| `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
+| `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
+| `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
+| `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
+| `member_removed` | `member` | removes `member`'s ledger record |
+| `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
+| `mark_set` | `member`; `mark`, the mark's kind; `text` | writes `member`'s `mark` with `text` |
+| `mark_removed` | `member`; `mark` | removes `member`'s `mark` |
+| `handoff_written` | `member`; `written_at`, an RFC 3339 time | appends `handoff.written`; the handoff stays on its host |
+| `handoff_set_aside` | `member` | appends `handoff.set_aside` |
+| `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
+
+`add`, `retire`, `release`, `restart`, `note` and `reap` are **member
+verbs** (D367), an owner's alone, which a member's host runs as its own CLI
+would. Feed on the herd's host sends `note` and `reap` for a member on
+another host: the note feed would append to its mailbox, and its retire
+once its `done` check passes. A `reap` answers its retire's lines, joined
+by `; `, and again for a member already retired answers `code` 0.
+
+`reserve` (D369 item 1, D379) is how a feed claims a name before it
+spawns, so two machines' feeds never start the same task. It is sent
+unaddressed, so the herd's host's runner arbitrates it, one request at a
+time, and carries no `host` of its own: the reserving host is the
+request's `actor.device`, so a device reserves only for itself.
+
+- **Granted** with `code` 0, `reserved <member> for <device>`, unless a
+  holder below has the name. The runner appends `reservation`, with `host`
+  that device and `at` now, as `authority:reservation-<seq>`. Reserving a
+  name the same device holds is granted again, from a new `at`.
+- **Refused** with `code` 2, `refused: <member> is reserved by <host>`,
+  when an unretired ledger record of any herd has the name, naming its
+  `host` or the herd's host's label for a record naming none, or when
+  another device's live reservation does, naming that device. A `reserve`
+  with no `actor.device` is refused too.
+- **Ending.** A reservation ends at its name's `ledger.member_set`, or 30
+  minutes after its `at` with none.
+- **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
+  and not `"embedded"`), feed reserves each name once its slot and lock
+  checks pass and before it takes the card's Git LFS locks. The herd's
+  host reserves through its loopback device, and a host on a remote
+  authority through its pairing. A refused name is `skipped <name>:
+  reserved by <host>`, and its slot goes to the next task; a reserve that
+  fails stops the feed with code 1. A dry run reserves nothing. A feed the
+  runner runs from a `feed` request checks the live reservations itself,
+  its own label's included, since another feed on that machine may be
+  starting the name, and logs none, as no reserve can run before that feed
+  ends.
+
+The last eight are **host verbs** (D328): a member's host sends them to
+write that member's stores on the desktop, one per event family, and the
+desktop publishes each change as it would its own. `handoff_written`,
+`handoff_set_aside` and `pane_state` have no file on the desktop, so the
+runner appends the event itself, as `authority:handoff-<seq>` or
+`authority:pane-<seq>` for the request's `seq`.
+
+Every request body is `{"kind": "request", "verb": …}` plus its fields and
+the `actor` `serve` stamps on it (above), and names its herd by the log it
+is written to. It may also carry `host`, a host label (D328): the request
+is then the machine with that label's to run, not the herd's host's
+(below). No body or answer carries a
+token, a credential or a file of the desktop's.
+
+`request.done` has `request`, the request's `seq`; `verb`, as the request
+gave it; `code`, the exit code; and `message`, what the run printed, one
+line per line. Its write ID is `authority:done-<seq>`, or
+`<device>-done-<seq>` from a host on a remote authority.
+
+- **Once.** A retry under the same write ID is a duplicate, so it adds no
+  request and runs nothing again. `serve` answers each request it finds
+  without a `request.done`, in `seq` order, one at a time; on a restart it
+  reads the log again and runs only the requests still unanswered.
+- **Refused.** A `verb` not in the table, a request missing a field, a
+  `tell` or member verb naming no member of the herd, a `reap` whose
+  `outcome` is neither `merged` nor `closed`,
+  a `tell` to an attended member from an operator who didn't start it,
+  or a member verb not stamped an owner's
+  is answered with `code` 2 and a `message` starting `refused:`, and
+  nothing runs.
+- **Host verbs, refused.** Each is refused the same way when it has no
+  `actor.device` or comes from the desktop's own label; when its member's record has a `host` other than `actor.device`,
+  or isn't of the herd; when it names a member the ledger hasn't, except
+  `member_set` and `member_removed`; and when a `member_set`'s `record`
+  has another name, another herd or a `host` other than `actor.device`,
+  which refuses a `member_set` that changes a member's host.
+- **Host verbs, again.** Applying one again changes nothing and answers
+  `code` 0: a `mailbox_append` whose `index` already holds `entry`, a
+  `member_removed` of a member already gone. A `mailbox_append` past the
+  mailbox's end, or over a different entry, fails with `code` 1. A host
+  verb's `request.done` with `code` 0 wakes no `watch`.
+- **Started by.** A member a `feed` request starts records the request's
+  person as `started_by`, `{"person": <id>, "name": <name>}`, and its
+  prompt's `{requested_by}` names them. A request with no `actor` was
+  written on the desktop and runs as its owner person.
+- **Only the host answers.** A `request.done` counts only from the herd's
+  publisher, the writer whose `adopt-<n>` or `sync-<n>` events its log
+  holds last: with an `authority:` write ID for a herd the authority
+  publishes, or with the publisher's device as the `actor.device` its
+  authority stamped on it (above). Another device's answer, an owner's
+  included, answers nothing and cancels nothing (D334).
+- **A host on a remote authority** runs the requests of its herds as
+  `serve` does, keeping its place per herd (a cursor below every
+  unanswered request, and the answers not yet sent), so a restart neither
+  skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
+  starts no new request and lets the running one finish and be answered;
+  only a crash during a run may run it again. An answer the authority refuses for good, such as
+  `forbidden`, is logged and dropped, so it can't hold up the requests
+  behind it. The host can't read the authority's people, so each request
+  runs under the host's name, in the role stamped on its `actor` (above).
+- **Addressed requests.** The herd's host runs only the requests
+  addressed to no host or to its own label (its `config.toml`'s `host`,
+  else its hostname). A machine joined to the authority runs, in its
+  `loopherd host`, only those addressed to its own label, in every herd,
+  once each, in `seq` order, keeping its place as a host on a remote
+  authority does (above). The addressed machine answers
+  under its own write ID, `authority:done-<seq>` from `serve` and
+  `<device>-done-<seq>` from a joined machine, and the answer's `actor` has
+  that machine's label as `device`: the authority stamps a device's, and
+  `serve` writes its own. A joined machine runs `tell` and the member
+  verbs of the verbs addressed to it, refusing the rest
+  with code 2; the herd's host runs every verb. A request naming a member whose record has another `host`
+  is refused `<member> runs on <host>, not <label>`.
+- **Addressed, refused at once.** An authority takes a `request` with a
+  `host` only while that host is connected: the label is the serving
+  machine's own, or a socket of the device so named, an owner's, follows
+  the herd's log as its host (`{"type": "follow", …, "host": true}`, [The
+  log socket](#the-log-socket)). Otherwise it refuses the write with
+  `host_not_connected`, carrying `host`, and the request never reaches the
+  log; a retry of a write already in the log is acknowledged as a
+  duplicate instead. A client exits with code 2, printing `refused: host
+  <label> is not connected`. The phone page addresses no host: a phone
+  request with `host` is refused with `bad_message`.
+- **Counted answers.** A reader, the client waiting on its request or a
+  `watch`, counts a `request.done` for an addressed request only when its
+  `actor.device` is the request's `host`, and for any other only from the
+  herd's publisher (above). A `watch` tells which from the request, as it
+  followed it or, for one from before the watch began, read from the log.
+  An answer whose request it can't read (compacted, never written, or the
+  read failed) wakes nothing, and the `watch` goes on.
+- **A client** writes the request, retrying a write that may not have
+  landed under the same ID, then follows the log after the request's `seq`
+  until its `request.done` comes, and exits with its `code`. With no
+  answer in 10 minutes it stops waiting and fails, saying so; the request
+  still runs once, and a `watch` wakes on its answer.
+- **Sent for a member elsewhere.** `tell`, `retire`, `release` and
+  `restart` on a member whose record names another host, and `add --host
+  <label>` for another machine, are sent as requests addressed to that
+  host. The serving machine sends through its own device, and fails when
+  `serve` isn't running; a joined machine sends through its pairing. Feed
+  sends `note` and `reap` only from the serving machine; a feed from a
+  request, or on a machine hosting its herds on a remote authority, leaves
+  members on other hosts, printing `left <member>: it runs on <host>, which
+  this feed doesn't reach`.
+- **Waiting for a host.** Feed and a lead's broker don't send a step for a
+  member whose host the herd's fold holds disconnected: feed prints
+  `waiting: <step> for <member>, <host> disconnected since <T>` in its place
+  and tries it again on its next run, and the broker exits 6 with that
+  line and `; try it again on a later pass`, running nothing. A command a
+  person runs is sent and refused at once, as above. The member keeps its
+  slot and its last pane state meanwhile ([Host states](#host-states)).
+
 ### Cursors
 
 A **cursor** is the `seq` of the last event a client has applied, and 0 for
@@ -228,6 +519,9 @@ client's cursor then belongs to some other history, for example after a
 server's state was reset, and the client must start again from a snapshot.
 A cursor below the log's compaction is refused with `cursor_compacted`
 (below), and the client likewise starts again from a snapshot.
+loopherd's own follower does this itself (D326): it takes the snapshot,
+hands it to its caller in place of the dropped events, and follows on
+after the snapshot's cursor.
 
 ### Snapshots
 
@@ -258,11 +552,19 @@ this page fixes only what compaction must keep:
   this history, but the events it lacks are gone, so the client starts
   again from a snapshot. A cursor equal to the compacted `seq` or above it
   reads as before.
+- **An open follow it overtakes is closed.** A `follow` whose next unsent
+  event has been compacted is refused the same way, mid-stream: a
+  `cursor_compacted` frame carrying the last `seq` it sent as `cursor` and
+  the compacted `seq` as `compacted`, then close `4410`. A follow that has
+  sent everything through the compacted `seq` or past it is unaffected. An
+  authority never holds compaction back for an open follow, so a stalled
+  client can't keep a herd's log whole.
 
 Compaction is per herd: compacting one herd's log leaves every other
 herd's untouched. Compacting through a `seq` at or below an earlier
-compaction changes nothing. Compaction has no message on the socket; it is
-the authority's own act. `HerdLog::compact` past the last `seq` is refused
+compaction changes nothing. Compaction has no message of its own on the
+socket, only the refusal of a follow it overtakes; it is the authority's
+own act. `HerdLog::compact` past the last `seq` is refused
 with `LogError::CursorAhead`, which no client ever sees.
 
 ### Write IDs
@@ -291,7 +593,8 @@ number as the first try did.
 authority, for events no client wrote, such as the state a served herd
 adopts from its files (`authority:adopt-1`, `authority:adopt-2`, …). A
 client write whose ID starts with `authority:` is refused with
-`bad_write_id`, so a client's ID never meets one of the authority's. The
+`bad_write_id`, so a client's ID never meets one of the authority's.
+`serve`'s host states use `authority:host-<n>` ([Host states](#host-states)). The
 server's socket write path refuses it before the write reaches the log;
 `HerdLog::append` takes any valid ID, because the authority's own events go
 through it too.
@@ -311,12 +614,19 @@ A client that reads sends one of these, once per socket:
 - To `snapshot`, the server sends
   `{"type": "snapshot", "cursor": 42, "state": …}`, then follows from that
   cursor.
+- A `follow` may add `"host": true`: the device follows the herd as a
+  host of its members, and while the socket stays open, requests addressed
+  to the device's name are taken ([Requests](#requests)). An operator's
+  device can't answer a request, so its hosting follow counts for nothing.
 - To `follow`, the server sends every event after `cursor`, then
   `{"type": "caught_up", "cursor": <last seq sent>}`, then keeps following.
   `caught_up` is what lets a client read a finite backlog and stop.
 - Following means each new event is sent as
   `{"type": "event", "seq": …, "write_id": …, "body": …}` as it is appended,
-  in `seq` order, with none skipped.
+  in `seq` order, with none skipped. If compaction overtakes the follow
+  first, it ends with `cursor_compacted` instead ([Compaction](#compaction)),
+  so a client expects that refusal after `caught_up` as well as at the
+  start, and starts again from a snapshot.
 
 A client may write at any time, including as its first message or on a
 socket that never reads:
@@ -330,9 +640,66 @@ The server answers each write with
 error naming the `write_id`. The writer also receives its own event on the
 stream like everyone else; acks and events may interleave in either order.
 
+The cloud authority answers the exact text `{"type":"ping"}` with
+`{"type":"pong"}`, a keepalive that doesn't wake its herd object (D341).
+Any other spelling of a ping, spaces included, is `bad_message`. `serve`
+has no such message; it sends WebSocket pings itself.
+
 Opening a socket to a herd with no log succeeds; its first write creates
 the herd's log. A `snapshot` or `follow` of a herd with no log is refused
 with `unknown_herd`, and the socket closes.
+
+## The phone page
+
+A browser can't set `Authorization` on a WebSocket, so the phone page
+reads and writes over plain HTTPS requests that carry the bearer token,
+and never opens the log socket (D332).
+
+- **The page** (`/phone` and its script and style) holds no herd data and
+  needs no token. It is served with a `Content-Security-Policy` that loads
+  only its own files. Opened with `#code=<code>`, it asks for a device name
+  and sends `POST /v1/pair`; the fragment never reaches the server. It
+  keeps the token in the browser's local storage for the page, and drops
+  it on any `401`.
+- **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
+  one entry per herd with a log, built from its snapshot:
+
+  ```json
+  {
+    "name": "alpha",
+    "paused": {"since": "…", "reason": "lunch"},
+    "queue": {"templates": ["card"], "max": 3},
+    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"}],
+    "mailbox": [{"member": "lh-1", "at": "…", "kind": "question", "text": "merge or rebase?"}]
+  }
+  ```
+
+  `members` are the unretired ones; `state` is the fold's `panes` entry
+  and `host` the record's (`null`: the authority's own machine);
+  `question` is the text of a member's last question, until a later report,
+  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `note`, `handoff`, `gate`, `land`) of every member, newest first. The
+  herd file, prompts, marks, gate runs, handoffs and pane contents are
+  left out. With `?since=<version>` equal to the current version, the
+  server holds the reply until a herd's log moves or 25 seconds pass.
+- **`POST /v1/phone/herds/<herd>/requests`** takes
+  `{"write_id": …, "request": {"verb": …, …}}` and appends the request
+  with `"kind": "request"`, checked against the role and stamped with the
+  `actor` as a socket write is. Only `tell`, `feed`, `pause` and `resume`
+  are taken (`bad_message`, 400, otherwise), and only to a herd with a log
+  (`unknown_herd`, 404). It answers `{"seq": …, "duplicate": …}`; write
+  IDs work as on the socket.
+- **`GET /v1/phone/herds/<herd>/requests/<seq>`** answers
+  `{"done": {"code": …, "message": …}}` once the authority's
+  `request.done` for that `seq` is in the log, holding the reply up to 25
+  seconds for it, else `{"done": null}`.
+- **Every `/v1/phone/` endpoint above** needs a paired device's bearer
+  token, checked before a body is read and again before a held reply is
+  sent; without one it is `unauthorized` (401) and nothing is read or
+  written. Errors are the JSON objects below, with HTTP statuses:
+  `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
+  `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
+  for a `seq` past the log's last) 409.
 
 ## Errors
 
@@ -345,7 +712,24 @@ and the log's last `seq` as `head`:
 A `cursor_compacted` error carries the refused `cursor` and the `seq` the
 log was compacted through as `compacted`:
 `{"type": "error", "code": "cursor_compacted", "message": "…", "cursor": 2, "compacted": 40}`.
+A `rate_limited` error carries how long to wait before sending the write
+again, as `retry_after_ms`:
+`{"type": "error", "code": "rate_limited", "message": "…", "write_id": "laptop-7f3c9a1e-0005", "retry_after_ms": 250}`.
 Clients act on `code` and these fields, never on `message`.
+
+**Caps.** Any authority may refuse a write over a cap it keeps, such as a
+hosted authority's limits on herds, devices, history, sockets, write rate
+or event size. `quota_exceeded` refuses it until the cap changes, so the
+client doesn't send it again; its `message` names the cap for the human.
+`rate_limited` refuses it for now: the client sends it again under the same
+write ID once `retry_after_ms` has passed, never sooner. A client that won't
+wait that long gives up on the write instead; `loopherd` gives up when
+`retry_after_ms` is over 30 s. Either may come as the HTTP
+answer to the upgrade of the socket a write was opened for, or as a frame
+naming the write's `write_id`, after which the socket stays open.
+The cloud authority refuses an event body over 1 MiB of JSON with
+`quota_exceeded`, until its 64 KB beta cap (D279, D341).
+`loopherd authority serve` keeps no caps and never sends either.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
@@ -353,22 +737,26 @@ Clients act on `code` and these fields, never on `message`.
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
-| `bad_herd_name` | 400 | | The path's herd isn't a herd name |
+| `device_name_taken` | 409 | | Pairing with the name of another person's revoked device |
+| `bad_herd_name` | 400 | frame, socket stays open | The path's herd isn't a herd name; on the socket or a phone request, a new herd differing only in case from a held one (carries `held`) |
 | `not_found` | 404 | | No such path |
-| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` |
+| `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
-| `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction; carries `cursor` and `compacted` |
-| `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice |
+| `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction, at the start or once compaction passes an open follow's next unsent event; carries `cursor` and `compacted` |
+| `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
+| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
+| `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
+| `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
-A failed certificate pin is the client's own refusal: it drops the
-connection before sending its token.
+A failed certificate check, against the pin or the roots, is the client's
+own refusal: it drops the connection before sending its token.
 
 ## Conformance
 
@@ -389,6 +777,26 @@ writers.
 The compaction checks call `HerdLog::compact`, which the socket doesn't
 carry. A placement reached through the client runs them by compacting the
 served log directly, in the test that serves it.
+
+An authority whose certificate chains to a trusted root, and whose herds
+fold as the suite's fold does, runs every other check through the client
+(D330):
+
+```bash
+LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
+  cargo test --test cloud_conformance
+```
+
+The test is skipped unless both are set, and fails if only one is. The
+suite's fold collects every body in order. Each check gives its herd names a random suffix, so
+checks and runs share one authority without meeting. `serve`'s tests run
+the same checks the same way against one in-process `serve`.
+
+The suite doesn't check an open follow overtaken by compaction: whether a
+follow still owes the compacted events depends on when the authority sends
+them, which a check through `HerdLog` can't hold back. `serve`'s own tests
+check it with a log that appends and compacts in one step its follow can't
+read between (D295).
 
 A placement runs the suite with
 `herd_log_conformance!(|fold| <a fresh, empty log of that placement, folding with fold>)`.

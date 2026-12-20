@@ -22,8 +22,8 @@ pub fn setup(paths: &Paths, herd: &str) -> Result<Vec<String>> {
     match herd::merge_guard(paths, herd)? {
         Some(MergeGuard::Credentials) => {}
         Some(MergeGuard::Hook) => bail!(
-            "herd {herd}'s lead has merge_guard = \"hook\"; run loopherd herd set {herd} \
-             lead.merge_guard '\"credentials\"' first"
+            "herd {herd}'s lead has merge_guard = \"hook\"; run {} first",
+            herd::set_credentials_guard(paths, herd)
         ),
         None => {
             herd::lead_switches(paths, herd)?;

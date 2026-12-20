@@ -48,7 +48,12 @@ pub struct Labels {
     pub ready_for_agent: String,
     pub needs_info: String,
     pub ready_for_human: String,
+    /// Each role whose cell isn't one label, with the cell, in the doc's
+    /// order. Its label reads [`UNMAPPED`].
+    pub unmapped: Vec<(&'static str, String)>,
 }
+
+pub const UNMAPPED: &str = "(fill in)";
 
 impl Labels {
     fn roles(&self) -> [(&'static str, &str); 3] {
@@ -66,6 +71,7 @@ impl Default for Labels {
             ready_for_agent: "ready-for-agent".into(),
             needs_info: "needs-info".into(),
             ready_for_human: "ready-for-human".into(),
+            unmapped: vec![],
         }
     }
 }
@@ -99,6 +105,16 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
     };
     // The built-in snippets put the labels in shell commands.
     if kind != Kind::Other {
+        if let Some((role, cell)) = labels.unmapped.first() {
+            let tracker = match kind {
+                Kind::GitHub => "GitHub",
+                _ => "local",
+            };
+            bail!(
+                "{LABELS_DOC} maps {role} to {cell:?}, which isn't one label, and a {tracker} \
+                 tracker's commands need its label; name one label there"
+            );
+        }
         for (role, label) in labels.roles() {
             if !is_label(label) {
                 bail!(
@@ -112,6 +128,22 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
         kind,
         labels,
         writes,
+    })
+}
+
+/// How to make a task ready in the tracker the repo's tracker doc names.
+pub fn making_ready(repo: &Path) -> Result<String> {
+    let label = read_labels(repo)?.ready_for_agent;
+    let kind = read(&repo.join(TRACKER_DOC))?.map_or(Kind::Other, |doc| kind_named(&doc));
+    Ok(match kind {
+        Kind::GitHub => format!("add the `{label}` label to an open GitHub issue"),
+        Kind::Local => format!(
+            "write an issue file under .scratch/<feature>/issues/ whose `Status:` line says \
+             `{label}`"
+        ),
+        Kind::Other => format!(
+            "make a task ready as {TRACKER_DOC} says, so the herd's `[queue] source` prints it"
+        ),
     })
 }
 
@@ -184,23 +216,30 @@ fn read_labels(repo: &Path) -> Result<Labels> {
         let [role, label, ..] = cells[..] else {
             continue;
         };
-        let role = role.to_ascii_lowercase();
-        let slot = match role.as_str() {
-            "ready-for-agent" => &mut labels.ready_for_agent,
-            "needs-info" => &mut labels.needs_info,
-            "ready-for-human" => &mut labels.ready_for_human,
+        let (role, slot) = match role.to_ascii_lowercase().as_str() {
+            "ready-for-agent" => ("ready-for-agent", &mut labels.ready_for_agent),
+            "needs-info" => ("needs-info", &mut labels.needs_info),
+            "ready-for-human" => ("ready-for-human", &mut labels.ready_for_human),
             _ => continue,
         };
         if label.eq_ignore_ascii_case("blocked") {
             bail!("{LABELS_DOC} maps {role} to blocked, which is loopherd's own label");
         }
-        if !mapped.insert(role.clone()) {
+        if !mapped.insert(role) {
             bail!("{LABELS_DOC} maps {role} twice, to {slot} and {label}");
         }
-        *slot = label.to_string();
+        match is_one_label(label) {
+            true => *slot = label.to_string(),
+            false => {
+                *slot = UNMAPPED.to_string();
+                labels.unmapped.push((role, label.to_string()));
+            }
+        }
     }
     refuse_queue_vocabulary(&labels.ready_for_agent)?;
-    let roles = labels.roles();
+    let roles: Vec<_> = (labels.roles().into_iter())
+        .filter(|(_, label)| *label != UNMAPPED)
+        .collect();
     for (i, (role, label)) in roles.iter().enumerate() {
         if let Some((other, _)) = roles[i + 1..]
             .iter()
@@ -210,6 +249,12 @@ fn read_labels(repo: &Path) -> Result<Labels> {
         }
     }
     Ok(labels)
+}
+
+/// A cell holding one label: no whitespace, and no backtick once the outer
+/// ones are trimmed. A tracker marking a role by list or comment writes prose.
+fn is_one_label(cell: &str) -> bool {
+    !cell.is_empty() && !cell.contains(|c: char| c.is_whitespace() || c == '`')
 }
 
 /// The labels the built-in sources read as a branch type, as in their type maps.

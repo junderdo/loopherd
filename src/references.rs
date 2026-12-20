@@ -12,7 +12,13 @@ pub struct Reference {
     raw: &'static str,
 }
 
-pub const ALL: [Reference; 16] = [
+pub const ALL: [Reference; 17] = [
+    Reference {
+        topic: "getting-started",
+        summary: "new here: install, `loopherd start` and its steps, the four terms",
+        source: "docs/getting-started.md",
+        raw: include_str!("../docs/getting-started.md"),
+    },
     Reference {
         topic: "tour",
         summary: "every command and its flags",
@@ -313,7 +319,7 @@ mod tests {
     fn no_reference_names_a_card_or_this_repos_tracker() {
         for reference in &ALL {
             let text = reference.text();
-            for word in ["loopherd-cards", "Trello", "trello", "LH-"] {
+            for word in ["loopherd-cards", "loopherd-core", "Trello", "trello", "LH-"] {
                 assert!(!text.contains(word), "{} names {word:?}", reference.topic);
             }
         }

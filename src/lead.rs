@@ -67,7 +67,8 @@ pub fn lead(
         // A retry would reuse the worktree as it is, not as origin then has it.
         Err(e) if fresh => {
             return Err(match remove_worktree(&spawn_req.repo, &worktree) {
-                Ok(()) => e.context("sandbox"),
+                Ok(None) => e.context("sandbox"),
+                Ok(Some(moved_aside)) => e.context(format!("sandbox ({moved_aside})")),
                 Err(left) => e.context(format!(
                     "sandbox (its new worktree {} is left: {left:#})",
                     worktree.display()
@@ -174,10 +175,11 @@ fn discard_unstarted(
         })
         .collect();
     let worktree = worktree_path(&req.repo, &req.name);
-    if new.worktree
-        && let Err(e) = remove_worktree(&req.repo, &worktree)
-    {
-        left.push(format!("its new worktree {}: {e:#}", worktree.display()));
+    if new.worktree {
+        match remove_worktree(&req.repo, &worktree) {
+            Ok(moved_aside) => left.extend(moved_aside),
+            Err(e) => left.push(format!("its new worktree {}: {e:#}", worktree.display())),
+        }
     }
     match left.is_empty() {
         true => err,
@@ -230,14 +232,33 @@ pub fn dry_run(
 
 fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<SpawnRequest> {
     let config = lead_config(paths, &req.herd)?;
-    let name = lead_name(&req.herd)?;
-    let entries = ledger.entries().context("ledger")?;
-    let existing = entries
-        .values()
-        .find(|e| !e.retired && e.may_be_lead() && e.herd.as_deref() == Some(&req.herd));
-    if let Some(existing) = existing {
+    let here = ledger.host();
+    let joined = ledger.joined().then(|| here.unwrap_or_default());
+    let name = match joined {
+        Some(host) => joined_lead_name(&req.herd, host)?,
+        None => lead_name(&req.herd)?,
+    };
+    if let Some(host) = joined
+        && crate::herd::sets_credentials_guard(paths, &req.herd)?
+    {
+        let herd_host = crate::joined::herd_host(paths.config_dir());
         bail!(
-            "{} already has a lead, {}; retire it first",
+            "a lead on {host} can't merge for a credentials-guarded herd (D114); \
+             its token stays on {}",
+            herd_host.as_deref().unwrap_or("the herd's host")
+        );
+    }
+    let entries = ledger.entries().context("ledger")?;
+    let existing = entries.values().find(|e| {
+        !e.retired
+            && e.may_be_lead()
+            && e.herd.as_deref() == Some(&req.herd)
+            && e.hosted_elsewhere(here).is_none()
+    });
+    if let Some(existing) = existing {
+        let on = joined.map(|host| format!(" on {host}")).unwrap_or_default();
+        bail!(
+            "{} already has a lead{on}, {}; retire it first",
             req.herd,
             existing.name
         );
@@ -254,17 +275,24 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
         ready_timeout: req.ready_timeout,
         shell_timeout: SHELL_TIMEOUT,
         claude_args: [config.args, req.claude_args.clone()].concat(),
+        shepherd: None,
         member_of: Some(MemberOf {
             herd: req.herd.clone(),
             template: None,
             params: vec![],
-            values: vec![
+            values: [
                 ("switches".into(), config.switches.lines()),
                 ("review_rounds".into(), config.review_rounds.to_string()),
-            ],
+                ("shepherd".into(), config.shepherd),
+            ]
+            .into_iter()
+            .chain(config.gh_account)
+            .collect(),
             role: Some(Role::Lead),
             attended: None,
             no_slot: false,
+            fold: false,
+            started_by: crate::requester::Requester::host(paths.config_dir()).started_by(),
         }),
     })
 }
@@ -290,9 +318,12 @@ pub fn rendered(paths: &Paths, herd: &str, name: &str, worktree: &Path) -> Resul
         ("worktree", worktree.as_str()),
         ("switches", switches.as_str()),
         ("review_rounds", review_rounds.as_str()),
+        ("shepherd", config.shepherd.as_str()),
     ];
+    let gh_account = config.gh_account.as_ref();
+    let gh_account = gh_account.map(|(key, account)| (key.as_str(), account.as_str()));
     let text = Template::parse(&prompt.text)?
-        .render(&values.into_iter().collect())
+        .render(&values.into_iter().chain(gh_account).collect())
         .with_context(|| prompt.source.clone())?;
     Ok(LeadPrompt {
         text: text.trim_end().to_string(),
@@ -328,6 +359,23 @@ pub fn lead_name(herd: &str) -> Result<String> {
     Ok(format!("lead-{herd}"))
 }
 
+/// The lead a machine joined to its herd's authority starts, named for
+/// `host`, as the herd's host's lead holds `lead-<herd>`.
+fn joined_lead_name(herd: &str, host: &str) -> Result<String> {
+    let name = format!("lead-{herd}-{host}");
+    let valid = name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid {
+        bail!(
+            "this host, {host}, can't name {herd}'s lead here: {name} must match \
+             [a-z][a-z0-9_-]{{0,31}}; set a shorter `host` of a-z, 0-9, _ and - in config.toml"
+        );
+    }
+    Ok(name)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use crate::report::FileMailboxes;
@@ -339,7 +387,7 @@ mod tests {
     use super::*;
     use crate::herd::Paths;
     use crate::herdr::fake::{FakeHerdr, Startup};
-    use crate::ledger::{AgentRecord, MemLedger, Role};
+    use crate::ledger::{AgentRecord, FileLedger, MemLedger, Role};
     use crate::sandbox::{Sockets, Unavailable};
     use crate::worktree::{ensure_detached_worktree, testing};
 
@@ -773,7 +821,7 @@ mod tests {
             herdr.prompts()[0].1,
             format!(
                 "lead-h leads h in {}:\nmerge on\ninstall off\nrebase off\n\
-                 new_cards off\ndesign_escalation off\nblocked_dialogs off\nfollow_ups_ready off\n\n\
+                 new_tasks off\ndesign_escalation off\nblocked_dialogs off\nfollow_ups_ready off\n\n\
                  Your review-round limit: 3.",
                 wt.display()
             )
@@ -784,6 +832,33 @@ mod tests {
         assert_eq!(rec.template, None);
         assert_eq!(rec.worktree.as_deref(), Some(wt.as_path()));
         assert_eq!(rec.claude_args[..4], ["--model", "opus", "--effort", "max"]);
+    }
+
+    #[test]
+    fn a_leads_prompt_pings_its_herds_shepherd_at_start_and_after_a_restart() {
+        let setup = Setup::with_lead("prompt = \"ping {shepherd}\"");
+        let file = setup.root.join("config/herds/h.toml");
+        let herd = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("shepherd = \"caelum\"\n{herd}")).unwrap();
+        let herdr = herdr();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert!(herdr.prompts()[0].1.starts_with("ping shepherd-caelum\n"));
+        let again = rendered(&setup.paths(), "h", "lead-h", &setup.worktree()).unwrap();
+        assert!(
+            again.text.starts_with("ping shepherd-caelum\n"),
+            "{}",
+            again.text
+        );
     }
 
     fn trusted(paths: &Paths, dir: &Path) -> bool {
@@ -957,16 +1032,23 @@ mod tests {
         })
     }
 
-    /// A rule names a path and everything under it; `*` stands for one name.
+    /// A rule names a path and everything under it; `*` stands for any run
+    /// of characters within one name.
     fn covers(spec: &str, path: &Path) -> bool {
         let spec = Path::new(spec.trim_end_matches("/**"));
         let path: Vec<_> = path.components().collect();
         let spec: Vec<_> = spec.components().collect();
+        let matches = |s: &str, p: &str| match s.split_once('*') {
+            Some((head, tail)) => {
+                p.len() >= head.len() + tail.len() && p.starts_with(head) && p.ends_with(tail)
+            }
+            None => s == p,
+        };
         spec.len() <= path.len()
-            && spec
-                .iter()
-                .zip(&path)
-                .all(|(s, p)| s.as_os_str() == "*" || s == p)
+            && spec.iter().zip(&path).all(|(s, p)| {
+                let (s, p) = (s.as_os_str().to_str(), p.as_os_str().to_str());
+                s.zip(p).is_some_and(|(s, p)| matches(s, p))
+            })
     }
 
     #[test]
@@ -1150,11 +1232,13 @@ mod tests {
 
         let (path, mut settings) = started_settings(&herdr);
         let root = setup.root.display();
-        let by_platform = serde_json::Value::from(
-            settings["permissions"]["deny"]
-                .as_array_mut()
-                .unwrap()
-                .split_off(22),
+        let deny = settings["permissions"]["deny"].as_array_mut().unwrap();
+        let by_platform = serde_json::Value::from(deny.split_off(25));
+        assert_eq!(
+            deny.pop(),
+            Some(serde_json::json!(format!(
+                "Read(/{root}/config/authority/**)"
+            )))
         );
         if cfg!(target_os = "linux") {
             assert_eq!(
@@ -1205,7 +1289,10 @@ mod tests {
                             format!("{root}/proj/worktrees/lead-h/.git/hooks"),
                             format!("{root}/proj/worktrees/lead-h/.git/config"),
                         ],
-                        "denyRead": [format!("{root}/state/locks")],
+                        "denyRead": [
+                            format!("{root}/state/locks"),
+                            format!("{root}/config/authority"),
+                        ],
                     },
                     "excludedCommands": ["loopherd watch", "loopherd watch *"],
                 },
@@ -1233,6 +1320,8 @@ mod tests {
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),
                         format!("Edit(/{root}/state/shepherd.json.lock)"),
+                        format!("Edit(/{root}/state/shepherd-*.json)"),
+                        format!("Edit(/{root}/state/shepherd-*.json.lock)"),
                         format!("Edit(/{root}/state/ledger.json)"),
                         format!("Edit(/{root}/state/ledger.lock)"),
                     ],
@@ -1390,6 +1479,108 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_cant_rewrite_a_named_shepherds_record_or_hold_its_lock() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let state = paths.state_dir();
+        for file in ["shepherd-caelum.json", "shepherd-caelum.json.lock"] {
+            let path = state.join(file);
+            assert!(denied_to_file_tools(deny, &path), "{file} {deny}");
+            let bash_may = listed(&settings, "allowWrite")
+                .iter()
+                .any(|d| path.starts_with(d));
+            assert!(!bash_may, "{file}");
+        }
+        assert!(!denied_to_file_tools(
+            deny,
+            &state.join("shepherd-caelum.json.bak")
+        ));
+    }
+
+    #[test]
+    fn a_lead_cant_write_the_handoff_of_a_shepherd_named_after_it_started() {
+        let setup = Setup::with_lead(PROMPT);
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let dir = paths.state_dir().join("handoffs/shepherd-late");
+        assert!(!dir.exists());
+        assert!(
+            denied_to_file_tools(deny, &dir.join("handoff.md")),
+            "{deny}"
+        );
+        assert!(denied_to_file_tools(deny, &dir.join("prev.md")), "{deny}");
+        let glob = paths.state_dir().join("handoffs/shepherd-*");
+        let rule = serde_json::Value::from(format!("Edit(/{}/**)", glob.display()));
+        let named = deny.as_array().unwrap().contains(&rule);
+        assert_eq!(named, !cfg!(target_os = "linux"), "{rule} {deny}");
+    }
+
+    #[test]
+    fn a_lead_cant_write_the_handoff_of_a_shepherd_a_herd_names() {
+        let setup = Setup::with_lead(PROMPT);
+        let herds = setup.root.join("config/herds");
+        let text = fs::read_to_string(herds.join("h.toml")).unwrap();
+        fs::write(
+            herds.join("g.toml"),
+            format!("shepherd = \"caelum\"\n{text}"),
+        )
+        .unwrap();
+        let herdr = herdr();
+        let paths = setup.paths();
+
+        lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        let deny = &settings["permissions"]["deny"];
+        let dir = paths.state_dir().join("handoffs/shepherd-caelum");
+        assert!(dir.is_dir(), "made now, so a deny names it without a glob");
+        let handoff = dir.join("handoff.md");
+        assert!(denied_to_file_tools(deny, &handoff), "{deny}");
+        let flat = paths.state_dir().join("handoffs/shepherd-caelum.md");
+        assert!(denied_to_file_tools(deny, &flat), "{deny}");
+        assert_eq!(
+            denied_to_sandbox(deny, &handoff),
+            !cfg!(target_os = "linux"),
+            "{deny}"
+        );
+    }
+
+    #[test]
     fn a_lead_cant_write_any_mailbox_or_watch_file() {
         assert_denied("reports", true);
     }
@@ -1450,6 +1641,8 @@ mod tests {
             "reports/lh-1.jsonl",
             "reports/lh-1/mailbox.jsonl",
             "reports/watch.lock",
+            "reports/watch-shepherd-caelum.lock",
+            "reports/watch-shepherd-caelum.fired",
             "reports/.cursor",
             "handoffs/shepherd/handoff.md",
             "handoffs/shepherd.md",
@@ -2757,14 +2950,24 @@ mod tests {
             .unwrap()[..]
         );
         let locks = setup.paths().locks_dir().display().to_string();
-        assert_eq!(deny_read.last(), Some(&serde_json::json!(locks)));
+        let authority = setup.paths().config_dir().join("authority");
+        assert_eq!(
+            deny_read[deny_read.len() - 2..],
+            serde_json::json!([locks, authority.display().to_string()])
+                .as_array()
+                .unwrap()[..]
+        );
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         let reads: Vec<&serde_json::Value> = deny
             .iter()
             .filter(|rule| rule.as_str().is_some_and(|r| r.starts_with("Read(")))
             .collect();
         assert_eq!(
-            reads[..12],
+            reads[0],
+            &serde_json::json!(format!("Read(/{}/**)", authority.display()))
+        );
+        assert_eq!(
+            reads[1..13],
             serde_json::json!([
                 "Read(//home/me/.ssh/**)",
                 "Read(//home/me/.netrc)",
@@ -2845,13 +3048,21 @@ mod tests {
             let (_, settings) = started_settings(&herdr);
             assert_eq!(settings.get("env"), None, "{lead_table}");
             let locks = setup.paths().locks_dir().display().to_string();
+            let authority = setup.paths().config_dir().join("authority");
             assert_eq!(
                 settings["sandbox"]["filesystem"]["denyRead"],
-                serde_json::json!([locks]),
+                serde_json::json!([locks, authority.display().to_string()]),
                 "{lead_table}"
             );
-            let deny = settings["permissions"]["deny"].to_string();
-            assert!(!deny.contains("Read("), "{lead_table}: {deny}");
+            let reads: Vec<String> = settings["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|rule| rule.as_str().filter(|r| r.starts_with("Read(")))
+                .map(str::to_string)
+                .collect();
+            let authority = format!("Read(/{}/**)", authority.display());
+            assert_eq!(reads, [authority], "{lead_table}");
         }
     }
 
@@ -4192,7 +4403,7 @@ mod tests {
                 "name lead-h\nbranch none\nworktree {wt}\nworkspace loopherd\n\
                  args --model opus\nrole lead\nprompt\n\
                  lead-h leads h in {wt}:\nmerge on\ninstall off\nrebase off\n\
-                 new_cards off\ndesign_escalation off\nblocked_dialogs off\nfollow_ups_ready off\n\n\
+                 new_tasks off\ndesign_escalation off\nblocked_dialogs off\nfollow_ups_ready off\n\n\
                  Your review-round limit: 3.",
                 wt = wt.display()
             )
@@ -4402,11 +4613,14 @@ mod tests {
                     start: crate::process::ProcFs.start(pid).unwrap(),
                 },
                 lead: None,
+                requester: None,
             },
             live: |session| session.into(),
             spawn_waiter: |_, _| Ok(()),
             prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
             lfs: &crate::lfs_lock::GitLfs,
+            elsewhere: None,
+            reserve: None,
         };
         let op = Op::Retire {
             name: "lead-h".into(),
@@ -4586,6 +4800,159 @@ mod tests {
             format!("{err:#}"),
             "a already has a lead, lead-a; retire it first"
         );
+    }
+
+    /// A lead of herd `h` on `host`.
+    fn lead_on(host: &str, name: &str, setup: &Setup) -> AgentRecord {
+        let mut ledger = MemLedger::default();
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        lead(
+            &herdr(),
+            &mut ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+        let mut record = ledger.0.remove("lead-h").unwrap();
+        record.name = name.into();
+        record.host = Some(host.into());
+        record
+    }
+
+    /// The ledger of a machine labelled `host`, joined to the authority whose
+    /// records of other hosts' members are `others`.
+    fn joined_ledger(setup: &Setup, host: &str, others: &[AgentRecord]) -> FileLedger {
+        let others = others.iter().map(|r| (r.name.clone(), r.clone())).collect();
+        let path = setup.root.join("joined-state/ledger.json");
+        FileLedger::beside(path, host.into(), others)
+    }
+
+    fn lead_in(setup: &Setup, ledger: &mut dyn Ledger) -> Result<String> {
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let (name, _, _) = lead(
+            &herdr(),
+            ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )?;
+        Ok(name)
+    }
+
+    #[test]
+    fn a_lead_on_a_joined_machine_is_named_for_its_host_beside_the_herd_hosts_lead() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let desktop_lead = lead_on("desktop", "lead-h", &setup);
+        let mut ledger = joined_ledger(&setup, "laptop", &[desktop_lead]);
+
+        let name = lead_in(&setup, &mut ledger).unwrap();
+
+        assert_eq!(name, "lead-h-laptop");
+        let record = &ledger.entries().unwrap()[&name];
+        assert!(record.is_lead());
+        assert_eq!(record.herd.as_deref(), Some("h"));
+        assert_eq!(record.host.as_deref(), Some("laptop"));
+    }
+
+    #[test]
+    fn a_second_lead_on_one_host_is_refused_naming_the_first() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+        lead_in(&setup, &mut ledger).unwrap();
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "h already has a lead on laptop, lead-h-laptop; retire it first"
+        );
+    }
+
+    fn paired_with(setup: &Setup, url: &str) {
+        let authority = setup.root.join("config/authority");
+        fs::create_dir_all(&authority).unwrap();
+        let client = format!(r#"{{"url": "{url}", "device": "laptop", "token": "t"}}"#);
+        fs::write(authority.join("client.json"), client).unwrap();
+    }
+
+    #[test]
+    fn a_joined_lead_refuses_a_credentials_guarded_herd_whose_token_stays_on_its_host() {
+        let setup = Setup::with_lead(&credentials(""));
+        paired_with(&setup, "https://desk.lan:7443");
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a lead on laptop can't merge for a credentials-guarded herd (D114); \
+             its token stays on desk.lan"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_joined_lead_refuses_a_credentials_guarded_herd_even_where_merge_is_on() {
+        let setup = Setup::with_lead(&credentials("merge = true"));
+        paired_with(&setup, "https://desk.lan:7443");
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("credentials-guarded herd"),
+            "{err:#}"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_joined_lead_refuses_a_credentials_guarded_herd_whose_host_defaults_merge_on() {
+        let setup = Setup::with_lead(&credentials(""));
+        paired_with(&setup, "https://desk.lan:7443");
+        fs::write(
+            setup.root.join("config/config.toml"),
+            "[lead_defaults]\nmerge = true\n",
+        )
+        .unwrap();
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("credentials-guarded herd"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn another_hosts_lead_leaves_the_herd_hosts_lead_free_to_start() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let laptop_lead = lead_on("laptop", "lead-h-laptop", &setup);
+        let mut ledger = MemLedger::default();
+        ledger.0.insert(laptop_lead.name.clone(), laptop_lead);
+
+        assert_eq!(lead_in(&setup, &mut ledger).unwrap(), "lead-h");
+    }
+
+    #[test]
+    fn a_joined_host_whose_label_cant_name_a_lead_is_refused() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = joined_ledger(&setup, "Laptop.lan", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "this host, Laptop.lan, can't name h's lead here: lead-h-Laptop.lan must match \
+             [a-z][a-z0-9_-]{0,31}; set a shorter `host` of a-z, 0-9, _ and - in config.toml"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
     }
 
     #[test]

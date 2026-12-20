@@ -43,6 +43,10 @@ pub const LEAD: &str = "\
 A lead is a member that feeds the queue, watches workers and verifies PRs.
 Say no to run the herd yourself, or for a herd of one or two workers.";
 
+pub const LEAD_DEFAULTS: &str = "\
+What a lead may do on its own wherever its herd file's [lead] doesn't say,
+saved in config.toml's [lead_defaults] for every herd's lead.";
+
 pub const CONTEXT_LIMIT: &str = "\
 How full a worker's context gets before it hands off to a fresh session.
 Lower it if workers lose track late in long tasks; Enter keeps the default.";

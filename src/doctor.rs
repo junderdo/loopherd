@@ -21,6 +21,7 @@ use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
+use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
 
@@ -132,6 +133,7 @@ pub fn checks(
                 procs,
                 here: here.as_deref(),
                 agents: listed.as_ref().and_then(|l| l.as_deref().ok()),
+                herdr,
             };
             checks.extend(herd_checks(&setup.paths, herd, &runs));
             checks.extend(upgrade_checks(&setup.paths, herd));
@@ -144,8 +146,12 @@ pub fn checks(
                 herd,
                 listed,
                 here.as_deref(),
-                retire_from.as_deref(),
+                RetireFrom {
+                    socket: retire_from.as_deref(),
+                    answered,
+                },
                 &BrokersOwn::of(install),
+                procs,
             ));
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
@@ -162,15 +168,22 @@ pub fn checks(
     Ok(checks)
 }
 
+/// The install and herdr checks alone, which `init` runs before it asks anything.
+pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
+    let mut checks = hook_checks(install);
+    checks.extend(skill_check(install));
+    checks.push(running_binary(install));
+    checks.extend(herdr_checks(herdr, install).0);
+    checks
+}
+
 /// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. Skipped on native Windows, where `update` can't run.
+/// doctor stays clean. Skipped on native Windows, where `update` can't run,
+/// and when config.toml can't be found, since it may opt out.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
-    let config = setup
-        .as_ref()
-        .ok()
-        .map(|s| crate::herd::config_file(&s.paths));
-    if install.native_windows || config.is_some_and(|c| !crate::config::release_check(&c)) {
+    let config = crate::herd::config_file(&setup.as_ref().ok()?.paths);
+    if install.native_windows || !crate::config::release_check(&config) {
         return None;
     }
     let latest = lookup().ok()?;
@@ -345,6 +358,72 @@ pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Ch
     ))
 }
 
+/// A lead whose live Claude runs without a flag its launch passed it, as a
+/// Claude Code relaunch of it as a bare `--resume` does. Only a lead whose
+/// claimed Claude runs here, or that herdr lists, is judged.
+fn lead_launch_check(
+    paths: &Paths,
+    procs: &dyn Procs,
+    lead: &AgentRecord,
+    listed: bool,
+) -> Option<Check> {
+    let name = &lead.name;
+    let check = format!("lead {name} launch");
+    let unchecked = format!("{name}'s command line isn't checked");
+    let Some(process) = crate::process::live(procs, lead.process) else {
+        let why = match lead.process {
+            None => "no Claude process is claimed for it".to_string(),
+            Some(p) => format!("its claimed Claude, pid {}, isn't seen from here", p.pid),
+        };
+        return listed.then(|| {
+            warning(
+                &check,
+                format!("{unchecked}: herdr lists it running, but {why}"),
+                format!(
+                    "quit its Claude, then run loopherd revive --name {name}, so its hook claims \
+                     the new one"
+                ),
+            )
+        });
+    };
+    let Some(args) = procs.cmdline(process.pid) else {
+        return Some(warning(
+            &check,
+            format!(
+                "{unchecked}: doctor can't read its Claude's, pid {}",
+                process.pid
+            ),
+            "run loopherd doctor as the user its Claude runs as".into(),
+        ));
+    };
+    let missing = crate::sandbox::missing_launch_flags(paths, name, &args);
+    let (last, rest) = missing.split_last()?;
+    let flags = match rest {
+        [] => last.clone(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    };
+    let lacks = |flag: &str| missing.iter().any(|m| m.split(' ').next() == Some(flag));
+    let mut lost = vec![];
+    if lacks("--settings") {
+        lost.push("its settings' denies don't hold");
+    }
+    match (lacks("--strict-mcp-config"), lacks("--mcp-config")) {
+        (true, _) => lost.push("it reaches every MCP server you configure"),
+        (false, true) => lost.push("its herd's MCP servers aren't loaded"),
+        (false, false) => {}
+    }
+    Some(failure(
+        &check,
+        format!(
+            "{name}'s Claude, pid {}, runs without {flags}, which its launch passed it, so \
+             {}",
+            process.pid,
+            lost.join(" and ")
+        ),
+        format!("quit its Claude, then run loopherd revive --name {name}"),
+    ))
+}
+
 /// A running worker without the sandbox its herd's `[worker]` turns on.
 fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
     let name = &worker.name;
@@ -367,11 +446,7 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
 
 /// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
 /// it as. `add` refuses such names now; a bare `spawn` still takes one.
-fn lead_named_worker_check(
-    paths: &Paths,
-    worker: &AgentRecord,
-    here: Option<&Path>,
-) -> Option<Check> {
+fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom) -> Option<Check> {
     let name = &worker.name;
     let why = match crate::sandbox::Lead::kept(paths, name) {
         Ok(None) => return None,
@@ -386,8 +461,9 @@ fn lead_named_worker_check(
     };
     // A bare `spawn` keeps no member file, so retire has none to remove.
     let has_files = crate::worker_sandbox::member_file(paths, name).is_file();
+    let elsewhere = elsewhere(from.socket, worker);
     let retire = match &worker.socket {
-        Some(there) if elsewhere(here, worker) => {
+        Some(there) if elsewhere => {
             let files_go = match has_files {
                 true => {
                     ", since only that herdr sees its tab close and lets retire remove its \
@@ -402,24 +478,27 @@ fn lead_named_worker_check(
             false => name.to_string(),
         },
     };
+    let first = match from.answered || elsewhere {
+        true => "quit its Claude, ",
+        false => START_HERDR,
+    };
     Some(warning(
         &format!("worker {name}"),
         why,
         format!(
-            "quit its Claude, run loopherd retire --close {retire} and start it again under \
-             another name"
+            "{first}run loopherd retire --close {retire} and start it again under another name"
         ),
     ))
 }
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
 /// that lead's settings. Only herd `only`'s lead's, when given. Each fix
-/// follows what `ledger` holds under the name, and whether `here` is its herdr's socket.
+/// follows what `ledger` holds under the name, and the herdr retire runs `from`.
 fn lead_named_member_files(
     paths: &Paths,
     ledger: &BTreeMap<String, AgentRecord>,
     only: Option<&str>,
-    here: Option<&Path>,
+    from: RetireFrom,
 ) -> Vec<Check> {
     let Ok(entries) = std::fs::read_dir(paths.config_dir().join("sandbox")) else {
         return vec![];
@@ -441,17 +520,20 @@ fn lead_named_member_files(
             let file = crate::worker_sandbox::member_file(paths, &name);
             let check = |why: String, fix: String| warning(&format!("sandbox {name}"), why, fix);
             // Retire removes the files only once its herdr sees the tab closed.
-            let retire = |record: &AgentRecord| match &record.socket {
-                Some(there) if elsewhere(here, record) => format!(
-                    "run loopherd retire --close {name} in herdr session {}, since only that \
-                     herdr sees its tab close and lets retire remove its member, settings and \
-                     MCP files",
+            let retire = |record: &AgentRecord, first: &str| match &record.socket {
+                Some(there) if elsewhere(from.socket, record) => format!(
+                    "{first}run loopherd retire --close {name} in herdr session {}, since only \
+                     that herdr sees its tab close and lets retire remove its member, settings \
+                     and MCP files",
                     there.display()
                 ),
-                _ => format!(
-                    "run loopherd retire --close {name}; its member, settings and MCP files go \
-                     once its tab is closed"
-                ),
+                _ => {
+                    let first = if from.answered { first } else { START_HERDR };
+                    format!(
+                        "{first}run loopherd retire --close {name}; its member, settings and MCP \
+                         files go once its tab is closed"
+                    )
+                }
             };
             match ledger.get(&name) {
                 Some(record) if record.is_lead() && record.retired => check(
@@ -459,7 +541,7 @@ fn lead_named_member_files(
                         "{} keeps a worker under retired lead {name}'s name",
                         file.display()
                     ),
-                    retire(record),
+                    retire(record, ""),
                 ),
                 Some(record) if record.is_lead() => check(
                     format!(
@@ -483,7 +565,7 @@ fn lead_named_member_files(
                         "{} is worker {name}'s kept record, under a lead's name",
                         file.display()
                     ),
-                    format!("quit its Claude if it still runs, then {}", retire(record)),
+                    retire(record, "quit its Claude if it still runs, then "),
                 ),
                 None => check(
                     format!(
@@ -580,13 +662,19 @@ fn hidden_by_sandbox(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
 }
 
-/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
-/// empty file, or one this process can't open.
+/// [`hidden_by_sandbox`], or `file` can't be opened, as under macOS
+/// Seatbelt, which denies even its metadata, so `exists()` says false.
+fn hidden_or_unopenable(file: &Path) -> bool {
+    hidden_by_sandbox(file)
+        || std::fs::File::open(file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Whether a sandbox hides Claude's credentials file: as
+/// [`hidden_or_unopenable`] or as an empty file.
 fn credentials_hidden(paths: &Paths) -> bool {
     let file = paths.claude_dir().join(".credentials.json");
-    hidden_by_sandbox(&file)
+    hidden_or_unopenable(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
@@ -636,7 +724,7 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let hidden = hidden_by_sandbox(&paths.claude_json);
+    let hidden = hidden_or_unopenable(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
@@ -646,12 +734,17 @@ fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
                 return Some(hidden_check(&name, &paths.claude_json));
             }
             let shown = repo.display();
+            let accept = format!("run `claude` in {shown} once and accept");
             Some(match trust.trusts(&repo) {
-                Ok(true) => ok(&name, shown.to_string()),
-                Ok(false) => warning(
+                Ok(Trusted::Yes) => ok(&name, shown.to_string()),
+                Ok(Trusted::No) => warning(&name, format!("Claude doesn't trust {shown}"), accept),
+                Ok(Trusted::Misspelled(spelling)) => warning(
                     &name,
-                    format!("Claude doesn't trust {shown}"),
-                    format!("run `claude` in {shown} once and accept"),
+                    format!(
+                        "Claude doesn't trust {shown}: it is trusted only as {spelling:?}, a \
+                         spelling Claude doesn't look up"
+                    ),
+                    accept,
                 ),
                 Err(e) => warning(
                     &name,
@@ -722,11 +815,11 @@ fn hidden_check(name: &str, file: &Path) -> Check {
 /// trust in it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let file = paths.claude_json.display();
     match trust.left_behind() {
         Ok(left) => left
             .into_iter()
-            .map(|dir| {
+            .map(|grant| {
+                let (dir, file) = (grant.dir, grant.config.display());
                 warning(
                     "trusted clone",
                     format!("{dir} is gone, but Claude's trust in it remains in {file}"),
@@ -734,7 +827,7 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
-        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+        Err(_) if hidden_or_unopenable(&paths.claude_json) => {
             vec![hidden_check("trusted clones", &paths.claude_json)]
         }
         Err(e) => vec![warning(
@@ -816,9 +909,26 @@ fn config_checks(paths: &Paths, install: &Install) -> Vec<Check> {
     let shepherd = file.shepherd.as_ref().and_then(|s| s.context_limit);
     let limits_unset =
         file.context_window.is_none() && file.default_context_limit.is_none() && shepherd.is_none();
-    checks.push(unset("lead defaults", file.lead_defaults.is_none()));
+    // Lead defaults mean nothing until a herd has a lead, so a fresh install doesn't warn.
+    if file.lead_defaults.is_some() || some_herd_has_a_lead(paths) {
+        checks.push(unset("lead defaults", file.lead_defaults.is_none()));
+    }
     checks.push(unset("context limits", limits_unset));
     checks
+}
+
+/// Whether any herd file, valid or not, has a `[lead]` table.
+fn some_herd_has_a_lead(paths: &Paths) -> bool {
+    paths.definitions.names().is_ok_and(|herds| {
+        herds.iter().any(|herd| {
+            paths
+                .definitions
+                .read(herd)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| table.contains_key("lead"))
+        })
+    })
 }
 
 /// With `[shepherd] self_restart` on, set or by default: a prompt can't cancel
@@ -879,7 +989,7 @@ fn windows_lead_checks(herd: &str, lead: Option<(Switches, SandboxMode)>) -> Vec
 
 /// D278 item 5's warning: on an authority several people share, a herd not guarded by
 /// credentials has members that push and merge as the host's GitHub account for everyone.
-fn shared_host_credentials(herd: &str, people: usize) -> Check {
+fn shared_host_credentials(paths: &Paths, herd: &str, people: usize) -> Check {
     warning(
         &format!("herd {herd} people"),
         format!(
@@ -887,10 +997,33 @@ fn shared_host_credentials(herd: &str, people: usize) -> Check {
              this host's credentials (D278), whoever asked"
         ),
         format!(
-            "loopherd herd set {herd} lead.merge_guard '\"credentials\"' with merge off, so no \
-             member holds credentials that merge"
+            "{} with merge off, so no member holds credentials that merge",
+            crate::herd::set_credentials_guard(paths, herd)
         ),
     )
+}
+
+/// D350's warning: on an authority several people share, a template prompt
+/// naming the herd's account pushes as it on every person's host.
+fn literal_account(paths: &Paths, herd: &str, people: usize) -> Option<Check> {
+    let (account, templates) = crate::herd::gh_account::templates_naming_account(paths, herd)?;
+    if templates.is_empty() {
+        return None;
+    }
+    let file = paths.definitions.location(herd).unwrap_or_default();
+    Some(warning(
+        &format!("herd {herd} prompt names {account}"),
+        format!(
+            "{people} people share this authority, and template {}'s prompt runs gh as {account} \
+             on whichever host runs it",
+            templates.join(", ")
+        ),
+        format!(
+            "write {{gh_account}} for {account} in those prompts ({}), or loopherd herd upgrade \
+             {herd} for a herd init wrote",
+            file.display()
+        ),
+    ))
 }
 
 fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
@@ -905,6 +1038,8 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         },
     };
     let mut checks = vec![];
+    // An unreadable config.toml fails in config_checks.
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
     let people = crate::keeper::Roster::read(paths.config_dir()).map(|roster| roster.people());
     if let Err(e) = &people {
         checks.push(warning(
@@ -946,14 +1081,15 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
             true => ok(&name, repo.display().to_string()),
         });
         match crate::herd::merge_guard(paths, &herd) {
-            Ok(Some(MergeGuard::Hook)) => checks.push(warning(
+            // Native Windows refuses credentials, so hook is its only guard.
+            Ok(Some(MergeGuard::Hook)) if !paths.native_windows => checks.push(warning(
                 &format!("herd {herd} merge_guard"),
                 "hook: its lead holds your GitHub credentials, so its merges and force-pushes \
                  are stopped only for an honest lead"
                     .into(),
                 format!(
-                    "loopherd herd set {herd} lead.merge_guard '\"credentials\"', then \
-                     loopherd merge-guard {herd}"
+                    "{}, then loopherd merge-guard {herd}",
+                    crate::herd::set_credentials_guard(paths, &herd)
                 ),
             )),
             Ok(Some(MergeGuard::Credentials)) if paths.native_windows => {
@@ -978,8 +1114,19 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         if let Ok(people @ 2..) = people
             && !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false)
         {
-            checks.push(shared_host_credentials(&herd, people));
+            checks.push(shared_host_credentials(paths, &herd, people));
         }
+        if let Ok(people @ 2..) = people {
+            checks.extend(literal_account(paths, &herd, people));
+        }
+        let faults = crate::herd::gh_account::faults(paths, &local, &herd);
+        checks.extend(faults.into_iter().map(|fault| {
+            warning(
+                &format!("herd {herd} {}", fault.check),
+                fault.what,
+                fault.fix,
+            )
+        }));
         let lead = crate::herd::lead_sandbox(paths, &herd);
         if paths.native_windows {
             checks.extend(windows_lead_checks(&herd, lead.ok()));
@@ -1192,6 +1339,7 @@ struct Runs<'a> {
     here: Option<&'a Path>,
     /// `None` when herdr didn't list them.
     agents: Option<&'a [Agent]>,
+    herdr: &'a dyn Herdr,
 }
 
 /// Whether a lead's Claude runs under the settings its file pins.
@@ -1222,11 +1370,21 @@ impl Runs<'_> {
         match self.agents {
             Some(agents) if !elsewhere(self.here, lead) => {
                 match crate::matching::live_agent(lead, agents) {
-                    Some(_) => LeadRun::Sandboxed,
-                    None => LeadRun::NotSandboxed,
+                    Some(agent) if self.may_run_unseen(lead, agent) => LeadRun::Sandboxed,
+                    _ => LeadRun::NotSandboxed,
                 }
             }
             _ => LeadRun::Unknown,
+        }
+    }
+
+    /// Whether `lead`'s Claude, not live here, may still run in `agent`'s pane.
+    fn may_run_unseen(&self, lead: &AgentRecord, agent: &Agent) -> bool {
+        match self.herdr.shell_pid(&agent.pane_id) {
+            // herdr lists a restored agent before its pane has a runtime to run it in.
+            Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => false,
+            Ok(Some(shell)) if lead.process.is_some() => self.procs.start(shell).is_none(),
+            _ => true,
         }
     }
 }
@@ -1737,8 +1895,9 @@ fn state_checks(
     only: Option<&str>,
     listed: Option<Result<Vec<Agent>, Check>>,
     here: Option<&Path>,
-    retire_from: Option<&Path>,
+    retire_from: RetireFrom,
     binary: &BrokersOwn,
+    procs: &dyn Procs,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
     let entries = match setup.authority.ledger().entries() {
@@ -1765,11 +1924,27 @@ fn state_checks(
     for member in members.iter().filter(|r| !r.retired) {
         checks.extend(window_check(mailboxes, &member.name));
     }
+    let host = setup.authority.ledger().host();
+    let members: Vec<_> = members
+        .into_iter()
+        .filter(|r| r.hosted_elsewhere(host).is_none())
+        .collect();
     checks.extend(
         members
             .iter()
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_sandbox_check(&setup.paths, lead)),
+    );
+    let agents = listed.as_ref().and_then(|l| l.as_ref().ok());
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && r.is_lead())
+            .filter_map(|lead| {
+                let listed = !elsewhere(here, lead)
+                    && agents.is_some_and(|a| crate::matching::live_agent(lead, a).is_some());
+                lead_launch_check(&setup.paths, procs, lead, listed)
+            }),
     );
     checks.extend(
         members
@@ -1892,10 +2067,10 @@ impl BrokersOwn {
     }
 
     /// Whether a broker running `recorded` follows this install: brokers
-    /// follow only the loopherd on PATH they were started from.
+    /// follow only the loopherd on PATH they were started from, and never on Windows.
     fn followed_by(&self, recorded: &crate::broker::Binary) -> bool {
         let path = recorded.path.to_string_lossy();
-        self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
+        cfg!(unix) && self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
     }
 }
 
@@ -1917,12 +2092,13 @@ impl std::fmt::Display for BrokersOwn {
 /// `own` when it follows that install, or to write a record it hasn't yet.
 fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::broker::Recorded {
     use crate::broker::Recorded;
+    let mut pause = Duration::from_millis(1);
     loop {
         let recorded = crate::broker::recorded(paths, lead);
         let waits = match &recorded {
             Recorded::Binary(r) => !own.runs(r) && own.followed_by(r),
             Recorded::Unwritten => own.on_path,
-            Recorded::NoBuild => false,
+            Recorded::Unreadable | Recorded::NoBuild => false,
         };
         let moved_by = own
             .moved_by
@@ -1930,7 +2106,8 @@ fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::
         if !waits || std::time::Instant::now() >= *moved_by {
             return recorded;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -1958,8 +2135,10 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
     let moving = || {
         !failed
-            && crate::broker::recorded_binary(paths, lead)
-                .is_some_and(|r| !own.runs(&r) && own.followed_by(&r))
+            && matches!(
+                crate::broker::recorded(paths, lead),
+                crate::broker::Recorded::Binary(r) if !own.runs(&r) && own.followed_by(&r)
+            )
     };
     if own.in_broker_of.as_deref() == Some(lead) && moving() {
         return Some(ok(
@@ -1988,7 +2167,10 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
             format!("a loopherd from before brokers recorded their build, not {own}")
         }
         Recorded::Unwritten => {
-            format!("a build it hasn't recorded yet, as it is starting or exiting, maybe not {own}")
+            format!("a build its empty lock record doesn't name, maybe not {own}")
+        }
+        Recorded::Unreadable => {
+            format!("a build its unreadable lock record doesn't name, maybe not {own}")
         }
     };
     if failed {
@@ -2078,6 +2260,16 @@ fn window_check(mailboxes: &dyn Mailboxes, name: &str) -> Option<Check> {
     Some(ok(&format!("context window {name}"), window.to_string()))
 }
 
+/// The herdr a fix naming `retire` has it run on: its socket, and whether it
+/// answered, since retire closes no tab on a herdr that is down.
+#[derive(Clone, Copy)]
+struct RetireFrom<'a> {
+    socket: Option<&'a Path>,
+    answered: bool,
+}
+
+const START_HERDR: &str = "start herdr, then ";
+
 /// Whether `record` is on another herdr than the one at `here`. With herdr's
 /// socket unknown, a recorded one can't be shown to be this herdr's.
 fn elsewhere(here: Option<&Path>, record: &crate::ledger::AgentRecord) -> bool {
@@ -2123,14 +2315,33 @@ fn pane_checks(
     let mut checks: Vec<Check> = local
         .iter()
         .filter(|r| crate::matching::live_agent(r, &agents).is_none())
-        .map(|r| Check {
-            name: format!("member {}", r.name),
-            status: Status::Warning,
-            detail: format!("no live agent matches it (pane {}) on {on}", r.pane_id),
-            fix: Some(format!(
-                "loopherd revive --name {0}, or loopherd retire {0}",
-                r.name
-            )),
+        .map(|r| {
+            let (detail, fix) = match crate::matching::mismatched_session(r, &agents) {
+                Some(agent) => {
+                    let theirs = agent.session_id.as_deref().unwrap_or_default();
+                    (
+                        format!(
+                            "ledger session {} differs from herdr's {theirs} in pane {}",
+                            r.session_id.as_deref().unwrap_or_default(),
+                            r.pane_id
+                        ),
+                        format!(
+                            "set {}'s session_id to {theirs} in the ledger by hand",
+                            r.name
+                        ),
+                    )
+                }
+                None => (
+                    format!("no live agent matches it (pane {}) on {on}", r.pane_id),
+                    format!("loopherd revive --name {0}, or loopherd retire {0}", r.name),
+                ),
+            };
+            Check {
+                name: format!("member {}", r.name),
+                status: Status::Warning,
+                detail,
+                fix: Some(fix),
+            }
         })
         .collect();
     let live = local.len() - checks.len();
@@ -2746,11 +2957,201 @@ pub fn json(checks: &[Check]) -> String {
     .to_string()
 }
 
+/// On a joined machine: fails while members of its own are live here and
+/// `loopherd host`, per `running`, isn't sending their writes to the
+/// authority; `None` when no member runs here.
+pub fn members_host_check(
+    ledger: &dyn crate::ledger::Ledger,
+    running: Result<bool>,
+) -> Option<Check> {
+    let entries = match ledger.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            return Some(failure(
+                "host",
+                format!("ledger: {e:#}"),
+                "loopherd host".into(),
+            ));
+        }
+    };
+    // Only a record stamped with this machine's label is queued for the authority.
+    let here = ledger.host();
+    let live = (entries.values())
+        .filter(|r| !r.retired && here.is_some() && r.host.as_deref() == here)
+        .count();
+    if live == 0 {
+        return None;
+    }
+    Some(match running {
+        Ok(true) => ok(
+            "host",
+            format!("loopherd host sends the writes of {live} members here"),
+        ),
+        Ok(false) => failure(
+            "host",
+            format!(
+                "{live} members run here, but no loopherd host sends their writes, \
+                 so the authority doesn't see their reports"
+            ),
+            "loopherd host".into(),
+        ),
+        Err(e) => failure("host", format!("{e:#}"), "loopherd host".into()),
+    })
+}
+
+/// On a joined machine: a warning for each unretired lead of its own whose
+/// herd no shepherd's watch here reads, per `watched`, since only this
+/// machine's shepherd acts on that lead's handoffs.
+pub fn joined_lead_watch_checks(
+    ledger: &dyn crate::ledger::Ledger,
+    watched: &dyn Fn(&str) -> Result<bool>,
+) -> Vec<Check> {
+    let here = ledger.host();
+    let leads = (ledger.entries().unwrap_or_default().into_values())
+        .filter(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(here).is_none());
+    let mut checks = vec![];
+    for lead in leads {
+        let Some(herd) = lead.herd.as_deref() else {
+            continue;
+        };
+        let name = format!("herd {herd} shepherd");
+        let fix = format!("start a shepherd here and run its loopherd watch over {herd}");
+        match watched(herd) {
+            Ok(true) => {}
+            Ok(false) => checks.push(warning(
+                &name,
+                format!(
+                    "{} leads {herd} here, but no shepherd's watch here reads {herd}, so no one \
+                     acts on its handoffs or a restart that never came",
+                    lead.name
+                ),
+                fix,
+            )),
+            Err(e) => checks.push(warning(&name, format!("{e:#}"), fix)),
+        }
+    }
+    checks
+}
+
+/// Whether a gh account may push to a GitHub repo.
+pub trait PushAccess {
+    /// What GitHub says of `token`'s push permission on `slug`, `owner/repo`.
+    fn can_push(&self, slug: &str, token: &str) -> Result<bool>;
+}
+
+/// On a joined machine, for each herd set up here (an entry in `[repos]` or
+/// `[gh_accounts]`, or a live member) whose prompts write `{gh_account}`:
+/// whether gh holds that account here, and whether it may push to the repo.
+pub fn joined_account_checks(
+    paths: &Paths,
+    ledger: &dyn crate::ledger::Ledger,
+    only: Option<&str>,
+    github: &dyn PushAccess,
+) -> Vec<Check> {
+    // An unreadable config.toml fails in config_checks.
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
+    if !local.joined() {
+        return vec![];
+    }
+    let here = ledger.host();
+    let live = (ledger.entries().unwrap_or_default().into_values())
+        .filter(|r| !r.retired && r.hosted_elsewhere(here).is_none())
+        .filter_map(|r| r.herd);
+    let set_up: std::collections::BTreeSet<String> = (local.repos.keys().cloned())
+        .chain(local.gh_accounts.keys().cloned())
+        .chain(live)
+        .filter(|herd| only.is_none_or(|o| o == herd))
+        .collect();
+    let host =
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    let mut checks = vec![];
+    for herd in set_up {
+        if !crate::herd::gh_account::used_by_a_prompt(paths, &herd) {
+            continue;
+        }
+        let Some(account) = crate::herd::gh_account::on_this_host(paths, &local, &herd) else {
+            continue;
+        };
+        let name = format!("herd {herd} gh account");
+        let Some(token) = (paths.gh_token)(&account) else {
+            let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
+            checks.push(failure(&name, why, format!("gh auth login, as {account}")));
+            continue;
+        };
+        let unasked = |about: String, e: anyhow::Error| {
+            warning(
+                &name,
+                format!("couldn't ask GitHub whether {account} can push to {about}: {e:#}"),
+                "check gh can reach GitHub, then loopherd doctor".into(),
+            )
+        };
+        let slug = crate::herd::repo(paths, &herd)
+            .and_then(|repo| Ok(crate::github::github_com_origin(&repo)?.slug));
+        let slug = match slug {
+            Ok(slug) => slug,
+            Err(e) => {
+                checks.push(unasked(format!("{herd}'s repo"), e));
+                continue;
+            }
+        };
+        checks.push(match github.can_push(&slug, &token) {
+            Ok(true) => ok(&name, format!("{account} can push to {slug}")),
+            Ok(false) => warning(
+                &name,
+                format!(
+                    "{account} can't push to {slug}; add them as a collaborator \
+                     (forks aren't supported, D350)"
+                ),
+                format!("ask an admin of {slug} to add {account} with write access"),
+            ),
+            Err(e) => unasked(slug, e),
+        });
+    }
+    checks
+}
+
+/// On a joined machine: a warning for each queued write the authority
+/// refused for good, which `loopherd host` dropped (`Outbox::refused`).
+pub fn refused_writes_checks(refused: Vec<String>) -> Vec<Check> {
+    let fix = "restart loopherd host, which queues again what the authority lacks; \
+               remove the outbox's .refused files to clear this list";
+    let check = |line| warning("outbox", line, fix.into());
+    refused.into_iter().map(check).collect()
+}
+
 /// 0 when clean or only warnings, 1 on any failure.
 pub fn exit_code(checks: &[Check]) -> i32 {
     match count(checks, Status::Failure) {
         0 => 0,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+
+    #[test]
+    fn a_tracker_check_hands_git_an_origin_ref_path_unconverted() {
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::testing::repo_with_origin_main_file(
+            repo.path(),
+            ".scratch/f/a.md",
+            "LH-1\nLH-2\n",
+        );
+
+        let check = tracker(
+            "core",
+            "source",
+            "git show origin/main:.scratch/f/a.md",
+            repo.path(),
+            Duration::from_secs(20),
+        );
+
+        assert_eq!(
+            (check.status, check.detail.as_str()),
+            (Status::Ok, "exit 0, 2 tasks")
+        );
     }
 }
 
@@ -2854,7 +3255,8 @@ mod tests {
                     Ok(config) => config,
                     Err(_) => return,
                 },
-                Err(_) => json!({}),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return,
             };
             let Some(projects) = config
                 .as_object_mut()
@@ -3849,6 +4251,24 @@ mod tests {
     }
 
     #[test]
+    fn a_config_toml_that_doesnt_parse_skips_the_lookup_since_it_may_opt_out() {
+        let mut m = machine(&ALL);
+        std::fs::write(m.config(), "[doctor\nrelease_check = false\n").unwrap();
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
+    fn config_and_state_that_cannot_be_found_skip_the_lookup_since_config_may_opt_out() {
+        let mut m = machine(&ALL);
+        m.setup = Err(crate::dirs::Unset::Home.into());
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 0);
+        assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
     fn native_windows_makes_no_lookup_since_update_cant_run_there() {
         let mut m = machine(&ALL);
         m.install.native_windows = true;
@@ -4111,6 +4531,311 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_machine_with_a_live_member_of_its_own_fails_until_loopherd_host_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+
+        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        let running = members_host_check(&ledger, Ok(true)).unwrap();
+
+        assert_eq!(stopped.status, Status::Failure, "{}", stopped.detail);
+        assert_eq!(stopped.fix.as_deref(), Some("loopherd host"));
+        assert_eq!(running.status, Status::Ok, "{}", running.detail);
+    }
+
+    #[test]
+    fn each_write_the_authority_refused_from_the_outbox_is_its_own_warning() {
+        let refused = vec![
+            "herd alpha, 2026-12-19T00:00:00Z: write \"laptop-x-1\" refused".to_string(),
+            "herd beta, 2026-12-19T00:00:01Z: write \"laptop-x-2\" refused".to_string(),
+        ];
+
+        let checks = refused_writes_checks(refused.clone());
+
+        let details: Vec<&str> = checks.iter().map(|c| c.detail.as_str()).collect();
+        assert_eq!(details, refused);
+        assert!(checks.iter().all(|c| c.status == Status::Warning));
+        assert!(checks[0].fix.as_deref().unwrap().contains("loopherd host"));
+    }
+
+    #[test]
+    fn a_joined_machine_counts_only_the_members_stamped_with_its_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        ledger
+            .record(member("pr-1", "alpha", "w1:p1", None))
+            .unwrap();
+
+        assert!(members_host_check(&ledger, Ok(false)).is_none());
+
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p2", None)
+        };
+        ledger.record(own).unwrap();
+        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        assert!(
+            stopped.detail.starts_with("1 members run here"),
+            "{}",
+            stopped.detail
+        );
+    }
+
+    #[test]
+    fn a_joined_machine_whose_members_are_retired_needs_no_loopherd_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let retired = AgentRecord {
+            host: Some("laptop".into()),
+            retired: true,
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(retired).unwrap();
+
+        assert!(members_host_check(&ledger, Ok(false)).is_none());
+    }
+
+    #[test]
+    fn a_joined_machine_warns_of_each_lead_of_its_own_whose_herd_no_shepherd_watches_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let lead = |name: &str, herd: &str, host: &str| AgentRecord {
+            host: Some(host.into()),
+            role: Some(crate::ledger::Role::Lead),
+            ..member(name, herd, "w1:p1", None)
+        };
+        let retired = AgentRecord {
+            retired: true,
+            ..lead("lead-gamma-laptop", "gamma", "laptop")
+        };
+        for record in [
+            lead("lead-alpha-laptop", "alpha", "laptop"),
+            lead("lead-beta-laptop", "beta", "laptop"),
+            lead("lead-delta", "delta", "desktop"),
+            retired,
+            AgentRecord {
+                host: Some("laptop".into()),
+                ..member("pr-7", "epsilon", "w1:p2", None)
+            },
+        ] {
+            ledger.record(record).unwrap();
+        }
+
+        let checks = joined_lead_watch_checks(&ledger, &|herd| Ok(herd == "beta"));
+
+        assert_eq!(checks.len(), 1, "{checks:#?}");
+        assert_eq!(checks[0].name, "herd alpha shepherd");
+        assert_eq!(checks[0].status, Status::Warning);
+        assert!(
+            checks[0]
+                .detail
+                .starts_with("lead-alpha-laptop leads alpha here"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    /// GitHub's answer to whether a token may push, and each `(slug, token)` it was asked.
+    struct FakePush {
+        answer: std::result::Result<bool, String>,
+        asked: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl PushAccess for FakePush {
+        fn can_push(&self, slug: &str, token: &str) -> Result<bool> {
+            self.asked.borrow_mut().push((slug.into(), token.into()));
+            self.answer.clone().map_err(anyhow::Error::msg)
+        }
+    }
+
+    fn github_says(answer: std::result::Result<bool, &str>) -> FakePush {
+        FakePush {
+            answer: answer.map_err(String::from),
+            asked: Default::default(),
+        }
+    }
+
+    /// A machine labelled `laptop`, joined to an authority, whose `config.toml`
+    /// ends with `rest`; herd `h` has a clone of acme/widgets here, and its
+    /// template pushes as `push`. gh holds a token only for lapuser.
+    struct JoinedLaptop {
+        _dir: tempfile::TempDir,
+        paths: Paths,
+        ledger: FileLedger,
+        repo: PathBuf,
+    }
+
+    fn joined_laptop(rest: &str, push: &str) -> JoinedLaptop {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("widgets");
+        std::fs::create_dir_all(&repo).unwrap();
+        let origin = "git@github.com:acme/widgets.git";
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+            let git = Command::new("git").args(args).current_dir(&repo).output();
+            assert!(git.unwrap().status.success());
+        }
+        let paths = Paths {
+            gh_token: |login| (login == "lapuser").then(|| "lapuser-token".into()),
+            ..Paths::under(dir.path())
+        };
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        let herd = format!(
+            "repo = \"/desktop/widgets\"\n[template.issue]\nparams = []\n\
+             prompt = \"Push as {push}.\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n"
+        );
+        std::fs::write(paths.herds_dir().join("h.toml"), herd).unwrap();
+        let config = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}",);
+        std::fs::write(paths.config_dir().join("config.toml"), config).unwrap();
+        let ledger = FileLedger::hosted(dir.path().join("ledger.json"), Some("laptop".into()));
+        JoinedLaptop {
+            _dir: dir,
+            paths,
+            ledger,
+            repo,
+        }
+    }
+
+    impl JoinedLaptop {
+        /// `[repos] h` naming this machine's clone, then `rest`.
+        fn with_repo(rest: &str, push: &str) -> JoinedLaptop {
+            let laptop = joined_laptop("", push);
+            let repos = format!(
+                "[repos]\nh = {:?}\n{rest}",
+                laptop.repo.display().to_string()
+            );
+            let config = laptop.paths.config_dir().join("config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{text}{repos}")).unwrap();
+            laptop
+        }
+
+        fn checks(&self, github: &FakePush) -> Vec<Check> {
+            joined_account_checks(&self.paths, &self.ledger, None, github)
+        }
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_lacks_the_herds_account_fails() {
+        let laptop = JoinedLaptop::with_repo("", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Failure);
+        assert_eq!(
+            checks[0].detail,
+            "acme isn't logged in to gh on laptop; run gh auth login, \
+             or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_account_can_push_passes_having_asked_as_its_token() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+        let github = github_says(Ok(true));
+
+        let checks = laptop.checks(&github);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok, "{}", checks[0].detail);
+        assert_eq!(
+            *github.asked.borrow(),
+            [("acme/widgets".to_string(), "lapuser-token".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_account_cant_push_warns_to_add_a_collaborator() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Ok(false)));
+
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Warning);
+        assert_eq!(
+            checks[0].detail,
+            "lapuser can't push to acme/widgets; add them as a collaborator \
+             (forks aren't supported, D350)"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_that_cant_ask_github_warns_so() {
+        let laptop = JoinedLaptop::with_repo("[gh_accounts]\nh = \"lapuser\"\n", "{gh_account}");
+
+        let checks = laptop.checks(&github_says(Err("HTTP 502")));
+
+        assert_eq!(checks[0].status, Status::Warning);
+        assert_eq!(
+            checks[0].detail,
+            "couldn't ask GitHub whether lapuser can push to acme/widgets: HTTP 502"
+        );
+    }
+
+    #[test]
+    fn a_herd_with_a_live_member_here_is_checked_without_a_config_entry() {
+        let laptop = joined_laptop("", "{gh_account}");
+        let mut ledger = laptop.ledger;
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("issue-7", "h", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+        let laptop = JoinedLaptop { ledger, ..laptop };
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Failure, "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn a_joined_host_skips_herds_not_set_up_here_and_prompts_without_the_placeholder() {
+        let unset = joined_laptop("", "{gh_account}");
+        let elsewhere = joined_laptop("", "{gh_account}");
+        let mut ledger = elsewhere.ledger;
+        let away = AgentRecord {
+            host: Some("desktop".into()),
+            ..member("issue-7", "h", "w1:p1", None)
+        };
+        ledger.record(away).unwrap();
+        let elsewhere = JoinedLaptop {
+            ledger,
+            ..elsewhere
+        };
+        let literal = JoinedLaptop::with_repo("", "acme");
+
+        for laptop in [unset, elsewhere, literal] {
+            assert!(laptop.checks(&github_says(Ok(true))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_machine_not_joined_has_no_gh_account_checks() {
+        let laptop = JoinedLaptop::with_repo("", "{gh_account}");
+        let config = laptop.paths.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replace("authority = \"https://desk.lan:7443\"\n", ""),
+        )
+        .unwrap();
+
+        assert!(laptop.checks(&github_says(Ok(true))).is_empty());
+    }
+
+    #[test]
     fn a_config_that_does_not_load_fails_naming_the_file_and_error() {
         let m = machine(&ALL);
         let config = m.config();
@@ -4163,12 +4888,36 @@ mod tests {
             run(&m, &herdr()),
             (
                 format!(
-                    "warning lead defaults: unset in {config}; fix: loopherd setup\n\
-                     warning context limits: unset in {config}; fix: loopherd setup\n\
-                     doctor: 19 ok, 2 warnings, 0 failures\n"
+                    "warning context limits: unset in {config}; fix: loopherd setup\n\
+                     doctor: 19 ok, 1 warnings, 0 failures\n"
                 ),
                 0
             )
+        );
+    }
+
+    #[test]
+    fn unset_lead_defaults_warn_only_while_some_herd_file_has_a_lead() {
+        let m = machine(&ALL);
+        std::fs::write(m.config(), "context_window = 200000\n").unwrap();
+        let lead_defaults_lines = |m: &Machine| {
+            let (out, _) = run(m, &herdr());
+            out.lines()
+                .filter(|l| l.contains("lead defaults"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        m.herd_file("unled", "repo = \"/r\"\n");
+        assert_eq!(lead_defaults_lines(&m), Vec::<String>::new());
+
+        m.herd_file("led", "repo = \"/r\"\n[lead]\nprompt = \"go\"\n");
+
+        assert_eq!(
+            lead_defaults_lines(&m),
+            vec![format!(
+                "warning lead defaults: unset in {}; fix: loopherd setup",
+                m.config().display()
+            )]
         );
     }
 
@@ -4197,6 +4946,7 @@ mod tests {
             m.paths(),
             &crate::pause::FilePaused::new(&m.paths().paused),
             &m.install.settings,
+            &|_| Ok(None),
         )
         .unwrap();
         let file = m.paths().herds_dir().join("bad.toml");
@@ -4306,6 +5056,29 @@ mod tests {
         m.ledger(&[running]);
     }
 
+    /// The worktrees warning doctor gives on Windows for each of `herds` made by
+    /// [`Machine::herd`], whose root is long only when the test's temp dir is long.
+    fn long_root_warnings(m: &Machine, herds: &[&str]) -> Vec<String> {
+        herds
+            .iter()
+            .filter_map(|herd| {
+                let repo = m.dir.path().join(format!("repos/{herd}"));
+                let slot = crate::worktree::worktree_path(&repo, "member");
+                let root = slot.parent().unwrap().display().to_string();
+                let length = root.chars().count();
+                (length > LONG_WORKTREES_ROOT).then(|| {
+                    format!(
+                        "warning herd {herd} worktrees: {root} is {length} characters, over \
+                         {LONG_WORKTREES_ROOT}: its members' clones sit under it, and Windows \
+                         tools such as MSVC, Unreal's build tools and Git Bash stop at 260; fix: \
+                         move the repo to a shorter path, then loopherd herd set {herd} repo \
+                         '\"<path>\"'"
+                    )
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn on_native_windows_the_sandbox_probes_give_way_to_one_fact() {
         let mut m = machine(&ALL);
@@ -4314,7 +5087,7 @@ mod tests {
 
         let (out, _) = run(&m, &herdr());
 
-        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(problems(&m, &herdr()), long_root_warnings(&m, &["h"]));
         let sandbox: Vec<&str> = out.lines().filter(|l| l.contains(" sandbox:")).collect();
         assert_eq!(
             sandbox,
@@ -4322,6 +5095,20 @@ mod tests {
                 "info sandbox: no Claude Code sandbox on native Windows; members run with your \
               credentials"
             ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_hook_lead_is_not_told_to_switch_to_credentials() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            !problems.iter().any(|p| p.contains("merge_guard")),
+            "{problems:?}"
         );
     }
 
@@ -4449,15 +5236,15 @@ mod tests {
             .filter(|p| p.contains("herd h"))
             .collect();
 
-        assert_eq!(
-            found,
-            [
-                "failure herd h merge_guard: lead-h can't start with merge_guard = \
-                 \"credentials\": Claude Code has no sandbox on native Windows, and without \
-                 its sandbox the lead could read your GitHub credentials; fix: loopherd herd \
-                 set h lead.merge_guard '\"hook\"', or run the herd in WSL2"
-            ]
-        );
+        let mut expected = vec![
+            "failure herd h merge_guard: lead-h can't start with merge_guard = \
+             \"credentials\": Claude Code has no sandbox on native Windows, and without \
+             its sandbox the lead could read your GitHub credentials; fix: loopherd herd \
+             set h lead.merge_guard '\"hook\"', or run the herd in WSL2"
+                .to_string(),
+        ];
+        expected.extend(long_root_warnings(&m, &["h"]));
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -4500,16 +5287,15 @@ mod tests {
         let root = crate::worktree::worktree_path(&deep, "b");
         let root = root.parent().unwrap().display().to_string();
 
-        assert_eq!(
-            problems(&m, &herdr()),
-            [format!(
-                "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
-                 clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
-                 Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
-                 set deep repo '\"<path>\"'",
-                root.chars().count()
-            )]
-        );
+        let mut expected = vec![format!(
+            "warning herd deep worktrees: {root} is {} characters, over 80: its members' \
+             clones sit under it, and Windows tools such as MSVC, Unreal's build tools and \
+             Git Bash stop at 260; fix: move the repo to a shorter path, then loopherd herd \
+             set deep repo '\"<path>\"'",
+            root.chars().count()
+        )];
+        expected.extend(long_root_warnings(&m, &["short"]));
+        assert_eq!(problems(&m, &herdr()), expected);
 
         m.install.native_windows = false;
         m.install.sandbox = Ok(Sockets::Blocked);
@@ -4519,17 +5305,25 @@ mod tests {
     #[test]
     fn on_native_windows_doctor_fails_without_git_bash_giving_the_lookups_remedy_once() {
         let mut m = machine(&ALL);
-        m.install.git_bash = Some(Err(crate::shell::NoGitBash {
-            why: r"CLAUDE_CODE_GIT_BASH_PATH is C:\Gti\bin\bash.exe, which is not a file".into(),
-            remedy: "correct CLAUDE_CODE_GIT_BASH_PATH, or unset it",
-        }));
+        let typo = m.dir.path().join("Gti").join("bin").join("bash.exe");
+        let missing = crate::shell::find_git_bash(&crate::shell::BashSources {
+            explicit: Some(typo.clone()),
+            installs: vec![],
+            path: None,
+            default: m.dir.path().join("Git").join("bin").join("bash.exe"),
+        })
+        .unwrap_err();
+        let remedy = missing.remedy;
+        assert!(remedy.contains("in loopherd's own environment"), "{remedy}");
+        m.install.git_bash = Some(Err(missing));
 
         assert_eq!(
             problems(&m, &herdr()),
-            [
-                "failure git bash: CLAUDE_CODE_GIT_BASH_PATH is C:\\Gti\\bin\\bash.exe, which is \
-              not a file; fix: correct CLAUDE_CODE_GIT_BASH_PATH, or unset it"
-            ]
+            [format!(
+                "failure git bash: CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file; \
+                 fix: {remedy}",
+                typo.display()
+            )]
         );
 
         m.install.git_bash = Some(Ok(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")));
@@ -4574,6 +5368,151 @@ mod tests {
         let found = problems(&m, &herdr());
         assert!(
             found.contains(&format!("warning {check}{fix}")),
+            "{found:?}"
+        );
+    }
+
+    /// Lead `lead-h` of herd `h`, recorded as launched with every flag loopherd
+    /// passes a lead, claiming the Claude `FakeProcs::pane` runs as pid 30.
+    fn launched_lead(m: &Machine) -> (AgentRecord, Vec<String>) {
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.claude_args = vec![
+            "--settings".into(),
+            crate::sandbox::settings_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            crate::sandbox::mcp_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+        ];
+        lead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+        let args = lead.claude_args.clone();
+        (lead, args)
+    }
+
+    fn launch_problems(m: &Machine, herdr: &FakeHerdr) -> Vec<String> {
+        problems(m, herdr)
+            .into_iter()
+            .filter(|p| p.contains(" lead lead-h launch:"))
+            .collect()
+    }
+
+    #[test]
+    fn a_live_lead_running_without_its_launch_flags_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+        m.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings \
+                 {}, --strict-mcp-config and --mcp-config {}, which its launch passed it, so \
+                 its settings' denies don't hold and it reaches every MCP server you \
+                 configure; fix: quit its Claude, then run loopherd revive --name lead-h",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display(),
+                crate::sandbox::mcp_file(m.paths(), "lead-h").display(),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_live_lead_passed_another_settings_file_fails_and_one_with_its_own_flags_passes() {
+        let mut m = machine(&ALL);
+        let (lead, args) = launched_lead(&m);
+        m.ledger(&[lead]);
+        let live = |args: &[String]| -> Vec<String> {
+            ["claude".to_string()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect()
+        };
+        let set = |m: &mut Machine, args: Vec<String>| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            m.procs.set_cmdline(30, &args);
+        };
+
+        set(&mut m, live(&args));
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+
+        let mut other = args.clone();
+        other[1] = "/elsewhere/lead-h.json".into();
+        set(&mut m, live(&other));
+        let found = launch_problems(&m, &herdr());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings {}, \
+                 which its launch passed it,",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display()
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_live_lead_whose_command_line_cant_be_read_warns_naming_why() {
+        let m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: doctor can't \
+              read its Claude's, pid 30; fix: run loopherd doctor as the user its Claude runs \
+              as"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_herdr_lists_with_no_claimed_claude_warns_and_one_not_running_says_nothing() {
+        let m = machine(&ALL);
+        let (mut lead, _) = launched_lead(&m);
+        lead.process = None;
+        m.ledger(&[lead]);
+
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(
+            launch_problems(&m, &herdr().with_agent("lead-h")),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+              running, but no Claude process is claimed for it; fix: quit its Claude, then run \
+              loopherd revive --name lead-h, so its hook claims the new one"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_lead_relaunched_as_a_bare_resume_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        let (mut lead, _) = launched_lead(&m);
+        lead.unsandboxed = Some(crate::sandbox::no_windows_sandbox().why);
+        m.ledger(&[lead]);
+        m.procs
+            .add(30, r"C:\Users\u\.local\bin\claude.exe", 20, 300);
+        m.procs.set_cmdline(
+            30,
+            &[r"C:\Users\u\.local\bin\claude.exe", "--resume", "abc"],
+        );
+
+        let found = launch_problems(&m, &herdr());
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings "
+            ) && found[0].ends_with("fix: quit its Claude, then run loopherd revive --name lead-h"),
             "{found:?}"
         );
     }
@@ -5072,7 +6011,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_whose_record_stays_empty_past_the_grace_is_warned_about_as_unrecorded() {
+    fn a_broker_whose_record_stays_empty_past_the_grace_is_warned_about_without_a_cause() {
         let mut m = machine(&ALL);
         let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
         std::fs::write(&lock, "").unwrap();
@@ -5082,11 +6021,50 @@ mod tests {
 
         assert_eq!(brokers.len(), 1, "{brokers:?}");
         assert!(
-            brokers[0].contains("a build it hasn't recorded yet, as it is starting or exiting")
+            brokers[0].contains("a build its empty lock record doesn't name, maybe not")
+                && !brokers[0].contains("starting or exiting")
                 && !brokers[0].contains("before brokers recorded their build"),
             "{}",
             brokers[0]
         );
+    }
+
+    #[test]
+    fn a_broker_whose_record_cant_be_read_is_warned_about_without_a_wait() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, b"300\n\xff\xfe\n").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(30);
+
+        let started = std::time::Instant::now();
+        let brokers = broker_problems(&m);
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].contains("a build its unreadable lock record doesn't name")
+                && !brokers[0].contains("before brokers recorded their build"),
+            "{}",
+            brokers[0]
+        );
+    }
+
+    #[test]
+    fn a_broker_record_read_torn_mid_character_is_read_again_until_it_names_a_build() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3").unwrap();
+        m.install.broker_move_grace = Duration::from_secs(30);
+        let rewriting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            runs_another_build(&lock);
+        });
+
+        let brokers = broker_problems(&m);
+
+        rewriting.join().unwrap();
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(brokers[0].contains("/old/loopherd"), "{}", brokers[0]);
     }
 
     #[test]
@@ -5280,6 +6258,9 @@ mod tests {
                 lfs: &crate::lfs_lock::GitLfs,
                 follow: None,
                 leash: None,
+                path: None,
+                elsewhere: None,
+                reserve: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(
@@ -5563,6 +6544,15 @@ mod tests {
     /// The `sandbox lead-*` warnings doctor gives with `member.json` kept
     /// under `name`, `lead.json` too when `lead`, and `record` in the ledger.
     fn member_file_warnings(name: &str, lead: bool, record: Option<AgentRecord>) -> Vec<String> {
+        member_file_warnings_from(name, lead, record, &herdr())
+    }
+
+    fn member_file_warnings_from(
+        name: &str,
+        lead: bool,
+        record: Option<AgentRecord>,
+        herdr: &FakeHerdr,
+    ) -> Vec<String> {
         let m = machine(&ALL);
         let dir = m.paths().config_dir().join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
@@ -5576,7 +6566,7 @@ mod tests {
         let kept = dir.join(format!("{name}.member.json"));
         std::fs::write(&kept, r#"{"herd": "h", "template": "t", "args": []}"#).unwrap();
         m.ledger(&record.into_iter().collect::<Vec<_>>());
-        problems(&m, &herdr())
+        problems(&m, herdr)
             .into_iter()
             .filter(|p| p.starts_with(&format!("warning sandbox {name}")))
             .map(|p| p.replace(&kept.display().to_string(), "<kept>"))
@@ -5622,6 +6612,37 @@ mod tests {
             worker.retired = retired;
             assert_eq!(member_file_warnings("lead-q", lead, Some(worker)), [retire]);
         }
+    }
+
+    #[test]
+    fn a_worker_s_kept_record_under_a_lead_name_names_starting_herdr_first_while_it_is_down() {
+        let herdr = herdr();
+        herdr.set_unreachable(true);
+        let mut lead = member("lead-x", "x", "w1:p1", Some(FAKE_SOCKET));
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.retired = true;
+
+        assert_eq!(
+            member_file_warnings_from(
+                "lead-q",
+                false,
+                Some(member("lead-q", "h", "w1:p1", Some(FAKE_SOCKET))),
+                &herdr
+            ),
+            [
+                "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a lead's \
+                 name; fix: start herdr, then run loopherd retire --close lead-q; its member, \
+                 settings and MCP files go once its tab is closed"
+            ]
+        );
+        assert_eq!(
+            member_file_warnings_from("lead-x", true, Some(lead), &herdr),
+            [
+                "warning sandbox lead-x: <kept> keeps a worker under retired lead lead-x's \
+                 name; fix: start herdr, then run loopherd retire --close lead-x; its member, \
+                 settings and MCP files go once its tab is closed"
+            ]
+        );
     }
 
     #[test]
@@ -5826,13 +6847,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_named_worker_on_this_herdrs_socket_names_a_plain_retire_while_it_is_down() {
+    fn a_lead_named_worker_on_this_herdrs_socket_names_starting_herdr_first_while_it_is_down() {
         let herdr = herdr();
         herdr.set_unreachable(true);
 
         assert_eq!(
             lead_named_worker_warnings_from(Some(FAKE_SOCKET), &herdr),
-            PLAIN_RETIRE_WARNINGS
+            [
+                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
+                 would resume as lead lead-w from the kept lead-w.lead.json; fix: start herdr, \
+                 then run loopherd retire --close lead-w and start it again under another name",
+                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
+                 would resume as lead lead-x from the kept lead-x.lead.json; fix: start herdr, \
+                 then run loopherd retire --close lead-x, whose sandbox files go once its tab \
+                 is closed, and start it again under another name",
+            ]
         );
     }
 
@@ -6095,25 +7124,16 @@ mod tests {
         );
 
         // Where only the pin is exposed, reviving pins this env's instead.
-        let elsewhere = tempfile::tempdir().unwrap();
-        m.setup.as_mut().unwrap().paths.env = temp_env(elsewhere.path(), os_tmp.path());
+        m.setup.as_mut().unwrap().paths.env = temp_env(Path::new("/srv/next"), os_tmp.path());
         let found = problems(&m, &herdr());
-        let head = format!(
-            "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
-             temp dir, but this env gives {}, which its next start would pin",
-            open_roots_shown(&root, os_tmp.path()),
-            open_roots_shown(elsewhere.path(), os_tmp.path())
-        );
-        let fixes = [
-            "; fix: run loopherd doctor from the shell that starts its lead, or quit its Claude \
-             and run loopherd revive --name lead-h to pin this env's",
-            "; fix: move its repo out of it, or run loopherd doctor from the shell that starts \
-             its lead",
-        ];
         assert!(
-            found
-                .iter()
-                .any(|p| p.starts_with(&head) && fixes.iter().any(|fix| p.ends_with(fix))),
+            found.contains(&format!(
+                "warning herd h sandbox temp dir: lead-h's settings pin {} as its sandbox's open \
+                 temp dir, but this env gives /srv/next/{uid}, which its next start would pin; \
+                 fix: run loopherd doctor from the shell that starts its lead, or quit its \
+                 Claude and run loopherd revive --name lead-h to pin this env's",
+                open_roots_shown(&root, os_tmp.path())
+            )),
             "{found:?}"
         );
         assert!(
@@ -6267,6 +7287,43 @@ mod tests {
         let found = problems(&m, &silent);
         assert!(!found.contains(&exposed), "{found:?}");
         assert!(!pin_warned(&found), "{found:?}");
+    }
+
+    #[test]
+    fn a_lead_herdr_still_lists_is_dead_where_its_pane_shows_no_claude() {
+        let mut m = machine(&ALL);
+        let (mut lead, exposed) = pinned_lead(&mut m, Path::new("/srv/elsewhere"));
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+        let running = herdr();
+        lead.pane_id = running.add_tab("w1", "lead-h", m.dir.path(), false);
+        let running = running.with_live_agent(Some("lead-h"), None, &lead.pane_id);
+        lead.process = Some(crate::ledger::Process {
+            pid: 77,
+            start: 700,
+        });
+        m.ledger(std::slice::from_ref(&lead));
+
+        // After a herdr restart, before a client attaches: the agent is listed, its pane has no runtime.
+        running.resume_pending(&lead.pane_id, None, 0);
+        let found = problems(&m, &running);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // A pane shell this process sees puts the claimed Claude in its sight too.
+        let restored = herdr();
+        let pane = restored.add_tab("w1", "lead-h", m.dir.path(), false);
+        assert_eq!(pane, lead.pane_id);
+        restored.set_shell_pid(&pane, Some(20));
+        let restored = restored.with_live_agent(Some("lead-h"), None, &pane);
+        let found = problems(&m, &restored);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // A pane shell hidden from it, as in a sandbox's own pid namespace, hides its Claude too.
+        restored.set_shell_pid(&pane, Some(88));
+        let found = problems(&m, &restored);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
     }
 
     #[test]
@@ -6839,6 +7896,110 @@ mod tests {
         )));
     }
 
+    /// A machine with herd `h` and a gone trusted clone, so both trust
+    /// checks read `.claude.json`.
+    fn machine_with_a_gone_trusted_clone() -> Machine {
+        let m = machine(&ALL);
+        m.herd("h");
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        m
+    }
+
+    fn assert_trust_checks_hidden(problems: &[String], file: &Path) {
+        for check in ["herd h trust", "trusted clones"] {
+            assert!(
+                problems.contains(&format!(
+                    "warning {check}: {} is hidden from this sandbox, so this check didn't run; \
+                     fix: run loopherd doctor from your own shell",
+                    file.display()
+                )),
+                "{problems:?}"
+            );
+        }
+    }
+
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    /// Gives `dir` back its search bit when dropped, so its tempdir can be removed.
+    struct Searchable(PathBuf);
+
+    impl Drop for Searchable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_even_stat_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        let dir = m.dir.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&file, dir.join(".claude.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".claude.json"), &file).unwrap();
+        let _searchable = Searchable(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if file.try_exists().is_ok() {
+            eprintln!("skipped: this process stats past a dir without its search bit");
+            return;
+        }
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    #[test]
+    fn a_user_scope_this_process_cant_open_outside_a_sandbox_still_fails_the_mcp_check() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nmcp_servers = [\"trello\"]\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let file = m.paths().home.join(".claude.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            problems
+                .iter()
+                .any(|l| l.starts_with("failure herd h mcp_servers: ")),
+            "{problems:?}"
+        );
+    }
+
     #[test]
     fn a_leads_mcp_server_missing_from_the_user_scope_fails() {
         let m = machine(&ALL);
@@ -6959,9 +8120,33 @@ mod tests {
             [
                 "warning herd h merge_guard: hook: its lead holds your GitHub credentials, so \
                  its merges and force-pushes are stopped only for an honest lead; \
-                 fix: loopherd herd set h lead.merge_guard '\"credentials\"', then loopherd \
-                 merge-guard h"
+                 fix: loopherd herd set h worker.sandbox '\"require\"', then loopherd herd set \
+                 h lead.merge_guard '\"credentials\"', then loopherd merge-guard h"
             ]
+        );
+    }
+
+    #[test]
+    fn a_hook_herd_whose_workers_already_require_the_sandbox_is_told_only_to_switch_the_guard() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\n[worker]\nsandbox = \"require\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        assert!(
+            problems(&m, &herdr()).contains(
+                &"warning herd h merge_guard: hook: its lead holds your GitHub credentials, so \
+                  its merges and force-pushes are stopped only for an honest lead; \
+                  fix: loopherd herd set h lead.merge_guard '\"credentials\"', then loopherd \
+                  merge-guard h"
+                    .to_string()
+            ),
+            "{:?}",
+            problems(&m, &herdr())
         );
     }
 
@@ -6977,8 +8162,9 @@ mod tests {
 
     const SHARED_HOST_CREDENTIALS: &str = "warning herd h people: 2 people share this authority, \
          and every member pushes and merges with this host's credentials (D278), whoever asked; \
-         fix: loopherd herd set h lead.merge_guard '\"credentials\"' with merge off, so no member \
-         holds credentials that merge";
+         fix: loopherd herd set h worker.sandbox '\"require\"', then loopherd herd set h \
+         lead.merge_guard '\"credentials\"' with merge off, so no member holds credentials that \
+         merge";
 
     #[test]
     fn an_unled_herd_on_an_authority_with_two_people_is_warned_of_the_hosts_credentials() {
@@ -6990,6 +8176,100 @@ mod tests {
         add_people(&m, &["bob"]);
 
         assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
+    }
+
+    fn herd_pushing_as(m: &Machine, push: &str) {
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\n\
+                 prompt = \"Push with `GH_TOKEN=$(gh auth token --user {push}) git push`.\"\n\
+                 merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+    }
+
+    #[test]
+    fn a_prompt_naming_the_herds_account_is_warned_of_once_two_people_share_the_authority() {
+        let m = machine(&ALL);
+        herd_pushing_as(&m, "acme");
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        add_people(&m, &["bob"]);
+
+        let file = m.paths().definitions.location("h").unwrap();
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                SHARED_HOST_CREDENTIALS.to_string(),
+                format!(
+                    "warning herd h prompt names acme: 2 people share this authority, and \
+                     template issue's prompt runs gh as acme on whichever host runs it; \
+                     fix: write {{gh_account}} for acme in those prompts ({}), or loopherd herd \
+                     upgrade h for a herd init wrote",
+                    file.display()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_writing_gh_account_is_not_warned_of_on_a_shared_authority() {
+        let m = machine(&ALL);
+        herd_pushing_as(&m, "{gh_account}");
+
+        add_people(&m, &["bob"]);
+
+        assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
+    }
+
+    #[test]
+    fn a_prompt_writing_gh_account_on_a_herd_that_records_none_is_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"push as {{gh_account}}\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh_account: template issue's prompt writes {gh_account}, but \
+                 herd h records no gh account; fix: record it as `gh_account = \"<login>\"` \
+                 in the herd file"
+            ]
+        );
+    }
+
+    #[test]
+    fn templates_whose_checks_run_gh_as_different_logins_are_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                 merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                 [template.groom]\nparams = []\nprompt = \"go\"\n\
+                 done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh logins: templates' checks run gh as different logins: issue \
+                 as acme, groom as bob, so herd h records acme; fix: run every template's done \
+                 and merged as one login"
+            ]
+        );
     }
 
     #[test]
@@ -7681,6 +8961,37 @@ mod tests {
                     .into(),
                 0
             )
+        );
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_warns_of_the_mismatch_not_gone() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("lead"), Some("new"), "w1:p1");
+        let mut lead = member("lead", "h", "w1:p1", None);
+        lead.session_id = Some("old".into());
+        m.ledger(&[lead]);
+        let (out, _) = run(&m, &herdr);
+        assert!(
+            out.contains(
+                "warning member lead: ledger session old differs from herdr's new in pane w1:p1; \
+                 fix: set lead's session_id to new in the ledger by hand\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("no live agent matches"), "{out}");
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_is_not_looked_for_in_this_herdr() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("live"), None, "w1:p1");
+        let mut away = member("away", "h", "w1:p2", None);
+        away.host = Some("no-such-machine.invalid".into());
+        m.ledger(&[member("live", "h", "w1:p1", None), away]);
+        assert_eq!(
+            run(&m, &herdr),
+            ("doctor: 22 ok, 0 warnings, 0 failures\n".into(), 0)
         );
     }
 

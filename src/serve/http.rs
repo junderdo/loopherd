@@ -116,6 +116,29 @@ pub fn reply_json(stream: &mut impl Write, status: u16, body: &Value) {
     let _ = stream.flush();
 }
 
+/// A page asset, under a policy that loads nothing but this origin's own files.
+pub fn reply_asset(stream: &mut impl Write, content_type: &str, body: &str) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut reply = head.into_bytes();
+    reply.extend_from_slice(body.as_bytes());
+    let _ = stream.write_all(&reply);
+    let _ = stream.flush();
+}
+
+/// The percent-decoded value of `name` in a query string such as `since=…&x=1`.
+pub fn query_value(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .and_then(|(_, value)| percent_decode(value))
+}
+
 pub fn reply_switching(stream: &mut impl Write, key: &str) {
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let head = format!(
@@ -149,11 +172,13 @@ impl Failure {
 
 fn reason(status: u16) -> &'static str {
     match status {
+        200 => "OK",
         400 => "Bad Request",
         405 => "Method Not Allowed",
         401 => "Unauthorized",
         403 => "Forbidden",
         409 => "Conflict",
+        429 => "Too Many Requests",
         404 => "Not Found",
         426 => "Upgrade Required",
         500 => "Internal Server Error",

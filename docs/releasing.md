@@ -14,13 +14,16 @@ supported with migrations.
 
 ## Cutting a release
 
-1. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
+1. Check that `README.md` and `docs/install.md`, `docs/setup.md` and
+   `docs/tour.md` cover the release's user-facing changes; fix any gap in
+   its own PR first.
+2. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
    it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
    and `herdr-plugin-windows/herdr-plugin.toml`. Write the release's notes
    in `docs/release-notes/v<version>.md`, starting from
    `docs/release-notes-template.md` and deleting its instruction comments and
    any section that doesn't apply. Merge it.
-2. Tag the merge commit and push the tag:
+3. Tag the merge commit and push the tag:
 
    ```bash
    git fetch origin
@@ -28,9 +31,9 @@ supported with migrations.
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
-   the gate (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
-   scripts/install.sh`), builds `loopherd` for x86_64 and aarch64 Linux
+4. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
+   its checks (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
+   scripts/install.sh`) while it builds `loopherd` for x86_64 and aarch64 Linux
    (static musl) and macOS, and publishes a GitHub Release with:
    - `loopherd-<target>.tar.gz` per target: the binary, plus
      `scripts/install-extras` and what it runs (the splash, the offers,
@@ -41,9 +44,40 @@ supported with migrations.
      place of `herdr-plugin/`, for `install.ps1`, packed by
      `scripts/package-windows.ps1`, which PR CI's Windows tests also run,
    - `SHA256SUMS`,
-   - `install.sh`, stamped with the tag so it installs that release.
+   - `install.sh` and `install.ps1`, stamped with the tag so each installs
+     that release.
 
-4. Its last job, `site`, sends junderdo.dev a `loopherd-release`
+   `scripts/stamp-release` writes `SHA256SUMS` and stamps the installers,
+   for `publish` and `install-test` alike.
+
+5. Before `publish`, `install-test` (D275) installs those exact files on
+   machines with nothing installed. Each job serves `dist/` over local HTTP
+   and runs `scripts/install-test`, which runs the stamped installer with
+   `LOOPHERD_RELEASE_BASE` pointing there: `install.sh` (`curl | sh`) in fresh
+   `debian:stable-slim` and `alpine` containers and on a macOS runner,
+   `install.ps1` (`irm | iex`) on a Windows runner. Each machine runs it
+   twice, in jobs of their own:
+   - **piped**, with no terminal: every offer is skipped;
+   - **pty**, on a terminal (`script` on Unix, a ConPTY pseudoconsole
+     through `pywinpty` on Windows) pressing Enter every second: the herdr
+     plugin and mattpocock-skills offers take yes, the others no.
+
+   Windows runs only the pty run for now: on the hidden console of a piped
+   run, `loopherd setup` opens `CONIN$`, asks, and waits for an answer that
+   never comes. LH-1342 makes setup treat stdin that isn't a console as no
+   terminal, and turns the piped run back on.
+
+   Each run checks the installer exits 0, `loopherd --version` names the
+   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
+   the summary is printed with the extras' answers. `herdr` and `claude` are
+   stubs that log their calls, so the offers that need them run, and the pty
+   run checks they were asked to install the plugins. Doctor's herdr and
+   Claude failures are expected and fail nothing. A failure in any job stops
+   the release: nothing is published. The containers get only what the
+   installer and its offers need (`curl`, `jq`, `bash`, and `script` on
+   alpine).
+
+6. Its last job, `site`, sends junderdo.dev a `loopherd-release`
    repository_dispatch, and the site redeploys against the new release. It
    authenticates with the `SITE_DISPATCH_TOKEN` Actions secret. If it fails,
    the Release is already published and stays; fix the cause (usually an
@@ -57,6 +91,16 @@ passes to `gh release create`. A tag without that file publishes with the
 generated list alone. There is no `CHANGELOG.md`. A tag that fails the workflow publishes nothing; fix
 on main, delete the tag, and tag again.
 
+## A dry run
+
+Running `release` by hand (**Run workflow** on the Actions tab, or
+`gh workflow run release.yml --ref <branch>`) runs the checks, the builds and
+`install-test` for `Cargo.toml`'s version, from any branch, and publishes
+nothing: `publish` and `site` run only for a pushed tag. Its builds tag their
+own checkout with `v<version>`, so they print the bare version as the tag's
+would. Use it to try a change to the workflow, the packaging or the
+installers before tagging.
+
 ## Versions in builds
 
 `loopherd --version` prints the bare version for a clean build of its
@@ -68,4 +112,4 @@ A build with no git prints the bare version.
 
 `rust-toolchain.toml` pins the compiler for local builds and the release
 workflow alike, so a newer runner image can't fail a tag on a lint main
-never saw. Bump it in its own PR, with the gate passing on the new version.
+never saw. Bump it in its own PR, with the release checks passing on the new version.

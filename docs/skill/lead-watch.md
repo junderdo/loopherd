@@ -26,10 +26,10 @@ line>` (also `failing  backlog …`, and `failing  <member> done …` for a
 member's `done` or `merged` check): fix the cause, or tell the shepherd
 with a `loopherd report --kind question`, since feeding stops until it
 passes; `<herd> recovered  <what>` says it passes again. `<herd> lead
-saturated  waiting on lead: <n>, oldest <m>m` means your members in
-`done` or `in review` (slot-holding, not attended) reached `[queue]
-max_waiting` (or, unset, every slot-holding member waits on you): verify
-the `done` ones, and merge or chase the `in review` ones, since those wait
+saturated  waiting on lead: <n>, oldest <m>m` means your members
+`in review` (slot-holding, not attended) reached `[queue] max_waiting`
+(or, unset, every slot-holding member that isn't gone waits on you):
+verify the ones you haven't, and merge or chase the rest, since those wait
 on a merge you may not make; `<herd> lead no longer saturated` ends it. Each wakes you
 once, so a claimable task you don't feed then shows up again only in the
 heartbeat's dry run. On `<herd> drained` (your herd is paused and no

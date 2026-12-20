@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use toml_edit::{Item, Key, TableLike};
 
 use crate::authority::Herds;
+use crate::config::ConfigFile;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
+use crate::requester::Requester;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
 use crate::template::Template;
@@ -18,6 +21,7 @@ use crate::worker_sandbox::WorkerSandbox;
 
 mod edit;
 mod files;
+pub mod gh_account;
 mod remove;
 mod upgrade;
 
@@ -25,7 +29,8 @@ pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
 pub use remove::{Records, Removal, remove};
 pub use upgrade::{
-    NewTemplate, RoutedQueue, SQUASH_MERGE, Upgrade, add_declined, new_features, pending, upgrade,
+    NewTemplate, OnApply, RoutedQueue, SQUASH_MERGE, Upgrade, add_declined, new_features, pending,
+    upgrade,
 };
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +42,11 @@ struct HerdFile {
     default: bool,
     /// The person, by name or ID, whose shepherd acts on this herd (D278 item 3); the owner person when unset.
     keeper: Option<String>,
+    /// The herd's recorded gh account, which [`crate::init::recorded_account`] reads.
+    #[serde(rename = "gh_account")]
+    _gh_account: Option<String>,
+    /// The shepherd over this herd is `shepherd-<this>`; the default shepherd when unset (D336).
+    shepherd: Option<String>,
     workspace: Option<String>,
     #[serde(default)]
     args: Vec<String>,
@@ -68,11 +78,13 @@ struct LeadFile {
     merge: Option<bool>,
     install: Option<bool>,
     rebase: Option<bool>,
-    new_cards: Option<bool>,
+    #[serde(alias = "new_cards")]
+    new_tasks: Option<bool>,
     design_escalation: Option<bool>,
     blocked_dialogs: Option<bool>,
     follow_ups_ready: Option<bool>,
     review_rounds: Option<NonZeroU32>,
+    regate_rounds: Option<u32>,
     context_limit: Option<crate::context::Limit>,
     #[serde(default)]
     merge_guard: MergeGuard,
@@ -118,7 +130,7 @@ pub struct Switches {
     pub merge: bool,
     pub install: bool,
     pub rebase: bool,
-    pub new_cards: bool,
+    pub new_tasks: bool,
     pub design_escalation: bool,
     pub blocked_dialogs: bool,
     pub follow_ups_ready: bool,
@@ -146,7 +158,7 @@ impl Switches {
             ("merge", self.merge),
             ("install", self.install),
             ("rebase", self.rebase),
-            ("new_cards", self.new_cards),
+            ("new_tasks", self.new_tasks),
             ("design_escalation", self.design_escalation),
             ("blocked_dialogs", self.blocked_dialogs),
             ("follow_ups_ready", self.follow_ups_ready),
@@ -154,43 +166,114 @@ impl Switches {
     }
 }
 
+/// `new_tasks`'s name before it was renamed, still read in its place.
+pub const NEW_CARDS: &str = "new_cards";
+
+/// Refuses `[<table>]` in TOML `text` setting both `new_tasks` and
+/// [`NEW_CARDS`]; text that isn't TOML is left for its parse to refuse.
+pub fn one_new_tasks(text: &str, table: &str) -> Result<()> {
+    let Ok(doc) = toml::from_str::<toml::Table>(text) else {
+        return Ok(());
+    };
+    let switches = doc.get(table).and_then(toml::Value::as_table);
+    if switches.is_some_and(|t| t.contains_key("new_tasks") && t.contains_key(NEW_CARDS)) {
+        bail!("{table}: set one of new_tasks and {NEW_CARDS}, its old name, not both");
+    }
+    Ok(())
+}
+
+/// Renames `table`'s [`NEW_CARDS`] to `new_tasks` where it stands, keeping
+/// its comments and value; false when it has none, or also has `new_tasks`,
+/// left for [`one_new_tasks`] to refuse.
+pub fn rename_new_cards(table: &mut dyn TableLike) -> bool {
+    if !table.contains_key(NEW_CARDS) || table.contains_key("new_tasks") {
+        return false;
+    }
+    let entries: Vec<(Key, Item)> = table
+        .iter()
+        .filter_map(|(name, _)| table.get_key_value(name))
+        .map(|(key, item)| match key.get() {
+            NEW_CARDS => (
+                Key::new("new_tasks")
+                    .with_leaf_decor(key.leaf_decor().clone())
+                    .with_dotted_decor(key.dotted_decor().clone()),
+                item.clone(),
+            ),
+            _ => (key.clone(), item.clone()),
+        })
+        .collect();
+    table.clear();
+    for (key, item) in entries {
+        table.entry_format(&key).or_insert(item);
+    }
+    true
+}
+
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// The switches and review-round limit one layer sets: a herd file's
-/// `[lead]`, or `config.toml`'s `[lead_defaults]`. A switch neither sets is
-/// off, and the limit is [`DEFAULT_REVIEW_ROUNDS`].
+/// The switches and round limits one layer sets: a herd file's `[lead]`,
+/// or `config.toml`'s `[lead_defaults]`. A switch neither sets is off, and
+/// the limits are [`DEFAULT_REVIEW_ROUNDS`] and [`DEFAULT_REGATE_ROUNDS`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchValues {
     pub merge: Option<bool>,
     pub install: Option<bool>,
     pub rebase: Option<bool>,
-    pub new_cards: Option<bool>,
+    #[serde(alias = "new_cards")]
+    pub new_tasks: Option<bool>,
     pub design_escalation: Option<bool>,
     pub blocked_dialogs: Option<bool>,
     pub follow_ups_ready: Option<bool>,
     pub review_rounds: Option<NonZeroU32>,
+    pub regate_rounds: Option<u32>,
 }
 
 /// How many review rounds a lead runs on a PR before asking the human.
 const DEFAULT_REVIEW_ROUNDS: u32 = 3;
+/// How many times a land gates again when its base moved while its gate ran.
+pub const DEFAULT_REGATE_ROUNDS: u32 = 2;
 
 impl SwitchValues {
     pub const NAMES: [&str; 7] = [
         "merge",
         "install",
         "rebase",
-        "new_cards",
+        "new_tasks",
         "design_escalation",
         "blocked_dialogs",
         "follow_ups_ready",
     ];
 
-    /// Whether this layer sets any switch; `review_rounds` alone doesn't count.
+    /// Whether this layer sets any switch; a round limit alone doesn't count.
     pub fn sets_a_switch(&self) -> bool {
         self.values().iter().any(Option::is_some)
+    }
+
+    /// The switches this layer leaves unset, in [`Self::NAMES`] order.
+    pub fn unset(&self) -> Vec<&'static str> {
+        Self::NAMES
+            .into_iter()
+            .zip(self.values())
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect()
+    }
+
+    /// Sets the switch `name`, one of [`Self::NAMES`].
+    pub fn set(&mut self, name: &str, on: bool) {
+        let value = match name {
+            "merge" => &mut self.merge,
+            "install" => &mut self.install,
+            "rebase" => &mut self.rebase,
+            "new_tasks" => &mut self.new_tasks,
+            "design_escalation" => &mut self.design_escalation,
+            "blocked_dialogs" => &mut self.blocked_dialogs,
+            "follow_ups_ready" => &mut self.follow_ups_ready,
+            other => unreachable!("no lead switch {other:?}"),
+        };
+        *value = Some(on);
     }
 
     fn values(&self) -> [Option<bool>; 7] {
@@ -198,7 +281,7 @@ impl SwitchValues {
             self.merge,
             self.install,
             self.rebase,
-            self.new_cards,
+            self.new_tasks,
             self.design_escalation,
             self.blocked_dialogs,
             self.follow_ups_ready,
@@ -212,7 +295,7 @@ impl SwitchValues {
             merge: on(self.merge, defaults.merge),
             install: on(self.install, defaults.install),
             rebase: on(self.rebase, defaults.rebase),
-            new_cards: on(self.new_cards, defaults.new_cards),
+            new_tasks: on(self.new_tasks, defaults.new_tasks),
             design_escalation: on(self.design_escalation, defaults.design_escalation),
             blocked_dialogs: on(self.blocked_dialogs, defaults.blocked_dialogs),
             follow_ups_ready: on(self.follow_ups_ready, defaults.follow_ups_ready),
@@ -226,6 +309,15 @@ impl SwitchValues {
             (Some(rounds), _) => (rounds.get(), "herd file"),
             (None, Some(rounds)) => (rounds.get(), "lead_defaults"),
             (None, None) => (DEFAULT_REVIEW_ROUNDS, "built-in"),
+        }
+    }
+
+    /// Like [`Self::review_rounds_over`], for the regate limit.
+    fn regate_rounds_over(&self, defaults: &SwitchValues) -> (u32, &'static str) {
+        match (self.regate_rounds, defaults.regate_rounds) {
+            (Some(rounds), _) => (rounds, "herd file"),
+            (None, Some(rounds)) => (rounds, "lead_defaults"),
+            (None, None) => (DEFAULT_REGATE_ROUNDS, "built-in"),
         }
     }
 }
@@ -276,6 +368,9 @@ struct TemplateFile {
     /// `false`: its members hold no `max` slot and aren't workers to the watch (D116).
     #[serde(default = "yes")]
     slot: bool,
+    /// Its members' released lives fold into one `stats` run (D273).
+    #[serde(default)]
+    fold: bool,
 }
 
 fn yes() -> bool {
@@ -303,6 +398,9 @@ pub struct Paths {
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
     /// [`crate::credentials::git_credential_helpers`] under [`Paths::of`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
+    /// The token this host's gh holds for a login, `None` when it holds none;
+    /// [`crate::github::token_for`] under [`Paths::of`]; tests supply their own.
+    pub gh_token: fn(&str) -> Option<String>,
     /// loopherd's config dir, holding `config.toml` beside the definitions.
     pub config: PathBuf,
     /// The authority's herd definitions.
@@ -378,18 +476,19 @@ impl Paths {
         Paths::of(&crate::authority::EmbeddedAuthority::from_env()?)
     }
 
-    /// `authority`'s herd definitions and local paths, with the config dir
-    /// from [`config_dir_from_env`].
+    /// `authority`'s herd definitions, config dir and local paths.
     pub fn of(authority: &crate::authority::EmbeddedAuthority) -> Result<Paths> {
         let home = home_from_env()?;
         let local = authority.local_paths();
         let state = local.state.to_path_buf();
+        let config = local.config.context(crate::dirs::Unset::Config)?;
         let definitions_dir = local.definitions.context(crate::dirs::Unset::Config)?;
         let claude_config_dir = crate::credentials::claude_config_dir(&|n| std::env::var_os(n));
         Ok(Paths {
             env: |name| std::env::var_os(name),
             credential_helpers: crate::credentials::git_credential_helpers,
-            config: config_dir_from_env().context(crate::dirs::Unset::Config)?,
+            gh_token: crate::github::token_for,
+            config: config.to_path_buf(),
             definitions_dir: definitions_dir.to_path_buf(),
             definitions: authority.shared_herds(),
             claude_json: claude_config_dir
@@ -424,6 +523,8 @@ impl Paths {
         Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
+            // Every login is logged in, so only a test that asks sees one missing.
+            gh_token: |_| Some("token".into()),
             config: config.to_path_buf(),
             definitions_dir: definitions.folder().to_path_buf(),
             definitions,
@@ -465,6 +566,8 @@ pub struct AddRequest {
     pub focus: bool,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: Probe,
+    /// Whose request this is; `None` is the host's own person.
+    pub requester: Option<Requester>,
 }
 
 #[derive(Debug)]
@@ -492,6 +595,7 @@ pub fn add(
     inherited_workspace: Option<&str>,
 ) -> Result<Added> {
     let spawn_req = resolve(paths, req)?;
+    crate::spawn::ensure_name_here(ledger, &spawn_req.name).context("name")?;
     let member_of = spawn_req.member_of.as_ref();
     let attended = member_of.is_some_and(|m| m.attended.is_some());
     let max = match member_of.is_some_and(|m| m.no_slot) {
@@ -538,23 +642,33 @@ pub fn add(
     })
 }
 
-/// How many unretired ledger entries belong to `herd`, not counting its
-/// lead or members that hold no slot.
+/// How many unretired ledger entries of this host's belong to `herd`, not
+/// counting its lead or members that hold no slot: `max` is each host's.
 pub fn members(ledger: &dyn Ledger, herd: &str) -> Result<usize> {
     let entries = ledger.entries().context("ledger")?;
+    let here = ledger.host();
     Ok(entries
         .values()
         .filter(|e| holds_slot(e) && e.herd.as_deref() == Some(herd))
+        .filter(|e| e.hosted_elsewhere(here).is_none())
         .count())
 }
 
-/// Whether `herd` has a herd file in `herds` or any ledger record, retired included.
+/// Whether `herd` has a herd file in `herds` or any ledger record, retired
+/// included. Fails with why `herds` can't tell, for a herd the ledger lacks.
 pub fn known(herds: &dyn Herds, ledger: &dyn Ledger, herd: &str) -> Result<bool> {
-    if is_name(herd) && herds.defines(herd).unwrap_or(false) {
+    let defined = match is_name(herd) {
+        true => herds.defines(herd),
+        false => Ok(false),
+    };
+    if matches!(defined, Ok(true)) {
         return Ok(true);
     }
     let entries = ledger.entries().context("ledger")?;
-    Ok(entries.values().any(|e| e.herd.as_deref() == Some(herd)))
+    if entries.values().any(|e| e.herd.as_deref() == Some(herd)) {
+        return Ok(true);
+    }
+    defined.with_context(|| format!("herd {herd}"))
 }
 
 /// Whether `record` counts against its herd's queue `max`: an open worker
@@ -642,12 +756,27 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 /// queue if it has one.
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
-    let checks = MemberChecks {
-        repo: expand_home(&file.repo, &paths.home),
-        done: checks_of(&file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
-    };
-    Ok((checks, queue_in(&file, paths, herd)?))
+    Ok((
+        checks_in(&file, paths, herd)?,
+        queue_in(&file, paths, herd)?,
+    ))
+}
+
+/// `herd`'s members' checks alone, which a second default herd on its
+/// repo doesn't fail as it fails the queue.
+pub fn member_checks(paths: &Paths, herd: &str) -> Result<MemberChecks> {
+    checks_in(&load(paths, herd).context("herd")?, paths, herd)
+}
+
+fn checks_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<MemberChecks> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
+    Ok(MemberChecks {
+        repo: local_repo(paths, &local, herd, &file.repo),
+        done: checks_of(file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
+    })
 }
 
 /// Each template's `done` and `merged` checks, and the repo they run in.
@@ -661,6 +790,8 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
     let Some(queue) = &file.queue else {
         return Ok(None);
     };
+    one_default(paths, herd, file).with_context(|| shown(&*paths.definitions, herd))?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     let mut templates = BTreeMap::new();
     let mut attended = BTreeSet::new();
     let mut slotless = BTreeSet::new();
@@ -676,9 +807,11 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
             slotless.insert(name.clone());
         }
     }
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
     Ok(Some(Queue {
-        done: checks_of(file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+        done: checks_of(file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
         locks: card_commands(file)?,
         after_merge: file.after_merge.clone(),
         templates,
@@ -687,22 +820,23 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
         slotless,
         source: queue.source.clone(),
         backlog: queue.backlog.clone(),
-        max: queue.max as usize,
+        max: host_max(&local, herd).unwrap_or(queue.max as usize),
         low_at: queue.low_at() as usize,
         max_waiting: queue.max_waiting.map(|w| w as usize),
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
     }))
 }
 
 /// Each template's check named `field`, for those that have one.
 fn checks_of(
     file: &HerdFile,
+    account: Option<&str>,
     field: &'static str,
     command: fn(&TemplateFile) -> Option<&str>,
 ) -> Result<BTreeMap<String, MemberCheck>> {
     let mut checks = BTreeMap::new();
     for (name, template) in &file.template {
-        if let Some(check) = MemberCheck::of(template, field, command(template))
+        if let Some(check) = MemberCheck::of(template, field, command(template), account)
             .with_context(|| format!("template {name}"))?
         {
             checks.insert(name.clone(), check);
@@ -761,6 +895,8 @@ pub struct MemberCheck {
     text: String,
     command: Template,
     branch: Option<Template>,
+    /// What `{gh_account}` fills with on this host, if anything does.
+    account: Option<String>,
 }
 
 impl MemberCheck {
@@ -769,11 +905,12 @@ impl MemberCheck {
         template: &TemplateFile,
         field: &'static str,
         command: Option<&str>,
+        account: Option<&str>,
     ) -> Result<Option<MemberCheck>> {
         let Some(text) = command else {
             return Ok(None);
         };
-        let Some(command) = pattern(command, &template.params, &BUILT_INS).context(field)? else {
+        let Some(command) = pattern(command, &template.params, &CHECK_KEYS).context(field)? else {
             return Ok(None);
         };
         let branch = pattern(
@@ -786,6 +923,7 @@ impl MemberCheck {
             text: text.to_string(),
             command,
             branch,
+            account: account.map(String::from),
         }))
     }
 
@@ -804,8 +942,18 @@ impl MemberCheck {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        values.insert("herd", member.herd.as_deref().unwrap_or_default());
+        let herd = member.herd.as_deref().unwrap_or_default();
+        values.insert("herd", herd);
         values.insert("name", &member.name);
+        if self.command.uses(GH_ACCOUNT) {
+            let Some(account) = &self.account else {
+                bail!(
+                    "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
+                    gh_account::RECORD_ONE
+                );
+            };
+            values.insert(GH_ACCOUNT, account);
+        }
         let branch = match (&member.branch, &self.branch) {
             (Some(recorded), _) => recorded.clone(),
             (None, Some(pattern)) => pattern.render(&values)?,
@@ -885,8 +1033,52 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         let pane = a.return_pane.clone().unwrap_or_default();
         ("shepherd_pane".to_string(), pane)
     });
-    let gh_account = gh_account(paths, &req.herd, &checked.prompt)
+    // A broken config.toml leaves the herd's own repo and account, except on a
+    // paired machine, which runs as joined and must not miss its own.
+    let local = match crate::config::read(&config_file(paths)) {
+        Ok(local) => local,
+        Err(e) if crate::serve::paired_url(paths.config_dir()).is_some() => {
+            bail!("{e:#}; this machine holds a pairing, so add needs it readable")
+        }
+        Err(_) => ConfigFile::default(),
+    };
+    let joined = local.joined();
+    let repo = local_repo(paths, &local, &req.herd, &herd.repo);
+    let host = || {
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into())
+    };
+    if joined && !repo.is_dir() {
+        bail!(
+            "{herd_name}'s repo {} isn't on {host}; clone it there or set [repos] {herd_name} in config.toml",
+            repo.display(),
+            herd_name = req.herd,
+            host = host(),
+        );
+    }
+    let host_account = local.gh_accounts.get(&req.herd).filter(|_| joined);
+    let gh_account = gh_account(paths, &req.herd, &checked.prompt, host_account)
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
+    if let Some((_, account)) = &gh_account
+        && joined
+        && (paths.gh_token)(account).is_none()
+    {
+        bail!("{}", gh_account::not_logged_in(account, &host(), &req.herd));
+    }
+    if let Some(account) = gh_account::on_this_host(paths, &local, &req.herd)
+        && let Some(other) = gh_account::other_login(&checked.prompt.text, &account)
+    {
+        bail!(
+            "template {}'s prompt names {other}; write {{gh_account}} so it pushes as {account} on {}",
+            req.template,
+            host(),
+        );
+    }
+    let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
+    let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
+    let shepherd = (
+        SHEPHERD.to_string(),
+        crate::context::shepherd_named(herd.shepherd.as_deref()),
+    );
 
     let name = match &checked.name {
         Some(pattern) => pattern.render(&values)?,
@@ -904,7 +1096,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     };
 
     Ok(SpawnRequest {
-        repo: expand_home(&herd.repo, &paths.home),
+        repo,
         name,
         worktree: checkout,
         workspace: herd.workspace.clone(),
@@ -915,14 +1107,19 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         ready_timeout: req.ready_timeout,
         shell_timeout: SHELL_TIMEOUT,
         claude_args: [&herd.args[..], &template.args, &req.claude_args].concat(),
+        shepherd: None,
         member_of: Some(MemberOf {
             herd: req.herd.clone(),
             template: Some(req.template.clone()),
             params,
-            values: shepherd_pane.into_iter().chain(gh_account).collect(),
+            values: (shepherd_pane.into_iter().chain(gh_account))
+                .chain([requested_by, shepherd])
+                .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
+            fold: template.fold,
             attended,
+            started_by: requester.started_by(),
         }),
     })
 }
@@ -981,10 +1178,15 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     } else {
         &[]
     };
-    let prompt_keys = [&BUILT_INS[..], &[GH_ACCOUNT], attended_keys].concat();
+    let prompt_keys = [
+        &BUILT_INS[..],
+        &[GH_ACCOUNT, REQUESTED_BY, SHEPHERD],
+        attended_keys,
+    ]
+    .concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
-    pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
-    pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
+    pattern(template.done.as_deref(), &template.params, &CHECK_KEYS).context("done")?;
+    pattern(template.merged.as_deref(), &template.params, &CHECK_KEYS).context("merged")?;
     pattern(template.locks.as_deref(), &template.params, &CARD_KEYS).context("locks")?;
     Ok(CheckedTemplate {
         name,
@@ -1004,10 +1206,22 @@ pub struct LeadConfig {
     pub args: Vec<String>,
     pub switches: Switches,
     pub review_rounds: u32,
+    /// `{gh_account}` and the herd's recorded account, when the prompt uses it.
+    pub gh_account: Option<(String, String)>,
+    /// `shepherd`, or `shepherd-<name>` for a herd file naming one.
+    pub shepherd: String,
 }
 
 /// Placeholders a lead's prompt may use.
-pub const LEAD_KEYS: [&str; 5] = ["name", "herd", "worktree", "switches", "review_rounds"];
+pub const LEAD_KEYS: [&str; 7] = [
+    "name",
+    "herd",
+    "worktree",
+    "switches",
+    "review_rounds",
+    GH_ACCOUNT,
+    SHEPHERD,
+];
 
 pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
     let file = load(paths, herd).context("herd")?;
@@ -1016,14 +1230,19 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
     let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths).context("lead")?;
     check_lead_prompt(&prompt).context("lead")?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let host_account = local.gh_accounts.get(herd).filter(|_| local.joined());
+    let gh_account = gh_account(paths, herd, &prompt, host_account).context("lead")?;
     let defaults = lead_defaults(paths)?;
     Ok(LeadConfig {
-        repo: expand_home(&file.repo, &paths.home),
+        repo: local_repo(paths, &local, herd, &file.repo),
         workspace: file.workspace,
         prompt,
         switches: lead.switches().over(&defaults),
         review_rounds: lead.switches().review_rounds_over(&defaults).0,
         args: lead.args.unwrap_or(file.args),
+        gh_account,
+        shepherd: crate::context::shepherd_named(file.shepherd.as_deref()),
     })
 }
 
@@ -1061,17 +1280,34 @@ pub fn template_attended(paths: &Paths, herd: &str, template: &str) -> Result<Op
         .map(|t| t.attended))
 }
 
-/// The repo a herd's file names, with a leading `~` expanded, even while a
-/// value in it is invalid (an unfilled queue source); a file that doesn't
+/// A herd's repo on this machine (`[repos]`, else its file's), even while a
+/// value in its file is invalid (an unfilled queue source); a file that doesn't
 /// parse is still an error.
 pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
-    Ok(expand_home(&load_unchecked(paths, herd)?.repo, &paths.home))
+    let file = load_unchecked(paths, herd)?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    Ok(local_repo(paths, &local, herd, &file.repo))
+}
+
+/// `herd`'s repo on this machine: `[repos] <herd>` in `config.toml`, else
+/// `repo`, the herd file's; a leading `~` expands to this machine's home.
+fn local_repo(paths: &Paths, local: &ConfigFile, herd: &str, repo: &str) -> PathBuf {
+    let repo = local.repos.get(herd).map_or(repo, String::as_str);
+    expand_home(repo, &paths.home)
+}
+
+/// `[max] <herd>` in this machine's `config.toml`, which overrides the herd's `max` here.
+fn host_max(local: &ConfigFile, herd: &str) -> Option<usize> {
+    local.max.get(herd).map(|&max| max as usize)
 }
 
 /// A herd's file parsed without checking its values.
 fn load_unchecked(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
-    toml::from_str(&herds.read(herd)?).with_context(|| shown(herds, herd))
+    let text = herds.read(herd)?;
+    one_new_tasks(&text, "lead")
+        .and_then(|()| Ok(toml::from_str(&text)?))
+        .with_context(|| shown(herds, herd))
 }
 
 /// A herd's lead's switches and sandbox mode, without reading its prompt.
@@ -1172,6 +1408,18 @@ pub fn lead_switches(paths: &Paths, herd: &str) -> Result<Switches> {
     Ok(lead_sandbox(paths, herd)?.0)
 }
 
+/// How many times a herd's lands gate again on a base that moved under their gate.
+pub fn lead_regate_rounds(paths: &Paths, herd: &str) -> Result<u32> {
+    let file = load(paths, herd).context("herd")?;
+    let lead = file
+        .lead
+        .with_context(|| format!("herd: {herd} has no [lead]"))?;
+    if let Some(rounds) = lead.regate_rounds {
+        return Ok(rounds);
+    }
+    Ok(lead.switches().regate_rounds_over(&lead_defaults(paths)?).0)
+}
+
 /// How `herd`'s lead is kept from merging: `None` without a `[lead]`, or
 /// with `merge` on, which ignores `merge_guard`.
 pub fn merge_guard(paths: &Paths, herd: &str) -> Result<Option<MergeGuard>> {
@@ -1190,7 +1438,16 @@ pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
     let file = load(paths, herd).context("herd")?;
     Ok(file
         .lead
-        .is_some_and(|lead| lead.guards_by_credentials(paths)))
+        .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths))))
+}
+
+/// Whether `herd`'s own `[lead]` sets `merge_guard = "credentials"`, whatever
+/// any machine's `[lead_defaults]` says of `merge`.
+pub fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
+    let file = load(paths, herd).context("herd")?;
+    Ok(file
+        .lead
+        .is_some_and(|lead| lead.merge_guard == MergeGuard::Credentials))
 }
 
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
@@ -1235,10 +1492,42 @@ fn lead_defaults(paths: &Paths) -> Result<SwitchValues> {
     Ok(file.lead_defaults.unwrap_or_default())
 }
 
+/// A broken `config.toml`, which `herds` and doctor report, counts as every
+/// switch off, keeping a credentials lead confined.
+fn lead_defaults_or_off(paths: &Paths) -> SwitchValues {
+    lead_defaults(paths).unwrap_or_default()
+}
+
+/// Refuses `defaults` as `config.toml`'s new `[lead_defaults]` when a herd
+/// that passes `herds`' checks now would fail them under `defaults`.
+pub fn refuse_breaking_lead_defaults(paths: &Paths, defaults: &SwitchValues) -> Result<()> {
+    let herds = &*paths.definitions;
+    let mut broken = vec![];
+    for herd in herds.names()? {
+        if checked(&herd, paths).is_ok()
+            && check(&herd, &herds.read(&herd)?, paths, defaults).is_err()
+        {
+            broken.push(herd);
+        }
+    }
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let fixes: Vec<_> = (broken.iter())
+        .map(|herd| format!("loopherd herd set {herd} lead.merge true"))
+        .collect();
+    bail!(
+        "refused, {} is unchanged: the new lead defaults would make {} {} invalid; run {} first",
+        config_file(paths).display(),
+        if broken.len() == 1 { "herd" } else { "herds" },
+        broken.join(", "),
+        fixes.join(" and ")
+    )
+}
+
 impl LeadFile {
-    fn guards_by_credentials(&self, paths: &Paths) -> bool {
-        let defaults = lead_defaults(paths).unwrap_or_default();
-        !self.switches().over(&defaults).merge && self.merge_guard == MergeGuard::Credentials
+    fn guards_by_credentials(&self, defaults: &SwitchValues) -> bool {
+        !self.switches().over(defaults).merge && self.merge_guard == MergeGuard::Credentials
     }
 
     fn switches(&self) -> SwitchValues {
@@ -1246,11 +1535,12 @@ impl LeadFile {
             merge: self.merge,
             install: self.install,
             rebase: self.rebase,
-            new_cards: self.new_cards,
+            new_tasks: self.new_tasks,
             design_escalation: self.design_escalation,
             blocked_dialogs: self.blocked_dialogs,
             follow_ups_ready: self.follow_ups_ready,
             review_rounds: self.review_rounds,
+            regate_rounds: self.regate_rounds,
         }
     }
 }
@@ -1309,7 +1599,7 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
         // Init on Windows once wrote repo lines with git-breaking \\?\ prefixes.
-        _ => dunce::simplified(Path::new(path)).to_path_buf(),
+        _ => crate::worktree::plain_path(Path::new(path)),
     }
 }
 
@@ -1327,15 +1617,37 @@ pub fn keepers(herds: &dyn crate::authority::Herds) -> Result<Vec<(String, Strin
     Ok(keepers)
 }
 
-/// Every herd file in `paths.definitions`, sorted by herd name, with a usage line
-/// per template. Exits 1 if `config.toml` or any herd file is invalid; warns,
-/// without changing the exit, when panes are labelled but Claude's `settings`
-/// lack the prompt hook that clears a label.
+/// Where a live shepherd of a name runs, if one does.
+pub type Holder<'a> = &'a dyn Fn(&str) -> Result<Option<String>>;
+
+/// Every herd file in `paths.definitions`, sorted by herd name, with its
+/// shepherd, whether `holder` finds it live, and a usage line per template.
+/// Exits 1 if `config.toml` or any herd file is invalid; warns, without
+/// changing the exit, when panes are labelled but Claude's `settings` lack the
+/// prompt hook that clears a label.
 pub fn herds(
     paths: &Paths,
     paused: &dyn crate::authority::Paused,
     settings: &Path,
+    holder: Holder,
 ) -> Result<(String, i32)> {
+    let mut held = BTreeMap::new();
+    let mut shepherd_line = |name: String| {
+        let live = held
+            .entry(name.clone())
+            .or_insert_with(|| match holder(&name) {
+                Ok(Some(place)) => format!("live in {place}"),
+                Ok(None) => "not live".into(),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    format!(
+                        "liveness unknown: {}",
+                        why.lines().next().unwrap_or_default()
+                    )
+                }
+            });
+        format!("  shepherd {name}, {live}")
+    };
     let mut lines = Vec::new();
     let mut code = 0;
     let defaults = match crate::config::read(&config_file(paths)) {
@@ -1384,10 +1696,21 @@ pub fn herds(
                     Some(pause) => format!("paused {}", pause.when()),
                     None => "paused no".into(),
                 };
-                lines.extend(describe(&herd, &parsed, &paused, defaults.as_ref()));
-                if let Some(account) = crate::init::recorded_account(paths, &herd) {
-                    lines.push(format!("  gh account: {account}"));
-                }
+                let mut described = describe(&herd, &parsed, &paused, defaults.as_ref());
+                let usages = described.split_off(1);
+                lines.extend(described);
+                lines.push(shepherd_line(crate::context::shepherd_named(
+                    parsed.shepherd.as_deref(),
+                )));
+                lines.extend(usages);
+                lines.extend(gh_account_line(paths, &herd));
+                lines.extend(host_max_line(paths, &herd));
+                let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+                lines.extend(
+                    gh_account::faults(paths, &local, &herd)
+                        .into_iter()
+                        .map(|fault| format!("  warning: {}; {}", fault.what, fault.fix)),
+                );
                 let installs = parsed.lead.as_ref().is_some_and(|lead| {
                     lead.switches()
                         .over(defaults.as_ref().unwrap_or(&SwitchValues::default()))
@@ -1401,7 +1724,7 @@ pub fn herds(
                 let credentials = parsed
                     .lead
                     .as_ref()
-                    .is_some_and(|lead| lead.guards_by_credentials(paths));
+                    .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths)));
                 if paths.native_windows && credentials {
                     let (why, fix) =
                         crate::sandbox::windows_credentials_refusal(&format!("lead-{herd}"), &herd);
@@ -1425,6 +1748,70 @@ pub fn herds(
         lines.insert(at, warning);
     }
     Ok((lines.join("\n"), code))
+}
+
+/// A herd and the shepherd over it (D336).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shepherded {
+    pub herd: String,
+    /// `shepherd`, or `shepherd-<name>` for a herd file naming one.
+    pub shepherd: String,
+    pub repo: PathBuf,
+    /// The line `herds` prints for a file that fails its checks, whose
+    /// `shepherd` and `repo` were still read.
+    pub problem: Option<String>,
+}
+
+/// Each herd with its shepherd, sorted by herd, a file failing `herds`'
+/// checks included while its `repo` and `shepherd` can still be read; and
+/// the line `herds` prints for each file whose shepherd can't be.
+pub fn shepherds(paths: &Paths) -> Result<(Vec<Shepherded>, Vec<String>)> {
+    let mut herds = Vec::new();
+    let mut unknown = Vec::new();
+    for herd in paths.definitions.names()? {
+        let (repo, key, problem) = match checked(&herd, paths) {
+            Ok(parsed) => (parsed.repo, parsed.shepherd, None),
+            Err(line) => match lenient_shepherd(paths, &herd) {
+                Some((repo, key)) => (repo, key, Some(line)),
+                None => {
+                    unknown.push(line);
+                    continue;
+                }
+            },
+        };
+        herds.push(Shepherded {
+            shepherd: crate::context::shepherd_named(key.as_deref()),
+            repo: expand_home(&repo, &paths.home),
+            herd,
+            problem,
+        });
+    }
+    Ok((herds, unknown))
+}
+
+/// The `repo` and valid `shepherd` key of a herd file that is TOML but fails
+/// other checks.
+fn lenient_shepherd(paths: &Paths, herd: &str) -> Option<(String, Option<String>)> {
+    let table: toml::Table = toml::from_str(&paths.definitions.read(herd).ok()?).ok()?;
+    let repo = table.get("repo")?.as_str()?.to_string();
+    Some((repo, shepherd_in(&table)?))
+}
+
+/// The valid `shepherd` key `herd`'s file sets, `Some(None)` when it sets
+/// none, read without the file's other checks; `None` when the file or the
+/// key can't be read.
+pub fn shepherd_key(paths: &Paths, herd: &str) -> Option<Option<String>> {
+    let table: toml::Table = toml::from_str(&paths.definitions.read(herd).ok()?).ok()?;
+    shepherd_in(&table)
+}
+
+fn shepherd_in(table: &toml::Table) -> Option<Option<String>> {
+    let Some(value) = table.get("shepherd") else {
+        return Some(None);
+    };
+    let key = value.as_str()?;
+    crate::context::check_shepherd_key(key).ok()?;
+    Some(Some(key.to_string()))
 }
 
 /// `herds`' line for a herd someone other than the host's person keeps, or whose keeper is no one.
@@ -1475,34 +1862,107 @@ pub fn checked_repo(paths: &Paths, herd: &str) -> std::result::Result<PathBuf, S
 /// `herd`'s definition read and checked, or `herds`' line calling it
 /// invalid, or why `herd` can't name one.
 fn checked(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
+    checked_by(herd, paths, true)
+}
+
+/// [`checked`] without the check against the other herd files, for a
+/// command a second default herd on the repo mustn't stop.
+fn checked_alone(herd: &str, paths: &Paths) -> std::result::Result<HerdFile, String> {
+    checked_by(herd, paths, false)
+}
+
+fn checked_by(
+    herd: &str,
+    paths: &Paths,
+    one_default_too: bool,
+) -> std::result::Result<HerdFile, String> {
     let herds = &*paths.definitions;
     let file = herds.location(herd).map_err(|e| format!("{e:#}"))?;
     herds
         .read(herd)
         // The store's read names the file; this message names it already.
         .map_err(|e| anyhow::anyhow!("{}", e.root_cause()))
-        .and_then(|text| check(herd, &text, paths, Fix::Commands))
-        .and_then(|parsed| one_default(paths, herd, &parsed).map(|()| parsed))
+        .and_then(|text| check(herd, &text, paths, &lead_defaults_or_off(paths)))
+        .and_then(|parsed| match one_default_too {
+            true => one_default(paths, herd, &parsed).map(|()| parsed),
+            false => Ok(parsed),
+        })
         .map_err(|e| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             format!("invalid {name}: {}", format!("{e:#}").trim_end())
         })
 }
 
-/// How a refusal from `check` tells its reader to fix the herd.
-#[derive(Clone, Copy)]
+/// How a `CredentialsRefusal` tells its reader to fix the herd.
+#[derive(Debug, Clone, Copy)]
 enum Fix {
     /// Commands that edit the file as it stands.
     Commands,
-    /// What the edit must leave, for a `herd set` or `herd unset` of a valid
-    /// file, which a refusal leaves unchanged.
+    /// What the edit must leave, for a `herd set` or `herd unset`, which a
+    /// refusal leaves unchanged.
     Edit,
 }
 
+/// The rule a credentials lead's herd breaks.
+#[derive(Debug, Clone, Copy)]
+enum CredentialsRule {
+    /// The `lead` or `worker` table opens every Unix socket.
+    Sockets(&'static str),
+    /// The workers may run unsandboxed.
+    Workers(WorkerSandbox),
+}
+
+impl CredentialsRule {
+    fn same_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Sockets(table), Self::Sockets(other)) => table == other,
+            (Self::Workers(_), Self::Workers(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// `check`'s refusal of a credentials lead, typed so an edit can tell
+/// whether the file broke the same rule before it.
+#[derive(Debug)]
+struct CredentialsRefusal {
+    herd: String,
+    rule: CredentialsRule,
+    fix: Fix,
+}
+
+impl std::fmt::Display for CredentialsRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let herd = &self.herd;
+        match self.rule {
+            CredentialsRule::Sockets("lead") => write!(
+                f,
+                "lead: can't start with merge_guard = \"credentials\": {}",
+                sockets_refusal(herd, "lead", self.fix)
+            ),
+            CredentialsRule::Sockets(table) => write!(
+                f,
+                "{table}: can't start sandboxed with merge_guard = \"credentials\": {}",
+                sockets_refusal(herd, table, self.fix)
+            ),
+            CredentialsRule::Workers(sandbox) => write!(
+                f,
+                "lead: can't start with merge_guard = \"credentials\": {}",
+                workers_refusal(herd, sandbox, self.fix)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CredentialsRefusal {}
+
 /// `text` parsed as a herd file and checked as far as `add` and `lead` would
-/// before knowing any params.
-fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
+/// before knowing any params, with `defaults` as the lead defaults.
+fn check(herd: &str, text: &str, paths: &Paths, defaults: &SwitchValues) -> Result<HerdFile> {
     let parsed = parse(text)?;
+    if let Some(key) = &parsed.shepherd {
+        crate::context::check_shepherd_key(key)?;
+    }
     for (name, template) in &parsed.template {
         check_template(name, template, paths)?;
     }
@@ -1510,12 +1970,14 @@ fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
         let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths);
         prompt.and_then(|p| check_lead_prompt(&p)).context("lead")?;
         check_mcp_servers(&lead.mcp_servers).context("lead")?;
-        let credentials = lead.guards_by_credentials(paths);
+        let credentials = lead.guards_by_credentials(defaults);
+        let refuse = |rule| CredentialsRefusal {
+            herd: herd.to_string(),
+            rule,
+            fix: Fix::Commands,
+        };
         if credentials && lead.unix_sockets == Some(UnixSockets::All) {
-            bail!(
-                "lead: can't start with merge_guard = \"credentials\": {}",
-                sockets_refusal(herd, "lead", fix)
-            );
+            return Err(refuse(CredentialsRule::Sockets("lead")).into());
         }
         let worker = parsed.worker.as_ref();
         if credentials
@@ -1523,17 +1985,11 @@ fn check(herd: &str, text: &str, paths: &Paths, fix: Fix) -> Result<HerdFile> {
                 w.sandbox != WorkerSandbox::Off && w.unix_sockets == Some(UnixSockets::All)
             })
         {
-            bail!(
-                "worker: can't start sandboxed with merge_guard = \"credentials\": {}",
-                sockets_refusal(herd, "worker", fix)
-            );
+            return Err(refuse(CredentialsRule::Sockets("worker")).into());
         }
         let workers = worker.map(|w| w.sandbox).unwrap_or_default();
         if credentials && workers != WorkerSandbox::Require {
-            bail!(
-                "lead: can't start with merge_guard = \"credentials\": {}",
-                workers_refusal(herd, workers, fix)
-            );
+            return Err(refuse(CredentialsRule::Workers(workers)).into());
         }
     }
     if let Some(worker) = &parsed.worker {
@@ -1573,6 +2029,16 @@ pub fn credentials_with_workers_unrequired(herd: &str, sandbox: WorkerSandbox) -
     )
 }
 
+/// The `herd set` commands that switch herd `herd`'s lead to `merge_guard =
+/// "credentials"`, requiring its workers' sandbox first where it doesn't yet.
+pub fn set_credentials_guard(paths: &Paths, herd: &str) -> String {
+    let set_guard = format!("loopherd herd set {herd} lead.merge_guard '\"credentials\"'");
+    match worker(paths, herd).map(|w| w.sandbox) {
+        Ok(WorkerSandbox::Require) => set_guard,
+        _ => format!("loopherd herd set {herd} worker.sandbox '\"require\"', then {set_guard}"),
+    }
+}
+
 fn workers_unrequired(sandbox: WorkerSandbox) -> String {
     format!(
         "its workers must run sandboxed, or it could have one merge or force-push as you, and \
@@ -1610,7 +2076,12 @@ fn check_mcp_servers(servers: &[String]) -> Result<()> {
 /// form: its prompt files and credentials are on the herd's host.
 pub fn describe_served(herd: &str, text: &str, paused: &str) -> Vec<String> {
     match parse(text) {
-        Ok(parsed) => describe(herd, &parsed, paused, None),
+        Ok(parsed) => {
+            let mut lines = describe(herd, &parsed, paused, None);
+            let shepherd = crate::context::shepherd_named(parsed.shepherd.as_deref());
+            lines.insert(1, format!("  shepherd {shepherd}"));
+            lines
+        }
         Err(e) => vec![format!(
             "invalid {herd}.toml: {}",
             format!("{e:#}").trim_end()
@@ -1668,7 +2139,11 @@ fn describe(
             format!("  switches: {}", switch_sources(&lead.switches(), defaults)),
             format!(
                 "  review_rounds: {}",
-                review_rounds_source(&lead.switches(), defaults)
+                rounds_source(defaults, |d| lead.switches().review_rounds_over(d))
+            ),
+            format!(
+                "  regate_rounds: {}",
+                rounds_source(defaults, |d| lead.switches().regate_rounds_over(d))
             ),
             match lead.mcp_servers.is_empty() {
                 true => "  mcp_servers: none".into(),
@@ -1768,11 +2243,14 @@ fn switch_sources(own: &SwitchValues, defaults: Option<&SwitchValues>) -> String
         .join(", ")
 }
 
-fn review_rounds_source(own: &SwitchValues, defaults: Option<&SwitchValues>) -> String {
+fn rounds_source(
+    defaults: Option<&SwitchValues>,
+    over: impl FnOnce(&SwitchValues) -> (u32, &'static str),
+) -> String {
     let Some(defaults) = defaults else {
         return "unknown until config.toml is fixed".into();
     };
-    let (rounds, source) = own.review_rounds_over(defaults);
+    let (rounds, source) = over(defaults);
     format!("{rounds} ({source})")
 }
 
@@ -1794,21 +2272,83 @@ fn pattern(text: Option<&str>, params: &[String], built_ins: &[&str]) -> Result<
 /// Placeholders every template gets, so no param may take their names.
 const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
-/// The prompt placeholder for the gh account the herd's checks run as (D308).
+/// The placeholder for the gh account the herd's checks run as (D308), which
+/// the host that runs a prompt or check fills.
 const GH_ACCOUNT: &str = "gh_account";
+/// Placeholders a `done` or `merged` check may use beside its params.
+const CHECK_KEYS: [&str; 6] = ["name", "herd", "branch", "worktree", "pane", GH_ACCOUNT];
+/// The person who asked for the member, and their linked GitHub login (D278 item 5).
+const REQUESTED_BY: &str = "requested_by";
+/// The herdr name of the member's shepherd, for a prompt that pings it (D336 item 7).
+const SHEPHERD: &str = "shepherd";
 
-/// `herd`'s recorded gh account, for a prompt that uses `{gh_account}`.
-fn gh_account(paths: &Paths, herd: &str, prompt: &Prompt) -> Result<Option<(String, String)>> {
+/// The gh account for a prompt that uses `{gh_account}`: this host's own
+/// for `herd` when it names one, else the herd's recorded account.
+fn gh_account(
+    paths: &Paths,
+    herd: &str,
+    prompt: &Prompt,
+    host_account: Option<&String>,
+) -> Result<Option<(String, String)>> {
     if !Template::parse(&prompt.text)?.uses(GH_ACCOUNT) {
         return Ok(None);
     }
-    let Some(account) = crate::init::recorded_account(paths, herd) else {
+    let account = host_account
+        .cloned()
+        .or_else(|| crate::init::recorded_account(paths, herd));
+    let Some(account) = account else {
         bail!(
-            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; name it with \
-             `gh auth token --user <login>` in a template's merged check"
+            "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
+            gh_account::RECORD_ONE
         );
     };
     Ok(Some((GH_ACCOUNT.to_string(), account)))
+}
+
+/// `herds`' line for the gh account `herd`'s prompts act as on this machine,
+/// marked as this host's on a joined one, whose own account it may be.
+pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let account = gh_account::on_this_host(paths, &local, herd)?;
+    let here = if local.joined() { " (this host)" } else { "" };
+    Some(format!("  gh account: {account}{here}"))
+}
+
+/// The gh token a lead on a joined machine lands `herd`'s PRs with: its
+/// account on this host's gh. `None` on the herd's host, whose lead merges
+/// as that host's own gh login.
+pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
+    // As `add` reads it: only a paired machine needs its config.toml to merge.
+    let local = match crate::config::read(&config_file(paths)) {
+        Ok(local) => local,
+        Err(e) if crate::serve::paired_url(paths.config_dir()).is_some() => {
+            bail!("{e:#}; this machine holds a pairing, so land needs it readable")
+        }
+        Err(_) => return Ok(None),
+    };
+    if !local.joined() {
+        return Ok(None);
+    }
+    let host =
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    let Some(account) = gh_account::on_this_host(paths, &local, herd) else {
+        bail!(
+            "herd {herd} records no gh account for {host}'s lead to merge as; \
+             set [gh_accounts] {herd} in config.toml, or {}",
+            gh_account::RECORD_ONE
+        );
+    };
+    let token = (paths.gh_token)(&account)
+        .with_context(|| gh_account::not_logged_in(&account, &host, herd))?;
+    Ok(Some(token))
+}
+
+/// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
+pub fn host_max_line(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let max = host_max(&local, herd)?;
+    load(paths, herd).ok()?.queue?;
+    Some(format!("  max: {max} (this host)"))
 }
 
 /// Fails as `feed` does when `herd` has no herd file.
@@ -1819,16 +2359,11 @@ pub fn require(paths: &Paths, herd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `herd` can name a herd file.
-pub fn is_name(herd: &str) -> bool {
-    !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
-}
+pub use crate::herd_log::is_name;
 
 fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
     let herds = &*paths.definitions;
-    let file = parse(&herds.read(herd)?).with_context(|| shown(herds, herd))?;
-    one_default(paths, herd, &file).with_context(|| shown(herds, herd))?;
-    Ok(file)
+    parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
 /// Fails when another herd file on `file`'s repo also sets `default` (D280).
@@ -1871,6 +2406,7 @@ fn shown(herds: &dyn Herds, herd: &str) -> String {
 }
 
 fn parse(text: &str) -> Result<HerdFile> {
+    one_new_tasks(text, "lead")?;
     let parsed: HerdFile = toml::from_str(text)?;
     for (name, template) in &parsed.template {
         validate(template).with_context(|| format!("template {name}"))?;
@@ -1887,20 +2423,31 @@ fn parse(text: &str) -> Result<HerdFile> {
     Ok(parsed)
 }
 
-/// A herd's `[queue] max_waiting`, `None` when unset. A file that won't load
-/// is an error, which the herd's own warning reports.
-pub fn max_waiting(paths: &Paths, herd: &str) -> Result<Option<usize>> {
-    if !paths.definitions.present(herd)? {
-        return Ok(None);
-    }
-    let file = load_unchecked(paths, herd)?;
-    let Some(waiting) = file.queue.and_then(|q| q.max_waiting) else {
-        return Ok(None);
+/// A herd's `[queue] max_waiting`, `None` when unset. One whose file can't
+/// give it is read as unset, and says why.
+pub fn max_waiting(paths: &Paths, herd: &str) -> (Option<usize>, Option<String>) {
+    let read = || -> Result<Option<usize>> {
+        if !paths.definitions.present(herd)? {
+            return Ok(None);
+        }
+        let file = load_unchecked(paths, herd)?;
+        let Some(waiting) = file.queue.and_then(|q| q.max_waiting) else {
+            return Ok(None);
+        };
+        if waiting < 1 {
+            bail!("max_waiting must be at least 1, got {waiting}");
+        }
+        Ok(Some(waiting as usize))
     };
-    if waiting < 1 {
-        bail!("max_waiting must be at least 1, got {waiting}");
+    match read() {
+        Ok(waiting) => (waiting, None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "warning: {herd}'s max_waiting is unreadable, saturating as if unset: {e:#}"
+            )),
+        ),
     }
-    Ok(Some(waiting as usize))
 }
 
 impl HerdFile {
@@ -2050,7 +2597,7 @@ fn validate(template: &TemplateFile) -> Result<()> {
         bail!("set one of branch and worktree, not both");
     }
     for (i, param) in template.params.iter().enumerate() {
-        if BUILT_INS.contains(&param.as_str()) || param == GH_ACCOUNT {
+        if BUILT_INS.contains(&param.as_str()) || [GH_ACCOUNT, SHEPHERD].contains(&param.as_str()) {
             bail!("param {param} is a built-in placeholder");
         }
         if template.params[..i].contains(param) {
@@ -2078,6 +2625,7 @@ mod tests {
             paths,
             &crate::pause::FilePaused::new(&paths.paused),
             settings,
+            &|_| Ok(None),
         )
     }
     use crate::ledger::MemLedger;
@@ -2098,6 +2646,19 @@ mod tests {
     }
 
     #[test]
+    fn paths_of_an_authority_keep_config_toml_in_the_authoritys_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let authority =
+            crate::authority::EmbeddedAuthority::new(&dir.path().join("state"), Some(&config));
+
+        let paths = Paths::of(&authority).unwrap();
+
+        assert_eq!(config_file(&paths), config.join("config.toml"));
+        assert_eq!(paths.definitions_dir, config.join("herds"));
+    }
+
+    #[test]
     fn a_configured_paths_herds_dir_is_where_its_definitions_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
@@ -2107,21 +2668,6 @@ mod tests {
         assert_eq!(paths.herds_dir(), dir.path().join("config/herds"));
         assert_eq!(paths.definitions_dir, paths.herds_dir());
         assert_eq!(paths.definitions.names().unwrap(), ["h"]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_verbatim_repo_line_reads_as_the_plain_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
-        fs::create_dir_all(paths.herds_dir()).unwrap();
-        fs::write(
-            paths.herds_dir().join("h.toml"),
-            "repo = '\\\\?\\C:\\work\\r'\n",
-        )
-        .unwrap();
-
-        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
     }
 
     #[test]
@@ -2198,6 +2744,7 @@ args = ["--model", "opus"]
             return_pane: None,
             focus: true,
             sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            requester: None,
         }
     }
 
@@ -2369,6 +2916,48 @@ args = ["--model", "opus"]
         );
         assert!(herdr.started().is_empty());
         assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn add_refuses_a_credentials_herds_worker_with_its_sandbox_off_before_its_worktree() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let (config, root) = worker_config(&format!(
+                "{worker}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\""
+            ));
+            let repo = root.path().join("proj/proj");
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            let paths = config.paths();
+
+            let err = add(
+                &herdr,
+                &mut ledger,
+                &paths.locks(),
+                &crate::report::FileMailboxes::in_state(paths.state_dir()),
+                &paths,
+                &request("prs", "pr", &["1050"]),
+                Some("w1"),
+            )
+            .unwrap_err();
+
+            assert!(
+                err.downcast_ref::<crate::worker_sandbox::NotStarted>()
+                    .is_some(),
+                "{err:#}"
+            );
+            assert_eq!(
+                format!("{err:#}"),
+                "zpr-1050 can't start with merge_guard = \"credentials\": its workers must run \
+                 sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set prs worker.sandbox \
+                 '\"require\"', or loopherd herd set prs lead.merge_guard '\"hook\"'",
+                "{worker}"
+            );
+            let worktree = crate::worktree::planned_worktree(&repo, "feature/existing").unwrap();
+            assert!(!worktree.exists(), "{worker}");
+            assert!(herdr.started().is_empty(), "{worker}");
+            assert!(ledger.0.is_empty(), "{worker}");
+        }
     }
 
     /// `worker_config`'s herd with a home whose Claude settings allow Write.
@@ -2846,6 +3435,33 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn a_fold_true_template_marks_its_members_record_fold() {
+        let herd = format!(
+            "{}\n[template.grill]\nparams = []\nname = \"grill-{{herd}}\"\nprompt = \"grill\"\nfold = true\n",
+            queue_herd(2)
+        );
+        let config = Config::with(&[("prs", &herd)]);
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        for (template, params) in [("grill", &[][..]), ("pr", &["1"][..])] {
+            add(
+                &herdr,
+                &mut ledger,
+                &config.paths().locks(),
+                &crate::report::FileMailboxes::in_state(config.paths().state_dir()),
+                &config.paths(),
+                &request("prs", template, params),
+                Some("w1"),
+            )
+            .unwrap();
+        }
+
+        let entries = ledger.entries().unwrap();
+        assert!(entries["grill-prs"].fold);
+        assert!(!entries["zpr-1"].fold, "fold defaults to false");
+    }
+
+    #[test]
     fn an_attended_template_implies_slot_false() {
         let config = Config::with(&[("h", GRILL_HERD)]);
         let (_, ledger, name) = add_ok(&config, &attended_request(None, false));
@@ -3143,6 +3759,63 @@ args = ["--model", "opus"]
         assert!(err.contains("unknown placeholder {shepherd_pane}"), "{err}");
     }
 
+    const REQUESTED_HERD: &str = "repo = \"/r\"\n[template.card]\nparams = []\n\
+                                  prompt = \"go; requested by {requested_by}\"\n";
+
+    #[test]
+    fn a_requested_add_records_its_requester_and_names_them_with_their_login_in_the_prompt() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let req = AddRequest {
+            requester: Some(Requester {
+                person: Some("p-alice".into()),
+                name: "alice".into(),
+                github: Some("alice-gh".into()),
+            }),
+            ..request("h", "card", &[])
+        };
+
+        let (herdr, ledger, name) = add_ok(&config, &req);
+
+        assert_eq!(herdr.prompts()[0].1, "go; requested by alice (@alice-gh)");
+        let record = &ledger.entries().unwrap()[&name];
+        assert_eq!(record.started_by.as_ref().unwrap().person, "p-alice");
+    }
+
+    #[test]
+    fn an_add_on_the_host_is_started_by_the_owner_person() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let authority = config.paths().config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        let people = serde_json::json!({"people": [
+            {"id": "p-ann", "name": "ann", "role": "operator"},
+            {"id": "p-own", "name": "olive", "role": "owner"},
+        ]});
+        std::fs::write(authority.join("devices.json"), people.to_string()).unwrap();
+
+        let (herdr, ledger, name) = add_ok(&config, &request("h", "card", &[]));
+
+        assert_eq!(herdr.prompts()[0].1, "go; requested by olive");
+        let record = &ledger.entries().unwrap()[&name];
+        assert_eq!(
+            record.started_by,
+            Some(crate::ledger::StartedBy {
+                person: "p-own".into(),
+                name: "olive".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_add_on_a_host_that_never_paired_names_the_default_person_and_records_no_id() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+
+        let (herdr, ledger, name) = add_ok(&config, &request("h", "card", &[]));
+
+        let expected = format!("go; requested by {}", crate::serve::default_person_name());
+        assert_eq!(herdr.prompts()[0].1, expected);
+        assert_eq!(ledger.entries().unwrap()[&name].started_by, None);
+    }
+
     /// A `[template.issue]` whose merged check records snuedev, as `init` writes one.
     const ISSUE_AS_SNUEDEV: &str = "[template.issue]\nparams = []\nprompt = \"go\"\n\
          merged = \"GH_TOKEN=$(gh auth token --user snuedev) gh pr view --json state\"\n";
@@ -3186,11 +3859,67 @@ args = ["--model", "opus"]
 
         assert!(
             err.contains(
-                "{gh_account}: herd h records no gh account; name it with \
-                 `gh auth token --user <login>` in a template's merged check"
+                "{gh_account}: herd h records no gh account; \
+                 record it as `gh_account = \"<login>\"` in the herd file"
             ),
             "{err}"
         );
+    }
+
+    /// Each prompt `add` resolves for every template of the herd in `fixture`,
+    /// one of init's, then its lead's, with the temp dir shown as `<root>`.
+    fn resolved_prompts(fixture: &str) -> Vec<String> {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let config = Config::with(&[]);
+        let fixture = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/init")
+                .join(fixture),
+        )
+        .unwrap()
+        .replace(
+            "\"<root>/widgets\"",
+            &format!("{:?}", repo.display().to_string()),
+        );
+        for section in format!("\n{fixture}").split("\n== ").skip(1) {
+            let (name, body) = section.split_once('\n').unwrap();
+            fs::write(config.path().join("herds").join(name), body).unwrap();
+        }
+        let paths = config.paths();
+        let templates = [
+            ("issue", &["7", "feat", "tdd", "frob"][..]),
+            ("wayfinding", &["8", "docs", "research", "survey"]),
+            ("grill-batch", &["9", "docs", "grilling", "pick"]),
+            ("grill", &["10", "pick"]),
+            ("groom", &[]),
+        ];
+        let mut prompts: Vec<String> = templates
+            .iter()
+            .map(|(template, params)| {
+                let req = request("widgets", template, params);
+                let report = dry_run(&herdr(), &paths, &req, Some("w1")).unwrap();
+                report.split_once("\nprompt\n").unwrap().1.to_string()
+            })
+            .collect();
+        let lead = crate::lead::rendered(&paths, "widgets", "lead-widgets", Path::new("/wt"));
+        prompts.push(lead.unwrap().text);
+        let root = root.path().display().to_string();
+        prompts.iter().map(|p| p.replace(&root, "<root>")).collect()
+    }
+
+    #[test]
+    fn add_fills_an_init_herds_gh_account_so_its_prompts_act_as_before_init_wrote_it() {
+        let before = resolved_prompts("github-before-gh-account.txt");
+
+        let now = resolved_prompts("github-every-template.txt");
+
+        // The claim check now lowercases the filled account itself.
+        let now: Vec<String> = (now.iter())
+            .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
+            .collect();
+        assert_eq!(now, before);
+        assert!(before.iter().all(|p| !p.contains("{gh_account}")));
     }
 
     #[test]
@@ -3201,10 +3930,525 @@ args = ["--model", "opus"]
 
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n\
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add h grill <key>\n\
              \x20 loopherd add h issue\n\
              \x20 gh account: snuedev"
+        );
+    }
+
+    #[test]
+    fn herds_warns_of_a_prompt_writing_gh_account_on_a_herd_that_records_none() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    [template.grill]\nparams = [\"key\"]\nprompt = \"push as {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(
+            report,
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
+             \x20 loopherd add h grill <key>\n\
+             \x20 loopherd add h issue\n\
+             \x20 warning: template grill's prompt writes {gh_account}, but herd h records no gh \
+             account; record it as `gh_account = \"<login>\"` in the herd file"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_templates_whose_checks_run_gh_as_different_logins() {
+        let herd = format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.groom]\nparams = []\nprompt = \"go\"\n\
+             done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n\
+             [template.chat]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user snuedev) gh pr list\"\n"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  gh account: snuedev\n  warning: templates' checks run gh as different \
+                 logins: issue as snuedev, chat as snuedev, groom as bob, so herd h records \
+                 snuedev; run every template's done and merged as one login"
+            ),
+            "{report}"
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn herds_warns_of_one_template_whose_checks_run_gh_as_two_logins() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                    merged = \"GH_TOKEN=$(gh auth token --user bob) gh pr view\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  warning: templates' checks run gh as different logins: issue as acme, \
+                 issue as bob, so herd h records acme; run every template's done and merged \
+                 as one login"
+            ),
+            "{report}"
+        );
+    }
+
+    /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
+    fn joined_laptop(config: &Config, rest: &str) {
+        let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");
+        fs::write(config.path().join("config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn a_joined_hosts_prompt_names_its_own_gh_account_for_the_herd() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        let repos = format!("[repos]\nh = {:?}\n", repo.path().display().to_string());
+        joined_laptop(&config, &format!("{repos}[gh_accounts]\nh = \"lapuser\"\n"));
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
+
+        assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as lapuser");
+    }
+
+    /// `add` of `req` with `paths`, which a test gives its own gh.
+    fn add_with(paths: &Paths, req: &AddRequest) -> Result<Added> {
+        add(
+            &herdr(),
+            &mut MemLedger::default(),
+            &paths.locks(),
+            &crate::report::FileMailboxes::in_state(paths.state_dir()),
+            paths,
+            req,
+            Some("w1"),
+        )
+    }
+
+    /// A laptop joined with `h`'s repo cloned at `repo`, and `rest` after `[repos]`.
+    fn joined_with_repo(config: &Config, repo: &Path, rest: &str) {
+        let repos = format!("[repos]\nh = {:?}\n", repo.display().to_string());
+        joined_laptop(config, &format!("{repos}{rest}"));
+    }
+
+    #[test]
+    fn a_paired_machine_whose_config_toml_is_unreadable_refuses_the_add_naming_it() {
+        let config = Config::with(&[("h", &account_herd())]);
+        fs::write(config.path().join("config.toml"), "authority = [\n").unwrap();
+        let paths = config.paths();
+
+        add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap();
+
+        fs::create_dir_all(config.path().join("authority")).unwrap();
+        fs::write(
+            config.path().join("authority/client.json"),
+            r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#,
+        )
+        .unwrap();
+        let err = add_with(&paths, &request("h", "grill", &["lh-2"])).unwrap_err();
+
+        let shown = config.path().join("config.toml").display().to_string();
+        let err = format!("{err:#}");
+        assert!(err.starts_with(&shown), "{err}");
+        assert!(
+            err.ends_with("this machine holds a pairing, so add needs it readable"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_lands_with_its_hosts_gh_account_for_the_herd() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-lapuser"));
+    }
+
+    #[test]
+    fn a_joined_lead_without_an_entry_lands_with_the_herds_recorded_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-snuedev"));
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_with_its_own_gh_login() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        assert_eq!(land_token(&paths, "h").unwrap(), None);
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_past_a_config_toml_it_cant_read() {
+        let config = Config::with(&[("h", &account_herd())]);
+        fs::write(config.path().join("config.toml"), "authority = [\n").unwrap();
+
+        assert_eq!(land_token(&config.paths(), "h").unwrap(), None);
+    }
+
+    #[test]
+    fn a_joined_lead_whose_gh_lacks_the_account_cant_land() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        let err = land_token(&paths, "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "lapuser isn't logged in to gh on laptop; run gh auth login, \
+             or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_of_a_herd_recording_no_account_cant_land() {
+        let config = Config::with(&[("h", "repo = \"/r\"\n")]);
+        joined_laptop(&config, "");
+
+        let err = land_token(&config.paths(), "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "herd h records no gh account for laptop's lead to merge as; set [gh_accounts] h \
+             in config.toml, or record it as `gh_account = \"<login>\"` in the herd file"
+        );
+    }
+
+    #[test]
+    fn a_joined_hosts_lead_prompt_names_its_own_gh_account_for_the_herd() {
+        let lead = "[lead]\nprompt = \"merge as {gh_account}\"\n";
+        let config = Config::with(&[("h", &format!("{}{lead}", account_herd()))]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let config = lead_config(&config.paths(), "h").unwrap();
+
+        assert_eq!(
+            config.gh_account,
+            Some(("gh_account".into(), "lapuser".into()))
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_lacks_the_account_refuses_the_add() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        let err = add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap_err();
+
+        assert!(
+            format!("{err:#}").ends_with(
+                "lapuser isn't logged in to gh on laptop; run gh auth login, \
+                 or set [gh_accounts] h in config.toml"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_asks_gh_for_the_herds_recorded_account_without_an_entry() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "");
+        let paths = Paths {
+            gh_token: |account| (account != "snuedev").then(|| "t".into()),
+            ..config.paths()
+        };
+
+        let err = add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("snuedev isn't logged in to gh on laptop"),
+            "{err:#}"
+        );
+    }
+
+    /// `account_herd` with a `[template.push]` whose prompt is `prompt`.
+    fn pushing(prompt: &str) -> String {
+        format!(
+            "{}[template.push]\nparams = []\nprompt = {prompt:?}\n",
+            account_herd()
+        )
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_another_login_than_the_hosts_is_refused() {
+        let herd = pushing("GH_TOKEN=$(gh auth token --user snuedev) git push");
+        let config = Config::with(&[("h", &herd)]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(
+            err.ends_with(
+                "template push's prompt names snuedev; write {gh_account} so it pushes as \
+                 lapuser on laptop"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_assigning_another_login_than_the_herds_is_refused() {
+        let config = Config::with(&[("h", &pushing("gh pr create --assignee carol"))]);
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(err.contains("template push's prompt names carol"), "{err}");
+    }
+
+    #[test]
+    fn a_prompt_running_gh_as_the_account_in_another_case_is_refused() {
+        let config = Config::with(&[("h", &pushing("gh auth token --user SnueDev"))]);
+
+        let err = add_err(&config, &request("h", "push", &[]));
+
+        assert!(
+            err.contains("template push's prompt names SnueDev"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_naming_the_resolved_account_me_or_a_placeholder_is_added() {
+        let prompt = "GH_TOKEN=$(gh auth token --user snuedev) gh pr create --assignee @me, \
+                      --assignee SnueDev, --assignee {requested_by} and --assignee {gh_account}.";
+        let config = Config::with(&[("h", &pushing(prompt))]);
+
+        add_ok(&config, &request("h", "push", &[]));
+    }
+
+    #[test]
+    fn herds_on_a_joined_host_shows_the_account_its_members_act_as_here() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let line = gh_account_line(&config.paths(), "h");
+
+        assert_eq!(line.as_deref(), Some("  gh account: lapuser (this host)"));
+    }
+
+    #[test]
+    fn herds_on_a_joined_host_without_an_entry_shows_the_herds_account_as_this_hosts() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "");
+
+        let line = gh_account_line(&config.paths(), "h");
+
+        assert_eq!(line.as_deref(), Some("  gh account: snuedev (this host)"));
+    }
+
+    #[test]
+    fn a_machine_not_joined_adds_without_asking_gh() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap();
+    }
+
+    #[test]
+    fn a_machine_not_joined_keeps_the_herds_recorded_gh_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let text = "[gh_accounts]\nh = \"lapuser\"\n";
+        fs::write(config.path().join("config.toml"), text).unwrap();
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "grill", &["lh-1"]));
+
+        assert_eq!(herdr.prompts()[0].1, "grill lh-1, push as snuedev");
+    }
+
+    #[test]
+    fn a_hosts_repos_entry_overrides_the_herds_repo_with_its_own_home() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n",
+        )]);
+        let paths = config.paths();
+
+        let default = resolve(&paths, &request("h", "a", &[])).unwrap();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+        let overridden = resolve(&paths, &request("h", "a", &[])).unwrap();
+
+        assert_eq!(default.repo, PathBuf::from("/home/me/r"));
+        assert_eq!(overridden.repo, PathBuf::from("/home/me/src/r"));
+        assert_eq!(repo(&paths, "h").unwrap(), PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_starts_in_the_hosts_own_repo_for_the_herd() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \"lead\"\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let lead = lead_config(&paths, "h").unwrap();
+
+        assert_eq!(lead.repo, PathBuf::from("/home/me/src/r"));
+    }
+
+    #[test]
+    fn a_lead_runs_its_queue_and_its_members_checks_in_the_hosts_own_repo() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"~/r\"\n[template.a]\nparams = []\nprompt = \"go\"\ndone = \"true\"\n\
+             [queue]\ntemplate = \"a\"\nsource = \"true\"\nmax = 1\n",
+        )]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "[repos]\nh = \"~/src/r\"\n",
+        )
+        .unwrap();
+
+        let (checks, queue) = lead_checks(&paths, "h").unwrap();
+
+        assert_eq!(checks.repo, PathBuf::from("/home/me/src/r"));
+        assert_eq!(queue.unwrap().repo, PathBuf::from("/home/me/src/r"));
+    }
+
+    /// `h` recording snuedev, with a template `pr` whose merged check runs gh as `{gh_account}`.
+    fn check_account_herd() -> String {
+        format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.pr]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user {{gh_account}}) gh pr list --head {{name}}\"\n"
+        )
+    }
+
+    fn merged_check(paths: &Paths) -> Result<String> {
+        let (checks, _) = lead_checks(paths, "h").unwrap();
+        checks.merged["pr"].render(&record(Some("h"), Some("pr"), false), &BTreeMap::new())
+    }
+
+    #[test]
+    fn a_joined_hosts_check_runs_gh_as_its_own_account_for_the_herd() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'lapuser') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn the_herds_hosts_check_runs_gh_as_the_recorded_account() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[gh_accounts]\nh = \"lapuser\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'snuedev') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn a_herd_files_gh_account_is_the_recorded_account_before_any_checks_login() {
+        let herd = "repo = \"/r\"\ngh_account = \"carol\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: carol")
+        );
+    }
+
+    #[test]
+    fn a_check_writing_gh_account_records_no_account_so_a_later_literal_one_does() {
+        let herd = "repo = \"/r\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list\"\n\
+                    [template.b]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: bob")
+        );
+    }
+
+    #[test]
+    fn a_check_naming_gh_account_fails_to_render_where_no_account_fills_it() {
+        let herd = "repo = \"/r\"\n[template.pr]\nparams = []\nprompt = \"go\"\n\
+                    merged = \"gh pr list --author {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+        joined_laptop(&config, "");
+
+        let err = merged_check(&config.paths()).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "{gh_account}: herd h records no gh account; \
+             record it as `gh_account = \"<login>\"` in the herd file"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_without_the_herds_repo_refuses_the_add() {
+        let config = Config::with(&[(
+            "h",
+            "repo = \"/no/such/r\"\n[template.a]\nparams = []\nprompt = \"go\"\n",
+        )]);
+        joined_laptop(&config, "");
+
+        let err = add_err(&config, &request("h", "a", &[]));
+
+        assert!(
+            err.ends_with(
+                "h's repo /no/such/r isn't on laptop; clone it there or set [repos] h in config.toml"
+            ),
+            "{err}"
         );
     }
 
@@ -3632,6 +4876,45 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn herds_shows_each_herds_shepherd_and_whether_it_is_live_asking_once_per_name() {
+        let config = Config::with(&[
+            ("cards", "repo = \"/r\"\n"),
+            ("caelum", "repo = \"/c\"\nshepherd = \"caelum\"\n"),
+            ("docs", "repo = \"/d\"\n"),
+            ("wise", "repo = \"/w\"\nshepherd = \"wise\"\n"),
+        ]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let holder = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            match name {
+                "shepherd" => Ok(Some("w8:p5".into())),
+                "shepherd-wise" => anyhow::bail!("herdr server not running"),
+                _ => Ok(None),
+            }
+        };
+
+        let paused = crate::pause::FilePaused::new(&config.paths().paused);
+        let (report, code) =
+            super::herds(&config.paths(), &paused, &config.settings(), &holder).unwrap();
+
+        let shepherds: Vec<&str> = report.lines().filter(|l| l.contains("shepherd")).collect();
+        assert_eq!(
+            shepherds,
+            [
+                "  shepherd shepherd-caelum, not live",
+                "  shepherd shepherd, live in w8:p5",
+                "  shepherd shepherd, live in w8:p5",
+                "  shepherd shepherd-wise, liveness unknown: herdr server not running",
+            ]
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            *asked.borrow(),
+            ["shepherd-caelum", "shepherd", "shepherd-wise"]
+        );
+    }
+
+    #[test]
     fn herds_lists_each_herd_with_a_usage_line_per_template_sorted_by_name() {
         let issues = "repo = \"~/src/z\"\nworkspace = \"my-app\"\n\
                       [template.issue]\nparams = [\"key\", \"slug\"]\nprompt = \"go\"\n\
@@ -3642,9 +4925,9 @@ args = ["--model", "opus"]
 
         assert_eq!(
             report,
-            "prs  repo /src/repo  workspace (current)  paused no  stalled after 30m\n\
+            "prs  repo /src/repo  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add prs pr <number>\n\
-             zissues  repo ~/src/z  workspace my-app  paused no  stalled after 30m\n\
+             zissues  repo ~/src/z  workspace my-app  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add zissues chat\n\
              \x20 loopherd add zissues issue <key> <slug>"
         );
@@ -3709,7 +4992,7 @@ args = ["--model", "opus"]
 
         let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
 
-        let lines: Vec<&str> = report.lines().skip(3).collect();
+        let lines: Vec<&str> = report.lines().skip(4).collect();
         assert_eq!(
             lines,
             [
@@ -3750,7 +5033,7 @@ args = ["--model", "opus"]
 
         let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
 
-        let lines: Vec<&str> = report.lines().skip(1).collect();
+        let lines: Vec<&str> = report.lines().skip(2).collect();
         assert_eq!(
             lines,
             [
@@ -3773,7 +5056,7 @@ args = ["--model", "opus"]
 
         let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
 
-        let lines: Vec<&str> = report.lines().skip(1).collect();
+        let lines: Vec<&str> = report.lines().skip(2).collect();
         assert_eq!(
             lines,
             [
@@ -3799,9 +5082,10 @@ args = ["--model", "opus"]
             lines[0],
             "prs  repo /r  workspace (current)  paused (time unknown)  stalled after 30m"
         );
+        assert_eq!(lines[1], "  shepherd shepherd, not live");
         let warning = "  warning: prs's pause is unreadable, counted as paused: parse ";
-        assert!(lines[1].starts_with(warning), "{report}");
-        assert_eq!(lines.len(), 2, "{report}");
+        assert!(lines[2].starts_with(warning), "{report}");
+        assert_eq!(lines.len(), 3, "{report}");
         assert_eq!(code, 0);
     }
 
@@ -3820,6 +5104,7 @@ args = ["--model", "opus"]
             report.lines().collect::<Vec<_>>(),
             [
                 "a  repo /r  workspace (current)  paused no  stalled after 45m",
+                "  shepherd shepherd, not live",
                 "invalid b.toml: stalled_after must be at least 1 minute, got 0",
                 "invalid c.toml: stalled_after must be at least 1 minute, got -5",
             ]
@@ -3838,7 +5123,7 @@ args = ["--model", "opus"]
         let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
 
         assert_eq!(
-            report.lines().nth(1),
+            report.lines().nth(2),
             Some("invalid b.toml: lock_wait_timeout must be at least 1 hour, got 0")
         );
         assert_eq!(code, 1);
@@ -3970,9 +5255,10 @@ args = ["--model", "opus"]
         );
         assert!(!lines[0].contains(&config.path().display().to_string()));
         assert_eq!(
-            lines[lines.len() - 3..],
+            lines[lines.len() - 4..],
             [
                 "prs  repo /src/repo  workspace (current)  paused no  stalled after 30m",
+                "  shepherd shepherd, not live",
                 "  loopherd add prs pr <number>",
                 "invalid z-bad.toml: template t: set one of prompt and prompt_file",
             ]
@@ -4151,7 +5437,7 @@ args = ["--model", "opus"]
         let (report, code) = herds_line(template, &[("t.md", prompt)]);
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  loopherd add h t <n>"
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n  loopherd add h t <n>"
         );
         assert_eq!(code, 0);
     }
@@ -4163,7 +5449,7 @@ args = ["--model", "opus"]
         let (report, code) = herds_line(template, &[]);
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  loopherd add h t <n>"
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n  loopherd add h t <n>"
         );
         assert_eq!(code, 0);
     }
@@ -4450,7 +5736,7 @@ args = ["--model", "opus"]
         );
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n\
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add h t <n>\n\
              \x20 loopherd feed h  (template t, max 3, low_at 6)"
         );
@@ -4495,7 +5781,7 @@ args = ["--model", "opus"]
         );
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n\
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add h t <n>\n\
              \x20 loopherd feed h  (template t, max 3, low_at 6)\n\
              \x20 backlog: cat unready"
@@ -4522,7 +5808,7 @@ args = ["--model", "opus"]
         );
         assert_eq!(
             report,
-            "h  repo /r  workspace (current)  paused no  stalled after 30m\n\
+            "h  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add h t <n>\n\
              \x20 loopherd add h u\n\
              \x20 loopherd feed h  (templates u, t, max 3, low_at 6)"
@@ -4557,8 +5843,9 @@ args = ["--model", "opus"]
 
     #[test]
     fn a_watchs_lead_checks_report_a_second_default_herd_on_the_repo() {
+        let queued = "default = true\n[queue]\ntemplate = \"t\"\nsource = \"true\"\nmax = 1";
         let config = Config::with(&[
-            ("a", &herd_on("/r", "default = true")),
+            ("a", &herd_on("/r", queued)),
             ("b", &herd_on("/r", "default = true")),
         ]);
 
@@ -4680,7 +5967,7 @@ args = ["--model", "opus"]
         assert_eq!(lead.args, ["--model", "opus"]);
         assert_eq!(
             lead.switches.lines(),
-            "merge on\ninstall off\nrebase off\nnew_cards off\n\
+            "merge on\ninstall off\nrebase off\nnew_tasks off\n\
              design_escalation off\nblocked_dialogs off\nfollow_ups_ready off"
         );
     }
@@ -4740,6 +6027,33 @@ args = ["--model", "opus"]
         )
         .unwrap();
         assert_eq!((rounds("own"), rounds("unset")), (5, 2));
+    }
+
+    #[test]
+    fn regate_rounds_come_from_the_herd_file_over_lead_defaults_else_two() {
+        let config = Config::with(&[
+            (
+                "own",
+                &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\nregate_rounds = 0\n"),
+            ),
+            ("unset", &format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n")),
+        ]);
+        let rounds = |herd: &str| lead_regate_rounds(&config.paths(), herd).unwrap();
+        assert_eq!((rounds("own"), rounds("unset")), (0, 2));
+
+        fs::write(
+            config.path().join("config.toml"),
+            "[lead_defaults]\nregate_rounds = 4\n",
+        )
+        .unwrap();
+        assert_eq!((rounds("own"), rounds("unset")), (0, 4));
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+        assert_eq!(code, 0, "{report}");
+        let shown: Vec<_> = (report.lines())
+            .filter_map(|l| l.strip_prefix("  regate_rounds: "))
+            .collect();
+        assert_eq!(shown, ["0 (herd file)", "4 (lead_defaults)"]);
     }
 
     #[test]
@@ -4811,7 +6125,7 @@ args = ["--model", "opus"]
         assert!(
             report.contains(
                 "  loopherd lead h\n  switches: merge off (herd file), install on (lead_defaults), \
-                 rebase on (herd file), new_cards off (built-in), design_escalation off (built-in), \
+                 rebase on (herd file), new_tasks off (built-in), design_escalation off (built-in), \
                  blocked_dialogs off (built-in), follow_ups_ready on (lead_defaults)\n"
             ),
             "{report}"
@@ -5285,13 +6599,14 @@ args = ["--model", "opus"]
 
         assert_eq!(
             report,
-            "a  repo /r  workspace (current)  paused no  stalled after 30m\n\
+            "a  repo /r  workspace (current)  paused no  stalled after 30m\n  shepherd shepherd, not live\n\
              \x20 loopherd add a t\n\
              \x20 loopherd lead a\n\
              \x20 switches: merge off (built-in), install off (built-in), rebase off (built-in), \
-             new_cards off (built-in), design_escalation off (built-in), blocked_dialogs off (built-in), \
+             new_tasks off (built-in), design_escalation off (built-in), blocked_dialogs off (built-in), \
              follow_ups_ready off (built-in)\n\
              \x20 review_rounds: 3 (built-in)\n\
+             \x20 regate_rounds: 2 (built-in)\n\
              \x20 mcp_servers: none\n\
              \x20 unix_sockets: none\n\
              \x20 gate: none\n\
@@ -5303,14 +6618,14 @@ args = ["--model", "opus"]
     #[test]
     fn the_documented_loopherd_cards_lead_parses() {
         let table = include_str!("../docs/examples/loopherd-cards-lead.toml");
-        let config = Config::with(&[("loopherd-cards", &format!("{LEAD_HERD}{table}"))]);
+        let config = Config::with(&[("loopherd-core", &format!("{LEAD_HERD}{table}"))]);
         fs::write(
-            config.path().join("herds/loopherd-cards-lead.md"),
+            config.path().join("herds/loopherd-core-lead.md"),
             include_str!("../docs/examples/loopherd-cards-lead.md"),
         )
         .unwrap();
 
-        let lead = lead_config(&config.paths(), "loopherd-cards").unwrap();
+        let lead = lead_config(&config.paths(), "loopherd-core").unwrap();
         assert!(
             lead.prompt
                 .text
@@ -5361,7 +6676,7 @@ args = ["--model", "opus"]
         let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
             .replace("<gh-user>", "snuedev");
         let herd = format!("repo = {:?}\n{table}", repo.display().to_string());
-        let config = Config::with(&[("loopherd-cards", &herd)]);
+        let config = Config::with(&[("loopherd-core", &herd)]);
         let prompt_dir = config.path().join("herds/docs/agents");
         fs::create_dir_all(&prompt_dir).unwrap();
         fs::write(
@@ -5371,7 +6686,7 @@ args = ["--model", "opus"]
         .unwrap();
         let req = AddRequest {
             return_pane: Some("w1:p9".into()),
-            ..request("loopherd-cards", "grill", &["345", "docs", "side-sessions"])
+            ..request("loopherd-core", "grill", &["345", "docs", "side-sessions"])
         };
 
         let (herdr, ledger, name) = add_ok(&config, &req);
@@ -5387,6 +6702,9 @@ args = ["--model", "opus"]
         );
         let prompt = &herdr.prompts()[0].1;
         assert!(prompt.contains("scripts/trello show LH-345"), "{prompt}");
+        let label_check = prompt.find("grill:batch").unwrap();
+        let claim = prompt.find("move LH-345 \"In Progress\"").unwrap();
+        assert!(label_check < claim, "{prompt}");
         assert_eq!(
             prompt.matches("herdr agent focus w1:p9").count(),
             2,
@@ -5397,7 +6715,7 @@ args = ["--model", "opus"]
         assert!(prompt.contains("then echo ERROR; break; fi"), "{prompt}");
         assert_eq!(prompt.matches("gh auth token --user snuedev").count(), 3);
         assert!(!prompt.contains("junderdo"), "{prompt}");
-        let (checks, _) = lead_checks(&config.paths(), "loopherd-cards").unwrap();
+        let (checks, _) = lead_checks(&config.paths(), "loopherd-core").unwrap();
         assert!(checks.done.contains_key("grill"));
         assert!(checks.merged.contains_key("grill"));
         let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
@@ -5405,22 +6723,56 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn the_documented_grill_pings_its_herds_own_shepherd() {
+        for (key, close_out) in [
+            (
+                "shepherd = \"caelum\"\n",
+                "herdr agent prompt shepherd-caelum \"LH-345",
+            ),
+            ("", "herdr agent prompt shepherd \"LH-345"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = crate::worktree::testing::repo_with_origin(root.path());
+            let table = include_str!("../docs/examples/loopherd-cards-grill.toml")
+                .replace("<gh-user>", "snuedev");
+            let herd = format!("repo = {:?}\n{key}{table}", repo.display().to_string());
+            let config = Config::with(&[("loopherd-core", &herd)]);
+            let prompt_dir = config.path().join("herds/docs/agents");
+            fs::create_dir_all(&prompt_dir).unwrap();
+            fs::write(
+                prompt_dir.join("grill-prompt.md"),
+                include_str!("../docs/agents/grill-prompt.md"),
+            )
+            .unwrap();
+            let req = AddRequest {
+                return_pane: Some("w1:p9".into()),
+                ..request("loopherd-core", "grill", &["345", "docs", "side-sessions"])
+            };
+
+            let (herdr, _, _) = add_ok(&config, &req);
+
+            let prompt = &herdr.prompts()[0].1;
+            assert!(prompt.contains(close_out), "{key}: {prompt}");
+        }
+    }
+
+    #[test]
     fn every_switch_maps_to_its_own_line() {
         let herd = format!(
             "{LEAD_HERD}[lead]\nprompt = \"go\"\nmerge = true\ninstall = true\nrebase = true\n\
-             new_cards = true\ndesign_escalation = true\nblocked_dialogs = true\n\
+             new_tasks = true\ndesign_escalation = true\nblocked_dialogs = true\n\
              follow_ups_ready = true\n"
         );
         let config = Config::with(&[("h", &herd)]);
         assert_eq!(
             lead_config(&config.paths(), "h").unwrap().switches.lines(),
-            "merge on\ninstall on\nrebase on\nnew_cards on\n\
+            "merge on\ninstall on\nrebase on\nnew_tasks on\n\
              design_escalation on\nblocked_dialogs on\nfollow_ups_ready on"
         );
         for switch in [
             "install",
             "rebase",
-            "new_cards",
+            "new_tasks",
             "design_escalation",
             "blocked_dialogs",
             "follow_ups_ready",
@@ -5433,8 +6785,46 @@ args = ["--model", "opus"]
         }
     }
 
+    #[test]
+    fn a_lead_reads_new_cards_as_new_tasks_and_refuses_both() {
+        let lead = |switches: &str| {
+            let herd = format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n{switches}\n");
+            let config = Config::with(&[("h", &herd)]);
+            lead_config(&config.paths(), "h").map(|lead| lead.switches.new_tasks)
+        };
+        assert!(lead("new_cards = true").unwrap());
+        assert!(!lead("new_cards = false").unwrap());
+        let err = format!(
+            "{:#}",
+            lead("new_tasks = true\nnew_cards = true").unwrap_err()
+        );
+        assert!(
+            err.contains("lead: set one of new_tasks and new_cards, its old name, not both"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lead_defaults_read_new_cards_as_new_tasks() {
+        let herd = format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n");
+        let config = Config::with(&[("h", &herd)]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[lead_defaults]\nnew_cards = true\n",
+        )
+        .unwrap();
+        assert!(
+            lead_config(&config.paths(), "h")
+                .unwrap()
+                .switches
+                .new_tasks
+        );
+    }
+
     fn record(herd: Option<&str>, template: Option<&str>, lead: bool) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: "m".into(),
             pane_id: "w1:p1".into(),
             env_pane_id: None,
@@ -5455,6 +6845,7 @@ args = ["--model", "opus"]
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: template.map(str::to_string),
             params: None,
             socket: None,
@@ -5462,6 +6853,7 @@ args = ["--model", "opus"]
             role: lead.then_some(crate::ledger::Role::Lead),
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -5575,5 +6967,26 @@ context_limit = 90000
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("gone.toml"), "{err:#}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_verbatim_repo_line_reads_as_the_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::configured(&dir.path().join("config"), &dir.path().join("state"));
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        fs::write(
+            paths.herds_dir().join("h.toml"),
+            "repo = '\\\\?\\C:\\work\\r'\n",
+        )
+        .unwrap();
+
+        assert_eq!(repo(&paths, "h").unwrap(), Path::new(r"C:\work\r"));
     }
 }

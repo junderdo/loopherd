@@ -1,6 +1,6 @@
 [package]
 name = "loopherd"
-version = "0.2.11"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -12,9 +12,11 @@ getrandom = "0.4.4"
 httparse = "1.10.1"
 humantime = "2.4.0"
 interprocess = "2.4.11"
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 ratatui = "0.30.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
@@ -27,6 +29,9 @@ unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1.0", default-features = false }

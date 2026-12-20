@@ -1,25 +1,25 @@
 //! `loopherd status`: ledger members grouped by herd with herdr's live status.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
+use crate::away::HerdsAway;
 use crate::feed::{claimable_count, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{
-    Herd, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
+    Herd, HostWait, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
 };
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
-use crate::report::{Body, Mailboxes};
+use crate::report::Mailboxes;
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::{WatchLocks, line, printable};
-use crate::worktree::PinnedGit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -109,7 +109,7 @@ fn read_with(
     };
     let pinned = Branches::default();
     let branch = |record: &AgentRecord| branches.then(|| pinned.of(record)).flatten();
-    let mut view = view(&entries, agents.as_deref(), options, branch);
+    let mut view = view(&entries, agents.as_deref(), ledger.host(), options, branch);
     view.herdr_reachable = agents.is_some() || malformed;
     if let Some((mailboxes, list_subagents)) = mailboxes {
         if list_subagents {
@@ -155,6 +155,8 @@ fn add_pauses(herds: &mut Vec<Herd>, pauses: Vec<(String, pause::Reading)>) -> V
                     slots: 0,
                     lead_wait: None,
                     tasks: QueueTasks::default(),
+                    waiting: vec![],
+                    stale_since: None,
                 },
             ),
         }
@@ -217,6 +219,8 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
                     slots: 0,
                     lead_wait: None,
                     tasks,
+                    waiting: vec![],
+                    stale_since: None,
                 },
             ),
         }
@@ -237,6 +241,7 @@ pub fn status(
     format: Format,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &HerdsAway,
 ) -> Result<Output> {
     status_of(
         herdr,
@@ -248,6 +253,7 @@ pub fn status(
         None,
         subagents,
         watch_locks,
+        away,
     )
 }
 
@@ -264,6 +270,7 @@ pub fn herd_status(
     herd: &str,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &HerdsAway,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
     status_of(
@@ -276,6 +283,7 @@ pub fn herd_status(
         Some(herd),
         subagents,
         watch_locks,
+        away,
     )
 }
 
@@ -290,6 +298,7 @@ fn status_of(
     only: Option<&str>,
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
+    away: &HerdsAway,
 ) -> Result<Output> {
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
@@ -298,6 +307,7 @@ fn status_of(
         code,
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     mark_trust_dialogs(&mut view, herdr);
+    mark_away(&mut view, away);
     if let Some(mailboxes) = subagents {
         let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
@@ -332,8 +342,8 @@ fn status_of(
 }
 
 /// `herd`'s members waiting on its lead, read as `status` reads them, but not
-/// `leaving`, the members a dry run would retire. Also returns the herdr
-/// problem, if any, that left statuses unknown.
+/// `leaving`, the members a dry run would retire; `None` when herdr's agent
+/// list can't be read. Also returns the herdr problem, if any.
 pub fn lead_wait_of(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -342,7 +352,7 @@ pub fn lead_wait_of(
     herd: &str,
     leaving: &[String],
     max_waiting: usize,
-) -> Result<(LeadWait, Option<String>)> {
+) -> Result<(Option<LeadWait>, Option<String>)> {
     let subagents = Subagents { mailboxes, now };
     let read = read_with(
         herdr,
@@ -353,6 +363,9 @@ pub fn lead_wait_of(
         false,
         Some((&subagents, false)),
     )?;
+    if read.code != 0 {
+        return Ok((None, read.problem));
+    }
     let members: Vec<Member> = read
         .view
         .herds
@@ -366,7 +379,10 @@ pub fn lead_wait_of(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((lead_wait(&members, Some(max_waiting), now), read.problem))
+    Ok((
+        Some(lead_wait(&members, Some(max_waiting), now)),
+        read.problem,
+    ))
 }
 
 /// Fills each herd's members waiting on its lead, and whether they saturate it.
@@ -374,17 +390,9 @@ pub fn lead_wait_of(
 pub fn mark_lead_waits(view: &mut View, paths: Option<&Paths>, now: SystemTime) -> Vec<String> {
     let mut problems = vec![];
     for herd in &mut view.herds {
-        let max_waiting = match paths.map(|paths| herd::max_waiting(paths, &herd.name)) {
-            Some(Ok(max_waiting)) => max_waiting,
-            Some(Err(e)) => {
-                problems.push(format!(
-                    "warning: {}'s max_waiting is unreadable, not saturating: {e:#}",
-                    herd.name
-                ));
-                None
-            }
-            None => None,
-        };
+        let (max_waiting, problem) =
+            paths.map_or((None, None), |paths| herd::max_waiting(paths, &herd.name));
+        problems.extend(problem);
         herd.lead_wait = Some(lead_wait(&herd.members, max_waiting, now));
     }
     problems
@@ -428,6 +436,10 @@ fn mark_stalls(
 
 /// The status of a member blocked at Claude's dialog asking to trust its folder.
 pub const TRUST_DIALOG: &str = "stopped at trust dialog";
+const SESSION_MISMATCH: &str = "session mismatch";
+pub const GONE_LEGEND: &str = "gone: no live agent matches it; `loopherd revive` can bring it back";
+pub const SESSION_MISMATCH_LEGEND: &str =
+    "session mismatch: ledger session isn't herdr's; run `loopherd doctor`";
 
 /// Marks each blocked member whose pane shows Claude's trust dialog; only a
 /// blocked member's pane is read.
@@ -464,33 +476,42 @@ pub fn mark_reviews_in(
     mailboxes: &dyn Mailboxes,
 ) {
     for member in members.iter_mut() {
-        let reviewable = entries.get(&member.name).is_some_and(herd::holds_slot);
+        let record = entries.get(&member.name).filter(|r| herd::holds_slot(r));
         let stopped = matches!(member.status, AgentStatus::Idle | AgentStatus::Done);
-        let done = (reviewable && stopped && !member.gone)
-            .then(|| done_report_since_start(mailboxes, &member.name))
-            .flatten();
+        let done = record
+            .filter(|_| stopped && !member.gone)
+            .and_then(|r| crate::report::done_since_start(mailboxes, &member.name, &r.created));
         member.in_review = done.is_some();
         member.done_at = done.and_then(|at| humantime::parse_rfc3339_weak(&at).ok());
     }
 }
 
-/// The time of `name`'s latest report since its latest start, if it is a done
-/// report; an unreadable mailbox says none.
-fn done_report_since_start(mailboxes: &dyn Mailboxes, name: &str) -> Option<String> {
-    let Ok((mut entries, _)) = mailboxes.history(name) else {
-        return None;
-    };
-    // An older release may still append to the flat file, which reads first.
-    entries.sort_by(|a, b| a.at.cmp(&b.at));
-    entries
-        .iter()
-        .rev()
-        .find_map(|e| match (&e.body, e.report()) {
-            (Body::Start { .. }, _) => Some(None),
-            (_, Some((kind, _))) => Some((kind == crate::report::Kind::Done).then(|| e.at.clone())),
-            _ => None,
-        })
-        .flatten()
+/// Marks each herd stale when `away` was read offline, each member whose
+/// host it holds disconnected, and lists under its herd each step waiting for one.
+fn mark_away(view: &mut View, away: &HerdsAway) {
+    for herd in &mut view.herds {
+        herd.stale_since = away.stale_since().map(str::to_string);
+        let Some(away) = away.herd(&herd.name) else {
+            continue;
+        };
+        for member in &mut herd.members {
+            let Some(host) = &member.host else {
+                continue;
+            };
+            let Some(since) = away.disconnected_since(host) else {
+                continue;
+            };
+            member.unreachable_since = Some(since.to_string());
+            if let Some(wait) = away.waiting(&member.name).filter(|w| w.host == *host) {
+                herd.waiting.push(HostWait {
+                    member: member.name.clone(),
+                    step: wait.step.clone(),
+                    host: host.clone(),
+                    since: since.to_string(),
+                });
+            }
+        }
+    }
 }
 
 /// Marks each open lead waiting on a question or gate request with its age.
@@ -507,43 +528,29 @@ fn mark_waits(view: &mut View, mailboxes: &Subagents) {
     }
 }
 
-/// Members' branches, each repo's git pinned and its worktree config checked
-/// once, and why any were refused: one line per refused repo, and one per
-/// member whose own checkout was refused.
+/// Members' branches, and why any are unknown: one line per member whose
+/// checkout's HEAD can't be read or names no branch or commit.
 #[derive(Default)]
 pub(crate) struct Branches {
-    pinned: RefCell<HashMap<PathBuf, Option<PinnedGit>>>,
     refusals: RefCell<Vec<String>>,
 }
 
 impl Branches {
     /// The worktree's checked-out branch, `detached`, or `None` when there's no
-    /// worktree or git can't say. The repo's own branch says nothing about the agent's.
-    /// The worktree may be a lead's to write, so git runs in its guarded form.
+    /// worktree or it can't be read. The repo's own branch says nothing about the agent's.
+    /// The worktree may be a member's to write, and git blocks on a HEAD made a
+    /// FIFO, so its HEAD is read from the file, never by git.
     pub(crate) fn of(&self, record: &AgentRecord) -> Option<String> {
         let dir = record.worktree.as_deref().filter(|d| d.is_dir())?;
-        let mut pinned = self.pinned.borrow_mut();
-        let git = pinned.entry(record.repo.clone()).or_insert_with(|| {
-            PinnedGit::new(&record.repo)
-                .inspect_err(|e| {
-                    self.refusals.borrow_mut().push(format!(
-                        "warning: branches in {} are unknown: {e:#}",
-                        record.repo.display()
-                    ))
-                })
-                .ok()
-        });
-        let command = git
-            .as_ref()?
-            .command(dir)
+        crate::worktree::git_dir(dir)
+            .and_then(|git_dir| branch_in_head_file(&git_dir.join("HEAD")))
             .inspect_err(|e| {
                 self.refusals.borrow_mut().push(format!(
                     "warning: {}'s branch is unknown: {e:#}",
                     record.name
                 ))
             })
-            .ok()?;
-        branch_in(command)
+            .ok()
     }
 
     pub(crate) fn into_refusals(self) -> Vec<String> {
@@ -551,22 +558,46 @@ impl Branches {
     }
 }
 
-/// The branch `git`, run guarded in a worktree, says is checked out there.
-fn branch_in(mut git: std::process::Command) -> Option<String> {
-    let out = git
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        // These override -C, so every row would show the same branch.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    match out.status.code() {
-        Some(0) => Some(String::from_utf8_lossy(&out.stdout).trim().to_string()),
-        // symbolic-ref --quiet exits 1 only for a detached HEAD.
-        Some(1) => Some("detached".into()),
-        _ => None,
+/// The branch a `HEAD` file names, or `detached` for a commit, opened only
+/// when it is a plain file.
+fn branch_in_head_file(head: &Path) -> Result<String> {
+    let mut text = String::new();
+    let file = crate::report::plain_file_to_read(head)
+        .with_context(|| format!("open {}", head.display()))?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 10), &mut text)
+        .with_context(|| format!("read {}", head.display()))?;
+    let text = text.trim();
+    if text == "ref: refs/heads/.invalid" {
+        bail!(
+            "{} is a reftable repo's, whose refs loopherd doesn't read",
+            head.display()
+        );
     }
+    let branch = text
+        .strip_prefix("ref:")
+        .and_then(|target| target.trim_start().strip_prefix("refs/heads/"));
+    match branch {
+        Some(branch) if is_branch_name(branch) => Ok(branch.to_string()),
+        None if matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit()) => {
+            Ok("detached".into())
+        }
+        _ => bail!("{} names no branch or commit", head.display()),
+    }
+}
+
+/// Whether git would take `name` as a branch name: no part empty, leading
+/// with `.` or ending `.lock`, and none of the characters git refuses.
+fn is_branch_name(name: &str) -> bool {
+    name != "@"
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 /// Member sections in display order, each with its header.
@@ -579,6 +610,9 @@ pub fn sections(view: &View) -> Vec<(String, &[Member])> {
             let mut header = h.name.clone();
             if h.members.is_empty() && h.paused.is_none() && h.tasks.0.is_none() {
                 header += " (retired only)";
+            }
+            if let Some(since) = &h.stale_since {
+                header += &format!("  stale since {since}");
             }
             if let Some(pause) = &h.paused {
                 header += &format!("  {pause}");
@@ -623,6 +657,8 @@ fn text(view: &View, color: bool, strays: bool) -> String {
             .map(|(_, row)| row),
     );
     let all_widths = widths(rows.iter().flatten());
+    // Sections start with the herds', in order; ungrouped and retired have no waits.
+    let mut waits = view.herds.iter().map(|h| h.waiting.as_slice());
     let mut out = String::new();
     for ((name, members), rows) in sections.iter().zip(&rows) {
         out += &format!("{name}\n");
@@ -637,12 +673,19 @@ fn text(view: &View, color: bool, strays: bool) -> String {
                 false => format!("  {line}\n"),
             };
         }
+        for wait in waits.next().unwrap_or_default() {
+            out += &format!("  {}\n", wait.text());
+        }
     }
     if strays {
         out += &stray_lines(view);
     }
-    if sections.iter().any(|(_, m)| m.iter().any(|m| m.gone)) {
-        out += "gone: no live agent matches it; `loopherd revive` can bring it back\n";
+    let shown = || sections.iter().flat_map(|(_, m)| m.iter());
+    if shown().any(|m| m.gone) {
+        out += &format!("{GONE_LEGEND}\n");
+    }
+    if shown().any(|m| m.session_mismatch) {
+        out += &format!("{SESSION_MISMATCH_LEGEND}\n");
     }
     out
 }
@@ -668,12 +711,20 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
+        (None, false) if let Some(host) = &member.host => match &member.unreachable_since {
+            Some(since) => crate::away::unreachable(host, since),
+            None => format!("on {host}"),
+        },
         (None, false) => {
             let status = match member.stalled {
                 _ if member.trust_dialog => TRUST_DIALOG.into(),
                 Some(minutes) => format!("stalled{}", age(minutes)),
                 None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
+            };
+            let status = match member.session_mismatch {
+                true => format!("{status}, {SESSION_MISMATCH}"),
+                false => status,
             };
             match member.waiting {
                 Some(Waiting { kind, minutes }) => {
@@ -701,6 +752,10 @@ pub fn row(member: &Member) -> Vec<String> {
         (false, false) if member.unsandboxed.is_some() => format!("{} (unsandboxed)", member.name),
         _ if member.attended => format!("{} (attended)", member.name),
         (false, false) => member.name.clone(),
+    };
+    let name = match &member.started_by {
+        Some(started_by) => format!("{name} by {}", started_by.name),
+        None => name,
     };
     vec![
         name,
@@ -779,6 +834,8 @@ mod tests {
 
     fn entry(name: &str, herd: Option<&str>, worktree: &str) -> AgentRecord {
         AgentRecord {
+            started_by: None,
+            host: None,
             name: name.into(),
             pane_id: format!("w1:p{name}"),
             env_pane_id: None,
@@ -799,6 +856,7 @@ mod tests {
             outcome: None,
             released_at: None,
             herd: herd.map(str::to_string),
+            shepherd: None,
             template: None,
             params: None,
             socket: None,
@@ -806,6 +864,7 @@ mod tests {
             role: None,
             attended: None,
             no_slot: false,
+            fold: false,
             after_merge: None,
             unsandboxed: None,
             sockets_unblocked: None,
@@ -892,6 +951,7 @@ mod tests {
                 PLAIN,
                 None,
                 &no_watches(),
+                &HerdsAway::default(),
             )
             .unwrap();
             assert!(out.stdout.starts_with(header), "{}", out.stdout);
@@ -920,6 +980,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -941,6 +1002,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(json["herds"][1]["name"], "prs");
@@ -963,6 +1025,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -985,6 +1048,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1009,6 +1073,7 @@ mod tests {
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(
@@ -1032,6 +1097,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         );
         std::fs::set_permissions(&paused, std::fs::Permissions::from_mode(0o755)).ok();
         out.unwrap()
@@ -1103,6 +1169,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         );
         std::fs::set_permissions(&herds, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1134,6 +1201,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1160,6 +1228,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1186,6 +1255,7 @@ mod tests {
                 Format::Json,
                 None,
                 &no_watches(),
+                &HerdsAway::default(),
             )
             .unwrap();
             serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["herds"][0]["paused"]
@@ -1212,6 +1282,7 @@ mod tests {
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1259,6 +1330,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = herd_status(
@@ -1271,6 +1343,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "prs",
             None,
             &no_watches(),
+            &HerdsAway::default(),
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
 
@@ -1308,6 +1381,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1340,6 +1414,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1373,6 +1448,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1405,6 +1481,7 @@ retired
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1418,6 +1495,211 @@ prs
             ),
             "{}",
             out.stdout
+        );
+    }
+
+    #[test]
+    fn a_member_names_who_started_it_in_text_and_json() {
+        let herdr =
+            herdr().with_raw_agent(agent(Some("grill-1"), "w1:pgrill-1", AgentStatus::Idle));
+        let mut ledger = ledger();
+        let mut grill = entry("grill-1", Some("prs"), "grill-1");
+        grill.attended = Some(Default::default());
+        grill.started_by = Some(crate::ledger::StartedBy {
+            person: "p-alice".into(),
+            name: "alice".into(),
+        });
+        ledger.0.insert(grill.name.clone(), grill);
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+                &HerdsAway::default(),
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        assert!(
+            text.contains("  grill-1 (attended) by alice  idle"),
+            "{text}"
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let started_by = |name: &str| {
+            let member = members.iter().find(|m| m["name"] == name).unwrap();
+            member["started_by"].clone()
+        };
+        assert_eq!(
+            started_by("grill-1"),
+            serde_json::json!({"person": "p-alice", "name": "alice"})
+        );
+        assert_eq!(started_by("zpr-2"), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_shows_its_host_in_place_of_a_pane_state() {
+        let herdr = herdr().with_raw_agent(agent(Some("lap-1"), "w1:plap-1", AgentStatus::Working));
+        let mut ledger = ledger();
+        let mut away = entry("lap-1", Some("prs"), "lap-1");
+        away.host = Some("laptop".into());
+        ledger.0.insert(away.name.clone(), away);
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+                &HerdsAway::default(),
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        let row = text.lines().find(|l| l.contains("lap-1")).unwrap();
+        assert_eq!(
+            row.split_whitespace().take(3).collect::<Vec<_>>(),
+            ["lap-1", "on", "laptop"]
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let away = members.iter().find(|m| m["name"] == "lap-1").unwrap();
+        assert_eq!(
+            (away["host"].as_str(), &away["gone"]),
+            (Some("laptop"), &serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn a_member_on_a_disconnected_host_reads_unreachable_and_its_waiting_step_is_shown() {
+        let herdr = herdr();
+        let mut ledger = ledger();
+        for name in ["lap-1", "lap-2"] {
+            let mut away = entry(name, Some("prs"), name);
+            away.host = Some("laptop".into());
+            ledger.0.insert(away.name.clone(), away);
+        }
+        let mut gone_home = entry("cloud-1", Some("prs"), "cloud-1");
+        gone_home.host = Some("cloud".into());
+        ledger.0.insert(gone_home.name.clone(), gone_home);
+        let mut away = HerdsAway::default();
+        let prs = crate::away::Away::of(&serde_json::json!({
+            "hosts": {
+                "laptop": {"connected": false, "since": "2026-12-19T10:00:00Z"},
+                "cloud": {"connected": true, "since": "2026-12-19T09:00:00Z"},
+            },
+            "waiting": {
+                "lap-1": {"step": "after_merge", "host": "laptop"},
+                "cloud-1": {"step": "tell", "host": "cloud"},
+            },
+        }));
+        away.insert("prs", prs);
+        let run = |format| {
+            let out = status(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+                &away,
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json)).unwrap();
+
+        let status_of = |name: &str| {
+            let row = text.lines().find(|l| l.contains(name)).unwrap();
+            row.split("  ")
+                .filter(|c| !c.trim().is_empty())
+                .nth(1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            status_of("lap-1"),
+            "on laptop, unreachable since 2026-12-19T10:00:00Z"
+        );
+        assert_eq!(status_of("cloud-1"), "on cloud");
+        let waiting: Vec<&str> = text.lines().filter(|l| l.contains("waiting:")).collect();
+        assert_eq!(
+            waiting,
+            ["  waiting: after_merge for lap-1, laptop disconnected since 2026-12-19T10:00:00Z"]
+        );
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let lap_1 = members.iter().find(|m| m["name"] == "lap-1").unwrap();
+        assert_eq!(lap_1["unreachable_since"], "2026-12-19T10:00:00Z");
+        assert_eq!(
+            json["herds"][0]["waiting"],
+            serde_json::json!([{
+                "member": "lap-1", "step": "after_merge", "host": "laptop",
+                "since": "2026-12-19T10:00:00Z",
+            }])
+        );
+    }
+
+    #[test]
+    fn a_member_reads_unreachable_only_from_its_own_herds_hosts() {
+        let herdr = herdr();
+        let mut ledger = ledger();
+        for (name, herd) in [("lap-1", "prs"), ("lap-2", "docs")] {
+            let mut member = entry(name, Some(herd), name);
+            member.host = Some("laptop".into());
+            ledger.0.insert(member.name.clone(), member);
+        }
+        let fold = |connected: bool| {
+            crate::away::Away::of(&serde_json::json!({
+                "hosts": {"laptop": {"connected": connected, "since": "2026-12-19T10:00:00Z"}},
+            }))
+        };
+        let mut away = HerdsAway::default();
+        away.insert("prs", fold(true));
+        away.insert("docs", fold(false));
+
+        let out = status(
+            &herdr,
+            &ledger,
+            &not_paused(),
+            None,
+            Options::default(),
+            Format::Json,
+            None,
+            &no_watches(),
+            &away,
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&out.unwrap().stdout).unwrap();
+        let unreachable: Vec<(&str, &serde_json::Value)> = json["herds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["members"].as_array().unwrap())
+            .map(|m| (m["name"].as_str().unwrap(), &m["unreachable_since"]))
+            .filter(|(name, _)| name.starts_with("lap-"))
+            .collect();
+        assert_eq!(
+            unreachable,
+            [
+                ("lap-2", &serde_json::json!("2026-12-19T10:00:00Z")),
+                ("lap-1", &serde_json::Value::Null),
+            ]
         );
     }
 
@@ -1439,6 +1721,7 @@ prs
                 format,
                 None,
                 &no_watches(),
+                &HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -1469,6 +1752,7 @@ prs
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1506,6 +1790,7 @@ strays unknown (herdr unreachable)
             Format::Text { color: true },
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1545,6 +1830,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Text { color: false },
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = status(
@@ -1556,6 +1842,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1589,6 +1876,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json = status(
@@ -1600,6 +1888,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1633,6 +1922,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
 
@@ -1659,6 +1949,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert!(
@@ -1781,6 +2072,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             Some(&subagents),
             &WatchLocks::in_dir(m),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -1837,6 +2129,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&at(now)),
                 &WatchLocks::in_dir(m),
+                &crate::away::HerdsAway::default(),
             )
             .unwrap();
             let line = out.stdout.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -1918,6 +2211,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::HerdsAway::default(),
             )
             .unwrap()
             .stdout
@@ -1941,6 +2235,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::HerdsAway::default(),
         );
         assert!(!out.unwrap().stdout.contains("stalled"));
         let json = status_at("2026-11-21T09:40:00Z", Format::Json);
@@ -1985,6 +2280,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -2036,6 +2332,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap();
 
@@ -2043,6 +2340,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     fn status_text(herdr: &FakeHerdr, ledger: &MemLedger, dir: &Path) -> String {
+        status_as(herdr, ledger, dir, PLAIN)
+    }
+
+    fn status_as(herdr: &FakeHerdr, ledger: &MemLedger, dir: &Path, format: Format) -> String {
         let mailboxes = FileMailboxes::at(dir);
         let mailboxes = Subagents {
             mailboxes: &mailboxes,
@@ -2055,9 +2356,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             &not_paused(),
             None,
             options,
-            PLAIN,
+            format,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
+            &crate::away::HerdsAway::default(),
         );
         out.unwrap().stdout
     }
@@ -2100,7 +2402,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         herdr.set_status("zpr-1", AgentStatus::Blocked);
         herdr.set_screen(
             "w1:pzpr-1",
-            " Accessing workspace:\n\n /w/pr-1\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
+            " Trust this folder?\n\n /w/pr-1\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
         );
         herdr.set_screen(
             "w1:pzpr-2",
@@ -2123,6 +2425,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2135,6 +2438,29 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .unwrap();
         assert_eq!(zpr_1["status"], "blocked");
         assert_eq!(zpr_1["trust_dialog"], true);
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_reads_session_mismatch_not_gone() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(Agent {
+            session_id: Some("sess-new".into()),
+            ..agent(Some("lh-42"), "w1:plh-42", AgentStatus::Working)
+        });
+
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+
+        assert!(
+            text.contains("  lh-42  working, session mismatch  "),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "session mismatch: ledger session isn't herdr's; run `loopherd doctor`\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("  zpr-1  gone  "), "{text}");
     }
 
     #[test]
@@ -2211,6 +2537,60 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn a_done_before_a_restart_that_followed_its_handoff_keeps_it_in_review_and_waiting() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let handoff = Body::Handoff {
+            text: "context limit".into(),
+        };
+        post(m, "zpr-1", "2026-11-25T11:10:00Z", handoff);
+        post(
+            m,
+            "zpr-1",
+            "2026-11-25T11:15:00Z",
+            Body::Start { resumed: false },
+        );
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Working));
+
+        let text = status_text(&herdr, &ledger(), m);
+
+        assert!(text.contains("  zpr-1  in review  "), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l == "prs  waiting on lead: 1, oldest 60m"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_respawn_after_its_last_run_handed_off_reads_herdrs_status() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let handoff = Body::Handoff {
+            text: "context limit".into(),
+        };
+        post(m, "zpr-1", "2026-11-25T11:10:00Z", handoff);
+        post(
+            m,
+            "zpr-1",
+            "2026-11-25T11:15:01Z",
+            Body::Start { resumed: false },
+        );
+        let mut ledger = ledger();
+        ledger.0.get_mut("zpr-1").unwrap().created = "2026-11-25T11:15:00Z".into();
+        let herdr = herdr();
+        herdr.set_status("zpr-1", AgentStatus::Idle);
+
+        let text = status_text(&herdr, &ledger, m);
+
+        assert!(text.contains("  zpr-1  idle  "), "{text}");
+    }
+
+    #[test]
     fn leads_and_slotless_members_that_reported_done_read_herdrs_status() {
         let mailboxes = tempfile::tempdir().unwrap();
         let m = mailboxes.path();
@@ -2278,6 +2658,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 format,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::HerdsAway::default(),
             );
             out.unwrap().stdout
         };
@@ -2320,6 +2701,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 PLAIN,
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
+                &crate::away::HerdsAway::default(),
             );
             let out = out.unwrap().stdout;
             let line = out.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2394,12 +2776,13 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
         let member = |name: &str, status: &str, gone: bool, wt: &str, pane: &str, tab| {
             serde_json::json!({"name": name, "status": status, "gone": gone, "branch": null,
-                "worktree": wt, "pane": pane, "tab": tab, "lead": false, "attended": false, "template": null, "released": false, "retired": null,
+                "worktree": wt, "pane": pane, "tab": tab, "lead": false, "attended": false, "started_by": null, "template": null, "released": false, "retired": null,
                 "subagents": []})
         };
         let mut zpr_1 = member(
@@ -2437,6 +2820,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&default.stdout).unwrap();
@@ -2462,6 +2846,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                         format,
                         None,
                         &no_watches(),
+                        &HerdsAway::default(),
                     )
                     .unwrap();
                     assert_eq!(herdr.mutations(), 0);
@@ -2522,87 +2907,15 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
-    fn a_repo_whose_worktree_config_a_lead_could_have_set_is_reported_once_and_shows_no_branch() {
+    fn a_config_worktree_a_lead_could_have_set_is_never_read_so_branches_still_show() {
         use crate::worktree::testing::{git_in, repo_with_origin};
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
-        let linked = root.path().join("proj/worktrees/feat-x");
-        git_in(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "-b",
-                "feat/x",
-                linked.to_str().unwrap(),
-            ],
-        );
+        let linked = linked_worktree(&repo, &root.path().join("proj/worktrees/feat-x"));
         git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
-        let planted = repo.join(".git/worktrees/feat-x/config.worktree");
-        std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
-        let mut ledger = MemLedger::default();
-        for e in [
-            checkout("lh-1", &repo, &repo),
-            checkout("lh-2", &repo, &linked),
-        ] {
-            ledger.0.insert(e.name.clone(), e);
-        }
-        let herdr = FakeHerdr::new(&[("w1", "main")]);
-
-        let out = status(
-            &herdr,
-            &ledger,
-            &not_paused(),
-            None,
-            Options::default(),
-            PLAIN,
-            None,
-            &no_watches(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            out.stderr.matches("sets core.fsmonitor").count(),
-            1,
-            "{}",
-            out.stderr
-        );
-        assert!(
-            out.stderr.contains(&planted.display().to_string()),
-            "{}",
-            out.stderr
-        );
-        let read = read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap();
-        assert!(read.view.ungrouped.iter().all(|m| m.branch.is_none()));
-        assert_eq!(read.view.ungrouped.len(), 2);
-    }
-
-    #[test]
-    fn a_checkout_whose_own_git_dir_a_lead_could_have_set_is_reported_and_shows_no_branch() {
-        use crate::worktree::testing::{git_in, repo_with_origin};
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let linked = root.path().join("proj/worktrees/feat-x");
-        git_in(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "-b",
-                "feat/x",
-                linked.to_str().unwrap(),
-            ],
-        );
-        git_in(&repo, &["config", "extensions.worktreeConfig", "true"]);
-        let redirected = root.path().join("gd");
-        std::fs::create_dir(&redirected).unwrap();
-        let planted = redirected.join("config.worktree");
-        std::fs::write(&planted, "[core]\n\tfsmonitor = true\n").unwrap();
         std::fs::write(
-            linked.join(".git"),
-            format!("gitdir: {}\n", redirected.display()),
+            repo.join(".git/worktrees/feat-x/config.worktree"),
+            "[core]\n\tfsmonitor = true\n",
         )
         .unwrap();
         let mut ledger = MemLedger::default();
@@ -2616,23 +2929,56 @@ gone: no live agent matches it; `loopherd revive` can bring it back
 
         let read = read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap();
 
-        let problem = read.problem.unwrap_or_default();
-        assert_eq!(
-            problem.matches("sets core.fsmonitor").count(),
-            1,
-            "{problem}"
-        );
-        assert!(
-            problem.contains(&planted.display().to_string()),
-            "{problem}"
-        );
+        assert_eq!(read.problem, None);
         let branches: Vec<_> = read
             .view
             .ungrouped
             .iter()
             .map(|m| (m.name.as_str(), m.branch.as_deref()))
             .collect();
-        assert_eq!(branches, [("lh-1", Some("main")), ("lh-2", None)]);
+        assert_eq!(branches, [("lh-1", Some("main")), ("lh-2", Some("feat/x"))]);
+    }
+
+    /// A linked worktree of `repo` at `at`, on a new branch `feat/x`.
+    fn linked_worktree(repo: &Path, at: &Path) -> std::path::PathBuf {
+        crate::worktree::testing::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/x",
+                at.to_str().unwrap(),
+            ],
+        );
+        at.to_path_buf()
+    }
+
+    #[test]
+    fn a_head_file_naming_what_git_would_refuse_as_a_branch_shows_no_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        for head in [
+            "ref: refs/heads/*",
+            "ref: refs/heads/a\x1b[31mb",
+            "ref: refs/heads/a b",
+            "ref: refs/heads/a..b",
+            "ref: refs/heads/a.lock",
+            "ref: refs/remotes/origin/main",
+            "not a ref",
+        ] {
+            std::fs::write(clone.join(".git/HEAD"), format!("{head}\n")).unwrap();
+            let branches = Branches::default();
+
+            assert_eq!(
+                branches.of(&checkout("lh-1", &repo, &clone)),
+                None,
+                "{head}"
+            );
+            assert_eq!(branches.into_refusals().len(), 1, "{head}");
+        }
     }
 
     #[cfg(unix)]
@@ -2650,9 +2996,38 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
     }
 
+    #[test]
+    fn a_reftable_clone_shows_no_branch_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        let branches = Branches::default();
+
+        assert_eq!(branches.of(&checkout("lh-1", &repo, &clone)), None);
+        let refusals = branches.into_refusals();
+        assert!(
+            refusals.len() == 1 && refusals[0].contains("reftable"),
+            "{refusals:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_member_clone_whose_config_worktree_is_a_fifo_shows_no_branch_without_blocking() {
+    fn a_member_clone_whose_head_is_a_fifo_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let head = clone.join(".git/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        make_fifo(&head);
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_config_worktree_is_a_fifo_shows_its_branch_without_blocking() {
         use crate::worktree::testing::{git_in, repo_with_origin};
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
@@ -2660,7 +3035,42 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         make_fifo(&clone.join(".git/config.worktree"));
 
+        let (branch, refusals) = branch_without_blocking(checkout("lh-1", &repo, &clone));
+
+        assert_eq!(branch.as_deref(), Some("feat/x"));
+        assert_eq!(refusals, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_clone_whose_dot_git_leads_to_a_fifo_head_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let moved = clone.join("moved");
+        std::fs::rename(clone.join(".git"), &moved).unwrap();
+        std::fs::remove_file(moved.join("HEAD")).unwrap();
+        make_fifo(&moved.join("HEAD"));
+
+        std::fs::write(clone.join(".git"), "gitdir: moved\n").unwrap();
         assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+
+        std::fs::remove_file(clone.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&moved, clone.join(".git")).unwrap();
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &clone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_whose_head_is_a_fifo_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let linked = linked_worktree(&repo, &root.path().join("proj/worktrees/feat-x"));
+        let head = repo.join(".git/worktrees/feat-x/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        make_fifo(&head);
+
+        assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &linked));
     }
 
     #[cfg(unix)]
@@ -2670,22 +3080,27 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     }
 
-    /// `record`'s branch is unknown and its refusal names it, failing the
-    /// test rather than hanging when the lookup blocks.
+    /// `record`'s branch is unknown and its refusal names it.
     fn assert_shows_no_branch_without_blocking(record: AgentRecord) {
+        let (branch, refusals) = branch_without_blocking(record);
+
+        assert_eq!(branch, None);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(refusals[0].contains("lh-1"), "{refusals:?}");
+    }
+
+    /// `record`'s branch and the refusals its lookup made, failing the test
+    /// rather than hanging when the lookup blocks.
+    fn branch_without_blocking(record: AgentRecord) -> (Option<String>, Vec<String>) {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let branches = Branches::default();
             let branch = branches.of(&record);
             send.send((branch, branches.into_refusals()))
         });
-        let (branch, refusals) = receive
+        receive
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("blocked on the FIFO .git");
-
-        assert_eq!(branch, None);
-        assert_eq!(refusals.len(), 1, "{refusals:?}");
-        assert!(refusals[0].contains("lh-1"), "{refusals:?}");
+            .expect("blocked on a FIFO in .git")
     }
 
     #[test]
@@ -2711,6 +3126,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2726,6 +3142,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Format::Json,
             None,
             &no_watches(),
+            &HerdsAway::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2759,9 +3176,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(statuses.status, AgentStatus::Working);
     }
 
-    /// Whether `grill`, recorded in session `new`, reads gone while herdr
-    /// lists its agent under `listed`, Claude having continued `old` in `new`.
-    fn gone_listed_under(listed: &str) -> bool {
+    /// Whether `grill`, recorded in session `new`, reads gone and whether its
+    /// session reads mismatched, while herdr lists its agent under `listed`,
+    /// Claude having continued `old` in `new`.
+    fn gone_and_mismatched_listed_under(listed: &str) -> (bool, bool) {
         let mut ledger = MemLedger::default();
         let mut e = entry("grill", None, "grill");
         e.session_id = Some("new".into());
@@ -2772,17 +3190,18 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .with_raw_agent(live)
             .with_continuation("old", "new");
         let read = read_statuses(&herdr, &ledger, Options::default()).unwrap();
-        read.view.ungrouped[0].gone
+        let member = &read.view.ungrouped[0];
+        (member.gone, member.session_mismatch)
     }
 
     #[test]
     fn a_member_whose_session_continued_from_the_one_herdr_lists_is_live() {
-        assert!(!gone_listed_under("old"));
+        assert_eq!(gone_and_mismatched_listed_under("old"), (false, false));
     }
 
     #[test]
-    fn a_member_whose_pane_runs_an_unrelated_session_is_gone() {
-        assert!(gone_listed_under("other"));
+    fn a_member_whose_pane_runs_an_unrelated_session_is_live_with_its_session_mismatched() {
+        assert_eq!(gone_and_mismatched_listed_under("other"), (false, true));
     }
 
     fn herd_file_status(
@@ -2812,6 +3231,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             PLAIN,
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
+            &crate::away::HerdsAway::default(),
         )
         .unwrap()
     }
@@ -2833,6 +3253,25 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             text.lines()
                 .any(|l| l == "prs  waiting on lead: 2, oldest 60m  lead saturated"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn json_carries_each_herds_wait_on_its_lead_and_saturation() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = two_members_waiting_on_their_lead(mailboxes.path());
+        let json = status_as(&herdr, &ledger(), mailboxes.path(), Format::Json);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let prs = json["herds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["name"] == "prs")
+            .unwrap();
+        assert_eq!(
+            prs["lead_wait"],
+            serde_json::json!({"waiting": 2, "oldest_minutes": 60, "saturated": true}),
+            "{json}"
         );
     }
 
@@ -2873,7 +3312,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         let herdr = two_members_waiting_on_their_lead(mailboxes.path());
         let herd = "repo = \"/r\"\n[queue]\nsource = \"echo 1\"\nmax = 3\nmax_waiting = 0\n";
         let out = herd_file_status(&herdr, &ledger(), mailboxes.path(), herd);
-        let warning = "warning: prs's max_waiting is unreadable, not saturating: ";
+        let warning = "warning: prs's max_waiting is unreadable, saturating as if unset: ";
         assert!(out.stderr.contains(warning), "{}", out.stderr);
         assert!(
             out.stdout

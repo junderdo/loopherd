@@ -414,8 +414,8 @@ fn a_herd_whose_lead_merges_or_is_guarded_by_hook_is_refused_before_any_call() {
         ),
         (
             "",
-            "herd h's lead has merge_guard = \"hook\"; run loopherd herd set h lead.merge_guard \
-             '\"credentials\"' first",
+            "herd h's lead has merge_guard = \"hook\"; run loopherd herd set h worker.sandbox \
+             '\"require\"', then loopherd herd set h lead.merge_guard '\"credentials\"' first",
         ),
     ] {
         let setup = Setup::new(lead, "[]", "[]");

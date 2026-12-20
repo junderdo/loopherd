@@ -47,6 +47,11 @@ pub enum Appended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogError {
     BadHerdName(String),
+    /// `herd` differs only in case from `held`, a herd the log already holds; sent as `bad_herd_name`.
+    CaseTwin {
+        herd: String,
+        held: String,
+    },
     BadWriteId(String),
     UnknownHerd(String),
     CursorAhead {
@@ -59,6 +64,20 @@ pub enum LogError {
         compacted: u64,
     },
     WriteIdReused(String),
+    /// The write would take its account or herd over a cap; retrying it is refused alike.
+    QuotaExceeded {
+        write_id: String,
+        message: String,
+    },
+    /// The write came faster than the authority takes them; send it again
+    /// under the same write ID after `retry_after_ms`.
+    RateLimited {
+        write_id: String,
+        retry_after_ms: u64,
+    },
+    /// A request addressed to this host label was refused: no socket of that
+    /// device follows the herd as its host, so nothing would run it.
+    HostNotConnected(String),
     /// The authority failed to store the write; the client retries with the same write ID.
     Internal(String),
     /// The authority couldn't be reached, or refused the client. Never sent on the wire.
@@ -69,12 +88,15 @@ impl LogError {
     /// The error's `code` on the wire.
     pub fn code(&self) -> &'static str {
         match self {
-            LogError::BadHerdName(_) => "bad_herd_name",
+            LogError::BadHerdName(_) | LogError::CaseTwin { .. } => "bad_herd_name",
             LogError::BadWriteId(_) => "bad_write_id",
             LogError::UnknownHerd(_) => "unknown_herd",
             LogError::CursorAhead { .. } => "cursor_ahead",
             LogError::CursorCompacted { .. } => "cursor_compacted",
             LogError::WriteIdReused(_) => "write_id_reused",
+            LogError::QuotaExceeded { .. } => "quota_exceeded",
+            LogError::RateLimited { .. } => "rate_limited",
+            LogError::HostNotConnected(_) => "host_not_connected",
             LogError::Internal(_) => "internal",
             LogError::Transport(_) => "transport",
         }
@@ -85,6 +107,10 @@ impl std::fmt::Display for LogError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             LogError::BadHerdName(herd) => write!(f, "{herd:?} is not a herd name"),
+            LogError::CaseTwin { herd, held } => write!(
+                f,
+                "{herd:?} differs only in case from the herd {held:?}, which this authority holds"
+            ),
             LogError::BadWriteId(id) => write!(
                 f,
                 "{id:?} is not a write ID: 1 to {MAX_WRITE_ID} printable ASCII characters, no spaces"
@@ -103,9 +129,31 @@ impl std::fmt::Display for LogError {
                     "write ID {id:?} was already applied with a different body"
                 )
             }
+            LogError::QuotaExceeded { write_id, message } => write!(
+                f,
+                "the authority refused {} with quota_exceeded: {message}",
+                refused(write_id)
+            ),
+            LogError::RateLimited {
+                write_id,
+                retry_after_ms,
+            } => write!(
+                f,
+                "the authority refused {} with rate_limited; retry after {retry_after_ms} ms",
+                refused(write_id)
+            ),
+            LogError::HostNotConnected(host) => write!(f, "host {host} is not connected"),
             LogError::Internal(message) => write!(f, "the authority failed: {message}"),
             LogError::Transport(message) => write!(f, "the authority is unreachable: {message}"),
         }
+    }
+}
+
+/// What a refusal refused: the write it names, or the connection when it names none.
+fn refused(write_id: &str) -> String {
+    match write_id.is_empty() {
+        true => "the connection".to_string(),
+        false => format!("write {write_id:?}"),
     }
 }
 
@@ -137,6 +185,9 @@ pub enum Followed {
     Event(Event),
     /// Every event appended so far has been read, through this cursor.
     CaughtUp(u64),
+    /// The events after the cursor were compacted away: the herd's state is
+    /// this snapshot instead, and following goes on after its cursor.
+    Restarted(Snapshot),
 }
 
 /// One herd's log followed after a cursor, as the socket's `follow` serves it.
@@ -269,8 +320,13 @@ impl HerdLog for InProcessLog {
     }
 }
 
+/// Whether `herd` can name a herd file, and so a herd on the wire.
+pub fn is_name(herd: &str) -> bool {
+    !(herd.is_empty() || herd.starts_with('.') || herd.contains('/'))
+}
+
 fn check_herd(herd: &str) -> Result<(), LogError> {
-    match crate::herd::is_name(herd) {
+    match is_name(herd) {
         true => Ok(()),
         false => Err(LogError::BadHerdName(herd.into())),
     }
@@ -293,7 +349,9 @@ pub mod conformance {
 
     use serde_json::{Value, json};
 
-    use super::{Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, bodies};
+    use super::{
+        Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, Snapshot, bodies, is_name,
+    };
 
     pub type Make<'a> = &'a dyn Fn(Fold) -> Box<dyn HerdLog>;
 
@@ -418,13 +476,24 @@ pub mod conformance {
                 .collect();
             racers.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let panics: Vec<_> = outcomes
-            .iter()
-            .flatten()
-            .filter_map(|o| o.as_ref().err())
+        let panics: Vec<_> = (1..=rounds)
+            .flat_map(|round| {
+                let of_round = outcomes.iter().map(move |o| &o[round - 1]);
+                of_round.filter_map(move |o| Some((round, o.as_ref().err()?)))
+            })
             .collect();
-        if let Some(first) = panics.first() {
-            panic!("{} tries panicked, first: {first}", panics.len());
+        if let Some(&(earliest, _)) = panics.first() {
+            // A try that panics holding a lock poisons it, so its round's later
+            // tries panic too; naming every distinct text keeps the root among them.
+            let mut texts: Vec<_> = panics.iter().filter(|(r, _)| *r == earliest).collect();
+            texts.sort_by_key(|(_, text)| *text);
+            texts.dedup_by_key(|(_, text)| *text);
+            let texts: Vec<_> = texts.iter().map(|(_, text)| text.as_str()).collect();
+            panic!(
+                "{} tries panicked, earliest in w{earliest}: {}",
+                panics.len(),
+                texts.join(" | ")
+            );
         }
         for round in 1..=rounds {
             let seq = round as u64;
@@ -439,6 +508,76 @@ pub mod conformance {
         }
         let state = log.snapshot("alpha").unwrap().state;
         assert_eq!(state, json!((1..=rounds).collect::<Vec<_>>()));
+    }
+
+    /// `log` as a log of its own, for an authority other checks and runs share:
+    /// each herd name the check uses goes to the authority with a random suffix.
+    /// Names that are bad already go as they are, so they stay bad.
+    pub fn fresh_herds(log: Box<dyn HerdLog>) -> Box<dyn HerdLog> {
+        let mut random = [0u8; 6];
+        getrandom::fill(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        Box::new(FreshHerds {
+            log,
+            suffix: format!("-{suffix}"),
+        })
+    }
+
+    struct FreshHerds {
+        log: Box<dyn HerdLog>,
+        suffix: String,
+    }
+
+    impl FreshHerds {
+        fn sent(&self, herd: &str) -> String {
+            match is_name(herd) {
+                true => format!("{herd}{}", self.suffix),
+                false => herd.to_string(),
+            }
+        }
+
+        /// `error` naming the herd as the check did.
+        fn heard(&self, herd: &str, error: LogError) -> LogError {
+            match error {
+                LogError::UnknownHerd(_) => LogError::UnknownHerd(herd.into()),
+                LogError::BadHerdName(_) => LogError::BadHerdName(herd.into()),
+                other => other,
+            }
+        }
+    }
+
+    impl HerdLog for FreshHerds {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .append(&sent, write_id, body)
+                .map_err(|e| self.heard(herd, e))
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .read_after(&sent, cursor)
+                .map_err(|e| self.heard(herd, e))
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            let sent = self.sent(herd);
+            self.log.snapshot(&sent).map_err(|e| self.heard(herd, e))
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            let herds = self.log.herds()?;
+            let own = herds.iter().filter_map(|h| h.strip_suffix(&self.suffix));
+            Ok(own.map(str::to_string).collect())
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            let sent = self.sent(herd);
+            self.log
+                .compact(&sent, through)
+                .map_err(|e| self.heard(herd, e))
+        }
     }
 
     fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -637,38 +776,58 @@ pub mod conformance {
 }
 
 /// One `#[test]` per [`conformance`] check, each building a fresh log with
-/// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`.
+/// `$make`, a `Fn(Fold) -> Box<dyn HerdLog>`. `wire: $make, if $run` makes
+/// only the checks the socket can carry, each skipped unless `$run` holds;
+/// `wire without racing:` makes those but the race.
 #[cfg(test)]
 macro_rules! herd_log_conformance {
     ($make:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, true);
         $crate::herd_log::herd_log_conformance!(
-            $make;
+            @checks $make, true;
+            racing_retries_of_one_write_apply_once,
+            a_read_from_below_the_compaction_is_refused,
+            a_retry_of_a_compacted_write_still_applies_once,
+            compaction_keeps_the_snapshot_and_the_numbering,
+            compacting_past_the_last_event_or_an_unknown_herd_is_refused,
+            compacting_at_or_below_an_earlier_compaction_changes_nothing,
+        );
+    };
+    (wire: $make:expr, if $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, $run);
+        $crate::herd_log::herd_log_conformance!(
+            @checks $make, $run;
+            racing_retries_of_one_write_apply_once,
+        );
+    };
+    (wire without racing: $make:expr, if $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(@wire $make, $run);
+    };
+    (@wire $make:expr, $run:expr) => {
+        $crate::herd_log::herd_log_conformance!(
+            @checks $make, $run;
             each_herd_numbers_its_events_from_1_with_no_gaps,
             a_read_resumes_after_its_cursor,
             a_cursor_past_the_last_event_is_refused,
-            a_read_from_below_the_compaction_is_refused,
             a_repeated_write_id_applies_once,
             a_write_id_reused_with_another_body_is_refused,
-            a_retry_of_a_compacted_write_still_applies_once,
-            racing_retries_of_one_write_apply_once,
             a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
             following_a_snapshot_misses_and_repeats_nothing,
-            compaction_keeps_the_snapshot_and_the_numbering,
-            compacting_past_the_last_event_or_an_unknown_herd_is_refused,
-            compacting_at_or_below_an_earlier_compaction_changes_nothing,
             a_snapshot_taken_during_writes_matches_its_cursor,
             a_herd_never_written_is_unknown,
             a_bad_herd_name_or_write_id_is_refused_and_appends_nothing,
             concurrent_writers_get_one_total_order,
         );
     };
-    ($make:expr; $($check:ident),+ $(,)?) => {
+    (@checks $make:expr, $run:expr; $($check:ident),+ $(,)?) => {
         $(
             #[test]
             fn $check() {
-                $crate::herd_log::conformance::$check(&$make);
+                if $run {
+                    $crate::herd_log::conformance::$check(&$make);
+                }
             }
         )+
     };
@@ -689,42 +848,44 @@ mod tests {
 
     super::herd_log_conformance!(|fold| Box::new(InProcessLog::new(fold)) as Box<dyn HerdLog>);
 
-    /// Panics on the first append of `alpha`'s `w5`, then behaves.
-    struct PanicsOnce {
-        inner: InProcessLog,
+    /// Panics on the first append of `alpha`'s `w5` while holding its lock, so
+    /// every later append panics on the poisoned lock.
+    struct PoisonsOnW5 {
+        inner: std::sync::Mutex<InProcessLog>,
         fired: AtomicBool,
     }
 
-    impl HerdLog for PanicsOnce {
+    impl HerdLog for PoisonsOnW5 {
         fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let inner = self.inner.lock().unwrap();
             if (herd, write_id) == ("alpha", "w5") && !self.fired.swap(true, Ordering::SeqCst) {
                 panic!("append of w5 blew up");
             }
-            self.inner.append(herd, write_id, body)
+            inner.append(herd, write_id, body)
         }
 
         fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
-            self.inner.read_after(herd, cursor)
+            self.inner.lock().unwrap().read_after(herd, cursor)
         }
 
         fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
-            self.inner.snapshot(herd)
+            self.inner.lock().unwrap().snapshot(herd)
         }
 
         fn herds(&self) -> Result<Vec<String>, LogError> {
-            self.inner.herds()
+            self.inner.lock().unwrap().herds()
         }
 
         fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
-            self.inner.compact(herd, through)
+            self.inner.lock().unwrap().compact(herd, through)
         }
     }
 
     #[test]
-    fn the_race_check_fails_naming_a_panicking_try_instead_of_hanging() {
+    fn the_race_check_fails_naming_the_earliest_rounds_panic_instead_of_hanging() {
         let make = |fold: Fold| {
-            Box::new(PanicsOnce {
-                inner: InProcessLog::new(fold),
+            Box::new(PoisonsOnW5 {
+                inner: std::sync::Mutex::new(InProcessLog::new(fold)),
                 fired: AtomicBool::new(false),
             }) as Box<dyn HerdLog>
         };
@@ -740,6 +901,7 @@ mod tests {
         let message = failure
             .downcast_ref::<String>()
             .expect("a formatted message");
+        assert!(message.contains("earliest in w5:"), "{message}");
         assert!(message.contains("append of w5 blew up"), "{message}");
     }
 }

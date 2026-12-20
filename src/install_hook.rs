@@ -275,7 +275,7 @@ fn our_hooks<'a>(
 
 /// Applies `change` to the settings object and writes it back only if it
 /// changed, backing up the old file first. Changes nothing on any error.
-fn edit(
+pub(crate) fn edit(
     settings: &Path,
     now: SystemTime,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<()>,

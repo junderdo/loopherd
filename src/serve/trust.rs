@@ -51,6 +51,39 @@ pub enum Role {
     Operator,
 }
 
+/// Who holds a paired device's token: what `serve` vouches for on each request (D278 item 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    /// The [`Person::id`]; `None` for a device from before people, which acts as an owner.
+    pub person: Option<String>,
+    pub device: String,
+    pub role: Role,
+}
+
+impl Holder {
+    /// Stamps a `request` or `request.done` body with this holder's `actor`,
+    /// refusing a verb their role doesn't allow and an operator's answer; any
+    /// other body is left as sent.
+    pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
+        match body["kind"].as_str() {
+            Some("request") => {
+                let verb = body["verb"].as_str().unwrap_or_default();
+                if !self.role.may(verb) {
+                    return Err(format!("an operator may not send a {verb:?} request"));
+                }
+            }
+            Some("request.done") if self.role != Role::Owner => {
+                return Err("an operator may not answer a request".into());
+            }
+            Some("request.done") => {}
+            _ => return Ok(()),
+        }
+        body["actor"] =
+            serde_json::json!({"person": self.person, "device": self.device, "role": self.role});
+        Ok(())
+    }
+}
+
 /// A new pairing code and the person whose device it pairs.
 pub struct Issued {
     pub code: String,
@@ -70,6 +103,9 @@ pub struct Device {
     /// RFC 3339, UTC; a revoked device's token is refused, and the entry stays as history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// The serving machine's own CLI, which `serve` pairs itself under its label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 /// A person and the names of their devices still paired.
@@ -128,6 +164,10 @@ pub enum Refused {
     BadDeviceName,
     BadCode,
     DeviceExists,
+    /// The name is the serving machine's own, which only its loopback device takes.
+    OwnName,
+    /// A revoked device of another person's had the name; whoever took it would host its members.
+    NameOfAnother,
 }
 
 impl Trust {
@@ -139,9 +179,9 @@ impl Trust {
         }
     }
 
-    /// The role of the person whose paired device `token` was issued to; `None` once it is revoked.
+    /// Who holds the paired device `token` was issued to; `None` once it is revoked.
     /// A device from before people acts as an owner, as [`Trust::adopt`] will make it.
-    pub fn authorize(&self, token: &str) -> Result<Option<Role>> {
+    pub fn authorize(&self, token: &str) -> Result<Option<Holder>> {
         let wanted = token_sha256(token);
         let store = self.store()?;
         let Some(device) = store
@@ -156,7 +196,11 @@ impl Trust {
             .people
             .iter()
             .find(|p| Some(&p.id) == device.person.as_ref());
-        Ok(Some(person.map_or(Role::Owner, |p| p.role)))
+        Ok(Some(Holder {
+            person: device.person.clone(),
+            device: device.name.clone(),
+            role: person.map_or(Role::Owner, |p| p.role),
+        }))
     }
 
     /// Makes a new pairing code for `person`'s next device, good once until [`CODE_LIFETIME`] after `now`, replacing any pending one.
@@ -209,6 +253,9 @@ impl Trust {
             return Ok(Err(Refused::BadCode));
         }
         let mut store = self.store()?;
+        if store.devices.iter().any(|d| d.local && d.name == device) {
+            return Ok(Err(Refused::OwnName));
+        }
         if store
             .devices
             .iter()
@@ -220,6 +267,13 @@ impl Trust {
             Some(id) if store.people.iter().any(|p| p.id == id) => id,
             _ => store.owner_or_new(&self.owner_name).id.clone(),
         };
+        if store
+            .devices
+            .iter()
+            .any(|d| d.name == device && d.person.as_deref() != Some(person.as_str()))
+        {
+            return Ok(Err(Refused::NameOfAnother));
+        }
         if let Some(back) = store.people.iter_mut().find(|p| p.id == person) {
             back.removed_at = None;
         }
@@ -230,10 +284,54 @@ impl Trust {
             paired_at: rfc3339(now),
             person: Some(person),
             revoked_at: None,
+            local: false,
         });
         self.save(&store)?;
         self.spend_code()?;
         Ok(Ok(token))
+    }
+
+    /// Pairs the serving machine's own CLI as `label`, under the owner person,
+    /// with a new token, and returns it. Its earlier token stops working, and
+    /// a device another pairing gave that name is revoked, since only `serve`
+    /// answers as `label`; whether one was is returned too.
+    pub fn pair_local(&self, label: &str, now: SystemTime) -> Result<(String, bool)> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        store.devices.retain(|d| !d.local);
+        let at = rfc3339(now);
+        let mut revoked = false;
+        for device in store
+            .devices
+            .iter_mut()
+            .filter(|d| d.is_paired() && d.name == label)
+        {
+            device.revoked_at = Some(at.clone());
+            revoked = true;
+        }
+        let owner = store.owner_or_new(&self.owner_name).id.clone();
+        let token = new_token();
+        store.devices.push(Device {
+            name: label.to_string(),
+            token_sha256: token_sha256(&token),
+            paired_at: rfc3339(now),
+            person: Some(owner),
+            revoked_at: None,
+            local: true,
+        });
+        self.save(&store)?;
+        Ok((token, revoked))
+    }
+
+    /// Unpairs the serving machine's own CLI, for a `serve` with no label to pair it as.
+    pub fn unpair_local(&self) -> Result<()> {
+        let _held = self.lock()?;
+        let mut store = self.store()?;
+        if store.devices.iter().any(|d| d.local) {
+            store.devices.retain(|d| !d.local);
+            self.save(&store)?;
+        }
+        Ok(())
     }
 
     /// Makes the owner person from `$USER` when the authority has no owner, and moves every device
@@ -468,14 +566,18 @@ impl Store {
     }
 }
 
-/// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2).
-const OPERATOR_VERBS: [&str; 5] = ["tell", "feed", "pause", "resume", "mark_read"];
+/// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
+/// and `reserve`, as feeding is (D369 item 8).
+const OPERATOR_VERBS: [&str; 6] = ["tell", "feed", "pause", "resume", "mark_read", "reserve"];
 
 impl Role {
     /// Whether a person with this role may send a request with `verb`; any verb an operator
-    /// doesn't hold is an owner's.
+    /// doesn't hold is an owner's. A host verb is anyone's here, since the runner checks the
+    /// sending device hosts the member it writes (D369 item 8).
     pub fn may(self, verb: &str) -> bool {
-        self == Role::Owner || OPERATOR_VERBS.contains(&verb)
+        self == Role::Owner
+            || OPERATOR_VERBS.contains(&verb)
+            || crate::host_loop::requests::HOST_VERBS.contains(&verb)
     }
 }
 

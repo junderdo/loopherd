@@ -40,7 +40,7 @@ pub fn event_hook(
         "pane.moved" => {
             return follow_move(ledger, &entries, mailboxes, data, socket, now, pane_shell);
         }
-        _ => return pane_event(&entries, mailboxes, event, data, socket, now),
+        _ => return pane_event(&entries, ledger.host(), mailboxes, event, data, socket, now),
     };
     let Some(id) = data[key].as_str() else {
         return Ok(());
@@ -51,7 +51,12 @@ pub fn event_hook(
     };
     let failed: Vec<String> = entries
         .values()
-        .filter(|m| !m.retired && m.socket.as_deref() == socket && held_in(m) == Some(id))
+        .filter(|m| {
+            !m.retired
+                && m.hosted_elsewhere(ledger.host()).is_none()
+                && m.socket.as_deref() == socket
+                && held_in(m) == Some(id)
+        })
         .filter_map(|m| record_closed_gone(&*ledger, mailboxes, &m.name, closed, now).err())
         .map(|e| format!("{e:#}"))
         .collect();
@@ -92,7 +97,7 @@ fn follow_move(
         (Some(previous), Some(workspace)) => Some((previous, workspace)),
         _ => return Ok(()),
     };
-    let Some(member) = member_in(entries, previous_pane, socket) else {
+    let Some(member) = member_in(entries, previous_pane, socket, ledger.host()) else {
         return Ok(());
     };
     let previous_workspace = data["previous_workspace_id"].as_str();
@@ -155,6 +160,7 @@ fn follow_move(
 
 fn pane_event(
     entries: &BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
     mailboxes: &dyn Mailboxes,
     event: &str,
     data: &Value,
@@ -164,7 +170,7 @@ fn pane_event(
     let Some(pane) = data["pane_id"].as_str() else {
         return Ok(());
     };
-    let Some(member) = member_in(entries, pane, socket) else {
+    let Some(member) = member_in(entries, pane, socket, here) else {
         return Ok(());
     };
     match (event, data["agent_status"].as_str()) {
@@ -1106,5 +1112,72 @@ mod tests {
             reason_now(dir.path()).as_deref(),
             Some("permission: Bash rm x")
         );
+    }
+
+    /// `lh-1` here, and `lh-0` hosted on the laptop, recorded in the same
+    /// pane, tab and socket, as pane ids and default sockets repeat across machines.
+    fn lh_1_beside_a_laptop_member() -> MemLedger {
+        let mut ledger = lh_1_in("w1:t1");
+        let mut away = ledger.0["lh-1"].clone();
+        away.name = "lh-0".into();
+        away.host = Some("laptop".into());
+        ledger.0.insert("lh-0".into(), away);
+        ledger
+    }
+
+    fn hook(ledger: &mut MemLedger, dir: &Path, event: &str, json: &str) {
+        event_hook(
+            ledger,
+            &FileMailboxes::at(dir),
+            event,
+            json,
+            Some(Path::new(SOCKET)),
+            SystemTime::now(),
+            &no_shell,
+        )
+        .unwrap();
+    }
+
+    fn laptop_mailbox_untouched(dir: &Path) -> bool {
+        !dir.join("lh-0/mailbox.jsonl").exists()
+    }
+
+    #[test]
+    fn a_pane_closing_records_gone_for_the_member_here_not_one_hosted_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_beside_a_laptop_member();
+
+        let closed = r#"{"event":"pane_closed","data":{"pane_id":"w1:p1"}}"#;
+        hook(&mut ledger, dir.path(), "pane.closed", closed);
+
+        assert_eq!(kinds(dir.path()), vec![r#""gone""#]);
+        assert!(laptop_mailbox_untouched(dir.path()));
+    }
+
+    #[test]
+    fn a_tab_closing_records_gone_for_the_member_here_not_one_hosted_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_beside_a_laptop_member();
+
+        let closed = r#"{"event":"tab_closed","data":{"tab_id":"w1:t1","workspace_id":"w1"}}"#;
+        hook(&mut ledger, dir.path(), "tab.closed", closed);
+
+        assert_eq!(kinds(dir.path()), vec![r#""gone""#]);
+        assert!(laptop_mailbox_untouched(dir.path()));
+    }
+
+    #[test]
+    fn a_pane_move_follows_the_member_here_and_leaves_one_hosted_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = lh_1_beside_a_laptop_member();
+
+        let moved = r#"{"event":"pane_moved","data":{"pane":{"pane_id":"w1:p1",
+            "tab_id":"w1:t4","workspace_id":"w1"},"previous_pane_id":"w1:p1",
+            "previous_tab_id":"w1:t1","previous_workspace_id":"w1"}}"#;
+        hook(&mut ledger, dir.path(), "pane.moved", moved);
+
+        assert_eq!(ledger.0["lh-1"].tab_id.as_deref(), Some("w1:t4"));
+        assert_eq!(ledger.0["lh-0"].tab_id.as_deref(), Some("w1:t1"));
+        assert!(laptop_mailbox_untouched(dir.path()));
     }
 }

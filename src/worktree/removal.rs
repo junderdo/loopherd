@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::Held;
+use super::held::{is_sharing_violation, named_holders};
+use super::{Held, aside};
 
 /// The waits between tries, while what holds a clone lets go.
 const BACKOFF: [Duration; 5] = [
@@ -22,15 +23,16 @@ const ASKED_FILES: usize = 4096;
 
 /// Stops the clone's fsmonitor daemon, then moves the clone aside and
 /// deletes it. A clone that can't be moved, as Windows refuses while anything
-/// holds a file or works inside it, is left whole, failing with [`Held`].
-pub(super) fn remove(path: &Path) -> Result<()> {
+/// holds a file or works inside it, is left whole, failing with [`Held`]; a
+/// moved copy that won't delete is returned as a warning, as `path` is free.
+pub(super) fn remove(path: &Path) -> Result<Option<String>> {
     stop_fsmonitor(path);
-    let aside = aside(path);
+    let moved = aside::free_name(path);
     let mut waits = BACKOFF.iter();
     loop {
-        match std::fs::rename(path, &aside) {
+        match std::fs::rename(path, &moved) {
             Ok(()) => break,
-            Err(e) if is_denied(&e) && !can_make(&aside) => {
+            Err(e) if is_denied(&e) && !can_make(&moved) => {
                 return Err(Held(unwritable_root(path, &e)).into());
             }
             Err(e) if in_use(&e) => match waits.next() {
@@ -40,24 +42,10 @@ pub(super) fn remove(path: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
-    let mut waits = BACKOFF.iter();
-    loop {
-        let Err(e) = std::fs::remove_dir_all(&aside) else {
-            return Ok(());
-        };
-        match waits.next() {
-            Some(wait) => std::thread::sleep(*wait),
-            None => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "{} was moved to {} to remove, which is left; delete it by hand",
-                        path.display(),
-                        aside.display()
-                    )
-                });
-            }
-        }
-    }
+    let delete = |p: &Path| std::fs::remove_dir_all(p);
+    Ok(aside::delete(path, &moved, &BACKOFF, delete, |e| {
+        held(&moved, e)
+    }))
 }
 
 /// Its daemon works inside the clone; git ignores this where none runs. The
@@ -80,20 +68,6 @@ fn stop_fsmonitor(path: &Path) {
         .env("GIT_WORK_TREE", path)
         .args(args);
     let _ = super::output(command, &args);
-}
-
-/// A free name beside `path` to move it to.
-fn aside(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".removing-{}", std::process::id()));
-    let base = path.with_file_name(name);
-    (0..)
-        .map(|n| match n {
-            0 => base.clone(),
-            n => PathBuf::from(format!("{}-{n}", base.display())),
-        })
-        .find(|candidate| !candidate.exists())
-        .expect("an unbounded range runs until a name is free")
 }
 
 fn is_denied(e: &std::io::Error) -> bool {
@@ -132,15 +106,26 @@ fn in_use(e: &std::io::Error) -> bool {
     })
 }
 
-/// What holds the clone at `path`, as Windows tells it: processes holding
-/// its files, then processes working inside it, else what went unasked.
+/// What holds the clone at `path`, as Windows tells it.
 fn held(path: &Path, e: &std::io::Error) -> String {
-    let tries = BACKOFF.len() + 1;
     let files = files_in(path, ASKED_FILES + 1);
     let all_asked = files.len() <= ASKED_FILES;
     let asked = &files[..files.len().min(ASKED_FILES)];
     let file_holders = restart_manager::holders(asked);
     let working = crate::process::working_in(path);
+    holders_message(e, file_holders, all_asked, &working)
+}
+
+/// Names processes holding its files, then processes working inside it,
+/// else what went unasked: `file_holders` is `None` where Restart Manager
+/// couldn't say, and `all_asked` is false when only some files were asked.
+fn holders_message(
+    e: &std::io::Error,
+    file_holders: Option<Vec<String>>,
+    all_asked: bool,
+    working: &crate::process::WorkingIn,
+) -> String {
+    let tries = BACKOFF.len() + 1;
     let named: Vec<String> = file_holders
         .iter()
         .flatten()
@@ -148,10 +133,7 @@ fn held(path: &Path, e: &std::io::Error) -> String {
         .chain(working.named.iter().map(|p| format!("{p} works inside it")))
         .collect();
     if !named.is_empty() {
-        return format!(
-            "still in use after {tries} tries ({e}): {}",
-            named.join(", ")
-        );
+        return named_holders(e, &named, tries);
     }
     let mut unasked = vec![];
     if file_holders.is_none() || !all_asked {
@@ -182,13 +164,6 @@ fn held(path: &Path, e: &std::io::Error) -> String {
     } else {
         format!("{e}, after {tries} tries: {who}")
     }
-}
-
-fn is_sharing_violation(e: &std::io::Error) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-    e.raw_os_error().is_some_and(|code| {
-        [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].contains(&(code as u32))
-    })
 }
 
 /// Up to `cap` files under `dir`, nearest first, following no links.
@@ -299,5 +274,56 @@ mod restart_manager {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::WorkingIn;
+
+    fn sharing_violation() -> std::io::Error {
+        let code = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        std::io::Error::from_raw_os_error(code as i32)
+    }
+
+    #[test]
+    fn unread_processes_say_windows_didnt_say_where_they_work() {
+        let working = WorkingIn {
+            named: vec![],
+            unread: 3,
+        };
+
+        let message = holders_message(&sharing_violation(), Some(vec![]), true, &working);
+
+        assert!(
+            message.contains("where 3 processes work, such as one run elevated"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("no process holds a file in it"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn windows_sharing_and_lock_violations_count_as_sharing_violations() {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let e = std::io::Error::from_raw_os_error(code as i32);
+            assert!(is_sharing_violation(&e), "{code}");
+        }
+    }
+
+    #[test]
+    fn with_every_process_read_no_process_holds_it() {
+        let working = WorkingIn::default();
+
+        let message = holders_message(&sharing_violation(), Some(vec![]), true, &working);
+
+        assert!(
+            message.contains("no process holds a file in it"),
+            "{message}"
+        );
     }
 }

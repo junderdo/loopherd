@@ -7,3 +7,5 @@ name = "{herd}-grill-batch-{@GRILL_KEY@}"
 branch = "docs/{@GRILL_KEY@}-{slug}"
 @CONTEXT_LIMIT@@BATCH_CHECKS@
 prompt_file = @BATCH_PROMPT@
+# Each round is a released life; `stats` shows them as one run (D273).
+fold = true

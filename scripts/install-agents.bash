@@ -113,6 +113,7 @@ agents_place() {
   fi
   if [[ ! -t 0 ]]; then
     echo "kept $target ($conflict); rerun the installer on a terminal to choose"
+    agents_kept=1
     return
   fi
   local can_overwrite=
@@ -131,13 +132,14 @@ agents_place() {
       backup="$target.$(date -u +%Y%m%dT%H%M%SZ).bak"
       if ! cp -P "$target" "$backup"; then
         echo "kept $target: could not back it up to $backup"
+        agents_kept=1
         return
       fi
       agents_copy "$want" "$target"
       echo "overwrote $target; backup $backup"
       ;;
     alias) agents_place "$name" "$(agents_aliased "$name")" "$agents_dir/loopherd-$name.md" "loopherd-$name" "" ;;
-    keep) echo "kept $target" ;;
+    keep) echo "kept $target"; agents_kept=1 ;;
   esac
 }
 
@@ -184,6 +186,7 @@ offer_agents() {
   # Unasked, so the ledger is left alone: a copy the human made stays theirs.
   if [[ -n "$installed" && "$extras" == ask ]]; then
     echo "loopherd's agent types are already installed in $agents_dir; left as is"
+    record_extra agents yes
     rm -rf "$agents_tmp"
     return 0
   fi
@@ -198,13 +201,15 @@ offer_agents() {
   fi
   if [[ "$extras" == ask ]]; then
     read -r -p "Install loopherd's agent types (${agent_names[*]}) into $agents_dir? [y/N] " answer || answer=
-    [[ "$answer" == [yY]* ]] || { echo "skipped loopherd's agent types"; rm -rf "$agents_tmp"; return 0; }
+    [[ "$answer" == [yY]* ]] || { echo "skipped loopherd's agent types"; record_extra agents no; rm -rf "$agents_tmp"; return 0; }
   fi
   mkdir -p "$agents_dir"
   agents_resolve_dir
+  agents_kept=
   for name in "${agent_names[@]}"; do
     agents_pick "$name"
     agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias"
   done
+  if [[ -n "$agents_kept" ]]; then record_extra agents partly; else record_extra agents yes; fi
   rm -rf "$agents_tmp"
 }

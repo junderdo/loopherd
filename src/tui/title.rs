@@ -12,7 +12,7 @@ use crate::watch;
 
 /// Short names for [`herd::Switches::named`], in its order.
 const CHIPS: [&str; 7] = [
-    "merge", "install", "rebase", "cards", "design", "dialogs", "ready",
+    "merge", "install", "rebase", "tasks", "design", "dialogs", "ready",
 ];
 
 /// Each shown herd's outline, or why its herd file couldn't be read.

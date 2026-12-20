@@ -509,7 +509,7 @@ fn on_a_terminal_the_overlaps_come_before_the_question_and_yes_installs() {
 }
 
 #[test]
-fn on_a_terminal_the_question_defaults_to_no() {
+fn on_a_terminal_the_question_defaults_to_yes() {
     let sandbox = Sandbox::new();
 
     let Some(out) = sandbox.install_on_terminal(&[], "\n\n") else {
@@ -520,7 +520,25 @@ fn on_a_terminal_the_question_defaults_to_no() {
         out.contains("Install the mattpocock-skills plugin"),
         "{out}"
     );
-    assert!(out.contains("[y/N]"), "{out}");
+    assert!(out.contains("[Y/n]"), "{out}");
+    assert_eq!(
+        sandbox.claude_calls().last().unwrap(),
+        &format!("claude plugin install {PLUGIN}")
+    );
+}
+
+#[test]
+fn no_on_a_terminal_installs_no_plugin() {
+    let sandbox = Sandbox::new();
+
+    let Some(out) = sandbox.install_on_terminal(&[], "\nn\n") else {
+        return;
+    };
+
+    assert!(
+        out.contains("skipped the mattpocock-skills plugin"),
+        "{out}"
+    );
     assert!(
         !sandbox
             .claude_calls()
@@ -797,7 +815,7 @@ fn with_settings_the_config_dir_is_named_in_what_it_prints() {
     let named = format!(" in {}", dir.display());
     assert!(
         out.contains(&format!(
-            "mattpocock-skills@claude-plugins-official){named}? [y/N]"
+            "mattpocock-skills@claude-plugins-official){named}? [Y/n]"
         )),
         "{out}"
     );

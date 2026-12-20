@@ -53,7 +53,7 @@ pub fn member(
             .iter()
             .map(|w| Line::raw(format!("worktree {}", w.display()))),
     );
-    if let Some(pr) = mail.pr(&member.name) {
+    if let Some(pr) = mail.pr(member) {
         lines.push(Line::from(vec![
             Span::raw("pr "),
             Span::styled(pr.url, Modifier::UNDERLINED),
@@ -247,6 +247,7 @@ mod tests {
             name: "grill-1".into(),
             status: AgentStatus::Idle,
             gone: false,
+            session_mismatch: false,
             branch: None,
             worktree: None,
             worktree_path: None,
@@ -254,6 +255,9 @@ mod tests {
             tab: None,
             lead: false,
             attended: true,
+            started_by: None,
+            host: None,
+            unreachable_since: None,
             unsandboxed: Some("bubblewrap not installed".into()),
             sockets_unblocked: None,
             template: None,

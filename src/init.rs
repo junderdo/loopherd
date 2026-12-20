@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::HerdPrompt;
 use crate::context::Limit;
-use crate::herd::{self, MergeGuard, Paths};
+use crate::herd::{self, MergeGuard, Paths, gh_account};
 use crate::worktree::{checkout_root, same_dir};
 
 mod agents;
@@ -20,6 +20,7 @@ mod rerun;
 mod tracker;
 
 pub use tracker::Choice as Tracker;
+pub use tracker::making_ready;
 
 const HERD: &str = include_str!("init/herd.toml");
 const LEAD_TABLE: &str = include_str!("init/lead-table.toml");
@@ -60,8 +61,9 @@ const GITHUB_ROUTING_NOTE: &str = "
 # A wayfinding:research, wayfinding:domain or wayfinding:prototype label
 # routes the issue to the wayfinding template, as type docs with the research,
 # domain-modeling or prototype skill; any other issue goes to issue.";
-const GITHUB_ROUTE: &str = r#"  | ([$labels[] | {"wayfinding:research": "research", "wayfinding:domain": "domain-modeling", "wayfinding:prototype": "prototype"}[.] | values][0]) as $wayfinding
-"#;
+/// The skill of a GitHub issue's wayfinding label. A list, not an object: the
+/// first label in it wins, and gh's jq sorts object keys.
+pub(crate) const GITHUB_WAYFINDING_SKILL: &str = r#"([[["wayfinding:research", "research"], ["wayfinding:domain", "domain-modeling"], ["wayfinding:prototype", "prototype"]][] | select(.[0] as $label | any($labels[]; . == $label)) | .[1]][0])"#;
 const GITHUB_TASK_HEAD: &str = r"\(.number) \($type) \($skill)";
 const GITHUB_ROUTED_TASK: &str = r#""issue \(.number) \($type) \($skill)""#;
 const GITHUB_WAYFINDING_TASK: &str = r#""wayfinding \(.number) docs \($wayfinding)""#;
@@ -161,7 +163,7 @@ const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batc
    shepherd or lead who relays that answer checks out `origin/{branch}`
    detached in its own worktree, appends the answer under your batch in
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
-   pushes with `git push origin HEAD:{branch}`, then runs
+   @RELAY_PUSH@ and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
    {branch} to origin's and starts a fresh member on it.";
 const BATCH_TABLE_RELEASE: &str =
@@ -171,7 +173,7 @@ const LOCAL_BATCH_TABLE_RELEASE: &str =
     "# so feed reaps it. The shepherd or lead who relays the human's answer checks
 # out origin/<branch> detached in its own worktree, appends the answer under
 # the batch, sets that Status: line back to `grilling grill:batch`, commits,
-# pushes with `git push origin HEAD:<branch>`, then runs
+# @RELAY_PUSH@ and switches back, then runs
 # `loopherd release --keep-branch <member>`; feed fast-forwards the kept branch
 # to origin's and starts a fresh one to finish.";
 const OTHER_BATCH_POST: &str = "comment it on task {number}. (fill in)";
@@ -193,8 +195,8 @@ your question. Whoever relays that answer, you or the shepherd, does it in
 their own worktree, never the member's: checks out `origin/<branch>` detached
 (`git fetch origin <branch>`, then `git switch --detach origin/<branch>`),
 appends the answer under the batch in the issue file, sets that Status: line
-back to `grilling grill:batch`, commits, pushes with
-`git push origin HEAD:<branch>` and switches back, then runs
+back to `grilling grill:batch`, commits, @RELAY_PUSH@
+and switches back, then runs
 `loopherd release --keep-branch <member>`. Your next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
 decision.";
@@ -242,13 +244,13 @@ const GITHUB_GROOM_FORMS: &str = "\
 const GITHUB_GROOM_NEVER: &str = "Never add @READY_FOR_AGENT@, close or move an issue, or add or remove @NEEDS_INFO@ or blocked.";
 const LOCAL_GROOM_READ: &str = "issue file at the path it prints";
 const LOCAL_GROOM_FORMS: &str = "\
-Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- '<path>' || (echo \"not run: check out @BRANCH@ with no unpushed commits or edits to <path>\" >&2; false)) && `
+Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- '<path>' || (echo 'not run: check out @BRANCH@ with no unpushed commits or edits to <path>' >&2; false)) && `
 and end it, before any `# <reason>`, with ` && git push -q origin HEAD:@BRANCH@`, so it commits only
-its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `'<path>'` in its single quotes,
+its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `<path>` inside its single quotes,
 writing any `'` in the path as `'\\''`:
-- mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' @READY_FOR_AGENT@' @STATUS_AWK@) && git commit -qm \"Mark <path> ready\" -- '<path>'`
-- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm \"Comment on <path>\" -- '<path>'`
-- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 @STATUS_AWK@) && git commit -qm \"Close <path>\" -- '<path>'  # <reason>`";
+- mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' @READY_FOR_AGENT@' @STATUS_AWK@) && git commit -qm 'Mark <path> ready' -- '<path>'`
+- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`
+- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 @STATUS_AWK@) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`";
 /// Sets the first Status line above `## Comments` (appending one when there is
 /// none) to `value`, or appends `value` to it; POSIX awk, CRLF kept. `BINMODE=3`
 /// keeps the `\r`: Git for Windows' gawk reads text mode and drops it. Every form
@@ -432,6 +434,8 @@ struct Herd {
     lead: bool,
     /// The lead's switch lines, from `[lead_defaults]`.
     switches: String,
+    /// The `[lead_defaults]` switches answered here, which init writes to config.toml.
+    new_lead_defaults: Vec<(&'static str, bool)>,
     /// How a lead with merge off is kept from merging; `None` with merge on.
     merge_guard: Option<MergeGuard>,
     /// How the lead's merge line merges a PR.
@@ -449,9 +453,14 @@ struct Herd {
     wayfinding: bool,
     /// Routes the queue's batch grills to their own template.
     grill_batch: bool,
+    /// Each recorded template the herd's name leaves no room for, with why.
+    dropped: Vec<(&'static str, String)>,
     /// Whether unlabeled issues feed it (D280); `None` for a herd init wrote
     /// before herd labels, which it renders as it was.
     default: Option<bool>,
+    /// Whether its prompts name the gh account itself, as init wrote them
+    /// before `{gh_account}` (D350), which it renders as it was.
+    literal_account: bool,
 }
 
 /// Writes the herd file, its lead and grill prompts and creates missing labels,
@@ -509,6 +518,9 @@ pub fn diff(paths: &Paths, req: Request) -> Result<Option<String>> {
     let ask = ask::Asker { terminal: false };
     let repo = ask_repo(req.dir, &ask)?;
     let herd = settle(paths, repo, req, &ask, Mode::Diff)?;
+    for (template, why) in &herd.dropped {
+        eprintln!("note: dropping [template.{template}] from the diff: {why}");
+    }
     let mut files = rendered(paths, &herd)?.files;
     for doc in &herd.docs {
         let path = herd.repo.join(doc.path);
@@ -639,6 +651,14 @@ fn settle(
         choice => choice,
     };
     let mut tracker = tracker::resolve(&repo, choice)?;
+    for (role, cell) in &tracker.labels.unmapped {
+        eprintln!(
+            "note: {} maps {role} to {cell:?}, which isn't one label, so init writes {} where \
+             that label goes",
+            tracker::LABELS_DOC,
+            tracker::UNMAPPED
+        );
+    }
     if tracker.kind == tracker::Kind::Local && !has_origin(&repo) {
         bail!(
             "{} has no origin remote; a herd's members branch from origin and push to it, \
@@ -712,9 +732,8 @@ fn settle(
     for check in req.checks {
         prompt_text(check)?;
     }
-    let defaults = lead_defaults(paths)?;
-    if defaults.merge && req.merge_guard.is_some() {
-        bail!("--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on");
+    if lead_defaults(paths)?.merge && req.merge_guard.is_some() {
+        bail!("{MERGE_ON_GUARDED}");
     }
 
     let recorded_checks = recorded.as_ref().map(|r| r.checks.as_slice());
@@ -753,6 +772,13 @@ fn settle(
             false => bail!("{refusal}; pass --no-lead to write the herd without a lead"),
         }
     };
+    let (new_lead_defaults, defaults) = match lead {
+        true => asked_lead_defaults(paths, ask)?,
+        false => (vec![], lead_defaults(paths)?),
+    };
+    if defaults.merge && req.merge_guard.is_some() {
+        bail!("{MERGE_ON_GUARDED}");
+    }
     let merge_guard = match lead && !defaults.merge {
         true => Some(merge_guard(
             ask,
@@ -873,6 +899,10 @@ fn settle(
     if ask.terminal && !groom_name_fits {
         eprintln!("No groom template: {no_groom_room}.");
     }
+    let mut dropped = Vec::new();
+    if !groom_name_fits && recorded.as_ref().is_some_and(|r| r.groom) {
+        dropped.push(("groom", no_groom_room));
+    }
     let groom = groom_name_fits
         && ask.yes(
             "Add a groom template, to triage unready tasks when the herd runs low?",
@@ -894,6 +924,9 @@ fn settle(
     }
     if ask.terminal && !research_name_fits {
         eprintln!("No wayfinding template: {no_room}.");
+    }
+    if !research_name_fits && recorded.as_ref().is_some_and(|r| r.wayfinding) {
+        dropped.push(("wayfinding", no_room));
     }
     let wayfinding = research_name_fits
         && ask.yes(
@@ -919,6 +952,9 @@ fn settle(
         }
         if ask.terminal {
             eprintln!("No grill-batch template: {why}.");
+        }
+        if recorded.as_ref().is_some_and(|r| r.grill_batch) {
+            dropped.push(("grill-batch", why.clone()));
         }
     }
     let grill_batch = no_grill_batch.is_none()
@@ -969,11 +1005,21 @@ fn settle(
             repo.display()
         );
     }
+    let relay = relay_push(
+        github.as_ref().map(|github| {
+            (
+                github.account.as_str(),
+                gh_token(&github.account, merge_guard),
+            )
+        }),
+        "<branch>",
+    );
     let sections = sections(
         tracker.kind,
         wayfinding,
         grill_batch,
         &tracker.labels.needs_info,
+        &relay,
     );
     let tracker_docs = tracker
         .writes
@@ -1024,6 +1070,7 @@ fn settle(
         max,
         lead,
         switches: switch_lines(&defaults),
+        new_lead_defaults,
         merge_guard,
         merge_method,
         context_limit,
@@ -1034,7 +1081,9 @@ fn settle(
         grill: true,
         wayfinding,
         grill_batch,
+        dropped,
         default,
+        literal_account: recorded.as_ref().is_some_and(|r| r.literal_account),
     })
 }
 
@@ -1129,10 +1178,39 @@ fn ask_max(ask: &ask::Asker, given: Option<u64>, default: &str) -> Result<u64> {
 
 /// `[lead_defaults]` from config.toml, over loopherd's own defaults.
 fn lead_defaults(paths: &Paths) -> Result<herd::Switches> {
-    let config = paths.config_dir().join("config.toml");
-    Ok(crate::config::lead_defaults(&config)?
-        .unwrap_or_default()
-        .over(&Default::default()))
+    Ok(config_lead_defaults(paths)?.over(&Default::default()))
+}
+
+fn config_lead_defaults(paths: &Paths) -> Result<herd::SwitchValues> {
+    Ok(crate::config::lead_defaults(&herd::config_file(paths))?.unwrap_or_default())
+}
+
+const MERGE_ON_GUARDED: &str =
+    "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on";
+
+/// On a terminal, the answers to each lead switch `[lead_defaults]` leaves
+/// unset, off by default, for the caller to write; and the switches with them.
+fn asked_lead_defaults(
+    paths: &Paths,
+    ask: &ask::Asker,
+) -> Result<(Vec<(&'static str, bool)>, herd::Switches)> {
+    let mut layer = config_lead_defaults(paths)?;
+    let mut answers = vec![];
+    if ask.terminal {
+        let unset = layer.unset();
+        let mut explanation = explain::LEAD_DEFAULTS;
+        for (name, help) in crate::setup::SWITCH_HELP {
+            if unset.contains(&name) {
+                let question = format!("  {name}: {help} (off means you do it)?");
+                answers.push((name, ask.yes(&question, explanation, None, false)?));
+                explanation = "";
+            }
+        }
+    }
+    for &(name, on) in &answers {
+        layer.set(name, on);
+    }
+    Ok((answers, layer.over(&Default::default())))
 }
 
 /// One `<switch> = <on>` line per switch, as the lead table holds them.
@@ -1328,6 +1406,12 @@ fn summary(herd: &Herd) -> String {
             and_list(&docs)
         ));
     }
+    if !herd.new_lead_defaults.is_empty() {
+        also.push(format!(
+            "sets the lead defaults in config.toml: {}",
+            lead_default_list(&herd.new_lead_defaults)
+        ));
+    }
     let also = match also.is_empty() {
         true => String::new(),
         false => format!("Writing it also {}.\n", also.join(", and ")),
@@ -1365,6 +1449,14 @@ fn summary(herd: &Herd) -> String {
         wayfinding = if herd.wayfinding { "yes" } else { "no" },
         grill_batch = if herd.grill_batch { "yes" } else { "no" },
     )
+}
+
+fn lead_default_list(switches: &[(&str, bool)]) -> String {
+    switches
+        .iter()
+        .map(|(name, on)| format!("{name} = {on}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The lead prompt, when the herd has a lead, the grill prompt, then the herd file, each with its text.
@@ -1445,16 +1537,18 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         Some(_) => github_text,
         None => otherwise,
     };
-    // A credentials lead can't read the human's gh login, so its own GH_TOKEN wins; a
-    // human shell without one still runs as the account.
     let credentials = herd.merge_guard == Some(MergeGuard::Credentials);
-    let token = match credentials {
-        true => format!("GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {account})}}"),
-        false => format!("GH_TOKEN=$(gh auth token --user {account})"),
-    };
+    let token = gh_token(account, herd.merge_guard);
     let gh = format!("{token} gh");
-    // Checks and worker prompts are templates, which take {{ and }} for braces.
-    let member_token = token.replace('{', "{{").replace('}', "}}");
+    let (prompt_account, prompt_token) = prompt_account(herd, account);
+    // The herd records its account in its own key, so its checks run as the host's (D388).
+    let (check_token, gh_account_key) = match github {
+        Some(github) if !herd.literal_account => (
+            prompt_token.clone(),
+            format!("gh_account = \"{}\"\n", github.account),
+        ),
+        _ => (template_text(&token), String::new()),
+    };
     let switches = match herd.merge_guard {
         Some(MergeGuard::Credentials) => format!(
             "{}\nmerge_guard = \"credentials\"\n\n[worker]\n\
@@ -1473,9 +1567,11 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("DECLINED", declined.as_str()),
         ("MERGE_METHOD", herd.merge_method.flag()),
         ("OWNER_REPO", slug),
-        ("ACCOUNT", account),
+        ("ACCOUNT", prompt_account),
         ("GH", &gh),
-        ("GH_TOKEN", &member_token),
+        ("CHECK_TOKEN", &check_token),
+        ("GH_ACCOUNT_KEY", &gh_account_key),
+        ("GH_TOKEN", &prompt_token),
         ("CHECKOUT_OF", checkout_of),
         ("HERD", name),
         ("REPO", &repo_path),
@@ -1499,7 +1595,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("HANDED_IN", github_text("PR link", "branch")),
         ("WORK", github_text("PR", "branch")),
     ];
-    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, account)
+    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claimed(herd, account))
         .into_iter()
         .map(|(key, text)| (key, fill(&text, &values)))
         .collect();
@@ -1607,6 +1703,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         }
         false => GITHUB_TASK_HEAD.to_string(),
     };
+    let github_route = match herd.wayfinding {
+        true => format!("  | {GITHUB_WAYFINDING_SKILL} as $wayfinding\n"),
+        false => String::new(),
+    };
     let local_print = match routed {
         true => local_routed_print(herd.wayfinding, herd.grill_batch),
         false => LOCAL_PRINT.to_string(),
@@ -1616,13 +1716,13 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         false => fill(LOCAL_READY, &values),
     };
     let lead_grilling = match herd.grill_batch {
-        true => lead_grill_batch(tracker.kind, &needs_info),
+        true => lead_grill_batch(herd),
         false => LEAD_GRILLING.to_string(),
     };
     values.extend([
         ("SOURCE_PRINTS", source_prints.as_str()),
         ("ROUTING_NOTE", &routing_note),
-        ("ROUTE", if herd.wayfinding { GITHUB_ROUTE } else { "" }),
+        ("ROUTE", &github_route),
         ("TASK_HEAD", &task_head),
         ("QUEUE_TEMPLATE", &queue_template),
         ("READY_LABEL", &ready_label),
@@ -1734,27 +1834,72 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     })
 }
 
-/// The gh account the herd's checks run as, from the first `--user <login>`
-/// in a template's `done` or `merged`, `[template.issue]`'s first (D308).
+/// The gh account the herd's checks run as: the herd file's `gh_account`,
+/// else the first `--user <login>` in a template's `done` or `merged`,
+/// `[template.issue]`'s first (D308, D388).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    let herd: toml::Table = paths.definitions.read(herd).ok()?.parse().ok()?;
-    let templates = herd.get("template")?.as_table()?;
-    let issue_first = (templates.get("issue").into_iter()).chain(
-        templates
-            .iter()
-            .filter(|(name, _)| *name != "issue")
-            .map(|(_, t)| t),
-    );
+    let recorded = herd_table(paths, herd)?
+        .get("gh_account")
+        .and_then(|login| login.as_str())
+        .filter(|login| is_github_name(login))
+        .map(str::to_string);
+    recorded.or_else(|| {
+        checks_issue_first(paths, herd)
+            .into_iter()
+            .find_map(|(_, check)| {
+                let (_, after) = check.split_once(TOKEN_FOR)?;
+                login_starting(after).map(str::to_string)
+            })
+    })
+}
+
+fn herd_table(paths: &Paths, herd: &str) -> Option<toml::Table> {
+    paths.definitions.read(herd).ok()?.parse().ok()
+}
+
+/// Each template and every login its `done` and `merged` run gh as, once
+/// per template, in [`recorded_account`]'s order.
+pub(crate) fn check_logins(paths: &Paths, herd: &str) -> Vec<(String, String)> {
+    let mut logins: Vec<(String, String)> = vec![];
+    for (template, check) in checks_issue_first(paths, herd) {
+        for login in check.split(TOKEN_FOR).skip(1).filter_map(login_starting) {
+            let pair = (template.clone(), login.to_string());
+            if !logins.contains(&pair) {
+                logins.push(pair);
+            }
+        }
+    }
+    logins
+}
+
+const TOKEN_FOR: &str = "gh auth token --user ";
+
+/// Each template's `done` then `merged`, with its name, `[template.issue]`
+/// first and the rest by name; none when the herd file doesn't parse.
+fn checks_issue_first(paths: &Paths, herd: &str) -> Vec<(String, String)> {
+    let Some(herd) = herd_table(paths, herd) else {
+        return vec![];
+    };
+    let Some(templates) = herd.get("template").and_then(|t| t.as_table()) else {
+        return vec![];
+    };
+    let issue_first = (templates.get_key_value("issue").into_iter())
+        .chain(templates.iter().filter(|(name, _)| *name != "issue"));
     issue_first
-        .flat_map(|template| ["done", "merged"].map(|key| template.get(key)))
-        .filter_map(|check| check?.as_str())
-        .find_map(|check| {
-            let (_, after) = check.split_once("gh auth token --user ")?;
-            let login = after
-                .split(|c: char| c == ')' || c.is_whitespace())
-                .next()?;
-            is_github_name(login).then(|| login.to_string())
+        .flat_map(|(name, template)| {
+            ["done", "merged"]
+                .into_iter()
+                .filter_map(|key| Some((name.clone(), template.get(key)?.as_str()?.to_string())))
         })
+        .collect()
+}
+
+/// The GitHub login `after` starts with, ending at `)` or whitespace.
+fn login_starting(after: &str) -> Option<&str> {
+    let login = after
+        .split(|c: char| c == ')' || c.is_whitespace())
+        .next()?;
+    is_github_name(login).then_some(login)
 }
 
 struct Rendered {
@@ -1841,6 +1986,7 @@ pub fn template(
             prompt: None,
             queue: None,
             elsewhere: vec![],
+            on_apply: None,
         });
     }
     let prompt_file = grill_file(paths, &herd.name);
@@ -1855,6 +2001,7 @@ pub fn template(
         prompt: Some((prompt_name(paths, &herd.name, HerdPrompt::Grill), prompt)),
         queue: None,
         elsewhere: vec![],
+        on_apply: None,
     })
 }
 
@@ -1884,23 +2031,181 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
     };
     let (before, _) = render(false)?;
     let (after, rendered) = render(true)?;
-    let (table, prompt, elsewhere) = match template {
+    let (table, prompt, elsewhere, on_apply) = match template {
         Template::GrillBatch => {
             let prompt = rendered
                 .files
                 .into_iter()
                 .find(|(path, _)| *path == batch_file)
                 .map(|(_, text)| (prompt_name(paths, &herd.name, HerdPrompt::GrillBatch), text));
-            (rendered.grill_batch, prompt, grill_batch_elsewhere(herd))
+            (
+                rendered.grill_batch,
+                prompt,
+                grill_batch_elsewhere(herd),
+                None,
+            )
         }
-        _ => (rendered.wayfinding, None, vec![]),
+        _ => (
+            rendered.wayfinding,
+            None,
+            vec![],
+            Some(wayfinding_on_apply(herd)),
+        ),
     };
     Ok(herd::NewTemplate {
         table,
         prompt,
         queue: Some(herd::RoutedQueue { before, after }),
         elsewhere,
+        on_apply,
     })
+}
+
+/// What init does for wayfinding beyond the herd file: adds its section to
+/// the docs init writes it in and, on a GitHub tracker, creates the
+/// wayfinding labels the repo lacks.
+fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
+    let github = (herd.github.clone()).filter(|_| herd.tracker.kind == tracker::Kind::GitHub);
+    let repo = herd.repo.clone();
+    let tracker_body = (tracker::built_in(&repo, "").ok())
+        .and_then(|docs| {
+            docs.into_iter()
+                .find(|doc| doc.path == tracker::TRACKER_DOC)
+        })
+        .map(|doc| doc.text);
+    let section = sections(herd.tracker.kind, true, false, "", "");
+    let batch = sections(
+        herd.tracker.kind,
+        false,
+        true,
+        &herd.tracker.labels.needs_info,
+        &relay_push(push_account(herd), "<branch>"),
+    );
+    let mut undone = vec![(
+        format!(
+            "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
+            agents::LOOPHERD_DOC,
+            tracker::TRACKER_DOC
+        ),
+        section.trim().to_string(),
+    )];
+    if let Some(github) = &github {
+        undone.push((
+            format!(
+                "Not created: labels on {}. Init creates each where missing with:",
+                github.slug
+            ),
+            label_creates(github, &wayfinding_labels()),
+        ));
+    }
+    let run = Box::new(move || {
+        let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
+        let added = [
+            add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
+            // Init records no checks, which loopherd.md names, so any body is taken as init's.
+            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batch),
+        ];
+        let mut done: Vec<_> = added.into_iter().flatten().collect();
+        if let Some(github) = &github {
+            // One at a time, so a failure names only the labels still missing.
+            let mut failed = vec![];
+            let mut error = None;
+            for label in wayfinding_labels() {
+                match create_labels(&github.token, &github.slug, &[label]) {
+                    Ok(created) => {
+                        done.extend(created.into_iter().map(|line| (line, String::new())))
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        failed.push(label);
+                    }
+                }
+            }
+            if let Some(e) = error {
+                done.push((
+                    format!(
+                        "Not created: labels on {}, as {e:#}. Init creates each where missing with:",
+                        github.slug
+                    ),
+                    label_creates(github, &failed),
+                ));
+            }
+        }
+        done
+    });
+    herd::OnApply { run, undone }
+}
+
+/// Adds `section` to the repo's `doc` where init writes it: before init's
+/// `batch` section ending the doc, else at its end, when `by_init` takes the
+/// doc's text above them. Says what it did, or shows the section when where
+/// it goes is the human's call; none when the doc already has it.
+fn add_wayfinding_section(
+    repo: &Path,
+    doc: &str,
+    by_init: &dyn Fn(&str) -> bool,
+    section: &str,
+    batch: &str,
+) -> Option<(String, String)> {
+    let path = repo.join(doc);
+    let not_changed = |why: &str| {
+        Some((
+            format!("Not changed: {doc}, {why}. Add this section to it:"),
+            section.trim().to_string(),
+        ))
+    };
+    let text = match fs::symlink_metadata(&path) {
+        Err(_) => return not_changed("which the repo lacks"),
+        Ok(m) if m.is_file() && agents::lands_inside(repo, doc).unwrap_or(false) => {
+            match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => return not_changed(&format!("as reading it failed: {e}")),
+            }
+        }
+        Ok(_) => return not_changed("which isn't a file in the repo"),
+    };
+    let has = |heading: &str| text.lines().any(|line| line.trim_end() == heading);
+    if has("## Wayfinding tasks") {
+        return None;
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let (section, batch) = (section.replace('\n', nl), batch.replace('\n', nl));
+    let (body, tail) = match text.strip_suffix(batch.as_str()) {
+        Some(head) if has("## Batch grills") => (head, batch.as_str()),
+        _ if has("## Batch grills") => {
+            return not_changed("whose Batch grills section isn't the one init writes at its end");
+        }
+        _ => (text.as_str(), ""),
+    };
+    if !by_init(&body.replace("\r\n", "\n")) {
+        return not_changed("which isn't the one init writes");
+    }
+    let added = match tail {
+        "" => format!("{}{nl}{section}", body.trim_end_matches(['\r', '\n'])),
+        _ => format!("{body}{section}{tail}"),
+    };
+    match fs::write(&path, added) {
+        Ok(()) => Some((
+            format!("added the Wayfinding tasks section to {doc} (uncommitted)"),
+            String::new(),
+        )),
+        Err(e) => not_changed(&format!("as writing it failed: {e}")),
+    }
+}
+
+/// The `gh label create` line for each of `labels` on the herd's repo, as its account.
+fn label_creates(github: &GitHub, labels: &[(&str, &str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(name, description, color)| {
+            format!(
+                "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
+                 --description {description:?} --color {color}",
+                github.account, github.slug
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What init writes for a batch grill outside the herd file and its prompt,
@@ -1915,7 +2220,7 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
                 "Not changed: the lead's prompt ([lead]'s prompt or prompt_file). \
                  Init writes this in place of {LEAD_GRILLING:?}:"
             ),
-            lead_grill_batch(herd.tracker.kind, needs_info),
+            lead_grill_batch(herd),
         ));
     }
     elsewhere.push((
@@ -1924,41 +2229,114 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
              Init writes this section in each:",
             tracker::TRACKER_DOC
         ),
-        sections(herd.tracker.kind, false, true, needs_info)
-            .trim()
-            .to_string(),
+        sections(
+            herd.tracker.kind,
+            false,
+            true,
+            needs_info,
+            &relay_push(push_account(herd), "<branch>"),
+        )
+        .trim()
+        .to_string(),
     ));
     if let Some(github) = &herd.github
         && herd.tracker.kind == tracker::Kind::GitHub
     {
-        let creates = wanted_labels(&herd.tracker.labels, None, false, true)
+        let batch: Vec<_> = wanted_labels(&herd.tracker.labels, None, false, true)
             .into_iter()
             .filter(|(name, ..)| ["grilling", "grill:batch"].contains(name))
-            .map(|(name, description, color)| {
-                format!(
-                    "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
-                     --description {description:?} --color {color}",
-                    github.account, github.slug
-                )
-            });
+            .collect();
         elsewhere.push((
             format!(
                 "Not created: labels on {}. Init creates each where missing with:",
                 github.slug
             ),
-            creates.collect::<Vec<_>>().join("\n"),
+            label_creates(github, &batch),
         ));
     }
     elsewhere
 }
 
+/// The prefix that runs a command as `account`. A credentials lead can't read the
+/// human's gh login, so its own GH_TOKEN wins; a human shell without one still runs
+/// as the account.
+fn gh_token(account: &str, merge_guard: Option<MergeGuard>) -> String {
+    match merge_guard {
+        Some(MergeGuard::Credentials) => {
+            format!("GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {account})}}")
+        }
+        _ => format!("GH_TOKEN=$(gh auth token --user {account})"),
+    }
+}
+
+/// The account a prompt names and its [`gh_token`]: `{gh_account}`, which the
+/// host that runs it fills in, unless the herd's prompts name `account` itself.
+fn prompt_account<'a>(herd: &Herd, account: &'a str) -> (&'a str, String) {
+    if herd.literal_account {
+        return (account, template_text(&gh_token(account, herd.merge_guard)));
+    }
+    let token = template_text(&gh_token("@ACCOUNT@", herd.merge_guard));
+    (
+        gh_account::PLACEHOLDER,
+        token.replace("@ACCOUNT@", gh_account::PLACEHOLDER),
+    )
+}
+
+/// The jq value the claim check compares each lowercased assignee with.
+fn claimed(herd: &Herd, account: &str) -> String {
+    match herd.literal_account {
+        true => format!("\"{}\"", account.to_ascii_lowercase()),
+        false => format!("(\"{}\" | ascii_downcase)", gh_account::PLACEHOLDER),
+    }
+}
+
+/// `text` for a template (checks, worker and lead prompts), which takes `{{` and
+/// `}}` for braces.
+fn template_text(text: &str) -> String {
+    text.replace('{', "{{").replace('}', "}}")
+}
+
+/// The herd's GitHub account and the prefix that runs a command as it.
+fn push_account(herd: &Herd) -> Option<(&str, String)> {
+    let github = herd.github.as_ref()?;
+    Some((
+        github.account.as_str(),
+        gh_token(&github.account, herd.merge_guard),
+    ))
+}
+
+/// [`push_account`] for a prompt.
+fn template_account(herd: &Herd) -> Option<(&str, String)> {
+    let github = herd.github.as_ref()?;
+    Some(prompt_account(herd, &github.account))
+}
+
+/// How whoever relays a local batch grill's answer pushes it to `branch`: as the
+/// account, with its token prefix, when the herd is on GitHub.
+fn relay_push(as_account: Option<(&str, String)>, branch: &str) -> String {
+    match as_account {
+        Some((account, token)) => format!(
+            "pushes as {account} with `{token} git -c credential.helper= \
+             -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}`"
+        ),
+        None => format!("pushes with `git push origin HEAD:{branch}`"),
+    }
+}
+
 /// The lead prompt's word on batch grills, in place of [`LEAD_GRILLING`].
-fn lead_grill_batch(kind: tracker::Kind, needs_info: &str) -> String {
-    let text = match kind {
+fn lead_grill_batch(herd: &Herd) -> String {
+    let text = match herd.tracker.kind {
         tracker::Kind::Local => LOCAL_LEAD_GRILL_BATCH,
         tracker::Kind::GitHub | tracker::Kind::Other => LEAD_GRILL_BATCH,
     };
-    fill(text, &[("NEEDS_INFO", needs_info)])
+    let push = relay_push(template_account(herd), "<branch>");
+    fill(
+        text,
+        &[
+            ("NEEDS_INFO", &herd.tracker.labels.needs_info),
+            ("RELAY_PUSH", &push),
+        ],
+    )
 }
 
 fn prompt_name(paths: &Paths, herd: &str, prompt: HerdPrompt) -> String {
@@ -2133,8 +2511,17 @@ fn grill_batch(
             BATCH_TABLE_RELEASE,
         ),
     };
-    let [hold, release, table_release] =
-        [hold, release, table_release].map(|text| fill(text, values));
+    let release_push = relay_push(template_account(herd), "{branch}");
+    let table_push = relay_push(push_account(herd), "<branch>");
+    let hold = fill(hold, values);
+    let release = fill(
+        release,
+        &[values, &[("RELAY_PUSH", &release_push)]].concat(),
+    );
+    let table_release = fill(
+        table_release,
+        &[values, &[("RELAY_PUSH", &table_push)]].concat(),
+    );
     let (key, task_word, done, post, wait) = match herd.tracker.kind {
         tracker::Kind::GitHub => (
             "number",
@@ -2203,26 +2590,37 @@ fn grill_batch(
 }
 
 /// The `[template.wayfinding]`: the rendered `issue` template's settings on a
-/// `docs/` branch and a `-research-` name, with the tracker's wayfinding prompt.
+/// `docs/` branch and a `research` name, with the tracker's wayfinding prompt.
 fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> String {
     let prompt = match kind {
         tracker::Kind::GitHub => GITHUB_WAYFINDING,
         tracker::Kind::Local => LOCAL_WAYFINDING,
         tracker::Kind::Other => OTHER_WAYFINDING,
     };
+    let (issue_name, name) = match kind {
+        // A plain local id ends in its issue's number, so no plain name ends in -research.
+        tracker::Kind::Local => ("name = \"{herd}-{id}\"", "name = \"{herd}-{id}-research\""),
+        _ => ("name = \"{herd}-", "name = \"{herd}-research-"),
+    };
     let (settings, _) = issue
         .split_once("prompt = '''")
         .expect("the issue template has a prompt");
     let settings = settings
         .replacen("[template.issue]", "[template.wayfinding]", 1)
-        .replacen("name = \"{herd}-", "name = \"{herd}-research-", 1)
+        .replacen(issue_name, name, 1)
         .replacen("branch = \"{type}/", "branch = \"docs/", 1);
     format!("{settings}{}", fill(prompt, values))
 }
 
 /// The tracker doc's and `docs/agents/loopherd.md`'s word on the herd's routed
 /// templates: wayfinding tasks and batch grills, each only when the herd has it.
-fn sections(kind: tracker::Kind, wayfinding: bool, grill_batch: bool, needs_info: &str) -> String {
+fn sections(
+    kind: tracker::Kind,
+    wayfinding: bool,
+    grill_batch: bool,
+    needs_info: &str,
+    relay_push: &str,
+) -> String {
     let (wayfinding_section, batch_section) = match kind {
         tracker::Kind::GitHub => (GITHUB_WAYFINDING_SECTION, GITHUB_BATCH_SECTION),
         tracker::Kind::Local => (LOCAL_WAYFINDING_SECTION, LOCAL_BATCH_SECTION),
@@ -2233,7 +2631,10 @@ fn sections(kind: tracker::Kind, wayfinding: bool, grill_batch: bool, needs_info
         text.push_str(wayfinding_section);
     }
     if grill_batch {
-        text.push_str(&fill(batch_section, &[("NEEDS_INFO", needs_info)]));
+        text.push_str(&fill(
+            batch_section,
+            &[("NEEDS_INFO", needs_info), ("RELAY_PUSH", relay_push)],
+        ));
     }
     text
 }
@@ -2298,7 +2699,7 @@ lead's question. The shepherd or lead who relays that answer does it in its
 own worktree, never the member's: it checks out `origin/<branch>` detached,
 appends the answer under the batch in the issue file, sets that copy's
 `Status:` back to `grilling grill:batch` so the waiting check no longer passes,
-commits, pushes with `git push origin HEAD:<branch>`, then runs
+commits, @RELAY_PUSH@ and switches back, then runs
 `loopherd release --keep-branch <member>`. The next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
 decision and files its issues. A `grilling` issue without `grill:batch` waits for a live
@@ -2328,9 +2729,9 @@ fn herd_rule(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    account: &str,
+    claimed: &str,
 ) -> Vec<(&'static str, String)> {
-    let mut rule = herd_rule_parts(name, default, kind, account);
+    let mut rule = herd_rule_parts(name, default, kind, claimed);
     for key in [
         "DEFAULT",
         "HERD_NOTE",
@@ -2355,7 +2756,7 @@ fn herd_rule_parts(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    account: &str,
+    claimed: &str,
 ) -> Vec<(&'static str, String)> {
     let Some(default) = default else {
         return vec![];
@@ -2421,12 +2822,11 @@ fn herd_rule_parts(
     ]);
     let check = format!(
         "first check it's yours:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == \"{account}\"))) and ({mine})'`
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {claimed}))) and ({mine})'`
 must print `true`: open, {words}, and unassigned or held by your latest
 `claimed by`; else claim nothing:
 `loopherd report --kind question \"#{{number}} isn't herd {name}'s: <why>\"`
-and stop. Then claim it: ",
-        account = account.to_ascii_lowercase(),
+and stop. Then claim it: "
     );
     rule.push(("CLAIM_CHECK", check.replace('\n', "\n   ")));
     rule.push(("GRILL_CLAIM_CHECK", check));
@@ -2479,10 +2879,12 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         Some(github) if tracker.kind == tracker::Kind::GitHub => create_labels(
             &github.token,
             &github.slug,
-            &tracker.labels,
-            herd_label(&herd).as_deref(),
-            herd.wayfinding,
-            herd.grill_batch,
+            &wanted_labels(
+                &tracker.labels,
+                herd_label(&herd).as_deref(),
+                herd.wayfinding,
+                herd.grill_batch,
+            ),
         )?,
         _ => vec![],
     };
@@ -2508,6 +2910,19 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
             created.undo();
             return Err(e);
         }
+    }
+    if !herd.new_lead_defaults.is_empty() {
+        let config = herd::config_file(paths);
+        if let Err(e) = crate::config::set_lead_switches(&config, &herd.new_lead_defaults) {
+            written.undo();
+            created.undo();
+            return Err(e);
+        }
+        lines.push(format!(
+            "set the lead defaults in {}: {}",
+            config.display(),
+            lead_default_list(&herd.new_lead_defaults)
+        ));
     }
     lines.push(format!("wrote {}", herd_file.display()));
     if herd.lead {
@@ -2683,7 +3098,7 @@ fn herd_running(paths: &Paths, repo: &Path) -> Result<Option<String>> {
 }
 
 /// The herds that run `repo`; an error for a herd file init can't read.
-fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
+pub fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
     let mut running = vec![];
     for other in paths.definitions.names()? {
         if !paths.definitions.defines(&other).unwrap_or(false) {
@@ -2725,6 +3140,8 @@ struct Recorded {
     wayfinding: bool,
     grill_batch: bool,
     default: Option<bool>,
+    /// Whether the worker prompt runs gh as the login itself, not `{gh_account}`.
+    literal_account: bool,
 }
 
 impl Recorded {
@@ -2759,12 +3176,13 @@ impl Recorded {
             let branch = line.strip_prefix("If ")?.split_once(" moves under you")?.0;
             Some(branch.to_string())
         });
-        let account = text
-            .split_once("gh auth token --user ")
-            .and_then(|(_, rest)| {
-                let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
-                Some(account.to_string())
-            });
+        let literal = text.split(TOKEN_FOR).skip(1).find_map(|rest| {
+            let account = rest.split(|c: char| c == ')' || c.is_whitespace()).next()?;
+            is_github_name(account).then(|| account.to_string())
+        });
+        let account = (herd.get("gh_account").and_then(toml::Value::as_str))
+            .map(String::from)
+            .or(literal);
         Some(Recorded {
             checks_reworded: checks.len() != items.len(),
             account,
@@ -2804,6 +3222,7 @@ impl Recorded {
                 .get("template")
                 .is_some_and(|t| t.get("grill-batch").is_some()),
             default: herd.get("default").and_then(toml::Value::as_bool),
+            literal_account: !gh_account::literal_logins(prompt).is_empty(),
         })
     }
 }
@@ -2876,7 +3295,7 @@ fn github_path(url: &str) -> Option<&str> {
 /// Safe to put unquoted in the herd's shell commands and prompts, and not
 /// an option, a path step (`.` or `..`) or a `.git` suffix. A leading dot is
 /// allowed: GitHub repos like `<org>/.github` have one.
-fn is_github_name(name: &str) -> bool {
+pub(crate) fn is_github_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.starts_with('-')
         && !name.ends_with(".git")
@@ -2976,9 +3395,7 @@ fn wanted_labels<'a>(
     ];
     wanted.extend(herd_label.map(|label| (label, "Feeds the herd it names", "C5DEF5")));
     if wayfinding {
-        wanted.extend(
-            WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB")),
-        );
+        wanted.extend(wayfinding_labels());
     }
     if grill_batch {
         wanted.extend([
@@ -2993,17 +3410,12 @@ fn wanted_labels<'a>(
     wanted
 }
 
-/// Creates each label the herd's queue and workers use that the repo lacks,
-/// one line per label created.
-fn create_labels(
-    token: &str,
-    slug: &str,
-    labels: &tracker::Labels,
-    herd_label: Option<&str>,
-    wayfinding: bool,
-    grill_batch: bool,
-) -> Result<Vec<String>> {
-    let wanted = wanted_labels(labels, herd_label, wayfinding, grill_batch);
+fn wayfinding_labels() -> [(&'static str, &'static str, &'static str); 3] {
+    WAYFINDING_SKILLS.map(|(label, _, description)| (label, description, "1D76DB"))
+}
+
+/// Creates each of `wanted` that the repo lacks, one line per label created.
+fn create_labels(token: &str, slug: &str, wanted: &[(&str, &str, &str)]) -> Result<Vec<String>> {
     let existing = gh(
         Some(token),
         &[
@@ -3013,7 +3425,7 @@ fn create_labels(
     )?;
     let existing: Vec<&str> = existing.lines().collect();
     let mut created = vec![];
-    for (name, description, color) in wanted {
+    for &(name, description, color) in wanted {
         if existing
             .iter()
             .any(|label| label.eq_ignore_ascii_case(name))

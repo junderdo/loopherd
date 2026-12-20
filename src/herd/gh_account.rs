@@ -1,0 +1,223 @@
+//! The gh account a prompt acts as: `{gh_account}`, which the host that runs
+//! the prompt fills, or a login written literally, which would act as that
+//! login on every host (D350).
+
+use std::collections::BTreeSet;
+
+use super::{Paths, load, read_prompt};
+use crate::config::ConfigFile;
+
+/// What `add` fills with the account the herd's prompts run gh as (D308).
+pub const PLACEHOLDER: &str = "{gh_account}";
+
+const TOKEN: &str = "gh auth token --user ";
+
+/// Where a login follows as the account a command or sentence acts as:
+/// `--user`, `--assignee` and `--add-assignee`, and prose's "as <login>".
+const BEFORE_LOGIN: [&str; 3] = ["--user ", "assignee ", " as "];
+
+/// The claim check's comparison, which init writes against the lowercased login.
+const CLAIM_CHECK: &str = r#"("{gh_account}" | ascii_downcase)"#;
+
+/// The logins `prompt` runs gh as literally, one per `gh auth token --user <login>`.
+pub fn literal_logins(prompt: &str) -> BTreeSet<&str> {
+    prompt
+        .split(TOKEN)
+        .skip(1)
+        .filter_map(|after| {
+            after
+                .split(|c: char| c == ')' || c == '`' || c.is_whitespace())
+                .next()
+        })
+        .filter(|login| !login.is_empty() && *login != PLACEHOLDER)
+        .collect()
+}
+
+/// `prompt` with each place it names `login` as the account it acts as
+/// written as `{gh_account}`; any other mention, such as `login/repo`, is kept.
+pub fn with_placeholder(prompt: &str, login: &str) -> String {
+    let claim = format!(". == \"{}\"", login.to_ascii_lowercase());
+    let mut out = prompt.replace(&claim, &format!(". == {CLAIM_CHECK}"));
+    for before in BEFORE_LOGIN {
+        out = replaced_after(&out, &format!("{before}{login}"), before);
+    }
+    out
+}
+
+/// The account `herd`'s prompts act as on this machine: a joined host's
+/// `[gh_accounts]` entry, else the herd's recorded account.
+pub fn on_this_host(paths: &Paths, local: &ConfigFile, herd: &str) -> Option<String> {
+    let entry = local.gh_accounts.get(herd).filter(|_| local.joined());
+    entry
+        .cloned()
+        .or_else(|| crate::init::recorded_account(paths, herd))
+}
+
+/// The first login `prompt` runs gh as or assigns literally that isn't
+/// `account`; `@me` and placeholders such as `{requested_by}` aren't logins.
+/// gh finds a token by the exact login, while GitHub assigns in any case.
+pub fn other_login<'a>(prompt: &'a str, account: &str) -> Option<&'a str> {
+    let logins_after = |before: &'a str| {
+        prompt.split(before).skip(1).filter_map(|after| {
+            let mut word = after.split(|c: char| c == ')' || c == '`' || c.is_whitespace());
+            let word = word.next()?.trim_matches([',', '.', ';', ':', '"', '\'']);
+            crate::init::is_github_name(word).then_some(word)
+        })
+    };
+    let runs_as = logins_after(TOKEN).filter(|login| *login != account);
+    let assigns = logins_after("--assignee ").filter(|login| !login.eq_ignore_ascii_case(account));
+    runs_as.chain(assigns).next()
+}
+
+/// Why a member of `herd` can't act as `account` on `host`, whose gh holds no token for it.
+pub fn not_logged_in(account: &str, host: &str, herd: &str) -> String {
+    format!(
+        "{account} isn't logged in to gh on {host}; run gh auth login, \
+         or set [gh_accounts] {herd} in config.toml"
+    )
+}
+
+/// How to give a herd that records no gh account one.
+pub const RECORD_ONE: &str = "record it as `gh_account = \"<login>\"` in the herd file";
+
+/// A fault in `herd`'s gh account that `add` would meet only on starting a member.
+pub struct Fault {
+    /// What doctor names its check after, following `herd <name> `.
+    pub check: &'static str,
+    pub what: String,
+    pub fix: String,
+}
+
+/// `herd`'s faults: prompts writing `{gh_account}` with no account here to
+/// fill it, and templates whose checks run gh as different logins.
+pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
+    let writing = templates_writing(paths, herd);
+    let unfilled = !writing.is_empty() && on_this_host(paths, local, herd).is_none();
+    let unfilled = unfilled.then(|| Fault {
+        check: "gh_account",
+        what: format!(
+            "template {}'s prompt writes {PLACEHOLDER}, but herd {herd} records no gh account",
+            writing.join(", ")
+        ),
+        fix: RECORD_ONE.to_string(),
+    });
+    let logins = crate::init::check_logins(paths, herd);
+    let recorded = crate::init::recorded_account(paths, herd);
+    let differ = logins.iter().any(|(_, login)| *login != logins[0].1);
+    let mixed = differ.then(|| {
+        let each: Vec<String> = (logins.iter())
+            .map(|(template, login)| format!("{template} as {login}"))
+            .collect();
+        Fault {
+            check: "gh logins",
+            what: format!(
+                "templates' checks run gh as different logins: {}, so herd {herd} records {}",
+                each.join(", "),
+                recorded.as_deref().unwrap_or("none")
+            ),
+            fix: "run every template's done and merged as one login".into(),
+        }
+    });
+    unfilled.into_iter().chain(mixed).collect()
+}
+
+/// Whether any of `herd`'s template prompts writes `{gh_account}`.
+pub fn used_by_a_prompt(paths: &Paths, herd: &str) -> bool {
+    !templates_writing(paths, herd).is_empty()
+}
+
+/// Each of `herd`'s templates whose prompt writes `{gh_account}`, by name.
+fn templates_writing(paths: &Paths, herd: &str) -> Vec<String> {
+    let Ok(file) = load(paths, herd) else {
+        return vec![];
+    };
+    let writing = file.template.iter().filter(|(_, template)| {
+        read_prompt(&template.prompt, &template.prompt_file, paths)
+            .is_ok_and(|prompt| prompt.text.contains(PLACEHOLDER))
+    });
+    writing.map(|(name, _)| name.clone()).collect()
+}
+
+/// `herd`'s recorded account and each template whose prompt names it
+/// literally; none when the herd records no account.
+pub fn templates_naming_account(paths: &Paths, herd: &str) -> Option<(String, Vec<String>)> {
+    let account = crate::init::recorded_account(paths, herd)?;
+    let file = load(paths, herd).ok()?;
+    let naming = file.template.iter().filter(|(_, template)| {
+        read_prompt(&template.prompt, &template.prompt_file, paths)
+            .is_ok_and(|prompt| with_placeholder(&prompt.text, &account) != prompt.text)
+    });
+    let naming = naming.map(|(name, _)| name.clone()).collect();
+    Some((account, naming))
+}
+
+/// `text` with each `from` that ends at a word's end written as `before{gh_account}`.
+fn replaced_after(text: &str, from: &str, before: &str) -> String {
+    let ends_word = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '/')
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let after = &rest[at + from.len()..];
+        out.push_str(&rest[..at]);
+        match ends_word(after) {
+            true => out.push_str(&format!("{before}{PLACEHOLDER}")),
+            false => out.push_str(from),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompts_literal_logins_are_those_it_takes_a_token_for() {
+        let prompt = "`GH_TOKEN=$(gh auth token --user acme)` and \
+                      `GH_TOKEN=${GH_TOKEN:-$(gh auth token --user Bob)}`, \
+                      `gh auth token --user {gh_account}`, `gh auth token --user carol`";
+        assert_eq!(
+            literal_logins(prompt).into_iter().collect::<Vec<_>>(),
+            ["Bob", "acme", "carol"]
+        );
+    }
+
+    #[test]
+    fn every_place_init_names_the_account_becomes_the_placeholder() {
+        let prompt = "Run every gh command as acme, prefixed with\n\
+             `GH_TOKEN=$(gh auth token --user acme)` as in the commands below.\n\
+             Push the branch as acme: `gh pr create --repo acme/widgets --assignee acme --title`,\n\
+             then `gh issue edit 7 --repo acme/widgets --add-assignee acme`.\n\
+             It pushes as acme with `git push`.\n\
+             all(.assignees[].login | ascii_downcase; . == \"acme\")";
+        assert_eq!(
+            with_placeholder(prompt, "acme"),
+            "Run every gh command as {gh_account}, prefixed with\n\
+             `GH_TOKEN=$(gh auth token --user {gh_account})` as in the commands below.\n\
+             Push the branch as {gh_account}: `gh pr create --repo acme/widgets --assignee {gh_account} --title`,\n\
+             then `gh issue edit 7 --repo acme/widgets --add-assignee {gh_account}`.\n\
+             It pushes as {gh_account} with `git push`.\n\
+             all(.assignees[].login | ascii_downcase; . == (\"{gh_account}\" | ascii_downcase))"
+        );
+    }
+
+    #[test]
+    fn a_longer_login_or_a_repo_path_is_not_the_account() {
+        let prompt = "as acme-bot, --user acmes, as acme/widgets, . == \"acmes\"";
+        assert_eq!(with_placeholder(prompt, "acme"), prompt);
+    }
+
+    #[test]
+    fn a_mixed_case_login_matches_the_claim_checks_lowercased_one() {
+        assert_eq!(
+            with_placeholder("--user Acme) . == \"acme\"", "Acme"),
+            "--user {gh_account}) . == (\"{gh_account}\" | ascii_downcase)"
+        );
+    }
+}

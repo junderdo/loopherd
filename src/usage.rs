@@ -31,7 +31,7 @@ impl Tokens {
             .saturating_add(self.cache_read)
     }
 
-    fn add(&mut self, other: &Tokens) {
+    pub fn add(&mut self, other: &Tokens) {
         self.input = self.input.saturating_add(other.input);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);

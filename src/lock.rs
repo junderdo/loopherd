@@ -147,9 +147,10 @@ impl Lock {
     }
 
     /// Lets go of this lock once `heir`, the process it was passed to, has
-    /// [adopted](Lock::adopt) it, leaving that holder's record. Gives up
-    /// after `bound`, or once `heir` has exited, ending `heir` first so it
-    /// can't adopt the lock after this one reports failing.
+    /// [adopted](Lock::adopt) it, leaving that holder's record. An heir that
+    /// adopted it and has exited since counts as adopted. Gives up after
+    /// `bound`, or once `heir` has exited without adopting it, ending `heir`
+    /// first so it can't adopt the lock after this one reports failing.
     #[cfg(windows)]
     pub fn release_once_adopted(
         self,
@@ -159,6 +160,9 @@ impl Lock {
         let given_up = Instant::now() + bound;
         while !os::adopted(&self.file)? {
             if !heir.running() {
+                if self.rerecorded() {
+                    break;
+                }
                 return Err(io::Error::other("it exited without taking the lock"));
             }
             if Instant::now() >= given_up {
@@ -180,6 +184,15 @@ impl Lock {
         // Unlocked by hand: closing leaves a lock held while another process shares the file.
         os::unlock(&file);
         Ok(())
+    }
+
+    /// Whether another process has written over, or cleared, the record this
+    /// lock wrote in its file, as an heir that adopted it does. A lock that
+    /// wrote no record can't tell.
+    #[cfg(windows)]
+    fn rerecorded(&self) -> bool {
+        matches!(self.record, Record::InLock)
+            && read_record(&self.file).map(|holder| holder.pid) != Some(std::process::id())
     }
 }
 
@@ -890,9 +903,10 @@ mod tests {
     #[cfg(windows)]
     const ADOPT_ENV: &str = "LOOPHERD_TEST_ADOPT";
 
-    /// Not a test of its own: the child the handover test starts. Adopts the
+    /// Not a test of its own: the child the handover tests start. Adopts the
     /// lock passed down, reports whether a stray handle reached it, and holds
-    /// the lock until its report file is removed.
+    /// the lock until its report file is removed, or exits at once when told
+    /// to `exit`.
     #[test]
     #[cfg(windows)]
     fn adopter() {
@@ -915,6 +929,9 @@ mod tests {
             crate::platform::file_id(&stray).is_ok()
         );
         std::fs::write(report, said).unwrap();
+        if fields.get(3) == Some(&"exit") {
+            return;
+        }
         let given_up = Instant::now() + Duration::from_secs(30);
         while report.exists() && Instant::now() < given_up {
             std::thread::sleep(Duration::from_millis(10));
@@ -974,6 +991,44 @@ mod tests {
             assert!(Instant::now() < given_up, "the adopter never exited");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_lock_adopted_by_a_process_that_then_exits_was_handed_over() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let report = dir.path().join("report");
+        let stray = File::create(dir.path().join("stray")).unwrap();
+        let lock = Lock::try_take(open_at(&path)).unwrap().unwrap();
+        let value = |file: &File| (file.as_raw_handle() as usize).to_string();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "lock::tests::adopter"]).env(
+            ADOPT_ENV,
+            [
+                value(&lock),
+                report.display().to_string(),
+                value(&stray),
+                "exit".into(),
+            ]
+            .join("|"),
+        );
+        let child = crate::process::spawn_detached_inheriting(&child, lock.as_handle()).unwrap();
+        let given_up = Instant::now() + Duration::from_secs(30);
+        while child.running() {
+            assert!(Instant::now() < given_up, "the adopter never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let handed_over = lock.release_once_adopted(Duration::from_secs(30), &child);
+
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "adopted true, stray false"
+        );
+        handed_over.unwrap();
         assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
     }
 

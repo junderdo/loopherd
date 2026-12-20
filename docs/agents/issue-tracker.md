@@ -55,11 +55,11 @@ Herd: at most one of these, saying which herd feeds the card (D280).
 
 | Label | Meaning |
 |---|---|
-| `herd:<name>` | The card belongs to the herd whose herd file is `<name>.toml`, such as `herd:loopherd-cards`. The name comes from the file, never from a setting. |
+| `herd:<name>` | The card belongs to the herd whose herd file is `<name>.toml`, such as `herd:loopherd-core`. The name comes from the file, never from a setting. |
 
 - **The default herd.** A card with no `herd:` label belongs to the
   repo's one default herd, the herd file that sets `default = true`.
-  `loopherd-cards` is this board's default herd.
+  `loopherd-core` is this board's default herd.
 - **Moving a card** between herds is a relabel, and only while it sits in
   Backlog. A claimed card stays with the herd that claimed it; to move
   it, release it to Backlog first.
@@ -181,7 +181,7 @@ The grill files the implementation cards once the decision settles.
 
 ```bash
 scripts/trello create Backlog "Spawn a herd member from a template" \
-  --label impl:feat --label ready-for-agent --label herd:loopherd-cards \
+  --label impl:feat --label ready-for-agent --label herd:loopherd-core \
   --desc-file card.md
 ```
 
@@ -209,3 +209,12 @@ the issue, which only the shepherd comments on.
 `scripts/trello` reads `TRELLO_API_KEY` and `TRELLO_TOKEN` from the
 environment or from `~/.config/loopherd/trello.env`. `scripts/trello setup-labels`
 creates or recolors the labels above and is safe to re-run.
+
+**Running loopherd-core's members on your own machine.** A machine joined
+to the herd's authority (`docs/authority.md`, "Joining a herd as another
+person") needs its own `~/.config/loopherd/trello.env` in loopherd's config
+dir, holding your own `TRELLO_API_KEY` and `TRELLO_TOKEN` for an account on
+the board. Its members' `scripts/trello` claims and comments then show as
+you. The herd's host keeps its own `trello.env`, and loopherd never copies it
+between machines (D350 item 8), so without yours every claim on that machine
+fails.

@@ -5,6 +5,7 @@ use std::io::Read;
 #[cfg(any(windows, test))]
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -100,8 +101,9 @@ const INSTALL_GIT: &str = "install Git for Windows (https://gitforwindows.org), 
 
 #[cfg(any(windows, test))]
 const FIX_SETTING: &str = "correct CLAUDE_CODE_GIT_BASH_PATH to Git for Windows's \
-    bin\\bash.exe, or unset it so loopherd finds Git Bash itself, in loopherd's own \
-    environment: Claude Code's settings.json \"env\" reaches only what Claude Code starts";
+    bin\\bash.exe, or unset it so loopherd finds Git Bash itself, where it is set: in \
+    loopherd's own environment, or in Claude Code's settings.json \"env\" when Claude Code \
+    started loopherd";
 
 /// Where Git Bash may be, in the order [`find_git_bash`] tries them.
 #[cfg(any(windows, test))]
@@ -133,9 +135,10 @@ impl BashSources {
     }
 }
 
-/// The first of `sources` that is a file by absolute path, never one in
-/// `System32`, whose `bash.exe` is WSL's launcher. A setting that names no
-/// such file is an error, not skipped, so a typo can't pass unnoticed.
+/// The first of `sources` that is a `bash.exe` or `sh.exe` file by absolute
+/// path, never one in `System32`, whose `bash.exe` is WSL's launcher. A
+/// setting that names no such file is an error, not skipped, so a typo can't
+/// pass unnoticed.
 #[cfg(any(windows, test))]
 pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, NoGitBash> {
     if let Some(bash) = &sources.explicit {
@@ -183,9 +186,18 @@ fn unusable(bash: &std::path::Path) -> Option<&'static str> {
         Some("is not a file")
     } else if in_system32(bash) {
         Some("is WSL's bash, not Git Bash")
+    } else if !is_bash_or_sh(bash) {
+        Some("is not bash.exe or sh.exe")
     } else {
         None
     }
+}
+
+#[cfg(any(windows, test))]
+fn is_bash_or_sh(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("bash.exe") || name.eq_ignore_ascii_case("sh.exe")
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -242,11 +254,13 @@ mod registry {
     }
 }
 
-/// Runs `command` with no stdin, capturing its output; `None` if it, or
-/// anything holding its output open, outlives `timeout`. On Unix this is
-/// [`run_tree_within`]. On Windows only the command is killed at the
-/// timeout: a Job Object would also kill the daemons these callers' programs
-/// start, such as an autostarted herdr server or git's fsmonitor.
+/// Runs `command` with no stdin, capturing its output; `None` if it outlives
+/// `timeout`. On Unix this is [`run_tree_within`], which also gives `None`
+/// when anything else holds the output open past `timeout`. On Windows only
+/// the command is killed at the timeout: a Job Object would also kill the
+/// daemons these callers' programs start, such as an autostarted herdr server
+/// or git's fsmonitor. Those daemons inherit the pipes, so the output is what
+/// was read by `READER_GRACE` after the command exits.
 #[cfg(unix)]
 pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
     run_tree_within(command, timeout)
@@ -273,8 +287,13 @@ pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Out
         }
         std::thread::sleep(POLL);
     };
-    Ok(collect_by(deadline, status, stdout, stderr))
+    finished_by(Instant::now() + READER_GRACE, [&stdout, &stderr]);
+    Ok(Some(output(status, stdout, stderr)))
 }
+
+/// How long the Windows [`run_within`] waits for output after the command exits.
+#[cfg(windows)]
+const READER_GRACE: Duration = Duration::from_millis(500);
 
 /// Runs a herd command from [`posix`] with no stdin in a group of its own, a
 /// process group or on Windows a Job Object, capturing its output. Returns
@@ -300,27 +319,30 @@ pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Optio
     // Background children would otherwise hold the pipes open past the exit.
     group.kill();
     let status = child.wait().context("wait")?;
-    Ok(collect_by(deadline, status, stdout, stderr))
+    if !finished_by(deadline, [&stdout, &stderr]) {
+        return Ok(None);
+    }
+    Ok(Some(output(status, stdout, stderr)))
 }
 
-/// The output read by `deadline`, or `None` if something still holds it open then.
-fn collect_by(
-    deadline: Instant,
-    status: std::process::ExitStatus,
-    stdout: JoinHandle<Vec<u8>>,
-    stderr: JoinHandle<Vec<u8>>,
-) -> Option<Output> {
-    while !(stdout.is_finished() && stderr.is_finished()) {
-        if Instant::now() >= deadline {
-            return None;
+/// Waits until every reader has stopped reading or `until` passes; true if
+/// they all did.
+fn finished_by(until: Instant, readers: [&Reader; 2]) -> bool {
+    while !readers.iter().all(|reader| reader.thread.is_finished()) {
+        if Instant::now() >= until {
+            return false;
         }
         std::thread::sleep(POLL);
     }
-    Some(Output {
+    true
+}
+
+fn output(status: std::process::ExitStatus, stdout: Reader, stderr: Reader) -> Output {
+    Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+        stdout: stdout.read_so_far(),
+        stderr: stderr.read_so_far(),
+    }
 }
 
 /// `value` as one single-quoted shell word.
@@ -330,14 +352,42 @@ pub fn quote(value: &str) -> String {
 
 const POLL: Duration = Duration::from_millis(20);
 
-fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut out);
+/// A pipe drained on a thread of its own, whose bytes can be taken while it
+/// is still being read.
+struct Reader {
+    thread: JoinHandle<()>,
+    read: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Reader {
+    fn read_so_far(self) -> Vec<u8> {
+        // Joining orders the thread's last append before the take.
+        if self.thread.is_finished() {
+            let _ = self.thread.join();
         }
-        out
-    })
+        std::mem::take(&mut self.read.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Reader {
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&read);
+    let thread = std::thread::spawn(move || {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => into
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
+    Reader { thread, read }
 }
 
 #[cfg(unix)]
@@ -666,6 +716,42 @@ mod lookup_tests {
     }
 
     #[test]
+    fn a_setting_naming_a_file_other_than_bash_or_sh_fails() {
+        let root = tempfile::tempdir().unwrap();
+        file(&root.path().join("default").join("bash.exe"));
+        let git = root.path().join("Git");
+        for name in ["git-bash.exe", "cmd/git.exe"] {
+            let other = file(&git.join(name));
+
+            let found = find_git_bash(&BashSources {
+                explicit: Some(other.clone()),
+                ..sources(root.path())
+            });
+
+            assert_eq!(
+                found,
+                Err(NoGitBash {
+                    why: format!(
+                        "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not bash.exe or sh.exe",
+                        other.display()
+                    ),
+                    remedy: FIX_SETTING,
+                })
+            );
+        }
+        for name in ["usr/bin/sh.exe", "bin/BASH.EXE", "usr/bin/Sh.Exe"] {
+            let shell = file(&git.join(name));
+
+            let found = find_git_bash(&BashSources {
+                explicit: Some(shell.clone()),
+                ..sources(root.path())
+            });
+
+            assert_eq!(found, Ok(shell));
+        }
+    }
+
+    #[test]
     fn an_unusable_setting_says_to_correct_or_unset_it_and_no_setting_says_to_install_git() {
         let root = tempfile::tempdir().unwrap();
         let typo = root.path().join("Gti").join("bin").join("bash.exe");
@@ -683,8 +769,8 @@ mod lookup_tests {
                 "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a file: herd commands run \
                  through Git for Windows's bash.exe; correct CLAUDE_CODE_GIT_BASH_PATH to \
                  Git for Windows's bin\\bash.exe, or unset it so loopherd finds Git Bash \
-                 itself, in loopherd's own environment: Claude Code's settings.json \"env\" \
-                 reaches only what Claude Code starts",
+                 itself, where it is set: in loopherd's own environment, or in Claude Code's \
+                 settings.json \"env\" when Claude Code started loopherd",
                 typo.display()
             )
         );
@@ -811,6 +897,29 @@ mod tests {
         let hung = run_within(&mut posix("sleep 30").unwrap(), Duration::from_secs(1)).unwrap();
         assert!(hung.is_none());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_within_returns_soon_after_the_command_exits_when_a_process_it_started_holds_the_pipes() {
+        let mut command = Command::new("cmd");
+        command.args(["/c", "echo hi & start /b ping -n 6 127.0.0.1 >nul"]);
+        let started = Instant::now();
+
+        let out = run_within(&mut command, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("hi"),
+            "{out:?}"
+        );
     }
 
     /// A pid the test process can check, which on Windows is the Windows pid

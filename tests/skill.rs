@@ -448,7 +448,7 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "never hold the merge",
     "one follow-up task per PR",
     "when the member has a next PR in the same card's stack, into that PR's scope",
-    "is each previous blocking finding fixed, or its pushback accepted on ground (a) or (b), and does the fix diff introduce a new correctness or safety bug?",
+    "is each previous forwarded blocking finding fixed, or its pushback accepted on ground (a) or (b), and does the fix diff introduce a new correctness or safety bug?",
     "never fails the round",
 ];
 
@@ -456,8 +456,8 @@ const MEMBER_PUSHBACK: [&str; 12] = [
     "any `pushback-<round - 1>.md`, and `review-<round - 1>-blocking.md`, which holds the ids",
     "A finding sent back with its ruling keeps its original id",
     "number each blocking finding you forward `<round>.<k>` (`1.1`, `1.2`, …)",
-    "fix each, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking under the bar above. Cost is never a ground",
-    "save that comment as `<scratch>/pr<n>/pushback-<round>.md`",
+    "the `loopherd tell` says, in these words: \"Fix each finding in the blocking comment, or reply on the PR `won't fix <id>: <reason>`; a reason counts only if (a) the finding is wrong: the code doesn't fail as its scenario says, or (b) it isn't blocking: it's neither inside the acceptance criteria nor a correctness or safety bug the PR introduces. Cost is never a ground. Post one such line per finding you push back on, all in one PR comment, before your next `done`, and say in that `done` how many you fixed and how many you pushed back on.\"",
+    "Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`",
     "A `done` with an unchanged head still starts a round",
     "a `## Pushback` section ruling each pushback `accepted` or `rejected`, with a reason",
     "Accepted on (a), the finding is dropped; accepted on (b), it becomes a minor in that round's file, gathered as above",
@@ -478,6 +478,10 @@ fn review_rounds_let_a_member_push_back_with_wont_fix_and_the_next_round_rules()
         for rule in MEMBER_PUSHBACK {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
+        assert!(
+            !text.contains("under the bar above"),
+            "{section} points the member at a bar it can't see"
+        );
     }
     assert!(
         brief.contains(
@@ -496,7 +500,7 @@ const GATHER_MINORS_ONCE: [&str; 7] = [
     "Gather minors and nits once, at the first of: the PR passes, you write its merge question, the human answers its round-limit question with merge as-is, or it merges",
     "when the human merges while a review is still running, wait for that post-merge verification to finish, so its minors are gathered too",
     "Gather from every round's review file, not only the last one, into one follow-up and one nit comment",
-    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, its minors in the member's next PR's scope, and a nit comment on it; file only what's missing, since a restart before the handoff leaves no record of a gathering",
+    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -517,7 +521,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
             "the diff since that round's head, not the whole PR",
             "After round 3, start no other round",
             "merge as-is, narrow the scope, or change approach",
-            "the open blocking findings",
+            "the open forwarded blocking findings",
         ])
     {
         assert!(verify.contains(rule), "Verify misses {rule:?}");
@@ -546,7 +550,7 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "Gather from every round's review file, not only the last one, into one follow-up and one PR comment marked non-blocking for the nits",
         GATHER_MINORS_ONCE[3],
         "one follow-up task per PR, or the member's next PR in the same card's stack",
-        "with `new_cards` off, a question to the human",
+        "with `new_tasks` off, a question to the human",
         "Later rounds don't repeat earlier rounds' minors and nits",
     ]) {
         assert!(brief.contains(rule), "Task life misses {rule:?}");
@@ -602,21 +606,24 @@ fn verify_sends_back_only_blocking_findings_narrows_later_rounds_and_caps_rounds
         "First check for a follow-up citing PR <n> and a nit comment on it",
         "merge or round-limit question",
         "a question to the human naming it",
+        "its minors in the member's next PR's scope",
     ] {
         assert!(!flat.contains(gone), "skill still says {gone:?}");
     }
 }
 
-const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 9] = [
+const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "sort it into blocking, follow-up, nit or drop against the bar above, before forwarding a failing round's blocking findings, and at the gathering for minors and nits",
     "A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card",
     "Every re-sort and every drop carries a one-line reason",
-    "In rounds after the first, a raise must be an unfixed earlier blocker or a new correctness or safety bug in the fix diff",
+    "In rounds after the first, a raise must be an unfixed earlier finding the reviewer labelled blocking, whether you forwarded, downgraded or dropped it, or a new correctness or safety bug in the fix diff",
     "A round whose blocking findings are all downgraded or dropped passes",
     "There is no fix-now bucket",
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
     "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
     "The human reverses a triage call by telling the shepherd",
+    "A finding ruled in a review file's `## Pushback` is never re-sorted or dropped on any ground: a rejected one is forwarded as blocking with its ruling, and one accepted on (b) stays a minor through the gathering and is never raised back as an unfixed earlier blocker",
+    "Only the human reverses a ruling, by telling the shepherd",
 ];
 
 #[test]
@@ -629,6 +636,46 @@ fn triage_sorts_each_finding_before_it_leaves_the_review_file_in_verify_and_revi
         for rule in TRIAGE_BEFORE_LEAVING_THE_FILE {
             assert!(text.contains(rule), "{section} misses {rule:?}");
         }
+    }
+}
+
+const TRIAGE_CARRIES_INTO_LATER_ROUNDS: [&str; 8] = [
+    "is each previous forwarded blocking finding fixed, or its pushback accepted on ground (a) or (b)",
+    "A previous blocking finding is one forwarded with a `<round>.<k>` id, not one the review file labels blocking: the reviewer skips each finding you downgraded or dropped",
+    "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong",
+    "the open forwarded blocking findings",
+    "The merge question reuses that triage: it lists only the follow-ups, nits and drops the gathering sorted, never a review file's own labels",
+    "Triage a passing round's minors and nits before deciding it passes: a finding raised to blocking fails the round, so forward it numbered as a failing round's and start the next round; gather only once nothing is raised",
+    "That raise never applies to a finding a `## Pushback` ruling froze",
+    "Raising one back is a re-sort whose reason says why the downgrade or drop was wrong, and never applies to a finding a `## Pushback` ruling froze",
+];
+
+const UNNUMBERED: &str = "each downgraded or dropped finding with its reason, unnumbered";
+
+#[test]
+fn later_rounds_the_round_limit_and_merge_questions_follow_the_triage() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        for rule in TRIAGE_CARRIES_INTO_LATER_ROUNDS {
+            assert!(text.contains(rule), "{section} misses {rule:?}");
+        }
+        for gone in [
+            "is each previous blocking finding fixed",
+            "a raise must be an unfixed earlier blocker",
+        ] {
+            assert!(!text.contains(gone), "{section} still says {gone:?}");
+        }
+    }
+    for (section, text) in [
+        ("Verify", &verify),
+        ("Lead Verify", &brief),
+        ("Review rounds", &rounds),
+    ] {
+        assert!(text.contains(UNNUMBERED), "{section} misses {UNNUMBERED:?}");
     }
 }
 
@@ -682,6 +729,124 @@ fn cleanup_gathers_a_merged_prs_minors_and_nits_before_deleting_its_scratch_dir(
         &handoffs,
         "first gather a merged PR's minors and nits if not yet gathered, once any post-merge verification finishes",
         "remove its worktrees and the directory",
+    );
+}
+
+#[test]
+fn neither_round_limit_question_gathers() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text, limit) in [
+        ("Shepherd", &verify, "After round 3, start no other round"),
+        (
+            "Lead Review rounds",
+            &rounds,
+            "After your herd's review-round limit",
+        ),
+    ] {
+        let (_, bullet) = text
+            .split_once(limit)
+            .unwrap_or_else(|| panic!("{section} misses {limit:?}"));
+        assert!(
+            !bullet.to_lowercase().contains("gather"),
+            "{section}'s round-limit question gathers: {bullet}"
+        );
+    }
+}
+
+const CLOSED_PR_CLOSES_ITS_FOLLOW_UP: &str = "a follow-up already gathered for it is closed with it: close its follow-up task, withdraw its follow-up question to the human, or `loopherd tell` the member to drop its minors from the next PR's scope";
+
+#[test]
+fn a_pr_closed_unmerged_closes_the_follow_up_gathered_for_it() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let shepherd = flat_section(&printed, "5. **After merge** (confirm", "6. **Triage**");
+    assert!(
+        shepherd.contains(&format!(
+            "Same for a PR closed unmerged, except that it gathers nothing, and {CLOSED_PR_CLOSES_ITS_FOLLOW_UP}"
+        )),
+        "{shepherd}"
+    );
+    let brief = flat_section(&printed, "\n## Verify\n", "\n## Review rounds\n");
+    assert!(
+        brief.contains(&format!(
+            "Keep the files until the PR merges or closes. A PR closed unmerged gathers nothing, and {CLOSED_PR_CLOSES_ITS_FOLLOW_UP}"
+        )),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_lead_section_says_what_a_post_merge_verification_is() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let shepherd = flat_section(&printed, "5. **After merge** (confirm", "6. **Triage**");
+    assert!(
+        shepherd.contains("If the human merged before verification finished, point the verifier at the merge commit in a detached worktree under the PR's directory, since reaping removes the member's"),
+        "{shepherd}"
+    );
+    let brief = flat_section(&printed, "**Task life:**", "6. **Handoff:**");
+    let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
+    assert_gathers_before_deleting(
+        "Lead after merge",
+        &lead,
+        "If it merged mid-review, the post-merge verification reruns the verifier on the merge commit in a detached worktree under the PR's directory, since feed reaps the member's",
+        "gather the PR's minors and nits if not yet gathered",
+    );
+}
+
+const NEXT_PR_ROUTING_COMMENT: &str = "when the member has a next PR in the same card's stack, into that PR's scope, recorded in a comment on the card naming PR <n> (on PR <n> itself where the tracker has no comments)";
+
+#[test]
+fn minors_routed_into_the_next_pr_leave_a_comment_the_check_finds() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let verify = flat_section(&printed, "4. **Verify** a finished", "5. **After merge**");
+    let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
+    for (section, text) in [("Verify", &verify), ("Review rounds", &rounds)] {
+        assert!(
+            text.contains(NEXT_PR_ROUTING_COMMENT),
+            "{section} misses {NEXT_PR_ROUTING_COMMENT:?}"
+        );
+    }
+}
+
+#[test]
+fn a_handoff_lists_a_still_running_post_merge_verification_under_state() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
+    assert!(
+        handoffs.contains(
+            "once any post-merge verification finishes (if one is still running, skip that PR's cleanup and list its directory under State as needing that verification rerun), then stop"
+        ),
+        "{handoffs}"
+    );
+}
+
+#[test]
+fn d366_closes_a_closed_prs_follow_up_and_records_next_pr_routing_on_the_card() {
+    let decisions = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/decisions");
+    let d366 = fs::read_to_string(decisions.join("D366.md")).unwrap();
+    let d366 = d366.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "Amends D184",
+        "A PR closed unmerged closes its gathered follow-up",
+        "Next-PR routing is recorded on the card",
+        "## Why",
+    ] {
+        assert!(d366.contains(rule), "D366 misses {rule:?}");
+    }
+    let d184 = fs::read_to_string(decisions.join("D184.md")).unwrap();
+    assert!(d184.contains("Amended by D245, D366."), "{d184}");
+    let wayfinding =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wayfinding.md"))
+            .unwrap();
+    assert!(
+        wayfinding.lines().any(|line| line.starts_with("| [D366]")),
+        "no D366 row"
     );
 }
 
@@ -788,31 +953,30 @@ fn the_shepherd_runs_doctor_at_session_start_and_relays_failures() {
 }
 
 #[test]
-fn only_the_humans_shepherd_names_its_herdr_agent_at_session_start() {
+fn only_the_humans_shepherd_claims_its_name_at_session_start() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
     let start = flat_section(&printed, "\n## Shepherd\n", "\n### Setting up a project\n");
     let (_, naming) = start
         .split_once("The human's shepherd only, never a lead or member: ")
-        .expect("the rename is guarded to the human's shepherd");
+        .expect("the claim is guarded to the human's shepherd");
     for rule in [
-        "`herdr agent rename \"$HERDR_PANE_ID\" shepherd`",
-        "If herdr answers `agent_name_taken`, another shepherd already runs",
-        "If it answers `agent_launch_pending`, find your entry in `herdr agent list` \
-         (its `pane_id` is `$HERDR_PANE_ID`)",
-        "if its name is already `shepherd`, carry on without a warning",
-        "otherwise poll `herdr agent list` every few seconds for up to a minute \
-         until its `launch_pending` clears, then retry the rename",
-        "If the retry answers `agent_name_taken`, stop and tell the human, as for \
-         the first rename: another shepherd started while you waited",
-        "If the flag is still set after that minute, or the retry fails any other way, \
-         warn as for any other error",
-        "On any other error, carry on and tell the human that `s` can't find you",
+        "run `loopherd shepherd claim` in your herdr pane",
+        "a warning exits 0: tell the human what it says",
+        "Exit 3: it can't tell which shepherd you are and lists the choices; ask the human \
+         which, then run `loopherd shepherd claim --name <name>`",
+        "Exit 4: a live shepherd holds the name, in the pane and over the herds it prints; \
+         ask the human whether to make you `shepherd-<name>` over some of those herds, and \
+         which, or close you",
+        "run `loopherd shepherd claim --split <herd>... [--name <name>]` with the herds they \
+         name",
+        "Exit 5: another shepherd took the name while you started; stop and tell the human",
+        "Any other exit is an error it prints; relay it to the human",
     ] {
-        assert!(naming.contains(rule), "{naming}");
+        assert!(naming.contains(rule), "{rule}\n{naming}");
     }
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(flat.matches("herdr agent rename").count(), 1, "{flat}");
+    assert!(!flat.contains("herdr agent rename"), "{flat}");
 }
 
 #[test]
@@ -853,7 +1017,7 @@ fn a_lead_restarts_itself_after_its_handoff() {
     assert!(!lead.contains("The shepherd restarts you"), "{lead}");
     let whole = flat_section(&printed, "\n## Lead\n", "\n## NO SUCH SECTION\n");
     assert!(
-        whole.contains("report `--kind handoff`, run `loopherd restart --self`, and end your turn"),
+        whole.contains("your Stop hook asks you for a handoff like any member's: do step 6"),
         "{whole}"
     );
     assert!(!whole.contains("The shepherd restarts you"), "{whole}");
@@ -903,13 +1067,13 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     let lead = flat_section(&printed, "\n## Lead\n", "\n## ");
     for rule in [
         "Your prompt lists seven",
-        "| `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_cards` on |",
+        "| `follow_ups_ready` | file a qualifying review follow-up ready to claim once its parent card is Done (D116); needs `new_tasks` on |",
     ] {
         assert!(lead.contains(rule), "Lead misses {rule:?}");
     }
     let rounds = flat_section(&printed, "\n## Review rounds\n", "\n## Attended members\n");
     for rule in [
-        "With `new_cards` and `follow_ups_ready` on, file a qualifying follow-up with `--label ready-for-agent --label blocked` and the line `blocked-by: <parent key>` in its description, in your tracker's key form",
+        "With `new_tasks` and `follow_ups_ready` on, file a qualifying follow-up with `--label ready-for-agent --label blocked` and the line `blocked-by: <parent key>` in its description, in your tracker's key form",
         "File it before the parent merges, so the after-merge unblock frees it; if the parent is already Done, unblock in the tracker right after filing",
         "Comment `filed ready: follow-up of PR <n>` on it",
         "`loopherd report --kind note` naming it",
@@ -932,7 +1096,7 @@ fn with_follow_ups_ready_on_a_lead_files_a_qualifying_follow_up_ready_and_blocke
     assert!(
         low.contains(
             "Never mark a task ready yourself; the shepherd does it once the human approves. \
-             The one exception is a qualifying review follow-up with `new_cards` and \
+             The one exception is a qualifying review follow-up with `new_tasks` and \
              `follow_ups_ready` on (see Review rounds)"
         ),
         "{low}"
@@ -1044,13 +1208,18 @@ fn a_lead_getting_ready_for_a_revive_keeps_its_watch_and_reports_every_handoff()
     let lead = lead_guide(&printed);
     for rule in [
         "## A lead getting ready for a revive Keep your watch armed and keep working until the human quits your Claude",
-        "Stopping every background shell and Monitor you started, your watch among them, applies only before `restart --self`",
+        "Stopping every background shell and Monitor you started, your watch among them, applies only before `restart --self` or on `<herd> drained`, where your stop must read finished",
         "Any handoff you write, for any reason, is followed by `loopherd report --kind handoff`, never a plain `note`",
+        "Start the text of the handoff report you write while getting ready for a revive with `for revive:`",
     ] {
         assert!(lead.contains(rule), "{rule}: {lead}");
     }
     assert!(
         !lead.contains("Stopping background shells and Monitors applies only before"),
+        "{lead}"
+    );
+    assert!(
+        !lead.contains("applies only before `restart --self`, whose stop"),
         "{lead}"
     );
 }
@@ -1220,7 +1389,17 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         revive.contains(
             "the revive's start makes a plain `loopherd restart` refuse you anyway, so the report \
              is what the shepherd or human checks in `loopherd reports --all <name>` before \
-             `loopherd restart <name> --force`"
+             `loopherd restart <name> --force`, which the human runs only after you handed off on \
+             `<herd> drained`"
+        ),
+        "{revive}"
+    );
+    assert!(
+        revive.contains(
+            "Start the text of the handoff report you write while getting ready for a revive with \
+             `for revive:` (`loopherd report --kind handoff \"for revive: …\"`): your stops read \
+             `paused` while your watch runs, and the label is what tells the shepherd you from a \
+             lead that ran `restart --self` with its watch up."
         ),
         "{revive}"
     );
@@ -1228,12 +1407,32 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
         !revive.contains("hasn't handed off since it started"),
         "{revive}"
     );
+    let body = flat_section(
+        &printed,
+        "### Detail on demand\n",
+        "\n### Talking to members\n",
+    );
+    assert!(
+        body.contains(
+            "Reviving after a herdr restart, and when `loopherd restart --force` is the human's \
+             (only for a lead that handed off on drained): `loopherd docs revive`."
+        ),
+        "{body}"
+    );
 
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n# Notifying the human\n");
     for rule in [
         "A lead getting ready for a revive keeps its watch armed, so its handoff gets no \
-         `finished` and no `start`: its stops read `paused` while the watch runs. Don't \
-         restart it; after the revive, the human forces its restart only as `loopherd docs revive` says.",
+         `finished` and no `start`, and its stops read `paused` while the watch runs. Your watch \
+         prints no line for a lead's pauses, so look for the sign in `loopherd reports --all \
+         <lead>`: a `handoff` whose text starts `for revive:`, followed by `paused` stops, is a \
+         lead getting ready for a revive. Leave it: don't restart it; after the revive it is left \
+         or told to re-arm, since only a lead that handed off on `<herd> drained` is forced \
+         (`loopherd docs revive`).",
+        "A `handoff` without that label, followed by `paused` stops and no `finished` or \
+         `start`, is a lead that ran `restart --self` with its watch up (or forgot the label): \
+         `loopherd tell` it to stop its watch and background shells and end its turn, so the \
+         waiter restarts it, or run `loopherd restart <name>` once its stop reads `finished`.",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
          forcing it is the human's, only as `loopherd docs revive` says.",
@@ -1241,27 +1440,36 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          `loopherd watch` among them, before ending a handoff turn that runs `restart --self`",
         "**A lead restarts itself.** In a handoff turn, after reporting `--kind handoff` and \
          stopping every background shell and Monitor it started, it runs `loopherd restart --self`",
-        "The human runs `loopherd restart <name> --force` only for one that shows no work \
-         since the revive, checked right before forcing: `loopherd reports --all <name>` shows \
-         its `handoff` before the revive's `start`, and after that `start` only stops, each a \
-         bare `finished` (not `error …; finished`), with no report of its own; its handoff file \
-         is still there; and `loopherd status` shows it idle or done.",
         "After a herdr restart, revive doesn't prompt a member whose handoff is waiting (its \
          handoff file is there and its stop after the `handoff` reads `finished` with nothing in \
          flight): its line reads `<name> handed off, so not prompted: loopherd restart <name>`, \
          adding `once its herd resumes` for a lead. Its resumed `start` doesn't make restart \
          refuse while the member has done nothing since, so run that plain restart",
-        "A lead the revive prompted also needs `resume` to have said its watch isn't \
-         running, and, checked right before forcing, at least one such stop and no worker of \
-         its herd started since: `loopherd reports --all --herd <herd> --since '<the revive's \
-         start time, as printed>'` shows no worker `start`. `--since` keeps the whole printed \
-         minute, so a `start` printed in the revive's minute may predate it; count it anyway.",
+        "Only a lead that handed off on `<herd> drained` may then be forced:",
+        "A worker or other non-lead member is never forced: the revive doesn't prompt it, so \
+         nothing in its pane marks the revive. `loopherd tell` it to rewrite its handoff and \
+         report `--kind handoff`; once its next stop reads `finished`, a plain `loopherd restart \
+         <name>` works.",
+        "A lead outside a drain (its herd isn't paused, say a herdr restart cut its `restart \
+         --self` waiter) is never forced: `resume` can't say its watch isn't running, and the \
+         revive's `start` for each worker it resumed fails the check below. Leave it, or \
+         `loopherd tell` it to re-arm if its watch is down.",
+        "For a drained lead, the human runs `loopherd restart <name> --force` only when it shows \
+         no work since the revive, checked right before forcing: `resume` said its watch isn't \
+         running; `loopherd reports --all <name>` shows its `handoff` before the revive's \
+         `start`, and after that `start` at least one stop and nothing else, each a bare \
+         `finished` (not `error …; finished`), with no report of its own; `loopherd reports \
+         --all --herd <herd> --since '<the revive's start time, as printed>'` shows no worker \
+         `start` (its drained herd had no open worker for the revive to resume); its handoff \
+         file is still there; and `loopherd status` shows it idle or done. `--since` keeps the \
+         whole printed minute, so a `start` printed in the revive's minute may predate it; count \
+         it anyway.",
         "These can't see a merge or a `tell` it sent, so read its pane (`loopherd read <name> \
-         --lines 1000`, the most `read` shows) for either since the revive. For a lead the \
-         revive's prompt marks that point: the read must hold `You were revived after a \
-         restart` and no merge or `tell` after its first occurrence; a read without that text doesn't reach the \
-         revive, so leave the lead. One that fails any of these is working on its old context: \
-         leave it.",
+         --lines 1000`, the most `read` shows) for either since the revive, which the revive's \
+         prompt marks: the read must hold `You were revived after a restart` and no merge or \
+         `tell` after its first occurrence; a read without that text doesn't reach the revive, so \
+         leave the lead. A drained lead that fails any of these is working on its old context: \
+         leave it, or `loopherd tell` it to re-arm if its watch is down.",
     ] {
         assert!(
             handoffs.contains(rule),
@@ -1355,10 +1563,12 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
         "A herd is **unled** when its shepherd does the lead's job",
         "tell the human the herd runs unled",
         "Never skip, decline or retire a lead on your own to save cost",
-        "offer `loopherd lead <herd>` (or, when its herd file has no `[lead]` table, `loopherd init` to add one)",
+        "offer `loopherd lead <herd>` when:",
+        "With no `[lead]` table, the human adds one by hand or with `loopherd init` on a terminal",
+        "Never run init for one: off a terminal it adds none",
         "1. two or more workers are open and a PR waits for review;",
         "2. the human says they're stepping away;",
-        "3. the human wants what a lead's switch covers (`merge`, `install`, `new_cards` …);",
+        "3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);",
         "4. a second herd runs.",
         "Offer once per trigger per session",
         "its cost, another Claude session's tokens",
@@ -1368,6 +1578,11 @@ fn the_shepherd_offers_a_lead_on_four_triggers_and_never_drops_one_to_save_cost(
     }
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!flat.contains("when they want one"), "{flat}");
+    assert!(!flat.contains("`loopherd init` to add one"), "{flat}");
+    assert!(
+        !offer.contains("never run it."),
+        "unscoped, it forbids setup's init: {offer}"
+    );
 }
 
 const SHEPHERD_MODEL_TIERS: [&str; 7] = [

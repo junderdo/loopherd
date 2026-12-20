@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Usage: install-test <piped|pty> <release base> <tag>
+#
+# Installs release <tag> on this machine as a new user would, with
+# LOOPHERD_RELEASE_BASE=<release base>: `curl | sh` of install.sh on Linux and
+# macOS, `irm | iex` of install.ps1 on Windows. piped runs it with no
+# terminal; pty runs it on one, pressing Enter every second, so each question
+# takes its default. Then checks what the installer left, failing on any miss.
+#
+# herdr and claude are stubs that log their calls, so the herdr plugin and
+# skills offers can run without either installed. Doctor's herdr and Claude
+# failures are expected and fail nothing. Runs under macOS's bash 3.2 too.
+set -euo pipefail
+
+say() { printf 'install-test: %s\n' "$*"; }
+die() {
+  say "$*" >&2
+  exit 1
+}
+
+(($# == 3)) || {
+  echo "usage: install-test <piped|pty> <release base> <tag>" >&2
+  exit 2
+}
+mode=$1 base=$2 tag=$3
+case "$mode" in piped | pty) ;; *) die "mode is piped or pty, not $mode" ;; esac
+scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+work=$(mktemp -d)
+log=$work/install.log
+rc=$work/rc
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    os=windows
+    bin=$(cygpath -u "$LOCALAPPDATA")/Programs/loopherd/bin/loopherd.exe
+    settings=$(cygpath -u "$USERPROFILE")/.claude/settings.json
+    plugin_dir=herdr-plugin-windows
+    ;;
+  Darwin) os=macos ;;
+  *) os=linux ;;
+esac
+if [[ $os != windows ]]; then
+  bin=$HOME/.local/bin/loopherd
+  settings=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json
+  plugin_dir=herdr-plugin
+fi
+
+stubs=$work/stubs
+calls=$stubs/calls
+mkdir -p "$stubs"
+: >"$calls"
+cat >"$stubs/herdr" <<'EOF'
+#!/bin/sh
+dir=$(dirname "$0")
+echo "herdr $*" >>"$dir/calls"
+case "$*" in
+  --version) echo "herdr 99.0.0" ;;
+  "plugin install --help") echo "  --ref <REF>  install the plugin at this git ref" ;;
+  "plugin install "*) : >"$dir/herdr-plugin-installed" ;;
+  "plugin list --plugin loopherd --json")
+    if [ -e "$dir/herdr-plugin-installed" ]; then
+      echo '{"result":{"plugins":[{"plugin_id":"loopherd","version":"0.0.0","source":{"kind":"github","owner":"junderdo","repo":"loopherd"}}],"type":"plugin_list"}}'
+    else
+      echo '{"result":{"plugins":[],"type":"plugin_list"}}'
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+cat >"$stubs/claude" <<'EOF'
+#!/bin/sh
+dir=$(dirname "$0")
+echo "claude $*" >>"$dir/calls"
+case "$*" in
+  "plugin marketplace list --json")
+    if [ -e "$dir/marketplace-added" ]; then
+      echo '[{"name":"claude-plugins-official","installLocation":"/nonexistent"}]'
+    else
+      echo '[]'
+    fi
+    ;;
+  "plugin marketplace add "*) : >"$dir/marketplace-added" ;;
+  "plugin list --json")
+    if [ -e "$dir/skills-installed" ]; then
+      echo '[{"id":"mattpocock-skills@claude-plugins-official","scope":"user"}]'
+    else
+      echo '[]'
+    fi
+    ;;
+  "plugin install "*) : >"$dir/skills-installed" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$stubs/herdr" "$stubs/claude"
+export PATH="$stubs:$PATH"
+export LOOPHERD_RELEASE_BASE=$base
+
+press_enter() {
+  while printf '\r'; do sleep 1; done 2>/dev/null
+}
+
+say "installing $tag, $mode, from $base"
+if [[ $os == windows ]]; then
+  python "$scripts/install-test-windows.py" "$mode" "$base/download/$tag/install.ps1" "$log" "$rc"
+else
+  export INSTALL_TEST_URL=$base/download/$tag/install.sh INSTALL_TEST_RC=$rc
+  # A failed download leaves sh nothing to run, which exits 0, so it writes its own code.
+  # shellcheck disable=SC2016 # Expanded by the sh that runs it.
+  run='{ curl -fsSL "$INSTALL_TEST_URL" || echo "curl failed, $?" >"$INSTALL_TEST_RC.fetch"; } | sh
+    code=$?; [ ! -e "$INSTALL_TEST_RC.fetch" ] || code=$(cat "$INSTALL_TEST_RC.fetch"); echo "$code" >"$INSTALL_TEST_RC"'
+  if [[ $mode == piped ]]; then
+    if (: </dev/tty) 2>/dev/null; then die "the piped run has a terminal to ask on"; fi
+    sh -c "$run" </dev/null 2>&1 | tee "$log"
+  else
+    export TERM=${TERM:-xterm-256color}
+    # Enter goes on after the installer ends, until the pipe closes.
+    if [[ $os == macos ]]; then
+      press_enter | script -q "$log" sh -c "$run" || :
+    else
+      press_enter | script -qc "$run" "$log" || :
+    fi
+  fi
+fi
+
+said=$(awk '{ gsub("\033\\[[0-9;?]*[A-Za-z]", ""); gsub("\r", ""); print }' "$log")
+failed=0
+check() {
+  local what=$1
+  shift
+  if "$@"; then
+    say "ok: $what"
+  else
+    say "FAILED: $what"
+    failed=1
+  fi
+}
+printed() { grep -qF -- "$1" <<<"$said"; }
+called() { grep -qxF -- "$1" "$calls"; }
+hook_in_settings() {
+  jq -e --arg event "$1" --arg sub "$2" \
+    'any(.hooks[$event][]?.hooks[]?; .command | contains($sub))' "$settings" >/dev/null 2>&1
+}
+
+check "the installer exits 0 (it gave: $(cat "$rc" 2>/dev/null || echo nothing))" \
+  test "$(cat "$rc" 2>/dev/null)" = 0
+version=$("$bin" --version </dev/null 2>&1) || version="$bin --version failed: $version"
+check "loopherd --version names $tag (it said: $version)" test "$version" = "loopherd ${tag#v}"
+check "the Stop hook is in $settings" hook_in_settings Stop stop-hook
+check "the SessionStart hook is in $settings" hook_in_settings SessionStart session-hook
+check "the summary is printed" printed "install: summary"
+check "the summary ends naming loopherd start" printed "install: next: loopherd start"
+if [[ $mode == pty ]]; then
+  for line in "agent types: no;" "mattpocock-skills plugin: yes;" "herdr plugin: yes;" \
+    "herdr key bindings: no;" "allow rules: no;"; do
+    check "the summary says  $line" printed "  $line"
+  done
+  check "herdr installed the plugin at $tag" \
+    called "herdr plugin install junderdo/loopherd/$plugin_dir --ref $tag"
+  check "claude installed the skills plugin" \
+    called "claude plugin install mattpocock-skills@claude-plugins-official"
+else
+  for label in "agent types" "mattpocock-skills plugin" "herdr plugin" "herdr key bindings" "allow rules"; do
+    check "the summary says  $label: skipped;" printed "  $label: skipped;"
+  done
+  check "nothing was installed through herdr or claude" \
+    test -z "$(grep -E '^(herdr|claude) plugin install [^-]' "$calls" || :)"
+fi
+
+if ((failed)); then
+  say "herdr and claude were called as:"
+  cat "$calls"
+  die "the $mode install of $tag failed a check above"
+fi
+say "the $mode install of $tag passed every check"
