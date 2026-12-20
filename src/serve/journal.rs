@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::herd_log::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot};
 use crate::platform::{self, Create};
@@ -293,8 +294,9 @@ fn herd_of(path: &Path) -> Result<Option<String>> {
             path.display()
         );
     };
+    // HFS+ lists every name in NFD, so a herd's name is taken in NFC, the form its clients send.
     if extension == Some(LITERAL) {
-        return Ok(Some(stem.to_string()));
+        return Ok(Some(stem.nfc().collect()));
     }
     match super::http::percent_decode(stem) {
         Some(herd) if file_stem(&herd) == stem => Ok(Some(herd)),
