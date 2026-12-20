@@ -360,7 +360,7 @@ fn herd_name(raw: &str) -> Result<String, http::Failure> {
             http::Failure::new(
                 400,
                 "bad_herd_name",
-                "a herd name is not empty, doesn't start with '.', has no control character or any of \\/:*?\"<>|, and is at most 200 bytes once its journal name is escaped",
+                "a herd name is not empty, doesn't start with '.', has no control character or any of \\/:*?\"<>|, and is at most 200 bytes",
             )
         })
 }

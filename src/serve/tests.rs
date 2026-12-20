@@ -539,6 +539,23 @@ fn an_escaped_journal_name_this_authority_never_writes_refuses_start() {
     assert!(refused.contains("web%zz.journal"), "{refused}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_journal_whose_name_is_not_utf8_refuses_start_naming_it() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"\xff.jsonl"[..], &b"web\xfe.journal"[..]] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
+        std::fs::write(&path, line("a", json!(1))).unwrap();
+        let refused = JournaledLog::open(dir.path(), bodies)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("not a UTF-8 name"), "{refused}");
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
+    }
+}
+
 #[test]
 fn an_empty_journal_left_by_a_crash_is_removed_and_blocks_no_twin() {
     let dir = TempDir::new().unwrap();
