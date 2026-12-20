@@ -754,10 +754,12 @@ pub fn queue(paths: &Paths, herd: &str) -> Result<Queue> {
 pub fn lead_checks(paths: &Paths, herd: &str) -> Result<(MemberChecks, Option<Queue>)> {
     let file = load(paths, herd).context("herd")?;
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
     let checks = MemberChecks {
         repo: local_repo(paths, &local, herd, &file.repo),
-        done: checks_of(&file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(&file, "merged", |t| t.merged.as_deref())?,
+        done: checks_of(&file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(&file, account, "merged", |t| t.merged.as_deref())?,
     };
     Ok((checks, queue_in(&file, paths, herd)?))
 }
@@ -789,9 +791,11 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
             slotless.insert(name.clone());
         }
     }
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
     Ok(Some(Queue {
-        done: checks_of(file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+        done: checks_of(file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
         locks: card_commands(file)?,
         after_merge: file.after_merge.clone(),
         templates,
@@ -810,12 +814,13 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
 /// Each template's check named `field`, for those that have one.
 fn checks_of(
     file: &HerdFile,
+    account: Option<&str>,
     field: &'static str,
     command: fn(&TemplateFile) -> Option<&str>,
 ) -> Result<BTreeMap<String, MemberCheck>> {
     let mut checks = BTreeMap::new();
     for (name, template) in &file.template {
-        if let Some(check) = MemberCheck::of(template, field, command(template))
+        if let Some(check) = MemberCheck::of(template, field, command(template), account)
             .with_context(|| format!("template {name}"))?
         {
             checks.insert(name.clone(), check);
@@ -874,6 +879,8 @@ pub struct MemberCheck {
     text: String,
     command: Template,
     branch: Option<Template>,
+    /// What `{gh_account}` fills with on this host, if anything does.
+    account: Option<String>,
 }
 
 impl MemberCheck {
@@ -882,11 +889,12 @@ impl MemberCheck {
         template: &TemplateFile,
         field: &'static str,
         command: Option<&str>,
+        account: Option<&str>,
     ) -> Result<Option<MemberCheck>> {
         let Some(text) = command else {
             return Ok(None);
         };
-        let Some(command) = pattern(command, &template.params, &BUILT_INS).context(field)? else {
+        let Some(command) = pattern(command, &template.params, &CHECK_KEYS).context(field)? else {
             return Ok(None);
         };
         let branch = pattern(
@@ -899,6 +907,7 @@ impl MemberCheck {
             text: text.to_string(),
             command,
             branch,
+            account: account.map(String::from),
         }))
     }
 
@@ -917,8 +926,19 @@ impl MemberCheck {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        values.insert("herd", member.herd.as_deref().unwrap_or_default());
+        let herd = member.herd.as_deref().unwrap_or_default();
+        values.insert("herd", herd);
         values.insert("name", &member.name);
+        if self.command.uses(GH_ACCOUNT) {
+            let Some(account) = &self.account else {
+                bail!(
+                    "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; \
+                     set [gh_accounts] {herd} in config.toml, or {}",
+                    gh_account::RECORD_ONE
+                );
+            };
+            values.insert(GH_ACCOUNT, account);
+        }
         let branch = match (&member.branch, &self.branch) {
             (Some(recorded), _) => recorded.clone(),
             (None, Some(pattern)) => pattern.render(&values)?,
@@ -1150,8 +1170,8 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     ]
     .concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
-    pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
-    pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
+    pattern(template.done.as_deref(), &template.params, &CHECK_KEYS).context("done")?;
+    pattern(template.merged.as_deref(), &template.params, &CHECK_KEYS).context("merged")?;
     pattern(template.locks.as_deref(), &template.params, &CARD_KEYS).context("locks")?;
     Ok(CheckedTemplate {
         name,
@@ -2211,8 +2231,11 @@ fn pattern(text: Option<&str>, params: &[String], built_ins: &[&str]) -> Result<
 /// Placeholders every template gets, so no param may take their names.
 const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
-/// The prompt placeholder for the gh account the herd's checks run as (D308).
+/// The placeholder for the gh account the herd's checks run as (D308), which
+/// the host that runs a prompt or check fills.
 const GH_ACCOUNT: &str = "gh_account";
+/// Placeholders a `done` or `merged` check may use beside its params.
+const CHECK_KEYS: [&str; 6] = ["name", "herd", "branch", "worktree", "pane", GH_ACCOUNT];
 /// The person who asked for the member, and their linked GitHub login (D278 item 5).
 const REQUESTED_BY: &str = "requested_by";
 /// The herdr name of the member's shepherd, for a prompt that pings it (D336 item 7).
@@ -4273,6 +4296,76 @@ args = ["--model", "opus"]
 
         assert_eq!(checks.repo, PathBuf::from("/home/me/src/r"));
         assert_eq!(queue.unwrap().repo, PathBuf::from("/home/me/src/r"));
+    }
+
+    /// `h` recording snuedev, with a template `pr` whose merged check runs gh as `{gh_account}`.
+    fn check_account_herd() -> String {
+        format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.pr]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user {{gh_account}}) gh pr list --head {{name}}\"\n"
+        )
+    }
+
+    fn merged_check(paths: &Paths) -> Result<String> {
+        let (checks, _) = lead_checks(paths, "h").unwrap();
+        checks.merged["pr"].render(&record(Some("h"), Some("pr"), false), &BTreeMap::new())
+    }
+
+    #[test]
+    fn a_joined_hosts_check_runs_gh_as_its_own_account_for_the_herd() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'lapuser') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn the_herds_hosts_check_runs_gh_as_the_recorded_account() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[gh_accounts]\nh = \"lapuser\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'snuedev') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn a_check_writing_gh_account_records_no_account_so_a_later_literal_one_does() {
+        let herd = "repo = \"/r\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list\"\n\
+                    [template.b]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: bob")
+        );
+    }
+
+    #[test]
+    fn a_check_naming_gh_account_fails_to_render_where_no_account_fills_it() {
+        let herd = "repo = \"/r\"\n[template.pr]\nparams = []\nprompt = \"go\"\n\
+                    merged = \"gh pr list --author {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+        joined_laptop(&config, "");
+
+        let err = merged_check(&config.paths()).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "{gh_account}: herd h records no gh account; set [gh_accounts] h in config.toml, \
+             or name it with `gh auth token --user <login>` in a template's merged check"
+        );
     }
 
     #[test]
