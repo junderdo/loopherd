@@ -78,8 +78,7 @@ pub fn not_logged_in(account: &str, host: &str, herd: &str) -> String {
 }
 
 /// How to give a herd that records no gh account one.
-pub const RECORD_ONE: &str =
-    "name it with `gh auth token --user <login>` in a template's merged check";
+pub const RECORD_ONE: &str = "record it as `gh_account = \"<login>\"` in the herd file";
 
 /// A fault in `herd`'s gh account that `add` would meet only on starting a member.
 pub struct Fault {

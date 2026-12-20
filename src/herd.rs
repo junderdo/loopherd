@@ -948,8 +948,7 @@ impl MemberCheck {
         if self.command.uses(GH_ACCOUNT) {
             let Some(account) = &self.account else {
                 bail!(
-                    "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; \
-                     set [gh_accounts] {herd} in config.toml, or {}",
+                    "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
                     gh_account::RECORD_ONE
                 );
             };
@@ -2310,7 +2309,14 @@ pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
 /// account on this host's gh. `None` on the herd's host, whose lead merges
 /// as that host's own gh login.
 pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
-    let local = crate::config::read(&config_file(paths))?;
+    // As `add` reads it: only a paired machine needs its config.toml to merge.
+    let local = match crate::config::read(&config_file(paths)) {
+        Ok(local) => local,
+        Err(e) if crate::serve::paired_url(paths.config_dir()).is_some() => {
+            bail!("{e:#}; this machine holds a pairing, so land needs it readable")
+        }
+        Err(_) => return Ok(None),
+    };
     if !local.joined() {
         return Ok(None);
     }
@@ -3844,8 +3850,8 @@ args = ["--model", "opus"]
 
         assert!(
             err.contains(
-                "{gh_account}: herd h records no gh account; name it with \
-                 `gh auth token --user <login>` in a template's merged check"
+                "{gh_account}: herd h records no gh account; \
+                 record it as `gh_account = \"<login>\"` in the herd file"
             ),
             "{err}"
         );
@@ -3936,7 +3942,7 @@ args = ["--model", "opus"]
              \x20 loopherd add h grill <key>\n\
              \x20 loopherd add h issue\n\
              \x20 warning: template grill's prompt writes {gh_account}, but herd h records no gh \
-             account; name it with `gh auth token --user <login>` in a template's merged check"
+             account; record it as `gh_account = \"<login>\"` in the herd file"
         );
         assert_eq!(code, 0);
     }
@@ -4085,6 +4091,14 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn the_herds_hosts_lead_lands_past_a_config_toml_it_cant_read() {
+        let config = Config::with(&[("h", &account_herd())]);
+        fs::write(config.path().join("config.toml"), "authority = [\n").unwrap();
+
+        assert_eq!(land_token(&config.paths(), "h").unwrap(), None);
+    }
+
+    #[test]
     fn a_joined_lead_whose_gh_lacks_the_account_cant_land() {
         let config = Config::with(&[("h", &account_herd())]);
         joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
@@ -4112,8 +4126,7 @@ args = ["--model", "opus"]
         assert_eq!(
             format!("{err:#}"),
             "herd h records no gh account for laptop's lead to merge as; set [gh_accounts] h \
-             in config.toml, or name it with `gh auth token --user <login>` in a template's \
-             merged check"
+             in config.toml, or record it as `gh_account = \"<login>\"` in the herd file"
         );
     }
 
@@ -4407,8 +4420,8 @@ args = ["--model", "opus"]
 
         assert_eq!(
             format!("{err:#}"),
-            "{gh_account}: herd h records no gh account; set [gh_accounts] h in config.toml, \
-             or name it with `gh auth token --user <login>` in a template's merged check"
+            "{gh_account}: herd h records no gh account; \
+             record it as `gh_account = \"<login>\"` in the herd file"
         );
     }
 
