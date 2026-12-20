@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(
             msg,
             "refused: zpr-1's tab may still be open; close it first:\n  \
-             herdr tab close w9:t9  # zpr-1: tab w9:t9 is open: not in workspace loopherd"
+             herdr tab close w9:t9  # zpr-1: tab w9:t9 is open: not in workspace w1 (loopherd)"
         );
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
     }
