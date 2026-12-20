@@ -237,7 +237,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
         None => lead_name(&req.herd)?,
     };
     if let Some(host) = joined
-        && crate::herd::guards_by_credentials(paths, &req.herd)?
+        && crate::herd::sets_credentials_guard(paths, &req.herd)?
     {
         let herd_host = crate::joined::herd_host(paths.config_dir());
         bail!(
@@ -4895,12 +4895,37 @@ mod tests {
     }
 
     #[test]
-    fn a_joined_lead_starts_for_a_credentials_guarded_herd_whose_lead_merges() {
+    fn a_joined_lead_refuses_a_credentials_guarded_herd_even_where_merge_is_on() {
         let setup = Setup::with_lead(&credentials("merge = true"));
         paired_with(&setup, "https://desk.lan:7443");
         let mut ledger = joined_ledger(&setup, "laptop", &[]);
 
-        assert_eq!(lead_in(&setup, &mut ledger).unwrap(), "lead-h-laptop");
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("credentials-guarded herd"),
+            "{err:#}"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_joined_lead_refuses_a_credentials_guarded_herd_whose_host_defaults_merge_on() {
+        let setup = Setup::with_lead(&credentials(""));
+        paired_with(&setup, "https://desk.lan:7443");
+        fs::write(
+            setup.root.join("config/config.toml"),
+            "[lead_defaults]\nmerge = true\n",
+        )
+        .unwrap();
+        let mut ledger = joined_ledger(&setup, "laptop", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("credentials-guarded herd"),
+            "{err:#}"
+        );
     }
 
     #[test]

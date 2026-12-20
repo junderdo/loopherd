@@ -423,7 +423,7 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   The herd's host's feed leaves a member to its host's lead: `left <name>:
   <lead> reaps it on <host>`.
 - **Credentials guard.** `lead` refuses a herd whose `[lead]` has
-  `merge_guard = "credentials"` and `merge` off: `a lead on <host> can't
+  `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
   merge for a credentials-guarded herd (D114); its token stays on <herd
   host>`.
 

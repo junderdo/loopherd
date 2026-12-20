@@ -1441,6 +1441,15 @@ pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
         .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths))))
 }
 
+/// Whether `herd`'s own `[lead]` sets `merge_guard = "credentials"`, whatever
+/// any machine's `[lead_defaults]` says of `merge`.
+pub fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
+    let file = load(paths, herd).context("herd")?;
+    Ok(file
+        .lead
+        .is_some_and(|lead| lead.merge_guard == MergeGuard::Credentials))
+}
+
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
 /// whose `[lead]` has `merge` off and guards it by hook; else `None`.
 pub fn merge_alerts(paths: &Paths, herd: &str) -> Result<Option<PathBuf>> {
