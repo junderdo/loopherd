@@ -400,7 +400,7 @@ enum Command {
     },
     /// herdr's link handler for a Ctrl-clicked GitHub PR: shows the open member
     /// that owns it in the plugin's popup, found by a report naming the PR or
-    /// by the PR's head branch, and opens any other link in the browser.
+    /// by the PR's head branch, and opens any other http(s) link in the browser.
     Pr {
         /// The clicked link; defaults to $HERDR_PLUGIN_CLICKED_URL.
         url: Option<String>,
@@ -2638,6 +2638,14 @@ fn browser_opener<'a>(os: &str, url: &'a str) -> Result<(&'static str, Vec<&'a s
     });
     if !web {
         bail!("won't open {url}: only http(s) links open in the browser");
+    }
+    // Windows re-quotes an argument holding whitespace or `"`, so rundll32
+    // would get a different string from the one checked.
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c.is_control())
+    {
+        bail!("won't open {url:?}: a link holding whitespace, a quote or a control character");
     }
     Ok(match os {
         "macos" => ("open", vec![url]),
@@ -5524,6 +5532,27 @@ mod tests {
                 browser_opener(os, "HTTPS://github.com/o/r/pull/7").is_ok(),
                 "{os}"
             );
+        }
+    }
+
+    #[test]
+    fn no_os_opens_a_link_holding_whitespace_a_quote_or_a_control_character() {
+        let refused = [
+            r#"https://x\" C:\Windows\System32\calc.exe"#,
+            "https://github.com/o/r/pull/7 extra",
+            "https://github.com/o/r/pull/7\textra",
+            "https://github.com/o/r/pull/7\n",
+            "https://github.com/o/r/pull/7\u{7f}",
+            "https://github.com/o/r/pull/7\u{a0}",
+        ];
+        for os in ["macos", "linux", "windows"] {
+            for url in refused {
+                let err = browser_opener(os, url).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(&format!("{url:?}")),
+                    "{os}: {url:?}: {err:#}"
+                );
+            }
         }
     }
 
