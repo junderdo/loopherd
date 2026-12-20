@@ -1303,16 +1303,10 @@ pub fn watch(
 ) -> Result<Option<Wake>> {
     authority.sync()?;
     // Only another machine's shepherd can revive that machine's lead.
-    let leads_elsewhere: BTreeMap<String, String> = (authority.ledger().entries()?.into_values())
-        .filter(|r| r.is_lead())
-        .map(|r| {
-            (
-                r.name,
-                r.host.unwrap_or_else(|| hosts.herd_host.to_string()),
-            )
-        })
-        .filter(|(_, host)| Some(host.as_str()) != hosts.here)
-        .collect();
+    let mut leads_elsewhere = BTreeMap::new();
+    for record in authority.ledger().entries()?.into_values() {
+        note_lead(&mut leads_elsewhere, record, hosts);
+    }
     let place = authority.place().clone();
     let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
@@ -1394,6 +1388,11 @@ pub fn watch(
         };
         match next {
             Ok(Followed::Event(event)) => {
+                if event.body["kind"] == "ledger.member_set"
+                    && let Ok(record) = serde_json::from_value(event.body["record"].clone())
+                {
+                    note_lead(&mut leads_elsewhere, record, hosts);
+                }
                 if event.body["kind"] == "request" {
                     let host = event.body["host"].as_str().map(str::to_string);
                     followed.insert((herd.clone(), event.seq), host);
@@ -1448,6 +1447,16 @@ fn answered(
     host.is_some_and(|host| {
         requests::answers_its_request(log, herd, done, host.as_deref(), publishers)
     })
+}
+
+/// Keeps `leads` to the leads on other machines than this one, each with its host, as `record` says.
+fn note_lead(leads: &mut BTreeMap<String, String>, record: AgentRecord, hosts: &Hosts) {
+    let lead = record.is_lead();
+    let host = (record.host).unwrap_or_else(|| hosts.herd_host.to_string());
+    match lead && Some(host.as_str()) != hosts.here {
+        true => leads.insert(record.name, host),
+        false => leads.remove(&record.name),
+    };
 }
 
 /// The host of the lead whose handoff report `body` appends, when that lead runs on another machine.
@@ -2154,6 +2163,38 @@ mod watch_tests {
         assert!(lines[0].ends_with("step 3 (on desktop)"), "{lines:#?}");
         assert!(lines[1].ends_with("step 3"), "{lines:#?}");
         assert!(lines[2].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_lead_recorded_while_the_watch_waits_has_its_handoff_tagged_with_its_host() {
+        let desktop = Arc::new(Desktop::new());
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let later = desktop.clone();
+        let recording = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let record = lead_record("lead-alpha-phone", Some("phone"));
+            let set = json!({"kind": "ledger.member_set", "member": "lead-alpha-phone", "record": record});
+            later.append("alpha", set);
+            let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+            later.mailbox("alpha", "lead-alpha-phone", 0, handoff);
+        });
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(Duration::from_secs(10)),
+            &ON_THE_LAPTOP,
+            None,
+        );
+        recording.join().unwrap();
+
+        let lines = wake.unwrap().unwrap().lines;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on phone)"), "{lines:#?}");
     }
 
     #[test]
