@@ -21,6 +21,7 @@ use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
+use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
 
@@ -661,13 +662,19 @@ fn hidden_by_sandbox(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
 }
 
-/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
-/// empty file, or one this process can't open.
+/// [`hidden_by_sandbox`], or `file` can't be opened, as under macOS
+/// Seatbelt, which denies even its metadata, so `exists()` says false.
+fn hidden_or_unopenable(file: &Path) -> bool {
+    hidden_by_sandbox(file)
+        || std::fs::File::open(file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Whether a sandbox hides Claude's credentials file: as
+/// [`hidden_or_unopenable`] or as an empty file.
 fn credentials_hidden(paths: &Paths) -> bool {
     let file = paths.claude_dir().join(".credentials.json");
-    hidden_by_sandbox(&file)
+    hidden_or_unopenable(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
@@ -717,7 +724,7 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let hidden = hidden_by_sandbox(&paths.claude_json);
+    let hidden = hidden_or_unopenable(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
@@ -727,12 +734,17 @@ fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
                 return Some(hidden_check(&name, &paths.claude_json));
             }
             let shown = repo.display();
+            let accept = format!("run `claude` in {shown} once and accept");
             Some(match trust.trusts(&repo) {
-                Ok(true) => ok(&name, shown.to_string()),
-                Ok(false) => warning(
+                Ok(Trusted::Yes) => ok(&name, shown.to_string()),
+                Ok(Trusted::No) => warning(&name, format!("Claude doesn't trust {shown}"), accept),
+                Ok(Trusted::Misspelled(spelling)) => warning(
                     &name,
-                    format!("Claude doesn't trust {shown}"),
-                    format!("run `claude` in {shown} once and accept"),
+                    format!(
+                        "Claude doesn't trust {shown}: it is trusted only as {spelling:?}, a \
+                         spelling Claude doesn't look up"
+                    ),
+                    accept,
                 ),
                 Err(e) => warning(
                     &name,
@@ -815,7 +827,7 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
-        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+        Err(_) if hidden_or_unopenable(&paths.claude_json) => {
             vec![hidden_check("trusted clones", &paths.claude_json)]
         }
         Err(e) => vec![warning(
@@ -3241,7 +3253,8 @@ mod tests {
                     Ok(config) => config,
                     Err(_) => return,
                 },
-                Err(_) => json!({}),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return,
             };
             let Some(projects) = config
                 .as_object_mut()
@@ -7879,6 +7892,110 @@ mod tests {
              fix: run loopherd doctor from your own shell",
             file.display()
         )));
+    }
+
+    /// A machine with herd `h` and a gone trusted clone, so both trust
+    /// checks read `.claude.json`.
+    fn machine_with_a_gone_trusted_clone() -> Machine {
+        let m = machine(&ALL);
+        m.herd("h");
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        m
+    }
+
+    fn assert_trust_checks_hidden(problems: &[String], file: &Path) {
+        for check in ["herd h trust", "trusted clones"] {
+            assert!(
+                problems.contains(&format!(
+                    "warning {check}: {} is hidden from this sandbox, so this check didn't run; \
+                     fix: run loopherd doctor from your own shell",
+                    file.display()
+                )),
+                "{problems:?}"
+            );
+        }
+    }
+
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    /// Gives `dir` back its search bit when dropped, so its tempdir can be removed.
+    struct Searchable(PathBuf);
+
+    impl Drop for Searchable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_even_stat_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        let dir = m.dir.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&file, dir.join(".claude.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".claude.json"), &file).unwrap();
+        let _searchable = Searchable(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if file.try_exists().is_ok() {
+            eprintln!("skipped: this process stats past a dir without its search bit");
+            return;
+        }
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    #[test]
+    fn a_user_scope_this_process_cant_open_outside_a_sandbox_still_fails_the_mcp_check() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nmcp_servers = [\"trello\"]\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let file = m.paths().home.join(".claude.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            problems
+                .iter()
+                .any(|l| l.starts_with("failure herd h mcp_servers: ")),
+            "{problems:?}"
+        );
     }
 
     #[test]

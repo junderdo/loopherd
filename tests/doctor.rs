@@ -603,6 +603,19 @@ fn doctor_exits_2_when_it_cannot_run() {
     );
 }
 
+/// The `projects` key Claude writes for `dir`: its real path, on Windows
+/// with forward slashes and without the `\\?\` prefix `canonicalize` adds.
+fn claudes_key(dir: &Path) -> String {
+    let real = fs::canonicalize(dir).unwrap().display().to_string();
+    if cfg!(windows) {
+        real.strip_prefix(r"\\?\")
+            .unwrap_or(&real)
+            .replace('\\', "/")
+    } else {
+        real
+    }
+}
+
 #[test]
 fn a_herd_narrows_the_herd_checks_and_an_unknown_one_exits_2() {
     let s = sandbox(Some("0.9.5"));
@@ -617,7 +630,7 @@ fn a_herd_narrows_the_herd_checks_and_an_unknown_one_exits_2() {
     )
     .unwrap();
     fs::write(herds.join("broken.toml"), "colour = 1\n").unwrap();
-    let trusted = fs::canonicalize(&repo).unwrap().display().to_string();
+    let trusted = claudes_key(&repo);
     let projects =
         serde_json::json!({ "projects": { trusted: { "hasTrustDialogAccepted": true } } });
     fs::create_dir_all(s.dir.path().join("claude")).unwrap();
