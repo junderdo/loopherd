@@ -1714,12 +1714,60 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
             );
         }
     }
+    let label = serve::host_label(herd::config_dir_from_env().as_deref());
+    let hosts = joined::Hosts {
+        here: label.as_deref(),
+        herd_host: joined::url_host(&pairing.url),
+    };
+    // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
+    let shepherds = !in_own_lead(&pairing.url);
+    let hosting = shepherds
+        .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
+        .transpose()
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
+            )
+        })
+        .ok()
+        .flatten();
+    let _held = match &hosting {
+        Some(hosting) => {
+            let locks = hosting.watch_locks();
+            let watched: Vec<&String> = match herds.is_empty() {
+                true => authority.states().keys().collect(),
+                false => herds.iter().collect(),
+            };
+            (watched.into_iter())
+                .map(|herd| locks.hold_herd(herd))
+                .collect::<Result<Vec<_>>>()?
+        }
+        None => vec![],
+    };
+    let mut own = hosting.as_ref().map(|hosting| {
+        watch::OwnRestarts::new(
+            hosting.mailboxes(),
+            hosting.ledger(),
+            hosting.paused(),
+            herds,
+        )
+    });
+    let checks_own = own.is_some();
+    let mut poll = || match own.as_mut() {
+        Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),
+        None => Ok(None),
+    };
     let remote = pairing.log;
     let follows: std::sync::Arc<joined::Follows> =
         std::sync::Arc::new(move |herd: &str, cursor: u64| {
             Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
         });
-    let Some(wake) = joined::watch(&mut authority, follows, herds, timeout)? else {
+    let restarts: Option<&mut joined::OwnRestarts> = match checks_own {
+        true => Some(&mut poll),
+        false => None,
+    };
+    let woke = joined::watch(&mut authority, follows, herds, timeout, &hosts, restarts)?;
+    let Some(wake) = woke else {
         return Ok(2);
     };
     let mut out = std::io::stdout().lock();
@@ -4013,6 +4061,11 @@ fn run_doctor(
             ));
             let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
             checks.extend(doctor::refused_writes_checks(refused));
+            let locks = setup.authority.watch_locks();
+            checks.extend(doctor::joined_lead_watch_checks(
+                setup.authority.ledger(),
+                &|herd| locks.herd_watched(herd),
+            ));
         }
         // The herd files and members `add` reads here, not the local herds folder.
         let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);

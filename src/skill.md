@@ -206,10 +206,10 @@ it by label (D280):
 
 ### Keepers
 
-Only a herd's keeper's shepherd acts on it (D278): its file's `keeper`,
-else the owner. For a herd someone else keeps, your watch ends its `out of
-work`, `merged` and lead handoff lines `(keeper: <name>)` and sends no
-`[notify]`. Act on no tagged line; the keeper does.
+Only a herd's keeper's shepherd acts (D278): `keeper`, else the
+owner. Others' herds' `out of work` and `merged` end `(keeper: <name>)`,
+no `[notify]`. A lead's handoff lines end `(on <host>)` when it runs
+elsewhere, for that host's shepherd (D387). Act on no tag.
 
 ### A task's life
 

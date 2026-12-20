@@ -2887,6 +2887,40 @@ pub fn members_host_check(
     })
 }
 
+/// On a joined machine: a warning for each unretired lead of its own whose
+/// herd no shepherd's watch here reads, per `watched`, since only this
+/// machine's shepherd acts on that lead's handoffs.
+pub fn joined_lead_watch_checks(
+    ledger: &dyn crate::ledger::Ledger,
+    watched: &dyn Fn(&str) -> Result<bool>,
+) -> Vec<Check> {
+    let here = ledger.host();
+    let leads = (ledger.entries().unwrap_or_default().into_values())
+        .filter(|r| !r.retired && r.is_lead() && here.is_some() && r.host.as_deref() == here);
+    let mut checks = vec![];
+    for lead in leads {
+        let Some(herd) = lead.herd.as_deref() else {
+            continue;
+        };
+        let name = format!("herd {herd} shepherd");
+        let fix = format!("start a shepherd here and run its loopherd watch over {herd}");
+        match watched(herd) {
+            Ok(true) => {}
+            Ok(false) => checks.push(warning(
+                &name,
+                format!(
+                    "{} leads {herd} here, but no shepherd's watch here reads {herd}, so no one \
+                     acts on its handoffs or a restart that never came",
+                    lead.name
+                ),
+                fix,
+            )),
+            Err(e) => checks.push(warning(&name, format!("{e:#}"), fix)),
+        }
+    }
+    checks
+}
+
 /// Whether a gh account may push to a GitHub repo.
 pub trait PushAccess {
     /// What GitHub says of `token`'s push permission on `slug`, `owner/repo`.
@@ -4454,6 +4488,47 @@ mod tests {
         ledger.record(retired).unwrap();
 
         assert!(members_host_check(&ledger, Ok(false)).is_none());
+    }
+
+    #[test]
+    fn a_joined_machine_warns_of_each_lead_of_its_own_whose_herd_no_shepherd_watches_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let lead = |name: &str, herd: &str, host: &str| AgentRecord {
+            host: Some(host.into()),
+            role: Some(crate::ledger::Role::Lead),
+            ..member(name, herd, "w1:p1", None)
+        };
+        let retired = AgentRecord {
+            retired: true,
+            ..lead("lead-gamma-laptop", "gamma", "laptop")
+        };
+        for record in [
+            lead("lead-alpha-laptop", "alpha", "laptop"),
+            lead("lead-beta-laptop", "beta", "laptop"),
+            lead("lead-delta", "delta", "desktop"),
+            retired,
+            AgentRecord {
+                host: Some("laptop".into()),
+                ..member("pr-7", "epsilon", "w1:p2", None)
+            },
+        ] {
+            ledger.record(record).unwrap();
+        }
+
+        let checks = joined_lead_watch_checks(&ledger, &|herd| Ok(herd == "beta"));
+
+        assert_eq!(checks.len(), 1, "{checks:#?}");
+        assert_eq!(checks[0].name, "herd alpha shepherd");
+        assert_eq!(checks[0].status, Status::Warning);
+        assert!(
+            checks[0]
+                .detail
+                .starts_with("lead-alpha-laptop leads alpha here"),
+            "{}",
+            checks[0].detail
+        );
     }
 
     /// GitHub's answer to whether a token may push, and each `(slug, token)` it was asked.

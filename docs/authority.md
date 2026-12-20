@@ -261,9 +261,12 @@ existed move to the owner person, so a host with one human sees no change.
 Each herd has one keeper: the person its herd file's `keeper` names, by
 name or ID, or the owner person when it names no one. Any shepherd may
 watch any herd, but only the keeper's acts on it. On the host, whose own
-commands are the owner person's, a shepherd's watch tags `out of work`,
-`merged` and a lead's handoff lines with `(keeper: <name>)` for a herd
-someone else keeps, and its watches send no `[notify]` for that herd.
+commands are the owner person's, a shepherd's watch tags `out of work`
+and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
+its watches send no `[notify]` for that herd. A lead's `handoff` and `no
+start after handoff` lines are the lead's own machine's shepherd's, whoever
+keeps the herd ([D387](decisions/D387.md)); every other machine's watch
+ends them `(on <host>)`.
 Give a herd a keeper on the host:
 
 ```bash
@@ -409,6 +412,13 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   host runs.
 - **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
   runs.
+- **Its shepherd.** Only this machine can revive the lead's pane, so this
+  machine's shepherd acts on its `handoff` and `no start after handoff`
+  lines ([D387](decisions/D387.md)). Keep a shepherd's `loopherd watch`
+  running here over the herd: it asks `<lead> no start after handoff` of
+  this machine's leads, and ends other machines' leads' handoffs `(on
+  <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
+  a herd with a lead here.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),
