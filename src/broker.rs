@@ -753,6 +753,9 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
+    for left in &merged.left {
+        sink.out(&format!("warning: {left}"));
+    }
     let checked = checked_line(&sha, &merged.base, &merged.base_sha);
     let failure = match merged.conflicts.is_empty() {
         false => Some(format!(
@@ -11820,6 +11823,46 @@ mod tests {
         let (out, _, second) = world.client().call(&gate(&plain)).unwrap();
 
         assert_eq!((first, second), (0, 0), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_names_what_an_older_gate_left_that_wouldnt_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (world, repo) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let gate_path = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_path.with_file_name(".loopherd-gate-lead-h.making");
+        let stuck = making.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let called = world.client().call(&gate(&pr));
+        let moved = std::fs::read_dir(making.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| {
+                p.to_string_lossy()
+                    .contains(".loopherd-gate-lead-h.making.removing-")
+            })
+            .unwrap();
+        std::fs::set_permissions(moved.join("stuck"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let (out, _, code) = called.unwrap();
+        assert_eq!(code, 0, "{out}");
+        let warning = format!(
+            "warning: {} was moved to {}",
+            making.display(),
+            moved.display()
+        );
+        assert!(out.contains(&warning), "{out}");
+        assert!(out.contains("delete it by hand"), "{out}");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

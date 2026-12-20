@@ -67,7 +67,8 @@ pub fn lead(
         // A retry would reuse the worktree as it is, not as origin then has it.
         Err(e) if fresh => {
             return Err(match remove_worktree(&spawn_req.repo, &worktree) {
-                Ok(()) => e.context("sandbox"),
+                Ok(None) => e.context("sandbox"),
+                Ok(Some(moved_aside)) => e.context(format!("sandbox ({moved_aside})")),
                 Err(left) => e.context(format!(
                     "sandbox (its new worktree {} is left: {left:#})",
                     worktree.display()
@@ -174,10 +175,11 @@ fn discard_unstarted(
         })
         .collect();
     let worktree = worktree_path(&req.repo, &req.name);
-    if new.worktree
-        && let Err(e) = remove_worktree(&req.repo, &worktree)
-    {
-        left.push(format!("its new worktree {}: {e:#}", worktree.display()));
+    if new.worktree {
+        match remove_worktree(&req.repo, &worktree) {
+            Ok(moved_aside) => left.extend(moved_aside),
+            Err(e) => left.push(format!("its new worktree {}: {e:#}", worktree.display())),
+        }
     }
     match left.is_empty() {
         true => err,
