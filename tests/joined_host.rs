@@ -499,6 +499,33 @@ fn feed_in_this_machines_lead_goes_to_its_broker_here_and_a_persons_to_the_herds
 }
 
 #[test]
+fn gate_and_land_in_this_machines_lead_go_to_its_broker_here() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null,
+        "repo": "/", "worktree": null, "workspace": "w1", "prompt": "lead",
+        "prompt_sent": true, "created": "2026-12-19T09:00:00Z", "role": "lead",
+        "herd": "alpha", "host": "laptop", "socket": "/run/laptop/herdr.sock",
+        "process": alive(),
+    }});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+
+    for args in [vec!["gate", sha], vec!["land", "12", sha]] {
+        let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p-lead")], &args, "");
+
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("no broker is running for lead-alpha-laptop"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(laptop.outbox().is_empty());
+}
+
+#[test]
 fn feed_in_this_machines_lead_fails_naming_a_config_toml_it_cant_read() {
     let laptop = Laptop::new(json!({}));
     let config = format!("authority = {URL:?}\nhost = \"laptop\"\n[max]\nalpha = 0\n");

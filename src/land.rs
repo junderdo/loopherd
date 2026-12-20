@@ -476,12 +476,13 @@ fn retried<T>(
 }
 
 /// GitHub through gh, run in the herd's repo with the broker's environment:
-/// a `credentials` lead's narrowed token.
+/// a `credentials` lead's narrowed token, unless a token is given.
 pub struct GhCli {
     repo: PathBuf,
     /// Origin's `owner/repo` on github.com, so gh never picks another remote.
     slug: Option<String>,
     program: PathBuf,
+    token: Option<String>,
 }
 
 const VIEW_FIELDS: &str = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository";
@@ -493,7 +494,13 @@ impl GhCli {
             repo,
             slug,
             program: "gh".into(),
+            token: None,
         }
+    }
+
+    /// Runs gh as `token`'s account, when given, in place of the environment's.
+    pub fn as_token(self, token: Option<String>) -> GhCli {
+        GhCli { token, ..self }
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
@@ -514,6 +521,9 @@ impl GhCli {
         let mut gh = Command::new(&self.program);
         gh.args(args);
         gh.current_dir(&self.repo).env("GH_PROMPT_DISABLED", "1");
+        if let Some(token) = &self.token {
+            gh.env("GH_TOKEN", token);
+        }
         let shown = format!("gh {}", args.join(" "));
         let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
             .with_context(|| format!("run {shown}"))?
@@ -1628,7 +1638,29 @@ mod tests {
             repo: dir.into(),
             slug: Some("o/r".into()),
             program,
+            token: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_given_runs_every_gh_call_as_its_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = GhCli {
+            token: Some("lapuser-token".into()),
+            ..fake_gh(
+                dir.path(),
+                "echo \"$GH_TOKEN\" >> \"$(dirname \"$0\")/tokens\"\n",
+            )
+        };
+
+        gh.merge(12, "abc").unwrap();
+        gh.api("pulls/12").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tokens")).unwrap(),
+            "lapuser-token\nlapuser-token\n"
+        );
     }
 
     #[cfg(unix)]

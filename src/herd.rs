@@ -1195,9 +1195,10 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
     let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths).context("lead")?;
     check_lead_prompt(&prompt).context("lead")?;
-    let gh_account = gh_account(paths, herd, &prompt, None).context("lead")?;
-    let defaults = lead_defaults(paths)?;
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let host_account = local.gh_accounts.get(herd).filter(|_| local.joined());
+    let gh_account = gh_account(paths, herd, &prompt, host_account).context("lead")?;
+    let defaults = lead_defaults(paths)?;
     Ok(LeadConfig {
         repo: local_repo(paths, &local, herd, &file.repo),
         workspace: file.workspace,
@@ -2247,6 +2248,28 @@ pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
     let account = gh_account::on_this_host(paths, &local, herd)?;
     let here = if local.joined() { " (this host)" } else { "" };
     Some(format!("  gh account: {account}{here}"))
+}
+
+/// The gh token a lead on a joined machine lands `herd`'s PRs with: its
+/// account on this host's gh. `None` on the herd's host, whose lead merges
+/// as that host's own gh login.
+pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
+    let local = crate::config::read(&config_file(paths))?;
+    if !local.joined() {
+        return Ok(None);
+    }
+    let host =
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    let Some(account) = gh_account::on_this_host(paths, &local, herd) else {
+        bail!(
+            "herd {herd} records no gh account for {host}'s lead to merge as; \
+             set [gh_accounts] {herd} in config.toml, or {}",
+            gh_account::RECORD_ONE
+        );
+    };
+    let token = (paths.gh_token)(&account)
+        .with_context(|| gh_account::not_logged_in(&account, &host, herd))?;
+    Ok(Some(token))
 }
 
 /// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
@@ -3965,6 +3988,92 @@ args = ["--model", "opus"]
         assert!(
             err.ends_with("this machine holds a pairing, so add needs it readable"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_lands_with_its_hosts_gh_account_for_the_herd() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-lapuser"));
+    }
+
+    #[test]
+    fn a_joined_lead_without_an_entry_lands_with_the_herds_recorded_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-snuedev"));
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_with_its_own_gh_login() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        assert_eq!(land_token(&paths, "h").unwrap(), None);
+    }
+
+    #[test]
+    fn a_joined_lead_whose_gh_lacks_the_account_cant_land() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        let err = land_token(&paths, "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "lapuser isn't logged in to gh on laptop; run gh auth login, \
+             or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_of_a_herd_recording_no_account_cant_land() {
+        let config = Config::with(&[("h", "repo = \"/r\"\n")]);
+        joined_laptop(&config, "");
+
+        let err = land_token(&config.paths(), "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "herd h records no gh account for laptop's lead to merge as; set [gh_accounts] h \
+             in config.toml, or name it with `gh auth token --user <login>` in a template's \
+             merged check"
+        );
+    }
+
+    #[test]
+    fn a_joined_hosts_lead_prompt_names_its_own_gh_account_for_the_herd() {
+        let lead = "[lead]\nprompt = \"merge as {gh_account}\"\n";
+        let config = Config::with(&[("h", &format!("{}{lead}", account_herd()))]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let config = lead_config(&config.paths(), "h").unwrap();
+
+        assert_eq!(
+            config.gh_account,
+            Some(("gh_account".into(), "lapuser".into()))
         );
     }
 
