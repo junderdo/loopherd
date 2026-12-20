@@ -13,7 +13,7 @@ use crate::matching::{by_name, follow_continued, live_agent, same_session, sessi
 use crate::notify::forget_marks;
 use crate::process::{Procs, is_ancestor, live};
 use crate::report::{Body, Mailboxes, member_in};
-use crate::revive::recorded_workspace;
+use crate::revive::{recorded_workspace, shown_workspace};
 use crate::sandbox::Guard;
 use crate::shepherd_pane::{Live, live_shepherd};
 use crate::tool_hook::Pane as OwnPane;
@@ -636,7 +636,7 @@ fn agent_tab(
     }
     let pane_id = live.map_or(&record.pane_id, |a| &a.pane_id);
     let workspace = recorded_workspace(herdr, record)?;
-    let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
+    let shown = shown_workspace(record);
     let panes = match (&workspace, live) {
         (Some(ws), _) => herdr.panes_in(&ws.id)?,
         (None, Some(_)) => vec![],
@@ -3029,7 +3029,10 @@ mod tests {
 
         assert_eq!(
             close(&herdr, &mut ledger),
-            ["retired a", "kept tab w2:t1: not in workspace loopherd"]
+            [
+                "retired a",
+                "kept tab w2:t1: not in workspace w1 (loopherd)"
+            ]
         );
         assert_eq!(herdr.tabs().len(), 1);
     }
@@ -3121,7 +3124,10 @@ mod tests {
 
         assert_eq!(
             close(&herdr, &mut ledger),
-            ["retired a", "no matching tab: workspace loopherd not found"]
+            [
+                "retired a",
+                "no matching tab: workspace w9 (loopherd) not found"
+            ]
         );
         assert_eq!(herdr.tabs().len(), 1);
     }
@@ -3152,7 +3158,7 @@ mod tests {
             out,
             [
                 "retired a".to_string(),
-                "no matching tab: workspace loopherd not found".into(),
+                "no matching tab: workspace w9 (loopherd) not found".into(),
                 format!("kept {}: tab not confirmed closed", wt.display()),
             ]
         );
