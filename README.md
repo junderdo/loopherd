@@ -33,8 +33,9 @@ for yourself. The herds run themselves in between.
   session, so a reboot or closed tab loses nothing, and a member near its
   context limit hands off to a fresh session.
 - **Across machines**: a herd can span machines through an
-  [authority](docs/authority.md). The herd's host serves it, a laptop
-  pairs with `loopherd authority pair` and `join --pin`, then runs members
+  [authority](docs/authority.md). The herd's host serves it and
+  prints a code with `loopherd authority pair`; a laptop joins with
+  `authority join --pin`, then runs members
   and its own lead from the herd's one queue, and a phone page steers it
   on the LAN.
 - **One view** of every member across repos, sorted by what needs you,

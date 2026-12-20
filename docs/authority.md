@@ -21,9 +21,11 @@ also answers `--help`.
 
 The host is the machine with the herd files, the repo, the credentials and
 the herd's main lead. Joined machines can run members and a lead of their
-own ([Read the host's herds](#8-read-the-hosts-herds-from-the-joined-machine)),
-but every herd file change, and the herd's state, stay on the host. It must stay on and awake
-while other machines use it (see [Keep the host up](#keep-the-host-up)).
+own ([Read the host's herds](#8-read-the-hosts-herds-from-the-joined-machine)).
+Every herd file change stays on the host; each joined machine keeps its own
+members' records and sends them through `loopherd host`. The host must stay
+on and awake while other machines use it (see
+[Keep the host up](#keep-the-host-up)).
 
 A machine either hosts an authority or joins one, never both.
 

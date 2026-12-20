@@ -26,7 +26,7 @@ walks a repo's setup.
 | `update` | Update loopherd the way it was installed, then run its `herd upgrade`, skipped for a `--version` older than v0.2.1, the first release with it (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
 | `authority serve` | Serve this machine's herds to paired machines on the addresses `[authority] listen` names (`--listen`). |
 | `authority pair` | Print a one-time pairing code and the `join … --pin …` command another machine runs, plus a QR for a phone (`--person` for someone else's device, `--url` for the address it reaches). |
-| `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` instead publishes this machine's herds to a remote authority. |
+| `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` instead sets this machine up to publish its herds to a remote authority, which `loopherd host` then does. |
 | `authority devices` / `authority revoke <device>` | List the paired devices, and unpair one at once. |
 | `authority people` / `authority people set <name>` | List the people devices belong to; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
 | `authority remove-person <name>` | Revoke every device of a person's and mark them removed; refuses the last owner or a herd's keeper. |
