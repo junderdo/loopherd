@@ -41,6 +41,12 @@ pub fn live_agent<'a>(record: &AgentRecord, agents: &'a [Agent]) -> Option<&'a A
         })
 }
 
+/// The live agent under the entry's name in its recorded pane, when it runs a
+/// session other than the one the ledger records.
+pub fn mismatched_session<'a>(record: &AgentRecord, agents: &'a [Agent]) -> Option<&'a Agent> {
+    by_name(record, agents).filter(|a| a.pane_id == record.pane_id && session_conflict(a, record))
+}
+
 /// The live agent holding the entry's name, whatever its session.
 pub fn by_name<'a>(record: &AgentRecord, agents: &'a [Agent]) -> Option<&'a Agent> {
     agents

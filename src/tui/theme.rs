@@ -342,6 +342,7 @@ mod tests {
             name: "a".into(),
             status: AgentStatus::Idle,
             gone: false,
+            session_mismatch: false,
             branch: None,
             worktree: None,
             worktree_path: None,

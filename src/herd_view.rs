@@ -10,7 +10,7 @@ use serde::{Serialize, Serializer};
 
 use crate::herdr::{Agent, AgentStatus};
 use crate::ledger::AgentRecord;
-use crate::matching::live_agent;
+use crate::matching::{live_agent, mismatched_session};
 use crate::pause::Pause;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,6 +27,9 @@ pub struct Member {
     pub status: AgentStatus,
     /// Not retired, yet no live agent matches it.
     pub gone: bool,
+    /// Live under its name in its pane, but on a session the ledger doesn't record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_mismatch: bool,
     pub branch: Option<String>,
     /// The worktree's basename; `None` when the entry has no worktree.
     pub worktree: Option<String>,
@@ -359,7 +362,7 @@ fn strays(
     let herded: BTreeSet<&str> = entries
         .values()
         .filter(|r| r.hosted_elsewhere(here).is_none())
-        .filter_map(|r| live_agent(r, agents))
+        .filter_map(|r| live_agent(r, agents).or_else(|| mismatched_session(r, agents)))
         .map(|a| a.pane_id.as_str())
         .collect();
     let mut strays: Vec<Stray> = agents
@@ -424,11 +427,16 @@ pub(crate) fn member(
 ) -> Member {
     let host = record.hosted_elsewhere(here);
     let agents = agents.filter(|_| host.is_none());
-    let live = agents.and_then(|a| live_agent(record, a));
+    let matched = agents.and_then(|a| live_agent(record, a));
+    let mismatched = agents
+        .filter(|_| matched.is_none())
+        .and_then(|a| mismatched_session(record, a));
+    let live = matched.or(mismatched);
     Member {
         name: record.name.clone(),
         status: live.map_or(AgentStatus::Unknown, |a| a.status),
         gone: !record.retired && agents.is_some() && live.is_none(),
+        session_mismatch: mismatched.is_some(),
         // Its worktree path is another machine's, so git can't be asked of it here.
         branch: match host {
             Some(_) => record.branch.clone(),
@@ -633,6 +641,32 @@ mod tests {
         )];
         let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
         assert!(view.ungrouped[0].gone);
+    }
+
+    #[test]
+    fn its_name_in_its_pane_on_another_session_is_live_with_the_session_mismatched() {
+        let entries = ledger(vec![entry("a", None)]);
+        let agents = [live(
+            Some("a"),
+            "w1:pa",
+            Some("sess-other"),
+            AgentStatus::Working,
+        )];
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
+        let a = &view.ungrouped[0];
+        assert_eq!(
+            (a.status, a.gone, a.session_mismatch, a.tab.as_deref()),
+            (AgentStatus::Working, false, true, Some("w1:ta"))
+        );
+        assert_eq!(view.strays.count, Some(0));
+    }
+
+    #[test]
+    fn a_matched_session_is_not_mismatched() {
+        let entries = ledger(vec![entry("a", None)]);
+        let agents = [named("a", AgentStatus::Idle)];
+        let view = view(&entries, Some(&agents), None, Options::default(), no_branch);
+        assert!(!view.ungrouped[0].session_mismatch);
     }
 
     #[test]

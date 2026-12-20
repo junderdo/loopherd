@@ -2222,14 +2222,33 @@ fn pane_checks(
     let mut checks: Vec<Check> = local
         .iter()
         .filter(|r| crate::matching::live_agent(r, &agents).is_none())
-        .map(|r| Check {
-            name: format!("member {}", r.name),
-            status: Status::Warning,
-            detail: format!("no live agent matches it (pane {}) on {on}", r.pane_id),
-            fix: Some(format!(
-                "loopherd revive --name {0}, or loopherd retire {0}",
-                r.name
-            )),
+        .map(|r| {
+            let (detail, fix) = match crate::matching::mismatched_session(r, &agents) {
+                Some(agent) => {
+                    let theirs = agent.session_id.as_deref().unwrap_or_default();
+                    (
+                        format!(
+                            "ledger session {} differs from herdr's {theirs} in pane {}",
+                            r.session_id.as_deref().unwrap_or_default(),
+                            r.pane_id
+                        ),
+                        format!(
+                            "set {}'s session_id to {theirs} in the ledger by hand",
+                            r.name
+                        ),
+                    )
+                }
+                None => (
+                    format!("no live agent matches it (pane {}) on {on}", r.pane_id),
+                    format!("loopherd revive --name {0}, or loopherd retire {0}", r.name),
+                ),
+            };
+            Check {
+                name: format!("member {}", r.name),
+                status: Status::Warning,
+                detail,
+                fix: Some(fix),
+            }
         })
         .collect();
     let live = local.len() - checks.len();
@@ -8600,6 +8619,24 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_warns_of_the_mismatch_not_gone() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("lead"), Some("new"), "w1:p1");
+        let mut lead = member("lead", "h", "w1:p1", None);
+        lead.session_id = Some("old".into());
+        m.ledger(&[lead]);
+        let (out, _) = run(&m, &herdr);
+        assert!(
+            out.contains(
+                "warning member lead: ledger session old differs from herdr's new in pane w1:p1; \
+                 fix: set lead's session_id to new in the ledger by hand\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("no live agent matches"), "{out}");
     }
 
     #[test]
