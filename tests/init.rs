@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use tempfile::TempDir;
 
@@ -59,6 +60,66 @@ esac
 jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || exit 1
 "#;
 
+const TEMPLATE_REPO: &str = "widgets";
+
+/// The root every fixture copies, built by [`Fixture::build_template`].
+fn machine_template() -> &'static Path {
+    static TEMPLATE: OnceLock<TempDir> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let template = Fixture {
+                root: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+                dir: TEMPLATE_REPO.into(),
+            };
+            template.build_template();
+            template.root
+        })
+        .path()
+}
+
+/// Copies the tree at `from` into `to`. On Unix a child process writes the
+/// copies, for the reason [`executable`] gives.
+#[cfg(unix)]
+fn copy_tree(from: &Path, to: &Path) {
+    let status = Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "copying {} to {}",
+        from.display(),
+        to.display()
+    );
+}
+
+/// As on Unix, with each junction remade to point into `to`.
+#[cfg(windows)]
+fn copy_tree(from: &Path, to: &Path) {
+    let from_real = dunce::canonicalize(from).unwrap();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        fs::create_dir_all(to.join(&dir)).unwrap();
+        for entry in fs::read_dir(from.join(&dir)).unwrap() {
+            let entry = entry.unwrap();
+            let relative = dir.join(entry.file_name());
+            let kind = entry.file_type().unwrap();
+            // A junction reads as a symlink.
+            if kind.is_symlink() {
+                let target = dunce::canonicalize(entry.path()).unwrap();
+                let inside = target.strip_prefix(&from_real).unwrap();
+                junction::create(to.join(inside), to.join(&relative)).unwrap();
+            } else if kind.is_dir() {
+                dirs.push(relative);
+            } else {
+                fs::copy(entry.path(), to.join(&relative)).unwrap();
+            }
+        }
+    }
+}
+
 const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
     rebase = false\nnew_tasks = false\ndesign_escalation = false\nblocked_dialogs = false\n\
     follow_ups_ready = false\n";
@@ -81,16 +142,10 @@ impl Fixture {
             root: tempfile::tempdir().unwrap(),
             dir: dir.into(),
         };
-        let repo = fixture.repo();
-        fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "trunk"]);
-        git(
-            &repo,
-            &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
-        );
-        fs::create_dir_all(fixture.gh_dir()).unwrap();
-        let gh = fixture.gh_dir().join("gh");
-        executable(&gh, FAKE_GH);
+        copy_tree(machine_template(), fixture.root.path());
+        if dir != TEMPLATE_REPO {
+            fs::rename(fixture.root.path().join(TEMPLATE_REPO), fixture.repo()).unwrap();
+        }
         let hosts: Vec<String> = logins
             .iter()
             .map(|login| format!(r#"{{"login": "{login}", "state": "success"}}"#))
@@ -99,15 +154,31 @@ impl Fixture {
             "auth.json",
             &format!(r#"{{"hosts": {{"github.com": [{}]}}}}"#, hosts.join(", ")),
         );
-        fixture.allow_merges(true, false);
-        fixture.gh_json("labels.json", "[]");
-        fixture.gh_json("issues.json", "[]");
-        fs::create_dir_all(fixture.config()).unwrap();
-        // Every lead switch set, so a lead on a terminal asks none of them.
-        fs::write(fixture.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
-        fs::create_dir_all(fixture.state()).unwrap();
-        fixture.set_up_machine();
         fixture
+    }
+
+    /// Everything but gh's logins, made once per test binary and copied into
+    /// each fixture, since starting git and loopherd per test is slow on Windows.
+    fn build_template(&self) {
+        let repo = self.repo();
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "trunk"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+        );
+        fs::create_dir_all(self.gh_dir()).unwrap();
+        executable(&self.gh_dir().join("gh"), FAKE_GH);
+        self.gh_json("auth.json", r#"{"hosts": {"github.com": []}}"#);
+        self.allow_merges(true, false);
+        self.gh_json("labels.json", "[]");
+        self.gh_json("issues.json", "[]");
+        fs::create_dir_all(self.config()).unwrap();
+        // Every lead switch set, so a lead on a terminal asks none of them.
+        fs::write(self.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
+        fs::create_dir_all(self.state()).unwrap();
+        self.set_up_machine();
+        assert!(!self.gh_dir().join("calls").exists(), "setup called gh");
     }
 
     /// A herdr that answers on a stub socket with loopherd's plugin, and
@@ -124,13 +195,10 @@ impl Fixture {
         fs::write(self.gh_dir().join("plugins.json"), plugins.to_string()).unwrap();
         executable(
             &self.gh_dir().join("herdr"),
-            format!(
-                "#!/bin/sh\ncase \"$*\" in\n\
-                 'status server --json') echo '{{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}}' ;;\n\
-                 'plugin list --plugin loopherd --json') cat '{}' ;;\n\
-                 *) exit 64 ;;\nesac\n",
-                fakes::sh_path(&self.gh_dir().join("plugins.json"))
-            ),
+            "#!/bin/sh\ncase \"$*\" in\n\
+             'status server --json') echo '{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}' ;;\n\
+             'plugin list --plugin loopherd --json') cat \"$(dirname \"$0\")/plugins.json\" ;;\n\
+             *) exit 64 ;;\nesac\n",
         );
         fs::create_dir_all(self.home()).unwrap();
         assert_ok(&self.loopherd(&["install-hook"]));
