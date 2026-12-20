@@ -436,6 +436,10 @@ fn mark_stalls(
 
 /// The status of a member blocked at Claude's dialog asking to trust its folder.
 pub const TRUST_DIALOG: &str = "stopped at trust dialog";
+const SESSION_MISMATCH: &str = "session mismatch";
+pub const GONE_LEGEND: &str = "gone: no live agent matches it; `loopherd revive` can bring it back";
+pub const SESSION_MISMATCH_LEGEND: &str =
+    "session mismatch: ledger session isn't herdr's; run `loopherd doctor`";
 
 /// Marks each blocked member whose pane shows Claude's trust dialog; only a
 /// blocked member's pane is read.
@@ -676,8 +680,12 @@ fn text(view: &View, color: bool, strays: bool) -> String {
     if strays {
         out += &stray_lines(view);
     }
-    if sections.iter().any(|(_, m)| m.iter().any(|m| m.gone)) {
-        out += "gone: no live agent matches it; `loopherd revive` can bring it back\n";
+    let shown = || sections.iter().flat_map(|(_, m)| m.iter());
+    if shown().any(|m| m.gone) {
+        out += &format!("{GONE_LEGEND}\n");
+    }
+    if shown().any(|m| m.session_mismatch) {
+        out += &format!("{SESSION_MISMATCH_LEGEND}\n");
     }
     out
 }
@@ -713,6 +721,10 @@ fn label_aged(member: &Member, aged: bool) -> String {
                 Some(minutes) => format!("stalled{}", age(minutes)),
                 None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
+            };
+            let status = match member.session_mismatch {
+                true => format!("{status}, {SESSION_MISMATCH}"),
+                false => status,
             };
             match member.waiting {
                 Some(Waiting { kind, minutes }) => {
@@ -2429,6 +2441,29 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn a_member_live_in_its_pane_on_another_session_reads_session_mismatch_not_gone() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(Agent {
+            session_id: Some("sess-new".into()),
+            ..agent(Some("lh-42"), "w1:plh-42", AgentStatus::Working)
+        });
+
+        let text = status_text(&herdr, &ledger(), mailboxes.path());
+
+        assert!(
+            text.contains("  lh-42  working, session mismatch  "),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "session mismatch: ledger session isn't herdr's; run `loopherd doctor`\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("  zpr-1  gone  "), "{text}");
+    }
+
+    #[test]
     fn an_idle_member_is_not_read_for_a_trust_dialog() {
         let mailboxes = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -3087,9 +3122,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(statuses.status, AgentStatus::Working);
     }
 
-    /// Whether `grill`, recorded in session `new`, reads gone while herdr
-    /// lists its agent under `listed`, Claude having continued `old` in `new`.
-    fn gone_listed_under(listed: &str) -> bool {
+    /// Whether `grill`, recorded in session `new`, reads gone and whether its
+    /// session reads mismatched, while herdr lists its agent under `listed`,
+    /// Claude having continued `old` in `new`.
+    fn gone_and_mismatched_listed_under(listed: &str) -> (bool, bool) {
         let mut ledger = MemLedger::default();
         let mut e = entry("grill", None, "grill");
         e.session_id = Some("new".into());
@@ -3100,17 +3136,18 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             .with_raw_agent(live)
             .with_continuation("old", "new");
         let read = read_statuses(&herdr, &ledger, Options::default()).unwrap();
-        read.view.ungrouped[0].gone
+        let member = &read.view.ungrouped[0];
+        (member.gone, member.session_mismatch)
     }
 
     #[test]
     fn a_member_whose_session_continued_from_the_one_herdr_lists_is_live() {
-        assert!(!gone_listed_under("old"));
+        assert_eq!(gone_and_mismatched_listed_under("old"), (false, false));
     }
 
     #[test]
-    fn a_member_whose_pane_runs_an_unrelated_session_is_gone() {
-        assert!(gone_listed_under("other"));
+    fn a_member_whose_pane_runs_an_unrelated_session_is_live_with_its_session_mismatched() {
+        assert_eq!(gone_and_mismatched_listed_under("other"), (false, true));
     }
 
     fn herd_file_status(
