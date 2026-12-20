@@ -959,6 +959,8 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         },
     };
     let mut checks = vec![];
+    // An unreadable config.toml fails in config_checks.
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
     let people = crate::keeper::Roster::read(paths.config_dir()).map(|roster| roster.people());
     if let Err(e) = &people {
         checks.push(warning(
@@ -1038,6 +1040,14 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
         if let Ok(people @ 2..) = people {
             checks.extend(literal_account(paths, &herd, people));
         }
+        let faults = crate::herd::gh_account::faults(paths, &local, &herd);
+        checks.extend(faults.into_iter().map(|fault| {
+            warning(
+                &format!("herd {herd} {}", fault.check),
+                fault.what,
+                fault.fix,
+            )
+        }));
         let lead = crate::herd::lead_sandbox(paths, &herd);
         if paths.native_windows {
             checks.extend(windows_lead_checks(&herd, lead.ok()));
@@ -7776,6 +7786,53 @@ mod tests {
         add_people(&m, &["bob"]);
 
         assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
+    }
+
+    #[test]
+    fn a_prompt_writing_gh_account_on_a_herd_that_records_none_is_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"push as {{gh_account}}\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh_account: template issue's prompt writes {gh_account}, but \
+                 herd h records no gh account; fix: name it with `gh auth token --user <login>` \
+                 in a template's merged check"
+            ]
+        );
+    }
+
+    #[test]
+    fn templates_whose_checks_run_gh_as_different_logins_are_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                 merged = \"GH_TOKEN=$(gh auth token --user acme) gh pr list\"\n\
+                 [template.groom]\nparams = []\nprompt = \"go\"\n\
+                 done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh logins: templates' checks run gh as different logins: issue \
+                 as acme, groom as bob, so herd h records acme; fix: run every template's done \
+                 and merged as one login"
+            ]
+        );
     }
 
     #[test]
