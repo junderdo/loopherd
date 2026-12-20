@@ -32,8 +32,8 @@ supported with migrations.
    ```
 
 4. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
-   the gate (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
-   scripts/install.sh`), builds `loopherd` for x86_64 and aarch64 Linux
+   its checks (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
+   scripts/install.sh`) while it builds `loopherd` for x86_64 and aarch64 Linux
    (static musl) and macOS, and publishes a GitHub Release with:
    - `loopherd-<target>.tar.gz` per target: the binary, plus
      `scripts/install-extras` and what it runs (the splash, the offers,
@@ -94,7 +94,7 @@ on main, delete the tag, and tag again.
 ## A dry run
 
 Running `release` by hand (**Run workflow** on the Actions tab, or
-`gh workflow run release.yml --ref <branch>`) runs the gate, the builds and
+`gh workflow run release.yml --ref <branch>`) runs the checks, the builds and
 `install-test` for `Cargo.toml`'s version, from any branch, and publishes
 nothing: `publish` and `site` run only for a pushed tag. Its builds tag their
 own checkout with `v<version>`, so they print the bare version as the tag's
@@ -112,4 +112,4 @@ A build with no git prints the bare version.
 
 `rust-toolchain.toml` pins the compiler for local builds and the release
 workflow alike, so a newer runner image can't fail a tag on a lint main
-never saw. Bump it in its own PR, with the gate passing on the new version.
+never saw. Bump it in its own PR, with the release checks passing on the new version.
