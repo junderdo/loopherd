@@ -827,3 +827,12 @@ fn a_pin_pins_even_a_trusted_certificate_and_a_rejoin_that_switches_mode_says_so
     );
     assert_eq!(read_json(&client_json).get("pin"), None);
 }
+
+#[test]
+fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
+    let desktop = Machine::new();
+    let (_, said, code) = desktop.run(&["serve"], "");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("no address to listen on"), "{said}");
+    assert!(!desktop.state().join("authority").exists());
+}

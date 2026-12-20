@@ -47,6 +47,11 @@ pub enum Appended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogError {
     BadHerdName(String),
+    /// `herd` differs only in case from `held`, a herd the log already holds; sent as `bad_herd_name`.
+    CaseTwin {
+        herd: String,
+        held: String,
+    },
     BadWriteId(String),
     UnknownHerd(String),
     CursorAhead {
@@ -83,7 +88,7 @@ impl LogError {
     /// The error's `code` on the wire.
     pub fn code(&self) -> &'static str {
         match self {
-            LogError::BadHerdName(_) => "bad_herd_name",
+            LogError::BadHerdName(_) | LogError::CaseTwin { .. } => "bad_herd_name",
             LogError::BadWriteId(_) => "bad_write_id",
             LogError::UnknownHerd(_) => "unknown_herd",
             LogError::CursorAhead { .. } => "cursor_ahead",
@@ -102,6 +107,10 @@ impl std::fmt::Display for LogError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             LogError::BadHerdName(herd) => write!(f, "{herd:?} is not a herd name"),
+            LogError::CaseTwin { herd, held } => write!(
+                f,
+                "{herd:?} differs only in case from the herd {held:?}, which this authority holds"
+            ),
             LogError::BadWriteId(id) => write!(
                 f,
                 "{id:?} is not a write ID: 1 to {MAX_WRITE_ID} printable ASCII characters, no spaces"
