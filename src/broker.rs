@@ -2233,7 +2233,8 @@ impl Broker<'_> {
             Some(_)
                 if record.attended.is_some()
                     && matches!(op, Op::Tell { .. })
-                    && crate::report::done_since_start(mailboxes, target).is_none() =>
+                    && crate::report::done_since_start(mailboxes, target, &record.created)
+                        .is_none() =>
             {
                 Some(format!(
                     "{target} is attended and hasn't reported done since its start; tell it only \

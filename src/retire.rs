@@ -66,8 +66,8 @@ const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails when `name` isn't retired yet and herdr shows its agent working or
 /// blocked, or shows it at all while its mailbox in `mailboxes` has no done,
-/// question or handoff report since its last start: a retire meant for an
-/// earlier run would kill this one. `for_lead` leaves out the hints to pass
+/// question or handoff report since its last start, a revive or a restart
+/// after a handoff not counting: a retire meant for an earlier run would kill this one. `for_lead` leaves out the hints to pass
 /// --force or run it in another session, which a lead's broker can't take.
 pub fn refuse_unfinished(
     herdr: &dyn Herdr,
@@ -147,18 +147,23 @@ pub fn refuse_unfinished(
             agent.status.as_str()
         );
     }
-    let (entries, _) = mailboxes
+    let (mut entries, _) = mailboxes
         .history(name)
         .map_err(|e| e.context(format!("can't read {name}'s reports{force}")))?;
-    // A revive resumes the same conversation, so its reports still stand.
+    // An older release may still append to the flat file, which reads first.
+    entries.sort_by(|a, b| a.at.cmp(&b.at));
+    // A revive resumes the same conversation, and a handoff's restart the same run.
     let reported = entries
         .iter()
+        .enumerate()
         .rev()
-        .map(|e| &e.body)
-        .take_while(|body| !matches!(body, Body::Start { resumed: false }))
-        .any(|body| {
+        .take_while(|(i, e)| {
+            !matches!(e.body, Body::Start { resumed: false })
+                || crate::report::handoff_restart(&entries[..*i], &record.created)
+        })
+        .any(|(_, e)| {
             matches!(
-                body,
+                e.body,
                 Body::Done { .. } | Body::Question { .. } | Body::Handoff { .. }
             )
         });
@@ -4393,6 +4398,63 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    fn post(dir: &Path, name: &str, at: &str, body: crate::report::Body) {
+        let at = humantime::parse_rfc3339(at).unwrap();
+        FileMailboxes::at(dir)
+            .append(name, &crate::report::Entry::new(at, body))
+            .unwrap();
+    }
+
+    fn handoff() -> crate::report::Body {
+        crate::report::Body::Handoff {
+            text: "context limit".into(),
+        }
+    }
+
+    #[test]
+    fn a_report_before_a_restart_that_followed_its_handoff_still_counts() {
+        for before_handoff in [Some(done()), None] {
+            let root = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+            ledger.0.get_mut("a").unwrap().created = "2026-10-31T09:00:00Z".into();
+            herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+            let m = reports.path();
+            post(m, "a", "2026-10-31T09:00:01Z", started());
+            if let Some(report) = before_handoff.clone() {
+                post(m, "a", "2026-10-31T10:00:00Z", report);
+            }
+            post(m, "a", "2026-10-31T10:01:00Z", handoff());
+            post(m, "a", "2026-10-31T10:02:00Z", started());
+
+            refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false)
+                .unwrap_or_else(|e| panic!("{before_handoff:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_respawn_after_release_resets_it_though_its_last_run_handed_off() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        ledger.0.get_mut("a").unwrap().created = "2026-10-31T12:00:00Z".into();
+        herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+        let m = reports.path();
+        post(m, "a", "2026-10-31T09:00:00Z", started());
+        post(m, "a", "2026-10-31T10:00:00Z", done());
+        post(m, "a", "2026-10-31T10:01:00Z", handoff());
+        post(m, "a", "2026-10-31T12:00:01Z", started());
+
+        let err =
+            refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("herdr still shows a (idle) and it has no"),
+            "{err}"
+        );
     }
 
     #[test]
