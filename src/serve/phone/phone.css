@@ -22,12 +22,17 @@ h2 { font-size: 1.1em; margin: 0; }
 h3 { font-size: 0.9em; margin: 12px 0 4px; color: var(--muted); text-transform: uppercase; }
 #live { font-size: 0.8em; color: var(--muted); }
 main { padding: 8px 16px 64px; }
-section.herd {
+details.herd {
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px;
   margin: 12px 0;
 }
+summary { cursor: pointer; }
+details.herd > summary > * { margin: 0 8px 4px 0; }
+summary .badge { display: inline-block; }
+summary h2, summary h3 { display: inline; }
+details.timeline { margin-top: 12px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .spread { justify-content: space-between; }
 .muted { color: var(--muted); font-size: 0.9em; }
