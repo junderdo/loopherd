@@ -2170,7 +2170,12 @@ fn run_revive(
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if !dry_run && !matches!(caller, Ok(None)) {
         bail!(refusal);
     }
@@ -2787,8 +2792,12 @@ const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 const LAND_FD: &str = "LOOPHERD_LAND_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
-    let caller =
-        sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &Paths::of(authority)?,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if matches!(caller, Ok(None))
         && let Some((shepherd, place)) = own_shepherd(authority, own_pane().as_deref())
     {
@@ -3034,7 +3043,12 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         )
     })?;
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     let ledger = authority.ledger();
     // A broker, or a command its request runs, would wait on itself.
     let in_a_broker = std::env::var_os(broker::BROKER_ENV).is_some();
@@ -3131,6 +3145,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         mailboxes: &*mailboxes,
         handoffs: handoffs.handoffs(),
         paths: &paths,
+        procs: &process::ProcFs,
         caller: None,
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -3446,7 +3461,12 @@ fn run_watch(
     settings: Option<PathBuf>,
 ) -> Result<i32> {
     let herd_paths = Paths::of(authority).context("herd")?;
-    let caller = sandbox::calling_lead(&herd_paths, &process::ProcFs, std::process::id())?;
+    let caller = sandbox::calling_lead(
+        &herd_paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    )?;
     let settings = match (settings, &caller) {
         // Outside the sandbox, reading it would reach files the lead's sandbox denies.
         (Some(_), Some(lead)) => bail!(

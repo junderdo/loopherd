@@ -1057,6 +1057,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
         mailboxes: ctx.mailboxes,
         handoffs: ctx.handoffs,
         paths: ctx.paths,
+        procs: ctx.procs,
         caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -2991,7 +2992,10 @@ pub fn find_lead(
     pane: Option<&tool_hook::Pane>,
     shepherd: impl FnOnce() -> bool,
 ) -> Option<Found> {
-    if let Some(lead) = sandbox::calling_lead(paths, procs, me).ok().flatten() {
+    if let Some(lead) = sandbox::calling_lead(paths, ledger, procs, me)
+        .ok()
+        .flatten()
+    {
         return Some(Found::Lineage(lead));
     }
     if shepherd() {

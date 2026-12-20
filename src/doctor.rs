@@ -150,6 +150,7 @@ pub fn checks(
                     answered,
                 },
                 &BrokersOwn::of(install),
+                procs,
             ));
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
@@ -353,6 +354,72 @@ pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Ch
             "quit its Claude and run loopherd revive --name {}",
             lead.name
         ),
+    ))
+}
+
+/// A lead whose live Claude runs without a flag its launch passed it, as a
+/// Claude Code relaunch of it as a bare `--resume` does. Only a lead whose
+/// claimed Claude runs here, or that herdr lists, is judged.
+fn lead_launch_check(
+    paths: &Paths,
+    procs: &dyn Procs,
+    lead: &AgentRecord,
+    listed: bool,
+) -> Option<Check> {
+    let name = &lead.name;
+    let check = format!("lead {name} launch");
+    let unchecked = format!("{name}'s command line isn't checked");
+    let Some(process) = crate::process::live(procs, lead.process) else {
+        let why = match lead.process {
+            None => "no Claude process is claimed for it".to_string(),
+            Some(p) => format!("its claimed Claude, pid {}, isn't seen from here", p.pid),
+        };
+        return listed.then(|| {
+            warning(
+                &check,
+                format!("{unchecked}: herdr lists it running, but {why}"),
+                format!(
+                    "quit its Claude, then run loopherd revive --name {name}, so its hook claims \
+                     the new one"
+                ),
+            )
+        });
+    };
+    let Some(args) = procs.cmdline(process.pid) else {
+        return Some(warning(
+            &check,
+            format!(
+                "{unchecked}: doctor can't read its Claude's, pid {}",
+                process.pid
+            ),
+            "run loopherd doctor as the user its Claude runs as".into(),
+        ));
+    };
+    let missing = crate::sandbox::missing_launch_flags(paths, name, &args);
+    let (last, rest) = missing.split_last()?;
+    let flags = match rest {
+        [] => last.clone(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    };
+    let lacks = |flag: &str| missing.iter().any(|m| m.split(' ').next() == Some(flag));
+    let mut lost = vec![];
+    if lacks("--settings") {
+        lost.push("its settings' denies don't hold");
+    }
+    match (lacks("--strict-mcp-config"), lacks("--mcp-config")) {
+        (true, _) => lost.push("it reaches every MCP server you configure"),
+        (false, true) => lost.push("its herd's MCP servers aren't loaded"),
+        (false, false) => {}
+    }
+    Some(failure(
+        &check,
+        format!(
+            "{name}'s Claude, pid {}, runs without {flags}, which its launch passed it, so \
+             {}",
+            process.pid,
+            lost.join(" and ")
+        ),
+        format!("quit its Claude, then run loopherd revive --name {name}"),
     ))
 }
 
@@ -1818,6 +1885,7 @@ fn state_checks(
     here: Option<&Path>,
     retire_from: RetireFrom,
     binary: &BrokersOwn,
+    procs: &dyn Procs,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
     let entries = match setup.authority.ledger().entries() {
@@ -1854,6 +1922,17 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_sandbox_check(&setup.paths, lead)),
+    );
+    let agents = listed.as_ref().and_then(|l| l.as_ref().ok());
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && r.is_lead())
+            .filter_map(|lead| {
+                let listed = !elsewhere(here, lead)
+                    && agents.is_some_and(|a| crate::matching::live_agent(lead, a).is_some());
+                lead_launch_check(&setup.paths, procs, lead, listed)
+            }),
     );
     checks.extend(
         members
@@ -2222,14 +2301,33 @@ fn pane_checks(
     let mut checks: Vec<Check> = local
         .iter()
         .filter(|r| crate::matching::live_agent(r, &agents).is_none())
-        .map(|r| Check {
-            name: format!("member {}", r.name),
-            status: Status::Warning,
-            detail: format!("no live agent matches it (pane {}) on {on}", r.pane_id),
-            fix: Some(format!(
-                "loopherd revive --name {0}, or loopherd retire {0}",
-                r.name
-            )),
+        .map(|r| {
+            let (detail, fix) = match crate::matching::mismatched_session(r, &agents) {
+                Some(agent) => {
+                    let theirs = agent.session_id.as_deref().unwrap_or_default();
+                    (
+                        format!(
+                            "ledger session {} differs from herdr's {theirs} in pane {}",
+                            r.session_id.as_deref().unwrap_or_default(),
+                            r.pane_id
+                        ),
+                        format!(
+                            "set {}'s session_id to {theirs} in the ledger by hand",
+                            r.name
+                        ),
+                    )
+                }
+                None => (
+                    format!("no live agent matches it (pane {}) on {on}", r.pane_id),
+                    format!("loopherd revive --name {0}, or loopherd retire {0}", r.name),
+                ),
+            };
+            Check {
+                name: format!("member {}", r.name),
+                status: Status::Warning,
+                detail,
+                fix: Some(fix),
+            }
         })
         .collect();
     let live = local.len() - checks.len();
@@ -5255,6 +5353,151 @@ mod tests {
         let found = problems(&m, &herdr());
         assert!(
             found.contains(&format!("warning {check}{fix}")),
+            "{found:?}"
+        );
+    }
+
+    /// Lead `lead-h` of herd `h`, recorded as launched with every flag loopherd
+    /// passes a lead, claiming the Claude `FakeProcs::pane` runs as pid 30.
+    fn launched_lead(m: &Machine) -> (AgentRecord, Vec<String>) {
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.claude_args = vec![
+            "--settings".into(),
+            crate::sandbox::settings_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            crate::sandbox::mcp_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+        ];
+        lead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+        let args = lead.claude_args.clone();
+        (lead, args)
+    }
+
+    fn launch_problems(m: &Machine, herdr: &FakeHerdr) -> Vec<String> {
+        problems(m, herdr)
+            .into_iter()
+            .filter(|p| p.contains(" lead lead-h launch:"))
+            .collect()
+    }
+
+    #[test]
+    fn a_live_lead_running_without_its_launch_flags_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+        m.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings \
+                 {}, --strict-mcp-config and --mcp-config {}, which its launch passed it, so \
+                 its settings' denies don't hold and it reaches every MCP server you \
+                 configure; fix: quit its Claude, then run loopherd revive --name lead-h",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display(),
+                crate::sandbox::mcp_file(m.paths(), "lead-h").display(),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_live_lead_passed_another_settings_file_fails_and_one_with_its_own_flags_passes() {
+        let mut m = machine(&ALL);
+        let (lead, args) = launched_lead(&m);
+        m.ledger(&[lead]);
+        let live = |args: &[String]| -> Vec<String> {
+            ["claude".to_string()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect()
+        };
+        let set = |m: &mut Machine, args: Vec<String>| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            m.procs.set_cmdline(30, &args);
+        };
+
+        set(&mut m, live(&args));
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+
+        let mut other = args.clone();
+        other[1] = "/elsewhere/lead-h.json".into();
+        set(&mut m, live(&other));
+        let found = launch_problems(&m, &herdr());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings {}, \
+                 which its launch passed it,",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display()
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_live_lead_whose_command_line_cant_be_read_warns_naming_why() {
+        let m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: doctor can't \
+              read its Claude's, pid 30; fix: run loopherd doctor as the user its Claude runs \
+              as"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_herdr_lists_with_no_claimed_claude_warns_and_one_not_running_says_nothing() {
+        let m = machine(&ALL);
+        let (mut lead, _) = launched_lead(&m);
+        lead.process = None;
+        m.ledger(&[lead]);
+
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(
+            launch_problems(&m, &herdr().with_agent("lead-h")),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+              running, but no Claude process is claimed for it; fix: quit its Claude, then run \
+              loopherd revive --name lead-h, so its hook claims the new one"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_lead_relaunched_as_a_bare_resume_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        let (mut lead, _) = launched_lead(&m);
+        lead.unsandboxed = Some(crate::sandbox::no_windows_sandbox().why);
+        m.ledger(&[lead]);
+        m.procs
+            .add(30, r"C:\Users\u\.local\bin\claude.exe", 20, 300);
+        m.procs.set_cmdline(
+            30,
+            &[r"C:\Users\u\.local\bin\claude.exe", "--resume", "abc"],
+        );
+
+        let found = launch_problems(&m, &herdr());
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings "
+            ) && found[0].ends_with("fix: quit its Claude, then run loopherd revive --name lead-h"),
             "{found:?}"
         );
     }
@@ -8600,6 +8843,24 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_warns_of_the_mismatch_not_gone() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("lead"), Some("new"), "w1:p1");
+        let mut lead = member("lead", "h", "w1:p1", None);
+        lead.session_id = Some("old".into());
+        m.ledger(&[lead]);
+        let (out, _) = run(&m, &herdr);
+        assert!(
+            out.contains(
+                "warning member lead: ledger session old differs from herdr's new in pane w1:p1; \
+                 fix: set lead's session_id to new in the ledger by hand\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("no live agent matches"), "{out}");
     }
 
     #[test]
