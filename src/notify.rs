@@ -1803,25 +1803,32 @@ mod tests {
 
     #[test]
     fn a_long_line_of_semicolon_chained_pairs_is_summarised_in_linear_time() {
-        let short = "password=a; ".repeat(1_000);
+        let short = "password=a; ".repeat(125);
         let long = "password=a; ".repeat(16_000);
-        let (mut fastest_short, mut fastest_long) =
-            (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
-            fastest_short = fastest_short.min(time_to_summarise(&short));
-            fastest_long = fastest_long.min(time_to_summarise(&long));
-        }
-        let growth = fastest_long.as_secs_f64() / fastest_short.as_secs_f64();
+        // Timing the short line on both sides of each long run, and taking the median
+        // round, keeps load that comes and goes from landing on one size only.
+        let mut growths: Vec<f64> = (0..5)
+            .map(|_| {
+                let before = time_per_summary(&short, 16);
+                let long_time = time_per_summary(&long, 1);
+                let after = time_per_summary(&short, 16);
+                long_time.as_secs_f64() / ((before + after) / 2).as_secs_f64()
+            })
+            .collect();
+        growths.sort_by(f64::total_cmp);
+        let growth = growths[2];
         assert!(
-            growth < 64.0,
-            "16x the pairs took {growth:.1}x the time: linear is ~16x, quadratic ~256x"
+            growth < 450.0,
+            "128x the pairs took {growth:.1}x the time: linear is ~128x, quadratic over 5,000x"
         );
     }
 
-    fn time_to_summarise(line: &str) -> std::time::Duration {
+    fn time_per_summary(line: &str, times: u32) -> std::time::Duration {
         let started = std::time::Instant::now();
-        summary(line);
-        started.elapsed()
+        for _ in 0..times {
+            std::hint::black_box(summary(line));
+        }
+        started.elapsed() / times
     }
 
     #[test]
