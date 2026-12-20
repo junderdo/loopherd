@@ -467,6 +467,11 @@ enum Command {
         /// self_restart_quiet` minutes (default 5), and any prompt there cancels it.
         #[arg(long = "self", id = "own", conflicts_with_all = ["name", "force"])]
         own: bool,
+        /// Skip the /clear and send only the handoff prompt, setting the handoff
+        /// aside and recording the start, for a pane a timed-out restart left
+        /// showing a cleared session.
+        #[arg(long, conflicts_with = "own")]
+        resume_prompt_only: bool,
     },
     /// The detached waiter `restart --self` starts.
     #[command(hide = true)]
@@ -1262,9 +1267,10 @@ fn main() -> ExitCode {
             name: Some(name),
             force,
             own: false,
+            resume_prompt_only,
         } => (
             "restart",
-            state().and_then(|mut a| run_restart(&mut a, &name, force)),
+            state().and_then(|mut a| run_restart(&mut a, &name, force, resume_prompt_only)),
         ),
         Command::Restart { .. } => (
             "restart",
@@ -2778,12 +2784,18 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     )
 }
 
-fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
+fn run_restart(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+) -> Result<i32> {
     run_routed(
         authority,
         &broker::Op::Restart {
             name: name.into(),
             force,
+            resume_only,
         },
     )
 }
@@ -3136,6 +3148,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let req = restart::RestartRequest {
         name,
         force: false,
+        resume_only: false,
         own_pane: None,
         own_lineage: &[],
         pane_shell: &pane_shell,
