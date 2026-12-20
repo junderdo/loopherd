@@ -573,6 +573,8 @@ fn clone_branch(clone: &Path) -> Result<Option<String>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removal {
     Removed,
+    /// Its path is free, but the copy moved aside to delete wouldn't go: the warning names it.
+    MovedAside(String),
     Kept(String),
 }
 
@@ -594,7 +596,8 @@ pub fn remove_if_merged(repo: &Path, path: &Path) -> Result<Removal> {
             return Ok(Removal::Kept(reason));
         }
         return match remove_clone(path).map_err(anyhow::Error::downcast::<Held>) {
-            Ok(()) => Ok(Removal::Removed),
+            Ok(None) => Ok(Removal::Removed),
+            Ok(Some(left)) => Ok(Removal::MovedAside(left)),
             Err(Ok(Held(reason))) => Ok(Removal::Kept(reason)),
             Err(Err(e)) => Err(e),
         };
@@ -733,8 +736,10 @@ pub struct Clearing {
 
 impl Clearing {
     /// Removes the clones and worktrees, then the local branch, leaving origin
-    /// alone. A clone that changed since it was planned is left, failing.
-    pub fn remove_local(&self) -> Result<()> {
+    /// alone. A clone that changed since it was planned is left, failing. The
+    /// warnings name moved-aside copies that wouldn't delete.
+    pub fn remove_local(&self) -> Result<Vec<String>> {
+        let mut left = vec![];
         for (path, planned) in &self.worktrees {
             if is_clone(&self.repo, path)? {
                 let clone = Borrowed::new(&self.repo, path)?;
@@ -751,7 +756,9 @@ impl Clearing {
                 if let Some(why) = clone.unclean()? {
                     bail!("{} now has {why}", path.display());
                 }
-                remove_clone(path).with_context(|| format!("remove {}", path.display()))?;
+                left.extend(
+                    remove_clone(path).with_context(|| format!("remove {}", path.display()))?,
+                );
                 continue;
             }
             let path = path.to_str().context("worktree path is not UTF-8")?;
@@ -760,7 +767,7 @@ impl Clearing {
         if let (Some(branch), Some(head)) = (&self.branch, &self.head) {
             delete_branch(&self.repo, branch, head)?;
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Deletes origin's branch, unless it moved past [`Clearing::remote`].
@@ -1315,6 +1322,7 @@ fn fed(mut command: Command, args: &[&str], input: Vec<u8>) -> Result<std::proce
     Ok(out)
 }
 
+mod aside;
 #[cfg(any(windows, test))]
 mod held;
 #[cfg(windows)]
@@ -1334,11 +1342,33 @@ impl std::error::Error for Held {}
 
 /// Deletes a clone's directory; a symlink at `path` is refused, not followed.
 /// On Windows a clone something holds is kept whole, failing with [`Held`].
-fn remove_clone(path: &Path) -> Result<()> {
+/// The warning it returns names a moved-aside copy that wouldn't delete.
+fn remove_clone(path: &Path) -> Result<Option<String>> {
     #[cfg(windows)]
     return removal::remove(path);
     #[cfg(unix)]
-    std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+    {
+        std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
+        Ok(None)
+    }
+}
+
+/// Moves what's at `path` aside and deletes it there, so `path` is free even
+/// when the delete fails, returning a warning naming what's left. On Windows a
+/// folder something holds is kept whole, failing with [`Held`].
+fn set_aside(path: &Path) -> Result<Option<String>> {
+    #[cfg(windows)]
+    return removal::remove(path);
+    #[cfg(unix)]
+    {
+        let moved = aside::free_name(path);
+        std::fs::rename(path, &moved).with_context(|| format!("remove {}", path.display()))?;
+        let delete = |p: &Path| match p.symlink_metadata()?.is_dir() {
+            true => std::fs::remove_dir_all(p),
+            false => std::fs::remove_file(p),
+        };
+        Ok(aside::delete(path, &moved, &[], delete, |e| e.to_string()))
+    }
 }
 
 /// The heads of `branch` and of origin's `branch` in `clone`, read from its
@@ -2672,6 +2702,8 @@ pub struct Merged {
     pub base_sha: String,
     /// The files a conflicting merge left unmerged; the clone is then at `sha`.
     pub conflicts: Vec<String>,
+    /// Warnings naming what an older gate left that was moved aside but wouldn't delete.
+    pub left: Vec<String>,
 }
 
 /// Checks out `sha` in the detached clone at `slug`'s path and merges into
@@ -2707,7 +2739,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
             (base, tip)
         }
     };
-    ensure_gate_clone(repo, &path)?;
+    let left = ensure_gate_clone(repo, &path)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(path.join(".git/index.lock"));
     let in_gate = |args: &[&str]| clone_git(&path, &[&NO_HOOKS[..], args].concat());
@@ -2762,15 +2794,18 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         base,
         base_sha,
         conflicts,
+        left,
     })
 }
 
 /// Makes a gate's detached clone at `path`, or keeps the one there. A linked
 /// worktree an older gate left there, or one deleted by hand, is removed
-/// first; a clone or worktree with a branch checked out is refused untouched.
+/// first, and anything else there set aside; a clone or worktree with a branch
+/// checked out, or a clone of another origin, is refused untouched.
 /// The clone is made beside `path` and moved there once whole, so a gate
-/// killed while cloning leaves only what the next one deletes.
-fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
+/// killed while cloning leaves only what the next one deletes. The warnings
+/// name what was moved aside but wouldn't delete.
+fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
     let refuse = |branch: String| {
         bail!(
             "refused: {} has branch {branch} checked out, so it isn't a gate's",
@@ -2780,23 +2815,38 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<()> {
     if is_clone(repo, path)? {
         return match clone_branch(path)? {
             Some(branch) => refuse(branch),
-            None => Ok(()),
+            None => Ok(vec![]),
         };
     }
+    if let Some(why) = other_origin(repo, path)? {
+        bail!("refused: {} is {why}", path.display());
+    }
     git(repo, &["worktree", "prune"])?;
+    let mut left = vec![];
     if is_worktree(repo, path)? {
         if let Some(branch) = checked_out_branch(repo, path)? {
             return refuse(branch);
         }
-        remove_worktree(repo, path)?;
+        left.extend(remove_worktree(repo, path)?);
+    }
+    if path.join(".git").symlink_metadata().is_ok() {
+        bail!(
+            "refused: {} is a checkout loopherd didn't make; once its work is pushed, \
+             delete it by hand",
+            path.display()
+        );
+    }
+    if path.symlink_metadata().is_ok() {
+        left.extend(set_aside(path)?);
     }
     let making = gate_clone_in_making(path)?;
     if making.symlink_metadata().is_ok() {
-        remove_clone(&making)?;
+        left.extend(set_aside(&making)?);
     }
     make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
     std::fs::rename(&making, path)
-        .with_context(|| format!("move {} to {}", making.display(), path.display()))
+        .with_context(|| format!("move {} to {}", making.display(), path.display()))?;
+    Ok(left)
 }
 
 /// Where [`ensure_gate_clone`] makes the clone it then moves to `path`.
@@ -2809,18 +2859,24 @@ fn gate_clone_in_making(path: &Path) -> Result<PathBuf> {
 }
 
 /// Removes the clone or linked worktree at `path`, with whatever it holds.
-pub fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
+/// The warning names a clone's moved-aside copy that wouldn't delete.
+pub fn remove_worktree(repo: &Path, path: &Path) -> Result<Option<String>> {
     if is_clone(repo, path)? {
         return remove_clone(path);
     }
     let path_str = path.to_str().context("worktree path is not UTF-8")?;
     git(repo, &["worktree", "remove", "--force", path_str])?;
-    Ok(())
+    Ok(None)
 }
 
 /// Removes the worktree at `path`, then local `branch`, which it had checked
-/// out; a clone holds its own branches, so goes with them.
-pub fn remove_worktree_and_branch(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+/// out; a clone holds its own branches, so goes with them. The warning names
+/// a clone's moved-aside copy that wouldn't delete.
+pub fn remove_worktree_and_branch(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+) -> Result<Option<String>> {
     if is_clone(repo, path)? {
         return remove_clone(path);
     }
@@ -2829,7 +2885,8 @@ pub fn remove_worktree_and_branch(repo: &Path, path: &Path, branch: &str) -> Res
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
     )?;
     remove_worktree(repo, path)?;
-    delete_branch(repo, branch, head.trim())
+    delete_branch(repo, branch, head.trim())?;
+    Ok(None)
 }
 
 pub fn has_local_branch(repo: &Path, branch: &str) -> bool {
@@ -7329,7 +7386,7 @@ mod tests {
         if let Some(repo) = std::env::var_os(CHILD_REPO) {
             let repo = Path::new(&repo);
             match ensure_gate_clone(repo, &worktree_path(repo, "loopherd-gate-lead-h")) {
-                Ok(()) => eprintln!("made"),
+                Ok(_) => eprintln!("made"),
                 Err(e) => eprintln!("gate clone failed: {e:#}"),
             }
         }
@@ -7361,6 +7418,113 @@ mod tests {
         assert!(!left, "a killed clone left its gate's path");
         let merged = merged.unwrap();
         assert_eq!(head(&merged.path), sha);
+    }
+
+    /// A folder under `dir` its owner can't delete from, until [`unstick`].
+    #[cfg(unix)]
+    fn stuck_folder(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let stuck = dir.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn unstick(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("stuck"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    fn left_aside(path: &Path) -> Vec<PathBuf> {
+        let mut prefix = path.file_name().unwrap().to_os_string();
+        prefix.push(".removing-");
+        let prefix = prefix.to_str().unwrap().to_string();
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_half_made_gate_clone_that_wont_delete_is_left_aside_and_the_gate_made() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_clone_in_making(&path).unwrap();
+        stuck_folder(&making);
+
+        let made = ensure_gate_clone(&repo, &path);
+        let left = left_aside(&making);
+        left.iter().for_each(|aside| unstick(aside));
+
+        let warnings = made.unwrap();
+        assert!(is_clone(&repo, &path).unwrap());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].join("stuck/held").exists());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let moved = format!("{} was moved to {}", making.display(), left[0].display());
+        assert!(warnings[0].starts_with(&moved), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_checkout_loopherd_didnt_make_at_a_gate_path_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        git_in(
+            root.path(),
+            &["clone", "--quiet", path_str(&repo), path_str(&path)],
+        );
+        std::fs::write(path.join("unpushed"), "mine").unwrap();
+
+        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("a checkout loopherd didn't make"),
+            "{err:#}"
+        );
+        assert!(path.join("unpushed").exists());
+        assert_eq!(left_aside(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_gate_path_left_holding_no_clone_is_moved_aside_and_the_gate_made() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        std::fs::create_dir_all(path.join("half-deleted")).unwrap();
+        std::fs::write(path.join("half-deleted/file"), "").unwrap();
+
+        ensure_gate_clone(&repo, &path).unwrap();
+
+        assert!(is_clone(&repo, &path).unwrap());
+        assert!(!path.join("half-deleted").exists());
+        assert_eq!(left_aside(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_clone_of_another_origin_at_a_gate_path_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        ensure_gate_clone(&repo, &path).unwrap();
+        git_in(
+            &path,
+            &["remote", "set-url", "origin", "/somewhere/else.git"],
+        );
+
+        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("a clone of /somewhere/else.git"),
+            "{err:#}"
+        );
+        assert!(path.join(".git").is_dir());
     }
 
     /// Runs only as the child of [`default_branch_in_child`], which sets its repo.
