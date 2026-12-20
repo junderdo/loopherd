@@ -313,7 +313,11 @@ fn placeholders_in_checks(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -
             }
         }
     }
-    if placed && !doc.contains_key("gh_account") {
+    let recorded = doc
+        .get("gh_account")
+        .and_then(Item::as_str)
+        .is_some_and(crate::init::is_github_name);
+    if placed && !recorded {
         doc.insert("gh_account", value(&edit.account));
     }
     placed
@@ -3065,6 +3069,26 @@ merge = false # the human merges
             crate::init::recorded_account(&paths, "h").as_deref(),
             Some("acme")
         );
+    }
+
+    #[test]
+    fn a_yes_to_gh_account_replaces_a_recorded_key_that_is_not_a_login() {
+        for bad in ["gh_account = \"\"\n", "gh_account = \"acme corp\"\n"] {
+            let (_dir, paths) = herds(&format!(
+                "{BY_INIT}{bad}{}",
+                issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+            ));
+
+            answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+            let herd: toml::Table = text(&paths).parse().unwrap();
+            assert_eq!(herd["gh_account"].as_str(), Some("acme"), "{bad}");
+            assert_eq!(
+                crate::init::recorded_account(&paths, "h").as_deref(),
+                Some("acme"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
