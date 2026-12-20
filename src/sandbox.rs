@@ -2202,14 +2202,15 @@ pub fn check_running(
     let name = lead.name.as_str();
     let sockets_unblocked = lead.sockets_unblocked.as_deref();
     let live = crate::process::live(procs, lead.process).and_then(|p| procs.cmdline(p.pid));
-    let claude_args = live.as_deref().unwrap_or(&lead.claude_args);
+    // The live line judges only the launch flags: it starts with the program, not args.
+    let launched = live.as_deref().unwrap_or(&lead.claude_args);
     let (_, mode) = herd::lead_sandbox(paths, herd)?;
     refuse_on_windows(paths, name, herd)?;
     let file = settings_file(paths, name);
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let args = match Lead::kept(paths, name)? {
         Some(kept) => without_launch_flags(&kept.args),
-        None => without_launch_flags(claude_args),
+        None => without_launch_flags(&lead.claude_args),
     };
     let disallowed = disallowed_args(herd, &args, None);
     if let Some(refusal) = disallowed_refusal(paths, name, herd, &disallowed, ArgsFrom::Kept)? {
@@ -2219,7 +2220,7 @@ pub fn check_running(
         .iter()
         .map(|arg| disallowed_warning(name, &arg.line))
         .collect();
-    if !claude_args.iter().any(|a| a == "--strict-mcp-config") {
+    if !launched.iter().any(|a| a == "--strict-mcp-config") {
         warnings.push(format!(
             "{name} was started with every MCP server you configure, not only its herd's \
              [lead] mcp_servers; {resume}"
@@ -2228,12 +2229,12 @@ pub fn check_running(
     // Only install = true, which Windows refuses, changes a herd's switches there; settings an
     // older loopherd wrote go unreported.
     if paths.native_windows {
-        if !launched_with_settings(paths, name, claude_args) {
+        if !launched_with_settings(paths, name, launched) {
             warnings.push(format!("{}; {resume}", without_settings_warning(name)));
         }
         return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
-    if !launched_with_settings(paths, name, claude_args) {
+    if !launched_with_settings(paths, name, launched) {
         let why = "it was started without its sandbox";
         if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
             return Err(credentials_refusal(

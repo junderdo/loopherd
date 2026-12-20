@@ -2596,6 +2596,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_with_no_kept_record_whose_live_claude_has_its_launch_flags_is_restarted() {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        fs::remove_file(w.paths().config_dir().join("sandbox/lh-1.lead.json")).unwrap();
+        let args = w.sandboxed_args();
+        let live: Vec<&str> = [crate::process::NODE, crate::process::NPM_CLI]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        w.procs.set_cmdline(30, &live);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        let out = result.unwrap();
+        assert!(!out.contains("warning"), "{out}");
+    }
+
+    #[test]
     fn a_lead_on_prefer_running_without_its_sandbox_is_restarted_with_a_warning() {
         let w = World::new();
         w.handed_off();
