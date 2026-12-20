@@ -4433,6 +4433,28 @@ mod tests {
     }
 
     #[test]
+    fn a_report_still_counts_after_a_revive_between_its_handoff_and_the_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        ledger.0.get_mut("a").unwrap().created = "2026-10-31T09:00:00Z".into();
+        herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+        let m = reports.path();
+        post(m, "a", "2026-10-31T09:00:01Z", started());
+        post(m, "a", "2026-10-31T10:00:00Z", done());
+        post(m, "a", "2026-10-31T10:01:00Z", handoff());
+        let revived = crate::report::Body::Start { resumed: true };
+        post(m, "a", "2026-10-31T10:02:00Z", revived);
+        let note = crate::report::Body::Note {
+            text: "revived".into(),
+        };
+        post(m, "a", "2026-10-31T10:02:01Z", note);
+        post(m, "a", "2026-10-31T10:03:00Z", started());
+
+        refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false).unwrap();
+    }
+
+    #[test]
     fn a_respawn_after_release_resets_it_though_its_last_run_handed_off() {
         let root = tempfile::tempdir().unwrap();
         let reports = tempfile::tempdir().unwrap();

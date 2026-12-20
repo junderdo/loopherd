@@ -292,8 +292,9 @@ pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) ->
 
 /// Whether a non-resumed start after `before`, entries in mailbox order,
 /// restarted the run spawned at `spawned` (its ledger `created`) from a
-/// handoff: its latest report other than a note is a handoff from that run.
-/// A respawn after release can follow an earlier run's handoff too.
+/// handoff: its latest report other than a note, looking past revives, is a
+/// handoff from that run. A respawn after release can follow an earlier run's
+/// handoff too.
 pub fn handoff_restart(before: &[Entry], spawned: &str) -> bool {
     let Ok(spawned) = humantime::parse_rfc3339_weak(spawned) else {
         return false;
@@ -302,6 +303,7 @@ pub fn handoff_restart(before: &[Entry], spawned: &str) -> bool {
         .iter()
         .rev()
         .find_map(|e| match (&e.body, e.report()) {
+            (Body::Start { resumed: true }, _) => None,
             (Body::Start { .. }, _) => Some(None),
             (_, Some((Kind::Note, _))) => None,
             (_, Some((kind, _))) => Some(Some((kind, e))),
