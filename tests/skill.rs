@@ -1485,8 +1485,12 @@ fn the_skill_gives_d178s_context_window_order() {
     let flat = printed.split_whitespace().collect::<Vec<_>>().join(" ");
     for wording in [
         "never over 80% of the context window: that file's `context_windows.<model>` for the \
-         session's model, else its `context_window`, else the model's from loopherd's table of \
-         known models; a model not in the table gets 200000 and a `note` once per session",
+         session's model, else its `context_window`, else the one loopherd knows for the \
+         model:",
+        "A model loopherd doesn't know gets 200000 and a `note` once per session. That 200000, and \
+         the 160000 cap it puts on the limit, is a default and not the model's real window: \
+         override it with `loopherd config set context_windows.<model> <tokens>`",
+        "a `65%` limit there went from 130000 to 650000, and `250000` only lost its 160000 cap",
         "`loopherd setup --context` sets `context_window`, `default_context_limit` and \
          `shepherd.context_limit` in `config.toml`, and `loopherd config get|set|unset <key>` \
          reads or writes one key:",
