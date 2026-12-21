@@ -405,6 +405,15 @@ fn on_native_windows_a_credentials_herd_is_refused_before_any_call() {
     assert!(!setup.key().exists());
 }
 
+#[cfg(windows)]
+const HOOK_REFUSAL: &str = "herd h's lead keeps merge_guard = \"hook\" on native Windows, where \
+     Claude Code has no sandbox to hide GitHub credentials from it; run the herd in WSL2 to guard \
+     it by credentials";
+#[cfg(not(windows))]
+const HOOK_REFUSAL: &str = "herd h's lead has merge_guard = \"hook\"; run loopherd herd set h \
+     worker.sandbox '\"require\"', then loopherd herd set h lead.merge_guard '\"credentials\"' \
+     first";
+
 #[test]
 fn a_herd_whose_lead_merges_or_is_guarded_by_hook_is_refused_before_any_call() {
     for (lead, refusal) in [
@@ -412,11 +421,7 @@ fn a_herd_whose_lead_merges_or_is_guarded_by_hook_is_refused_before_any_call() {
             "merge = true",
             "herd h's lead has merge on, so merge_guard doesn't apply",
         ),
-        (
-            "",
-            "herd h's lead has merge_guard = \"hook\"; run loopherd herd set h worker.sandbox \
-             '\"require\"', then loopherd herd set h lead.merge_guard '\"credentials\"' first",
-        ),
+        ("", HOOK_REFUSAL),
     ] {
         let setup = Setup::new(lead, "[]", "[]");
 
