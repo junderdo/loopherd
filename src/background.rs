@@ -51,7 +51,9 @@ impl<'a> Listing<'a> {
 
 fn claude_agents() -> Command {
     let mut command = Command::new(claude(crate::on_path("claude"), std::env::var_os("HOME")));
-    command.args(["agents", "--json"]);
+    command
+        .args(["agents", "--json"])
+        .current_dir(crate::dirs::lasting(crate::dirs::env));
     command
 }
 

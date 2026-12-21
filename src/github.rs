@@ -385,7 +385,8 @@ pub fn token_for(login: &str) -> Option<String> {
 impl GhCli {
     fn token_for(&self, login: &str) -> Option<String> {
         let args = ["auth", "token", "--user", login];
-        let output = self.run(Path::new("."), &args, HEAD_TIMEOUT).ok()??;
+        let dir = crate::dirs::lasting(crate::dirs::env);
+        let output = self.run(&dir, &args, HEAD_TIMEOUT).ok()??;
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
         (output.status.success() && !token.is_empty()).then_some(token)
     }
