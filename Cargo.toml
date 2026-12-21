@@ -38,6 +38,7 @@ junction = { version = "2.1.0", default-features = false }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemInformation",
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
@@ -55,6 +56,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
 
