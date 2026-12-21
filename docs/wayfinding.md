@@ -414,6 +414,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D405](decisions/D405.md) | From LH-1265, amends D98: a broker moves to its herd's main checkout as it starts, whoever started it, so deleting its caller's directory can't break it; commands it runs with no repo of their own run in the human's home, else the filesystem root. |
 | [D406](decisions/D406.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
 | [D407](decisions/D407.md) | Amends D178. A model's window matches by family and generation: Opus, Sonnet, Haiku, Fable and Mythos from version 5 on get 1M, 4.x stays listed, and any other name stays unknown at 200K. A percentage limit that grew because of it is noted once per member session and warned about by doctor (LH-1585). |
+| [D409](decisions/D409.md) | From LH-1546 (settles LH-1328), amends D332. The phone page talks to the shepherd through a mailbox in the herd's log that its watch claims once and prints, never by typing in its pane. Only an owner's phone may send; trust, guards, credentials and discarding work wait for the terminal. The shepherd answers with `loopherd shepherd reply`, one thread per shepherd, and `[notify]` gains `shepherd_reply`, off by default. Built by LH-1596, then LH-1597. |
 
 ## Emerging model
 
