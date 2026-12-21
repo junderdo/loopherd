@@ -68,8 +68,8 @@ When the conversation ends (cards approved, PR open and reported), tell the
 human you're done and that this pane stays open until the merge, then run
 `loopherd focus-shepherd` to send them back. It focuses the shepherd only
 while the human is still in this pane, and says what it did: on `focused no
-shepherd`, tell them to switch back themselves; on `left focus alone`, they
-have moved on, so leave them be.
+shepherd`, or if the command fails, tell them to switch back themselves; on
+`left focus alone`, they have moved on, so leave them be.
 
 Close-out, once the PR merges. In a led herd the lead usually closes the
 card out and reaps this pane first, so the steps below are best-effort.
@@ -106,8 +106,8 @@ MERGED:
 3. If the close-out followed the human's word in this pane (they said it
    merged, or asked you to merge), tell them it's closed out, then run
    `loopherd focus-shepherd` to send them back, as at the end of the
-   conversation: on `focused no shepherd`, tell them to switch back
-   themselves. A close-out the background loop
+   conversation: on `focused no shepherd`, or if the command fails, tell
+   them to switch back themselves. A close-out the background loop
    triggered on its own runs no focus: the human may be in another pane, and
    focusing would pull them out of it.
 Close out once. If you closed out on the human's word, stop the background
