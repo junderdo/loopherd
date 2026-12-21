@@ -3093,6 +3093,29 @@ pub fn members_host_check(
     })
 }
 
+/// On a machine whose `config.toml` serves an authority on `listen`: warns
+/// while its `serve`, per `running`, is down; `None` when it serves none.
+pub fn serve_check(listen: &[std::net::SocketAddr], running: Result<bool>) -> Option<Check> {
+    const SERVE: &str = "loopherd authority serve";
+    let addresses: Vec<String> = listen.iter().map(ToString::to_string).collect();
+    if addresses.is_empty() {
+        return None;
+    }
+    let addresses = addresses.join(", ");
+    Some(match running {
+        Ok(true) => ok("authority serve", format!("{SERVE} is running")),
+        Ok(false) => warning(
+            "authority serve",
+            format!(
+                "[authority] listen is {addresses}, but no {SERVE} runs, so no other machine \
+                 reaches this one's herds or feeds from their queues"
+            ),
+            SERVE.into(),
+        ),
+        Err(e) => warning("authority serve", format!("{e:#}"), SERVE.into()),
+    })
+}
+
 /// On a joined machine: a warning for each unretired lead of its own whose
 /// herd no shepherd's watch here reads, per `watched`, since only this
 /// machine's shepherd acts on that lead's handoffs.

@@ -390,7 +390,9 @@ request's `actor.device`, so a device reserves only for itself.
   host reserves through its loopback device, and a host on a remote
   authority through its pairing. A refused name is `skipped <name>:
   reserved by <host>`, and its slot goes to the next task; a reserve that
-  fails stops the feed with code 1. A dry run reserves nothing. A feed the
+  fails stops the feed with code 1. While the herd's host's own `serve` is
+  down, its feed checks and logs the reservation in the authority's log
+  itself, as `<label>-<random>-<n>` (D410). A dry run reserves nothing. A feed the
   runner runs from a `feed` request checks the live reservations itself,
   its own label's included, since another feed on that machine may be
   starting the name, and logs none, as no reserve can run before that feed

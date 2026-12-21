@@ -642,6 +642,21 @@ picks up from where this machine last read, so a `watch` started again
 wakes on what happened meanwhile. The herd's members on the host keep their
 state; they pause only if the host itself sleeps.
 
+The host's own `feed`, yours or its lead's, keeps starting workers while
+its `serve` is stopped ([D410](decisions/D410.md)). It checks each name in
+the log `serve` keeps in the state dir, skips one another machine holds
+there, and prints one line:
+
+```text
+warning: the authority is down, so names were checked in this machine's own log; start `loopherd authority serve`
+```
+
+It logs each name it takes, so a `serve` started meanwhile grants that name
+to no other machine. A `serve` that runs but doesn't answer still stops the
+feed, and so does an authority a joined machine or an `[authority] url`
+host can't reach. `doctor` on the host warns while `[authority] listen` is
+set and `serve` isn't running.
+
 - Turn off sleep on the host while you use it from elsewhere, or at least
   sleep on idle.
 - On WSL2, `wsl --shutdown`, a Windows restart or update, or closing the
