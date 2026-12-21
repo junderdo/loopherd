@@ -15,7 +15,7 @@ use crate::process::{Procs, is_ancestor, live};
 use crate::report::{Body, Mailboxes, member_in};
 use crate::revive::{recorded_workspace, shown_workspace};
 use crate::sandbox::Guard;
-use crate::shepherd_pane::{Live, live_shepherd};
+use crate::shepherd_pane::{human_on, shepherd_here};
 use crate::tool_hook::Pane as OwnPane;
 use crate::usage;
 use crate::worktree::{Gone, Removal, remove_if_gone, remove_if_merged, same_dir};
@@ -398,30 +398,20 @@ fn return_focus(
     let Some(attended) = record.attended.as_ref() else {
         return vec![];
     };
-    match herdr.focused_pane() {
-        Ok(focused) if focused.as_deref() == Some(pane_id) => {}
-        Ok(_) => return vec![],
+    match human_on(herdr, pane_id) {
+        Ok(true) => {}
+        Ok(false) => return vec![],
         Err(e) => return vec![format!("warning: read the focused pane: {e:#}")],
     }
     let mut why = vec![];
     let mut elsewhere = None;
-    let live = match live_shepherd(herdr, procs, shepherd) {
-        Ok(Live::Here(pane)) => Some(pane),
-        Ok(Live::Elsewhere(place)) => {
-            let outside = format!(
-                "the shepherd runs outside this herdr, in pane {}",
-                place.pane
-            );
-            elsewhere = Some(format!("warning: {outside}"));
-            why.push(outside);
-            None
-        }
-        Ok(Live::Gone) => {
-            why.push("no live shepherd".to_string());
-            None
-        }
-        Err(e) => {
-            why.push(format!("find the shepherd: {e:#}"));
+    let live = match shepherd_here(herdr, procs, shepherd) {
+        Ok(pane) => Some(pane),
+        Err(none) => {
+            if none.elsewhere {
+                elsewhere = Some(format!("warning: {}", none.why));
+            }
+            why.push(none.why);
             None
         }
     };

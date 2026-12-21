@@ -229,7 +229,14 @@ pane (`--no-focus` skips that), records the caller's pane and fills a
 `{shepherd_pane}` placeholder with it (`herdr agent focus` takes only an
 agent's pane, so run `add` from one). If the human is still in the member's
 pane, `retire --close` focuses the live shepherd's pane, as the view's `s`
-finds it, else that recorded pane, else warns and leaves focus to herdr. It
+finds it, else that recorded pane, else warns and leaves focus to herdr.
+The member hands the human back itself with `loopherd focus-shepherd`,
+which focuses the live shepherd only while the human is still in its pane,
+and otherwise leaves focus where they went ([D402](decisions/D402.md)). A
+grill prompt that `init` wrote before that runs `herdr agent focus
+{shepherd_pane}` instead: `loopherd herd upgrade` offers
+`grill-focus-shepherd` to reword it. A grill prompt edited by hand is shown
+the new step to paste in place of that line. An attended member
 holds no `max` slot, is never asked to hand off, and is left out of
 `stats`. A watch wakes on its `gone` and its `done` (a grill's PR, D250)
 alone, and a lead's watch also on its `merged`.

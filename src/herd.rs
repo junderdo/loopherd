@@ -6706,10 +6706,11 @@ args = ["--model", "opus"]
         let claim = prompt.find("move LH-345 \"In Progress\"").unwrap();
         assert!(label_check < claim, "{prompt}");
         assert_eq!(
-            prompt.matches("herdr agent focus w1:p9").count(),
+            prompt.matches("`loopherd focus-shepherd`").count(),
             2,
             "{prompt}"
         );
+        assert!(!prompt.contains("herdr agent focus"), "{prompt}");
         assert!(prompt.contains("runs no focus"), "{prompt}");
         assert!(!prompt.contains("git worktree remove"), "{prompt}");
         assert!(prompt.contains("then echo ERROR; break; fi"), "{prompt}");
