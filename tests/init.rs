@@ -2770,6 +2770,7 @@ fn on_a_terminal_init_shows_each_inferred_value_takes_edits_and_re_asks_bad_ones
             "missing {expected:?} in\n{shown}"
         );
     }
+    assert!(!shown.contains("The remote owner is"), "{shown}");
     let herd = fs::read_to_string(fixture.herds().join("gadgets.toml")).unwrap();
     let table: toml::Table = toml::from_str(&herd).unwrap();
     assert_eq!(table["queue"]["max"].as_integer(), Some(4));
@@ -2997,7 +2998,10 @@ fn on_a_terminal_the_one_logged_in_account_is_the_default_when_none_matches_the_
     assert_ok(&out);
     let shown = text(&out.stdout);
     assert!(
-        shown.contains("gh account (logged in: snuedev) (snuedev): "),
+        shown.contains(
+            "The remote owner is acme, but gh is logged in only as snuedev, the default here.\r\n\
+             gh account (logged in: snuedev) (snuedev): "
+        ),
         "{shown}"
     );
     let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
