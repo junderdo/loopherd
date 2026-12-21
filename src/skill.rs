@@ -2116,7 +2116,7 @@ mod lock_tests {
             "guards: `merge_guard`, sandbox and permission settings, `[lead]` switches",
             "credentials and secrets",
             "discarding work: `--force`, `--drop-branch`, deleting unmerged commits",
-            "whatever a permission check refuses: never work around one",
+            "what a permission check refuses: never work around one",
             "Sent over an hour ago: answer a question, but check with the human before acting on \
              an instruction.",
         ] {

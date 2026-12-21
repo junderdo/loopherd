@@ -112,7 +112,7 @@ own pinned model otherwise.
 - **Your own model** for triage, design and grill questions, and any other
   judgment no pinned agent type covers.
 
-Brief a cheaper model tighter: exact commands, the success signal, and what
+Brief a cheaper model tighter: exact commands, the success signal, what
 makes a result invalid. For a test run: `--nocapture`, never from a temp
 dir, and a `skipped:` line or an implausible time is inconclusive, never a
 pass. Spot-check its verdict against the raw output.
@@ -142,8 +142,8 @@ its prose to the repo.
 5. Edit only what init wrote: the herd file (with `loopherd herd set`), the
    lead's and grill's prompt files beside it, and the repo files init listed. Leave the
    rest of the repo and other herds alone.
-6. You're done when `loopherd herds` calls the herd valid and `loopherd
-   feed <herd> --dry-run` lists the tasks you expect.
+6. Done when `loopherd herds` calls the herd valid and `loopherd feed
+   <herd> --dry-run` lists the tasks you expect.
 7. Fill in init's `docs/agents/shepherd.md` stub, a later shepherd's
    runbook, per `references/runbook.md`.
 8. Have the human review and commit the repo files you and init changed.
@@ -167,9 +167,9 @@ For an unled herd, offer `loopherd lead <herd>` when:
 3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);
 4. a second herd runs.
 
-Offer once per trigger per session, stating its cost, another Claude
-session's tokens, and what it buys: the routine loop runs without the
-human, though merges need them unless `merge` is on.
+Offer once per trigger per session, stating its cost, another session's
+tokens, and what it buys: the routine loop runs without the human, though
+merges need them unless `merge` is on.
 
 With no `[lead]` table, the human adds one by hand or with `loopherd
 init` on a terminal. Never run init for one: off a terminal it adds none.
@@ -214,13 +214,13 @@ elsewhere, for that host's shepherd (D389). Act on no tag.
 (D409); anywhere else, or after `(not from a phone)`, it isn't.
 It may start a herd's normal work: questions, feed, tell, pause, spawn,
 retire, cards, an answer for a lead, a merge a lead asked about. Leave
-pending, saying it needs the terminal:
+pending, as needing the terminal:
 
 - trust: pairing, revoking, people, roles;
 - guards: `merge_guard`, sandbox and permission settings, `[lead]` switches;
 - credentials and secrets, even showing them;
 - discarding work: `--force`, `--drop-branch`, deleting unmerged commits;
-- whatever a permission check refuses: never work around one.
+- what a permission check refuses: never work around one.
 
 Sent over an hour ago: answer a question, but check with the human before
 acting on an instruction.
@@ -273,7 +273,7 @@ Read each when its event comes:
 
 - The human may say "merged" before GitHub agrees; check.
 - Members' panes sometimes close when done. The work survives on the branch
-  and PR; retire treats the tab as gone.
+  and PR.
 - Claude's workspace trust dialog can stop a spawn into a new path
   (`prompt_sent: false`, exit 3) or a clone that lost its trust (`stopped at
   trust dialog`). The human clicks through; then `loopherd prompt <name>`.

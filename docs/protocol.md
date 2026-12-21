@@ -423,7 +423,7 @@ request's `actor.device`, so a device reserves only for itself.
 ### Messages to the shepherd
 
 An owner's phone sends the shepherd a message through a herd's log, and one
-watch of that shepherd's claims it, then prints it (D409, D412). The runner
+watch of that shepherd's claims it, then prints it (D409, D413). The runner
 answers all three verbs, one request at a time, and none of their answers
 wakes a `watch`.
 

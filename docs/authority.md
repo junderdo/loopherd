@@ -394,14 +394,16 @@ naming its host:
 loopherd retire: refused: lh-1 runs on 192.168.1.20; run it there
 ```
 
-Commands that change herd files, and `restart`, run only on the host, and
-refuse here, naming the host:
+`restart <name>` runs here too, for this machine's own members, and
+`restart --self` in this machine's own lead
+([D412](decisions/D412.md)). Any other `restart`, and the commands that
+change herd files, run only on the host, and refuse here, naming the host:
 
 ```text
 loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
+The others are `view`, `init` and `herd set`, `unset`, `upgrade` and
 `remove`.
 
 `read` prints the screen of a member this machine hosts, offline too. A
@@ -466,8 +468,10 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   running here over the herd: it asks `<lead> no start after handoff` of
   this machine's leads, and ends other machines' leads' handoffs `(on
   <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
-  a herd with a lead here. `loopherd restart <lead>` runs here for a lead
-  this machine hosts; every other `restart` stays the herd's host's.
+  a herd with a lead here.
+- **Its handoff.** The lead runs `loopherd restart --self` after its handoff,
+  as the host's lead does, and this machine's shepherd can run `loopherd
+  restart <lead>`. Both queue their writes for `loopherd host`.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),

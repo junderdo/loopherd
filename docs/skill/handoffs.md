@@ -85,8 +85,9 @@ lines, a `start` from it should follow within three minutes, else your watch say
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
-forcing it is the human's, only as `loopherd docs revive` says. A lead on a joined machine is restarted there, by that machine's
-shepherd (`loopherd restart <lead>` runs there for its own leads, D389).
+forcing it is the human's, only as `loopherd docs revive` says. A lead on a joined machine runs `restart --self` there too; when it needs
+restarting by hand, that machine's shepherd does it (`loopherd restart
+<name>` runs there for its own members, D412).
 
 A lead getting ready for a revive keeps its watch armed, so its handoff
 gets no `finished` and no `start`, and its stops read `paused` while the
