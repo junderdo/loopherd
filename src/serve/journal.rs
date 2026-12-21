@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ const MAX_HERD_NAME: usize = 200;
 const MAX_STEM: usize = 240;
 const ESCAPED: &str = "journal";
 const LITERAL: &str = "jsonl";
+const LOCK_FILE: &str = ".lock";
+const LOCK_POLL: Duration = Duration::from_millis(20);
 const WINDOWS_DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
 
 /// The herds that have a journal file, each by the path its writes go to.
@@ -57,10 +60,30 @@ enum Line {
 
 impl JournaledLog {
     /// Takes the directory's lock for this process, so a second authority on it is refused.
+    #[cfg(test)]
     pub fn open(dir: &Path, fold: Fold) -> Result<Self> {
+        Self::open_within(dir, fold, Duration::ZERO)
+    }
+
+    /// As [`JournaledLog::open_if_free`], refusing while another holds the log.
+    pub fn open_within(dir: &Path, fold: Fold, wait: Duration) -> Result<Self> {
+        Self::open_if_free(dir, fold, wait)?
+            .with_context(|| format!("another authority is serving {}", dir.display()))
+    }
+
+    /// Takes the directory's lock for this process, waiting up to `wait` for
+    /// it; `None` while an authority serves it.
+    pub fn open_if_free(dir: &Path, fold: Fold, wait: Duration) -> Result<Option<Self>> {
         platform::create_private_dir_all(dir)
             .with_context(|| format!("create {}", dir.display()))?;
-        let lock = lock_dir(dir)?;
+        let deadline = Instant::now() + wait;
+        let lock = loop {
+            match lock_dir(dir)? {
+                Some(lock) => break lock,
+                None if Instant::now() >= deadline => return Ok(None),
+                None => std::thread::sleep(LOCK_POLL),
+            }
+        };
         let log = JournaledLog {
             dir: dir.to_path_buf(),
             memory: InProcessLog::new(fold),
@@ -93,7 +116,7 @@ impl JournaledLog {
             journals.hold(herd, path, None);
         }
         *log.journals.lock().unwrap() = journals;
-        Ok(log)
+        Ok(Some(log))
     }
 
     #[cfg(test)]
@@ -357,25 +380,51 @@ impl Drop for DirLock {
     }
 }
 
-fn lock_dir(dir: &Path) -> Result<DirLock> {
-    let key = dir_key(dir).with_context(|| format!("read {}", dir.display()))?;
-    if !SERVING.lock().unwrap().insert(key.clone()) {
-        bail!("another authority is serving {}", dir.display());
+/// Whether an authority, in this process or another, serves the log in `dir`.
+pub fn is_served(dir: &Path) -> Result<bool> {
+    let read = || format!("read {}", dir.display());
+    let Some(key) = found(dir_key(dir)).with_context(read)? else {
+        return Ok(false);
+    };
+    // Held past the probe: closing the lock file here would release a lock this process took meanwhile.
+    let serving = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if serving.contains(&key) {
+        return Ok(true);
     }
-    let mut lock = DirLock { key, file: None };
-    lock.file = Some(acquire(dir)?);
-    Ok(lock)
+    let opened = OpenOptions::new().write(true).open(dir.join(LOCK_FILE));
+    let Some(file) = found(opened).with_context(read)? else {
+        return Ok(false);
+    };
+    is_locked(&file).with_context(|| format!("check the lock in {}", dir.display()))
 }
 
-fn acquire(dir: &Path) -> Result<File> {
+fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `None` while another authority holds it.
+fn lock_dir(dir: &Path) -> Result<Option<DirLock>> {
+    let key = dir_key(dir).with_context(|| format!("read {}", dir.display()))?;
+    if !SERVING.lock().unwrap().insert(key.clone()) {
+        return Ok(None);
+    }
+    let mut lock = DirLock { key, file: None };
+    lock.file = acquire(dir)?;
+    Ok(lock.file.is_some().then_some(lock))
+}
+
+fn acquire(dir: &Path) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.write(true);
-    let file = platform::open_with_mode(&mut options, &dir.join(".lock"), 0o600, Create::IfMissing)
-        .with_context(|| format!("open the lock in {}", dir.display()))?;
-    if try_lock_file(&file).with_context(|| format!("lock {}", dir.display()))? {
-        return Ok(file);
-    }
-    bail!("another authority is serving {}", dir.display())
+    let file =
+        platform::open_with_mode(&mut options, &dir.join(LOCK_FILE), 0o600, Create::IfMissing)
+            .with_context(|| format!("open the lock in {}", dir.display()))?;
+    let locked = try_lock_file(&file).with_context(|| format!("lock {}", dir.display()))?;
+    Ok(locked.then_some(file))
 }
 
 /// `flock` would tie the lock to a file description that a child forked while the lock is held keeps after drop, so `fcntl` is used.
@@ -383,10 +432,7 @@ fn acquire(dir: &Path) -> Result<File> {
 fn try_lock_file(file: &File) -> std::io::Result<bool> {
     use std::os::unix::io::AsRawFd;
 
-    // SAFETY: an all-zero `flock` is valid, and the fields set here are the ones `F_SETLK` reads.
-    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
-    whole.l_type = libc::F_WRLCK as _;
-    whole.l_whence = libc::SEEK_SET as _;
+    let whole = whole_file();
     // SAFETY: `file` is open for the call, and `whole` outlives it.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &whole) } == 0 {
         return Ok(true);
@@ -396,6 +442,35 @@ fn try_lock_file(file: &File) -> std::io::Result<bool> {
         Some(libc::EAGAIN | libc::EACCES) => Ok(false),
         _ => Err(e),
     }
+}
+
+#[cfg(unix)]
+fn whole_file() -> libc::flock {
+    // SAFETY: an all-zero `flock` is valid, and the fields set here are the ones `fcntl` reads.
+    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+    whole.l_type = libc::F_WRLCK as _;
+    whole.l_whence = libc::SEEK_SET as _;
+    whole
+}
+
+/// Whether another process holds `file`'s lock, asked without taking it.
+#[cfg(unix)]
+fn is_locked(file: &File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut asked = whole_file();
+    // SAFETY: `file` is open for the call, and `asked` outlives it.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut asked) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let unlocked = libc::F_UNLCK as _;
+    Ok(asked.l_type != unlocked)
+}
+
+/// Windows can only ask by taking the lock, which closing `file` lets go.
+#[cfg(windows)]
+fn is_locked(file: &File) -> std::io::Result<bool> {
+    try_lock_file(file).map(|taken| !taken)
 }
 
 #[cfg(windows)]

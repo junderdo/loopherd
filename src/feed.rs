@@ -74,9 +74,19 @@ pub struct FeedRequest<'a> {
 
 /// Reserves a member name for this machine through its herd's authority (D369 item 1).
 pub trait Reserve {
-    /// Reserves `member`, fed for the task `card`.
-    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved>;
+    /// Reserves `member`, fed for the task `card`, and says who checked the name.
+    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)>;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CheckedBy {
+    Authority,
+    /// This machine, in the log of the authority it serves, which is down (D408).
+    OwnLog,
+}
+
+const AUTHORITY_DOWN: &str = "warning: the authority is down, so names were checked in this \
+                              machine's own log; start `loopherd authority serve`";
 
 #[derive(Debug, PartialEq)]
 pub enum Reserved {
@@ -200,6 +210,7 @@ pub fn feed(
     let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
+    let mut said_down = false;
     for task in output.lines().map(str::trim) {
         if task.is_empty() || task.starts_with('#') {
             continue;
@@ -310,9 +321,14 @@ pub fn feed(
             continue;
         }
         if let Some(reserve) = req.reserve {
-            match reserve.reserve(&req.herd, &name, task) {
-                Ok(Reserved::Granted) => {}
-                Ok(Reserved::HeldBy(host)) => {
+            let answer = reserve.reserve(&req.herd, &name, task);
+            if matches!(answer, Ok((_, CheckedBy::OwnLog))) && !said_down {
+                lines.push(AUTHORITY_DOWN.into());
+                said_down = true;
+            }
+            match answer {
+                Ok((Reserved::Granted, _)) => {}
+                Ok((Reserved::HeldBy(host), _)) => {
                     lines.push(format!("skipped {name}: reserved by {host}"));
                     skipped += 1;
                     free += 1;
@@ -4534,6 +4550,7 @@ mod tests {
     struct Reservations {
         held: Vec<(&'static str, &'static str)>,
         down: bool,
+        checked_by: CheckedBy,
         asked: std::cell::RefCell<Vec<String>>,
     }
 
@@ -4542,6 +4559,7 @@ mod tests {
             Reservations {
                 held: held.to_vec(),
                 down: false,
+                checked_by: CheckedBy::Authority,
                 asked: Default::default(),
             }
         }
@@ -4560,16 +4578,17 @@ mod tests {
     }
 
     impl Reserve for Reservations {
-        fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
+        fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
             assert_eq!(herd, "prs");
             self.asked.borrow_mut().push(format!("{member} {card}"));
             if self.down {
                 bail!("the authority is down");
             }
-            Ok(match self.held.iter().find(|(name, _)| *name == member) {
+            let reserved = match self.held.iter().find(|(name, _)| *name == member) {
                 Some((_, host)) => Reserved::HeldBy(host.to_string()),
                 None => Reserved::Granted,
-            })
+            };
+            Ok((reserved, self.checked_by))
         }
     }
 
@@ -4627,6 +4646,32 @@ mod tests {
         );
         assert_eq!(fed.code, 1);
         assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn names_checked_in_this_machines_own_log_are_fed_and_said_so_once() {
+        let setup = Setup::new("printf '1\\n2\\n3\\n'", 2);
+        let herdr = herdr();
+        let mut ledger = ledger(&[]);
+        let own_log = Reservations {
+            checked_by: CheckedBy::OwnLog,
+            ..Reservations::holding(&[("zpr-1", "laptop")])
+        };
+
+        let fed = setup.feed_reserving(&herdr, &mut ledger, false, &own_log);
+
+        assert_eq!(
+            fed.lines,
+            [
+                "warning: the authority is down, so names were checked in this machine's own \
+                 log; start `loopherd authority serve`",
+                "skipped zpr-1: reserved by laptop",
+                "added zpr-2",
+                "added zpr-3",
+                "prs: 0 retired, 2 added, 1 skipped, 0 errors",
+            ]
+        );
+        assert_eq!(fed.code, 0);
     }
 
     #[test]

@@ -412,6 +412,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D404](decisions/D404.md) | From LH-1238, amends D304: `land` judges only each workflow's newest run on the head, so a passing rerun clears an older failure and a cancelled one never does; a cancelled newest run with an empty rollup and nothing unfinished wakes the lead instead of waiting six hours. |
 | [D405](decisions/D405.md) | From LH-1265, amends D98: a broker moves to its herd's main checkout as it starts, whoever started it, so deleting its caller's directory can't break it; commands it runs with no repo of their own run in the human's home, else the filesystem root. |
 | [D406](decisions/D406.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
+| [D408](decisions/D408.md) | From LH-1592, amends D379 item 5: while its own `serve` is down (nobody holds the log's lock), the authority's host reserves names in its own log and feeds, saying so in one line; a `serve` that runs but fails still stops the feed, as does any failure on a joined machine or an `[authority] url` host; doctor warns when `[authority] listen` is set and no `serve` runs. |
 
 ## Emerging model
 
