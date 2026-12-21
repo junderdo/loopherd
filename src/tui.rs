@@ -1526,6 +1526,28 @@ fn input_key(event: Event) -> Option<KeyEvent> {
     }
 }
 
+/// The next key within `timeout`. Mouse events that stand for no key don't end
+/// the wait: a pointer crossing the view sends hundreds a second, and each
+/// return to the loop redraws. Any other event does, so a resize redraws at once.
+fn next_key(
+    next_event: &mut impl FnMut(Duration) -> Result<Option<Event>>,
+    timeout: Duration,
+) -> Result<Option<KeyEvent>> {
+    let deadline = Instant::now() + timeout;
+    let mut left = timeout;
+    loop {
+        let Some(event) = next_event(left)? else {
+            return Ok(None);
+        };
+        let is_mouse = matches!(event, Event::Mouse(_));
+        let key = input_key(event);
+        left = deadline.saturating_duration_since(Instant::now());
+        if key.is_some() || !is_mouse || left.is_zero() {
+            return Ok(key);
+        }
+    }
+}
+
 /// Never touches herdr or the ledger itself, so keys and signals are handled
 /// within a [`TICK`] however long a read takes. Saves a theme itself, so the
 /// save can't wait behind a hung read and be lost on quit.
@@ -1575,7 +1597,7 @@ where
             send(request)?;
         }
         terminal.draw(|f| app.draw(f, now))?;
-        let Some(key) = next_event(TICK)?.and_then(input_key) else {
+        let Some(key) = next_key(&mut next_event, TICK)? else {
             continue;
         };
         let ctrl_c =
@@ -4224,18 +4246,76 @@ max = 3
         assert_eq!(code, None);
     }
 
-    #[test]
-    fn a_wheel_turn_leaves_the_loop_running_until_q() {
-        let events = vec![
-            None,
-            Some(mouse(MouseEventKind::ScrollDown)),
-            Some(mouse(MouseEventKind::ScrollUp)),
-            Some(Event::Key(key(KeyCode::Char('q')))),
-        ];
-        assert_eq!(
-            run_events_within(herdr(), events, 0, Duration::from_secs(5)),
-            Some(0)
+    /// Runs the real loop over a view already read, with no reader answering,
+    /// and returns the terminal as it was last drawn.
+    fn loop_over_a_read_view(
+        next_event: impl FnMut(Duration) -> Result<Option<Event>>,
+        stop: &AtomicI32,
+    ) -> (Terminal<TestBackend>, i32) {
+        let (requests, _unserved) = mpsc::channel();
+        let (_unanswered, responses) = mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        let code = run_loop(
+            &mut terminal,
+            app(&herdr(), &ledger(), Instant::now()),
+            &(requests, responses),
+            &watch(FakeSubscriber::default()),
+            next_event,
+            stop,
+            std::path::Path::new("/nonexistent/config.toml"),
         );
+        (terminal, code.unwrap())
+    }
+
+    fn loop_until_q(events: Vec<Event>) -> Terminal<TestBackend> {
+        let q = Event::Key(key(KeyCode::Char('q')));
+        let mut events = events.into_iter().chain([q]);
+        let (terminal, code) = loop_over_a_read_view(|_| Ok(events.next()), &AtomicI32::new(0));
+        assert_eq!(code, 0);
+        terminal
+    }
+
+    #[test]
+    fn wheel_turns_through_the_loop_move_the_selected_row() {
+        let row_after = |turns: &[MouseEventKind]| {
+            selected(&loop_until_q(turns.iter().copied().map(mouse).collect()))
+        };
+        let (down, up) = (MouseEventKind::ScrollDown, MouseEventKind::ScrollUp);
+        let first = row_after(&[]);
+        let second = row_after(&[down]);
+        let third = row_after(&[down, down]);
+
+        assert!(first.contains("w1:pb"), "{first}");
+        assert!(second.contains("w1:pa"), "{second}");
+        assert!(third.contains("w1:pc"), "{third}");
+        assert_eq!(row_after(&[down, down, up]), second);
+        assert_eq!(row_after(&[down, up]), first);
+    }
+
+    #[test]
+    fn mouse_events_that_are_not_keys_do_not_redraw() {
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+        ] {
+            let draws = loop_until_q(vec![mouse(kind); 500]).get_frame().count();
+            assert!(draws < 10, "{draws} draws for 500 of {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_steady_stream_of_moves_does_not_hold_up_the_tick() {
+        let stop = AtomicI32::new(0);
+        let started = Instant::now();
+        let moving_forever = |_| {
+            stop.store(libc::SIGTERM, Ordering::Relaxed);
+            assert!(started.elapsed() < Duration::from_secs(5), "never ticked");
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(Some(mouse(MouseEventKind::Moved)))
+        };
+        let (_, code) = loop_over_a_read_view(moving_forever, &stop);
+        assert_eq!(code, 128 + libc::SIGTERM);
     }
 
     #[test]
