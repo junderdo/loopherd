@@ -459,3 +459,16 @@ fn each_herd_and_its_timeline_collapse_remembered_in_the_browsers_storage() {
     let style = http(&served, "GET", "/phone.css", None, "").body;
     assert!(style.contains("summary h2"), "phone.css lacks summary h2");
 }
+
+#[test]
+fn a_scanned_code_is_offered_for_pairing_only_after_the_stored_token_is_checked() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "if (code && !(await alreadyPaired())) return pairing(code);",
+        "await api(\"GET\", \"/v1/phone/state\");",
+        "This phone is already paired as ",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}

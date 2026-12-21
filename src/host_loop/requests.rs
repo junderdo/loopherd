@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::broker::{self, LiveSession, SpawnWaiter};
+use crate::feed::{CheckedBy, Reserved};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
@@ -1605,14 +1606,15 @@ struct Arbiter<'a> {
 }
 
 impl crate::feed::Reserve for Arbiter<'_> {
-    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<crate::feed::Reserved> {
+    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<(Reserved, CheckedBy)> {
         let held = self
             .desk
             .holder(self.log, herd, member, None, SystemTime::now())?;
-        Ok(match held {
-            Some(host) => crate::feed::Reserved::HeldBy(host),
-            None => crate::feed::Reserved::Granted,
-        })
+        let reserved = match held {
+            Some(host) => Reserved::HeldBy(host),
+            None => Reserved::Granted,
+        };
+        Ok((reserved, CheckedBy::Authority))
     }
 }
 

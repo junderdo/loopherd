@@ -158,7 +158,7 @@ beside the devices:
 - **Roles.** An `owner` may do everything; an `operator` may send the
   requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
   `reserve`, as feeding is (D369 item 8), `herd_get`, which reads a value of
-  the definition the fold already serves them (D410), and the eight host verbs, which the runner limits to the sending device's
+  the definition the fold already serves them (D411), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
@@ -392,7 +392,9 @@ request's `actor.device`, so a device reserves only for itself.
   host reserves through its loopback device, and a host on a remote
   authority through its pairing. A refused name is `skipped <name>:
   reserved by <host>`, and its slot goes to the next task; a reserve that
-  fails stops the feed with code 1. A dry run reserves nothing. A feed the
+  fails stops the feed with code 1. While the herd's host's own `serve` is
+  down, its feed checks and logs the reservation in the authority's log
+  itself, as `<label>-<random>-<n>` (D410). A dry run reserves nothing. A feed the
   runner runs from a `feed` request checks the live reservations itself,
   its own label's included, since another feed on that machine may be
   starting the name, and logs none, as no reserve can run before that feed

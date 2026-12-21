@@ -2,14 +2,16 @@
 //! through the authority it serves or joined (D367).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use serde_json::json;
 
 use crate::away::{Away, Wait, wait_body};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
-use crate::feed::{Reserve, Reserved};
+use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog};
+use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, WriteIds};
 use crate::serve;
 
@@ -18,7 +20,8 @@ pub struct Addressed {
     pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
     /// What to do when the authority can't be reached.
     unreached: &'static str,
-    serves: bool,
+    /// The log of the authority this machine serves, if it serves one.
+    own_log: Option<PathBuf>,
     joined: bool,
 }
 
@@ -27,29 +30,39 @@ impl Addressed {
         label: String,
         pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
         unreached: &'static str,
-        serves: bool,
     ) -> Self {
         Addressed {
             label,
             pairing,
             unreached,
-            serves,
+            own_log: None,
             joined: false,
         }
     }
 
-    /// A machine serving its own authority, through the device `serve` pairs for its CLI.
-    pub fn serving(config: PathBuf, label: String) -> Self {
-        let pairing = Box::new(move || serve::local(&config));
+    /// A machine serving its own authority, whose log is in `own_log`, through
+    /// the device `serve` pairs for its CLI.
+    pub fn serving(config: PathBuf, own_log: PathBuf, label: String) -> Self {
+        let log = own_log.clone();
+        let pairing = Box::new(move || {
+            let paired = serve::local(&config)?;
+            if !serve::is_served(&log)? {
+                bail!("the authority is down; start `loopherd authority serve`");
+            }
+            Ok(paired)
+        });
         let unreached =
             "start `loopherd authority serve`, or restart it to pair this machine's CLI anew";
-        Addressed::new(label, pairing, unreached, true)
+        Addressed {
+            own_log: Some(own_log),
+            ..Addressed::new(label, pairing, unreached)
+        }
     }
 
     /// A machine paired with a remote authority, through its pairing.
     pub fn paired(config: PathBuf, label: String) -> Self {
         let pairing = Box::new(move || serve::joined(&config));
-        Addressed::new(label, pairing, "check the authority is up", false)
+        Addressed::new(label, pairing, "check the authority is up")
     }
 
     /// A machine joined to an authority, which hosts no herd of its own.
@@ -67,7 +80,7 @@ impl Elsewhere for Addressed {
     }
 
     fn serves(&self) -> bool {
-        self.serves
+        self.own_log.is_some()
     }
 
     fn joined(&self) -> bool {
@@ -97,8 +110,42 @@ impl Elsewhere for Addressed {
 }
 
 impl Reserve for Addressed {
-    /// Sent to no host, so the herd's host's runner arbitrates it.
-    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
+    /// Sent to no host, so the herd's host's runner arbitrates it. On that
+    /// host itself, while no `serve` holds the log, reserved in the log here.
+    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
+        if let Some(dir) = &self.own_log
+            && let Some(log) = serve::JournaledLog::open_unserved(dir, herd_state::fold)?
+        {
+            let reserved = self.reserve_in(&log, herd, member, card)?;
+            return Ok((reserved, CheckedBy::OwnLog));
+        }
+        let reserved = self.ask_to_reserve(herd, member, card)?;
+        Ok((reserved, CheckedBy::Authority))
+    }
+}
+
+impl Addressed {
+    /// Logs the reservation, so a `serve` started before the member's record
+    /// lands grants the name to no other device.
+    fn reserve_in(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        member: &str,
+        card: &str,
+    ) -> Result<Reserved> {
+        let now = SystemTime::now();
+        if let Some(host) = held_by_another(log, herd, member, &self.label, now)? {
+            return Ok(Reserved::HeldBy(host));
+        }
+        let at = humantime::format_rfc3339_seconds(now).to_string();
+        let body = json!({"kind": "reservation", "member": member, "card": card, "host": self.label, "at": at});
+        log.append(herd, &WriteIds::new(&self.label).next_id(), body)
+            .map_err(|e| anyhow!(e))?;
+        Ok(Reserved::Granted)
+    }
+
+    fn ask_to_reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
         let request = Request::Reserve {
             member: member.into(),
             card: card.into(),
@@ -132,5 +179,233 @@ impl Addressed {
             |herd: &str, cursor: u64| Box::new(log.follow(herd, cursor)) as Box<dyn Follow>;
         let id = WriteIds::new(&pairing.device).next_id();
         requests::send(log, &follow, herd, &id, request, to, wait)
+    }
+}
+
+/// The host other than `here` that `log` says holds `member`'s name at `now`:
+/// its unretired record's in any herd, else a live reservation's in `herd`.
+fn held_by_another(
+    log: &dyn HerdLog,
+    herd: &str,
+    member: &str,
+    here: &str,
+    now: SystemTime,
+) -> Result<Option<String>> {
+    let another = |host: &&str| *host != here;
+    for logged in log.herds().map_err(|e| anyhow!(e))? {
+        let state = log.snapshot(&logged).map_err(|e| anyhow!(e))?.state;
+        let record = &state["ledger"][member];
+        let recorded = (record["retired"] != true)
+            .then(|| record["host"].as_str())
+            .flatten();
+        let reserved = (logged == herd)
+            .then(|| herd_state::live_reservation(&state, member, now))
+            .flatten();
+        let holder = recorded.filter(another).or(reserved.filter(another));
+        if let Some(host) = holder {
+            return Ok(Some(host.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A desk that serves its own authority, with nothing running `serve`.
+    struct Desk {
+        dir: TempDir,
+        desk: Addressed,
+    }
+
+    impl Desk {
+        fn new() -> Desk {
+            Desk::paired_at("https://192.0.2.1:7443")
+        }
+
+        fn paired_at(url: &str) -> Desk {
+            let dir = TempDir::new().unwrap();
+            std::fs::create_dir(dir.path().join("authority")).unwrap();
+            let pairing =
+                json!({"url": url, "device": "desk", "token": "t", "pin": "00".repeat(32)});
+            std::fs::write(dir.path().join("authority/local.json"), pairing.to_string()).unwrap();
+            let log = serve::log_dir(dir.path());
+            let desk = Addressed::serving(dir.path().into(), log, "desk".into());
+            Desk { dir, desk }
+        }
+
+        /// The log as a starting `serve` opens it, held until dropped.
+        fn log(&self) -> serve::JournaledLog {
+            serve::JournaledLog::open(&serve::log_dir(self.dir.path()), herd_state::fold).unwrap()
+        }
+
+        fn logged(self, events: &[(&str, Value)]) -> Desk {
+            let log = self.log();
+            for (n, (herd, body)) in events.iter().enumerate() {
+                log.append(herd, &format!("w{n}"), body.clone()).unwrap();
+            }
+            drop(log);
+            self
+        }
+
+        fn reserve(&self) -> Result<(Reserved, CheckedBy)> {
+            self.desk.reserve("alpha", "pr-7", "7")
+        }
+    }
+
+    fn reserved_by(host: &str, age: Duration) -> Value {
+        let at = humantime::format_rfc3339_seconds(SystemTime::now() - age).to_string();
+        json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": host, "at": at})
+    }
+
+    fn recorded(host: &str, retired: bool) -> Value {
+        let record = json!({"name": "pr-7", "host": host, "retired": retired});
+        json!({"kind": "ledger.member_set", "member": "pr-7", "record": record})
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_name_nobody_holds_is_granted_here_and_a_serve_started_after_finds_it_reserved() {
+        let desk = Desk::new();
+        let started = Instant::now();
+
+        let answer = desk.reserve().unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog));
+        let state = desk.log().snapshot("alpha").unwrap().state;
+        let holder = herd_state::live_reservation(&state, "pr-7", SystemTime::now());
+        assert_eq!(holder, Some("desk"));
+        assert_eq!(state["reservations"]["pr-7"]["card"], "7");
+    }
+
+    #[test]
+    fn a_name_another_machine_holds_in_the_log_is_refused_naming_it() {
+        for held in [
+            ("alpha", reserved_by("laptop", 29 * MINUTE)),
+            ("alpha", recorded("laptop", false)),
+            ("beta", recorded("laptop", false)),
+        ] {
+            let desk = Desk::new().logged(std::slice::from_ref(&held));
+
+            let answer = desk.reserve().unwrap();
+
+            let refused = (Reserved::HeldBy("laptop".into()), CheckedBy::OwnLog);
+            assert_eq!(answer, refused, "{held:?}");
+        }
+    }
+
+    #[test]
+    fn a_lapsed_reservation_a_retired_record_and_this_machines_own_hold_nothing() {
+        for free in [
+            reserved_by("laptop", 31 * MINUTE),
+            reserved_by("desk", MINUTE),
+            recorded("laptop", true),
+            recorded("desk", false),
+        ] {
+            let desk = Desk::new().logged(&[("alpha", free.clone())]);
+
+            let answer = desk.reserve().unwrap();
+
+            assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog), "{free}");
+        }
+    }
+
+    #[test]
+    fn a_serve_that_runs_but_never_answers_still_fails_the_reserve() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up = format!("https://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let _ = tcp.unwrap().read(&mut [0; 1]);
+            }
+        });
+        let desk = Desk::paired_at(&hangs_up);
+        let serving = desk.log();
+
+        let error = desk.reserve().unwrap_err().to_string();
+
+        assert!(error.starts_with("reach https://127.0.0.1:"), "{error}");
+        assert!(serving.herds().unwrap().is_empty());
+    }
+
+    /// Runs `ask` while a reserve on this machine holds the log for half a second.
+    fn during_a_slow_reserve<T: Send>(desk: &Desk, ask: impl FnOnce() -> T + Send) -> T {
+        let dir = serve::log_dir(desk.dir.path());
+        let reserving = serve::JournaledLog::open_unserved(&dir, herd_state::fold)
+            .unwrap()
+            .unwrap();
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(ask);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(reserving);
+            asked.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_reserve_waits_out_another_on_this_machine_and_never_takes_it_for_serve() {
+        let desk = Desk::new();
+        let started = Instant::now();
+
+        let answer = during_a_slow_reserve(&desk, || desk.reserve().unwrap());
+
+        assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_request_during_a_reserve_on_this_machine_still_finds_serve_down() {
+        let desk = Desk::new();
+        let started = Instant::now();
+
+        let error = during_a_slow_reserve(&desk, || desk.desk.away("alpha").unwrap_err());
+
+        assert_eq!(
+            error.to_string(),
+            "the authority is down; start `loopherd authority serve`"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn reserves_racing_on_one_machine_while_serve_is_down_are_all_granted_here() {
+        let desk = Desk::new();
+        let names: Vec<String> = (1..=8).map(|n| format!("pr-{n}")).collect();
+
+        std::thread::scope(|scope| {
+            for name in &names {
+                let reserve = || desk.desk.reserve("alpha", name, "7").unwrap();
+                scope.spawn(move || {
+                    assert_eq!(reserve(), (Reserved::Granted, CheckedBy::OwnLog));
+                });
+            }
+        });
+
+        let state = desk.log().snapshot("alpha").unwrap().state;
+        assert_eq!(state["reservations"].as_object().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_request_for_another_host_fails_at_once_while_serve_is_down() {
+        let desk = Desk::paired_at("https://192.0.2.1:7443");
+        let started = Instant::now();
+
+        let error = desk.desk.away("alpha").unwrap_err().to_string();
+
+        assert_eq!(
+            error,
+            "the authority is down; start `loopherd authority serve`"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

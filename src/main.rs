@@ -4243,6 +4243,11 @@ fn run_doctor(
             }),
         }
     }
+    if let Ok(setup) = &setup {
+        let listen = config::authority_listen(&setup.paths.config_dir().join("config.toml"));
+        let running = serve::is_served(&serve::log_dir(&setup.paths.state));
+        checks.extend(doctor::serve_check(&listen.unwrap_or_default(), running));
+    }
     match json {
         true => println!("{}", doctor::json(&checks)),
         false => print!("{}", doctor::text(&checks, verbose)),
@@ -4640,6 +4645,9 @@ fn person_line(person: &serve::Person, devices: &[String]) -> String {
     line
 }
 
+/// How long a starting `serve` waits for a feed that is reserving a name in its log.
+const SERVE_WAIT: Duration = Duration::from_secs(5);
+
 fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     let paths = Paths::from_env()?;
     let config = paths.config_dir().join("config.toml");
@@ -4653,9 +4661,10 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
             config.display()
         ));
     }
-    let log: Arc<dyn herd_log::HerdLog> = Arc::new(serve::JournaledLog::open(
-        &paths.state.join("authority").join("log"),
+    let log: Arc<dyn herd_log::HerdLog> = Arc::new(serve::JournaledLog::open_within(
+        &serve::log_dir(&paths.state),
         herd_state::fold,
+        SERVE_WAIT,
     )?);
     let mut running = serve::start(serve::Config {
         listen,
@@ -5109,7 +5118,10 @@ fn elsewhere() -> Option<addressed::Addressed> {
             addressed::Addressed::joined(config, label)
         }
         Ok(Some(config::AuthoritySetting::Hosts(_))) => addressed::Addressed::paired(config, label),
-        _ => addressed::Addressed::serving(config, label),
+        _ => {
+            let log = serve::log_dir(&authority::state_dir_from_env().ok()?);
+            addressed::Addressed::serving(config, log, label)
+        }
     })
 }
 

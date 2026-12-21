@@ -3251,7 +3251,9 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         pid,
         start: crate::process::ProcFs.start(pid).unwrap(),
     };
-    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let served: Arc<dyn HerdLog> = Arc::new(
+        JournaledLog::open(&super::log_dir(desk_dir.path()), crate::herd_state::fold).unwrap(),
+    );
     write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
     let running = start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
@@ -3281,7 +3283,11 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         places: None,
         request_poll: Duration::from_millis(10),
     };
-    let elsewhere = Addressed::serving(desk_dir.path().to_path_buf(), "desk".into());
+    let elsewhere = Addressed::serving(
+        desk_dir.path().to_path_buf(),
+        super::log_dir(desk_dir.path()),
+        "desk".into(),
+    );
     let on_desk = |op: &Op| -> (i32, Vec<String>) {
         let (mut authority, a) = (desk.clone(), desk.clone());
         let mut ctx = Ctx {
@@ -3922,6 +3928,16 @@ fn two_devices(
     laptop_config: &str,
     drive: impl FnOnce(&TwoDevices),
 ) -> Vec<Value> {
+    two_devices_after(definition, laptop_config, |_| {}, drive)
+}
+
+/// As [`two_devices`], running `before_serve` on the desk before its `serve` starts.
+fn two_devices_after(
+    definition: &str,
+    laptop_config: &str,
+    before_serve: impl FnOnce(&crate::addressed::Addressed),
+    drive: impl FnOnce(&TwoDevices),
+) -> Vec<Value> {
     use std::sync::atomic::AtomicBool;
 
     use crate::addressed::Addressed;
@@ -3938,7 +3954,15 @@ fn two_devices(
     std::fs::write(laptop_dir.path().join("config.toml"), laptop_config).unwrap();
     let laptop = EmbeddedAuthority::at(laptop_dir.path());
     laptop.herds().create("alpha", definition, &[]).unwrap();
-    let served: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let through_loopback = Addressed::serving(
+        desk_dir.path().to_path_buf(),
+        super::log_dir(desk_dir.path()),
+        "desk".into(),
+    );
+    before_serve(&through_loopback);
+    let served: Arc<dyn HerdLog> = Arc::new(
+        JournaledLog::open(&super::log_dir(desk_dir.path()), crate::herd_state::fold).unwrap(),
+    );
     write_devices(desk_dir.path(), &[("laptop", "tok-laptop")]);
     let running = start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
@@ -3961,8 +3985,8 @@ fn two_devices(
         laptop,
         desk_herdr: FakeHerdr::new(&[("w1", "app")]),
         laptop_herdr: FakeHerdr::new(&[("w1", "app")]),
-        through_loopback: Addressed::serving(desk_dir.path().to_path_buf(), "desk".into()),
-        through_pairing: Addressed::new("laptop".into(), pairing, "check the authority", false),
+        through_loopback,
+        through_pairing: Addressed::new("laptop".into(), pairing, "check the authority"),
     };
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -4076,4 +4100,60 @@ fn a_desk_lead_and_a_laptop_lead_feeding_one_queue_of_three_cards_start_each_onc
         reservations,
         [json!("laptop"), json!("desk"), json!("desk")]
     );
+}
+
+#[test]
+fn a_serve_started_after_the_desk_reserved_without_it_refuses_the_laptop_that_name() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+    let mut fed = (0, vec![]);
+
+    let reservations = two_devices_after(
+        &definition,
+        "",
+        |desk| {
+            let answer = crate::feed::Reserve::reserve(desk, "alpha", "pr-7", "7").unwrap();
+            assert_eq!(answer.1, crate::feed::CheckedBy::OwnLog);
+        },
+        |devices| fed = devices.feed_laptop(None),
+    );
+
+    assert_eq!(fed.0, 0, "{fed:?}");
+    assert_eq!(fed.1[0], "skipped pr-7: reserved by desk", "{fed:?}");
+    assert_eq!(reservations, [json!("desk")]);
+}
+
+#[test]
+fn a_starting_serve_waits_for_a_feed_to_let_go_of_the_log() {
+    let dir = TempDir::new().unwrap();
+    let feeding = JournaledLog::open(dir.path(), bodies).unwrap();
+    assert!(super::is_served(dir.path()).unwrap());
+
+    let opened = std::thread::scope(|scope| {
+        let serve = scope.spawn(|| {
+            JournaledLog::open_within(dir.path(), bodies, Duration::from_secs(30)).map(drop)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!serve.is_finished());
+        drop(feeding);
+        serve.join().unwrap()
+    });
+
+    opened.unwrap();
+    assert!(!super::is_served(dir.path()).unwrap());
+    assert!(!super::is_served(&dir.path().join("never-served")).unwrap());
+}
+
+#[test]
+fn a_running_serves_error_fails_the_desks_reserve_instead_of_checking_its_own_log() {
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+
+    let reservations = two_devices(&definition, "", |devices| {
+        let desk = &devices.through_loopback;
+        let answer = crate::feed::Reserve::reserve(desk, "alpha", "Not A Name", "7");
+        assert!(answer.is_err(), "{answer:?}");
+    });
+
+    assert!(reservations.is_empty(), "{reservations:?}");
 }

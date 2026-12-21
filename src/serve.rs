@@ -33,7 +33,7 @@ pub use join::{
     Join, Joined, default_device_name, host_label, join, joined, local, paired_device, paired_url,
     pairing_key,
 };
-pub use journal::JournaledLog;
+pub use journal::{JournaledLog, is_served};
 pub use phone::{lan_ip, phone_url, qr};
 #[cfg(test)]
 pub(crate) use trust::token_sha256;
@@ -44,6 +44,11 @@ pub use trust::{Person, Role, Trust, default_person_name};
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Where the authority this machine serves journals its herds' logs, in the state dir.
+pub fn log_dir(state: &std::path::Path) -> PathBuf {
+    state.join("authority").join("log")
+}
 
 pub struct Config {
     pub listen: Vec<SocketAddr>,

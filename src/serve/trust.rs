@@ -567,7 +567,7 @@ impl Store {
 }
 
 /// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
-/// `reserve`, as feeding is (D369 item 8), and `herd_get`, which reads what the fold serves them (D410).
+/// `reserve`, as feeding is (D369 item 8), and `herd_get`, which reads what the fold serves them (D411).
 const OPERATOR_VERBS: [&str; 7] = [
     "tell",
     "feed",

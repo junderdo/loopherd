@@ -179,6 +179,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   A name already paired fails with `device_exists`; pick another with
   `--device`, or `revoke` the old one first. The name of another person's
   revoked device fails with `device_name_taken`; pick another.
+  A paired phone that scans a new code keeps its pairing: the page opens
+  its herds, says which name it is paired as, and leaves the code unspent.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -330,7 +332,7 @@ printed and exits with its code:
 - **`loopherd pause <herd>`** or `--all`, with `--reason`, and
   **`loopherd resume <herd>`** or `--all`: one request per herd.
 - **`loopherd herd get <herd> <key>`** prints the value in the host's herd
-  file ([D410](decisions/D410.md)). It waits its turn behind a request the
+  file ([D411](decisions/D411.md)). It waits its turn behind a request the
   host is running, such as a long feed.
 
 ```text
@@ -404,7 +406,7 @@ They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
 
 `read` prints the screen of a member this machine hosts, offline too. A
 member's screen never leaves its host, so for one hosted elsewhere it
-refuses, naming the host ([D410](decisions/D410.md)):
+refuses, naming the host ([D411](decisions/D411.md)):
 
 ```text
 loopherd read: refused: lh-1 runs on 192.168.1.20; run it there
@@ -663,6 +665,21 @@ with the same reason. Nothing is lost: once the host is back, each command
 picks up from where this machine last read, so a `watch` started again
 wakes on what happened meanwhile. The herd's members on the host keep their
 state; they pause only if the host itself sleeps.
+
+The host's own `feed`, yours or its lead's, keeps starting workers while
+its `serve` is stopped ([D410](decisions/D410.md)). It checks each name in
+the log `serve` keeps in the state dir, skips one another machine holds
+there, and prints one line:
+
+```text
+warning: the authority is down, so names were checked in this machine's own log; start `loopherd authority serve`
+```
+
+It logs each name it takes, so a `serve` started meanwhile grants that name
+to no other machine. A `serve` that runs but doesn't answer still stops the
+feed, and so does an authority a joined machine or an `[authority] url`
+host can't reach. `doctor` on the host warns while `[authority] listen` is
+set and `serve` isn't running.
 
 - Turn off sleep on the host while you use it from elsewhere, or at least
   sleep on idle.
