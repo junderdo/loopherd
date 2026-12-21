@@ -574,6 +574,82 @@ fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
     assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
 }
 
+#[test]
+fn a_joined_laptops_herd_get_answers_from_the_desktops_herd_file_not_its_own() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let own_herds = laptop.config().join("herds");
+    std::fs::create_dir_all(&own_herds).unwrap();
+    std::fs::write(
+        own_herds.join("alpha.toml"),
+        "repo = \"/laptops\"\nworkspace = \"laptops\"\n",
+    )
+    .unwrap();
+
+    let got = laptop.run_loopherd(&["herd", "get", "alpha", "repo"], "");
+    assert_eq!(got, ("\"/r\"\n".into(), String::new(), Some(0)));
+
+    let unset = laptop.run_loopherd(&["herd", "get", "alpha", "workspace"], "");
+    assert_eq!(
+        unset,
+        (
+            String::new(),
+            "workspace is not set in alpha\n".into(),
+            Some(1)
+        )
+    );
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "get", "gamma", "repo"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains(&format!("{url} has no herd gamma")), "{err}");
+}
+
+#[test]
+fn a_joined_laptops_stats_report_from_the_authoritys_log_not_its_own_files() {
+    let desktop = desktop_with_a_herd();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    members["lh-1"]["retired"] = true.into();
+    members["lh-1"]["retired_at"] = "2026-12-17T11:00:00Z".into();
+    members["lh-1"]["outcome"] = "merged".into();
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let laptop = Machine::new();
+    let own = r#"{"pr-9": {"name": "pr-9", "pane_id": "w1:p9", "session_id": "s9",
+        "repo": "/laptop/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+        "host": "laptop"}}"#;
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), own).unwrap();
+
+    let start = Instant::now();
+    let herds = loop {
+        let (out, err, code) = laptop.run_loopherd(&["stats", "--json"], "");
+        assert_eq!(code, Some(0), "{out}{err}");
+        let herds = serde_json::from_str::<Value>(&out).unwrap()["herds"].clone();
+        if herds[0]["retired"][0]["rounds"] == 1 {
+            break herds;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    assert_eq!(herds.as_array().unwrap().len(), 1, "{herds}");
+    assert_eq!(herds[0]["herd"], "alpha");
+    let run = &herds[0]["retired"][0];
+    assert_eq!(run["name"], "lh-1");
+    assert_eq!(run["first_done_secs"], 10 * 60 * 60);
+    assert_eq!(run["merge_wait_secs"], 60 * 60);
+    assert_eq!(herds[0]["open"], serde_json::json!([]));
+
+    let (out, err, code) = laptop.run_loopherd(&["stats", "--herd", "gamma"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert_eq!(err, "loopherd stats: no herd gamma\n");
+}
+
 /// The desktop's ledger record of `name` once `holds` is true of it, within twenty seconds.
 fn desktop_record_once(desktop: &Machine, name: &str, holds: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
