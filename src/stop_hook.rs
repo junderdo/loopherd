@@ -46,7 +46,8 @@ pub enum Stopped {
 /// the pane's top-level one is dropped; if the claim fails for another reason,
 /// or the firing Claude can't be found, sessions are compared. Sessions are
 /// taken as `live` resolves them, and a recorded one that resolves elsewhere
-/// is moved there first.
+/// is moved there first, unless `backgrounded` names that one as running in
+/// the background.
 #[allow(clippy::too_many_arguments)]
 pub fn stop_hook(
     ledger: &mut dyn Ledger,
@@ -56,6 +57,7 @@ pub fn stop_hook(
     input: &[u8],
     now: SystemTime,
     live: &dyn Fn(&str) -> String,
+    backgrounded: &dyn Fn(&str) -> Option<String>,
     handoff: &dyn Fn(&AgentRecord) -> Check,
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<Stopped>> {
@@ -65,7 +67,7 @@ pub fn stop_hook(
     else {
         return Ok(None);
     };
-    let member = match follow_recorded(ledger, &entries, member, live) {
+    let member = match follow_recorded(ledger, &entries, member, live, backgrounded) {
         Ok(followed) => followed.unwrap_or_else(|| member.clone()),
         Err(e) => {
             warn(format!("could not update {}'s session: {e:#}", member.name));
@@ -74,14 +76,16 @@ pub fn stop_hook(
                 session_id: member
                     .session_id
                     .as_deref()
-                    .map(|s| live_for(&entries, member, s, live)),
+                    .map(|s| live_for(&entries, member, s, live, backgrounded)),
                 ..member.clone()
             }
         }
     };
     let member = &member;
     let mut stop = parse(input);
-    stop.session = stop.session.map(|s| live_for(&entries, member, &s, live));
+    stop.session = stop
+        .session
+        .map(|s| live_for(&entries, member, &s, live, backgrounded));
     if let Some(pid) = pane.claude_pid {
         let exact = pane.socket.is_some() && member.socket.as_deref() == pane.socket;
         match process::live(procs, member.process) {
@@ -405,6 +409,7 @@ mod tests {
             input.as_bytes(),
             at(),
             &|s| s.to_string(),
+            &|_| None,
             &|_| Check::default(),
             warn,
         )
@@ -838,6 +843,15 @@ mod tests {
         input: &str,
         warn: &mut dyn FnMut(String),
     ) -> (Option<Stopped>, String) {
+        stop_listed(ledger, input, warn, &|_| None)
+    }
+
+    fn stop_listed(
+        ledger: &mut dyn Ledger,
+        input: &str,
+        warn: &mut dyn FnMut(String),
+        backgrounded: &dyn Fn(&str) -> Option<String>,
+    ) -> (Option<Stopped>, String) {
         let dir = tempfile::tempdir().unwrap();
         let pane = Pane {
             id: "w1:p1",
@@ -853,6 +867,7 @@ mod tests {
             input.as_bytes(),
             at(),
             &continued,
+            backgrounded,
             &|_| Check::default(),
             warn,
         )
@@ -869,6 +884,16 @@ mod tests {
             assert!(mailbox.contains(r#""session":"live""#), "{stop}: {mailbox}");
             assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("live"), "{stop}");
         }
+    }
+
+    #[test]
+    fn a_member_whose_session_continued_into_a_background_session_stays_on_its_own() {
+        let mut l = in_session(Some("stub"));
+        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+        let (stopped, mailbox) = stop_listed(&mut l, &stop_from("stub"), &mut |_| {}, &listed);
+        assert_eq!(stopped, Some(Stopped::Filed("lh-1".into())));
+        assert!(mailbox.contains(r#""session":"stub""#), "{mailbox}");
+        assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("stub"));
     }
 
     #[test]
@@ -996,6 +1021,7 @@ mod tests {
             stop_from("branched").as_bytes(),
             at(),
             &|s| s.to_string(),
+            &|_| None,
             &|_| Check::default(),
             &mut |w| warnings.push(w),
         )
@@ -1098,6 +1124,7 @@ mod tests {
             input.as_bytes(),
             at(),
             &|s| s.to_string(),
+            &|_| None,
             handoff,
             &mut |w| warnings.push(w),
         )
@@ -1287,6 +1314,7 @@ mod tests {
             b"{}",
             at(),
             &|s| s.to_string(),
+            &|_| None,
             &|_| panic!("asked a socketless member"),
             &mut |_| {},
         )

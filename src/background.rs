@@ -1,6 +1,7 @@
 //! Claude Code sessions moved to the background, which `claude --resume` with
 //! any other args refuses to start while they run.
 
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -8,18 +9,50 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// How long `claude agents` gets before revive goes on without its answer.
-const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `claude agents` gets before revive, restart, or the Stop and
+/// SessionStart hooks (10s each) go on without its answer.
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The subagent hook's listing budget: the hook itself gets 5s (D403).
+pub const SUBAGENT_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The short id of the running background session that holds `session`, if
 /// `claude agents --json` lists one within [`LIST_TIMEOUT`].
 pub fn backgrounded(session: &str) -> Option<String> {
-    let claude = claude(crate::on_path("claude"), std::env::var_os("HOME"));
-    held_by(
-        Command::new(claude).args(["agents", "--json"]),
-        LIST_TIMEOUT,
-        session,
-    )
+    held_by(&mut claude_agents(), LIST_TIMEOUT, session)
+}
+
+/// `claude agents --json`, run at most once however many sessions are asked
+/// about, so a hook that checks two moves still spends one budget on it.
+pub struct Listing<'a> {
+    list: Box<dyn Fn() -> Option<Vec<u8>> + 'a>,
+    listed: OnceCell<Option<Vec<u8>>>,
+}
+
+impl<'a> Listing<'a> {
+    /// The listing `claude agents --json` gives within `timeout`.
+    pub fn within(timeout: Duration) -> Listing<'static> {
+        Listing::new(move || listed_by(&mut claude_agents(), timeout))
+    }
+
+    fn new(list: impl Fn() -> Option<Vec<u8>> + 'a) -> Listing<'a> {
+        Listing {
+            list: Box::new(list),
+            listed: OnceCell::new(),
+        }
+    }
+
+    /// [`backgrounded`], from the one listing.
+    pub fn backgrounded(&self, session: &str) -> Option<String> {
+        let listed = self.listed.get_or_init(|| (self.list)());
+        holder(listed.as_deref()?, session)
+    }
+}
+
+fn claude_agents() -> Command {
+    let mut command = Command::new(claude(crate::on_path("claude"), std::env::var_os("HOME")));
+    command.args(["agents", "--json"]);
+    command
 }
 
 /// The `claude` on PATH, else the native install's: herdr's server, which
@@ -38,11 +71,12 @@ fn claude(on_path: Option<PathBuf>, home: Option<OsString>) -> PathBuf {
 /// What `listing` names as holding `session`; nothing when it fails or
 /// outlives `timeout`, so a stalled listing can't hold revive up.
 fn held_by(listing: &mut Command, timeout: Duration, session: &str) -> Option<String> {
+    holder(&listed_by(listing, timeout)?, session)
+}
+
+fn listed_by(listing: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     let out = crate::shell::run_within(listing, timeout).ok()??;
-    out.status
-        .success()
-        .then(|| holder(&out.stdout, session))
-        .flatten()
+    out.status.success().then_some(out.stdout)
 }
 
 fn holder(listing: &[u8], session: &str) -> Option<String> {
@@ -141,6 +175,35 @@ mod tests {
     fn a_background_session_without_a_short_id_is_named_by_its_session() {
         let listing = r#"[{"kind": "background", "sessionId": "abc"}]"#;
         assert_eq!(holder(listing.as_bytes(), "abc").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn a_listing_is_run_once_for_every_session_asked_about() {
+        let runs = std::cell::Cell::new(0);
+        let listing = Listing::new(|| {
+            runs.set(runs.get() + 1);
+            Some(LISTING.as_bytes().to_vec())
+        });
+
+        assert_eq!(listing.backgrounded("absent"), None);
+        assert_eq!(
+            listing.backgrounded("9dcf060f-e522").as_deref(),
+            Some("9dcf060f")
+        );
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_listing_is_not_run_again() {
+        let runs = std::cell::Cell::new(0);
+        let listing = Listing::new(|| {
+            runs.set(runs.get() + 1);
+            None
+        });
+
+        assert_eq!(listing.backgrounded("9dcf060f-e522"), None);
+        assert_eq!(listing.backgrounded("9dcf060f-e522"), None);
+        assert_eq!(runs.get(), 1);
     }
 
     #[test]

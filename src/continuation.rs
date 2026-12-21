@@ -25,20 +25,20 @@ pub fn live_session(claude_dir: &Path, session: &str) -> String {
         .unwrap_or_else(|| session.to_string())
 }
 
-/// Moves `member`'s recorded session to the one `live` resolves it to, unless
-/// another live member in `entries` records that one or the ledger's entry no
-/// longer records the session `member` was read with; the entry as saved when
-/// it tried.
+/// Moves `member`'s recorded session to the one [`live_for`] resolves it to,
+/// unless the ledger's entry no longer records the session `member` was read
+/// with; the entry as saved when it tried.
 pub fn follow_recorded(
     ledger: &mut dyn Ledger,
     entries: &BTreeMap<String, AgentRecord>,
     member: &AgentRecord,
     live: &dyn Fn(&str) -> String,
+    backgrounded: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<AgentRecord>> {
     let Some(recorded) = &member.session_id else {
         return Ok(None);
     };
-    let resolved = live_for(entries, member, recorded, live);
+    let resolved = live_for(entries, member, recorded, live, backgrounded);
     if &resolved == recorded {
         return Ok(None);
     }
@@ -52,18 +52,24 @@ pub fn follow_recorded(
 }
 
 /// `session` as `live` resolves it, unless another live member than `member`
-/// in `entries` records that one.
+/// in `entries` records that one or `backgrounded` names it as running in the
+/// background (D398). `backgrounded` runs only for a session that would move,
+/// and one that can't tell answers `None`, so the move goes ahead.
 pub fn live_for(
     entries: &BTreeMap<String, AgentRecord>,
     member: &AgentRecord,
     session: &str,
     live: &dyn Fn(&str) -> String,
+    backgrounded: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let resolved = live(session);
+    if resolved == session {
+        return resolved;
+    }
     let owned = entries.values().any(|e| {
         !e.retired && e.name != member.name && e.session_id.as_deref() == Some(resolved.as_str())
     });
-    match owned {
+    match owned || backgrounded(&resolved).is_some() {
         true => session.to_string(),
         false => resolved,
     }
@@ -237,6 +243,127 @@ pub fn is_plain_name(session: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::MemLedger;
+    use std::cell::RefCell;
+
+    fn member(name: &str, session: &str) -> AgentRecord {
+        AgentRecord {
+            started_by: None,
+            host: None,
+            name: name.into(),
+            pane_id: "w1:p1".into(),
+            env_pane_id: None,
+            env_pane_shell: None,
+            tab_id: None,
+            session_id: Some(session.into()),
+            repo: "/src/repo".into(),
+            worktree: None,
+            branch: None,
+            workspace: "w1".into(),
+            workspace_label: None,
+            claude_args: vec![],
+            prompt: None,
+            prompt_sent: true,
+            created: "2026-10-31T00:00:00Z".into(),
+            retired: false,
+            retired_at: None,
+            outcome: None,
+            released_at: None,
+            herd: None,
+            shepherd: None,
+            template: None,
+            params: None,
+            socket: None,
+            process: None,
+            role: None,
+            attended: None,
+            no_slot: false,
+            fold: false,
+            after_merge: None,
+            unsandboxed: None,
+            sockets_unblocked: None,
+            claude_config_dir: None,
+            earlier: vec![],
+            unknown: Default::default(),
+        }
+    }
+
+    /// `stub` continued in `bg`, which runs in the background, and `old` in `new`.
+    fn continued(session: &str) -> String {
+        match session {
+            "stub" => "bg".into(),
+            "old" => "new".into(),
+            other => other.into(),
+        }
+    }
+
+    fn listed(session: &str) -> Option<String> {
+        (session == "bg").then(|| "9dcf060f".into())
+    }
+
+    #[test]
+    fn a_continuation_into_a_listed_background_session_is_not_followed() {
+        let m = member("lh-1", "stub");
+        let entries = BTreeMap::from([("lh-1".to_string(), m.clone())]);
+        assert_eq!(live_for(&entries, &m, "stub", &continued, &listed), "stub");
+
+        let mut ledger = MemLedger(entries.clone(), vec![]);
+        let followed = follow_recorded(&mut ledger, &entries, &m, &continued, &listed).unwrap();
+        assert_eq!(followed, None);
+        assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("stub"));
+    }
+
+    #[test]
+    fn a_continuation_the_listing_does_not_name_is_followed() {
+        let m = member("lh-1", "old");
+        let entries = BTreeMap::from([("lh-1".to_string(), m.clone())]);
+        assert_eq!(live_for(&entries, &m, "old", &continued, &listed), "new");
+
+        let mut ledger = MemLedger(entries.clone(), vec![]);
+        follow_recorded(&mut ledger, &entries, &m, &continued, &listed).unwrap();
+        assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_listing_that_fails_or_times_out_lets_the_move_go_ahead() {
+        let m = member("lh-1", "stub");
+        let entries = BTreeMap::from([("lh-1".to_string(), m.clone())]);
+        let mut ledger = MemLedger(entries.clone(), vec![]);
+        follow_recorded(&mut ledger, &entries, &m, &continued, &|_| None).unwrap();
+        assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("bg"));
+    }
+
+    #[test]
+    fn the_listing_is_asked_only_about_a_session_that_would_move() {
+        let asked = RefCell::new(vec![]);
+        let backgrounded = |s: &str| {
+            asked.borrow_mut().push(s.to_string());
+            None
+        };
+        let m = member("lh-1", "new");
+        let mut owner = member("lh-2", "bg");
+        owner.pane_id = "w1:p2".into();
+        let entries =
+            BTreeMap::from([("lh-1".to_string(), m.clone()), ("lh-2".to_string(), owner)]);
+
+        let mut ledger = MemLedger(entries.clone(), vec![]);
+        follow_recorded(&mut ledger, &entries, &m, &continued, &backgrounded).unwrap();
+        assert_eq!(
+            live_for(&entries, &m, "new", &continued, &backgrounded),
+            "new"
+        );
+        assert_eq!(
+            live_for(&entries, &m, "stub", &continued, &backgrounded),
+            "stub"
+        );
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        assert_eq!(
+            live_for(&entries, &m, "old", &continued, &backgrounded),
+            "new"
+        );
+        assert_eq!(*asked.borrow(), ["new"]);
+    }
 
     struct Claude(tempfile::TempDir);
 

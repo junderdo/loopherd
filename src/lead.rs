@@ -4616,6 +4616,7 @@ mod tests {
                 requester: None,
             },
             live: |session| session.into(),
+            backgrounded: |_| None,
             spawn_waiter: |_, _| Ok(()),
             prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
             lfs: &crate::lfs_lock::GitLfs,
