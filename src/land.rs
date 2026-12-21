@@ -787,15 +787,21 @@ fn parse_runs(json: &str) -> Result<Runs> {
         #[serde(default)]
         workflow_name: String,
     }
-    let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
-    let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
-    for run in &runs {
-        let kept = newest.entry(run.workflow_database_id).or_insert(run);
-        if run.database_id > kept.database_id {
-            *kept = run;
+    fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64, &'a Run> {
+        let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
+        for run in runs {
+            let kept = newest.entry(run.workflow_database_id).or_insert(run);
+            if run.database_id > kept.database_id {
+                *kept = run;
+            }
         }
+        newest
     }
-    let concluded = |conclusions: &[&str]| -> Vec<String> {
+    let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
+    let newest = newest_per_workflow(runs.iter());
+    let newest_uncancelled =
+        newest_per_workflow(runs.iter().filter(|r| r.conclusion != "cancelled"));
+    let concluded = |newest: &BTreeMap<u64, &Run>, conclusions: &[&str]| -> Vec<String> {
         (newest.values())
             .filter(|r| r.status == "completed" && conclusions.contains(&r.conclusion.as_str()))
             .map(|r| format!("{} ({})", r.workflow_name, r.conclusion))
@@ -803,8 +809,11 @@ fn parse_runs(json: &str) -> Result<Runs> {
     };
     Ok(Runs {
         unfinished: runs.iter().any(|r| r.status != "completed"),
-        failed: concluded(&["failure", "startup_failure", "timed_out", "action_required"]),
-        cancelled: concluded(&["cancelled"]),
+        failed: concluded(
+            &newest_uncancelled,
+            &["failure", "startup_failure", "timed_out", "action_required"],
+        ),
+        cancelled: concluded(&newest, &["cancelled"]),
     })
 }
 
@@ -1911,10 +1920,22 @@ esac
     }
 
     #[test]
-    fn a_workflow_whose_newest_run_was_cancelled_reads_as_cancelled() {
+    fn a_cancelled_newer_run_leaves_an_older_failure_counting() {
         let json = r#"[
             {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
             {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":15,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(runs.failed, ["ci (failure)"]);
+    }
+
+    #[test]
+    fn a_workflow_whose_newest_run_was_cancelled_reads_as_cancelled() {
+        let json = r#"[
+            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},
             {"databaseId":12,"workflowDatabaseId":2,"status":"completed","conclusion":"cancelled","workflowName":"lint"},
             {"databaseId":13,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
 
