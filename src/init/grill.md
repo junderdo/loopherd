@@ -55,8 +55,8 @@ When the conversation ends (issues filed, your work handed in), tell the human
 you're done and that this pane stays open until the merge, then run
 `loopherd focus-shepherd` to send them back. It focuses the shepherd only
 while the human is still in this pane, and says what it did: on `focused no
-shepherd`, tell them to switch back themselves; on `left focus alone`, they
-have moved on, so leave them be.
+shepherd`, or if the command fails, tell them to switch back themselves; on
+`left focus alone`, they have moved on, so leave them be.
 
 Do no close-out after the merge: the merge closes the issue, and the herd's
 checks retire you.

@@ -529,8 +529,9 @@ enum Command {
     },
     /// Focus the live shepherd's pane, as the herd view's `s` finds it, only
     /// while the human is still looking at the given pane; otherwise change
-    /// nothing. Always exits 0, saying what it did, so an attended member can
-    /// tell the human to switch back themselves when it focused nothing.
+    /// nothing. Exits 0 saying what it did, so an attended member can tell the
+    /// human to switch back themselves when it focused nothing; fails only when
+    /// it has no pane to check or can't open loopherd's state.
     FocusShepherd {
         /// The pane the human must be on; defaults to $HERDR_PANE_ID.
         #[arg(long, value_name = "PANE")]

@@ -626,8 +626,8 @@ const GRILL_FOCUS_SHEPHERD: Reworded = Reworded {
              pane, tell them to switch back themselves.",
             "`loopherd focus-shepherd` to send them back. It focuses the shepherd only\n\
              while the human is still in this pane, and says what it did: on `focused no\n\
-             shepherd`, tell them to switch back themselves; on `left focus alone`, they\n\
-             have moved on, so leave them be.",
+             shepherd`, or if the command fails, tell them to switch back themselves; on\n\
+             `left focus alone`, they have moved on, so leave them be.",
         ),
     ],
     place: "in place of its rule on loopherd commands and its `herdr agent focus` step",
