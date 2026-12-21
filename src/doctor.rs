@@ -1537,10 +1537,6 @@ struct RepoLead {
 /// repo, looked up only for repos a credentials lead runs on, since only
 /// `loopherd merge-guard` makes them.
 pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -> Vec<Check> {
-    // A credentials herd already fails on native Windows, and merge-guard refuses there.
-    if paths.native_windows {
-        return vec![];
-    }
     let Ok(herds) = paths.definitions.names() else {
         return vec![];
     };
@@ -1592,7 +1588,7 @@ pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -
             }
         };
         checks.extend(
-            disagreements(&repo, &leads, &found)
+            disagreements(&repo, &leads, &found, paths.native_windows)
                 .into_iter()
                 .filter(|(herd, _)| only.is_none_or(|o| o == herd))
                 .map(|(_, check)| check),
@@ -1791,7 +1787,12 @@ fn ruleset_shape(ruleset: &Value) -> (Value, Value, Vec<String>, Vec<String>) {
     )
 }
 
-fn disagreements(repo: &Path, leads: &[RepoLead], found: &[Value]) -> Vec<(String, Check)> {
+fn disagreements(
+    repo: &Path,
+    leads: &[RepoLead],
+    found: &[Value],
+    native_windows: bool,
+) -> Vec<(String, Check)> {
     let named = |name: &str| found.iter().find(|r| r["name"] == name);
     let shape = |r: &Value| ruleset_shape(r);
     let default_ok = named(DEFAULT_BRANCH_RULESET)
@@ -1819,6 +1820,10 @@ fn disagreements(repo: &Path, leads: &[RepoLead], found: &[Value]) -> Vec<(Strin
     for lead in leads {
         let herd = &lead.herd;
         let setup = format!("loopherd merge-guard {herd}");
+        // A credentials herd already fails on native Windows, and merge-guard refuses there.
+        if lead.guard == Some(MergeGuard::Credentials) && native_windows {
+            continue;
+        }
         if lead.guard == Some(MergeGuard::Credentials) {
             if !default_ok {
                 push(
@@ -8964,13 +8969,19 @@ mod tests {
 
     #[test]
     fn on_native_windows_a_credentials_herd_gets_no_ruleset_or_token_advice() {
-        let (mut m, _) = on_one_repo(&[("h", CREDENTIALS), ("m", "merge = true")]);
+        let (mut m, repo) = on_one_repo(&[("h", CREDENTIALS), ("m", "merge = true")]);
         on_windows(&mut m);
         with_token(&m, "h");
+        let found = vec![crate::merge_guard::default_branch_ruleset()];
 
         assert_eq!(
-            ruleset_lines(&m, None, &FakeRulesets(vec![])),
-            Vec::<String>::new()
+            ruleset_lines(&m, None, &FakeRulesets(vec![(repo.clone(), Ok(found))])),
+            [format!(
+                "warning herd m rulesets: its lead has merge on, but loopherd: default branch \
+                 on {} stops its merges; fix: loopherd herd set m lead.merge false, or run herd \
+                 m on a repo of its own",
+                repo.display()
+            )]
         );
         let refused = FakeTokenReads(Ok(vec!["Actions".into()]));
         assert_eq!(token_lines(&m, &refused), Vec::<String>::new());
