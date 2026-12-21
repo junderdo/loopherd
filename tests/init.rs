@@ -2962,6 +2962,7 @@ fn on_a_terminal_an_unmatched_account_is_asked_from_the_logged_in_ones() {
         shown.contains("gh has no logged-in account nobody (found: bot, other)"),
         "{shown}"
     );
+    assert!(!shown.contains("gh is logged in only as"), "{shown}");
     assert!(fixture.gh_calls().contains("auth token --user other"));
 }
 
@@ -2985,6 +2986,7 @@ fn on_a_terminal_an_unmatched_account_says_a_login_can_be_typed_and_enter_says_w
         shown.contains("type one of the logged-in logins: bot, other"),
         "{shown}"
     );
+    assert!(!shown.contains("gh is logged in only as"), "{shown}");
     assert!(fixture.gh_calls().contains("auth token --user other"));
 }
 
