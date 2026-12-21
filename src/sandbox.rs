@@ -3295,6 +3295,39 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_allow_read_in_the_claude_config_dir_resolves_against_that_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let config_dir = root.path().join("cfg");
+        let worktree = root.path().join("wt");
+        let paths = Paths {
+            home: home.clone(),
+            claude_config_dir: Some(config_dir.clone()),
+            ..Paths::under(root.path())
+        };
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let file = config_dir.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"sandbox": {"filesystem": {"allowRead":
+                ["denied-in-config-dir", "denied-in-home"]}}}"#,
+        )
+        .unwrap();
+        let own = json!({"sandbox": {"filesystem": {"denyRead": [
+            config_dir.join("denied-in-config-dir"),
+            home.join(".claude/denied-in-home"),
+        ]}}});
+
+        assert_eq!(
+            loosenings(&paths.user_claude_dirs(), &home, &worktree, &worktree, &own),
+            [format!(
+                "{}: sandbox.filesystem.allowRead opens denied-in-config-dir to reads",
+                file.display()
+            )]
+        );
+    }
+
+    #[test]
     fn loosenings_come_from_the_homes_claude_dir_without_a_config_dir() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
