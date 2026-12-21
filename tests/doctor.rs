@@ -935,3 +935,49 @@ fn doctor_offline_and_release_check_false_make_no_lookup() {
     assert_eq!(stdout(&out), "doctor: 21 ok, 0 warnings, 0 failures\n");
     assert_eq!(s.curl_log(), "");
 }
+
+/// A `claude` too old for the sandbox except where a repo pins a newer one,
+/// as a version manager's shim resolves it from the directory it runs in.
+#[cfg(unix)]
+fn pin_claude_per_directory(s: &Sandbox) {
+    executable(
+        &s.bin.join("claude"),
+        "#!/bin/sh\ncase \"$*\" in\n'auth status') echo '{\"loggedIn\": true}' ;;\n\
+         *) if [ -f .tool-versions ]; then echo '2.1.319 (Claude Code)'; \
+         else echo '2.0.0 (Claude Code)'; fi ;;\nesac\n",
+    );
+}
+
+#[cfg(unix)]
+fn herd_in(s: &Sandbox, herd: &str, repo: &Path) {
+    let herds = s.dir.path().join("config/herds");
+    fs::create_dir_all(&herds).unwrap();
+    fs::write(
+        herds.join(format!("{herd}.toml")),
+        format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sandbox_is_probed_with_the_claude_the_herds_repo_pins() {
+    let s = sandbox(Some("0.9.5"));
+    pin_claude_per_directory(&s);
+    let pinned = s.dir.path().join("pinned");
+    fs::create_dir_all(&pinned).unwrap();
+    fs::write(pinned.join(".tool-versions"), "claude 2.1.319\n").unwrap();
+    herd_in(&s, "pins", &pinned);
+
+    for args in [&["--verbose"][..], &["--verbose", "pins"]] {
+        let out = s.doctor(args);
+        assert!(
+            stdout(&out).contains("sandbox: can start"),
+            "{args:?}: {out:?}"
+        );
+    }
+
+    herd_in(&s, "gone", &s.dir.path().join("no-such-repo"));
+    let out = stdout(&s.doctor(&["--verbose", "gone"]));
+    assert!(out.contains("\"2.0.0\" is older"), "{out}");
+}

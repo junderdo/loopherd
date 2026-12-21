@@ -6445,7 +6445,7 @@ mod tests {
                 claude_dir: None,
                 process: crate::ledger::Process { pid: 0, start: 0 },
                 live: |session| session.to_string(),
-                backgrounded: |_| None,
+                backgrounded: |_, _| None,
                 spawn_waiter: |_, _| Ok(()),
                 prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
                 lfs: &crate::lfs_lock::GitLfs,

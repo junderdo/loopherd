@@ -57,7 +57,7 @@ pub fn stop_hook(
     input: &[u8],
     now: SystemTime,
     live: &dyn Fn(&str) -> String,
-    backgrounded: &dyn Fn(&str) -> Option<String>,
+    backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
     handoff: &dyn Fn(&AgentRecord) -> Check,
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<Stopped>> {
@@ -409,7 +409,7 @@ mod tests {
             input.as_bytes(),
             at(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &|_| Check::default(),
             warn,
         )
@@ -843,14 +843,14 @@ mod tests {
         input: &str,
         warn: &mut dyn FnMut(String),
     ) -> (Option<Stopped>, String) {
-        stop_listed(ledger, input, warn, &|_| None)
+        stop_listed(ledger, input, warn, &|_, _| None)
     }
 
     fn stop_listed(
         ledger: &mut dyn Ledger,
         input: &str,
         warn: &mut dyn FnMut(String),
-        backgrounded: &dyn Fn(&str) -> Option<String>,
+        backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
     ) -> (Option<Stopped>, String) {
         let dir = tempfile::tempdir().unwrap();
         let pane = Pane {
@@ -889,7 +889,7 @@ mod tests {
     #[test]
     fn a_member_whose_session_continued_into_a_background_session_stays_on_its_own() {
         let mut l = in_session(Some("stub"));
-        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+        let listed = |s: &str, _: &Path| (s == "live").then(|| "9dcf060f".to_string());
         let (stopped, mailbox) = stop_listed(&mut l, &stop_from("stub"), &mut |_| {}, &listed);
         assert_eq!(stopped, Some(Stopped::Filed("lh-1".into())));
         assert!(mailbox.contains(r#""session":"stub""#), "{mailbox}");
@@ -1021,7 +1021,7 @@ mod tests {
             stop_from("branched").as_bytes(),
             at(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &|_| Check::default(),
             &mut |w| warnings.push(w),
         )
@@ -1124,7 +1124,7 @@ mod tests {
             input.as_bytes(),
             at(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             handoff,
             &mut |w| warnings.push(w),
         )
@@ -1314,7 +1314,7 @@ mod tests {
             b"{}",
             at(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &|_| panic!("asked a socketless member"),
             &mut |_| {},
         )
