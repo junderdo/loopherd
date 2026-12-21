@@ -463,8 +463,11 @@ fn is_locked(file: &File) -> std::io::Result<bool> {
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut asked) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let unlocked = libc::F_UNLCK as _;
-    Ok(asked.l_type != unlocked)
+    let free = libc::flock {
+        l_type: libc::F_UNLCK as _,
+        ..asked
+    };
+    Ok(asked.l_type != free.l_type)
 }
 
 /// Windows can only ask by taking the lock, which closing `file` lets go.
