@@ -3028,6 +3028,8 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         reserver()?;
         return Ok(0);
     }
+    #[cfg(windows)]
+    stop_signal::ignore_on_a_console_of_its_own()?;
     let path = env
         .iter()
         .find(|(name, _)| name == "PATH")

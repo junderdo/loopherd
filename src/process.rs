@@ -1247,18 +1247,14 @@ fn is_platform_package_claude(exe: &Path) -> bool {
 #[cfg(test)]
 pub use fake::{CLAUDE, FakeProcs, NODE, NPM_CLI, PANE_SHELL};
 
-/// This test binary started suspended with `args`, so it runs nothing and
-/// stays until killed.
-#[cfg(all(test, windows))]
-pub fn suspended_child(args: &[&str]) -> std::process::Child {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-
-    std::process::Command::new(std::env::current_exe().unwrap())
-        .args(args)
-        .creation_flags(CREATE_SUSPENDED)
-        .spawn()
-        .unwrap()
+/// Whether no other process shares this process's console.
+#[cfg(windows)]
+pub fn alone_on_its_console() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut pids = [0u32; 1];
+    // SAFETY: `pids` holds the one entry the call is told it holds; a
+    // longer list only makes it return the count.
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 1) == 1 }
 }
 
 /// Whether this process is alone on a console no window shows, and a console
@@ -1267,7 +1263,7 @@ pub fn suspended_child(args: &[&str]) -> std::process::Child {
 pub fn alone_on_a_hidden_console_its_children_share() -> bool {
     use windows_sys::Win32::System::Console::GetConsoleWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    let alone = on_this_console() == [std::process::id()];
+    let alone = alone_on_its_console();
     let shared = a_console_child_joins_this_console();
     // SAFETY: neither call takes a pointer, and a null window is never visible.
     let shown = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
@@ -1277,11 +1273,9 @@ pub fn alone_on_a_hidden_console_its_children_share() -> bool {
 /// Starts a console program with no creation flags, as a broker starts git.
 #[cfg(all(test, windows))]
 fn a_console_child_joins_this_console() -> bool {
-    use std::os::windows::process::CommandExt;
     use std::time::{Duration, Instant};
     let mut waits_for_input = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "set /p line="])
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1307,6 +1301,20 @@ fn on_this_console() -> Vec<u32> {
     let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } as usize;
     assert!(count <= pids.len(), "{count} processes share this console");
     pids[..count].to_vec()
+}
+
+/// This test binary started suspended with `args`, so it runs nothing and
+/// stays until killed.
+#[cfg(all(test, windows))]
+pub fn suspended_child(args: &[&str]) -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .unwrap()
 }
 
 #[cfg(test)]
