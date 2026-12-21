@@ -11,7 +11,8 @@ use crate::continuation::{follow_recorded, live_for};
 use crate::ledger::{Ledger, Process};
 use crate::process::{self, Claim, Procs};
 
-/// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and `$CLAUDE_PID`.
+/// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and the Claude
+/// that fired it.
 pub struct Pane<'a> {
     pub id: &'a str,
     pub socket: Option<&'a Path>,
@@ -23,7 +24,8 @@ pub struct Pane<'a> {
 /// Points the member in `pane` at the session `input` starts; returns the
 /// member's name if it did. Once the member's Claude process is known, its
 /// session changes are adopted whatever the source and other processes' are
-/// not; until then only `clear` and `resume` are. A pane matched without an
+/// not, nor are any while the firing Claude can't be found; until then only
+/// `clear` and `resume` are. A pane matched without an
 /// exact socket, one hosted on another machine, or a session another live
 /// member owns, changes nothing.
 /// Sessions are taken as `live_session` resolves them, and a recorded one
@@ -82,6 +84,14 @@ pub fn session_hook(
             }
             Claim::Declined => from_clear_or_resume,
         },
+        None if process::live(procs, member.process).is_some() => {
+            warn(format!(
+                "ignored a session start in {}'s pane from a Claude that can't be found; its process is {}",
+                member.name,
+                member.process.map_or(0, |p| p.pid)
+            ));
+            return Ok(None);
+        }
         None => from_clear_or_resume,
     };
     if !adopt || member.session_id.as_deref() == Some(session.as_str()) {
@@ -643,6 +653,110 @@ mod tests {
             &start("resume", "s1"),
         );
         assert_eq!(who, None);
+    }
+
+    /// The hook `hook` under `procs`, with `$CLAUDE_PID` set to `env`: what
+    /// it named and what it said.
+    fn fire(
+        l: &mut MemLedger,
+        procs: &FakeProcs,
+        env: Option<&str>,
+        hook: u32,
+        source: &str,
+    ) -> (Option<String>, Vec<String>) {
+        let pane = Pane {
+            id: "w1:p1",
+            socket: Some(Path::new(SOCKET)),
+            claude_pid: process::claude_pid(procs, env, hook),
+            lineage: &crate::process::lineage(procs, hook),
+        };
+        let mut said = vec![];
+        let who = session_hook(
+            l,
+            procs,
+            &pane,
+            start(source, "new").as_bytes(),
+            &|s| s.to_string(),
+            &mut |w| said.push(w),
+        )
+        .unwrap();
+        (who, said)
+    }
+
+    fn live_member() -> MemLedger {
+        ledger(vec![claimed(
+            member("lh-1", "w1:p1", Some(SOCKET), "old"),
+            30,
+            300,
+        )])
+    }
+
+    /// [`FakeProcs::pane`] with a hook under the pane's shell, no Claude above it.
+    fn no_claude_above_hook() -> FakeProcs {
+        let mut p = FakeProcs::pane();
+        p.add(25, "/bin/sh", 20, 250);
+        p.add(26, "/usr/bin/loopherd", 25, 260);
+        p
+    }
+
+    #[test]
+    fn a_daemon_hosted_claude_never_moves_a_live_members_session() {
+        for source in ["resume", "clear"] {
+            for env in [None, Some("30"), Some("99")] {
+                let mut l = live_member();
+                let (who, said) = fire(&mut l, &FakeProcs::daemon_hosted(), env, 56, source);
+                assert_eq!(who, None, "{source} {env:?}");
+                assert_eq!(session_of(&l, "lh-1").as_deref(), Some("old"));
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(said[0].contains("lh-1") && said[0].contains("process 50"));
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_live_process_and_no_firing_claude_no_source_moves_the_session() {
+        for source in ["startup", "resume", "clear", "fork", "compact"] {
+            let mut l = live_member();
+            let (who, said) = fire(&mut l, &no_claude_above_hook(), None, 26, source);
+            assert_eq!(who, None, "{source}");
+            assert_eq!(session_of(&l, "lh-1").as_deref(), Some("old"), "{source}");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].contains("lh-1") && said[0].contains("its process is 30"),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_no_live_process_and_no_firing_claude_a_clear_or_resume_is_adopted() {
+        for source in ["clear", "resume"] {
+            let mut gone = ledger(vec![claimed(
+                member("lh-1", "w1:p1", Some(SOCKET), "old"),
+                30,
+                299,
+            )]);
+            let mut never = ledger(vec![member("lh-1", "w1:p1", Some(SOCKET), "old")]);
+            for l in [&mut gone, &mut never] {
+                let (who, _) = fire(l, &no_claude_above_hook(), None, 26, source);
+                assert_eq!(who.as_deref(), Some("lh-1"), "{source}");
+                assert_eq!(session_of(l, "lh-1").as_deref(), Some("new"), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_members_own_clear_is_adopted_with_or_without_claude_pid() {
+        let mut procs = FakeProcs::pane();
+        procs.add(35, "/bin/sh", 30, 350);
+        procs.add(36, "/usr/bin/loopherd", 35, 360);
+        for env in [None, Some("30")] {
+            let mut l = live_member();
+            let (who, said) = fire(&mut l, &procs, env, 36, "clear");
+            assert_eq!(who.as_deref(), Some("lh-1"), "{env:?}");
+            assert_eq!(session_of(&l, "lh-1").as_deref(), Some("new"), "{env:?}");
+            assert!(said.is_empty(), "{said:?}");
+        }
     }
 
     #[test]
