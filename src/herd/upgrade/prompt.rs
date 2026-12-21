@@ -1,4 +1,4 @@
-//! Lead prompt edits, made only where each fragment they replace appears
+//! Lead and grill prompt edits, made only where each fragment they replace appears
 //! exactly once (D157). Anchored ones insert before, insert after, or replace
 //! one fragment.
 
@@ -175,6 +175,65 @@ impl PromptEdit for Anchored {
     }
 }
 
+/// Sentences reworded, each replaced only where it appears once.
+pub struct Reworded {
+    /// A fragment init always writes once the prompt has the change.
+    pub has: &'static str,
+    /// What a prompt that needs the change still says; one without it needs none.
+    pub needs: &'static str,
+    /// Each old sentence and the text that replaces it.
+    pub sentences: &'static [(&'static str, &'static str)],
+    /// Where the sentences are, as a person reads it.
+    pub place: &'static str,
+}
+
+impl PromptEdit for Reworded {
+    fn replacements(&self, prompt: &str) -> Placed<Vec<(String, String)>> {
+        if prompt.contains(self.has) || !prompt.contains(self.needs) {
+            return Placed::Has;
+        }
+        let ending = LineEnding::of(prompt);
+        let needs = ending.apply(self.needs);
+        let reworded: usize = (self.sentences.iter())
+            .map(|(old, _)| ending.apply(old).matches(&needs).count())
+            .sum();
+        let needing = prompt.matches(&needs).count();
+        if needing > reworded {
+            return Placed::Unplaced { matches: needing };
+        }
+        let mut found = vec![];
+        for (old, new) in self.sentences {
+            let old = ending.apply(old);
+            let matches = prompt.matches(&old).count();
+            if matches != 1 {
+                return Placed::Unplaced { matches };
+            }
+            found.push((prompt.find(&old), old, ending.apply(new)));
+        }
+        found.sort_by_key(|(at, ..)| *at);
+        Placed::Edited(found.into_iter().map(|(_, old, new)| (old, new)).collect())
+    }
+
+    fn unplaced(&self, matches: usize) -> String {
+        match matches {
+            0 => "a sentence it rewords is not".into(),
+            n => format!(
+                "a sentence it rewords, or {:?} outside them, appears {n} times",
+                self.needs
+            ),
+        }
+    }
+
+    fn place_name(&self) -> String {
+        self.place.into()
+    }
+
+    fn snippet(&self, _prompt: &str) -> String {
+        let news: Vec<&str> = self.sentences.iter().map(|(_, new)| *new).collect();
+        news.join("\n\n")
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Quotes {
     Escaped,
@@ -277,6 +336,44 @@ mod tests {
         assert_eq!(
             REPLACE.place("Watch, re-arm. Feed."),
             Placed::Edited("Watch, re-arm but on \"drained\". Feed.".into())
+        );
+    }
+
+    const REWORDED: Reworded = Reworded {
+        has: "focus-shepherd",
+        needs: "herdr focus",
+        sentences: &[
+            ("Run only report.", "Run report and focus-shepherd."),
+            ("Run herdr focus.", "Run focus-shepherd."),
+        ],
+        place: "the grill's rules and its last step",
+    };
+
+    #[test]
+    fn rewording_replaces_each_sentence_in_its_own_line_ending() {
+        assert_eq!(
+            REWORDED.place("A.\r\nRun herdr focus.\r\nB. Run only report."),
+            Placed::Edited("A.\r\nRun focus-shepherd.\r\nB. Run report and focus-shepherd.".into())
+        );
+        assert_eq!(REWORDED.place("Run focus-shepherd."), Placed::Has);
+        assert_eq!(REWORDED.place("Run only report."), Placed::Has);
+    }
+
+    #[test]
+    fn rewording_that_would_leave_what_it_needs_elsewhere_changes_nothing() {
+        let prompt = "Run only report. Run herdr focus.\n  Then run herdr focus.";
+        assert_eq!(REWORDED.place(prompt), Placed::Unplaced { matches: 2 });
+    }
+
+    #[test]
+    fn rewording_with_a_sentence_missing_or_repeated_changes_nothing() {
+        assert_eq!(
+            REWORDED.place("Run herdr focus."),
+            Placed::Unplaced { matches: 0 }
+        );
+        assert_eq!(
+            REWORDED.place("Run only report. Run herdr focus. Run herdr focus."),
+            Placed::Unplaced { matches: 2 }
         );
     }
 

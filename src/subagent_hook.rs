@@ -30,6 +30,7 @@ pub fn subagent_hook(
     input: &[u8],
     now: SystemTime,
     live: &dyn Fn(&str) -> String,
+    backgrounded: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<String>> {
     let Some((event, mut subagent)) = parse(input) else {
         return Ok(None);
@@ -40,21 +41,21 @@ pub fn subagent_hook(
     else {
         return Ok(None);
     };
-    let member = match follow_recorded(ledger, &entries, member, live) {
+    let member = match follow_recorded(ledger, &entries, member, live, backgrounded) {
         Ok(followed) => followed.unwrap_or_else(|| member.clone()),
         // Compared as if moved, so the subagent isn't dropped against a stale session.
         Err(_) => AgentRecord {
             session_id: member
                 .session_id
                 .as_deref()
-                .map(|s| live_for(&entries, member, s, live)),
+                .map(|s| live_for(&entries, member, s, live, backgrounded)),
             ..member.clone()
         },
     };
     let session = subagent
         .session
         .as_deref()
-        .map(|s| live_for(&entries, &member, s, live));
+        .map(|s| live_for(&entries, &member, s, live, backgrounded));
     if let (Some(ours), Some(theirs)) = (&member.session_id, &session)
         && ours != theirs
     {
@@ -186,6 +187,16 @@ mod tests {
     }
 
     fn run(ledger: &mut MemLedger, dir: &Path, input: &str) -> Option<String> {
+        run_continued(ledger, dir, input, &|s| s.to_string(), &|_| None)
+    }
+
+    fn run_continued(
+        ledger: &mut MemLedger,
+        dir: &Path,
+        input: &str,
+        live: &dyn Fn(&str) -> String,
+        backgrounded: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let pane = Pane {
             id: "w1:p1",
             socket: Some(Path::new(SOCKET)),
@@ -197,7 +208,8 @@ mod tests {
             &pane,
             input.as_bytes(),
             at(0),
-            &|s| s.to_string(),
+            live,
+            backgrounded,
         )
         .unwrap()
     }
@@ -289,6 +301,41 @@ mod tests {
             entries[0].at,
             humantime::format_rfc3339_nanos(at(0)).to_string()
         );
+    }
+
+    fn continued(session: &str) -> String {
+        match session {
+            "stub" => "live".into(),
+            other => other.into(),
+        }
+    }
+
+    #[test]
+    fn a_member_whose_session_continued_is_moved_to_the_live_one() {
+        let (claude, mail) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut l = ledger(vec![member("lh-1", "w1:p1", "stub")]);
+        let t = transcript(claude.path(), "live");
+        let input = start_input(&t, "live", "a1f", "reviewer");
+
+        let named = run_continued(&mut l, mail.path(), &input, &continued, &|_| None);
+
+        assert_eq!(named.as_deref(), Some("lh-1"));
+        assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn a_continuation_into_a_background_session_is_not_followed() {
+        let (claude, mail) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut l = ledger(vec![member("lh-1", "w1:p1", "stub")]);
+        let t = transcript(claude.path(), "live");
+        let input = start_input(&t, "live", "a1f", "reviewer");
+        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+
+        let named = run_continued(&mut l, mail.path(), &input, &continued, &listed);
+
+        assert_eq!(named, None);
+        assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("stub"));
+        assert!(bodies(mail.path(), "lh-1").is_empty());
     }
 
     #[test]

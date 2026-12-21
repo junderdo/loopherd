@@ -49,6 +49,7 @@ A herd can span machines: one runs `serve` and the others `join` it. See
 | `land <pr> <sha>` | From a lead, wait for the PR's checks on that head, gate it, then merge it when `[lead] merge` is on, else ask the human; a failure wakes the lead with a `land` report. |
 | `lock <path>` | From a member's pane, take one more Git LFS lock, failing at once with its holder when it is held elsewhere. |
 | `report "<text>"` | From a member's pane, leave a report for whoever watches it (`--kind done\|question\|note`). |
+| `focus-shepherd` | From an attended member's pane, focus the live shepherd only while the human is still in that pane (`--if-on <pane>`, default `$HERDR_PANE_ID`); otherwise change nothing. Always exits 0, printing what it did (D402). |
 
 ## Watch
 

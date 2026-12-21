@@ -9228,7 +9228,9 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
             "push -u origin HEAD`",
             "gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account}",
             "the body ending with the line `Closes #{number}`.",
-            "`herdr agent focus {shepherd_pane}`",
+            "`loopherd focus-shepherd` to send them back. It focuses the shepherd only\n\
+             while the human is still in this pane",
+            "on `focused no\nshepherd`, tell them to switch back themselves",
             "Do no close-out after the merge",
         ],
     );
@@ -9239,7 +9241,7 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
 }
 
 #[test]
-fn the_grill_prompt_reports_its_handed_in_pr_as_its_one_loopherd_command() {
+fn the_grill_prompt_runs_only_report_and_focus_shepherd_of_loopherds_commands() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
 
@@ -9248,14 +9250,16 @@ fn the_grill_prompt_reports_its_handed_in_pr_as_its_one_loopherd_command() {
     assert_has(
         &prompt,
         &[
-            "Run no `loopherd` command but the one\n`report` under Outcome",
+            "Run no `loopherd` command but\n`report` under Outcome and `focus-shepherd` at the end",
             "loopherd report --kind done \"<PR link and one-line summary>\"",
         ],
     );
     assert!(!prompt.contains("Run no `loopherd report`"), "{prompt}");
+    assert!(!prompt.contains("herdr agent focus"), "{prompt}");
     let hand_in = prompt.find("gh pr create").unwrap();
     let report = prompt.find("loopherd report --kind done").unwrap();
-    assert!(hand_in < report, "{prompt}");
+    let focus = prompt.find("`loopherd focus-shepherd` to send").unwrap();
+    assert!(hand_in < report && report < focus, "{prompt}");
 }
 
 #[test]

@@ -16,9 +16,9 @@ on it beside you: `scripts/trello move LH-{card} "In Progress"`, then comment
 `claimed by {name}`.
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
-PR's merge reaches the herd's watch. Run no `loopherd` command but the one
-`report` under Outcome: no `feed`, `tell`, `add`, `spawn` or `retire`; the
-human is here.
+PR's merge reaches the herd's watch. Run no `loopherd` command but
+`report` under Outcome and `focus-shepherd` when you send the human back: no
+`feed`, `tell`, `add`, `spawn` or `retire`; the human is here.
 
 Once claimed, wait for background: the shepherd always sends it with
 `loopherd tell`, starting `Background for LH-{card}`, and only then brings
@@ -66,8 +66,10 @@ Outcome:
 
 When the conversation ends (cards approved, PR open and reported), tell the
 human you're done and that this pane stays open until the merge, then run
-`herdr agent focus {shepherd_pane}` to send them back. If that names no
-pane, tell them to switch back themselves.
+`loopherd focus-shepherd` to send them back. It focuses the shepherd only
+while the human is still in this pane, and says what it did: on `focused no
+shepherd`, tell them to switch back themselves; on `left focus alone`, they
+have moved on, so leave them be.
 
 Close-out, once the PR merges. In a led herd the lead usually closes the
 card out and reaps this pane first, so the steps below are best-effort.
@@ -103,8 +105,9 @@ MERGED:
    If that fails, tell the human to relay the line.
 3. If the close-out followed the human's word in this pane (they said it
    merged, or asked you to merge), tell them it's closed out, then run
-   `herdr agent focus {shepherd_pane}` to send them back. If that names no
-   pane, tell them to switch back themselves. A close-out the background loop
+   `loopherd focus-shepherd` to send them back, as at the end of the
+   conversation: on `focused no shepherd`, tell them to switch back
+   themselves. A close-out the background loop
    triggered on its own runs no focus: the human may be in another pane, and
    focusing would pull them out of it.
 Close out once. If you closed out on the human's word, stop the background

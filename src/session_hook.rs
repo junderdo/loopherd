@@ -29,13 +29,15 @@ pub struct Pane<'a> {
 /// exact socket, one hosted on another machine, or a session another live
 /// member owns, changes nothing.
 /// Sessions are taken as `live_session` resolves them, and a recorded one
-/// that resolves elsewhere is moved there first.
+/// that resolves elsewhere is moved there first, unless `backgrounded` names
+/// that one as running in the background.
 pub fn session_hook(
     ledger: &mut dyn Ledger,
     procs: &dyn Procs,
     pane: &Pane,
     input: &[u8],
     live_session: &dyn Fn(&str) -> String,
+    backgrounded: &dyn Fn(&str) -> Option<String>,
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<String>> {
     let Some((source, session)) = parse(input) else {
@@ -54,9 +56,9 @@ pub fn session_hook(
     }) else {
         return Ok(None);
     };
-    let followed = follow_recorded(ledger, &entries, member, live_session)?;
+    let followed = follow_recorded(ledger, &entries, member, live_session, backgrounded)?;
     let member = followed.as_ref().unwrap_or(member);
-    let session = live_for(&entries, member, &session, live_session);
+    let session = live_for(&entries, member, &session, live_session, backgrounded);
     if live().any(|e| e.name != member.name && e.session_id.as_deref() == Some(session.as_str())) {
         return Ok(None);
     }
@@ -195,6 +197,7 @@ mod tests {
             &pane,
             input.as_bytes(),
             &|s| s.to_string(),
+            &|_| None,
             &mut |_| {},
         )
         .unwrap()
@@ -208,6 +211,14 @@ mod tests {
     }
 
     fn run_continued(ledger: &mut MemLedger, input: &str) -> Option<String> {
+        run_listed(ledger, input, &|_| None)
+    }
+
+    fn run_listed(
+        ledger: &mut MemLedger,
+        input: &str,
+        backgrounded: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let pane = Pane {
             id: "w1:p1",
             socket: Some(Path::new(SOCKET)),
@@ -221,6 +232,7 @@ mod tests {
             &pane,
             input.as_bytes(),
             &continued,
+            backgrounded,
             &mut |_| {},
         )
         .unwrap()
@@ -231,6 +243,18 @@ mod tests {
         let mut l = ledger(vec![member("lh-1", "w1:p1", Some(SOCKET), "stub")]);
         run_continued(&mut l, &start("startup", "unrelated"));
         assert_eq!(session_of(&l, "lh-1").as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn a_continuation_into_a_background_session_is_not_followed_on_any_start() {
+        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+        let mut l = ledger(vec![member("lh-1", "w1:p1", Some(SOCKET), "stub")]);
+        run_listed(&mut l, &start("startup", "unrelated"), &listed);
+        assert_eq!(session_of(&l, "lh-1").as_deref(), Some("stub"));
+
+        let mut l = ledger(vec![member("lh-1", "w1:p1", Some(SOCKET), "old")]);
+        run_listed(&mut l, &start("resume", "stub"), &listed);
+        assert_eq!(session_of(&l, "lh-1").as_deref(), Some("stub"));
     }
 
     #[test]
@@ -625,6 +649,7 @@ mod tests {
             &pane,
             start("fork", "n").as_bytes(),
             &|s| s.to_string(),
+            &|_| None,
             &mut |w| said.push(w),
         )
         .unwrap();
@@ -677,6 +702,7 @@ mod tests {
             &pane,
             start(source, "new").as_bytes(),
             &|s| s.to_string(),
+            &|_| None,
             &mut |w| said.push(w),
         )
         .unwrap();
