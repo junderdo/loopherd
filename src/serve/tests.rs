@@ -1820,10 +1820,16 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         "handoff_set_aside",
         "pane_state",
     ];
-    for verb in ["tell", "feed", "pause", "resume", "mark_read", "reserve"]
-        .into_iter()
-        .chain(host_verbs)
-    {
+    let operator_verbs = [
+        "tell",
+        "feed",
+        "pause",
+        "resume",
+        "mark_read",
+        "reserve",
+        "herd_get",
+    ];
+    for verb in operator_verbs.into_iter().chain(host_verbs) {
         let write_id = format!("op-{verb}");
         assert!(
             operator.append("alpha", &write_id, request(verb)).is_ok(),
@@ -1838,7 +1844,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 14);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 15);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))

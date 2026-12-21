@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow};
 use crate::herdr::Herdr;
 use crate::ledger::Ledger;
 use crate::matching::{follow_continued, live_agent};
+use crate::retire::refuse_hosted_elsewhere;
 
 /// How many lines `loopherd read` gives unless asked for more.
 pub const DEFAULT_LINES: usize = 40;
@@ -13,12 +14,14 @@ pub const DEFAULT_LINES: usize = 40;
 pub const MAX_READ_LINES: usize = 1000;
 
 /// The last `lines` lines of member `name`'s live agent, unwrapped, at most
-/// [`MAX_READ_LINES`]. Read-only.
+/// [`MAX_READ_LINES`]. Read-only. Refuses a member another machine hosts, whose
+/// pane text stays there.
 pub fn read(herdr: &dyn Herdr, ledger: &dyn Ledger, name: &str, lines: usize) -> Result<String> {
     let record = ledger
         .entries()?
         .remove(name)
         .ok_or_else(|| anyhow!("no member is named {name}"))?;
+    refuse_hosted_elsewhere(&record, ledger.host())?;
     let mut agents = herdr.agents()?;
     follow_continued(herdr, &mut agents, [&record]);
     let agent =

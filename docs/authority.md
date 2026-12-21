@@ -313,6 +313,10 @@ live ([D322](decisions/D322.md)):
   Like `reports`, it keeps its place on this machine only, so the host's
   watch and this one each see everything. The first `watch` here starts
   from now.
+- **`loopherd stats`** reports from the host's herd log: every machine's
+  members, their reports and the herd's gate runs. Tokens are those recorded
+  when a member retired; an open member's, and a lead's, show only on the
+  machine that holds its Claude transcripts.
 
 `loopherd doctor` adds an `authority` check that the host answers.
 
@@ -325,6 +329,9 @@ printed and exits with its code:
 - **`loopherd feed <herd>`**, with `--dry-run` and `--ready-timeout`.
 - **`loopherd pause <herd>`** or `--all`, with `--reason`, and
   **`loopherd resume <herd>`** or `--all`: one request per herd.
+- **`loopherd herd get <herd> <key>`** prints the value in the host's herd
+  file ([D410](decisions/D410.md)). It waits its turn behind a request the
+  host is running, such as a long feed.
 
 ```text
 $ loopherd pause alpha --reason lunch
@@ -393,8 +400,24 @@ loopherd restart: `restart` runs on the herd's host; this machine is joined to h
 ```
 
 They are `restart`, `view`, `init` and `herd set`, `unset`, `upgrade` and
-`remove`. `read` refuses too: it shows
-a member's screen, which never leaves the host.
+`remove`.
+
+`read` prints the screen of a member this machine hosts, offline too. A
+member's screen never leaves its host, so for one hosted elsewhere it
+refuses, naming the host ([D410](decisions/D410.md)):
+
+```text
+loopherd read: refused: lh-1 runs on 192.168.1.20; run it there
+```
+
+These act on this machine alone, joined or not:
+
+| Command | Why it runs here |
+|---|---|
+| `setup`, `lead-defaults` | They edit this machine's `config.toml`, which is never served. |
+| `gate` | It is this machine's own lead's gate, run in this machine's repo as its account. |
+| `lock` | Git LFS locks live on the git host, so every machine asks it directly. |
+| `report`, `handoff`, `land` and a lead's `broker` | They serve this machine's own members and lead, whose records, panes and worktrees are here. |
 
 A joined machine may run its own lead of a herd, beside the host's
 ([D369](decisions/D369.md), [D384](decisions/D384.md)):
@@ -603,9 +626,10 @@ loopherd host
 ```
 
 It publishes the herds' state and members' pane states, and runs the
-`tell`, `feed`, `pause`, `resume` and `mark_read` requests other machines
-send, each once, answering under this machine's device name. It keeps its
-place in the state dir, so a restart neither skips nor repeats a request.
+`tell`, `feed`, `pause`, `resume`, `herd_get` and `mark_read` requests
+other machines send, each once, answering under this machine's device name.
+It keeps its place in the state dir, so a restart neither skips nor repeats
+a request.
 Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
 starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.

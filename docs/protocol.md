@@ -157,7 +157,8 @@ beside the devices:
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
   requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
-  `reserve`, as feeding is (D369 item 8), and the eight host verbs, which the runner limits to the sending device's
+  `reserve`, as feeding is (D369 item 8), `herd_get`, which reads a value of
+  the definition the fold already serves them (D410), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
   person's role before it is appended; one the role doesn't allow is
@@ -344,6 +345,7 @@ stores and credentials, and appends a `request.done` answering it.
 | `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
 | `resume` | | `loopherd resume <herd>` |
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
+| `herd_get` | `key`, a dotted key of the herd file | `loopherd herd get <herd> <key>`: `message` is the value as TOML; an unset key answers `code` 1 |
 | `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
 | `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
 | `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
@@ -437,6 +439,8 @@ line per line. Its write ID is `authority:done-<seq>`, or
   `member_removed` of a member already gone. A `mailbox_append` past the
   mailbox's end, or over a different entry, fails with `code` 1. A host
   verb's `request.done` with `code` 0 wakes no `watch`.
+- **A `herd_get`'s answer** wakes no `watch`, whatever its `code`: it changes
+  nothing, and its sender is waiting for it.
 - **Started by.** A member a `feed` request starts records the request's
   person as `started_by`, `{"person": <id>, "name": <name>}`, and its
   prompt's `{requested_by}` names them. A request with no `actor` was
