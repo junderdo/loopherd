@@ -232,7 +232,7 @@ pane, `retire --close` focuses the live shepherd's pane, as the view's `s`
 finds it, else that recorded pane, else warns and leaves focus to herdr.
 The member hands the human back itself with `loopherd focus-shepherd`,
 which focuses the live shepherd only while the human is still in its pane,
-and otherwise leaves focus where they went ([D401](decisions/D401.md)). A
+and otherwise leaves focus where they went ([D402](decisions/D402.md)). A
 grill prompt that `init` wrote before that runs `herdr agent focus
 {shepherd_pane}` instead: `loopherd herd upgrade` offers
 `grill-focus-shepherd` to reword it. A grill prompt edited by hand is shown

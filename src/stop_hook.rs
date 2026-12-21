@@ -17,7 +17,8 @@ use crate::process::{self, Claim, Procs};
 use crate::report::{Background, Body, Entry, Mailboxes, Stop, Tally, Unknown, member_of_own_pane};
 use crate::shepherd_resume::{Place, StopAt};
 
-/// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and `$CLAUDE_PID`.
+/// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and the Claude
+/// that fired it.
 pub struct Pane<'a> {
     pub id: &'a str,
     pub socket: Option<&'a Path>,
@@ -43,7 +44,7 @@ pub enum Stopped {
 /// the test, and a stop from it carries the member's current session into the
 /// ledger; otherwise the hook tries to claim the process. A Claude that isn't
 /// the pane's top-level one is dropped; if the claim fails for another reason,
-/// or there is no usable `$CLAUDE_PID`, sessions are compared. Sessions are
+/// or the firing Claude can't be found, sessions are compared. Sessions are
 /// taken as `live` resolves them, and a recorded one that resolves elsewhere
 /// is moved there first.
 #[allow(clippy::too_many_arguments)]
@@ -1025,6 +1026,30 @@ mod tests {
             ["dropped a stop from process 50 in lh-1's pane; its process is 30"]
         );
         assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("sess-a"));
+    }
+
+    #[test]
+    fn a_stop_from_a_daemon_hosted_claude_inheriting_the_members_claude_pid_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let procs = FakeProcs::daemon_hosted();
+        let mut l = claimed(Some("sess-a"), 30, 300);
+        let mut warnings = vec![];
+        let who = run_as(
+            &mut l,
+            &procs,
+            crate::process::claude_pid(&procs, Some("30"), 56),
+            dir.path(),
+            "w1:p1",
+            Some(SOCKET),
+            &stop_from("sess-a"),
+            &mut |w| warnings.push(w),
+        );
+        assert_eq!(who, None);
+        assert_eq!(mailbox(dir.path(), "lh-1"), "");
+        assert_eq!(
+            warnings,
+            ["dropped a stop from process 50 in lh-1's pane; its process is 30"]
+        );
     }
 
     #[test]
