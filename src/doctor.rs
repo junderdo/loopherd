@@ -7231,6 +7231,35 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_config_dirs_settings_that_loosen_a_leads_sandbox_fail() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let config_dir = m.dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let file = config_dir.join("settings.json");
+        std::fs::write(&file, r#"{"sandbox": {"excludedCommands": ["docker *"]}}"#).unwrap();
+        m.setup.as_mut().unwrap().paths.claude_config_dir = Some(config_dir);
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            problems.iter().any(|p| p.starts_with(&format!(
+                "failure herd h sandbox settings: {}: sandbox.excludedCommands runs \"docker *\" \
+                 outside it",
+                file.display()
+            ))),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn a_leads_repo_inside_claudes_temp_dir_fails_under_require_and_warns_under_prefer() {
         let mut m = machine(&ALL);
         let os_tmp = tempfile::tempdir().unwrap();

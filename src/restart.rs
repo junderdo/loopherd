@@ -2512,6 +2512,34 @@ mod tests {
     }
 
     #[test]
+    fn a_running_lead_whose_claude_config_dirs_settings_loosen_its_sandbox_is_refused() {
+        let w = World::new();
+        w.prepared();
+        let config_dir = w.state.path().join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let file = config_dir.join("settings.json");
+        fs::write(&file, r#"{"sandbox": {"excludedCommands": ["docker *"]}}"#).unwrap();
+        let paths = Paths {
+            claude_config_dir: Some(config_dir),
+            ..w.paths()
+        };
+        let mut running = record("lh-1");
+        running.claude_args = w.sandboxed_args();
+        as_lead(&mut running);
+
+        let checked = sandbox::check_running(&paths, &w.procs, &running, "h");
+
+        let shown = format!("{:#}", checked.err().unwrap());
+        assert!(
+            shown.contains(&format!(
+                "{}: sandbox.excludedCommands runs \"docker *\" outside it",
+                file.display()
+            )),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_lead_on_prefer_whose_user_settings_loosen_its_sandbox_is_restarted_with_a_warning() {
         let w = World::new();
         w.handed_off();
