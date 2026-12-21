@@ -415,6 +415,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D406](decisions/D406.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
 | [D407](decisions/D407.md) | Amends D178. A model's window matches by family and generation: Opus, Sonnet, Haiku, Fable and Mythos from version 5 on get 1M, 4.x stays listed, and any other name stays unknown at 200K. A percentage limit that grew because of it is noted once per member session and warned about by doctor (LH-1585). |
 | [D408](decisions/D408.md) | From LH-1592, amends D379 item 5: while its own `serve` is down (nobody holds the log's lock), the authority's host reserves names in its own log and feeds, saying so in one line; a `serve` that runs but fails still stops the feed, as does any failure on a joined machine or an `[authority] url` host; doctor warns when `[authority] listen` is set and no `serve` runs. |
+| [D409](decisions/D409.md) | From LH-1546 (settles LH-1328), amends D332. The phone page talks to the shepherd through a mailbox in the herd's log that its watch claims once and prints, never by typing in its pane. Only an owner's phone may send; trust, guards, credentials and discarding work wait for the terminal. The shepherd answers with `loopherd shepherd reply`, one thread per shepherd, and `[notify]` gains `shepherd_reply`, off by default. Built by LH-1596, then LH-1597. |
 
 ## Emerging model
 
