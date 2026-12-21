@@ -1,5 +1,6 @@
 //! Turns a request to stop (SIGINT or SIGTERM, or Ctrl+C or Ctrl+Break on a
-//! Windows console) into a flag a loop checks, so it can stop between steps.
+//! Windows console) into a flag a loop checks, so it can stop between steps;
+//! or, for a broker on a console of its own, into nothing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -64,4 +65,26 @@ fn install() -> Result<()> {
         anyhow::bail!("catch Ctrl+C: {}", std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Keeps Ctrl+C and Ctrl+Break from ending this process when it starts alone
+/// on its console, as a detached broker does: only a console program it runs
+/// could send them. On a console it shares, as a terminal's, they still end it.
+#[cfg(windows)]
+pub fn ignore_on_a_console_of_its_own() -> Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    if !crate::process::alone_on_its_console() {
+        return Ok(());
+    }
+    // SAFETY: the handler touches no memory.
+    if unsafe { SetConsoleCtrlHandler(Some(swallow), 1) } == 0 {
+        anyhow::bail!("ignore Ctrl+Break: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn swallow(event: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT).into()
 }
