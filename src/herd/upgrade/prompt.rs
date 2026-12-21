@@ -193,6 +193,14 @@ impl PromptEdit for Reworded {
             return Placed::Has;
         }
         let ending = LineEnding::of(prompt);
+        let needs = ending.apply(self.needs);
+        let reworded: usize = (self.sentences.iter())
+            .map(|(old, _)| ending.apply(old).matches(&needs).count())
+            .sum();
+        let needing = prompt.matches(&needs).count();
+        if needing > reworded {
+            return Placed::Unplaced { matches: needing };
+        }
         let mut found = vec![];
         for (old, new) in self.sentences {
             let old = ending.apply(old);
@@ -209,7 +217,10 @@ impl PromptEdit for Reworded {
     fn unplaced(&self, matches: usize) -> String {
         match matches {
             0 => "a sentence it rewords is not".into(),
-            n => format!("a sentence it rewords appears {n} times"),
+            n => format!(
+                "a sentence it rewords, or {:?} outside them, appears {n} times",
+                self.needs
+            ),
         }
     }
 
@@ -346,6 +357,12 @@ mod tests {
         );
         assert_eq!(REWORDED.place("Run focus-shepherd."), Placed::Has);
         assert_eq!(REWORDED.place("Run only report."), Placed::Has);
+    }
+
+    #[test]
+    fn rewording_that_would_leave_what_it_needs_elsewhere_changes_nothing() {
+        let prompt = "Run only report. Run herdr focus.\n  Then run herdr focus.";
+        assert_eq!(REWORDED.place(prompt), Placed::Unplaced { matches: 2 });
     }
 
     #[test]

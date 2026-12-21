@@ -1981,8 +1981,17 @@ merge = false # the human merges
 
     /// A herd with init's grill, whose prompt file holds `prompt`.
     fn grilled(prompt: &str) -> (tempfile::TempDir, Paths) {
+        grilled_with(prompt, "\"number\"")
+    }
+
+    /// A herd whose grill takes `params` and whose prompt file holds `prompt`.
+    fn grilled_with(prompt: &str, params: &str) -> (tempfile::TempDir, Paths) {
+        let herd = GRILLLESS.replace(
+            "repo = \"/src/repo\"\n",
+            "repo = \"/src/repo\"\ngh_account = \"snuedev\"\n",
+        );
         let (dir, paths) = herds(&format!(
-            "{GRILLLESS}\n[template.grill]\nparams = [\"number\"]\nattended = true\n\
+            "{herd}\n[template.grill]\nparams = [{params}]\nattended = true\n\
              prompt_file = \"h-grill.md\"\n"
         ));
         fs::write(paths.herds_dir().join("h-grill.md"), prompt).unwrap();
@@ -2020,6 +2029,29 @@ merge = false # the human merges
         assert_eq!(
             answered(&paths, Some("h"), "", &[]),
             "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn a_grill_prompt_that_would_keep_a_raw_focus_is_shown_the_step_and_offered_again() {
+        let old =
+            include_str!("../../tests/fixtures/upgrade/repo-grill-prompt-before-focus-shepherd.md");
+        let (_dir, paths) = grilled_with(old, "\"card\", \"type\", \"slug\"");
+
+        let printed = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(printed.contains("grill-focus-shepherd — "), "{printed}");
+        assert!(
+            printed.contains("`loopherd focus-shepherd` to send them back."),
+            "{printed}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
+            old
+        );
+        assert!(
+            answered(&paths, Some("h"), "\n", &[]).contains("grill-focus-shepherd — "),
+            "a second run must offer it again"
         );
     }
 
