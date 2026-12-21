@@ -254,7 +254,25 @@ async function follow() {
   unpaired();
 }
 
-const code = new URLSearchParams(location.hash.slice(1)).get("code");
-if (code) pairing(code);
-else if (localStorage.getItem(TOKEN)) follow();
-else unpaired();
+async function alreadyPaired() {
+  if (!localStorage.getItem(TOKEN)) return false;
+  try {
+    await api("GET", "/v1/phone/state");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function start() {
+  const code = new URLSearchParams(location.hash.slice(1)).get("code");
+  if (code && !(await alreadyPaired())) return pairing(code);
+  if (code) {
+    history.replaceState(null, "", "/phone");
+    toast(`This phone is already paired as ${localStorage.getItem(DEVICE) || "phone"}`);
+  }
+  if (localStorage.getItem(TOKEN)) follow();
+  else unpaired();
+}
+
+start();
