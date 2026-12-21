@@ -1,0 +1,286 @@
+//! `loopherd feed` and `doctor` while the authority a machine feeds through is down.
+
+mod brokers;
+mod fakes;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use brokers::Broker;
+use serde_json::{Value, json};
+
+const HERDR: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "status server") echo '{"status": "running", "socket": "/run/desk/herdr.sock"}' ;;
+  "agent list") echo '{"result": {"agents": []}}' ;;
+  "pane list") echo '{"result": {"panes": []}}' ;;
+  "tab list") echo '{"result": {"tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ws"}]}}' ;;
+  "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
+  "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
+  "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
+  "pane read") echo '$' ;;
+  "agent start") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": null}}}' ;;
+  "agent get") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s1"}}}}' ;;
+  *) echo '{"result": {}}' ;;
+esac
+"#;
+
+const NO_AGENTS: &str = r#"{"result": {"agents": []}}"#;
+
+const DOWN: &str = "warning: the authority is down, so names were checked in this machine's own \
+                    log; start `loopherd authority serve`";
+
+/// An address nothing answers and that refuses nothing: TEST-NET-1 (RFC 5737).
+const DROPS: &str = "https://192.0.2.1:7443";
+
+/// The URL of an address that hangs up on whoever connects. A port nothing
+/// listens on can't stand in: WSL2's mirrored networking drops the connection.
+fn hangs_up() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    url
+}
+
+const LISTENS: &str = "host = \"desk\"\n[authority]\nlisten = [\"127.0.0.1:7443\"]\n";
+
+/// A machine whose herd `alpha` queues the tasks `1` and `2`, with herdr faked.
+struct Machine {
+    root: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new(config_toml: &str) -> Machine {
+        let machine = Machine {
+            root: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir_all(machine.config().join("authority")).unwrap();
+        fs::create_dir_all(machine.config().join("herds")).unwrap();
+        fs::create_dir_all(machine.root.path().join("bin")).unwrap();
+        fs::write(machine.config().join("config.toml"), config_toml).unwrap();
+        fakes::executable(&machine.root.path().join("bin/herdr"), HERDR);
+        let repo = machine.root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = repo.display().to_string().replace('\\', "/");
+        let herd = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\n\
+             source = \"echo 1; echo 2\"\nmax = 2\n[worker]\nsandbox = \"off\"\n"
+        );
+        fs::write(machine.config().join("herds/alpha.toml"), herd).unwrap();
+        machine
+    }
+
+    /// Keeps a pairing with the authority at `url` in `file`.
+    fn pair(&self, file: &str, url: &str) {
+        let pairing = json!({"url": url, "device": "desk", "token": "t", "pin": "00".repeat(32)});
+        let path = self.config().join("authority").join(file);
+        fs::write(path, pairing.to_string()).unwrap();
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root.path().join("config")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state/loopherd")
+    }
+
+    fn loopherd(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+        command
+            .env_clear()
+            .envs(fakes::base_env())
+            .env("HOME", self.root.path())
+            .env("LOOPHERD_CONFIG_DIR", self.config())
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("HERDR_SOCKET_PATH", "/run/desk/herdr.sock")
+            .env("PATH", fakes::path_with([self.root.path().join("bin")]));
+        command
+    }
+
+    fn feed(&self) -> Output {
+        self.loopherd().args(["feed", "alpha"]).output().unwrap()
+    }
+
+    /// Feeds from the pane of `lead`, recorded here with `host`, through its broker.
+    fn feed_as_lead(&self, lead: &str, host: Value) -> Output {
+        fs::create_dir_all(self.state()).unwrap();
+        let record = json!({lead: {
+            "name": lead, "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+            "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+            "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": host,
+            "socket": "/run/desk/herdr.sock",
+        }});
+        fs::write(self.state().join("ledger.json"), record.to_string()).unwrap();
+        let agents = json!({"result": {"agents": [{
+            "name": lead, "pane_id": "w1:p-lead", "tab_id": "w1:t9", "agent_status": "idle",
+        }]}});
+        let herdr = HERDR.replace(NO_AGENTS, &agents.to_string());
+        fakes::executable(&self.root.path().join("bin/herdr"), herdr);
+        let path = fakes::path_with([self.root.path().join("bin")]);
+        let path = path.to_str().unwrap();
+        let _broker = Broker::start_with_path(self.loopherd(), &self.config(), lead, "alpha", path);
+        self.loopherd()
+            .args(["feed", "alpha"])
+            .env("HERDR_PANE_ID", "w1:p-lead")
+            .output()
+            .unwrap()
+    }
+
+    /// Keeps herd `alpha` as a joined machine's last sync with its authority left it.
+    fn sync_alpha(&self) {
+        let definition = fs::read_to_string(self.config().join("herds/alpha.toml")).unwrap();
+        let state = json!({
+            "herd": {"definition": definition, "prompts": {}}, "ledger": {}, "mailboxes": {},
+            "marks": {}, "paused": null, "gates": [], "handoffs": {}, "panes": {},
+        });
+        let pin_prefix = "00".repeat(8);
+        let cursors = self.state().join("authority/cursors").join(pin_prefix);
+        fs::create_dir_all(&cursors).unwrap();
+        let synced = json!({"cursor": 5, "state": state});
+        fs::write(cursors.join("alpha"), synced.to_string()).unwrap();
+    }
+
+    fn members(&self) -> Vec<String> {
+        let Ok(text) = fs::read(self.state().join("ledger.json")) else {
+            return vec![];
+        };
+        let ledger: Value = serde_json::from_slice(&text).unwrap();
+        ledger.as_object().unwrap().keys().cloned().collect()
+    }
+}
+
+fn lines(out: &Output) -> Vec<String> {
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().map(str::to_string).collect()
+}
+
+#[test]
+fn the_hosts_feed_starts_workers_while_its_serve_is_down_even_when_connections_are_dropped() {
+    let desk = Machine::new(LISTENS);
+    desk.pair("local.json", DROPS);
+
+    let started = Instant::now();
+    let out = desk.feed();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        lines(&out),
+        [
+            DOWN,
+            "added pr-1",
+            "added pr-2",
+            "alpha: 0 retired, 2 added, 0 skipped, 0 errors",
+        ]
+    );
+    assert_eq!(desk.members(), ["pr-1", "pr-2"]);
+    assert!(started.elapsed() < Duration::from_secs(60), "{started:?}");
+}
+
+#[test]
+fn a_leads_broker_on_the_host_feeds_while_serve_is_down() {
+    let desk = Machine::new(LISTENS);
+    desk.pair("local.json", DROPS);
+
+    let out = desk.feed_as_lead("lead-alpha", Value::Null);
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = lines(&out);
+    assert_eq!(said[..3], [DOWN, "added pr-1", "added pr-2"], "{out:?}");
+    assert_eq!(desk.members(), ["lead-alpha", "pr-1", "pr-2"]);
+}
+
+#[test]
+fn a_joined_machines_lead_feeds_nothing_while_the_authority_is_down() {
+    let url = hangs_up();
+    let laptop = Machine::new(&format!("authority = {url:?}\nhost = \"desk\"\n"));
+    laptop.pair("client.json", &url);
+    laptop.sync_alpha();
+
+    let out = laptop.feed_as_lead("lead-alpha-desk", json!("desk"));
+
+    refused_to_feed(&laptop, &out);
+}
+
+#[test]
+fn a_host_on_a_remote_authority_that_is_down_feeds_nothing() {
+    let url = hangs_up();
+    let config = format!("host = \"desk\"\n[authority]\nurl = {url:?}\n");
+    let desk = Machine::new(&config);
+    desk.pair("client.json", &url);
+
+    let out = desk.feed();
+
+    refused_to_feed(&desk, &out);
+}
+
+/// Whether `out` is a feed that stopped at its first reserve, starting nobody.
+fn refused_to_feed(machine: &Machine, out: &Output) {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = lines(out);
+    assert!(
+        said[0].starts_with("error: 1: reserve pr-1: reach https://")
+            && said[0].ends_with("check the authority is up; stopping"),
+        "{said:?}"
+    );
+    assert_eq!(said[1], "alpha: 0 retired, 0 added, 0 skipped, 1 error");
+    assert!(
+        machine
+            .members()
+            .iter()
+            .all(|name| !name.starts_with("pr-"))
+    );
+}
+
+struct Served(Child);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve_check(machine: &Machine) -> Option<Value> {
+    let out = machine
+        .loopherd()
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = json["checks"].as_array().or(json.as_array()).unwrap();
+    checks
+        .iter()
+        .find(|check| check["name"] == "authority serve")
+        .cloned()
+}
+
+#[test]
+fn doctor_warns_while_a_listening_machines_serve_is_down_naming_the_command_that_starts_it() {
+    let desk = Machine::new(LISTENS);
+
+    let down = serve_check(&desk).unwrap();
+    let mut serve = Served(
+        desk.loopherd()
+            .args(["authority", "serve", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut said = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(serve.0.stderr.as_mut().unwrap()),
+        &mut said,
+    )
+    .unwrap();
+    let up = serve_check(&desk).unwrap();
+
+    assert_eq!(down["status"], "warning", "{down}");
+    assert_eq!(down["fix"], "loopherd authority serve", "{down}");
+    assert_eq!(up["status"], "ok", "{said}{up}");
+    assert_eq!(serve_check(&Machine::new("host = \"desk\"\n")), None);
+}

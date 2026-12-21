@@ -18,6 +18,7 @@ impl Broker {
     /// Runs `loopherd`, which carries the test's environment, as lead
     /// `lead`'s broker for herd `herd`, and waits until it serves. Leashed
     /// to this test unless `loopherd` already sets or removes the leash.
+    #[allow(dead_code)] // Not every test file that starts a broker leaves its PATH unrecorded.
     pub fn start(loopherd: Command, config: &Path, lead: &str, herd: &str) -> Broker {
         let record = serde_json::json!({"herd": herd, "args": []});
         Broker::start_recorded(loopherd, config, lead, herd, record)
