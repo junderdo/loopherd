@@ -256,6 +256,9 @@ impl Session<'_> {
             return self.reply(&frame);
         }
         let mut body = body.clone();
+        if let Some(why) = crate::shepherd_mail::refused_on_socket(&body) {
+            return self.reply(&error_frame("forbidden", why, Some(write_id)));
+        }
         if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
             let holder = match self.current_holder() {
                 Ok(holder) => holder,

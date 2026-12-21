@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::authority::{Authority, Herds};
 use crate::herd_log::Event;
+use crate::shepherd_mail;
 
 /// The state of a herd that holds nothing yet.
 pub fn empty() -> Value {
@@ -25,6 +26,7 @@ pub fn empty() -> Value {
         "hosts": {},
         "waiting": {},
         "reservations": {},
+        "shepherd_messages": [],
     })
 }
 
@@ -109,6 +111,9 @@ pub fn fold(state: &mut Value, event: &Event) {
         "reservation" => {
             state["reservations"][member] =
                 json!({"card": body["card"], "host": body["host"], "at": body["at"]})
+        }
+        kind if kind.starts_with(shepherd_mail::KIND_PREFIX) => {
+            shepherd_mail::fold(&mut state["shepherd_messages"], event)
         }
         _ => {}
     }

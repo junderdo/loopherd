@@ -576,14 +576,16 @@ impl Store {
 }
 
 /// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
-/// `reserve`, as feeding is (D369 item 8), and `herd_get`, which reads what the fold serves them (D411).
-const OPERATOR_VERBS: [&str; 7] = [
+/// `reserve`, as feeding is (D369 item 8), `herd_get`, which reads what the fold serves them (D411), and `shepherd_claim`, as an operator
+/// may keep a herd (D409).
+const OPERATOR_VERBS: [&str; 8] = [
     "tell",
     "feed",
     "pause",
     "resume",
     "mark_read",
     "reserve",
+    "shepherd_claim",
     crate::host_loop::requests::HERD_GET,
 ];
 

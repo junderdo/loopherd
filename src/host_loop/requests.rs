@@ -21,6 +21,7 @@ use crate::process::Procs;
 use crate::report::Entry;
 use crate::requester::Requester;
 use crate::serve::{Person, Role, Trust};
+use crate::shepherd_mail;
 
 /// The exit code of a request refused without running anything.
 pub const REFUSED: i32 = 2;
@@ -135,7 +136,22 @@ pub enum Request {
         member: String,
         card: String,
     },
+    ShepherdTell {
+        text: String,
+        about: Option<String>,
+    },
+    ShepherdWithdraw {
+        message: u64,
+    },
+    ShepherdClaim {
+        message: u64,
+        /// The shepherd the claiming watch runs as.
+        shepherd: String,
+    },
 }
+
+/// The verbs of the messages the phone page sends a shepherd (D409), whose answers are news only to their sender.
+pub const SHEPHERD_VERBS: [&str; 3] = ["shepherd_tell", "shepherd_withdraw", "shepherd_claim"];
 
 /// The verb that reads a value of the herd's file, whose answer is news only to its sender.
 pub const HERD_GET: &str = "herd_get";
@@ -176,6 +192,9 @@ impl Request {
             Request::Note { .. } => "note",
             Request::Reap { .. } => "reap",
             Request::Reserve { .. } => "reserve",
+            Request::ShepherdTell { .. } => "shepherd_tell",
+            Request::ShepherdWithdraw { .. } => "shepherd_withdraw",
+            Request::ShepherdClaim { .. } => "shepherd_claim",
         }
     }
 
@@ -202,7 +221,10 @@ impl Request {
             | Request::Restart { .. }
             | Request::Note { .. }
             | Request::Reap { .. }
-            | Request::Reserve { .. } => None,
+            | Request::Reserve { .. }
+            | Request::ShepherdTell { .. }
+            | Request::ShepherdWithdraw { .. }
+            | Request::ShepherdClaim { .. } => None,
         }
     }
 
@@ -288,6 +310,17 @@ impl Request {
                 body["member"] = json!(member);
                 body["card"] = json!(card);
             }
+            Request::ShepherdTell { text, about } => {
+                body["text"] = json!(text);
+                if let Some(about) = about {
+                    body["about"] = json!(about);
+                }
+            }
+            Request::ShepherdWithdraw { message } => body["seq"] = json!(message),
+            Request::ShepherdClaim { message, shepherd } => {
+                body["seq"] = json!(message);
+                body["shepherd"] = json!(shepherd);
+            }
         }
         if let Some(member) = self.host_member() {
             body["member"] = json!(member);
@@ -307,6 +340,11 @@ impl Request {
             serde_json::from_value(body[key].clone())
                 .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
         }
+        let message = || {
+            body["seq"]
+                .as_u64()
+                .ok_or_else(|| format!("refused: a {} request needs seq", body["verb"]))
+        };
         let flag = |key: &str| body[key].as_bool().unwrap_or(false);
         let ready_timeout = || match body["ready_timeout"].as_u64() {
             None => Ok(60),
@@ -412,9 +450,25 @@ impl Request {
                 member: text("member")?,
                 card: text("card")?,
             }),
+            Some("shepherd_tell") => Ok(Request::ShepherdTell {
+                text: shepherd_mail::checked_text(&text("text")?)?,
+                about: match &body["about"] {
+                    Value::Null => None,
+                    Value::String(herd) => Some(herd.clone()),
+                    _ => return Err("refused: a shepherd_tell request's about is a herd".into()),
+                },
+            }),
+            Some("shepherd_withdraw") => Ok(Request::ShepherdWithdraw {
+                message: message()?,
+            }),
+            Some("shepherd_claim") => Ok(Request::ShepherdClaim {
+                message: message()?,
+                shepherd: text("shepherd")?,
+            }),
             _ => Err(format!(
-                "refused: the host runs only tell, feed, pause, resume, mark_read, herd_get, reserve, the member verbs \
+                "refused: the host runs only tell, feed, pause, resume, mark_read, herd_get, reserve, {}, the member verbs \
                  {} and the host verbs {}, not {}",
+                SHEPHERD_VERBS.join(", "),
                 MEMBER_VERBS.join(", "),
                 HOST_VERBS.join(", "),
                 body["verb"]
@@ -543,7 +597,7 @@ struct Place {
 impl Requests {
     /// Answers as `writer`. Kept under `store`, each herd's place survives a
     /// restart, which then neither skips nor repeats a request.
-    pub(super) fn new(writer: Writer, store: Option<PathBuf>) -> Self {
+    pub(crate) fn new(writer: Writer, store: Option<PathBuf>) -> Self {
         Requests {
             writer,
             unaddressed: true,
@@ -1049,6 +1103,22 @@ impl Desk<'_> {
                     logged = event;
                     code
                 }),
+            mail @ (Request::ShepherdTell { .. }
+            | Request::ShepherdWithdraw { .. }
+            | Request::ShepherdClaim { .. }) => {
+                self.shepherd_mail(log, herd, mail, &actor)
+                    .map(|ran| match ran {
+                        Ok((said, event)) => {
+                            kept.0.push(said);
+                            logged = Some(event);
+                            0
+                        }
+                        Err(why) => {
+                            kept.0.push(format!("refused: {why}"));
+                            REFUSED
+                        }
+                    })
+            }
             Request::Pause { reason } => self.pause(herd, reason.as_deref(), &mut kept),
             Request::Resume => self.resume(herd, &mut kept),
             Request::MarkRead => {
@@ -1513,6 +1583,105 @@ impl Desk<'_> {
                 body,
             }),
         ))
+    }
+
+    /// Sends, withdraws or claims a message for `herd`'s shepherd (D409):
+    /// what to say and the event to log, or why it is refused.
+    fn shepherd_mail(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        request: Request,
+        actor: &Actor,
+    ) -> Result<Result<(String, Logged), String>> {
+        if self.people == People::Remote {
+            return Ok(Err(format!(
+                "{herd}'s host publishes it to a remote authority, so the phone page can't reach its shepherd yet"
+            )));
+        }
+        let Some(device) = actor.device.as_deref() else {
+            return Ok(Err(format!("a {} must come from a device", request.verb())));
+        };
+        if !self.authority.herds().defines(herd)? {
+            return Ok(Err(format!("no herd {herd} on this authority")));
+        }
+        let Some(key) = crate::herd::shepherd_key(self.paths, herd) else {
+            return Ok(Err(format!("{herd}'s file can't be read for its shepherd")));
+        };
+        let shepherd = crate::context::shepherd_named(key.as_deref());
+        let messages = match log.snapshot(herd) {
+            Ok(snapshot) => shepherd_mail::messages(&snapshot.state),
+            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
+        };
+        let waiting = |seq: u64| match messages.iter().find(|m| m.seq == seq) {
+            None => Err(format!("{herd} holds no message {seq}")),
+            Some(m) => match &m.state {
+                shepherd_mail::State::Waiting => Ok(()),
+                shepherd_mail::State::Read { host } => {
+                    Err(format!("{herd}/{seq} was read on {host}"))
+                }
+                shepherd_mail::State::Withdrawn => Err(format!("{herd}/{seq} was withdrawn")),
+            },
+        };
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let owner = actor.role == Role::Owner;
+        Ok(match request {
+            Request::ShepherdTell { .. } | Request::ShepherdWithdraw { .. } if !owner => {
+                Err("only an owner sends the shepherd a message".into())
+            }
+            Request::ShepherdTell { text, about } => {
+                if let Some(about) = &about
+                    && !self.authority.herds().defines(about).unwrap_or(false)
+                {
+                    return Ok(Err(format!("no herd {about} on this authority")));
+                }
+                if shepherd_mail::would_drop_a_waiting_one(&messages) {
+                    return Ok(Err(format!(
+                        "{herd} already holds {} messages and the oldest still waits; withdraw it first",
+                        shepherd_mail::KEPT
+                    )));
+                }
+                let body = json!({
+                    "kind": shepherd_mail::SENT, "from": actor.requester.name, "at": at,
+                    "about": about, "text": text,
+                });
+                let name = "shepherd-message";
+                Ok((format!("waiting for {shepherd}"), Logged { name, body }))
+            }
+            Request::ShepherdWithdraw { message } => waiting(message).map(|()| {
+                let body = json!({"kind": shepherd_mail::WITHDRAWN, "message": message, "at": at});
+                let name = "shepherd-withdrawn";
+                (format!("withdrew {herd}/{message}"), Logged { name, body })
+            }),
+            Request::ShepherdClaim {
+                message,
+                shepherd: claimer,
+            } => {
+                let setting = crate::herd::keeper(self.paths, herd)?;
+                let roster = crate::keeper::Roster::read(self.paths.config_dir())?;
+                let keeper = roster.acting_keeper(setting.as_deref());
+                if keeper.map(|p| &p.id) != actor.requester.person.as_ref() {
+                    let keeper = keeper.map_or("its keeper", |p| &p.name);
+                    return Ok(Err(format!(
+                        "{keeper} keeps {herd}, so only their devices read its messages"
+                    )));
+                }
+                if claimer != shepherd {
+                    return Ok(Err(format!("{herd} is {shepherd}'s, not {claimer}'s")));
+                }
+                waiting(message).map(|()| {
+                    let body = json!({
+                        "kind": shepherd_mail::CLAIMED, "message": message, "host": device, "at": at,
+                    });
+                    let name = "shepherd-claimed";
+                    (
+                        format!("claimed {herd}/{message} for {device}"),
+                        Logged { name, body },
+                    )
+                })
+            }
+            other => bail!("{} isn't about the shepherd's messages", other.verb()),
+        })
     }
 
     /// The host holding `member`'s name at `now`: its unretired record's,
@@ -3902,5 +4071,262 @@ mod tests {
             .map(|e| &e.body["member"])
             .collect();
         assert_eq!(reserved, [&json!("pr-7"), &json!("pr-8")]);
+    }
+
+    fn shepherd_tell(text: &str) -> Value {
+        from(
+            "p-olive",
+            json!({"kind": "request", "verb": "shepherd_tell", "text": text}),
+        )
+    }
+
+    fn withdraw(message: u64) -> Value {
+        from(
+            "p-olive",
+            json!({"kind": "request", "verb": "shepherd_withdraw", "seq": message}),
+        )
+    }
+
+    /// A claim of `message` for `shepherd`, from `person`'s `device`.
+    fn claim(message: u64, shepherd: &str, person: &str, device: &str) -> Value {
+        json!({
+            "kind": "request", "verb": "shepherd_claim", "seq": message, "shepherd": shepherd,
+            "actor": {"person": person, "device": device, "role": "operator"},
+        })
+    }
+
+    /// `alpha`'s messages in the fold, without when each was sent.
+    fn messages(host: &Host) -> Vec<Value> {
+        let state = host.log.snapshot("alpha").unwrap().state;
+        let messages = state["shepherd_messages"].as_array().unwrap().clone();
+        messages
+            .into_iter()
+            .map(|mut m| {
+                let at = m.as_object_mut().unwrap().remove("at").unwrap();
+                assert!(
+                    humantime::parse_rfc3339(at.as_str().unwrap()).is_ok(),
+                    "{at}"
+                );
+                m
+            })
+            .collect()
+    }
+
+    fn message_seqs(host: &Host) -> Vec<u64> {
+        let seq = |m: &Value| m["seq"].as_u64().unwrap();
+        messages(host).iter().map(seq).collect()
+    }
+
+    /// [`desk`], with `alpha` published so its log holds the definition a message needs.
+    fn mailed(definition: &str) -> Host {
+        let host = desk();
+        let authority = EmbeddedAuthority::at(host.state());
+        let text = authority.herds().read("alpha").unwrap();
+        let text = format!("{definition}{text}");
+        let written = text.clone();
+        authority
+            .herds()
+            .update("alpha", Box::new(move |_, _| Ok(Some(written))))
+            .unwrap();
+        let body = json!({"kind": "herd.defined", "definition": text, "prompts": {}});
+        host.send("alpha", "authority:adopt-1", body);
+        host
+    }
+
+    #[test]
+    fn a_message_to_the_shepherd_waits_in_the_herds_fold_with_its_sender_and_what_it_is_about() {
+        let host = mailed("");
+        let mut about = shepherd_tell("feed it\nthen pause");
+        about["about"] = json!("beta");
+        host.send("alpha", "phone-1", shepherd_tell("what needs me?"));
+        host.send("alpha", "phone-2", about);
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (0, "waiting for shepherd".into()),
+                (0, "waiting for shepherd".into())
+            ]
+        );
+        let seqs = message_seqs(&host);
+        assert_eq!(
+            messages(&host),
+            [
+                json!({"seq": seqs[0], "from": "olive", "about": null, "text": "what needs me?", "state": "waiting"}),
+                json!({"seq": seqs[1], "from": "olive", "about": "beta", "text": "feed it\nthen pause", "state": "waiting"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_from_an_operator_or_about_no_herd_or_too_long_is_refused_and_logs_none() {
+        let host = mailed("");
+        let mut operators = shepherd_tell("hi");
+        operators["actor"] = json!({"person": "p-alice", "device": "phone"});
+        let mut unknown = shepherd_tell("hi");
+        unknown["about"] = json!("nowhere");
+        host.send("alpha", "phone-1", operators);
+        host.send("alpha", "phone-2", unknown);
+        host.send("alpha", "phone-3", shepherd_tell(&"é".repeat(4001)));
+        host.send("alpha", "phone-4", shepherd_tell(" \n"));
+        host.send("alpha", "phone-5", shepherd_tell(&"é".repeat(4000)));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [
+                (
+                    2,
+                    "refused: only an owner sends the shepherd a message".into()
+                ),
+                (2, "refused: no herd nowhere on this authority".into()),
+                (
+                    2,
+                    "refused: a message to the shepherd is at most 4000 characters, not 4001"
+                        .into()
+                ),
+                (2, "refused: a message to the shepherd needs text".into()),
+                (0, "waiting for shepherd".into()),
+            ]
+        );
+        assert_eq!(messages(&host).len(), 1);
+    }
+
+    #[test]
+    fn a_message_is_claimed_once_by_a_device_of_the_herds_keeper_which_the_fold_records() {
+        let host = mailed("keeper = \"bob\"\nshepherd = \"caelum\"\n");
+        host.send("alpha", "phone-1", shepherd_tell("feed it"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        let seq = message_seqs(&host)[0];
+        let mut no_device = claim(seq, "shepherd-caelum", "p-bob", "x");
+        no_device["actor"] = json!({"person": "p-bob"});
+        for (n, claim) in [
+            claim(seq, "shepherd-caelum", "p-olive", "desk"),
+            claim(seq, "shepherd", "p-bob", "laptop"),
+            claim(seq + 90, "shepherd-caelum", "p-bob", "laptop"),
+            no_device,
+            claim(seq, "shepherd-caelum", "p-bob", "laptop"),
+            claim(seq, "shepherd-caelum", "p-bob", "tower"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("alpha", &format!("claim-{n}"), claim);
+        }
+
+        host.pass(&mut requests);
+
+        assert_eq!(
+            answers(&host, "alpha")[1..],
+            [
+                (
+                    2,
+                    "refused: bob keeps alpha, so only their devices read its messages".into()
+                ),
+                (
+                    2,
+                    "refused: alpha is shepherd-caelum's, not shepherd's".into()
+                ),
+                (2, format!("refused: alpha holds no message {}", seq + 90)),
+                (
+                    2,
+                    "refused: a shepherd_claim must come from a device".into()
+                ),
+                (0, format!("claimed alpha/{seq} for laptop")),
+                (2, format!("refused: alpha/{seq} was read on laptop")),
+            ]
+        );
+        assert_eq!(
+            messages(&host),
+            [
+                json!({"seq": seq, "from": "olive", "about": null, "text": "feed it", "state": "read", "host": "laptop"})
+            ]
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_message_cant_be_claimed_nor_a_claimed_one_withdrawn() {
+        let host = mailed("");
+        host.send("alpha", "phone-1", shepherd_tell("one"));
+        host.send("alpha", "phone-2", shepherd_tell("two"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        let (one, two) = (message_seqs(&host)[0], message_seqs(&host)[1]);
+        host.send("alpha", "phone-3", withdraw(one));
+        host.send("alpha", "desk-1", claim(one, "shepherd", "p-olive", "desk"));
+        host.send("alpha", "desk-2", claim(two, "shepherd", "p-olive", "desk"));
+        host.send("alpha", "phone-4", withdraw(two));
+        host.send("alpha", "phone-5", withdraw(one));
+
+        host.pass(&mut requests);
+
+        assert_eq!(
+            answers(&host, "alpha")[2..],
+            [
+                (0, format!("withdrew alpha/{one}")),
+                (2, format!("refused: alpha/{one} was withdrawn")),
+                (0, format!("claimed alpha/{two} for desk")),
+                (2, format!("refused: alpha/{two} was read on desk")),
+                (2, format!("refused: alpha/{one} was withdrawn")),
+            ]
+        );
+        let states: Vec<Value> = messages(&host).iter().map(|m| m["state"].clone()).collect();
+        assert_eq!(states, ["withdrawn", "read"]);
+    }
+
+    #[test]
+    fn a_message_that_would_push_a_waiting_one_out_of_the_kept_50_is_refused() {
+        let host = mailed("");
+        for n in 0..51 {
+            host.send(
+                "alpha",
+                &format!("phone-{n}"),
+                shepherd_tell(&format!("m{n}")),
+            );
+        }
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        let (code, why) = answers(&host, "alpha")[50].clone();
+        assert_eq!(code, 2);
+        assert_eq!(
+            why,
+            "refused: alpha already holds 50 messages and the oldest still waits; withdraw it first"
+        );
+
+        host.send("alpha", "phone-w", withdraw(message_seqs(&host)[0]));
+        host.send("alpha", "phone-51", shepherd_tell("m51"));
+        host.pass(&mut requests);
+
+        let kept = messages(&host);
+        assert_eq!(kept.len(), 50);
+        assert_eq!(
+            (&kept[0]["text"], &kept[49]["text"]),
+            (&json!("m1"), &json!("m51"))
+        );
+    }
+
+    #[test]
+    fn a_host_on_a_remote_authority_takes_no_message_for_its_shepherd() {
+        let host = mailed("");
+        let desk = Desk {
+            people: People::Remote,
+            ..host.desk()
+        };
+        host.send("alpha", "phone-1", shepherd_tell("hi"));
+        assert!(
+            Requests::new(Writer::Authority, None)
+                .pass(&*host.log, &desk)
+                .is_empty()
+        );
+        let (code, why) = answers(&host, "alpha")[0].clone();
+        assert_eq!(code, 2);
+        assert!(
+            why.contains("the phone page can't reach its shepherd yet"),
+            "{why}"
+        );
     }
 }

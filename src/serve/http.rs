@@ -6,7 +6,10 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_BODY: usize = 4 * 1024;
+/// The largest pairing body, which anyone may send.
+pub const PAIR_BODY: usize = 4 * 1024;
+/// The largest request body from a paired phone: a message of 4,000 characters, each escaped, and room around it.
+pub const REQUEST_BODY: usize = 32 * 1024;
 
 pub struct Head {
     pub method: String,
@@ -65,8 +68,8 @@ pub fn read_head(stream: &mut impl Read, deadline: Instant) -> io::Result<Head> 
     })
 }
 
-/// The body `Content-Length` announces; refuses one over 4 KiB, which no request of this protocol needs.
-pub fn read_body(stream: &mut impl Read, head: &Head) -> io::Result<Vec<u8>> {
+/// The body `Content-Length` announces; refuses one over `max` bytes.
+pub fn read_body(stream: &mut impl Read, head: &Head, max: usize) -> io::Result<Vec<u8>> {
     let length = match head.header("Content-Length") {
         Some(length) => length
             .trim()
@@ -74,7 +77,7 @@ pub fn read_body(stream: &mut impl Read, head: &Head) -> io::Result<Vec<u8>> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
         None => 0,
     };
-    if length > MAX_BODY {
+    if length > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "request body too long",

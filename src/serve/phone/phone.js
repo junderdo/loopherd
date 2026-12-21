@@ -4,7 +4,13 @@ const TOKEN = "loopherd-token";
 const DEVICE = "loopherd-device";
 const OPEN = "loopherd-open";
 const DRAFTS = "loopherd-drafts";
-const OPEN_BY_DEFAULT = { herd: true, timeline: false };
+const ABOUT = "loopherd-about";
+const OPEN_BY_DEFAULT = { herd: true, timeline: false, messages: true };
+const MAX_MESSAGE = 4000;
+const SHOWN_MESSAGES = 50;
+const UNREAD_AFTER_MS = 5 * 60 * 1000;
+const AGE_EVERY_MS = 15 * 1000;
+let hostAheadMs = 0;
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
@@ -191,12 +197,12 @@ async function sendDraft(key, submit) {
   if (text.form.contains(document.activeElement)) document.activeElement.blur();
 }
 
-function textForm(key, placeholder, label, submit) {
+function textForm(key, placeholder, label, submit, ...above) {
   const text = el("textarea", { rows: 2, placeholder, value: drafts[key]?.text || "" });
   text.dataset.key = key;
   text.oninput = () => setDraft(key, text.value ? { text: text.value } : null);
   const button = el("button", { className: "primary", textContent: label, disabled: sending.has(key) });
-  const form = el("form", {}, text, button);
+  const form = el("form", {}, ...above, text, button);
   form.onsubmit = (event) => {
     event.preventDefault();
     sendDraft(key, submit);
@@ -285,6 +291,87 @@ function herdView(herd) {
   );
 }
 
+function shepherdsOf(herds) {
+  const shepherds = new Map();
+  for (const herd of herds) {
+    if (!herd.shepherd) continue;
+    if (!shepherds.has(herd.shepherd)) shepherds.set(herd.shepherd, []);
+    shepherds.get(herd.shepherd).push(herd);
+  }
+  return Array.from(shepherds).sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
+function aboutPicker(shepherd, herds, key) {
+  const names = herds.map((herd) => herd.name);
+  const picker = el("select", { ariaLabel: "About" },
+    el("option", { value: "", textContent: "about: no herd in particular" }),
+    names.map((name) => el("option", { value: name, textContent: `about: ${name}` })));
+  const picked = saved(ABOUT)[shepherd];
+  picker.value = names.includes(picked) ? picked : "";
+  picker.onchange = () => {
+    save(ABOUT, { ...saved(ABOUT), [shepherd]: picker.value });
+    // The write ID a lost reply was sent under names the message as it was then.
+    if (drafts[key]) setDraft(key, { text: drafts[key].text });
+  };
+  return picker;
+}
+
+function ageText(ms) {
+  const minutes = Math.max(0, Math.floor(ms / 60000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)}h ago`;
+  return `${Math.floor(minutes / (24 * 60))}d ago`;
+}
+
+function showAge(node) {
+  const age = Date.now() + hostAheadMs - Date.parse(node.dataset.sent);
+  const unread = age >= UNREAD_AFTER_MS ? ", no shepherd has picked this up" : "";
+  node.textContent = `waiting, sent ${ageText(age)}${unread}`;
+}
+
+function messageState(message) {
+  if (message.state === "read") return el("span", { className: "badge", textContent: `read on ${message.host}` });
+  if (message.state === "withdrawn") return el("span", { className: "badge", textContent: "withdrawn" });
+  const age = el("span", { className: "badge blocked waiting" });
+  age.dataset.sent = message.at;
+  showAge(age);
+  return age;
+}
+
+function messageView(herd, message) {
+  const withdraw = () => send(herd, { verb: "shepherd_withdraw", seq: message.seq }, "withdraw the message");
+  const about = message.about ? `, about ${message.about}` : "";
+  return el("div", { className: "entry" },
+    el("div", { className: "muted", textContent: `${String(message.at ?? "").slice(5, 16).replace("T", " ")} ${message.from}${about}` }),
+    el("div", { className: "message", textContent: message.text }),
+    el("div", { className: "row" }, messageState(message),
+      message.state === "waiting" ? el("button", { type: "button", textContent: "Withdraw", onclick: withdraw }) : null));
+}
+
+function shepherdView([shepherd, herds]) {
+  const key = `shepherd:${shepherd}`;
+  const picker = aboutPicker(shepherd, herds, key);
+  const submit = (text, write_id) => {
+    const about = picker.value;
+    const request = { verb: "shepherd_tell", text, ...(about && { about }) };
+    return send(about || herds[0].name, request, `message ${shepherd}`, write_id);
+  };
+  const form = textForm(key, `Message for ${shepherd}`, "Send", submit, picker);
+  form.querySelector("textarea").maxLength = MAX_MESSAGE;
+  const messages = herds
+    .flatMap((herd) => herd.shepherd_messages.map((message) => [herd.name, message]))
+    .sort(([, a], [, b]) => (a.at === b.at ? b.seq - a.seq : a.at < b.at ? 1 : -1))
+    .slice(0, SHOWN_MESSAGES);
+  return el("section", { className: "shepherd" },
+    el("h2", { textContent: shepherd }),
+    form,
+    messages.length
+      ? collapsible(key, "messages", el("summary", {}, el("h3", { textContent: "Messages" })),
+          messages.map(([herd, message]) => messageView(herd, message)))
+      : null);
+}
+
 // Replaces everything in `live` with `fresh`'s content except `kept`, never detaching it: a detached textarea loses its keyboard and caret.
 function replaceAround(kept, twin, live, fresh) {
   if (live === kept) return;
@@ -300,13 +387,13 @@ function replaceAround(kept, twin, live, fresh) {
 
 function render(herds) {
   deferred = null;
-  const fresh = el("main", {}, herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
+  const fresh = el("main", {}, shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
   const texts = Array.from(fresh.querySelectorAll("textarea"));
   const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
   for (const text of texts) {
     if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
   }
-  const typing = document.activeElement?.closest("main textarea");
+  const typing = document.activeElement?.closest("main textarea, main select")?.form.querySelector("textarea");
   if (!typing) return main.replaceChildren(...fresh.childNodes);
   const twin = texts.find((text) => text.dataset.key === typing.dataset.key);
   if (twin) replaceAround(typing.form, twin.form, main, fresh);
@@ -315,6 +402,8 @@ function render(herds) {
 
 // The wait lets the tap that took the focus land before its button is rebuilt.
 main.addEventListener("focusout", () => setTimeout(() => deferred && render(deferred), RENDER_AFTER_BLUR_MS));
+
+setInterval(() => main.querySelectorAll(".waiting").forEach(showAge), AGE_EVERY_MS);
 
 async function follow() {
   const live = document.getElementById("live");
@@ -325,6 +414,7 @@ async function follow() {
       const query = since === null ? "" : "?since=" + encodeURIComponent(since);
       const state = await api("GET", "/v1/phone/state" + query);
       since = state.version;
+      hostAheadMs = Date.parse(state.now) - Date.now() || 0;
       const view = JSON.stringify(state.herds);
       if (view !== shown) {
         shown = view;

@@ -22,7 +22,7 @@ h2 { font-size: 1.1em; margin: 0; }
 h3 { font-size: 0.9em; margin: 12px 0 4px; color: var(--muted); text-transform: uppercase; }
 #live { font-size: 0.8em; color: var(--muted); }
 main { padding: 8px 16px 64px; }
-details.herd {
+details.herd, section.shepherd {
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px;
@@ -46,6 +46,7 @@ details.timeline { margin-top: 12px; }
 .badge.blocked, .badge.paused { border-color: var(--warn); color: var(--warn); }
 .member { padding: 8px 0; border-top: 1px solid var(--line); }
 .question { margin: 6px 0; padding: 8px; border-left: 3px solid var(--warn); }
+.message { white-space: pre-wrap; margin: 2px 0 4px; }
 .entry { padding: 4px 0; border-top: 1px solid var(--line); font-size: 0.9em; overflow-wrap: anywhere; }
 button {
   font: inherit;
@@ -56,7 +57,7 @@ button {
   color: inherit;
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-textarea, input {
+textarea, input, select {
   font: inherit;
   width: 100%;
   padding: 8px;

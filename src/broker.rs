@@ -2213,11 +2213,15 @@ impl Broker<'_> {
             ));
         }
         let reach = format!("{lead} reaches only herd {herd}'s workers");
-        if target == SHEPHERD {
-            return Ok(Some(format!("{target} is the shepherd; {reach}")));
-        }
         if crate::context::is_shepherd(target) {
-            return Ok(Some(format!("{target} is a shepherd; {reach}")));
+            let which = if target == SHEPHERD { "the" } else { "a" };
+            let instead = match op {
+                Op::Tell { .. } => format!("; {}", crate::tell::SHEPHERDS_ARE_MESSAGED_FROM),
+                _ => String::new(),
+            };
+            return Ok(Some(format!(
+                "{target} is {which} shepherd; {reach}{instead}"
+            )));
         }
         if target == lead {
             let hint = match op {
@@ -5594,6 +5598,10 @@ mod tests {
                 let hint = match (target, &op) {
                     ("lead-h", Op::Restart { .. }) => {
                         "; it restarts itself with loopherd restart --self"
+                    }
+                    ("shepherd" | "shepherd-caelum", Op::Tell { .. }) => {
+                        "; an owner messages a shepherd from the phone page \
+                         (docs/authority.md, section 9)"
                     }
                     _ => "",
                 };
