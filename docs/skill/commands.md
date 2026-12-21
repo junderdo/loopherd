@@ -17,7 +17,9 @@ refuses.
   after 5s, says nothing when it fails, and is skipped with
   `doctor.release_check = false` in `config.toml`. A
   `config.toml` or `[notify]` that doesn't load fails; unset lead
-  defaults or limits warn, naming `loopherd setup`. An invalid herd file,
+  defaults or limits warn, naming `loopherd setup`. A member's percentage
+  context limit that grew when loopherd learned its model's window warns,
+  naming the old and new limit and the command that pins it. An invalid herd file,
   or a herd `repo` missing or not a git repo, fails. An unparseable
   ledger, pause file or member's mailbox fails; an unretired member with
   no live agent warns, naming `revive` or `retire`, and members on

@@ -89,6 +89,7 @@ const FALLBACK_LIMIT: u64 = if DEFAULT_LIMIT < DEFAULT_WINDOW / 5 * 4 {
 pub struct SessionLimit {
     pub tokens: u64,
     pub window: Window,
+    pub grown: Option<Grown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +106,18 @@ pub enum WindowFrom {
     Model(String),
     UnknownModel(String),
     Default,
+}
+
+impl Window {
+    /// The session's model, when the window's source names it.
+    pub fn model(&self) -> Option<&str> {
+        match &self.from {
+            WindowFrom::ModelConfig(model)
+            | WindowFrom::Model(model)
+            | WindowFrom::UnknownModel(model) => Some(model),
+            WindowFrom::Config | WindowFrom::Default => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Window {
@@ -124,27 +137,86 @@ impl std::fmt::Display for Window {
     }
 }
 
-/// The context window of a known Claude model id, `claude-<family>-<major>-<minor>`
-/// with an optional date; before minor versions the date follows the major.
-/// A model not listed here is unknown, so a new one never gets a guessed window.
+/// The window of a Claude model id, matched by family and generation: every
+/// Opus, Sonnet, Haiku, Fable and Mythos from version 5 on has 1M, and the 4.x
+/// models are listed one by one. Any other name is unknown and gets the
+/// smaller [`DEFAULT_WINDOW`]: a window guessed too large puts the limit past
+/// the real one, so the member compacts before its handoff and loses context,
+/// while one guessed too small only hands off early.
 fn model_window(model: &str) -> Option<u64> {
-    let mut parts = model.strip_prefix("claude-")?.split('-');
-    let family = parts.next()?;
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = match parts.next() {
-        Some(minor) if minor.len() <= 2 => minor.parse().ok()?,
-        _ => 0,
-    };
-    match (family, (major, minor)) {
-        ("opus", (4, 7) | (4, 8) | (5, 0) | (5, 5))
-        | ("sonnet", (5, 0) | (5, 5))
-        | ("haiku", (5, 5))
-        | ("fable" | "mythos", (5, 0) | (5, 1) | (5, 2)) => Some(LARGEST_WINDOW),
+    match family_and_version(model)? {
+        ("opus" | "sonnet" | "haiku" | "fable" | "mythos", (5.., _))
+        | ("opus", (4, 7) | (4, 8)) => Some(LARGEST_WINDOW),
         // Claude Code gives a 4.6 1M only when picked as `[1m]`, which the transcript doesn't record.
         ("opus", (4, 0) | (4, 1) | (4, 5) | (4, 6))
         | ("sonnet", (4, 0) | (4, 5) | (4, 6))
         | ("haiku", (4, 5)) => Some(DEFAULT_WINDOW),
         _ => None,
+    }
+}
+
+/// Reads `claude-<family>-<major>-<minor>` with an optional date; before minor
+/// versions the date follows the major.
+fn family_and_version(model: &str) -> Option<(&str, (u32, u32))> {
+    let mut parts = model.strip_prefix("claude-")?.split('-');
+    let family = parts.next()?;
+    let major = parts.next().filter(|major| major.len() <= 2)?;
+    let minor = match parts.next() {
+        Some(minor) if minor.len() <= 2 => minor.parse().ok()?,
+        _ => 0,
+    };
+    Some((family, (major.parse().ok()?, minor)))
+}
+
+/// Whether `model` got [`DEFAULT_WINDOW`] as unknown until windows were
+/// matched by generation (D407), and has [`LARGEST_WINDOW`] since.
+fn known_since_d407(model: &str) -> bool {
+    let listed_by_d178 = matches!(
+        family_and_version(model),
+        Some(
+            ("opus", (4, _) | (5, 0 | 5))
+                | ("sonnet", (5, 0 | 5))
+                | ("haiku", (5, 5))
+                | ("fable" | "mythos", (5, 0..=2))
+        )
+    );
+    model_window(model) == Some(LARGEST_WINDOW) && !listed_by_d178
+}
+
+/// A percentage limit that grew when its model's window became known (D407).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grown {
+    limit: Limit,
+    model: String,
+    before: u64,
+    now: u64,
+    /// The command that sets this limit, less its value.
+    pub set: String,
+}
+
+impl Grown {
+    pub fn detail(&self) -> String {
+        let Grown {
+            limit,
+            model,
+            before,
+            now,
+            ..
+        } = self;
+        format!(
+            "context limit {limit} is {now} tokens, up from {before}, now that loopherd knows \
+             {model}'s {LARGEST_WINDOW}-token window"
+        )
+    }
+
+    pub fn fix(&self) -> String {
+        let Grown {
+            set, before, model, ..
+        } = self;
+        format!(
+            "pin it in tokens with `{set} {before}`, or keep the new one with `loopherd config set \
+             context_windows.{model} {LARGEST_WINDOW}`"
+        )
     }
 }
 
@@ -161,6 +233,7 @@ pub fn effective_limit(
     let window = file.window(model);
     Ok(SessionLimit {
         tokens: file.limit(own, window.tokens),
+        grown: file.grown(own, &window),
         window,
     })
 }
@@ -197,6 +270,23 @@ impl ConfigFile {
             .min(window / 5 * 4)
     }
 
+    fn grown(&self, own: Option<Limit>, window: &Window) -> Option<Grown> {
+        let WindowFrom::Model(model) = &window.from else {
+            return None;
+        };
+        let limit = own.or(self.default_context_limit)?;
+        let before = self.limit(own, DEFAULT_WINDOW);
+        let now = self.limit(own, window.tokens);
+        let grew = matches!(limit, Limit::Percent(_)) && now > before && known_since_d407(model);
+        grew.then(|| Grown {
+            limit,
+            model: model.clone(),
+            before,
+            now,
+            set: "loopherd config set default_context_limit".into(),
+        })
+    }
+
     fn window(&self, model: Option<&str>) -> Window {
         let own = model.and_then(|m| Some((m, *self.context_windows.get(m)?)));
         let (tokens, from) = match (self.context_window, model) {
@@ -222,6 +312,7 @@ pub fn fixed_limit(tokens: u64) -> impl Fn(Option<&str>) -> Result<SessionLimit>
                 tokens: DEFAULT_WINDOW,
                 from: WindowFrom::Default,
             },
+            grown: None,
         })
     }
 }
@@ -422,9 +513,9 @@ pub struct Measured {
 /// never on a stop a Stop hook already continued. Before asking, moves any
 /// handoff from last time to its `prev.md`. An attended member is only
 /// measured. `limit` is asked with the model of the transcript's last turn.
-/// A failed `limit` falls back to the built-in one, and it or an unknown
-/// model is passed to `note` once per session, as is an older handoff the
-/// rotation couldn't move aside.
+/// A failed `limit` falls back to the built-in one, and it, an unknown model
+/// or a [`Grown`] limit is passed to `note` once per session, as is an older
+/// handoff the rotation couldn't move aside.
 #[allow(clippy::too_many_arguments)]
 pub fn handoff_block(
     member: &AgentRecord,
@@ -446,6 +537,7 @@ pub fn handoff_block(
     let tokens = turn.as_ref().map(|t| t.tokens);
     let limit = limit(turn.as_ref().and_then(|t| t.model.as_deref()));
     let window = limit.as_ref().ok().map(|l| l.window.clone());
+    let grown = limit.as_ref().ok().and_then(|l| l.grown.clone());
     let limit = limit.map(|l| l.tokens);
     let measured = |limit| tokens.map(|tokens| Measured { tokens, limit });
     let session = input["session_id"].as_str().filter(|s| is_plain_name(s));
@@ -468,7 +560,8 @@ pub fn handoff_block(
     let (limit, noted) = match limit {
         Ok(limit) => (
             limit,
-            note_unknown_model(state, session, window.as_ref(), note),
+            note_unknown_model(state, session, window.as_ref(), note)
+                .and_then(|()| note_grown_limit(state, session, grown.as_ref(), note)),
         ),
         Err(e) => (FALLBACK_LIMIT, note_failed_limit(state, session, &e, note)),
     };
@@ -618,6 +711,19 @@ fn note_unknown_model(
          set its own with `loopherd config set context_windows.{model} <tokens>`"
     );
     note_once(&state.join("window-noted"), session, text, note)
+}
+
+fn note_grown_limit(
+    state: &Path,
+    session: &str,
+    grown: Option<&Grown>,
+    note: &dyn Fn(String) -> Result<()>,
+) -> Result<()> {
+    let Some(grown) = grown else {
+        return Ok(());
+    };
+    let text = format!("my {}; {}", grown.detail(), grown.fix());
+    note_once(&state.join("grown-noted"), session, text, note)
 }
 
 fn note_once(
@@ -1894,13 +2000,6 @@ mod tests {
             ),
             (
                 None,
-                "claude-haiku-6-0",
-                200_000,
-                unknown("claude-haiku-6-0"),
-            ),
-            (None, "claude-opus-5-9", 200_000, unknown("claude-opus-5-9")),
-            (
-                None,
                 "claude-mythos-preview",
                 200_000,
                 unknown("claude-mythos-preview"),
@@ -1974,6 +2073,55 @@ mod tests {
     }
 
     #[test]
+    fn a_known_family_from_version_5_on_has_the_largest_window() {
+        for id in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6-20261221",
+            "claude-opus-6-0",
+            "claude-opus-6",
+            "claude-opus-10-1",
+            "claude-haiku-5-9",
+            "claude-fable-5-3",
+            "claude-mythos-7-20280101",
+        ] {
+            assert_eq!(model_window(id), Some(1_000_000), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_4x_model_keeps_its_window_and_any_other_name_is_unknown() {
+        for id in ["claude-opus-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"] {
+            assert_eq!(model_window(id), Some(200_000), "{id}");
+        }
+        for id in [
+            "claude-opus-4-9",
+            "claude-sonnet-4-7",
+            "claude-3-opus-20240229",
+            "claude-opus-20261221",
+            "claude-opus",
+            "claude-opus-latest",
+            "claude-opus-5-x",
+            "claude-saga-5-6",
+            "opus-5-6",
+            "gpt-5-6",
+            "",
+        ] {
+            assert_eq!(model_window(id), None, "{id}");
+            let (_dir, path) = config(None);
+            assert_eq!(
+                effective_limit(None, &path, Some(id)).unwrap().window,
+                Window {
+                    tokens: 200_000,
+                    from: WindowFrom::UnknownModel(id.into())
+                }
+            );
+        }
+    }
+
+    #[test]
     fn an_unknown_model_gets_the_default_window_and_one_note_per_session() {
         let w = World::new();
         let (_dir, path) = config(None);
@@ -2005,6 +2153,65 @@ mod tests {
         );
         stop("s2");
         assert_eq!(noted.borrow().len(), 2);
+    }
+
+    fn notes_of_two_stops(config_text: &str, model: &str) -> Vec<String> {
+        let w = World::new();
+        let (_dir, path) = config(Some(config_text));
+        let t = w.transcript(&[turn(model, 100)]);
+        let noted = std::cell::RefCell::new(vec![]);
+        for _ in 0..2 {
+            handoff_block(
+                &member("lh-1", None),
+                &w.stop("s1", &t, ""),
+                &|m| effective_limit(None, &path, m),
+                &w.state(),
+                &FileMailboxes::in_state(&w.state()),
+                &|text| {
+                    noted.borrow_mut().push(text);
+                    Ok(())
+                },
+            )
+            .reason
+            .unwrap();
+        }
+        noted.into_inner()
+    }
+
+    #[test]
+    fn a_percentage_limit_on_a_newly_known_model_is_noted_once_with_both_limits() {
+        assert_eq!(
+            notes_of_two_stops("default_context_limit = \"65%\"\n", "claude-opus-5-6"),
+            [
+                "my context limit 65% is 650000 tokens, up from 130000, now that loopherd knows \
+              claude-opus-5-6's 1000000-token window; pin it in tokens with `loopherd config set \
+              default_context_limit 130000`, or keep the new one with `loopherd config set \
+              context_windows.claude-opus-5-6 1000000`"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_limit_the_new_windows_left_alone_is_not_noted() {
+        for (config_text, model) in [
+            ("default_context_limit = 130000\n", "claude-opus-5-6"),
+            ("", "claude-opus-5-6"),
+            ("default_context_limit = \"1%\"\n", "claude-opus-5-6"),
+            ("default_context_limit = \"65%\"\n", "claude-opus-5-5"),
+            ("default_context_limit = \"65%\"\n", "claude-opus-4-8"),
+            ("default_context_limit = \"65%\"\n", "claude-haiku-4-5"),
+            (
+                "context_window = 1000000\ndefault_context_limit = \"65%\"\n",
+                "claude-opus-5-6",
+            ),
+            (
+                "default_context_limit = \"65%\"\n[context_windows]\nclaude-opus-5-6 = 1000000\n",
+                "claude-opus-5-6",
+            ),
+        ] {
+            let noted = notes_of_two_stops(config_text, model);
+            assert!(noted.is_empty(), "{config_text} {model}: {noted:?}");
+        }
     }
 
     #[test]

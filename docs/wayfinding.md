@@ -413,6 +413,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D404](decisions/D404.md) | From LH-1238, amends D304: `land` judges only each workflow's newest run on the head, so a passing rerun clears an older failure and a cancelled one never does; a cancelled newest run with an empty rollup and nothing unfinished wakes the lead instead of waiting six hours. |
 | [D405](decisions/D405.md) | From LH-1265, amends D98: a broker moves to its herd's main checkout as it starts, whoever started it, so deleting its caller's directory can't break it; commands it runs with no repo of their own run in the human's home, else the filesystem root. |
 | [D406](decisions/D406.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
+| [D407](decisions/D407.md) | Amends D178. A model's window matches by family and generation: Opus, Sonnet, Haiku, Fable and Mythos from version 5 on get 1M, 4.x stays listed, and any other name stays unknown at 200K. A percentage limit that grew because of it is noted once per member session and warned about by doctor (LH-1585). |
 
 ## Emerging model
 
