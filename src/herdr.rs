@@ -502,7 +502,8 @@ pub struct CliHerdr;
 impl CliHerdr {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(program());
-        cmd.args(args);
+        cmd.args(args)
+            .current_dir(crate::dirs::lasting(crate::dirs::env));
         cmd
     }
 

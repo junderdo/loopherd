@@ -3327,6 +3327,28 @@ enum Started {
     Another(u32),
 }
 
+/// The variables naming the dirs a broker shares with its lead's loopherd.
+const DIR_VARS: [&str; 4] = [
+    "LOOPHERD_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "CLAUDE_CONFIG_DIR",
+];
+
+/// Moves this process, `lead`'s broker, from the dir it was started in, which
+/// a retire may delete, to its herd's main checkout, or to a
+/// [lasting dir](crate::dirs::lasting) while that can't be entered.
+pub fn leave_callers_dir(paths: &Paths, lead: &str) -> Result<()> {
+    let repo = sandbox::Lead::kept(paths, lead)?
+        .and_then(|kept| crate::herd::repo(paths, &kept.herd).ok())
+        .filter(|repo| repo.is_absolute());
+    if repo.is_some_and(|repo| std::env::set_current_dir(repo).is_ok()) {
+        return Ok(());
+    }
+    let dir = crate::dirs::lasting(crate::dirs::env);
+    std::env::set_current_dir(&dir).with_context(|| format!("enter {}", dir.display()))
+}
+
 /// Starts `loopherd broker <lead>` detached and waits until it, or another, serves.
 fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
     let mut command = std::process::Command::new(exe);
@@ -3336,6 +3358,12 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // The broker leaves this dir, which would change what a relative one names.
+    for name in DIR_VARS {
+        if let Some(dir) = std::env::var_os(name).filter(|dir| !dir.is_empty()) {
+            command.env(name, std::path::absolute(dir)?);
+        }
+    }
     let child = spawn_detached(&mut command).with_context(|| {
         format!(
             "start {} broker {lead}; run loopherd broker-restart {lead} to try again",

@@ -163,9 +163,10 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
     }
     let url = origin_url(repo)?;
     let marker = format!("{CLONE_MARKER}={}", canonical(repo)?.display());
-    let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    let absolute = std::path::absolute(path).with_context(|| format!("{}", path.display()))?;
+    let path_str = absolute.to_str().context("worktree path is not UTF-8")?;
     // git refuses a linked worktree as a reference; its common dir works.
-    let reference = common_dir(repo)?;
+    let reference = std::path::absolute(common_dir(repo)?)?;
     let reference = reference.to_str().context("repo path is not UTF-8")?;
     let carried: Vec<String> = carried_to_clones(repo)
         .into_iter()
@@ -186,7 +187,7 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
         args.extend(["-c", setting]);
     }
     args.extend([url.as_str(), path_str]);
-    let mut command = plain_git(Path::new("."));
+    let mut command = plain_git(&crate::dirs::lasting(crate::dirs::env));
     command.args(&args);
     run_remote(repo, command, &args, remote_timeout()?)?;
     let checked_out = checkout
@@ -3497,9 +3498,11 @@ fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
 
 /// `git config --file file args`'s stdout; empty when nothing matches.
 fn config_values(file: &Path, args: &[&str]) -> Result<String> {
+    let absolute = std::path::absolute(file).with_context(|| format!("{}", file.display()))?;
     let out = Command::new("git")
+        .current_dir(crate::dirs::lasting(crate::dirs::env))
         .args(["config", "--file"])
-        .arg(file)
+        .arg(absolute)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

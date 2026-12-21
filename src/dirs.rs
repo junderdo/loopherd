@@ -52,6 +52,15 @@ pub fn claude(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     }
 }
 
+/// Where to run a command that has no dir of its own: the human's home, else
+/// the filesystem root. Unlike the current dir, neither is a worktree or clone
+/// that a retire can delete.
+pub fn lasting(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    home(var)
+        .filter(|home| home.is_absolute() && home.is_dir())
+        .unwrap_or_else(|| "/".into())
+}
+
 /// A dir that can't be found because the variable it comes from is unset.
 /// Its message names that variable, and [`Unset::fix`] says what to set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +122,19 @@ mod tests {
         let var = env(&[("LOOPHERD_CONFIG_DIR", "/c"), ("XDG_CONFIG_HOME", "/x")]);
 
         assert_eq!(config(var), Some(PathBuf::from("/c")));
+    }
+
+    #[test]
+    fn a_lasting_dir_is_the_home_or_the_root_when_the_home_is_unusable() {
+        let real = tempfile::tempdir().unwrap();
+        let home = real.path().to_path_buf();
+
+        assert_eq!(lasting(|_| Some(home.clone().into())), home);
+        for unusable in [None, Some("."), Some("/no/such/home")] {
+            let dir = lasting(|_| unusable.map(Into::into));
+
+            assert_eq!(dir, PathBuf::from("/"), "{unusable:?}");
+        }
     }
 
     #[test]

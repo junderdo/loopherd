@@ -410,7 +410,8 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D402](decisions/D402.md) | From LH-1578, amends D148. A grill hands the human back with `loopherd focus-shepherd`, which focuses the live shepherd only while herdr's focused pane is still the grill's, else leaves focus alone, and says why when there's no shepherd to focus, always exiting 0; both grill prompts use it, `return_focus` shares its check, and `herd upgrade`'s `grill-focus-shepherd` rewords an init-written grill prompt. |
 | [D403](decisions/D403.md) | From LH-1551, builds D398 item 4 and settles LH-1555's budget point: `live_for` asks `claude agents` only for a real move, after the owner check; each hook lists at most once per run; Stop and SessionStart give the listing 5s of their 10s, the subagent hook 3s of its 5s; restart and revive keep the plain 5s call. |
 | [D404](decisions/D404.md) | From LH-1238, amends D304: `land` judges only each workflow's newest run on the head, so a passing rerun clears an older failure and a cancelled one never does; a cancelled newest run with an empty rollup and nothing unfinished wakes the lead instead of waiting six hours. |
-| [D405](decisions/D405.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
+| [D405](decisions/D405.md) | From LH-1265, amends D98: a broker moves to its herd's main checkout as it starts, whoever started it, so deleting its caller's directory can't break it; commands it runs with no repo of their own run in the human's home, else the filesystem root. |
+| [D406](decisions/D406.md) | From LH-1241, follows D305: on Windows a broker that starts alone on its console ignores Ctrl+C and Ctrl+Break, which only its own console children could send; one sharing a terminal's console still stops on them. |
 
 ## Emerging model
 
