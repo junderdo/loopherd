@@ -142,13 +142,20 @@ function savedOpen() {
   }
 }
 
+function saveOpen(herd, part, open) {
+  const saved = savedOpen();
+  saved[herd] = { ...saved[herd], [part]: open };
+  try {
+    localStorage.setItem(OPEN, JSON.stringify(saved));
+  } catch {
+    // Remembering is optional: with storage full or blocked, the tap still opens or closes the herd.
+  }
+}
+
 function collapsible(herd, part, summary, ...body) {
   const node = el("details", { className: part, open: savedOpen()[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
-  node.ontoggle = () => {
-    const saved = savedOpen();
-    saved[herd] = { ...saved[herd], [part]: node.open };
-    localStorage.setItem(OPEN, JSON.stringify(saved));
-  };
+  // A click runs before the browser flips `open`; the later toggle event also fires for a newly built open <details>.
+  summary.onclick = () => saveOpen(herd, part, !node.open);
   return node;
 }
 
