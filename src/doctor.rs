@@ -997,10 +997,17 @@ fn shared_host_credentials(paths: &Paths, herd: &str, people: usize) -> Check {
             "{people} people share this authority, and every member pushes and merges with \
              this host's credentials (D278), whoever asked"
         ),
-        format!(
-            "{} with merge off, so no member holds credentials that merge",
-            crate::herd::set_credentials_guard(paths, herd)
-        ),
+        match paths.native_windows {
+            true => format!(
+                "run the herd in WSL2, where {} with merge off leaves no member holding \
+                 credentials that merge",
+                crate::herd::set_credentials_guard(paths, herd)
+            ),
+            false => format!(
+                "{} with merge off, so no member holds credentials that merge",
+                crate::herd::set_credentials_guard(paths, herd)
+            ),
+        },
     )
 }
 
@@ -1530,6 +1537,10 @@ struct RepoLead {
 /// repo, looked up only for repos a credentials lead runs on, since only
 /// `loopherd merge-guard` makes them.
 pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -> Vec<Check> {
+    // A credentials herd already fails on native Windows, and merge-guard refuses there.
+    if paths.native_windows {
+        return vec![];
+    }
     let Ok(herds) = paths.definitions.names() else {
         return vec![];
     };
@@ -1601,6 +1612,10 @@ pub trait TokenReads {
 /// the reads `loopherd land` needs. A missing token is
 /// [`crate::credentials::missing`]'s to report.
 pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -> Vec<Check> {
+    // As in ruleset_checks: a credentials herd already fails on native Windows.
+    if paths.native_windows {
+        return vec![];
+    }
     let Ok(herds) = paths.definitions.names() else {
         return vec![];
     };
@@ -5286,6 +5301,22 @@ mod tests {
     }
 
     #[test]
+    fn on_native_windows_a_lead_started_with_its_settings_gets_no_warning() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.starts_with("warning lead lead-h")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn on_native_windows_settings_that_would_loosen_a_lead_s_sandbox_say_nothing() {
         let mut m = machine(&ALL);
         on_windows(&mut m);
@@ -8334,6 +8365,30 @@ mod tests {
         assert_eq!(problems(&m, &herdr()), [SHARED_HOST_CREDENTIALS]);
     }
 
+    #[test]
+    fn on_native_windows_a_shared_host_herd_is_told_to_move_to_wsl2_before_credentials() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        add_people(&m, &["bob"]);
+
+        let found: Vec<String> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("herd h people"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "warning herd h people: 2 people share this authority, and every member pushes \
+                 and merges with this host's credentials (D278), whoever asked; fix: run the \
+                 herd in WSL2, where loopherd herd set h worker.sandbox '\"require\"', then \
+                 loopherd herd set h lead.merge_guard '\"credentials\"' with merge off leaves \
+                 no member holding credentials that merge"
+            ]
+        );
+    }
+
     fn herd_pushing_as(m: &Machine, push: &str) {
         let repo = m.herd("h");
         m.herd_file(
@@ -8905,6 +8960,20 @@ mod tests {
                 repo.display()
             )]
         );
+    }
+
+    #[test]
+    fn on_native_windows_a_credentials_herd_gets_no_ruleset_or_token_advice() {
+        let (mut m, _) = on_one_repo(&[("h", CREDENTIALS), ("m", "merge = true")]);
+        on_windows(&mut m);
+        with_token(&m, "h");
+
+        assert_eq!(
+            ruleset_lines(&m, None, &FakeRulesets(vec![])),
+            Vec::<String>::new()
+        );
+        let refused = FakeTokenReads(Ok(vec!["Actions".into()]));
+        assert_eq!(token_lines(&m, &refused), Vec::<String>::new());
     }
 
     #[test]
