@@ -350,6 +350,7 @@ mod tests {
                 process: me(),
                 claude_dir: None,
                 live: |session| session.to_string(),
+                backgrounded: |_| None,
                 spawn_waiter: |_, _| Ok(()),
                 prs: &NO_PRS,
                 lfs: &crate::lfs_lock::GitLfs,

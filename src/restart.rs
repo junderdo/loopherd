@@ -22,6 +22,8 @@ use crate::subagent_view::ensure_main_view;
 pub struct RestartRequest<'a> {
     /// Resolves a session to the one Claude continued it in.
     pub live: &'a dyn Fn(&str) -> String,
+    /// Names a session running in the background, which `live` isn't followed into.
+    pub backgrounded: &'a dyn Fn(&str) -> Option<String>,
     pub name: &'a str,
     /// Restart even if the member isn't finished since its handoff.
     pub force: bool,
@@ -192,7 +194,7 @@ pub fn restart(
     let current = entries
         .get(name)
         .ok_or_else(|| anyhow!("{name} left the ledger during the restart"))?;
-    let live = follow_recorded(ledger, &entries, current, req.live)?
+    let live = follow_recorded(ledger, &entries, current, req.live, req.backgrounded)?
         .unwrap_or_else(|| current.clone())
         .session_id
         .or(new)
@@ -903,6 +905,8 @@ mod tests {
         native_windows: bool,
         procs: crate::process::FakeProcs,
         resume_only: std::sync::atomic::AtomicBool,
+        /// The session `claude agents` lists as running in the background.
+        background: Option<&'static str>,
     }
 
     impl World {
@@ -924,6 +928,7 @@ mod tests {
                 native_windows: false,
                 procs: crate::process::FakeProcs::pane(),
                 resume_only: Default::default(),
+                background: None,
             }
         }
 
@@ -1037,6 +1042,7 @@ mod tests {
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live,
+                backgrounded: &|s| (Some(s) == self.background).then(|| "9dcf060f".into()),
             };
             let result = restart(
                 &self.herdr,
@@ -1143,6 +1149,7 @@ mod tests {
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live: &|s| s.to_string(),
+                backgrounded: &|_| None,
             };
             wait_paced(
                 &self.herdr,
@@ -1433,6 +1440,20 @@ mod tests {
                 .starts_with("restarted lh-1 in session newer;"),
         );
         assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn a_cleared_session_that_continued_into_a_background_session_is_recorded_as_itself() {
+        let mut w = World::new();
+        w.background = Some("newer");
+        w.handed_off();
+        let (result, ledger) = w.restart_continued(false, true, None, &|_| {}, None, &continued);
+        assert!(
+            result
+                .unwrap()
+                .starts_with("restarted lh-1 in session new;"),
+        );
+        assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("new"));
     }
 
     #[test]
