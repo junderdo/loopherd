@@ -244,6 +244,13 @@ impl Shared {
             return Ok(None);
         }
         let (token, holder) = self.authorize(head)?;
+        if holder.phone && !matches!(segments.as_slice(), ["v1", "phone", ..]) {
+            return Err(http::Failure::new(
+                403,
+                "forbidden",
+                "a phone's token opens only the /v1/phone/ endpoints",
+            ));
+        }
         match (method, segments.as_slice()) {
             ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
                 let sent = http::read_body(stream, head)
@@ -302,7 +309,12 @@ impl Shared {
         else {
             return Err(bad("send {\"code\": …, \"device\": …}"));
         };
-        match self.trust.redeem(code, device, SystemTime::now()) {
+        let phone = match &request["phone"] {
+            serde_json::Value::Null => false,
+            serde_json::Value::Bool(phone) => *phone,
+            _ => return Err(bad("phone is true or false")),
+        };
+        match self.trust.redeem(code, device, phone, SystemTime::now()) {
             Ok(Ok(token)) => Ok(json!({ "device": device, "token": token })),
             Ok(Err(Refused::BadDeviceName)) => Err(http::Failure::new(
                 400,

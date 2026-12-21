@@ -901,6 +901,40 @@ fn pair_prints_the_laptops_join_command_with_the_pin_and_no_bare_fingerprint() {
 }
 
 #[test]
+fn devices_marks_the_ones_paired_from_the_phone_page() {
+    let desktop = Machine::new();
+    let authority = desktop.config().join("authority");
+    std::fs::create_dir_all(&authority).unwrap();
+    let devices = r#"{"devices": [
+        {"name": "laptop", "token_sha256": "00", "paired_at": "2026-12-01T00:00:00Z"},
+        {"name": "pocket", "token_sha256": "01", "paired_at": "2026-12-01T00:00:00Z", "phone": true}
+    ]}"#;
+    std::fs::write(authority.join("devices.json"), devices).unwrap();
+    let (said, err, code) = desktop.run(&["devices"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        said,
+        "laptop  dana  paired 2026-12-01T00:00:00Z\npocket  dana  paired 2026-12-01T00:00:00Z  phone\n"
+    );
+}
+
+#[test]
+fn pair_with_only_loopback_listen_addresses_prints_no_phone_link() {
+    let desktop = Machine::new();
+    let listen = "[authority]\nlisten = [\"127.0.0.1:7443\", \"[::1]:7443\"]\n";
+    std::fs::create_dir_all(desktop.config()).unwrap();
+    std::fs::write(desktop.config().join("config.toml"), listen).unwrap();
+
+    let (said, err, code) = desktop.run(&["pair"], "");
+
+    assert_eq!(code, Some(0), "{err}");
+    assert!(said.contains("no phone link: "), "{said}");
+    assert!(said.contains("or pass --url"), "{said}");
+    assert!(!said.contains("/phone#code="), "{said}");
+    assert!(said.contains("join https://<host>:<port> --pin"), "{said}");
+}
+
+#[test]
 fn a_join_without_a_pin_refuses_a_self_signed_authority_pointing_at_pair() {
     let desktop = Machine::new();
     let laptop = Machine::new();

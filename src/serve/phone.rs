@@ -234,12 +234,9 @@ fn log_failure(error: LogError) -> Failure {
     Failure::new(status, error.code(), error.to_string())
 }
 
-/// The `https://<host>:<port>` a phone on the LAN reaches `serve` at, from the first address it listens on that isn't loopback; an unspecified one is named by `lan_ip`.
+/// The `https://<host>:<port>` a phone on the LAN reaches `serve` at, from the first address it listens on that isn't loopback; an unspecified one is named by `lan_ip`. `None` when only this machine can reach it.
 pub fn phone_url(listen: &[SocketAddr], lan_ip: impl FnOnce() -> Option<IpAddr>) -> Option<String> {
-    let first = *listen
-        .iter()
-        .find(|addr| !addr.ip().is_loopback())
-        .or(listen.first())?;
+    let first = *listen.iter().find(|addr| !addr.ip().is_loopback())?;
     let addr = match first.ip().is_unspecified() {
         true => SocketAddr::new(lan_ip()?, first.port()),
         false => first,

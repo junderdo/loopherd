@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -227,6 +227,69 @@ fn a_state_asked_since_its_version_waits_for_the_next_event() {
     assert_eq!(reply["herds"][0]["paused"], Value::Null);
 }
 
+#[test]
+fn a_token_revoked_while_its_state_is_held_gets_no_data() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let version = get(&served, "/v1/phone/state").json()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/v1/phone/state?since={}", percent_encode(&version));
+    let reply = std::thread::scope(|scope| {
+        let held = scope.spawn(|| get(&served, &path));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!held.is_finished(), "the poll wasn't held");
+        let trust = Trust::at(served.dir.path().join("authority"));
+        assert!(trust.revoke("phone").unwrap());
+        let resumed = json!({"kind": "paused.cleared"});
+        append(served.log.as_ref(), "alpha", "authority:sync-11", resumed);
+        held.join().unwrap()
+    });
+    assert_eq!(reply.status, 401, "{}", reply.body);
+    assert_eq!(reply.json()["code"], json!("unauthorized"));
+    assert!(!reply.body.contains("lh-1"), "{}", reply.body);
+}
+
+fn paired(served: &Served, device: &str, extra: Value) -> Reply {
+    let trust = Trust::at(served.dir.path().join("authority"));
+    let code = trust.issue(SystemTime::now(), None).unwrap().code;
+    let mut body = json!({"code": code, "device": device});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    http(served, "POST", "/v1/pair", None, &body.to_string())
+}
+
+#[test]
+fn a_token_paired_as_a_phone_opens_only_the_phone_endpoints() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let token = |reply: Reply| reply.json()["token"].as_str().unwrap().to_string();
+    let phone = token(paired(&served, "pocket", json!({"phone": true})));
+    let laptop = token(paired(&served, "laptop", json!({})));
+    let status = |path: &str, token: &str| http(&served, "GET", path, Some(token), "").status;
+
+    assert_eq!(status("/v1/phone/state", &phone), 200);
+    for path in ["/v1/herds", "/v1/herds/alpha/log", "/v1/nowhere"] {
+        let reply = http(&served, "GET", path, Some(&phone), "");
+        assert_eq!(reply.status, 403, "{path}: {}", reply.body);
+        assert_eq!(reply.json()["code"], json!("forbidden"), "{path}");
+    }
+    assert_eq!(status("/v1/herds", &laptop), 200);
+    assert_eq!(status("/v1/herds/alpha/log", &laptop), 426);
+}
+
+#[test]
+fn a_pairing_whose_phone_flag_is_not_a_boolean_is_refused() {
+    let served = served();
+    let reply = paired(&served, "pocket", json!({"phone": "yes"}));
+    assert_eq!(
+        (reply.status, reply.json()["code"].clone()),
+        (400, json!("bad_message"))
+    );
+}
+
 fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b.is_ascii_alphanumeric() {
@@ -430,7 +493,8 @@ fn the_pairing_link_names_where_serve_listens_with_the_code_kept_out_of_the_requ
         at(&["0.0.0.0:7443"]).as_deref(),
         Some("https://192.168.1.20:7443")
     );
-    assert_eq!(at(&["[::1]:7443"]).as_deref(), Some("https://[::1]:7443"));
+    assert_eq!(at(&["[::1]:7443"]), None);
+    assert_eq!(at(&["127.0.0.1:7443", "[::1]:7443"]), None);
     assert_eq!(
         at(&["127.0.0.1:7443", "10.0.0.5:7443"]).as_deref(),
         Some("https://10.0.0.5:7443")
@@ -457,7 +521,7 @@ fn each_herd_and_its_timeline_collapse_remembered_in_the_browsers_storage() {
     for wiring in [
         "const OPEN = \"loopherd-open\";",
         "const OPEN_BY_DEFAULT = { herd: true, timeline: false };",
-        "localStorage.setItem(OPEN, JSON.stringify(saved));",
+        "save(OPEN, herds);",
         "collapsible(herd.name, \"herd\", heading",
         "collapsible(herd.name, \"timeline\", el(\"summary\"",
         "\"question waiting\"",
@@ -488,8 +552,8 @@ fn a_collapse_is_saved_on_the_tap_itself_and_a_failed_save_is_ignored() {
     let served = served();
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
-        "summary.onclick = () => saveOpen(herd, part, !node.open);",
-        "try {\n    localStorage.setItem(OPEN, JSON.stringify(saved));\n  } catch {",
+        "summary.onclick = () => saveOpen(herd, part, !summary.parentElement.open);",
+        "try {\n    localStorage.setItem(name, JSON.stringify(value));\n  } catch {",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
@@ -497,4 +561,29 @@ fn a_collapse_is_saved_on_the_tap_itself_and_a_failed_save_is_ignored() {
         !script.contains("ontoggle"),
         "creating an open <details> fires toggle too, so a render could overwrite a tap"
     );
+}
+
+#[test]
+fn the_page_pairs_as_a_phone_and_drops_a_draft_only_once_its_send_is_taken() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "device: device.value.trim(), phone: true }",
+        "if (!sent || drafts[key] !== draft) return;\n  setDraft(key, null);",
+        "draft.write_id ||= newWriteId();",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+#[test]
+fn a_render_keeps_the_form_being_typed_in_or_waits_for_the_focus_to_leave() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "if (twin) replaceAround(typing.form, twin.form, main, fresh);\n  else deferred = herds;",
+        "main.addEventListener(\"focusout\"",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
 }
