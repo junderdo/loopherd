@@ -18,11 +18,20 @@ and moves to `handoffs/<name>/prev.md` once used. The
 limit is the template's or `[lead]`'s `context_limit`, else `default_context_limit` in
 `$LOOPHERD_CONFIG_DIR/config.toml`, else 250000, never over 80% of the
 context window: that file's `context_windows.<model>` for the session's
-model, else its `context_window`, else the model's from loopherd's table of
-known models; a model not in the table gets 200000 and a `note` once per
-session. Set `context_windows.<model>` to fix one model's window;
-`context_window` widens every model's. A limit is tokens or a percentage of that
-window (`context_limit = "65%"`). `loopherd setup --context` sets
+model, else its `context_window`, else the one loopherd knows for the model:
+1000000 for Opus, Sonnet, Haiku, Fable and Mythos from version 5 on and for
+Opus 4.7 and 4.8, 200000 for the other 4.x models. A model loopherd doesn't
+know gets 200000 and a `note` once per session. That 200000, and the 160000
+cap it puts on the limit, is a default and not the model's real window:
+override it with `loopherd config set context_windows.<model> <tokens>`.
+`context_window` sets every model's instead. A limit is tokens or a percentage of that
+window (`context_limit = "65%"`). A percentage scales with the window, while
+a token count only meets its cap. So when loopherd learned the 1000000 window
+of Opus 5.6, Sonnet 5.6 and any other 5.x or later version it didn't list
+before, a `65%` limit there went from 130000 to 650000, and `250000` only
+lost its 160000 cap. A member whose percentage limit grew that way leaves a
+`note` once per session, and `doctor` warns, each naming both limits and the
+command that pins the old one in tokens. `loopherd setup --context` sets
 `context_window`, `default_context_limit` and `shepherd.context_limit` in
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
@@ -170,8 +179,11 @@ and, once per session past your limit, adds `shepherd handoff <n>k over
 `$LOOPHERD_CONFIG_DIR/config.toml`, else that file's
 `default_context_limit`, else 250000, never over 80% of your
 context window. That window is found in the same order as a member's (see
-Handoffs), except that an unknown model gets 200000 with no `note`: if your
-model isn't in the table, have the human set its `context_windows.<model>`. When the line comes:
+Handoffs), except that an unknown model gets 200000 with no `note`: if loopherd doesn't
+know your model, have the human set its `context_windows.<model>`. A
+percentage limit that grew with a newly known model isn't noted for you
+either: to pin yours, the human runs `loopherd config set
+shepherd.context_limit <tokens>`. When the line comes:
 
 1. Handle the other lines it came with, but feed nothing new and don't
    re-arm the watch. Members and leads keep working; what they report

@@ -84,7 +84,8 @@ A member past its context limit (`context_limit` in its template or
 percentage of the window like `"65%"`) is asked once to write a
 handoff (`handoff`, from stdin) and report `--kind handoff`; `restart` then
 resumes it from that file. The context window comes from the session's
-model unless `context_windows.<model>` or `context_window` overrides it.
+model unless `context_windows.<model>` or `context_window` overrides it; a
+model loopherd doesn't know gets a default of 200000 tokens.
 
 ## Hooks
 

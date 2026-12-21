@@ -1956,6 +1956,12 @@ fn state_checks(
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_sandbox_check(&setup.paths, lead)),
     );
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired)
+            .filter_map(|member| grown_limit_check(&setup.paths, mailboxes, member)),
+    );
     let agents = listed.as_ref().and_then(|l| l.as_ref().ok());
     checks.extend(
         members
@@ -2305,12 +2311,33 @@ fn mailbox_checks(mailboxes: &dyn Mailboxes, local_dir: &Path, name: &str) -> Ve
 
 /// The context window `name`'s last stop was measured against, and its source.
 fn window_check(mailboxes: &dyn Mailboxes, name: &str) -> Option<Check> {
-    let (entries, _) = mailboxes.history(name).ok()?;
-    let window = entries.iter().rev().find_map(|e| match &e.body {
-        crate::report::Body::Stop(stop) => Some(stop.window.as_ref()),
-        _ => None,
-    })??;
+    let window = last_window(mailboxes, name)?;
     Some(ok(&format!("context window {name}"), window.to_string()))
+}
+
+fn last_window(mailboxes: &dyn Mailboxes, name: &str) -> Option<crate::context::Window> {
+    let (entries, _) = mailboxes.history(name).ok()?;
+    entries.into_iter().rev().find_map(|e| match e.body {
+        crate::report::Body::Stop(stop) => Some(stop.window),
+        _ => None,
+    })?
+}
+
+/// Warns while `member`'s percentage limit is larger than it was before its
+/// last stop's model was known, judged by the config as it is now.
+fn grown_limit_check(
+    paths: &Paths,
+    mailboxes: &dyn Mailboxes,
+    member: &crate::ledger::AgentRecord,
+) -> Option<Check> {
+    let window = last_window(mailboxes, &member.name)?;
+    let limit = crate::herd::context_limit(paths, member, Some(window.model()?)).ok()?;
+    let grown = limit.grown?;
+    Some(warning(
+        &format!("context limit {}", member.name),
+        format!("its {}", grown.detail()),
+        grown.fix(),
+    ))
 }
 
 /// The herdr a fix naming `retire` has it run on: its socket, and whether it
@@ -9228,6 +9255,63 @@ mod tests {
                 "ok context window b: 500000 from config.toml's context_windows.claude-mystery-9",
             ]
         );
+    }
+
+    #[test]
+    fn a_percentage_limit_grown_by_a_newly_known_model_warns_until_pinned_in_tokens() {
+        use crate::context::{Window, WindowFrom};
+        use crate::report::{Body, Entry, Stop};
+        let model = || "claude-opus-5-6".to_string();
+        for from in [
+            WindowFrom::Model(model()),
+            WindowFrom::UnknownModel(model()),
+        ] {
+            let m = machine(&ALL);
+            let herdr = herdr().with_live_agent(Some("a"), None, "w1:p1");
+            m.herd("h");
+            m.ledger(&[member("a", "h", "w1:p1", None)]);
+            let stop = Stop {
+                background: crate::report::Tally::Known(Default::default()),
+                crons: crate::report::Tally::Known(0),
+                error: None,
+                session: None,
+                context: None,
+                limit: None,
+                window: Some(Window {
+                    tokens: 1_000_000,
+                    from,
+                }),
+            };
+            FileMailboxes::at(&m.state().join("reports"))
+                .append(
+                    "a",
+                    &Entry::new(std::time::SystemTime::now(), Body::Stop(stop)),
+                )
+                .unwrap();
+            let warnings = |limit: &str| {
+                let config =
+                    format!("default_context_limit = {limit}\n[lead_defaults]\nmerge = false\n");
+                std::fs::write(m.config(), config).unwrap();
+                m.checks(None, &herdr)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|c| c.name == "context limit a")
+                    .collect::<Vec<_>>()
+            };
+
+            let grown = warnings("\"65%\"");
+            assert_eq!(grown.len(), 1);
+            assert_eq!(grown[0].status, Status::Warning);
+            for limit in ["650000", "130000"] {
+                assert!(grown[0].detail.contains(limit), "{}", grown[0].detail);
+            }
+            let fix = grown[0].fix.as_deref().unwrap();
+            assert!(
+                fix.contains("`loopherd config set default_context_limit 130000`"),
+                "{fix}"
+            );
+            assert!(warnings("130000").is_empty());
+        }
     }
 
     #[test]

@@ -1255,16 +1255,23 @@ pub fn context_limit(
     model: Option<&str>,
 ) -> Result<crate::context::SessionLimit> {
     let own = match (&member.herd, &member.template) {
-        (Some(herd), _) if member.is_lead() => {
-            load(paths, herd)?.lead.and_then(|lead| lead.context_limit)
-        }
+        (Some(herd), _) if member.is_lead() => load(paths, herd)?
+            .lead
+            .and_then(|lead| lead.context_limit)
+            .map(|limit| (limit, format!("{herd} lead"))),
         (Some(herd), Some(template)) => load(paths, herd)?
             .template
             .get(template)
-            .and_then(|t| t.context_limit),
+            .and_then(|t| t.context_limit)
+            .map(|limit| (limit, format!("{herd} template.{template}"))),
         _ => None,
     };
-    crate::context::effective_limit(own, &config_file(paths), model)
+    let limit = own.as_ref().map(|(limit, _)| *limit);
+    let mut session = crate::context::effective_limit(limit, &config_file(paths), model)?;
+    if let (Some(grown), Some((_, table))) = (&mut session.grown, own) {
+        grown.set = format!("loopherd herd set {table}.context_limit");
+    }
+    Ok(session)
 }
 
 pub fn config_file(paths: &Paths) -> PathBuf {
@@ -6934,6 +6941,42 @@ context_limit = 90000
         .unwrap();
         assert_eq!(limit(Some("t"), false).unwrap(), 500_000);
         assert_eq!(limit(None, true).unwrap(), 600_000);
+    }
+
+    #[test]
+    fn a_grown_percentage_limits_fix_sets_the_key_it_came_from() {
+        let herd = "repo = \"/r\"\n[template.t]\nparams = []\nprompt = \"p\"\ncontext_limit = \"50%\"\n\
+                    [template.plain]\nparams = []\nprompt = \"p\"\n\
+                    [lead]\nprompt = \"p\"\ncontext_limit = \"60%\"\n";
+        let config = Config::with(&[("cards", herd)]);
+        let paths = config.paths();
+        fs::write(
+            config.path().join("config.toml"),
+            "default_context_limit = \"65%\"\n",
+        )
+        .unwrap();
+        for (template, lead, pin) in [
+            (
+                Some("t"),
+                false,
+                "loopherd herd set cards template.t.context_limit 100000",
+            ),
+            (
+                None,
+                true,
+                "loopherd herd set cards lead.context_limit 120000",
+            ),
+            (
+                Some("plain"),
+                false,
+                "loopherd config set default_context_limit 130000",
+            ),
+        ] {
+            let member = record(Some("cards"), template, lead);
+            let limit = context_limit(&paths, &member, Some("claude-sonnet-5-6")).unwrap();
+            let fix = limit.grown.unwrap().fix();
+            assert!(fix.contains(&format!("`{pin}`")), "{fix}");
+        }
     }
 
     #[test]
