@@ -400,7 +400,7 @@ enum Command {
     },
     /// herdr's link handler for a Ctrl-clicked GitHub PR: shows the open member
     /// that owns it in the plugin's popup, found by a report naming the PR or
-    /// by the PR's head branch, and opens any other link in the browser.
+    /// by the PR's head branch, and opens any other http(s) link in the browser.
     Pr {
         /// The clicked link; defaults to $HERDR_PLUGIN_CLICKED_URL.
         url: Option<String>,
@@ -467,6 +467,11 @@ enum Command {
         /// self_restart_quiet` minutes (default 5), and any prompt there cancels it.
         #[arg(long = "self", id = "own", conflicts_with_all = ["name", "force"])]
         own: bool,
+        /// Skip the /clear and send only the handoff prompt, setting the handoff
+        /// aside and recording the start, for a pane a timed-out restart left
+        /// showing a cleared session.
+        #[arg(long, conflicts_with = "own")]
+        resume_prompt_only: bool,
     },
     /// The detached waiter `restart --self` starts.
     #[command(hide = true)]
@@ -1262,9 +1267,10 @@ fn main() -> ExitCode {
             name: Some(name),
             force,
             own: false,
+            resume_prompt_only,
         } => (
             "restart",
-            state().and_then(|mut a| run_restart(&mut a, &name, force)),
+            state().and_then(|mut a| run_restart(&mut a, &name, force, resume_prompt_only)),
         ),
         Command::Restart { .. } => (
             "restart",
@@ -1434,6 +1440,16 @@ fn joined_url() -> Option<JoinedUrl> {
 /// one that runs as it does anywhere, or as its members' host does: the
 /// read commands go to the authority and the herd's host commands refuse.
 fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>)> {
+    // This machine's shepherd restarts its own lead, whose pane only it can reach (D389).
+    if let Command::Restart {
+        name: Some(name),
+        own: false,
+        ..
+    } = command
+        && hosts_lead(url, name)
+    {
+        return None;
+    }
     if let Some(name) = host_only(command) {
         let refusal =
             anyhow!("`{name}` runs on the herd's host; this machine is joined to {url} (D277)");
@@ -1530,13 +1546,15 @@ fn hosts_members(command: &Command) -> Option<joined::Members> {
     match command {
         Command::Spawn(_) | Command::Add(_) | Command::Lead(_) => Some(joined::Members::Every),
         // A lead's broker serves its add, retire and the rest, which check every host's names.
-        Command::Broker { .. } => Some(joined::Members::Every),
+        Command::Broker { .. } | Command::LandWait { .. } => Some(joined::Members::Every),
         Command::Feed { .. } => Some(joined::Members::Own),
         // Every host's, so a member hosted elsewhere is refused by name, not unknown.
         Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
             Some(joined::Members::Every)
         }
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
+        // Only a lead this machine hosts gets here; every other restart is the herd's host's.
+        Command::Restart { .. } => Some(joined::Members::Own),
         _ if is_hook(command) => Some(joined::Members::Own),
         _ => None,
     }
@@ -1577,6 +1595,16 @@ fn host_only(command: &Command) -> Option<&'static str> {
         },
         _ => return None,
     })
+}
+
+/// Whether `name` is an unretired lead this machine hosts, joined to the authority at `url`.
+fn hosts_lead(url: &str, name: &str) -> bool {
+    let Ok(authority) = joined::hosting_from_env(url, joined::Members::Own) else {
+        return false;
+    };
+    let ledger = authority.ledger();
+    let record = ledger.entries().ok().and_then(|mut e| e.remove(name));
+    record.is_some_and(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(ledger.host()).is_none())
 }
 
 /// Whether this runs in the lead this machine hosts, joined to the authority at `url`.
@@ -1714,12 +1742,71 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
             );
         }
     }
+    let label = serve::host_label(herd::config_dir_from_env().as_deref());
+    let hosts = joined::Hosts {
+        here: label.as_deref(),
+        herd_host: joined::url_host(&pairing.url),
+    };
+    // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
+    let shepherds = !in_own_lead(&pairing.url);
+    let hosting = shepherds
+        .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
+        .transpose()
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
+            )
+        })
+        .ok()
+        .flatten();
+    // Only the watch holding a herd's lock asks of its leads, so two watches never both ask.
+    let mut held = vec![];
+    let mut held_herds = vec![];
+    if let Some(hosting) = &hosting {
+        let locks = hosting.watch_locks();
+        let watched: Vec<&String> = match herds.is_empty() {
+            true => authority.states().keys().collect(),
+            false => herds.iter().collect(),
+        };
+        for herd in watched {
+            match locks.hold_herd(herd) {
+                Ok(Some(lock)) => {
+                    held.push(lock);
+                    held_herds.push(herd.clone());
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!(
+                    "loopherd watch: warning: {herd}'s leads here go unchecked for restarts: {e:#}"
+                ),
+            }
+        }
+    }
+    let mut own = (hosting.as_ref())
+        .filter(|_| !held_herds.is_empty())
+        .map(|hosting| {
+            watch::OwnRestarts::new(
+                hosting.mailboxes(),
+                hosting.ledger(),
+                hosting.paused(),
+                &held_herds,
+            )
+        });
+    let checks_own = own.is_some();
+    let mut poll = || match own.as_mut() {
+        Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),
+        None => Ok(None),
+    };
     let remote = pairing.log;
     let follows: std::sync::Arc<joined::Follows> =
         std::sync::Arc::new(move |herd: &str, cursor: u64| {
             Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
         });
-    let Some(wake) = joined::watch(&mut authority, follows, herds, timeout)? else {
+    let restarts: Option<&mut joined::OwnRestarts> = match checks_own {
+        true => Some(&mut poll),
+        false => None,
+    };
+    let woke = joined::watch(&mut authority, follows, herds, timeout, &hosts, restarts)?;
+    let Some(wake) = woke else {
         return Ok(2);
     };
     let mut out = std::io::stdout().lock();
@@ -2089,7 +2176,12 @@ fn run_revive(
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if !dry_run && !matches!(caller, Ok(None)) {
         bail!(refusal);
     }
@@ -2547,6 +2639,14 @@ fn browser_opener<'a>(os: &str, url: &'a str) -> Result<(&'static str, Vec<&'a s
     if !web {
         bail!("won't open {url}: only http(s) links open in the browser");
     }
+    // Windows re-quotes an argument holding whitespace or `"`, so rundll32
+    // would get a different string from the one checked.
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c.is_control())
+    {
+        bail!("won't open {url:?}: a link holding whitespace, a quote or a control character");
+    }
     Ok(match os {
         "macos" => ("open", vec![url]),
         "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler", url]),
@@ -2692,12 +2792,18 @@ fn own_lead(authority: &EmbeddedAuthority) -> Option<broker::Found> {
     )
 }
 
-fn run_restart(authority: &mut EmbeddedAuthority, name: &str, force: bool) -> Result<i32> {
+fn run_restart(
+    authority: &mut EmbeddedAuthority,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+) -> Result<i32> {
     run_routed(
         authority,
         &broker::Op::Restart {
             name: name.into(),
             force,
+            resume_only,
         },
     )
 }
@@ -2706,8 +2812,12 @@ const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
 const LAND_FD: &str = "LOOPHERD_LAND_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
-    let caller =
-        sandbox::calling_lead(&Paths::of(authority)?, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &Paths::of(authority)?,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     if matches!(caller, Ok(None))
         && let Some((shepherd, place)) = own_shepherd(authority, own_pane().as_deref())
     {
@@ -2885,6 +2995,13 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     }
     let authority = authority?;
     let (elsewhere, reserver) = (elsewhere(), reserver()?);
+    let follow = broker::Follow {
+        installed: &|| installed_as(&origin.as_ref()?.path),
+        reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
+        every: Duration::from_secs(1),
+        moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
+    };
+    // Windows has no re-exec, so a broker there stays on its build until broker-restart.
     let host = broker::Host {
         herdr: &CliHerdr,
         procs: &process::ProcFs,
@@ -2899,12 +3016,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         paused: authority.paused(),
         locks: authority.locks(),
         gates: authority.gates(),
-        follow: Some(broker::Follow {
-            installed: &|| installed_as(&origin.as_ref()?.path),
-            reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
-            every: Duration::from_secs(1),
-            moved_onto: origin.as_ref().and_then(|o| o.moved_onto),
-        }),
+        follow: cfg!(unix).then_some(follow),
         leash: broker::leash(),
         path,
         elsewhere: elsewhere
@@ -2951,7 +3063,12 @@ fn run_broker_restart(authority: &EmbeddedAuthority, lead: &str) -> Result<i32> 
         )
     })?;
     let paths = Paths::of(authority)?;
-    let caller = sandbox::calling_lead(&paths, &process::ProcFs, std::process::id());
+    let caller = sandbox::calling_lead(
+        &paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    );
     let ledger = authority.ledger();
     // A broker, or a command its request runs, would wait on itself.
     let in_a_broker = std::env::var_os(broker::BROKER_ENV).is_some();
@@ -2988,13 +3105,14 @@ fn run_land_wait(
             .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
             .herd;
         let repo = herd::repo(&paths, &herd)?;
+        let token = herd::land_token(&paths, &herd)?;
         let created = (authority.ledger().entries()?.remove(lead))
             .with_context(|| format!("{lead} has no record in the ledger"))?
             .created;
-        Ok((claim, paths, herd, repo, created))
+        Ok((claim, paths, herd, repo, token, created))
     })();
     // Its output goes nowhere, and the lead was told it would hear of trouble.
-    let (_claim, paths, herd, repo, created) = started.inspect_err(|e| {
+    let (_claim, paths, herd, repo, token, created) = started.inspect_err(|e| {
         let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
         let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
         let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
@@ -3010,7 +3128,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo),
+        &land::GhCli::in_repo(repo).with_token(token),
         &mut lead_side,
         &mut watch::RealClock::start(),
     );
@@ -3040,6 +3158,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
     let req = restart::RestartRequest {
         name,
         force: false,
+        resume_only: false,
         own_pane: None,
         own_lineage: &[],
         pane_shell: &pane_shell,
@@ -3047,6 +3166,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         mailboxes: &*mailboxes,
         handoffs: handoffs.handoffs(),
         paths: &paths,
+        procs: &process::ProcFs,
         caller: None,
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -3362,7 +3482,12 @@ fn run_watch(
     settings: Option<PathBuf>,
 ) -> Result<i32> {
     let herd_paths = Paths::of(authority).context("herd")?;
-    let caller = sandbox::calling_lead(&herd_paths, &process::ProcFs, std::process::id())?;
+    let caller = sandbox::calling_lead(
+        &herd_paths,
+        authority.ledger(),
+        &process::ProcFs,
+        std::process::id(),
+    )?;
     let settings = match (settings, &caller) {
         // Outside the sandbox, reading it would reach files the lead's sandbox denies.
         (Some(_), Some(lead)) => bail!(
@@ -4013,6 +4138,11 @@ fn run_doctor(
             ));
             let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
             checks.extend(doctor::refused_writes_checks(refused));
+            let locks = setup.authority.watch_locks();
+            checks.extend(doctor::joined_lead_watch_checks(
+                setup.authority.ledger(),
+                &|herd| locks.herd_watched(herd),
+            ));
         }
         // The herd files and members `add` reads here, not the local herds folder.
         let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
@@ -4164,13 +4294,15 @@ fn doctor_install(
         git_bash: Some(shell::git_bash()),
         #[cfg(unix)]
         git_bash: None,
-        herdr_lookalikes: doctor::herdr_lookalikes(
-            std::env::var_os("PATH").as_deref(),
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .as_deref(),
-            cfg!(windows),
-        ),
+        herdr_lookalikes: Box::new(|| {
+            let dir = |var: &str| std::env::var_os(var).map(PathBuf::from);
+            doctor::herdr_lookalikes(
+                std::env::var_os("PATH").as_deref(),
+                dir("LOCALAPPDATA").as_deref(),
+                dir("HOME").as_deref(),
+                cfg!(windows),
+            )
+        }),
         in_broker_of: std::env::var(broker::BROKER_ENV).ok(),
         broker_move_grace: Duration::from_secs(3),
         latest_release: std::env::var_os(update::DOCTOR_OFFLINE).is_none().then(
@@ -4983,6 +5115,14 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         sandbox: sandbox::probe,
         broker: broker::start,
     };
+    // Held past the lead's ledger record, so the shepherd's watch counts the herd led meanwhile.
+    let _starting = match args.dry_run {
+        true => None,
+        false => Some(
+            (authority.watch_locks().hold_lead_start(&req.herd))
+                .with_context(|| format!("another loopherd lead {} may be starting", req.herd))?,
+        ),
+    };
     let mailboxes = authority.mailboxes().shared();
     let ledger = authority.ledger_mut();
     let inherited = inherited_workspace(ledger)?;
@@ -5392,6 +5532,28 @@ mod tests {
                 browser_opener(os, "HTTPS://github.com/o/r/pull/7").is_ok(),
                 "{os}"
             );
+        }
+    }
+
+    #[test]
+    fn no_os_opens_a_link_holding_whitespace_a_quote_or_a_control_character() {
+        let refused = [
+            r#"https://x\" C:\Windows\System32\calc.exe"#,
+            r#"https://github.com/o/r/pull/7"x"#,
+            "https://github.com/o/r/pull/7 extra",
+            "https://github.com/o/r/pull/7\textra",
+            "https://github.com/o/r/pull/7\n",
+            "https://github.com/o/r/pull/7\u{7f}",
+            "https://github.com/o/r/pull/7\u{a0}",
+        ];
+        for os in ["macos", "linux", "windows"] {
+            for url in refused {
+                let err = browser_opener(os, url).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(&format!("{url:?}")),
+                    "{os}: {url:?}: {err:#}"
+                );
+            }
         }
     }
 

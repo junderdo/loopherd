@@ -2,7 +2,7 @@
 
 The [README](../README.md#install) has the one-line install. This page has
 the rest: both install paths, their extras, updating, `loopherd setup`,
-uninstalling, and loopherd's herdr plugin.
+a second machine, uninstalling, and loopherd's herdr plugin.
 
 ## Requirements
 
@@ -213,11 +213,30 @@ The guide a shepherd or lead follows is the loopherd skill: `loopherd
 for Claude as SKILL.md, the cores staying in the binary: the file in `~/.agents/skills/loopherd/`, and
 `~/.claude/skills/loopherd` a relative symlink to it, as the `skills` CLI
 lays out a skill. Beside SKILL.md it writes `references/`: these user docs
-(the tour, setup, install, glossary, an annotated herd file and a runbook
-guide), which the skill points to by topic. `loopherd docs [<topic>]`
+(getting started, the tour, setup, install, the glossary, an annotated
+herd file, a runbook guide and the authority page), which the skill points to by topic. `loopherd docs [<topic>]`
 prints the same text, and `loopherd doctor` warns when the installed copy
 doesn't match the binary (`doctor --skills-dir <dir>` checks one written
 with `install-hook --skills-dir <dir>`).
+
+## A second machine
+
+To run a herd's members on another machine, install loopherd there the same
+way, with herdr and Claude Code, then pair it with the herd's authority:
+
+```bash
+# on the herd's host, with `loopherd authority serve` running
+loopherd authority pair
+
+# on the new machine: the command pair printed, then the code it asks for
+loopherd authority join https://<host>:<port> --pin <sha256>
+loopherd host                  # keep running while this machine has members
+loopherd doctor                # its authority check says the host answers
+```
+
+`join` refuses while the new machine has live members of its own herds.
+[Hosting a herd's authority](authority.md) covers the host's `serve`, the
+other person's credentials, and WSL2's networking.
 
 ## Uninstall
 

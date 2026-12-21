@@ -2,6 +2,8 @@
 
 const TOKEN = "loopherd-token";
 const DEVICE = "loopherd-device";
+const OPEN = "loopherd-open";
+const OPEN_BY_DEFAULT = { herd: true, timeline: false };
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = {};
@@ -132,6 +134,24 @@ function textForm(key, placeholder, label, submit) {
   return form;
 }
 
+function savedOpen() {
+  try {
+    return JSON.parse(localStorage.getItem(OPEN)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function collapsible(herd, part, summary, ...body) {
+  const node = el("details", { className: part, open: savedOpen()[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
+  node.ontoggle = () => {
+    const saved = savedOpen();
+    saved[herd] = { ...saved[herd], [part]: node.open };
+    localStorage.setItem(OPEN, JSON.stringify(saved));
+  };
+  return node;
+}
+
 function memberView(herd, member) {
   const tell = (what) => (text) => send(herd, { verb: "tell", member: member.name, text }, `${what} ${member.name}`);
   return el(
@@ -150,7 +170,7 @@ function memberView(herd, member) {
           el("div", { className: "question", textContent: member.question }),
           textForm(`answer:${herd}:${member.name}`, "Your answer", "Answer", tell("answer")),
         ]
-      : el("details", {}, el("summary", { className: "muted", textContent: "Tell" }),
+      : el("details", { className: "tell" }, el("summary", { className: "muted", textContent: "Tell" }),
           textForm(`tell:${herd}:${member.name}`, `Message for ${member.name}`, "Tell", tell("tell"))),
   );
 }
@@ -158,6 +178,7 @@ function memberView(herd, member) {
 function herdView(herd) {
   const paused = herd.paused;
   const queue = herd.queue;
+  const members = herd.members;
   const toggle = paused
     ? el("button", { textContent: "Resume", onclick: () => send(herd.name, { verb: "resume" }, `resume ${herd.name}`) })
     : el("button", {
@@ -174,33 +195,37 @@ function herdView(herd) {
     disabled: !!paused,
     onclick: () => send(herd.name, { verb: "feed", dry_run: false, ready_timeout: 60 }, `feed ${herd.name}`),
   });
-  const slots = queue.max === null ? "" : `${herd.members.length} of ${queue.max} slots`;
+  const slots = queue.max === null ? "" : `${members.length} of ${queue.max} slots`;
   const templates = queue.templates.length ? `queue: ${queue.templates.join(", ")}` : "no queue";
-  return el(
-    "section",
-    { className: "herd" },
-    el("div", { className: "row spread" }, el("h2", { textContent: herd.name }),
-      paused ? el("span", { className: "badge paused", textContent: "paused" + (paused.reason ? `: ${paused.reason}` : "") }) : null),
+  const heading = el(
+    "summary",
+    {},
+    el("h2", { textContent: herd.name }),
+    el("span", { className: "muted", textContent: `${members.length} ${members.length === 1 ? "member" : "members"}` }),
+    paused ? el("span", { className: "badge paused", textContent: "paused" + (paused.reason ? `: ${paused.reason}` : "") }) : null,
+    members.some((m) => m.question) ? el("span", { className: "badge blocked", textContent: "question waiting" }) : null,
+  );
+  return collapsible(herd.name, "herd", heading,
     el("div", { className: "muted", textContent: [templates, slots].filter(Boolean).join(" · ") }),
     el("div", { className: "row" }, feed, toggle),
     el("h3", { textContent: "Members" }),
-    herd.members.length ? herd.members.map((m) => memberView(herd.name, m)) : el("div", { className: "muted", textContent: "none" }),
-    el("h3", { textContent: "Mailbox" }),
-    herd.mailbox.length
-      ? herd.mailbox.map((entry) =>
-          el("div", { className: "entry" },
-            el("span", { className: "muted", textContent: `${String(entry.at ?? "").slice(5, 16).replace("T", " ")} ${entry.member} ${entry.kind} ` }),
-            String(entry.text ?? "")))
-      : el("div", { className: "muted", textContent: "empty" }),
+    members.length ? members.map((m) => memberView(herd.name, m)) : el("div", { className: "muted", textContent: "none" }),
+    collapsible(herd.name, "timeline", el("summary", {}, el("h3", { textContent: "Mailbox" })),
+      herd.mailbox.length
+        ? herd.mailbox.map((entry) =>
+            el("div", { className: "entry" },
+              el("span", { className: "muted", textContent: `${String(entry.at ?? "").slice(5, 16).replace("T", " ")} ${entry.member} ${entry.kind} ` }),
+              String(entry.text ?? "")))
+        : el("div", { className: "muted", textContent: "empty" })),
   );
 }
 
 function render(herds) {
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-  const open = new Set(Array.from(main.querySelectorAll("details[open] textarea"), (t) => t.dataset.key));
+  const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
   main.replaceChildren(...(herds.length ? herds.map(herdView) : [el("p", { textContent: "No herds on this authority." })]));
   for (const text of main.querySelectorAll("textarea")) {
-    if (open.has(text.dataset.key)) text.closest("details").open = true;
+    if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
     if (text.dataset.key === focused) text.focus();
   }
 }

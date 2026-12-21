@@ -173,6 +173,7 @@ pub fn revive(
             pane_id,
             tab_id,
             workspace_id,
+            workspace_label,
             session_id,
             unsandboxed,
             sockets_unblocked,
@@ -197,6 +198,7 @@ pub fn revive(
                 current.pane_id = pane_id.clone();
                 current.tab_id = Some(tab_id.clone());
                 current.workspace = workspace_id.clone();
+                current.workspace_label = Some(workspace_label.clone());
                 current.session_id = session_id
                     .clone()
                     .or(current.session_id.take())
@@ -1042,6 +1044,7 @@ enum Outcome {
         pane_id: String,
         tab_id: String,
         workspace_id: String,
+        workspace_label: String,
         session_id: Option<String>,
         blocked: bool,
         rearm: Rearm,
@@ -1301,8 +1304,7 @@ fn revive_one(
     let workspace = match recorded_workspace(herdr, record) {
         Ok(Some(w)) => w,
         Ok(None) => {
-            let shown = record.workspace_label.as_ref().unwrap_or(&record.workspace);
-            return Outcome::Skipped(format!("workspace {shown} gone"));
+            return Outcome::Skipped(format!("workspace {} gone", shown_workspace(record)));
         }
         Err(error) => {
             return Outcome::Failed {
@@ -1311,10 +1313,27 @@ fn revive_one(
             };
         }
     };
+    // With no socket, the ID may be another herdr's, such as the dev session's w1.
+    if record.socket.is_none() && record.workspace_label.is_none() {
+        return Outcome::Skipped(format!(
+            "workspace {} is labeled {}, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there",
+            workspace.id, workspace.label
+        ));
+    }
     // A relabel and an ID reused after a restart look alike; say which workspace it chose.
     if let Some(label) = &record.workspace_label
         && *label != workspace.label
     {
+        if record.socket.is_none() {
+            return Outcome::Skipped(format!(
+                "workspace {} is labeled {}, not {label}, \
+                 and no herdr socket is recorded to show it's the same workspace; \
+                 label it {label} again to resume there",
+                workspace.id, workspace.label
+            ));
+        }
         warnings.push(format!(
             "workspace {} is labeled {} now, not {label}; resuming there",
             workspace.id, workspace.label
@@ -1454,6 +1473,7 @@ fn revive_one(
             pane_id,
             tab_id,
             workspace_id: workspace.id,
+            workspace_label: workspace.label,
             session_id: agent.session_id,
             blocked: false,
             rearm: Rearm::NotSent,
@@ -1465,6 +1485,7 @@ fn revive_one(
             pane_id,
             tab_id,
             workspace_id: workspace.id,
+            workspace_label: workspace.label,
             session_id: None,
             blocked: true,
             rearm: Rearm::NotSent,
@@ -1484,6 +1505,15 @@ fn revive_one(
                 error,
             }
         }
+    }
+}
+
+/// `record`'s workspace for a message: its ID and label, as `w9 (loopherd)`.
+pub(crate) fn shown_workspace(record: &AgentRecord) -> String {
+    match (record.workspace.as_str(), &record.workspace_label) {
+        ("", Some(label)) => label.clone(),
+        (id, Some(label)) => format!("{id} ({label})"),
+        (id, None) => id.to_string(),
     }
 }
 
@@ -2767,7 +2797,7 @@ mod tests {
         let herdr = FakeHerdr::new(&[("w3", "loopherd")]);
         let mut ledger = ledger([record("a", cwd.path())]);
         let (out, code) = run(&herdr, &mut ledger, &request());
-        assert_eq!(out, "skipped a: workspace loopherd gone");
+        assert_eq!(out, "skipped a: workspace w1 (loopherd) gone");
         assert_eq!(code, 0);
         assert!(herdr.tabs().is_empty());
         assert!(herdr.started().is_empty());
@@ -2790,7 +2820,10 @@ mod tests {
     fn resumes_in_its_workspace_after_herdr_relabels_it_naming_the_new_label() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
-        let mut ledger = ledger([record("a", cwd.path())]);
+        let mut ledger = ledger([AgentRecord {
+            socket: Some(crate::herdr::fake::FAKE_SOCKET.into()),
+            ..record("a", cwd.path())
+        }]);
         let (out, _) = run(&herdr, &mut ledger, &request());
         assert_eq!(
             out,
@@ -2798,6 +2831,65 @@ mod tests {
              resuming there\n\
              resumed a w1:p1"
         );
+    }
+
+    #[test]
+    fn a_resume_records_the_workspace_s_new_label_so_the_next_one_doesn_t_warn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
+        let mut ledger = ledger([AgentRecord {
+            socket: Some(crate::herdr::fake::FAKE_SOCKET.into()),
+            ..record("a", cwd.path())
+        }]);
+        run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            ledger.0["a"].workspace_label.as_deref(),
+            Some("prototype-37-sky-labels")
+        );
+
+        let herdr = FakeHerdr::new(&[("w1", "prototype-37-sky-labels")]);
+        let (out, _) = run(&herdr, &mut ledger, &request());
+        assert_eq!(out, "resumed a w1:p1");
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_and_no_label_skips_its_workspace_id() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([AgentRecord {
+            workspace_label: None,
+            ..record("a", cwd.path())
+        }]);
+        let before = ledger.0.clone();
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w1 is labeled loopherd-dev, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             record its socket in the ledger to resume there"
+        );
+        assert_eq!(code, 0);
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_skips_its_workspace_id_under_another_label() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let before = ledger.0.clone();
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w1 is labeled loopherd-dev, not loopherd, \
+             and no herdr socket is recorded to show it's the same workspace; \
+             label it loopherd again to resume there"
+        );
+        assert_eq!(code, 0);
+        assert!(herdr.tabs().is_empty());
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
     }
 
     #[test]
@@ -3546,6 +3638,87 @@ mod tests {
             )
         );
         assert!(herdr.prompts().is_empty());
+    }
+
+    /// Runs `name`'s restart against `ledger`, which never moves its session.
+    fn restart_unmoved(
+        herdr: &FakeHerdr,
+        ledger: &mut MemLedger,
+        req: &ReviveRequest,
+        name: &str,
+        resume_only: bool,
+    ) -> Result<String> {
+        let restart = restart::RestartRequest {
+            live: &|s| s.to_string(),
+            name,
+            force: false,
+            resume_only,
+            own_pane: None,
+            own_lineage: &[],
+            pane_shell: &|_| Ok(None),
+            state: &req.paths.state,
+            mailboxes: &*req.mailboxes,
+            handoffs: &*req.handoffs,
+            paths: &req.paths,
+            procs: &FakeProcs::pane(),
+            caller: None,
+            settle_timeout: Duration::from_millis(20),
+            poll: Duration::from_millis(1),
+        };
+        restart::restart(herdr, ledger, &restart, SystemTime::now())
+    }
+
+    #[test]
+    fn after_a_timed_out_restart_and_its_resume_prompt_only_run_revive_prompts_normally() {
+        for (name, is_lead) in [("lead-h", true), ("w-1", false)] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr().with_live_agent(Some(name), Some(&format!("sess-{name}")), "w1:p4");
+            let mut member = match is_lead {
+                true => lead(name, cwd.path()),
+                false => record(name, cwd.path()),
+            };
+            if is_lead {
+                let settings = crate::sandbox::settings_file(&own_paths(), name);
+                member.claude_args = vec![
+                    "--settings".into(),
+                    settings.display().to_string(),
+                    "--strict-mcp-config".into(),
+                    "--mcp-config".into(),
+                    settings.with_extension("mcp.json").display().to_string(),
+                ];
+            }
+            member.pane_id = "w1:p4".into();
+            member.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
+            let mut ledger = ledger([member]);
+            let req = request();
+            hand_off(&req, name, None);
+
+            let timed_out = restart_unmoved(&herdr, &mut ledger, &req, name, false).unwrap_err();
+            assert!(
+                format!("{timed_out:#}").contains(&format!(
+                    "run: loopherd restart --resume-prompt-only '{name}'"
+                )),
+                "{timed_out:#}"
+            );
+            restart_unmoved(&herdr, &mut ledger, &req, name, true).unwrap();
+            let before = herdr.prompts().len();
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert!(!out.contains("handed off"), "{name}: {out}");
+            assert_eq!(code, 0, "{name}: {out}");
+            let after = herdr.prompts()[before..].to_vec();
+            match is_lead {
+                true => {
+                    assert_eq!(out, "alive lead-h w1:p4 (prompted to re-arm its watch)");
+                    assert_eq!(after, rearmed("lead-h"));
+                }
+                false => {
+                    assert_eq!(out, "alive w-1 w1:p4");
+                    assert!(after.is_empty(), "{after:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4913,14 +5086,8 @@ mod tests {
             None
         );
         assert_eq!(
-            sandbox::check_running(
-                &req.paths,
-                "lead-h",
-                "h",
-                &revived.claude_args,
-                revived.sockets_unblocked.as_deref()
-            )
-            .unwrap(),
+            sandbox::check_running(&req.paths, &crate::process::FakeProcs::pane(), revived, "h")
+                .unwrap(),
             sandbox::Running::Sandboxed(vec![])
         );
     }

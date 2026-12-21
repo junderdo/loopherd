@@ -86,9 +86,10 @@ shepherd`.
    oldest first within a member; then a lead's `failing` and `recovered`,
    then its `running low` (either form) and `out of work`, then its
    `interrupted` and `merged`, by member in name order, then its
-   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's own `out of
-   work` lines for unled herds, and a `drained` line, print only on a poll
-   nothing else woke, alone but for a due `shepherd handoff`. The first
+   `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's whole round
+   for unled herds (`merged`, `claimable`, `failing`, `interrupted`, `out of
+   work` and the rest), and a `drained` line, print only on a poll nothing
+   else woke, alone but for a due `shepherd handoff`. The first
    watch after an install, or over members a herd-scoped watch skipped,
    prints every unread stop change since; judge each against `reports
    --all`. A line ending `(keeper: <name>)` is another person's herd
@@ -125,7 +126,7 @@ shepherd`.
    | `<member> waiting-lock <path> held by <holder> since <time>  ask the holder to unlock it, wait, or confirm a --force unlock` | In its 60s round, a lead's watch for its herd, and the shepherd's for an unled herd: a card was refused a lock before it started (`<member>` is the member it would start; it holds no slot and isn't claimable), or a member's `loopherd lock` was refused mid-work and it ended its turn waiting. `<holder>` is `<herd>/<member>` from this host's lock ledger, else the LFS server's owner name. Once per wait, sent as a `lock_wait` notification. The round polls the path, 30s after the wait starts then backing off to every 10 minutes; once it frees, a card is claimable again and a member is told to run `loopherd lock` again. A waiting member never prints `stalled`. Tell the human (a lead reports it): they ask the holder, let it wait, or unlock it with `--force` themselves; never run `--force` yourself. Past the herd's `lock_wait_timeout` (default 24h) it prints once more as `<member> question  waited <n>h on a lock: …`, a question for the human (D299, D316). |
    | `<member> blocked  permission: Bash rm …` | A dialog only the human answers: tell them, with the reason when the line has one (the tool and what it would run, redacted). loopherd never answers it. `view`'s detail shows the reason, or the pane's last lines when there is none. |
    | `<member> gone` | Its pane exited or closed, its tab or workspace closed with it inside, or it had no agent for two polls in a row after this watch saw it live. A `gone` recorded when a tab or workspace closed, and then retracted because the member's pane had moved out of it, prints nothing; `reports --all` shows it followed by `moved`. |
-   | `<lead> no start after handoff` | Your watch only: the lead's last `handoff` has no `start` three minutes on (checked once a minute). Restart it (`loopherd docs handoffs`), unless its herd is paused. Once per handoff. |
+   | `<lead> no start after handoff` | Your watch only: the lead's last `handoff` has no `start` three minutes on (checked once a minute). Restart it (`loopherd docs handoffs`), unless its herd is paused. Once per handoff. Ending `(on <host>)`, the lead runs on that machine, whose shepherd acts on it. |
    | `<lead> no broker` | Your own watch only: an unretired lead on your herdr has had no broker running for two polls in a row (one is a start or `broker-restart` gap), so its `feed`, `status` and `report` fail and it can't even ask. Once per streak: it prints again only after its broker runs again. Run `loopherd broker-restart <lead>`, which starts one when none runs. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then asks for a handoff, it has moved that one to `prev.md` (it predates your report): write it again and report `--kind handoff`, then end your turn, still without `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |
    | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. A herd counts here only through an open lead or slot-holding member: an unpaused unled herd with neither (only slot-less members open, or none) doesn't hold this off, though it may still have claimable tasks, while its slot-less members' flight still does (D362). Write your own handoff (steps 2 and 3 of Your own handoff in `loopherd docs handoffs`), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An open attended member's `merged` then prints no watch line until a watch runs again (D140, D243): it arrives as its grill's close-out prompt when that grill's prompt sends one, and nothing announces it otherwise (a grill `loopherd init` wrote sends none), so check that grill's PR yourself. |
@@ -133,7 +134,9 @@ shepherd`.
 
    For an unled herd, your watch runs its lead's round every 60s (D275),
    taking over what a retired lead of the herd already printed so it isn't
-   said twice, and you act
+   said twice. A herd whose `loopherd lead` is still starting on your machine, whose lead's
+   role is from another loopherd version, or whose retired lead's watch is
+   still armed counts as led and gets no round (D396). You act
    on it as a lead would: after-merge steps then feed on `merged`, feed on
    `claimable`, triage or tell the human on `running low`, fix the cause or
    tell the human on `failing`, feed again on `interrupted`.

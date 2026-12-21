@@ -37,7 +37,17 @@ write IDs. Clients act on the desktop through `request` events (below).
 - Every path starts with `/v1`. A breaking change takes a new prefix.
 - A herd is addressed by its name, the same name as its herd file
   (`herd::is_name`: not empty, no `/`, no leading `.`), percent-encoded as
-  one path segment.
+  one path segment. `loopherd authority serve` also refuses a name with a
+  control character or any of `\ / : * ? " < > |`, or over 200 bytes
+  (D390), with HTTP 400 `bad_herd_name` before the upgrade. Its first write
+  refuses a new herd whose name differs only in case from one it holds, or
+  whose escaped journal name would pass 240 bytes, with `bad_herd_name`:
+  a frame on the socket, carrying the held herd as `held` for a case twin,
+  or HTTP 400 from the phone's request.
+- Every request but `POST /v1/pair` and a `GET` of the phone page's files
+  needs a paired device's token before anything else is checked: without
+  one it is `unauthorized` (401), before any `not_found`, `method_not_allowed`,
+  `bad_herd_name` or `bad_message`.
 
 | Path | Method | What |
 |---|---|---|
@@ -728,7 +738,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `device_name_taken` | 409 | | Pairing with the name of another person's revoked device |
-| `bad_herd_name` | 400 | | The path's herd isn't a herd name |
+| `bad_herd_name` | 400 | frame, socket stays open | The path's herd isn't a herd name; on the socket or a phone request, a new herd differing only in case from a held one (carries `held`) |
 | `not_found` | 404 | | No such path |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
 | `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |

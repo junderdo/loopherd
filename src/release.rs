@@ -96,12 +96,13 @@ pub fn release(
     if let (Some(branch), Some(_)) = (branch, &clearing.remote) {
         check_open_pr(prs, &record.repo, branch, fate, out)?;
     }
-    clearing.remove_local()?;
+    let moved_aside = clearing.remove_local()?;
     let short = |head: &str| head[..head.len().min(12)].to_string();
     for (path, head) in &clearing.worktrees {
         out.push(format!("removed {} (at {})", path.display(), short(head)));
         out.extend(crate::retire::revoke(guard, path));
     }
+    out.extend(moved_aside.iter().map(|left| format!("warning: {left}")));
     if let (Some(branch), Some(head)) = (branch, &clearing.head) {
         out.push(format!("deleted branch {branch} (was {})", short(head)));
     }
@@ -713,7 +714,7 @@ mod tests {
         assert_eq!(
             msg,
             "refused: zpr-1's tab may still be open; close it first:\n  \
-             herdr tab close w9:t9  # zpr-1: tab w9:t9 is open: not in workspace loopherd"
+             herdr tab close w9:t9  # zpr-1: tab w9:t9 is open: not in workspace w1 (loopherd)"
         );
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
     }

@@ -4,6 +4,7 @@
 repo = "<root>/widgets"
 default = true
 args = ["--permission-mode", "auto"]
+gh_account = "acme"
 
 [queue]
 template = "issue"
@@ -377,7 +378,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt = '''
 You're {name}, working the local issue {path} on branch {branch} in
 {worktree}. The issue is a markdown file in the repo; its `Status:` line near
@@ -435,7 +436,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt_file = "widgets-grill.md"
 
 [lead]

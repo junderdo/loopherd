@@ -954,13 +954,13 @@ impl App {
     fn notes(&self, now: Instant) -> Vec<String> {
         let mut notes = vec![];
         if let Some(read) = &self.read {
-            if sections(&read.view)
-                .iter()
-                .any(|(_, m)| m.iter().any(|m| m.gone))
-            {
-                notes.push(
-                    "gone: no live agent matches it; `loopherd revive` can bring it back".into(),
-                );
+            let sections = sections(&read.view);
+            let shown = || sections.iter().flat_map(|(_, m)| m.iter());
+            if shown().any(|m| m.gone) {
+                notes.push(crate::status::GONE_LEGEND.into());
+            }
+            if shown().any(|m| m.session_mismatch) {
+                notes.push(crate::status::SESSION_MISMATCH_LEGEND.into());
             }
             // Before herdr's problem, since the notes keep the newest when cut.
             notes.extend(self.mail.warnings.iter().cloned());
@@ -1774,6 +1774,25 @@ mod tests {
         let request = app.tick(now).expect("first read is due");
         app.apply(serve_quiet(request, herdr, ledger), now).unwrap();
         app
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_shows_its_status_with_the_mismatch() {
+        let now = Instant::now();
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("a"), "w1:pa", AgentStatus::Working))
+            .with_raw_agent(agent(Some("b"), "w1:pb", AgentStatus::Blocked))
+            .with_raw_agent(Agent {
+                session_id: Some("sess-new".into()),
+                ..agent(Some("c"), "w1:pc", AgentStatus::Idle)
+            });
+        let shown = text(&render(&app(&herdr, &ledger(), now), now)).join("\n");
+        assert!(shown.contains("○ c     idle, session mismatch "), "{shown}");
+        assert!(
+            shown.contains(crate::status::SESSION_MISMATCH_LEGEND),
+            "{shown}"
+        );
+        assert!(shown.contains(crate::status::GONE_LEGEND), "{shown}");
     }
 
     fn paused_app(pause: &str, now: Instant) -> App {

@@ -696,7 +696,7 @@ fn reason(
 /// What the shepherd's watch needs to find its caller's Claude session.
 pub struct ShepherdCheck<'a> {
     pub procs: &'a dyn Procs,
-    /// `$CLAUDE_PID`, counted only when it is an ancestor of `me`.
+    /// `$CLAUDE_PID`, as [`process::claude_pid`] takes it.
     pub claude_pid: Option<&'a str>,
     pub me: u32,
     /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -2385,14 +2385,15 @@ mod shepherd_tests {
 
     #[test]
     fn a_session_or_transcript_it_cant_find_says_nothing() {
-        let s = Shepherd::new(200_000);
-        assert_eq!(s.check_from(None, 100), None);
-        assert_eq!(s.check_from(Some("x"), 100), None);
-        // A Claude that isn't the watch's ancestor.
-        let mut other = Shepherd::new(200_000);
-        other.procs.add(99, crate::process::CLAUDE, 1, 990);
-        other.session_file(99, SESSION, "990");
-        assert_eq!(other.check_from(Some("99"), 100), None);
+        let mut no_claude_above = Shepherd::new(200_000);
+        no_claude_above.procs.add(35, "/bin/sh", 20, 350);
+        no_claude_above
+            .procs
+            .add(99, crate::process::CLAUDE, 1, 990);
+        no_claude_above.session_file(99, SESSION, "990");
+        for env in [None, Some("x"), Some("30"), Some("99")] {
+            assert_eq!(no_claude_above.check_from(env, 100), None, "{env:?}");
+        }
 
         let reused_pid = Shepherd::new(200_000);
         reused_pid.session_file(30, SESSION, "301");

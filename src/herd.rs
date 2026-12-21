@@ -42,6 +42,9 @@ struct HerdFile {
     default: bool,
     /// The person, by name or ID, whose shepherd acts on this herd (D278 item 3); the owner person when unset.
     keeper: Option<String>,
+    /// The herd's recorded gh account, which [`crate::init::recorded_account`] reads.
+    #[serde(rename = "gh_account")]
+    _gh_account: Option<String>,
     /// The shepherd over this herd is `shepherd-<this>`; the default shepherd when unset (D336).
     shepherd: Option<String>,
     workspace: Option<String>,
@@ -767,10 +770,12 @@ pub fn member_checks(paths: &Paths, herd: &str) -> Result<MemberChecks> {
 
 fn checks_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<MemberChecks> {
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
     Ok(MemberChecks {
         repo: local_repo(paths, &local, herd, &file.repo),
-        done: checks_of(file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+        done: checks_of(file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
     })
 }
 
@@ -802,9 +807,11 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
             slotless.insert(name.clone());
         }
     }
+    let account = gh_account::on_this_host(paths, &local, herd);
+    let account = account.as_deref();
     Ok(Some(Queue {
-        done: checks_of(file, "done", |t| t.done.as_deref())?,
-        merged: checks_of(file, "merged", |t| t.merged.as_deref())?,
+        done: checks_of(file, account, "done", |t| t.done.as_deref())?,
+        merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
         locks: card_commands(file)?,
         after_merge: file.after_merge.clone(),
         templates,
@@ -823,12 +830,13 @@ fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>>
 /// Each template's check named `field`, for those that have one.
 fn checks_of(
     file: &HerdFile,
+    account: Option<&str>,
     field: &'static str,
     command: fn(&TemplateFile) -> Option<&str>,
 ) -> Result<BTreeMap<String, MemberCheck>> {
     let mut checks = BTreeMap::new();
     for (name, template) in &file.template {
-        if let Some(check) = MemberCheck::of(template, field, command(template))
+        if let Some(check) = MemberCheck::of(template, field, command(template), account)
             .with_context(|| format!("template {name}"))?
         {
             checks.insert(name.clone(), check);
@@ -887,6 +895,8 @@ pub struct MemberCheck {
     text: String,
     command: Template,
     branch: Option<Template>,
+    /// What `{gh_account}` fills with on this host, if anything does.
+    account: Option<String>,
 }
 
 impl MemberCheck {
@@ -895,11 +905,12 @@ impl MemberCheck {
         template: &TemplateFile,
         field: &'static str,
         command: Option<&str>,
+        account: Option<&str>,
     ) -> Result<Option<MemberCheck>> {
         let Some(text) = command else {
             return Ok(None);
         };
-        let Some(command) = pattern(command, &template.params, &BUILT_INS).context(field)? else {
+        let Some(command) = pattern(command, &template.params, &CHECK_KEYS).context(field)? else {
             return Ok(None);
         };
         let branch = pattern(
@@ -912,6 +923,7 @@ impl MemberCheck {
             text: text.to_string(),
             command,
             branch,
+            account: account.map(String::from),
         }))
     }
 
@@ -930,8 +942,18 @@ impl MemberCheck {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        values.insert("herd", member.herd.as_deref().unwrap_or_default());
+        let herd = member.herd.as_deref().unwrap_or_default();
+        values.insert("herd", herd);
         values.insert("name", &member.name);
+        if self.command.uses(GH_ACCOUNT) {
+            let Some(account) = &self.account else {
+                bail!(
+                    "{{{GH_ACCOUNT}}}: herd {herd} records no gh account; {}",
+                    gh_account::RECORD_ONE
+                );
+            };
+            values.insert(GH_ACCOUNT, account);
+        }
         let branch = match (&member.branch, &self.branch) {
             (Some(recorded), _) => recorded.clone(),
             (None, Some(pattern)) => pattern.render(&values)?,
@@ -1163,8 +1185,8 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     ]
     .concat();
     pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
-    pattern(template.done.as_deref(), &template.params, &BUILT_INS).context("done")?;
-    pattern(template.merged.as_deref(), &template.params, &BUILT_INS).context("merged")?;
+    pattern(template.done.as_deref(), &template.params, &CHECK_KEYS).context("done")?;
+    pattern(template.merged.as_deref(), &template.params, &CHECK_KEYS).context("merged")?;
     pattern(template.locks.as_deref(), &template.params, &CARD_KEYS).context("locks")?;
     Ok(CheckedTemplate {
         name,
@@ -1208,9 +1230,10 @@ pub fn lead_config(paths: &Paths, herd: &str) -> Result<LeadConfig> {
         .with_context(|| format!("herd: {herd} has no [lead]"))?;
     let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths).context("lead")?;
     check_lead_prompt(&prompt).context("lead")?;
-    let gh_account = gh_account(paths, herd, &prompt, None).context("lead")?;
-    let defaults = lead_defaults(paths)?;
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let host_account = local.gh_accounts.get(herd).filter(|_| local.joined());
+    let gh_account = gh_account(paths, herd, &prompt, host_account).context("lead")?;
+    let defaults = lead_defaults(paths)?;
     Ok(LeadConfig {
         repo: local_repo(paths, &local, herd, &file.repo),
         workspace: file.workspace,
@@ -1416,6 +1439,15 @@ pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
     Ok(file
         .lead
         .is_some_and(|lead| lead.guards_by_credentials(&lead_defaults_or_off(paths))))
+}
+
+/// Whether `herd`'s own `[lead]` sets `merge_guard = "credentials"`, whatever
+/// any machine's `[lead_defaults]` says of `merge`.
+pub fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
+    let file = load(paths, herd).context("herd")?;
+    Ok(file
+        .lead
+        .is_some_and(|lead| lead.merge_guard == MergeGuard::Credentials))
 }
 
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
@@ -2240,8 +2272,11 @@ fn pattern(text: Option<&str>, params: &[String], built_ins: &[&str]) -> Result<
 /// Placeholders every template gets, so no param may take their names.
 const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
-/// The prompt placeholder for the gh account the herd's checks run as (D308).
+/// The placeholder for the gh account the herd's checks run as (D308), which
+/// the host that runs a prompt or check fills.
 const GH_ACCOUNT: &str = "gh_account";
+/// Placeholders a `done` or `merged` check may use beside its params.
+const CHECK_KEYS: [&str; 6] = ["name", "herd", "branch", "worktree", "pane", GH_ACCOUNT];
 /// The person who asked for the member, and their linked GitHub login (D278 item 5).
 const REQUESTED_BY: &str = "requested_by";
 /// The herdr name of the member's shepherd, for a prompt that pings it (D336 item 7).
@@ -2277,6 +2312,35 @@ pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
     let account = gh_account::on_this_host(paths, &local, herd)?;
     let here = if local.joined() { " (this host)" } else { "" };
     Some(format!("  gh account: {account}{here}"))
+}
+
+/// The gh token a lead on a joined machine lands `herd`'s PRs with: its
+/// account on this host's gh. `None` on the herd's host, whose lead merges
+/// as that host's own gh login.
+pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
+    // As `add` reads it: only a paired machine needs its config.toml to merge.
+    let local = match crate::config::read(&config_file(paths)) {
+        Ok(local) => local,
+        Err(e) if crate::serve::paired_url(paths.config_dir()).is_some() => {
+            bail!("{e:#}; this machine holds a pairing, so land needs it readable")
+        }
+        Err(_) => return Ok(None),
+    };
+    if !local.joined() {
+        return Ok(None);
+    }
+    let host =
+        crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    let Some(account) = gh_account::on_this_host(paths, &local, herd) else {
+        bail!(
+            "herd {herd} records no gh account for {host}'s lead to merge as; \
+             set [gh_accounts] {herd} in config.toml, or {}",
+            gh_account::RECORD_ONE
+        );
+    };
+    let token = (paths.gh_token)(&account)
+        .with_context(|| gh_account::not_logged_in(&account, &host, herd))?;
+    Ok(Some(token))
 }
 
 /// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
@@ -3795,8 +3859,8 @@ args = ["--model", "opus"]
 
         assert!(
             err.contains(
-                "{gh_account}: herd h records no gh account; name it with \
-                 `gh auth token --user <login>` in a template's merged check"
+                "{gh_account}: herd h records no gh account; \
+                 record it as `gh_account = \"<login>\"` in the herd file"
             ),
             "{err}"
         );
@@ -3887,7 +3951,7 @@ args = ["--model", "opus"]
              \x20 loopherd add h grill <key>\n\
              \x20 loopherd add h issue\n\
              \x20 warning: template grill's prompt writes {gh_account}, but herd h records no gh \
-             account; name it with `gh auth token --user <login>` in a template's merged check"
+             account; record it as `gh_account = \"<login>\"` in the herd file"
         );
         assert_eq!(code, 0);
     }
@@ -3993,6 +4057,99 @@ args = ["--model", "opus"]
         assert!(
             err.ends_with("this machine holds a pairing, so add needs it readable"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_lands_with_its_hosts_gh_account_for_the_herd() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-lapuser"));
+    }
+
+    #[test]
+    fn a_joined_lead_without_an_entry_lands_with_the_herds_recorded_account() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "");
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        let token = land_token(&paths, "h").unwrap();
+
+        assert_eq!(token.as_deref(), Some("token-of-snuedev"));
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_with_its_own_gh_login() {
+        let config = Config::with(&[("h", &account_herd())]);
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..config.paths()
+        };
+
+        assert_eq!(land_token(&paths, "h").unwrap(), None);
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_past_a_config_toml_it_cant_read() {
+        let config = Config::with(&[("h", &account_herd())]);
+        fs::write(config.path().join("config.toml"), "authority = [\n").unwrap();
+
+        assert_eq!(land_token(&config.paths(), "h").unwrap(), None);
+    }
+
+    #[test]
+    fn a_joined_lead_whose_gh_lacks_the_account_cant_land() {
+        let config = Config::with(&[("h", &account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| None,
+            ..config.paths()
+        };
+
+        let err = land_token(&paths, "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "lapuser isn't logged in to gh on laptop; run gh auth login, \
+             or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_of_a_herd_recording_no_account_cant_land() {
+        let config = Config::with(&[("h", "repo = \"/r\"\n")]);
+        joined_laptop(&config, "");
+
+        let err = land_token(&config.paths(), "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "herd h records no gh account for laptop's lead to merge as; set [gh_accounts] h \
+             in config.toml, or record it as `gh_account = \"<login>\"` in the herd file"
+        );
+    }
+
+    #[test]
+    fn a_joined_hosts_lead_prompt_names_its_own_gh_account_for_the_herd() {
+        let lead = "[lead]\nprompt = \"merge as {gh_account}\"\n";
+        let config = Config::with(&[("h", &format!("{}{lead}", account_herd()))]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let config = lead_config(&config.paths(), "h").unwrap();
+
+        assert_eq!(
+            config.gh_account,
+            Some(("gh_account".into(), "lapuser".into()))
         );
     }
 
@@ -4192,6 +4349,89 @@ args = ["--model", "opus"]
 
         assert_eq!(checks.repo, PathBuf::from("/home/me/src/r"));
         assert_eq!(queue.unwrap().repo, PathBuf::from("/home/me/src/r"));
+    }
+
+    /// `h` recording snuedev, with a template `pr` whose merged check runs gh as `{gh_account}`.
+    fn check_account_herd() -> String {
+        format!(
+            "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.pr]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user {{gh_account}}) gh pr list --head {{name}}\"\n"
+        )
+    }
+
+    fn merged_check(paths: &Paths) -> Result<String> {
+        let (checks, _) = lead_checks(paths, "h").unwrap();
+        checks.merged["pr"].render(&record(Some("h"), Some("pr"), false), &BTreeMap::new())
+    }
+
+    #[test]
+    fn a_joined_hosts_check_runs_gh_as_its_own_account_for_the_herd() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'lapuser') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn the_herds_hosts_check_runs_gh_as_the_recorded_account() {
+        let config = Config::with(&[("h", &check_account_herd())]);
+        fs::write(
+            config.path().join("config.toml"),
+            "[gh_accounts]\nh = \"lapuser\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            merged_check(&config.paths()).unwrap(),
+            "GH_TOKEN=$(gh auth token --user 'snuedev') gh pr list --head 'm'"
+        );
+    }
+
+    #[test]
+    fn a_herd_files_gh_account_is_the_recorded_account_before_any_checks_login() {
+        let herd = "repo = \"/r\"\ngh_account = \"carol\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: carol")
+        );
+    }
+
+    #[test]
+    fn a_check_writing_gh_account_records_no_account_so_a_later_literal_one_does() {
+        let herd = "repo = \"/r\"\n\
+                    [template.a]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list\"\n\
+                    [template.b]\nparams = []\nprompt = \"go\"\n\
+                    done = \"GH_TOKEN=$(gh auth token --user bob) gh pr list\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        assert_eq!(
+            gh_account_line(&config.paths(), "h").as_deref(),
+            Some("  gh account: bob")
+        );
+    }
+
+    #[test]
+    fn a_check_naming_gh_account_fails_to_render_where_no_account_fills_it() {
+        let herd = "repo = \"/r\"\n[template.pr]\nparams = []\nprompt = \"go\"\n\
+                    merged = \"gh pr list --author {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+        joined_laptop(&config, "");
+
+        let err = merged_check(&config.paths()).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "{gh_account}: herd h records no gh account; \
+             record it as `gh_account = \"<login>\"` in the herd file"
+        );
     }
 
     #[test]

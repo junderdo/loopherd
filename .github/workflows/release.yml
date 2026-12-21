@@ -9,8 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  gate:
+  tag:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -20,14 +23,26 @@ jobs:
         id: tag
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            # Only in this checkout, so a dry run builds as the tag would.
-            git tag -f "v$version"
-          elif [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $version" >&2
             exit 1
           fi
           echo "tag=v$version" >>"$GITHUB_OUTPUT"
+
+  check:
+    needs: tag
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # Only in this checkout, so a dry run builds as the tag would.
+      - if: github.event_name == 'workflow_dispatch'
+        run: git tag -f "$TAG"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Keyed as ci.yml's linux job, since a tag run restores only main's caches.
+        with:
+          shared-key: linux-check
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -39,14 +54,12 @@ jobs:
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors | ForEach-Object { $_.ToString() }; exit 1 }
       - name: A build of the tag prints the bare version
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          printed=$(cargo run -q --locked -- --version)
+          printed=$(target/debug/loopherd --version)
           [ "$printed" = "loopherd ${TAG#v}" ] || { echo "a tag build printed: $printed" >&2; exit 1; }
 
   build:
-    needs: gate
+    needs: tag
     strategy:
       matrix:
         include:
@@ -69,7 +82,7 @@ jobs:
         shell: bash
         run: git tag -f "$TAG"
         env:
-          TAG: ${{ needs.gate.outputs.tag }}
+          TAG: ${{ needs.tag.outputs.tag }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
@@ -100,7 +113,7 @@ jobs:
 
   # The release's own installers, on machines with nothing installed, before anything is published.
   install-test:
-    needs: [gate, build]
+    needs: [tag, build]
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +144,7 @@ jobs:
       run:
         shell: bash
     env:
-      TAG: ${{ needs.gate.outputs.tag }}
+      TAG: ${{ needs.tag.outputs.tag }}
     steps:
       # The scripts run under Git Bash on Windows, and install.ps1 is stamped line by line.
       - run: git config --global core.autocrlf false
@@ -168,7 +181,7 @@ jobs:
           fi
 
   publish:
-    needs: [build, install-test]
+    needs: [check, build, install-test]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

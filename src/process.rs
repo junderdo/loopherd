@@ -1,6 +1,6 @@
 //! Claude processes, read from `/proc`, `proc_pidinfo` and `sysctl` on
-//! macOS, or process handles on Windows. A hook's `$CLAUDE_PID` names the Claude that fired it; the ledger
-//! remembers which one is the member's.
+//! macOS, or process handles on Windows. A hook's nearest Claude ancestor is
+//! the Claude that fired it; the ledger remembers which one is the member's.
 
 use std::path::{Path, PathBuf};
 
@@ -134,12 +134,20 @@ mod os {
     pub fn listed() -> Vec<(u32, u32)> {
         snapshot()
             .into_iter()
-            .map(|(pid, parent, _)| (pid, parent))
+            .map(|listed| (listed.pid, listed.parent))
             .collect()
     }
 
-    /// Every process running now, with its parent and image name.
-    fn snapshot() -> Vec<(u32, u32, String)> {
+    struct Listed {
+        pid: u32,
+        parent: u32,
+        image: String,
+        threads: u32,
+    }
+
+    /// Every process running now, with its parent and image name, and those that
+    /// have exited while a handle keeps them, which have no threads left.
+    fn snapshot() -> Vec<Listed> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -156,18 +164,27 @@ mod os {
             let name = &entry.szExeFile;
             let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
             let image = String::from_utf16_lossy(&name[..len]);
-            listed.push((entry.th32ProcessID, entry.th32ParentProcessID, image));
+            listed.push(Listed {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                image,
+                threads: entry.cntThreads,
+            });
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
         listed
     }
 
-    /// Whether `pid` runs; one this process may not open runs too, as EPERM says on Unix.
+    /// Whether `pid` runs; one this process may not open runs too while it has
+    /// threads, as EPERM says on Unix, though a pid another user reused still counts.
     pub fn alive(pid: u32) -> bool {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
-            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+            Err(e) => {
+                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && snapshot().iter().any(|p| p.pid == pid && p.threads > 0)
+            }
         }
     }
 
@@ -354,7 +371,7 @@ mod os {
         let roots = super::CloneRoots::of(given, &dir);
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
-        for (pid, _, image) in snapshot() {
+        for Listed { pid, image, .. } in snapshot() {
             match super::classify(mine, session(pid)) {
                 super::Scan::Skip => {}
                 super::Scan::Unread => working.unread += 1,
@@ -559,8 +576,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     (args.len() == argc).then(|| args.into_iter().filter(|a| !a.is_empty()).collect())
 }
 
-/// `$CLAUDE_PID` as the hook sees it: only a PID that is an ancestor of this
-/// process counts, since an environment can pass down another Claude's.
+/// The Claude that fired this hook, by [`claude_pid`].
 pub fn claude_pid_from_env(procs: &dyn Procs) -> Option<u32> {
     claude_pid(
         procs,
@@ -569,9 +585,20 @@ pub fn claude_pid_from_env(procs: &dyn Procs) -> Option<u32> {
     )
 }
 
+/// The Claude that fired the hook `me`: its nearest ancestor that is a Claude,
+/// or is the process `env` (`$CLAUDE_PID`) names, up to 64 steps (D398, D401).
+/// `None` when the walk ends first (init, a vanished or unreadable process).
 pub fn claude_pid(procs: &dyn Procs, env: Option<&str>, me: u32) -> Option<u32> {
-    let pid: u32 = env?.parse().ok()?;
-    is_ancestor(procs, pid, me).then_some(pid)
+    let named = env.and_then(|e| e.parse::<u32>().ok());
+    let mut at = procs.parent(me);
+    for _ in 0..64 {
+        let current = at.filter(|p| *p > 1)?;
+        if named == Some(current) || is_claude(procs, current, &procs.exe(current)?) {
+            return Some(current);
+        }
+        at = procs.parent(current);
+    }
+    None
 }
 
 /// `pid` is a parent of `me`, or a parent of one, up to 64 steps.
@@ -1301,6 +1328,17 @@ mod fake {
             p
         }
 
+        /// [`FakeProcs::pane`] with a daemon Claude 40 under the member's
+        /// Claude 30, hosting session Claude 50, whose hook is `sh` 55 → 56.
+        pub fn daemon_hosted() -> Self {
+            let mut p = FakeProcs::pane();
+            p.add(40, CLAUDE, 30, 400);
+            p.add(50, CLAUDE, 40, 500);
+            p.add(55, "/bin/sh", 50, 550);
+            p.add(56, "/usr/bin/loopherd", 55, 560);
+            p
+        }
+
         /// [`FakeProcs::pane`] after a herdr restart: the same pids, started anew.
         pub fn restarted_pane() -> Self {
             let mut p = FakeProcs::default();
@@ -1818,6 +1856,19 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn a_process_that_refuses_access_is_dead_once_it_has_exited_though_a_handle_keeps_it() {
+        let (mut child, impersonating) = refusing_child();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+
+        let exited_alive = alive(child.0.id());
+        drop(impersonating);
+
+        assert!(!exited_alive);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_process_that_refuses_access_counts_as_alive() {
         let (child, impersonating) = refusing_child();
 
@@ -2167,14 +2218,44 @@ mod tests {
     }
 
     #[test]
-    fn claude_pid_counts_only_as_an_ancestor_of_the_hook() {
+    fn the_firing_claude_is_the_hooks_nearest_claude_whatever_claude_pid_says() {
         let mut p = FakeProcs::pane();
         p.add(35, "/bin/sh", 30, 350);
+        p.add(36, "/usr/bin/loopherd", 35, 360);
         p.add(99, CLAUDE, 1, 900);
-        assert_eq!(claude_pid(&p, Some("30"), 35), Some(30));
-        assert_eq!(claude_pid(&p, Some("99"), 35), None);
-        assert_eq!(claude_pid(&p, Some("x"), 35), None);
-        assert_eq!(claude_pid(&p, None, 35), None);
+        for env in [None, Some("30"), Some("99"), Some("x")] {
+            assert_eq!(claude_pid(&p, env, 36), Some(30), "{env:?}");
+        }
+    }
+
+    #[test]
+    fn a_claude_pid_naming_a_claude_farther_up_loses_to_the_nearer_one() {
+        let p = FakeProcs::daemon_hosted();
+        for env in [None, Some("30"), Some("40"), Some("99")] {
+            assert_eq!(claude_pid(&p, env, 56), Some(50), "{env:?}");
+        }
+    }
+
+    #[test]
+    fn a_hook_with_no_claude_above_it_has_no_firing_claude() {
+        let mut p = FakeProcs::pane();
+        p.add(25, "/bin/sh", 20, 250);
+        p.add(26, "/usr/bin/loopherd", 25, 260);
+        assert_eq!(claude_pid(&p, None, 26), None);
+        assert_eq!(claude_pid(&p, Some("30"), 26), None);
+
+        let mut vanished = FakeProcs::default();
+        vanished.add(26, "/usr/bin/loopherd", 25, 260);
+        assert_eq!(claude_pid(&vanished, None, 26), None);
+    }
+
+    #[test]
+    fn a_claude_pid_naming_a_nearer_ancestor_stands_in_for_claude() {
+        let mut p = FakeProcs::pane();
+        p.add(35, "/usr/bin/test-runner", 30, 350);
+        p.add(36, "/usr/bin/loopherd", 35, 360);
+        assert_eq!(claude_pid(&p, Some("35"), 36), Some(35));
+        assert_eq!(claude_pid(&p, Some("36"), 36), Some(30));
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub enum Request {
     Restart {
         member: String,
         force: bool,
+        resume_only: bool,
     },
     Note {
         member: String,
@@ -253,9 +254,16 @@ impl Request {
                 body["keep_branch"] = json!(keep_branch);
                 body["drop_branch"] = json!(drop_branch);
             }
-            Request::Restart { member, force } => {
+            Request::Restart {
+                member,
+                force,
+                resume_only,
+            } => {
                 body["member"] = json!(member);
                 body["force"] = json!(force);
+                if *resume_only {
+                    body["resume_only"] = json!(true);
+                }
             }
             Request::Note { member, text } => {
                 body["member"] = json!(member);
@@ -369,6 +377,7 @@ impl Request {
             Some("restart") => Ok(Request::Restart {
                 member: text("member")?,
                 force: flag("force"),
+                resume_only: flag("resume_only"),
             }),
             Some("note") => Ok(Request::Note {
                 member: text("member")?,
@@ -1275,9 +1284,14 @@ impl Desk<'_> {
                 keep_branch,
                 drop_branch,
             },
-            Request::Restart { member, force } => broker::Op::Restart {
+            Request::Restart {
+                member,
+                force,
+                resume_only,
+            } => broker::Op::Restart {
                 name: member,
                 force,
+                resume_only,
             },
             other => bail!("{} isn't a member verb", other.verb()),
         };
@@ -3619,6 +3633,12 @@ mod tests {
             Request::Restart {
                 member: "pr-7".into(),
                 force: false,
+                resume_only: false,
+            },
+            Request::Restart {
+                member: "pr-7".into(),
+                force: false,
+                resume_only: true,
             },
             Request::Note {
                 member: "pr-7".into(),
@@ -3653,6 +3673,7 @@ mod tests {
                 json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
                 json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true}),
                 json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
                 json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
                 json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),

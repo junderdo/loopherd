@@ -399,6 +399,7 @@ impl Session<'_> {
                 frame["cursor"] = json!(cursor);
                 frame["compacted"] = json!(compacted);
             }
+            LogError::CaseTwin { held, .. } => frame["held"] = json!(held),
             LogError::QuotaExceeded { message, .. } => frame["message"] = json!(message),
             LogError::RateLimited { retry_after_ms, .. } => {
                 frame["retry_after_ms"] = json!(retry_after_ms);

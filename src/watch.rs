@@ -183,6 +183,10 @@ pub type ShepherdName<'a> = dyn Fn() -> Result<String> + 'a;
 
 /// How often a lead's watch runs its herd's checks, and the shepherd's its unled herds'.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// How long `loopherd lead` waits for its herd's start lock.
+const LEAD_START_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a lead may take to start after its handoff before the shepherd's watch asks.
 const RESTART_GRACE: Duration = Duration::from_secs(180);
 
@@ -216,7 +220,7 @@ impl Wake {
         }
         self.handoff
             .map_or(Ok(()), |(name, h)| h.mark(&*shepherd.of(&name), warn))?;
-        self.no_starts.map_or(Ok(()), NoStarts::save)
+        self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
     }
 }
 
@@ -568,7 +572,7 @@ pub fn watch(
                 unled_events.push(event);
             }
         }
-        let no_starts = restarts.overdue(mailboxes, ledger, req, &leads, clock, warn)?;
+        let no_starts = restarts.overdue(mailboxes, ledger, req.paused, &leads, clock, warn)?;
         lines.extend(no_starts.iter().flat_map(NoStarts::lines));
         if let (Some(unled), Some(scope)) = (unled.as_mut(), scope) {
             let mut events = unled_events;
@@ -716,11 +720,11 @@ pub fn watch(
                         .is_none_or(|h| kept_elsewhere(req, h).is_none())
                 });
             }
-            if let (Some(_), Reader::Shepherd(_)) = (req.kept_by, &reader) {
+            if let Reader::Shepherd(_) = &reader {
                 let entries = ledger.entries()?;
                 lines = lines
                     .into_iter()
-                    .map(|line| tag_keeper(line, &entries, req))
+                    .map(|line| tag_actor(line, &entries, req, ledger.host()))
                     .collect();
             }
             // A lead relays its workers' questions as its own reports, which label its pane.
@@ -761,21 +765,30 @@ fn kept_elsewhere(req: &Request, herd: &str) -> Option<String> {
     req.kept_by.and_then(|kept_by| kept_by(herd))
 }
 
-/// `line` tagged `(keeper: <name>)` when it's one the herd's keeper acts on (an `out of work`, a
-/// `merged`, or a lead's handoff) and someone other than this device's person keeps the herd.
-fn tag_keeper(line: String, entries: &BTreeMap<String, AgentRecord>, req: &Request) -> String {
+/// `line` tagged with who acts on it when that isn't this shepherd: `(on <host>)` for a lead's
+/// handoff lines when the lead runs on another machine, else `(keeper: <name>)` for an `out of
+/// work` or `merged` when someone other than this device's person keeps the herd.
+fn tag_actor(
+    line: String,
+    entries: &BTreeMap<String, AgentRecord>,
+    req: &Request,
+    here: Option<&str>,
+) -> String {
     let Some((subject, rest)) = line.split_once(' ') else {
         return line;
     };
     let member = entries.get(subject);
+    if rest.starts_with(line::NO_START) || rest.starts_with("handoff ") {
+        let lead = member.filter(|m| m.is_lead());
+        return match lead.and_then(|m| m.hosted_elsewhere(here)) {
+            Some(host) => format!("{line} (on {host})"),
+            None => line,
+        };
+    }
     let herd = if rest.starts_with(line::OUT_OF_WORK) {
         Some(subject)
     } else if rest.starts_with(line::MERGED) {
         member.and_then(|m| m.herd.as_deref())
-    } else if rest.starts_with(line::NO_START) || rest.starts_with("handoff ") {
-        member
-            .filter(|m| m.is_lead())
-            .and_then(|m| m.herd.as_deref())
     } else {
         None
     };
@@ -1517,7 +1530,7 @@ impl Unled<'_> {
             .collect();
         let mut events = vec![];
         for herd in herds {
-            if !scope.herd(&herd) || open(&entries, &herd, |e| e.is_lead()) {
+            if !scope.herd(&herd) || open(&entries, &herd, |e| e.may_be_lead()) {
                 continue;
             }
             let own: Vec<Member> = marked
@@ -1562,7 +1575,7 @@ impl Unled<'_> {
         let mut unwatched = HashSet::new();
         for herd in names {
             let leads = (entries.values())
-                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd));
+                .filter(|e| !e.retired && e.may_be_lead() && e.herd.as_deref() == Some(&herd));
             let in_scope = scope.herd(&herd);
             let mut led = false;
             let mut unwatched_twice = true;
@@ -1586,7 +1599,7 @@ impl Unled<'_> {
             let attended = open(&entries, &herd, |e| e.attended.is_some());
             if in_scope && led && attended && unwatched_twice {
                 unwatched_led.push(herd);
-            } else if in_scope && !led {
+            } else if in_scope && !led && !self.held_off(&entries, &herd) {
                 unled.push(herd);
             }
         }
@@ -1641,7 +1654,7 @@ impl Unled<'_> {
         // Last, as the checks above take seconds, and a lead's watch armed meanwhile prints these.
         for (herd, streaks, merges) in attended {
             let leads: Vec<&AgentRecord> = (entries.values())
-                .filter(|e| !e.retired && e.is_lead() && e.herd.as_deref() == Some(&herd))
+                .filter(|e| !e.retired && e.may_be_lead() && e.herd.as_deref() == Some(&herd))
                 .collect();
             if (leads.iter()).any(|l| self.watch_locks.running(&l.name).unwrap_or(true)) {
                 for lead in leads {
@@ -1663,6 +1676,22 @@ impl Unled<'_> {
             .collect())
     }
 
+    /// Whether `herd`, with no open lead, still counts as led: a `loopherd lead`
+    /// is starting one, or a retired lead not yet handed over keeps its watch
+    /// armed for a last wake. An unreadable lock doesn't, so it can't hold a herd off for good.
+    fn held_off(&self, entries: &BTreeMap<String, AgentRecord>, herd: &str) -> bool {
+        let armed = |lead: &AgentRecord| {
+            let marker = format!("{} {HANDED_OVER} {}", lead.name, lead.created);
+            !self.fired.keys.contains(&marker)
+                && !crate::revive::elsewhere(self.here.as_deref(), lead)
+                && self.watch_locks.running(&lead.name).unwrap_or(false)
+        };
+        self.watch_locks.lead_starting(herd).unwrap_or(false)
+            || (entries.values())
+                .filter(|e| e.retired && e.may_be_lead() && e.herd.as_deref() == Some(herd))
+                .any(armed)
+    }
+
     /// Takes over the keys each retired lead of `herd` left, oldest spawn first
     /// and once each, in place of its own for the herd's round, so it neither
     /// repeats what the lead said nor misses a streak that ended while the
@@ -1674,7 +1703,7 @@ impl Unled<'_> {
         warn: &mut dyn FnMut(&str),
     ) {
         let mut leads: Vec<&AgentRecord> = (entries.values())
-            .filter(|e| e.retired && e.is_lead() && e.herd.as_deref() == Some(herd))
+            .filter(|e| e.retired && e.may_be_lead() && e.herd.as_deref() == Some(herd))
             .collect();
         leads.sort_by(|a, b| a.created.cmp(&b.created));
         for lead in leads {
@@ -1701,7 +1730,9 @@ impl Unled<'_> {
         warn: &mut dyn FnMut(&str),
     ) -> bool {
         let mut said = false;
-        for lead in (entries.values()).filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd)) {
+        for lead in
+            (entries.values()).filter(|e| e.may_be_lead() && e.herd.as_deref() == Some(herd))
+        {
             // A retired lead could have left a link or FIFO there.
             let read = Fired::lead_holds(self.mailboxes, lead, key);
             let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
@@ -2243,8 +2274,8 @@ struct Unwritten {
     not_plain: bool,
 }
 
-/// The line `resume` appends to `watch-<lead>.fired`. Every key has a space
-/// in it, so no key reads as this.
+/// The line `resume` appends to `watch-<lead>.fired`, and, followed by the
+/// herd, to each shepherd's fired file. Every key has a space in it, so no key reads as this.
 const RESUMED: &str = "resumed";
 
 /// Ends the `running low` or `out of work` key it follows in a fired file.
@@ -2351,7 +2382,8 @@ pub fn forget_claimable(
 /// Appends `to_shepherd` to each shepherd's fired file, which keeps keys
 /// from before a lead, and `to_lead` to the open lead's of `herd`, or with
 /// none to each retired lead's, whose keys the shepherd's watch takes over.
-/// A file that doesn't exist is skipped.
+/// A file that doesn't exist is skipped; one that can't be written fails the
+/// call only after every other is written.
 fn forget(
     mailboxes: &dyn Mailboxes,
     entries: &BTreeMap<String, AgentRecord>,
@@ -2362,14 +2394,26 @@ fn forget(
     let leads: Vec<&AgentRecord> = (entries.values())
         .filter(|e| e.is_lead() && e.herd.as_deref() == Some(herd))
         .collect();
-    for (member, _) in shepherds_fired(mailboxes)? {
-        append_if_fired(mailboxes, &member, to_shepherd)?;
-    }
     let open = leads.iter().find(|e| !e.retired);
-    for lead in open.map_or(leads.clone(), |open| vec![*open]) {
-        append_if_fired(mailboxes, &lead_member(&lead.name), to_lead)?;
+    let leads = open.map_or(leads.clone(), |open| vec![*open]);
+    let mut errors = vec![];
+    let shepherds = shepherds_fired(mailboxes).unwrap_or_else(|e| {
+        errors.push(format!("{e:#}"));
+        vec![]
+    });
+    let to_shepherds = shepherds
+        .into_iter()
+        .map(|(member, _)| (member, to_shepherd));
+    let to_leads = leads.iter().map(|lead| (lead_member(&lead.name), to_lead));
+    for (member, text) in to_shepherds.chain(to_leads) {
+        if let Err(e) = append_if_fired(mailboxes, &member, text) {
+            errors.push(format!("{member}.{FIRED}: {e:#}"));
+        }
     }
-    Ok(())
+    match errors.is_empty() {
+        true => Ok(()),
+        false => bail!("{}", errors.join("; ")),
+    }
 }
 
 fn append_if_fired(mailboxes: &dyn Mailboxes, member: &str, text: &str) -> Result<()> {
@@ -2380,8 +2424,8 @@ fn append_if_fired(mailboxes: &dyn Mailboxes, member: &str, text: &str) -> Resul
     marks.append(member, FIRED, text)
 }
 
-/// Starts the line `release` appends to `watch-<lead>.fired`, before the
-/// released member's name.
+/// Starts the line `release` appends to `watch-<lead>.fired` and to each
+/// shepherd's fired file, before the released member's name.
 const RELEASED: &str = "released: ";
 
 /// Makes the watch over `herd` forget every event it printed about the
@@ -2637,6 +2681,44 @@ impl WatchLocks {
     fn take(&self, reader: &Reader) -> Result<Lock> {
         only_watch(&self.0, reader)
     }
+
+    /// Held by a joined machine's shepherd watch over `herd`; `None` while
+    /// another such watch already holds it.
+    pub fn hold_herd(&self, herd: &str) -> Result<Option<Lock>> {
+        fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
+        let path = self.herd_lock(herd);
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+        Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
+    }
+
+    /// Whether a joined machine's shepherd watch reads `herd` now.
+    pub fn herd_watched(&self, herd: &str) -> Result<bool> {
+        held(&self.herd_lock(herd))
+    }
+
+    fn herd_lock(&self, herd: &str) -> PathBuf {
+        self.0.join(format!("herd-watch-{herd}.lock"))
+    }
+
+    /// Held by `loopherd lead <herd>` until its lead is in the ledger, so the
+    /// shepherd's watch counts the herd led meanwhile; waits out a probe or
+    /// another start for a few seconds, then fails naming its holder. Host-local
+    /// (D221), so a joined machine's start isn't seen here (D396).
+    pub fn hold_lead_start(&self, herd: &str) -> Result<Lock> {
+        fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
+        let path = self.lead_start_lock(herd);
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+        Lock::wait(file, LEAD_START_WAIT).with_context(|| format!("lock {}", path.display()))
+    }
+
+    /// Whether a `loopherd lead` of `herd` is starting its lead now.
+    pub fn lead_starting(&self, herd: &str) -> Result<bool> {
+        held(&self.lead_start_lock(herd))
+    }
+
+    fn lead_start_lock(&self, herd: &str) -> PathBuf {
+        self.0.join(format!("lead-start-{herd}.lock"))
+    }
 }
 
 pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
@@ -2644,8 +2726,13 @@ pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
 }
 
 fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
-    let path = lead_lock_path(dir, lead);
-    let file = match File::open(&path) {
+    held(&lead_lock_path(dir, lead))
+}
+
+/// Whether a watch holds the lock at `path`, probed with the same
+/// non-blocking take a watch uses. A missing lock file means none does.
+fn held(path: &Path) -> Result<bool> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
@@ -2769,7 +2856,7 @@ impl Restarts {
         &mut self,
         mailboxes: &dyn Mailboxes,
         ledger: &dyn Ledger,
-        req: &Request,
+        paused: &dyn Paused,
         leads: &[&str],
         clock: &dyn Clock,
         warn: &mut dyn FnMut(&str),
@@ -2785,7 +2872,7 @@ impl Restarts {
             let Some(herd) = entries.get(*lead).and_then(|e| e.herd.as_deref()) else {
                 continue;
             };
-            if matches!(req.paused.read(herd), pause::Reading::Paused(_)) {
+            if matches!(paused.read(herd), pause::Reading::Paused(_)) {
                 continue;
             }
             let (history, _) = mailboxes.history(lead)?;
@@ -2821,19 +2908,73 @@ impl Restarts {
 
 const NO_START_MARK: &str = "no-start";
 
+/// The restart check of a joined machine's own leads, for its watch, which
+/// follows the authority's log rather than this machine's panes.
+pub struct OwnRestarts<'a> {
+    mailboxes: &'a dyn Mailboxes,
+    ledger: &'a dyn Ledger,
+    paused: &'a dyn Paused,
+    herds: &'a [String],
+    clock: RealClock,
+    restarts: Restarts,
+}
+
+impl<'a> OwnRestarts<'a> {
+    /// Checks the unretired leads `ledger` hosts here of `herds`.
+    pub fn new(
+        mailboxes: &'a dyn Mailboxes,
+        ledger: &'a dyn Ledger,
+        paused: &'a dyn Paused,
+        herds: &'a [String],
+    ) -> Self {
+        OwnRestarts {
+            mailboxes,
+            ledger,
+            paused,
+            herds,
+            clock: RealClock::start(),
+            restarts: Restarts::default(),
+        }
+    }
+
+    /// The overdue handoffs not yet asked about, once a check is due.
+    pub fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Result<Option<NoStarts>> {
+        if self.clock.elapsed() < self.restarts.next {
+            return Ok(None);
+        }
+        let here = self.ledger.host();
+        let entries = self.ledger.entries()?;
+        let leads: Vec<&str> = (entries.values())
+            .filter(|e| !e.retired && e.is_lead() && e.hosted_elsewhere(here).is_none())
+            .filter(|e| {
+                self.herds
+                    .iter()
+                    .any(|h| Some(h.as_str()) == e.herd.as_deref())
+            })
+            .map(|e| e.name.as_str())
+            .collect();
+        if leads.is_empty() {
+            self.restarts.next = self.clock.elapsed() + CHECK_EVERY;
+            return Ok(None);
+        }
+        let (mailboxes, ledger, paused) = (self.mailboxes, self.ledger, self.paused);
+        (self.restarts).overdue(mailboxes, ledger, paused, &leads, &self.clock, warn)
+    }
+}
+
 /// The handoffs a wake asks about, each `(lead, handoff time)`, marked asked
 /// only once the wake is marked read.
-struct NoStarts {
+pub struct NoStarts {
     mailboxes: std::sync::Arc<dyn Mailboxes>,
     handoffs: Vec<(String, String)>,
 }
 
 impl NoStarts {
-    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+    pub fn lines(&self) -> impl Iterator<Item = String> + '_ {
         (self.handoffs.iter()).map(|(lead, _)| format!("{lead} {}", line::NO_START))
     }
 
-    fn save(self) -> Result<()> {
+    pub fn save(&self) -> Result<()> {
         let marks = self.mailboxes.marks();
         (self.handoffs.iter()).try_for_each(|(lead, at)| marks.write(lead, NO_START_MARK, at))
     }
@@ -7986,6 +8127,58 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn forget_writes_every_fired_file_it_can_then_fails_naming_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, "shepherd\nlh-2 claimable\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("watch.fired")).unwrap();
+        let open = dir.path().join("watch-lead-cards.fired");
+        fs::write(&open, "lead t\nlh-2 claimable\n").unwrap();
+        let mut retired = lead("lead-old", "w9:p7", "cards");
+        retired.retired = true;
+        let retired_file = dir.path().join("watch-lead-old.fired");
+        fs::create_dir(&retired_file).unwrap();
+        let leads = ledger(vec![lead("lead-cards", "w9:p0", "cards"), retired]).0;
+
+        let err =
+            forget_member(&FileMailboxes::at(dir.path()), &leads, "cards", "lh-2").unwrap_err();
+
+        assert!(format!("{err:#}").contains("watch.fired"), "{err:#}");
+        let fired = Fired::load(&FileMailboxes::at(dir.path()), "lead-cards", "t");
+        assert!(
+            fired.keys.is_empty(),
+            "the open lead's file kept {:?}",
+            fired.keys
+        );
+    }
+
+    #[test]
+    fn forget_with_no_open_lead_writes_each_retired_leads_file_past_one_it_cant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut leads = vec![];
+        for (name, created) in [
+            ("lead-a", "2026-11-01T00:00:00Z"),
+            ("lead-b", "2026-11-02T00:00:00Z"),
+        ] {
+            leads.push(AgentRecord {
+                retired: true,
+                created: created.into(),
+                ..lead(name, "w9:p0", "cards")
+            });
+        }
+        fs::create_dir(dir.path().join("watch-lead-a.fired")).unwrap();
+        let b = dir.path().join("watch-lead-b.fired");
+        fs::write(&b, "lead 2026-11-02T00:00:00Z\nlh-2 claimable\n").unwrap();
+
+        let err = forget_claimable(&FileMailboxes::at(dir.path()), &ledger(leads).0, "cards")
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("watch-lead-a"), "{err:#}");
+        assert!(fs::read_to_string(&b).unwrap().ends_with("resumed\n"));
+    }
+
+    #[test]
     fn resume_leaves_a_lead_with_no_fired_file_without_one() {
         let dir = tempfile::tempdir().unwrap();
         let leads = ledger(vec![lead("lead-cards", "w9:p0", "cards")]).0;
@@ -9186,6 +9379,54 @@ mod tests {
         assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
     }
 
+    #[test]
+    fn a_herd_whose_lead_is_starting_gets_no_round_from_the_shepherd() {
+        let world = Checked::unled();
+        let starting = WatchLocks::in_dir(&world.reports())
+            .hold_lead_start("cards")
+            .unwrap();
+        assert_eq!(
+            world.shepherd(),
+            None,
+            "ran the round of a starting lead's herd"
+        );
+        drop(starting);
+        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
+    }
+
+    #[test]
+    fn a_lead_of_a_role_from_another_version_leaves_its_herds_round_to_it() {
+        let mut world = Checked::new();
+        world.retire("lh-1");
+        world.ledger.0.get_mut("lead-cards").unwrap().role =
+            Some(crate::ledger::Role::Unknown("lead-v9".into()));
+        world.touch("tasks", "2\n");
+        assert_eq!(world.shepherd(), None);
+    }
+
+    #[test]
+    fn a_retired_leads_watch_still_armed_holds_off_the_shepherd_until_it_ends() {
+        let mut world = Checked::new();
+        world.retire("lh-1");
+        let watching = hold_lead_watch(&world.reports(), "lead-cards");
+        world.retire("lead-cards");
+        assert_eq!(
+            world.shepherd(),
+            None,
+            "fired beside the lead's armed watch"
+        );
+
+        let created = world.ledger.0["lead-cards"].created.clone();
+        let fired = world.reports().join("watch-lead-cards.fired");
+        let said = since_newest_member("cards out of work", "cards", &world.ledger.0);
+        fs::write(&fired, format!("lead {created}\n{said}\n")).unwrap();
+        drop(watching);
+        assert_eq!(world.shepherd(), None, "the lead's last wake said it");
+
+        world.spawn_and_retire("lh-2");
+        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
+    }
+
     impl Checked {
         /// lh-1 attended, its herd unled and holding a claimable task, so never out of work.
         fn attended(mut self, led: bool) -> Checked {
@@ -9345,8 +9586,25 @@ mod tests {
         );
     }
 
+    /// The lines one poll, then a poll past the restart grace, of the shepherd's watch print.
+    fn handoff_and_no_start(
+        herdr: &FakeHerdr,
+        ledger: &MemLedger,
+        dir: &Path,
+        once: Request,
+    ) -> (Vec<String>, Vec<String>) {
+        let woke = run(herdr, ledger, dir, &once, &mut steps(|_| {})).unwrap();
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..once
+        };
+        let overdue = run(herdr, ledger, dir, &every_check, &mut steps(|_| {})).unwrap();
+        (woke, overdue)
+    }
+
     #[test]
-    fn a_shepherd_not_the_keepers_sees_a_leads_handoff_and_its_missing_start_tagged() {
+    fn the_shepherd_on_a_leads_own_host_acts_on_its_handoff_and_missing_start_whoever_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr, _watch) = a_led_lead_is_watched(dir.path());
         send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
@@ -9354,30 +9612,77 @@ mod tests {
             kept_by: Some(&kept_by_bob),
             ..ONCE
         };
-        let woke = run(&herdr, &ledger, dir.path(), &once, &mut steps(|_| {})).unwrap();
+
+        let (woke, overdue) = handoff_and_no_start(&herdr, &ledger, dir.path(), once);
+
+        assert!(woke.iter().any(|l| l.contains("handoff")), "{woke:?}");
+        assert!(woke.iter().all(|l| !l.contains("(keeper")), "{woke:?}");
+        assert_eq!(overdue, ["lead-cards no start after handoff"]);
+    }
+
+    #[test]
+    fn a_shepherd_sees_a_lead_hosted_elsewheres_handoff_and_missing_start_tagged_with_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ledger, herdr, _watch) = a_led_lead_is_watched(dir.path());
+        ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+
+        let (woke, overdue) = handoff_and_no_start(&herdr, &ledger, dir.path(), ONCE);
+
+        let handoff: Vec<&String> = woke.iter().filter(|l| l.contains(" handoff ")).collect();
         assert!(
-            woke.iter()
-                .all(|l| !l.contains("handoff") || l.ends_with(" (keeper: bob)")),
+            matches!(&handoff[..], [line] if line.ends_with("step 3 (on laptop)")),
             "{woke:?}"
         );
-        assert!(woke.iter().any(|l| l.contains("handoff")), "{woke:?}");
+        assert_eq!(overdue, ["lead-cards no start after handoff (on laptop)"]);
+    }
 
-        let every_check = Request {
-            poll: CHECK_EVERY,
-            timeout: Some(RESTART_GRACE * 2),
-            ..once
+    #[test]
+    fn a_herds_watch_lock_is_held_by_one_watch_and_seen_held_until_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::in_dir(dir.path());
+        assert!(!locks.herd_watched("cards").unwrap());
+
+        let first = locks.hold_herd("cards").unwrap();
+
+        assert!(first.is_some());
+        assert!(locks.hold_herd("cards").unwrap().is_none());
+        assert!(locks.herd_watched("cards").unwrap());
+        assert!(!locks.herd_watched("prs").unwrap());
+        drop(first);
+        assert!(!locks.herd_watched("cards").unwrap());
+    }
+
+    #[test]
+    fn own_restarts_ask_once_of_this_machines_leads_in_the_watched_herds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![
+            lead("lead-cards", "w9:p0", "cards"),
+            AgentRecord {
+                host: Some("desktop".into()),
+                ..lead("lead-cards-desktop", "w1:p0", "cards")
+            },
+            lead("lead-prs", "w9:p2", "prs"),
+            member("lh-1", "w9:p1", Some("cards")),
+        ]);
+        for name in ["lead-cards", "lead-cards-desktop", "lead-prs", "lh-1"] {
+            send(&ledger, dir.path(), name, Kind::Handoff, "step 3");
+        }
+        let mailboxes = FileMailboxes::at(dir.path());
+        let herds = ["cards".to_string()];
+        let asked = |restarts: &mut OwnRestarts| {
+            let no_starts = restarts.poll(&mut |w| panic!("{w}")).unwrap();
+            let lines: Vec<String> = no_starts.iter().flat_map(NoStarts::lines).collect();
+            no_starts.as_ref().map(NoStarts::save).transpose().unwrap();
+            lines
         };
-        assert_eq!(
-            run(
-                &herdr,
-                &ledger,
-                dir.path(),
-                &every_check,
-                &mut steps(|_| {})
-            )
-            .unwrap(),
-            ["lead-cards no start after handoff (keeper: bob)"]
-        );
+
+        let mut restarts =
+            OwnRestarts::new(&mailboxes, &ledger, &crate::authority::Unpaused, &herds);
+        assert_eq!(asked(&mut restarts), ["lead-cards no start after handoff"]);
+
+        let mut again = OwnRestarts::new(&mailboxes, &ledger, &crate::authority::Unpaused, &herds);
+        assert_eq!(asked(&mut again), Vec::<String>::new());
     }
 
     #[test]
@@ -9484,6 +9789,88 @@ mod tests {
             ["cards failing  lh-1 done \"exit 4\": exit 4"]
         );
         assert_eq!(check.shepherd(), None, "woke twice in one streak");
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_backlog_or_member_check_recovered() {
+        let mut backlog = Checked::with_backlog("");
+        backlog.retire("lead-cards");
+        backlog.edit_herd(|h| h.replace("\"cat unready\"", "\"exit 3\""));
+        assert!(backlog.shepherd().is_some());
+        backlog.edit_herd(|h| h.replace("\"exit 3\"", "\"cat unready\""));
+        assert_eq!(backlog.shepherd().unwrap(), ["cards recovered  backlog"]);
+
+        let mut check = Checked::with_template("done = \"exit 4\"\n");
+        check.retire("lead-cards");
+        assert!(check.shepherd().is_some());
+        check.edit_herd(|h| h.replace("\"exit 4\"", "\"exit 1\""));
+        assert_eq!(check.shepherd().unwrap(), ["cards recovered  lh-1 done"]);
+    }
+
+    impl Checked {
+        /// lead-cards open again under a later spawn.
+        fn lead_again(&mut self) {
+            let lead = self.ledger.0.get_mut("lead-cards").unwrap();
+            lead.retired = false;
+            lead.created = "2026-11-02T00:00:00Z".into();
+        }
+    }
+
+    #[test]
+    fn a_resume_while_led_reaches_the_shepherd_after_the_hand_over() {
+        let mut world = Checked::lead_retired();
+        world.touch("tasks", "1\n2\n");
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+        world.lead_again();
+        world.pause();
+        world.resume();
+        world.retire("lead-cards");
+        assert_eq!(world.shepherd().unwrap(), ["lh-2 claimable"]);
+
+        let mut said = Checked::new();
+        said.touch("tasks", "1\n2\n");
+        assert_eq!(said.once("w9:p0").unwrap(), ["lh-2 claimable"]);
+        said.pause();
+        said.resume();
+        assert_eq!(said.once("w9:p0").unwrap(), ["lh-2 claimable"]);
+        said.retire("lead-cards");
+        assert_eq!(
+            said.shepherd(),
+            None,
+            "the lead said it again after the resume"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_after_merge_the_lead_said_isnt_said_again_after_a_resume_and_hand_over() {
+        let mut world = Checked::new();
+        world.touch("done-1", "");
+        let owner = crate::ledger::Process { pid: 7, start: 70 };
+        world.ledger.0.get_mut("lh-1").unwrap().after_merge = Some(AfterMerge::Pending { owner });
+        let gone = crate::process::FakeProcs::default();
+        let dir = world.reports();
+        let lead = Request {
+            procs: &gone,
+            ..world.request("w9:p0")
+        };
+        let woke = run(&world.herdr, &world.ledger, &dir, &lead, &mut steps(|_| {}));
+        assert_eq!(woke.unwrap(), ["lh-1 interrupted"]);
+        world.pause();
+        world.resume();
+        world.retire("lead-cards");
+
+        let shepherd = Request {
+            procs: &gone,
+            ..world.shepherd_request()
+        };
+        let woke = run(
+            &world.herdr,
+            &world.ledger,
+            &dir,
+            &shepherd,
+            &mut steps(|_| {}),
+        );
+        assert_eq!(woke, None, "said the lead's interrupted again");
     }
 
     #[test]

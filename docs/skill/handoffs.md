@@ -76,7 +76,8 @@ lines, a `start` from it should follow within three minutes, else your watch say
 does (it forgot `--self`, or `--self` refused), or a `self-restart` note
 arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
-forcing it is the human's, only as `loopherd docs revive` says.
+forcing it is the human's, only as `loopherd docs revive` says. A lead on a joined machine is restarted there, by that machine's
+shepherd (`loopherd restart <lead>` runs there for its own leads, D389).
 
 A lead getting ready for a revive keeps its watch armed, so its handoff
 gets no `finished` and no `start`, and its stops read `paused` while the
@@ -112,7 +113,10 @@ herdr socket can't be restarted, nor is it ever asked for a handoff. If
 restart times out waiting for the new session, its `/clear` may be queued
 behind a running turn, or the SessionStart hook isn't installed: it sent no
 handoff prompt, left the handoff where it was, and prints the `loopherd
-tell` line to send once the pane shows a cleared session.
+restart --resume-prompt-only <name>` line to run once the pane shows a
+cleared session. That sends no `/clear`, only the handoff prompt, and sets
+the handoff aside and records the start as a restart does, so no later
+restart or revive replays it.
 
 Restart also refuses, even with `--force`, a member whose pane shows a
 subagent's view (prompt line `❯ Message @…`, or a picker whose selected

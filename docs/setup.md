@@ -112,6 +112,31 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   the name `claude mcp add --scope user` gave them, in `[lead]
   mcp_servers`. Those run outside the sandbox.
 
+## A herd across machines
+
+A herd can run members on more than one machine. One machine, the herd's
+host, keeps the herd files and serves them as the herd's authority; the
+others pair with it and run members of their own. Each joined machine may
+also run its own lead, `lead-<herd>-<host>`, which feeds from the herd's
+one queue and reviews and lands only its own machine's members
+([D369](decisions/D369.md)).
+
+```bash
+# on the herd's host
+loopherd authority serve                    # with [authority] listen in config.toml
+loopherd authority pair                     # prints the join command
+
+# on the other machine
+loopherd authority join https://<host>:<port> --pin <sha256>
+loopherd host                               # keep running: syncs this machine's members
+loopherd lead <herd>                        # optional: this machine's own lead
+```
+
+The joined machine needs its own clone of the repo, at the herd's path or
+where its `config.toml`'s `[repos] <herd>` says, and, for someone else's
+machine, their own gh login and tracker credentials. [Hosting a herd's authority](authority.md) covers
+each step, people and roles, and WSL2.
+
 ## What `init` writes
 
 `loopherd init` infers the repo, herd name, GitHub repo and account,
@@ -169,14 +194,18 @@ you remove the clone, unless a ref of your main checkout holds that commit
 the pre-force-push head for a force-pushed one), in which case feed moves
 the clone ([D292](decisions/D292.md)). Patterns take `{param}`
 placeholders and `{herd}`; `prompt`, `done` and `merged` also take
-`{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt` also takes
-`{gh_account}`, the gh account a template's `done` or `merged` names with
-`gh auth token --user <login>`, `[template.issue]`'s first (`loopherd herds` shows it); a herd without
-one can't add a template whose prompt uses it
-([D308](decisions/D308.md)). `init` writes it wherever a prompt names the
-account, and the login itself only in checks and `[queue]` sources, which
-run on the herd's host; `loopherd herd upgrade` offers that rewrite as
-`gh-account` to a herd init wrote earlier ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
+`{name}`, `{branch}`, `{worktree}` and `{pane}`. A `prompt`, `done` and
+`merged` also take `{gh_account}`, the herd's gh account as the machine
+running them names it: a joined machine's `[gh_accounts] <herd>`, else the
+herd file's top-level `gh_account = "<login>"`, else the first `gh auth
+token --user <login>` in a template's `done` or `merged`,
+`[template.issue]`'s first (`loopherd herds` shows it). A herd without one
+can't add a template whose prompt uses it, and a check using it fails for
+that member ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
+writes it wherever a prompt or check names the account, records the login
+as `gh_account`, and keeps the login itself only in `[queue]` sources;
+`loopherd herd upgrade` offers that rewrite as `gh-account` to a herd init
+wrote earlier ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
 fed or added the member, with their linked GitHub login as `name (@login)`,
 or the host's owner person for one started on the host ([D325](decisions/D325.md)). And
 `{shepherd}`: the herdr name of the herd's shepherd, `shepherd-<name>` for a

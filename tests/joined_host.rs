@@ -499,6 +499,33 @@ fn feed_in_this_machines_lead_goes_to_its_broker_here_and_a_persons_to_the_herds
 }
 
 #[test]
+fn gate_and_land_in_this_machines_lead_go_to_its_broker_here() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null,
+        "repo": "/", "worktree": null, "workspace": "w1", "prompt": "lead",
+        "prompt_sent": true, "created": "2026-12-19T09:00:00Z", "role": "lead",
+        "herd": "alpha", "host": "laptop", "socket": "/run/laptop/herdr.sock",
+        "process": alive(),
+    }});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+
+    for args in [vec!["gate", sha], vec!["land", "12", sha]] {
+        let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p-lead")], &args, "");
+
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("no broker is running for lead-alpha-laptop"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(laptop.outbox().is_empty());
+}
+
+#[test]
 fn feed_in_this_machines_lead_fails_naming_a_config_toml_it_cant_read() {
     let laptop = Laptop::new(json!({}));
     let config = format!("authority = {URL:?}\nhost = \"laptop\"\n[max]\nalpha = 0\n");
@@ -522,4 +549,55 @@ fn feed_in_this_machines_lead_fails_naming_a_config_toml_it_cant_read() {
         "{err}"
     );
     assert!(laptop.outbox().is_empty());
+}
+
+fn laptop_lead(process: Value) -> Value {
+    json!({
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null,
+        "repo": "/", "worktree": null, "workspace": "w1", "prompt": "lead",
+        "prompt_sent": true, "created": "2026-12-19T09:00:00Z", "role": "lead",
+        "herd": "alpha", "host": "laptop", "socket": "/run/laptop/herdr.sock",
+        "process": process,
+    })
+}
+
+#[test]
+fn a_joined_machine_runs_the_restart_of_a_lead_it_hosts_here() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": laptop_lead(Value::Null)});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let handoffs = laptop.state().join("handoffs/lead-alpha-laptop");
+    fs::create_dir_all(&handoffs).unwrap();
+    fs::write(handoffs.join("handoff.md"), "step 3\n").unwrap();
+
+    let out = laptop.run(&["restart", "lead-alpha-laptop"], "");
+
+    // It reaches restart's own checks against this machine's herdr, whose fake has no agents.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "loopherd restart: no live agent is named lead-alpha-laptop; run loopherd revive first\n"
+    );
+}
+
+#[test]
+fn a_joined_machine_still_refuses_to_restart_a_desktop_lead_or_its_own_worker() {
+    let mut desktop_lead = desktop_member("lead-alpha");
+    desktop_lead["lead-alpha"]["role"] = json!("lead");
+    let laptop = Laptop::new(desktop_lead);
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    for name in ["lead-alpha", "pr-7", "nobody"] {
+        let out = laptop.run(&["restart", name], "");
+
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!(
+                "loopherd restart: `restart` runs on the herd's host; this machine is joined \
+                 to {URL} (D277)\n"
+            ),
+            "{name}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{name}");
+    }
 }

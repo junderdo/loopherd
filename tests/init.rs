@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use tempfile::TempDir;
 
@@ -59,6 +60,66 @@ esac
 jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || exit 1
 "#;
 
+const TEMPLATE_REPO: &str = "widgets";
+
+/// The root every fixture copies, built by [`Fixture::build_template`].
+fn machine_template() -> &'static Path {
+    static TEMPLATE: OnceLock<TempDir> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let template = Fixture {
+                root: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+                dir: TEMPLATE_REPO.into(),
+            };
+            template.build_template();
+            template.root
+        })
+        .path()
+}
+
+/// Copies the tree at `from` into `to`. On Unix a child process writes the
+/// copies, for the reason [`executable`] gives.
+#[cfg(unix)]
+fn copy_tree(from: &Path, to: &Path) {
+    let status = Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "copying {} to {}",
+        from.display(),
+        to.display()
+    );
+}
+
+/// As on Unix, with each junction remade to point into `to`.
+#[cfg(windows)]
+fn copy_tree(from: &Path, to: &Path) {
+    let from_real = dunce::canonicalize(from).unwrap();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        fs::create_dir_all(to.join(&dir)).unwrap();
+        for entry in fs::read_dir(from.join(&dir)).unwrap() {
+            let entry = entry.unwrap();
+            let relative = dir.join(entry.file_name());
+            let kind = entry.file_type().unwrap();
+            // A junction reads as a symlink.
+            if kind.is_symlink() {
+                let target = dunce::canonicalize(entry.path()).unwrap();
+                let inside = target.strip_prefix(&from_real).unwrap();
+                junction::create(to.join(inside), to.join(&relative)).unwrap();
+            } else if kind.is_dir() {
+                dirs.push(relative);
+            } else {
+                fs::copy(entry.path(), to.join(&relative)).unwrap();
+            }
+        }
+    }
+}
+
 const ALL_LEAD_DEFAULTS_OFF: &str = "[lead_defaults]\nmerge = false\ninstall = false\n\
     rebase = false\nnew_tasks = false\ndesign_escalation = false\nblocked_dialogs = false\n\
     follow_ups_ready = false\n";
@@ -81,16 +142,10 @@ impl Fixture {
             root: tempfile::tempdir().unwrap(),
             dir: dir.into(),
         };
-        let repo = fixture.repo();
-        fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "trunk"]);
-        git(
-            &repo,
-            &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
-        );
-        fs::create_dir_all(fixture.gh_dir()).unwrap();
-        let gh = fixture.gh_dir().join("gh");
-        executable(&gh, FAKE_GH);
+        copy_tree(machine_template(), fixture.root.path());
+        if dir != TEMPLATE_REPO {
+            fs::rename(fixture.root.path().join(TEMPLATE_REPO), fixture.repo()).unwrap();
+        }
         let hosts: Vec<String> = logins
             .iter()
             .map(|login| format!(r#"{{"login": "{login}", "state": "success"}}"#))
@@ -99,15 +154,31 @@ impl Fixture {
             "auth.json",
             &format!(r#"{{"hosts": {{"github.com": [{}]}}}}"#, hosts.join(", ")),
         );
-        fixture.allow_merges(true, false);
-        fixture.gh_json("labels.json", "[]");
-        fixture.gh_json("issues.json", "[]");
-        fs::create_dir_all(fixture.config()).unwrap();
-        // Every lead switch set, so a lead on a terminal asks none of them.
-        fs::write(fixture.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
-        fs::create_dir_all(fixture.state()).unwrap();
-        fixture.set_up_machine();
         fixture
+    }
+
+    /// Everything but gh's logins, made once per test binary and copied into
+    /// each fixture, since starting git and loopherd per test is slow on Windows.
+    fn build_template(&self) {
+        let repo = self.repo();
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "trunk"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+        );
+        fs::create_dir_all(self.gh_dir()).unwrap();
+        executable(&self.gh_dir().join("gh"), FAKE_GH);
+        self.gh_json("auth.json", r#"{"hosts": {"github.com": []}}"#);
+        self.allow_merges(true, false);
+        self.gh_json("labels.json", "[]");
+        self.gh_json("issues.json", "[]");
+        fs::create_dir_all(self.config()).unwrap();
+        // Every lead switch set, so a lead on a terminal asks none of them.
+        fs::write(self.config().join("config.toml"), ALL_LEAD_DEFAULTS_OFF).unwrap();
+        fs::create_dir_all(self.state()).unwrap();
+        self.set_up_machine();
+        assert!(!self.gh_dir().join("calls").exists(), "setup called gh");
     }
 
     /// A herdr that answers on a stub socket with loopherd's plugin, and
@@ -124,13 +195,10 @@ impl Fixture {
         fs::write(self.gh_dir().join("plugins.json"), plugins.to_string()).unwrap();
         executable(
             &self.gh_dir().join("herdr"),
-            format!(
-                "#!/bin/sh\ncase \"$*\" in\n\
-                 'status server --json') echo '{{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}}' ;;\n\
-                 'plugin list --plugin loopherd --json') cat '{}' ;;\n\
-                 *) exit 64 ;;\nesac\n",
-                fakes::sh_path(&self.gh_dir().join("plugins.json"))
-            ),
+            "#!/bin/sh\ncase \"$*\" in\n\
+             'status server --json') echo '{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}' ;;\n\
+             'plugin list --plugin loopherd --json') cat \"$(dirname \"$0\")/plugins.json\" ;;\n\
+             *) exit 64 ;;\nesac\n",
         );
         fs::create_dir_all(self.home()).unwrap();
         assert_ok(&self.loopherd(&["install-hook"]));
@@ -451,20 +519,21 @@ fn the_worker_prompt_claims_builds_checks_opens_a_closing_pr_and_reports() {
 }
 
 #[test]
-fn the_herds_done_and_merged_checks_ask_github_as_the_account() {
+fn the_herds_done_and_merged_checks_ask_github_as_the_hosts_account_and_it_records_its_own() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
 
     let get = |key: &str| text(&fixture.loopherd(&["herd", "get", "widgets", key]).stdout);
 
+    assert_eq!(herd_toml(&fixture)["gh_account"].as_str(), Some("acme"));
     assert_eq!(
         get("template.issue.done"),
-        "\"GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets \
+        "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets \
          --json state --jq .state | grep -qx CLOSED\"\n"
     );
     assert_eq!(
         get("template.issue.merged"),
-        "\"GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} \
+        "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
          --state merged --json number --jq 'length > 0' | grep -qx true\"\n"
     );
 }
@@ -5123,7 +5192,7 @@ fn a_local_tracker_with_a_github_origin_keeps_the_pr_merged_check_and_creates_no
     assert_ok(&out);
     assert_eq!(
         fixture.herd_get("template.issue.merged"),
-        "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} \
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
          --state merged --json number --jq 'length > 0' | grep -qx true"
     );
     assert!(
@@ -6376,7 +6445,7 @@ fn diff_reads_back_the_repo_from_a_merged_that_starts_with_gh() {
     assert_ok(&init);
     let herd_file = fixture.herds().join("widgets.toml");
     let bare = fs::read_to_string(&herd_file).unwrap().replacen(
-        "merged = \"GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user acme)}} gh pr list",
+        "merged = \"GH_TOKEN=${{GH_TOKEN:-$(gh auth token --user {gh_account})}} gh pr list",
         "merged = \"gh pr list",
         1,
     );
@@ -7107,13 +7176,15 @@ fn a_credentials_herd_runs_gh_on_the_leads_own_token_where_a_hook_herd_names_the
     let credentials = Fixture::new(&["acme"]);
     assert_ok(&credentials.init(&["--merge-guard", "credentials"]));
 
-    for (fixture, gh) in [
-        (&hook, "GH_TOKEN=$(gh auth token --user acme) gh "),
+    for (fixture, login) in [
+        (&hook, "GH_TOKEN=$(gh auth token --user @) gh "),
         (
             &credentials,
-            "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user acme)} gh ",
+            "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user @)} gh ",
         ),
     ] {
+        let gh = login.replace('@', "acme");
+        let check_gh = login.replace('@', "{gh_account}");
         let herds = fixture.loopherd(&["herds"]);
         assert!(
             !text(&herds.stdout).contains("invalid"),
@@ -7131,11 +7202,11 @@ fn a_credentials_herd_runs_gh_on_the_leads_own_token_where_a_hook_herd_names_the
                 .unwrap()
                 .replace("{{", "{")
                 .replace("}}", "}");
-            assert!(check.starts_with(gh), "{check}");
+            assert!(check.starts_with(&check_gh), "{check}");
         }
         for list in [&herd["queue"]["source"], &herd["queue"]["backlog"]] {
             let list = list.as_str().unwrap().trim_start().to_string();
-            assert!(list.starts_with(gh), "{list}");
+            assert!(list.starts_with(&gh), "{list}");
         }
     }
     let lead = fs::read_to_string(credentials.herds().join("widgets-lead.md")).unwrap();
@@ -9349,9 +9420,10 @@ fn herd_upgrade_gives_a_herd_without_a_grill_the_one_init_writes_today() {
             grill["done"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("--user {account})")),
+                .contains("--user {gh_account})"),
             "{grill:?}"
         );
+        assert_eq!(herd_toml(&fixture)["gh_account"].as_str(), Some(account));
         assert_eq!(grill_prompt(&fixture), prompt);
         fs::remove_file(fixture.herds().join("old.toml")).unwrap();
         assert_ok(&fixture.loopherd(&["herds"]));
@@ -9367,7 +9439,8 @@ fn herd_upgrade_without_a_matching_gh_account_says_where_the_herd_names_one() {
     let herd = fs::read_to_string(&herd_file).unwrap();
     fs::write(
         &herd_file,
-        herd.replace("gh auth token --user acme", "gh auth token"),
+        herd.replace("gh auth token --user {gh_account}", "gh auth token")
+            .replace("gh_account = \"acme\"\n", ""),
     )
     .unwrap();
     fixture.gh_json(
@@ -12269,7 +12342,7 @@ fn with_every_template_init_writes_the_herd_byte_for_byte() {
 }
 
 #[test]
-fn init_names_the_gh_account_in_prompts_as_a_placeholder_and_in_checks_and_sources_literally() {
+fn init_names_the_gh_account_in_prompts_and_checks_as_a_placeholder_and_in_sources_literally() {
     let fixture = Fixture::new(&["acme"]);
 
     assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
@@ -12290,10 +12363,11 @@ fn init_names_the_gh_account_in_prompts_as_a_placeholder_and_in_checks_and_sourc
         for check in ["done", "merged"] {
             if let Some(check) = template.get(check) {
                 let check = check.as_str().unwrap();
-                assert!(check.contains("--user acme)"), "{name}: {check}");
+                assert!(check.contains("--user {gh_account})"), "{name}: {check}");
             }
         }
     }
+    assert_eq!(herd["gh_account"].as_str(), Some("acme"));
     for key in ["source", "backlog"] {
         let source = herd["queue"][key].as_str().unwrap();
         assert!(source.contains("--user acme)"), "{key}: {source}");
@@ -12334,13 +12408,12 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
     let upgraded = herd_toml(&fixture);
     let before: toml::Table = checks_before.parse().unwrap();
     assert_eq!(upgraded["queue"], before["queue"]);
+    assert_eq!(upgraded["gh_account"].as_str(), Some("acme"));
     for (name, template) in upgraded["template"].as_table().unwrap() {
         for check in ["done", "merged"] {
-            assert_eq!(
-                template.get(check),
-                before["template"][name].get(check),
-                "{name} {check}"
-            );
+            if let Some(check) = template.get(check).and_then(toml::Value::as_str) {
+                assert!(check.contains("--user {gh_account})"), "{name}: {check}");
+            }
         }
     }
     assert_eq!(
@@ -12387,4 +12460,59 @@ fn a_rerun_moves_the_account_named_in_prompts_written_before_gh_account() {
     }
     let merged = &herd_toml(&fixture)["template"]["issue"]["merged"];
     assert!(merged.as_str().unwrap().contains("--user bob)"), "{merged}");
+}
+
+/// `tests/fixtures/init/v0.2.11/` holds what v0.2.11's `init` wrote: that
+/// tag's own fixtures, with the grill prompt they leave out.
+fn write_v0_2_herd(fixture: &Fixture, golden: &str) {
+    fs::create_dir_all(fixture.herds()).unwrap();
+    fixture.write_herd_fixture(&format!("v0.2.11/{golden}"));
+}
+
+#[test]
+fn a_github_herd_v0_2_init_wrote_still_loads_and_feeds() {
+    for golden in [
+        "github-with-wayfinding.txt",
+        "github-without-wayfinding.txt",
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json("issues.json", ISSUES);
+        write_v0_2_herd(&fixture, golden);
+
+        assert_ok(&fixture.loopherd(&["herds"]));
+        let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+        assert_ok(&feed);
+        assert_eq!(
+            text(&feed.stdout),
+            "would add widgets-7 (template issue)\n\
+             would add widgets-8 (template issue)\n\
+             would add widgets-12 (template issue)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+            "{golden}"
+        );
+    }
+}
+
+#[test]
+fn a_local_herd_v0_2_init_wrote_still_loads_and_feeds() {
+    for golden in ["local-with-wayfinding.txt", "local-without-wayfinding.txt"] {
+        let fixture = Fixture::new(&["acme"]);
+        let env = fixture.push_local_issues(LOCAL_ISSUES);
+        write_v0_2_herd(&fixture, golden);
+
+        assert_ok(&fixture.loopherd(&["herds"]));
+        let feed = fixture.loopherd_with(&env, &["feed", "widgets", "--dry-run"]);
+        assert_ok(&feed);
+        assert_eq!(
+            text(&feed.stdout),
+            "source: skipped .scratch/auth/issues/09-audit-log.md: its Blocked by item \
+             \"the login form\" names no issue number\n\
+             would add widgets-auth-01 (template issue)\n\
+             would add widgets-auth-05 (template issue)\n\
+             would add widgets-auth-07 (template issue)\n\
+             skipped: no slot widgets-billing-01\n\
+             widgets: 0 would retire, 3 would add, 1 skipped, 0 errors\n",
+            "{golden}"
+        );
+    }
 }

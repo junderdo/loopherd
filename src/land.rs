@@ -276,14 +276,14 @@ fn gated_on_the_tip(
     clock: &mut dyn Clock,
 ) -> Result<(), Waited> {
     if attended {
-        return still_ready(pr, sha, base, None, github, clock).map(drop);
+        return still_ready(pr, sha, base, None, github, herd, clock).map(drop);
     }
     let rounds = herd.regate_rounds();
     let mut regates = 0;
     loop {
         let tested = gate(sha, base, herd, clock)?;
         let checked = (rounds > 0).then_some(tested.as_str());
-        let Some(tip) = still_ready(pr, sha, base, checked, github, clock)? else {
+        let Some(tip) = still_ready(pr, sha, base, checked, github, herd, clock)? else {
             return Ok(());
         };
         if regates == rounds {
@@ -325,10 +325,14 @@ fn still_ready(
     base: &str,
     gated: Option<&str>,
     github: &dyn Github,
+    herd: &dyn Herd,
     clock: &mut dyn Clock,
 ) -> Result<Option<String>, Waited> {
     let mut unread = 0;
     loop {
+        if herd.retired() {
+            return Err(Waited::Stopped);
+        }
         match read(pr, sha, github) {
             Err(e) => {
                 unread += 1;
@@ -476,12 +480,13 @@ fn retried<T>(
 }
 
 /// GitHub through gh, run in the herd's repo with the broker's environment:
-/// a `credentials` lead's narrowed token.
+/// a `credentials` lead's narrowed token, unless a token is given.
 pub struct GhCli {
     repo: PathBuf,
     /// Origin's `owner/repo` on github.com, so gh never picks another remote.
     slug: Option<String>,
     program: PathBuf,
+    token: Option<String>,
 }
 
 const VIEW_FIELDS: &str = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository";
@@ -493,7 +498,13 @@ impl GhCli {
             repo,
             slug,
             program: "gh".into(),
+            token: None,
         }
+    }
+
+    /// Runs gh as `token`'s account, when given, in place of the environment's.
+    pub fn with_token(self, token: Option<String>) -> GhCli {
+        GhCli { token, ..self }
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
@@ -514,6 +525,9 @@ impl GhCli {
         let mut gh = Command::new(&self.program);
         gh.args(args);
         gh.current_dir(&self.repo).env("GH_PROMPT_DISABLED", "1");
+        if let Some(token) = &self.token {
+            gh.env("GH_TOKEN", token);
+        }
         let shown = format!("gh {}", args.join(" "));
         let output = crate::shell::run_within(&mut gh, GH_TIMEOUT)
             .with_context(|| format!("run {shown}"))?
@@ -787,7 +801,8 @@ pub struct BrokerHerd<'a> {
 
 impl BrokerHerd<'_> {
     /// `op`'s answer from the lead's broker, or why it refused or failed
-    /// it; a busy, stopped or unreachable broker errs, to be asked again.
+    /// it; a busy or unreachable broker, or one that stopped before starting
+    /// it, errs, to be asked again.
     fn call(&self, op: &Op) -> Result<Result<(String, String, i32), Declined>> {
         match Client::for_lead(self.paths, self.lead).call(op) {
             Ok(answer) => Ok(Ok(answer)),
@@ -1320,6 +1335,23 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_retiring_while_the_re_read_retries_stops_without_a_wake() {
+        let github = FakeGithub::reading(vec![Some(green()), None]);
+        let mut herd = FakeHerd {
+            retires_after: Some(RefCell::new(4)),
+            ..FakeHerd::merging()
+        };
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(ending, Ending::Stopped);
+        assert_eq!(herd.woken, Vec::<String>::new());
+        assert_eq!(clock.0, POLL, "it stopped after one failed re-read");
+        assert_eq!(github.merges(), Vec::<(u64, String)>::new());
+    }
+
+    #[test]
     fn a_re_read_that_fails_then_reads_green_merges() {
         let github = FakeGithub::reading(vec![Some(green()), None, None, Some(green())]);
         let mut herd = FakeHerd::merging();
@@ -1627,7 +1659,29 @@ mod tests {
             repo: dir.into(),
             slug: Some("o/r".into()),
             program,
+            token: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_given_runs_every_gh_call_as_its_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = GhCli {
+            token: Some("lapuser-token".into()),
+            ..fake_gh(
+                dir.path(),
+                "echo \"$GH_TOKEN\" >> \"$(dirname \"$0\")/tokens\"\n",
+            )
+        };
+
+        gh.merge(12, "abc").unwrap();
+        gh.api("pulls/12").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tokens")).unwrap(),
+            "lapuser-token\nlapuser-token\n"
+        );
     }
 
     #[cfg(unix)]

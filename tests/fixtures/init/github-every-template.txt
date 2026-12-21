@@ -201,6 +201,7 @@ for the head your reviewer verified. Single-quote that question ('...', not
 repo = "<root>/widgets"
 default = true
 args = ["--permission-mode", "auto"]
+gh_account = "acme"
 
 [queue]
 templates = ["issue", "wayfinding", "grill-batch"]
@@ -257,8 +258,8 @@ max = 3
 params = ["number", "type", "skill", "slug"]
 name = "{herd}-{number}"
 branch = "{type}/{number}-{slug}"
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt = '''
 You're {name}, working GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}.
@@ -298,8 +299,8 @@ question and the options you see on the issue, then
 params = ["number", "type", "skill", "slug"]
 name = "{herd}-research-{number}"
 branch = "docs/{number}-{slug}"
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt = '''
 You're {name}, resolving GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}. It's a wayfinding task: its output is a research note,
@@ -344,8 +345,8 @@ name = "{herd}-grill-batch-{number}"
 branch = "docs/{number}-{slug}"
 # Done once the issue is closed, or open and labelled needs-info while its
 # batch waits on the human.
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state,labels --jq '.state == \"CLOSED\" or any(.labels[].name | ascii_downcase; . == \"needs-info\")' | grep -qx true"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,labels --jq '.state == \"CLOSED\" or any(.labels[].name | ascii_downcase; . == \"needs-info\")' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt_file = "widgets-grill-batch.md"
 # Each round is a released life; `stats` shows them as one run (D273).
 fold = true
@@ -358,8 +359,8 @@ params = ["number", "slug"]
 attended = true
 name = "{herd}-grill-{number}"
 branch = "docs/{number}-{slug}"
-done = "GH_TOKEN=$(gh auth token --user acme) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
 prompt_file = "widgets-grill.md"
 
 [lead]

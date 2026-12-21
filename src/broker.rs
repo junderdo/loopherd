@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
@@ -80,6 +80,9 @@ pub enum Op {
     Restart {
         name: String,
         force: bool,
+        /// Skips the `/clear`, for a pane a timed-out restart already cleared.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_only: bool,
     },
     /// The lead restarting itself once its turn after its handoff ends.
     RestartSelf,
@@ -388,11 +391,16 @@ impl Op {
                     drop_branch: *drop_branch,
                 },
             ),
-            Op::Restart { name, force } => (
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => (
                 name,
                 requests::Request::Restart {
                     member: name.clone(),
                     force: *force,
+                    resume_only: *resume_only,
                 },
             ),
             _ => return Ok(None),
@@ -548,7 +556,11 @@ impl Op {
                 sink.out(&format!("prompted {name}"));
                 Ok(0)
             }
-            Op::Restart { name, force } => restart(ctx, name, *force, sink),
+            Op::Restart {
+                name,
+                force,
+                resume_only,
+            } => restart(ctx, name, *force, *resume_only, sink),
             Op::RestartSelf => {
                 let caller = &ctx.caller;
                 let state = ctx.paths.state.as_path();
@@ -741,6 +753,9 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
     let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
+    for left in &merged.left {
+        sink.out(&format!("warning: {left}"));
+    }
     let checked = checked_line(&sha, &merged.base, &merged.base_sha);
     let failure = match merged.conflicts.is_empty() {
         false => Some(format!(
@@ -1038,7 +1053,13 @@ fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> R
     Ok(code)
 }
 
-fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Result<i32> {
+fn restart(
+    ctx: &mut Ctx,
+    name: &str,
+    force: bool,
+    resume_only: bool,
+    sink: &mut dyn Sink,
+) -> Result<i32> {
     let (herdr, procs) = (ctx.herdr, ctx.procs);
     let pane_shell = |pane: &str| -> Result<Option<Process>> {
         Ok(herdr.shell_pid(pane)?.and_then(|pid| {
@@ -1050,6 +1071,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
     let req = RestartRequest {
         name,
         force,
+        resume_only,
         own_pane: caller.pane.as_deref(),
         own_lineage: &caller.lineage,
         pane_shell: &pane_shell,
@@ -1057,6 +1079,7 @@ fn restart(ctx: &mut Ctx, name: &str, force: bool, sink: &mut dyn Sink) -> Resul
         mailboxes: ctx.mailboxes,
         handoffs: ctx.handoffs,
         paths: ctx.paths,
+        procs: ctx.procs,
         caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
@@ -1239,7 +1262,7 @@ impl Ctx<'_> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
     Done {
@@ -1296,7 +1319,7 @@ pub fn leash() -> Option<u32> {
 /// Requests bigger than this are refused unread.
 const MAX_REQUEST: u64 = 1 << 20;
 /// A reply nobody read by now belongs to a client that gave up.
-const REPLY_KEPT: Duration = Duration::from_secs(600);
+pub const REPLY_KEPT: Duration = Duration::from_secs(600);
 
 /// Runs `op` through the lead's broker when `client` is set, else in
 /// `ctx`, returning its exit code.
@@ -1578,7 +1601,7 @@ pub fn serve<A: Authority + Clone + Send>(
                     let requests = Arc::new(requests);
                     // A request a relaunch let through is left for the relaunch's broker.
                     let retired = || unleashed || retirement(ledger, lead).unwrap_or(true);
-                    for name in requests.names() {
+                    for name in requests.names().unwrap_or_default() {
                         if !in_flight.contains_key(&name) {
                             broker.job(&requests, &name, &replies, &retired);
                         }
@@ -1615,14 +1638,15 @@ pub fn serve<A: Authority + Clone + Send>(
                 record.failed(failed);
             }
             // Reopened each round: the lead can replace any folder on the way.
-            let mut listed = vec![];
-            if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"]) {
+            let mut listed = None;
+            if let Ok(requests) = Dir::open(paths.state.as_path(), &["broker", lead, "requests"])
+                && let Ok(names) = requests.names()
+            {
                 let requests = Arc::new(requests);
                 // Read per request, after listing: a retire or relaunch just before it was written decides it.
                 // A failed reread keeps the round's read rather than undo a retirement it saw.
                 let retired = || unleashed || retirement(ledger, lead).unwrap_or(stopping);
-                listed = requests.names();
-                for name in &listed {
+                for name in listed.insert(names).iter() {
                     if in_flight.contains_key(name) {
                         continue;
                     }
@@ -1644,7 +1668,10 @@ pub fn serve<A: Authority + Clone + Send>(
             if read.is_ok() {
                 notes.sweep(round, &in_flight);
             }
-            prune(&replies, &in_flight, &listed);
+            // Unlisted, an answered request's old reply looks unneeded, and pruning it would run the request again.
+            if let Some(listed) = &listed {
+                prune(&replies, &in_flight, listed);
+            }
             std::thread::sleep(poll);
         }
     })
@@ -2006,11 +2033,20 @@ impl Broker<'_> {
             return false;
         }
         let started = replies.join(format!("{id}.started"));
-        if let Err(e) = std::fs::write(&started, start_mark(op)) {
-            let why = format!(
-                "the broker couldn't mark {} started, so it didn't run it: {e}",
-                op.command()
-            );
+        let marked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&started)
+            .and_then(|mut file| file.write_all(&start_mark(op)));
+        if let Err(e) = marked {
+            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                interrupted_by_a_dead_broker(self.lead, op)
+            } else {
+                format!(
+                    "the broker couldn't mark {} started, so it didn't run it: {e}",
+                    op.command()
+                )
+            };
             write_reply(replies, id, &Reply::Failed(why));
             requests.remove(name);
             return true;
@@ -2213,7 +2249,8 @@ impl Broker<'_> {
             Some(_)
                 if record.attended.is_some()
                     && matches!(op, Op::Tell { .. })
-                    && crate::report::done_since_start(mailboxes, target).is_none() =>
+                    && crate::report::done_since_start(mailboxes, target, &record.created)
+                        .is_none() =>
             {
                 Some(format!(
                     "{target} is attended and hasn't reported done since its start; tell it only \
@@ -2307,17 +2344,18 @@ impl Dir {
     }
 
     /// Entries ready to answer, oldest name first; dotfiles are still being written.
-    fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = windows_dir::list(&self.0)
+    fn names(&self) -> std::io::Result<Vec<String>> {
+        let mut names: Vec<String> = windows_dir::list(&self.0)?
             .into_iter()
             .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
-        names
+        Ok(names)
     }
 
     /// Request `name`, refusing anything but a small regular file of one known op,
-    /// or `None` while it can't be opened yet.
+    /// or `None` while it can't be opened yet. One held open past the longest a
+    /// lead waits for an answer is refused, so it never runs once its lead has given up.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
         use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
         use windows_sys::Win32::Foundation::{
@@ -2328,14 +2366,28 @@ impl Dir {
         // Opened as any entry, so only what it is refuses it as not a plain file.
         let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
             Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                // Unread, so its op's own wait is unknown; a gate's is the longest any op has.
+                let remote =
+                    crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
+                let longest = GATE_WITHIN + origin_wait(remote);
+                let past_every_wait = (name.strip_suffix(".json").and_then(requested_at))
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age > longest);
+                if past_every_wait {
+                    bail!(
+                        "not run: another process kept it open past the longest a lead waits \
+                         for an answer ({}): {e}",
+                        humantime::format_duration(longest)
+                    );
+                }
+                return Ok(None);
+            }
+            // Withdrawn, so no reply: it can't be opened again, and its name goes once let go.
             Err(e)
-                if [
-                    ERROR_SHARING_VIOLATION,
-                    ERROR_DELETE_PENDING,
-                    ERROR_FILE_NOT_FOUND,
-                ]
-                .map(|code| Some(code as i32))
-                .contains(&e.raw_os_error()) =>
+                if [ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND]
+                    .map(|code| Some(code as i32))
+                    .contains(&e.raw_os_error()) =>
             {
                 return Ok(None);
             }
@@ -2387,9 +2439,9 @@ mod windows_dir {
         NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_DELETE_PENDING, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING,
-        UNICODE_STRING,
+        ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2471,7 +2523,7 @@ mod windows_dir {
     }
 
     /// The names in `dir`, from the start; a name that isn't UTF-8 is left out.
-    pub fn list(dir: &File) -> Vec<String> {
+    pub fn list(dir: &File) -> io::Result<Vec<String>> {
         let mut names = vec![];
         // u64s, so each entry lands aligned as FILE_FULL_DIR_INFO needs.
         let mut buf = vec![0u64; 8192];
@@ -2487,7 +2539,11 @@ mod windows_dir {
                 )
             };
             if ok == 0 {
-                return names;
+                let e = io::Error::last_os_error();
+                let ended = [ERROR_NO_MORE_FILES, ERROR_FILE_NOT_FOUND]
+                    .map(|code| Some(code as i32))
+                    .contains(&e.raw_os_error());
+                return if ended { Ok(names) } else { Err(e) };
             }
             class = FileFullDirectoryInfo;
             let mut offset = 0usize;
@@ -2560,21 +2616,14 @@ mod windows_dir {
     }
 
     /// Deletes `entry` the pre-POSIX way: its name stays listed until its last handle closes.
+    /// A read-only attribute cleared for it is set again when the delete still fails.
     pub fn mark_deleted(entry: &File) -> io::Result<()> {
         // This class can't ignore the read-only attribute, so it is cleared first; never
         // through a hard link, whose attributes are its other names' too.
         let attributes = entry.metadata()?.file_attributes();
-        if attributes & FILE_ATTRIBUTE_READONLY != 0 && crate::platform::file_id(entry)?.links == 1
+        let cleared = if attributes & FILE_ATTRIBUTE_READONLY != 0
+            && crate::platform::file_id(entry)?.links == 1
         {
-            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
-                0 => FILE_ATTRIBUTE_NORMAL,
-                left => left,
-            };
-            // Zero times leave them as they are.
-            let basic = FILE_BASIC_INFO {
-                FileAttributes: writable,
-                ..Default::default()
-            };
             // Asked for only here: unlike DELETE, the folder's rights can't grant it.
             // SAFETY: `entry` keeps its handle open for the call.
             let writing = unsafe {
@@ -2590,19 +2639,15 @@ mod windows_dir {
             }
             // SAFETY: ReOpenFile just returned this handle, owned by nothing else.
             let writing = unsafe { File::from_raw_handle(writing) };
-            // SAFETY: `basic` is the struct this class takes, sized to match, and `writing` is open.
-            if unsafe {
-                SetFileInformationByHandle(
-                    writing.as_raw_handle(),
-                    FileBasicInfo,
-                    (&raw const basic).cast(),
-                    std::mem::size_of_val(&basic) as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+            let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
+                0 => FILE_ATTRIBUTE_NORMAL,
+                left => left,
+            };
+            set_attributes(&writing, writable)?;
+            Some(writing)
+        } else {
+            None
+        };
         let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: `plain` is the struct this class takes, sized to match, and `entry` is open.
         if unsafe {
@@ -2611,6 +2656,31 @@ mod windows_dir {
                 FileDispositionInfo,
                 (&raw const plain).cast(),
                 std::mem::size_of_val(&plain) as u32,
+            )
+        } == 0
+        {
+            let e = io::Error::last_os_error();
+            if let Some(writing) = cleared {
+                let _ = set_attributes(&writing, attributes);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn set_attributes(file: &File, attributes: u32) -> io::Result<()> {
+        // Zero times leave them as they are.
+        let basic = FILE_BASIC_INFO {
+            FileAttributes: attributes,
+            ..Default::default()
+        };
+        // SAFETY: `basic` is the struct this class takes, sized to match, and `file` is open.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const basic).cast(),
+                std::mem::size_of_val(&basic) as u32,
             )
         } == 0
         {
@@ -2646,26 +2716,37 @@ impl Dir {
     }
 
     /// Entries ready to answer, oldest name first; dotfiles are still being written.
-    fn names(&self) -> Vec<String> {
+    fn names(&self) -> std::io::Result<Vec<String>> {
         let mut names = vec![];
         // SAFETY: fdopendir takes ownership of the dup, which closedir closes;
         // each entry is read before the next readdir.
         unsafe {
             let fd = libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
             if fd < 0 {
-                return names;
+                return Err(std::io::Error::last_os_error());
             }
             let dir = libc::fdopendir(fd);
             if dir.is_null() {
+                let e = std::io::Error::last_os_error();
                 libc::close(fd);
-                return names;
+                return Err(e);
             }
             // The dup shares the descriptor's offset, which an earlier listing moved.
             libc::rewinddir(dir);
             loop {
+                // readdir returns NULL both at the end and on an error, which only errno tells apart.
+                *errno() = 0;
                 let entry = libc::readdir(dir);
                 if entry.is_null() {
-                    break;
+                    let e = std::io::Error::last_os_error();
+                    libc::closedir(dir);
+                    return match e.raw_os_error() {
+                        Some(0) => {
+                            names.sort();
+                            Ok(names)
+                        }
+                        _ => Err(e),
+                    };
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 if let Ok(name) = name.to_str()
@@ -2674,13 +2755,11 @@ impl Dir {
                     names.push(name.to_string());
                 }
             }
-            libc::closedir(dir);
         }
-        names.sort();
-        names
     }
 
-    /// Request `name`, refusing anything but a small regular file of one known op.
+    /// Request `name`, refusing anything but a small regular file of one known op,
+    /// or `None` once it is gone, withdrawn since it was listed.
     fn read_request(&self, name: &str) -> Result<Option<Op>> {
         let c_name = CString::new(name)?;
         // SAFETY: openat on a descriptor `self` keeps open and a C string.
@@ -2692,6 +2771,9 @@ impl Dir {
             )
         };
         if fd < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
             bail!("not a request: not a plain file");
         }
         // SAFETY: openat just returned this descriptor, owned by nothing else.
@@ -2741,6 +2823,18 @@ impl Dir {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno, valid for the thread's life.
+    unsafe { libc::__error() }
+}
+
 const MALFORMED: &str = "malformed request";
 
 /// A broker older than its lead's loopherd refused a request it can't read.
@@ -2761,7 +2855,7 @@ pub enum Declined {
     /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
     Busy(String),
     Refused(String),
-    /// It ran and erred.
+    /// It ran and erred, or may have partly run before its broker stopped.
     Failed(String),
 }
 
@@ -2880,6 +2974,19 @@ impl Client {
                 };
             }
             if stopped {
+                // The lock again after the mark: a broker revived meanwhile, which takes the
+                // lock before marking, may have marked it itself and will answer it.
+                let marked = self.replies.join(format!("{id}.started")).exists();
+                if held(&self.lock) || live_stop(&self.stop, &self.restart).is_some() {
+                    continue;
+                }
+                if marked {
+                    return Err(Declined::Failed(format!(
+                        "{}; the shepherd's loopherd revive --name {lead} starts the broker again",
+                        interrupted_by_a_dead_broker(lead, op)
+                    ))
+                    .into());
+                }
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -2900,22 +3007,23 @@ impl Client {
                     }
                     _ => "check before asking again".into(),
                 };
-                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
-                let kept = withdrawal
-                    .err()
-                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
-                if let Some(e) = kept {
-                    bail!(
-                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
-                         withdrawn ({e}), so the broker may still run it; {check}",
-                        op.command(),
-                    );
-                }
                 let started = self.replies.join(format!("{id}.started")).exists();
                 if started || !marks_starts(&self.lock) {
                     bail!(
                         "{lead}'s broker didn't answer {} within {waited}; it may still be carrying it out, \
                          so {check}, and check the broker with loopherd doctor",
+                        op.command(),
+                    );
+                }
+                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
+                let kept = withdrawal
+                    .err()
+                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
+                if let Some(e) = kept {
+                    let _ = std::fs::remove_file(&note);
+                    bail!(
+                        "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
+                         withdrawn ({e}), so the broker may still run it; {check}",
                         op.command(),
                     );
                 }
@@ -2991,7 +3099,10 @@ pub fn find_lead(
     pane: Option<&tool_hook::Pane>,
     shepherd: impl FnOnce() -> bool,
 ) -> Option<Found> {
-    if let Some(lead) = sandbox::calling_lead(paths, procs, me).ok().flatten() {
+    if let Some(lead) = sandbox::calling_lead(paths, ledger, procs, me)
+        .ok()
+        .flatten()
+    {
         return Some(Found::Lineage(lead));
     }
     if shepherd() {
@@ -3484,7 +3595,7 @@ pub fn inherited_lock() -> Option<std::fs::File> {
 
 /// `file` as `lead`'s lock, when it is that lock file and holds its flock.
 fn adopt_lock(paths: &Paths, lead: &str, file: std::fs::File) -> Option<Lock> {
-    let held = FileId::of_meta(&file.metadata().ok()?)?;
+    let held = FileId::of_file(&file)?;
     if Some(held) != FileId::of(&lock_file(paths, lead)) {
         return None;
     }
@@ -3818,8 +3929,14 @@ pub struct FileId {
 
 impl FileId {
     /// The file at `path`, following links.
+    #[cfg(unix)]
     pub fn of(path: &Path) -> Option<FileId> {
         FileId::of_meta(&std::fs::metadata(path).ok()?)
+    }
+
+    #[cfg(unix)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        FileId::of_meta(&file.metadata().ok()?)
     }
 
     #[cfg(unix)]
@@ -3830,10 +3947,27 @@ impl FileId {
         })
     }
 
-    /// `None`: std has no stable file id on Windows.
+    /// The file at `path`, following links: its volume serial and file index.
     #[cfg(windows)]
-    fn of_meta(_: &std::fs::Metadata) -> Option<FileId> {
-        None
+    pub fn of(path: &Path) -> Option<FileId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // Access 0 reads metadata only, so no sharing mode refuses it, even a running exe's.
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        FileId::of_file(&file)
+    }
+
+    #[cfg(windows)]
+    fn of_file(file: &std::fs::File) -> Option<FileId> {
+        let id = crate::platform::file_id(file).ok()?;
+        Some(FileId {
+            dev: id.volume.into(),
+            ino: id.index,
+        })
     }
 }
 
@@ -4019,18 +4153,35 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(".started"))
-            .is_some_and(|id| in_flight.contains_key(&format!("{id}.json")));
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|age| age > REPLY_KEPT);
+            .map(|id| format!("{id}.json"))
+            // A listed request keeps its mark, so a dead broker's request is never run again.
+            .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
+        let old = past_kept(entry.metadata());
         let answers_listed = listed.iter().any(|name| entry.file_name() == name.as_str());
         if old && !running && !answers_listed {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+fn past_kept(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    meta.and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .is_some_and(|age| age > REPLY_KEPT)
+}
+
+/// The requests `lead`'s broker answered over [`REPLY_KEPT`] ago that are still
+/// there, as one stays whose removal keeps failing, oldest first.
+pub fn stuck_requests(paths: &Paths, lead: &str) -> Vec<PathBuf> {
+    let replies = replies_dir(paths, lead);
+    let mut stuck: Vec<_> = files(&requests_dir(paths, lead), ".json")
+        .into_iter()
+        .filter(|(id, _)| past_kept(std::fs::metadata(replies.join(format!("{id}.json")))))
+        .map(|(_, path)| path)
+        .collect();
+    stuck.sort();
+    stuck
 }
 
 /// The notes of requests lanes left queued on a failed ledger read, and the
@@ -4219,6 +4370,16 @@ pub fn gates(paths: &Paths, lead: &str) -> Vec<Gate> {
         gates.insert(id, gate);
     }
     gates.into_values().collect()
+}
+
+/// Why `op`, which a broker of `lead` marked started and then stopped without
+/// answering, is answered failed rather than run again: it may have partly run.
+fn interrupted_by_a_dead_broker(lead: &str, op: &Op) -> String {
+    format!(
+        "{lead}'s request to {} was marked started by a broker that stopped before \
+         answering it, so it may have partly run and is not run again",
+        op.command()
+    )
 }
 
 /// What a request's start mark holds: a gate's rev, which the lane reads
@@ -5002,6 +5163,7 @@ mod tests {
             Op::Restart {
                 name: "lh-1".into(),
                 force: true,
+                resume_only: false,
             },
         ];
 
@@ -5030,6 +5192,7 @@ mod tests {
             Op::Restart {
                 name: "lh-1".into(),
                 force: true,
+                resume_only: false,
             },
         ];
 
@@ -5063,6 +5226,7 @@ mod tests {
                 to_laptop(requests::Request::Restart {
                     member: member(),
                     force: true,
+                    resume_only: false,
                 }),
             ]
         );
@@ -5380,6 +5544,7 @@ mod tests {
                 Op::Restart {
                     name: target.into(),
                     force: false,
+                    resume_only: false,
                 },
                 Op::Read {
                     name: target.into(),
@@ -5407,6 +5572,7 @@ mod tests {
         let forced = Op::Restart {
             name: "lh-1".into(),
             force: true,
+            resume_only: false,
         };
         assert_eq!(
             format!("{:#}", world.client().call(&forced).unwrap_err()),
@@ -5458,6 +5624,7 @@ mod tests {
             Op::Restart {
                 name: "grill-1".into(),
                 force: false,
+                resume_only: false,
             },
             retire_op("grill-1", true, false),
             release_op("grill-1", false),
@@ -7046,21 +7213,24 @@ mod tests {
         assert_eq!(left.count(), 0);
     }
 
-    #[test]
-    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+    /// The error of a tell that times out after 500ms on a request the client can't withdraw,
+    /// under a lock recording `record`; `started` marks it started first. `None` as root.
+    fn unwithdrawable_tell(record: &str, started: bool) -> Option<String> {
         use std::os::unix::fs::PermissionsExt;
         if is_root() {
-            return;
+            return None;
         }
         let world = World::new();
         let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
-        std::fs::write(lock_file(&world.paths, "lead-h"), "300\nmarks\n").unwrap();
+        std::fs::write(lock_file(&world.paths, "lead-h"), record).unwrap();
         let client = Client {
             answer_within: Some(Duration::from_millis(500)),
             ..world.client()
         };
         let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
         std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
         let mode = |mode| {
             std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
         };
@@ -7068,15 +7238,20 @@ mod tests {
             let requests = requests.clone();
             move || {
                 // The rename, not the dotted temp file before it, so the chmod can't fail the write.
+                let mut name = None;
                 wait_for("the client never wrote its request", || {
-                    std::fs::read_dir(&requests).unwrap().any(|entry| {
-                        let name = entry.unwrap().file_name();
-                        let name = name.to_string_lossy();
-                        name.ends_with(".json") && !name.starts_with('.')
-                    })
+                    name = std::fs::read_dir(&requests).unwrap().find_map(|entry| {
+                        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                        (name.ends_with(".json") && !name.starts_with('.')).then_some(name)
+                    });
+                    name.is_some()
                 });
                 std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(0o555))
                     .unwrap();
+                if started {
+                    let id = name.unwrap().replace(".json", "");
+                    std::fs::write(replies.join(format!("{id}.started")), "").unwrap();
+                }
             }
         });
 
@@ -7085,7 +7260,16 @@ mod tests {
         locking.join().unwrap();
         let left = std::fs::read_dir(&requests).unwrap().count();
         mode(0o755);
-        let err = format!("{err:#}");
+        assert_eq!(left, 1);
+        Some(format!("{err:#}"))
+    }
+
+    #[test]
+    fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
+        let Some(err) = unwithdrawable_tell("300\nmarks\n", false) else {
+            return;
+        };
+
         assert!(
             err.starts_with(
                 "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
@@ -7096,7 +7280,33 @@ mod tests {
             err.ends_with("so the broker may still run it; check before asking again"),
             "{err}"
         );
-        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn a_started_request_that_cant_be_withdrawn_may_still_be_running() {
+        let Some(err) = unwithdrawable_tell("300\nmarks\n", true) else {
+            return;
+        };
+
+        assert_eq!(
+            err,
+            "lead-h's broker didn't answer tell within 500ms; it may still be carrying it out, \
+             so check before asking again, and check the broker with loopherd doctor"
+        );
+    }
+
+    #[test]
+    fn a_request_that_cant_be_withdrawn_from_a_broker_that_writes_no_start_marks_may_still_be_running()
+     {
+        let Some(err) = unwithdrawable_tell("300", false) else {
+            return;
+        };
+
+        assert_eq!(
+            err,
+            "lead-h's broker didn't answer tell within 500ms; it may still be carrying it out, \
+             so check before asking again, and check the broker with loopherd doctor"
+        );
     }
 
     #[test]
@@ -7860,6 +8070,150 @@ mod tests {
         let (served, herdr) = serving.join().unwrap();
         assert_eq!(served.unwrap(), Served::Retired);
         assert_eq!(herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_request_whose_removal_stays_pending_through_a_retire_and_a_restart_runs_once() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        std::fs::create_dir_all(&requests).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o555);
+        let first = world.serve(telling_herdr());
+        let answer = answer_to(&world, "0-001");
+        world.retire("lead-h");
+        let (served, ran_first) = first.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(requests.join("0-001.json").exists());
+        let reply = std::fs::File::options()
+            .write(true)
+            .open(replies.join("0-001.json"))
+            .unwrap();
+        reply
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        world
+            .ledger()
+            .update("lead-h", &mut |r| {
+                r.retired = false;
+                Ok(())
+            })
+            .unwrap();
+
+        let second = world.serve(telling_herdr());
+        std::thread::sleep(POLL * 20);
+        let kept = reply_to(&world, "0-001");
+        mode(0o755);
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(matches!(&answer, Reply::Done { code: 0, .. }), "{answer:?}");
+        assert_eq!(kept, Some(answer));
+        world.retire("lead-h");
+        let (served, ran_second) = second.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert_eq!(ran_first.prompts().len() + ran_second.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_round_that_cant_list_requests_keeps_the_old_reply_of_one_still_waiting() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        let unlistable = requests.with_extension("unlistable");
+        std::fs::create_dir_all(&unlistable).unwrap();
+        std::os::unix::fs::symlink(&unlistable, &requests).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        std::fs::create_dir_all(&replies).unwrap();
+        let answered = Reply::Done {
+            out: "told\n".into(),
+            err: String::new(),
+            code: 0,
+        };
+        write_reply(&replies, "0-001", &answered);
+        let reply = std::fs::File::options()
+            .write(true)
+            .open(replies.join("0-001.json"))
+            .unwrap();
+        reply
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        let serving = world.serve(telling_herdr());
+
+        std::thread::sleep(POLL * 20);
+        let kept = reply_to(&world, "0-001");
+        std::fs::remove_file(&requests).unwrap();
+        let _ = std::fs::remove_dir(&requests);
+        std::fs::rename(&unlistable, &requests).unwrap();
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert_eq!(kept, Some(answered));
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_request_a_dead_broker_marked_started_is_answered_failed_and_not_run_again() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let (requests, replies) = (
+            requests_dir(&world.paths, "lead-h"),
+            replies_dir(&world.paths, "lead-h"),
+        );
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let op = tell("lh-1", "hi");
+        hand_over(&world, "0-001", &op);
+        std::fs::write(replies.join("0-001.started"), start_mark(&op)).unwrap();
+        let serving = world.serve(telling_herdr());
+
+        let answer = answer_to(&world, "0-001");
+        wait_for("the broker never removed the request", || {
+            !requests.join("0-001.json").exists()
+        });
+
+        assert!(
+            matches!(&answer, Reply::Failed(why) if why.contains("broker that stopped")),
+            "{answer:?}"
+        );
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn an_old_start_mark_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.started", "0-002.started"] {
+            let mark = std::fs::File::create(replies.path().join(name)).unwrap();
+            mark.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.started").exists());
+        assert!(!replies.path().join("0-002.started").exists());
     }
 
     #[test]
@@ -9111,6 +9465,7 @@ mod tests {
         let restart = Op::Restart {
             name: "lh-1".into(),
             force: false,
+            resume_only: false,
         };
         let prompt = Op::Prompt {
             name: "lh-1".into(),
@@ -9445,8 +9800,8 @@ mod tests {
         }
         let opened = Dir::open(dir.path(), &[]).unwrap();
 
-        let first = opened.names();
-        let second = opened.names();
+        let first = opened.names().unwrap();
+        let second = opened.names().unwrap();
 
         assert_eq!(first, ["a.json", "b.json"]);
         assert_eq!(second, first);
@@ -9502,6 +9857,16 @@ mod tests {
             "{answer:?}"
         );
         assert!(!requests.path().join("1-1-0.json").exists());
+    }
+
+    #[test]
+    fn a_request_gone_before_it_is_read_is_left_unrefused() {
+        let requests = tempfile::tempdir().unwrap();
+        let requests_dir = Dir::open(requests.path(), &[]).unwrap();
+
+        let gone = requests_dir.read_request("1-1-0.json");
+
+        assert!(matches!(gone, Ok(None)), "{gone:?}");
     }
 
     /// Herd `c` on a GitHub repo, whose lead `lead-c` guards merges by
@@ -11218,6 +11583,84 @@ mod tests {
         broker.join().unwrap();
     }
 
+    /// A broker that takes the first request handed over, marks it started
+    /// when `marks`, and dies without answering it.
+    fn dying_broker(world: &World, marks: bool) -> JoinHandle<()> {
+        let held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let requests = requests_dir(&world.paths, "lead-h");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        std::thread::spawn(move || {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            let name = loop {
+                let name = std::fs::read_dir(&requests)
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .find(|n| n.ends_with(".json"));
+                match name {
+                    Some(name) => break name,
+                    None => {
+                        assert!(Instant::now() < given_up, "no request was handed over");
+                        std::thread::sleep(POLL);
+                    }
+                }
+            };
+            if marks {
+                let id = name.trim_end_matches(".json");
+                std::fs::write(replies.join(format!("{id}.started")), "").unwrap();
+            }
+            drop(held);
+        })
+    }
+
+    fn gate_through_broker(world: &World, head: &str) -> Result<crate::land::Gated> {
+        use crate::land::Herd;
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        }
+        .gate(head, "main")
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_after_starting_it_reads_as_interrupted() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, true);
+
+        let gated = gate_through_broker(&world, &head).unwrap();
+
+        dying.join().unwrap();
+        assert!(
+            matches!(&gated, crate::land::Gated::Interrupted(why)
+                if why.contains("a broker that stopped") && why.contains("revive --name lead-h")),
+            "{gated:?}"
+        );
+    }
+
+    #[test]
+    fn a_land_s_gate_whose_broker_stops_before_starting_it_is_asked_again() {
+        let (world, _) = gating_world(&["true"]);
+        let head = push_file(&world, "feat/x", "from-pr");
+        let dying = dying_broker(&world, false);
+
+        let gated = gate_through_broker(&world, &head);
+
+        dying.join().unwrap();
+        let err = format!("{:#}", gated.unwrap_err());
+        assert!(
+            err.contains("broker stopped before answering gate"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_land_s_lead_side_retries_an_unreachable_broker_and_ends_with_its_lead() {
         use crate::land::Herd;
@@ -11771,6 +12214,46 @@ mod tests {
         serving.join().unwrap().0.unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_names_what_an_older_gate_left_that_wouldnt_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (world, repo) = gating_world(&["true"]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let gate_path = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_path.with_file_name(".loopherd-gate-lead-h.making");
+        let stuck = making.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let called = world.client().call(&gate(&pr));
+        let moved = std::fs::read_dir(making.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| {
+                p.to_string_lossy()
+                    .contains(".loopherd-gate-lead-h.making.removing-")
+            })
+            .unwrap();
+        std::fs::set_permissions(moved.join("stuck"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let (out, _, code) = called.unwrap();
+        assert_eq!(code, 0, "{out}");
+        let warning = format!(
+            "warning: {} was moved to {}",
+            making.display(),
+            moved.display()
+        );
+        assert!(out.contains(&warning), "{out}");
+        assert!(out.contains("delete it by hand"), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
     #[test]
     fn a_stacked_head_gates_against_the_base_branch_it_names() {
         let (world, _) = gating_world(&["test -f parent", "test ! -f from-main"]);
@@ -12067,10 +12550,10 @@ mod windows_tests {
         assert_eq!(refusal("junction.json"), "not a request: not a plain file");
         assert!(matches!(requests.read_request("plain.json"), Ok(Some(_))));
         assert_eq!(
-            requests.names(),
+            requests.names().unwrap(),
             ["folder.json", "hard.json", "junction.json", "plain.json"]
         );
-        for name in requests.names() {
+        for name in requests.names().unwrap() {
             requests.remove(&name);
             assert!(!requests.has(&name), "{name}");
         }
@@ -12096,25 +12579,99 @@ mod windows_tests {
         windows_dir::open_at(&requests.0, name, windows_dir::REMOVING, FILE_OPEN, 0).unwrap()
     }
 
-    #[test]
-    fn a_request_held_without_sharing_is_left_for_a_later_round() {
+    fn held_without_sharing(path: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
-        let (_root, requests, path) = one_request();
-        let held = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .open(&path)
-            .unwrap();
+            .open(path)
+            .unwrap()
+    }
 
-        let while_held = requests.read_request("0-001.json");
+    #[test]
+    fn a_request_held_without_sharing_is_left_for_a_later_round() {
+        let (root, requests, _) = one_request();
+        let name = format!("{}.json", new_id());
+        let path = root.path().join("broker/lead-h/requests").join(&name);
+        std::fs::write(&path, TELL).unwrap();
+        let held = held_without_sharing(&path);
+
+        let while_held = requests.read_request(&name);
         drop(held);
 
         assert!(matches!(while_held, Ok(None)), "{while_held:?}");
-        let once_let_go = requests.read_request("0-001.json");
+        let once_let_go = requests.read_request(&name);
         assert!(
             matches!(once_let_go, Ok(Some(Op::Tell { .. }))),
             "{once_let_go:?}"
         );
+    }
+
+    #[test]
+    fn a_request_held_without_sharing_past_every_wait_is_refused() {
+        let (_root, requests, path) = one_request();
+        let held = held_without_sharing(&path);
+
+        let while_held = requests.read_request("0-001.json");
+        drop(held);
+
+        let why = format!("{:#}", while_held.unwrap_err());
+        assert!(
+            why.starts_with(
+                "not run: another process kept it open past the longest a lead waits for an answer"
+            ),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_tell_held_open_past_the_clients_wait_may_still_run() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let _lock = take_lock(&paths, "lead-h").unwrap().unwrap();
+        std::fs::write(lock_file(&paths, "lead-h"), format!("300\n{MARKS}\n")).unwrap();
+        let client = Client {
+            answer_within: Some(Duration::from_millis(500)),
+            ..Client::for_lead(&paths, "lead-h")
+        };
+        let requests = requests_dir(&paths, "lead-h");
+        std::fs::create_dir_all(&requests).unwrap();
+        let holding = std::thread::spawn(move || {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(
+                    Instant::now() < given_up,
+                    "the client never wrote its request"
+                );
+                let written = std::fs::read_dir(&requests).unwrap().find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name()?.to_str()?;
+                    (name.ends_with(".json") && !name.starts_with('.')).then_some(path)
+                });
+                if let Some(path) = written {
+                    return held_without_sharing(&path);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let err = format!("{:#}", client.call(&tell_op()).unwrap_err());
+        drop(holding.join().unwrap());
+
+        assert!(
+            err.starts_with(
+                "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("so the broker may still run it; check before asking again"),
+            "{err}"
+        );
+    }
+
+    fn tell_op() -> Op {
+        serde_json::from_str::<Request>(TELL).unwrap().op
     }
 
     #[test]
@@ -12133,7 +12690,10 @@ mod windows_tests {
         let entry = opened_to_remove(&requests, "0-001.json");
         windows_dir::mark_deleted(&entry).unwrap();
 
-        let (listed, pending) = (requests.names(), requests.read_request("0-001.json"));
+        let (listed, pending) = (
+            requests.names().unwrap(),
+            requests.read_request("0-001.json"),
+        );
         drop(entry);
 
         assert_eq!(listed, ["0-001.json"]);

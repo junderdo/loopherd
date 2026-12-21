@@ -193,6 +193,34 @@ fn the_authority_doc_names_every_authority_command_and_flag() {
 }
 
 #[test]
+fn the_tour_names_every_command_and_every_authority_command_and_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let tour = stdout(&loopherd(home.path(), &["docs", "tour"]));
+    let commands = subcommands(&stdout(&loopherd(home.path(), &["--help"])));
+    assert!(commands.len() >= 40, "{commands:?}");
+    for command in commands {
+        assert!(
+            tour.contains(&format!("`{command}")),
+            "the tour misses `{command}`"
+        );
+    }
+    let help = stdout(&loopherd(home.path(), &["authority", "--help"]));
+    for command in subcommands(&help) {
+        assert!(
+            tour.contains(&format!("`authority {command}")),
+            "the tour misses `authority {command}`"
+        );
+        let help = stdout(&loopherd(home.path(), &["authority", &command, "--help"]));
+        for flag in long_flags(&help) {
+            assert!(
+                tour.contains(&flag),
+                "the tour misses authority {command}'s {flag}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_getting_started_page_covers_install_start_the_terms_and_the_three_commands() {
     let home = tempfile::tempdir().unwrap();
     let page = stdout(&loopherd(home.path(), &["docs", "getting-started"]));

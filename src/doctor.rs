@@ -21,6 +21,7 @@ use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
+use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
 use serde_json::Value;
 
@@ -45,9 +46,10 @@ pub struct Install {
     pub long_paths: Option<bool>,
     /// Where Git Bash is, or why it wasn't found; `None` off Windows, which needs none.
     pub git_bash: Option<Result<PathBuf, crate::shell::NoGitBash>>,
-    /// herdr's desktop app and herdr-core, which a missing herdr CLI is easily
-    /// mistaken for; from [`herdr_lookalikes`].
-    pub herdr_lookalikes: Vec<PathBuf>,
+    /// Finds herdr's desktop app and herdr-core, which a missing herdr CLI is
+    /// easily mistaken for; see [`herdr_lookalikes`]. Called only when herdr is
+    /// missing, as a dead network dir on PATH can stall the probe.
+    pub herdr_lookalikes: Box<dyn Fn() -> Vec<PathBuf>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -150,6 +152,7 @@ pub fn checks(
                     answered,
                 },
                 &BrokersOwn::of(install),
+                procs,
             ));
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
@@ -353,6 +356,72 @@ pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Ch
             "quit its Claude and run loopherd revive --name {}",
             lead.name
         ),
+    ))
+}
+
+/// A lead whose live Claude runs without a flag its launch passed it, as a
+/// Claude Code relaunch of it as a bare `--resume` does. Only a lead whose
+/// claimed Claude runs here, or that herdr lists, is judged.
+fn lead_launch_check(
+    paths: &Paths,
+    procs: &dyn Procs,
+    lead: &AgentRecord,
+    listed: bool,
+) -> Option<Check> {
+    let name = &lead.name;
+    let check = format!("lead {name} launch");
+    let unchecked = format!("{name}'s command line isn't checked");
+    let Some(process) = crate::process::live(procs, lead.process) else {
+        let why = match lead.process {
+            None => "no Claude process is claimed for it".to_string(),
+            Some(p) => format!("its claimed Claude, pid {}, isn't seen from here", p.pid),
+        };
+        return listed.then(|| {
+            warning(
+                &check,
+                format!("{unchecked}: herdr lists it running, but {why}"),
+                format!(
+                    "quit its Claude, then run loopherd revive --name {name}, so its hook claims \
+                     the new one"
+                ),
+            )
+        });
+    };
+    let Some(args) = procs.cmdline(process.pid) else {
+        return Some(warning(
+            &check,
+            format!(
+                "{unchecked}: doctor can't read its Claude's, pid {}",
+                process.pid
+            ),
+            "run loopherd doctor as the user its Claude runs as".into(),
+        ));
+    };
+    let missing = crate::sandbox::missing_launch_flags(paths, name, &args);
+    let (last, rest) = missing.split_last()?;
+    let flags = match rest {
+        [] => last.clone(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    };
+    let lacks = |flag: &str| missing.iter().any(|m| m.split(' ').next() == Some(flag));
+    let mut lost = vec![];
+    if lacks("--settings") {
+        lost.push("its settings' denies don't hold");
+    }
+    match (lacks("--strict-mcp-config"), lacks("--mcp-config")) {
+        (true, _) => lost.push("it reaches every MCP server you configure"),
+        (false, true) => lost.push("its herd's MCP servers aren't loaded"),
+        (false, false) => {}
+    }
+    Some(failure(
+        &check,
+        format!(
+            "{name}'s Claude, pid {}, runs without {flags}, which its launch passed it, so \
+             {}",
+            process.pid,
+            lost.join(" and ")
+        ),
+        format!("quit its Claude, then run loopherd revive --name {name}"),
     ))
 }
 
@@ -594,13 +663,19 @@ fn hidden_by_sandbox(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|meta| crate::platform::is_char_device(&meta))
 }
 
-/// Whether a sandbox hides Claude's credentials file: as `/dev/null`, an
-/// empty file, or one this process can't open.
+/// [`hidden_by_sandbox`], or `file` can't be opened, as under macOS
+/// Seatbelt, which denies even its metadata, so `exists()` says false.
+fn hidden_or_unopenable(file: &Path) -> bool {
+    hidden_by_sandbox(file)
+        || std::fs::File::open(file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Whether a sandbox hides Claude's credentials file: as
+/// [`hidden_or_unopenable`] or as an empty file.
 fn credentials_hidden(paths: &Paths) -> bool {
     let file = paths.claude_dir().join(".credentials.json");
-    hidden_by_sandbox(&file)
+    hidden_or_unopenable(&file)
         || std::fs::metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-        || (file.exists() && std::fs::File::open(&file).is_err())
 }
 
 /// With the credentials hidden, `claude auth status` reports a logout that
@@ -650,7 +725,7 @@ fn herds_in(paths: &Paths, only: Option<&str>) -> Vec<String> {
 /// A herd's main checkout (its `repo`) that Claude doesn't trust warns.
 fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
-    let hidden = hidden_by_sandbox(&paths.claude_json);
+    let hidden = hidden_or_unopenable(&paths.claude_json);
     herds_in(paths, only)
         .into_iter()
         .filter_map(|herd| {
@@ -660,12 +735,17 @@ fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
                 return Some(hidden_check(&name, &paths.claude_json));
             }
             let shown = repo.display();
+            let accept = format!("run `claude` in {shown} once and accept");
             Some(match trust.trusts(&repo) {
-                Ok(true) => ok(&name, shown.to_string()),
-                Ok(false) => warning(
+                Ok(Trusted::Yes) => ok(&name, shown.to_string()),
+                Ok(Trusted::No) => warning(&name, format!("Claude doesn't trust {shown}"), accept),
+                Ok(Trusted::Misspelled(spelling)) => warning(
                     &name,
-                    format!("Claude doesn't trust {shown}"),
-                    format!("run `claude` in {shown} once and accept"),
+                    format!(
+                        "Claude doesn't trust {shown}: it is trusted only as {spelling:?}, a \
+                         spelling Claude doesn't look up"
+                    ),
+                    accept,
                 ),
                 Err(e) => warning(
                     &name,
@@ -748,7 +828,7 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
                 )
             })
             .collect(),
-        Err(_) if hidden_by_sandbox(&paths.claude_json) => {
+        Err(_) if hidden_or_unopenable(&paths.claude_json) => {
             vec![hidden_check("trusted clones", &paths.claude_json)]
         }
         Err(e) => vec![warning(
@@ -1818,6 +1898,7 @@ fn state_checks(
     here: Option<&Path>,
     retire_from: RetireFrom,
     binary: &BrokersOwn,
+    procs: &dyn Procs,
 ) -> Vec<Check> {
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
     let entries = match setup.authority.ledger().entries() {
@@ -1854,6 +1935,17 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && r.is_lead())
             .filter_map(|lead| lead_sandbox_check(&setup.paths, lead)),
+    );
+    let agents = listed.as_ref().and_then(|l| l.as_ref().ok());
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && r.is_lead())
+            .filter_map(|lead| {
+                let listed = !elsewhere(here, lead)
+                    && agents.is_some_and(|a| crate::matching::live_agent(lead, a).is_some());
+                lead_launch_check(&setup.paths, procs, lead, listed)
+            }),
     );
     checks.extend(
         members
@@ -1898,7 +1990,12 @@ fn state_checks(
         leads
             .iter()
             .filter(|lead| here.is_none_or(|here| !elsewhere(Some(here), lead)))
-            .filter_map(|lead| broker_check(&setup.paths, &lead.name, binary)),
+            .flat_map(|lead| {
+                let broker = broker_check(&setup.paths, &lead.name, binary);
+                broker
+                    .into_iter()
+                    .chain(stuck_check(&setup.paths, &lead.name))
+            }),
     );
     if let Some(listed) = listed {
         let unretired: Vec<_> = members.iter().filter(|r| !r.retired).collect();
@@ -1976,10 +2073,10 @@ impl BrokersOwn {
     }
 
     /// Whether a broker running `recorded` follows this install: brokers
-    /// follow only the loopherd on PATH they were started from.
+    /// follow only the loopherd on PATH they were started from, and never on Windows.
     fn followed_by(&self, recorded: &crate::broker::Binary) -> bool {
         let path = recorded.path.to_string_lossy();
-        self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
+        cfg!(unix) && self.on_path && self.is_at(Path::new(path.trim_end_matches(" (deleted)")))
     }
 }
 
@@ -2001,6 +2098,7 @@ impl std::fmt::Display for BrokersOwn {
 /// `own` when it follows that install, or to write a record it hasn't yet.
 fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::broker::Recorded {
     use crate::broker::Recorded;
+    let mut pause = Duration::from_millis(1);
     loop {
         let recorded = crate::broker::recorded(paths, lead);
         let waits = match &recorded {
@@ -2014,7 +2112,8 @@ fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::
         if !waits || std::time::Instant::now() >= *moved_by {
             return recorded;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -2095,6 +2194,33 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         &name,
         format!("{lead}'s broker runs {runs}, so its lead's commands may fail"),
         format!("the shepherd runs loopherd broker-restart {lead}"),
+    ))
+}
+
+/// Warns of requests `lead`'s broker answered but keeps failing to remove.
+fn stuck_check(paths: &Paths, lead: &str) -> Option<Check> {
+    let stuck = crate::broker::stuck_requests(paths, lead);
+    let shown = stuck
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (count, it, its, they) = match stuck.len() {
+        0 => return None,
+        1 => ("1 request".to_string(), "it", "the reply", "it is"),
+        n => (format!("{n} requests"), "them", "their replies", "they are"),
+    };
+    let kept = humantime::format_duration(crate::broker::REPLY_KEPT);
+    Some(warning(
+        &format!("broker {lead}"),
+        format!(
+            "{lead}'s broker answered {count} over {kept} ago but can't remove {it}, so it keeps \
+             {its} and tries again each round: {shown}"
+        ),
+        format!(
+            "close what holds {it} open, such as a virus scanner, or delete {it} by hand, as \
+             {they} answered already"
+        ),
     ))
 }
 
@@ -2222,14 +2348,33 @@ fn pane_checks(
     let mut checks: Vec<Check> = local
         .iter()
         .filter(|r| crate::matching::live_agent(r, &agents).is_none())
-        .map(|r| Check {
-            name: format!("member {}", r.name),
-            status: Status::Warning,
-            detail: format!("no live agent matches it (pane {}) on {on}", r.pane_id),
-            fix: Some(format!(
-                "loopherd revive --name {0}, or loopherd retire {0}",
-                r.name
-            )),
+        .map(|r| {
+            let (detail, fix) = match crate::matching::mismatched_session(r, &agents) {
+                Some(agent) => {
+                    let theirs = agent.session_id.as_deref().unwrap_or_default();
+                    (
+                        format!(
+                            "ledger session {} differs from herdr's {theirs} in pane {}",
+                            r.session_id.as_deref().unwrap_or_default(),
+                            r.pane_id
+                        ),
+                        format!(
+                            "set {}'s session_id to {theirs} in the ledger by hand",
+                            r.name
+                        ),
+                    )
+                }
+                None => (
+                    format!("no live agent matches it (pane {}) on {on}", r.pane_id),
+                    format!("loopherd revive --name {0}, or loopherd retire {0}", r.name),
+                ),
+            };
+            Check {
+                name: format!("member {}", r.name),
+                status: Status::Warning,
+                detail,
+                fix: Some(fix),
+            }
         })
         .collect();
     let live = local.len() - checks.len();
@@ -2505,8 +2650,9 @@ fn unreached(server: Result<Server>, install: &Install) -> Check {
 }
 
 fn missing(install: &Install) -> Check {
+    let lookalikes = (install.herdr_lookalikes)();
     let at = |kind: &str| -> Vec<String> {
-        (install.herdr_lookalikes.iter())
+        (lookalikes.iter())
             .filter(|path| lookalike_kind(path) == kind)
             .map(|path| path.display().to_string())
             .collect()
@@ -2553,28 +2699,41 @@ fn lookalike_kind(path: &Path) -> &'static str {
     }
 }
 
-/// herdr's desktop app and herdr-core on `path`, and, on Windows, the app
-/// where its installer puts it under `local_app_data`.
+/// herdr's desktop app and herdr-core on `path` and where their installers
+/// put them, which a shell opened before the install has no PATH entry for:
+/// `local_app_data`'s `Programs` on Windows, `home`'s `.local/bin` elsewhere.
 pub fn herdr_lookalikes(
     path: Option<&std::ffi::OsStr>,
     local_app_data: Option<&Path>,
+    home: Option<&Path>,
     windows: bool,
 ) -> Vec<PathBuf> {
     let suffix = if windows { ".exe" } else { "" };
-    let dirs = path.into_iter().flat_map(std::env::split_paths);
-    let on_path = dirs.filter(|dir| dir.is_absolute()).flat_map(|dir| {
-        ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
-    });
-    let installed = (local_app_data.filter(|_| windows)).map(|local| {
-        local
-            .join("Programs")
-            .join("herdr-app")
-            .join("herdr-app.exe")
-    });
+    let on_path = path.into_iter().flat_map(std::env::split_paths);
+    let installed: Vec<PathBuf> = match windows {
+        true => (local_app_data.into_iter())
+            .flat_map(|local| {
+                ["herdr-app", "herdr-core"].map(|app| local.join("Programs").join(app))
+            })
+            .collect(),
+        false => home
+            .map(|home| home.join(".local").join("bin"))
+            .into_iter()
+            .collect(),
+    };
+    let candidates = (on_path.chain(installed))
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| {
+            ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
+        })
+        .filter(|p| p.is_file());
     let mut found: Vec<PathBuf> = Vec::new();
-    for candidate in on_path.chain(installed).filter(|p| p.is_file()) {
-        if !found.iter().any(|seen| same_file(seen, &candidate)) {
-            found.push(candidate);
+    for candidate in candidates {
+        match found.iter().position(|seen| same_file(seen, &candidate)) {
+            None => found.push(candidate),
+            // An hc linked to a herdr-core later on PATH takes the definite name.
+            Some(i) if lookalike_kind(&found[i]) == MAYBE_CORE => found[i] = candidate,
+            Some(_) => {}
         }
     }
     found
@@ -2887,6 +3046,40 @@ pub fn members_host_check(
     })
 }
 
+/// On a joined machine: a warning for each unretired lead of its own whose
+/// herd no shepherd's watch here reads, per `watched`, since only this
+/// machine's shepherd acts on that lead's handoffs.
+pub fn joined_lead_watch_checks(
+    ledger: &dyn crate::ledger::Ledger,
+    watched: &dyn Fn(&str) -> Result<bool>,
+) -> Vec<Check> {
+    let here = ledger.host();
+    let leads = (ledger.entries().unwrap_or_default().into_values())
+        .filter(|r| !r.retired && r.is_lead() && r.hosted_elsewhere(here).is_none());
+    let mut checks = vec![];
+    for lead in leads {
+        let Some(herd) = lead.herd.as_deref() else {
+            continue;
+        };
+        let name = format!("herd {herd} shepherd");
+        let fix = format!("start a shepherd here and run its loopherd watch over {herd}");
+        match watched(herd) {
+            Ok(true) => {}
+            Ok(false) => checks.push(warning(
+                &name,
+                format!(
+                    "{} leads {herd} here, but no shepherd's watch here reads {herd}, so no one \
+                     acts on its handoffs or a restart that never came",
+                    lead.name
+                ),
+                fix,
+            )),
+            Err(e) => checks.push(warning(&name, format!("{e:#}"), fix)),
+        }
+    }
+    checks
+}
+
 /// Whether a gh account may push to a GitHub repo.
 pub trait PushAccess {
     /// What GitHub says of `token`'s push permission on `slug`, `owner/repo`.
@@ -3009,6 +3202,125 @@ mod tracker_tests {
     }
 }
 
+#[cfg(test)]
+mod lookalike_tests {
+    use super::*;
+
+    fn touch(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn herdr_lookalikes_on_windows_are_found_on_path_and_under_local_app_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let hc = touch(&bin.join("hc.exe"));
+        touch(&bin.join("herdr-core"));
+        let local = dir.path().join("local");
+        let app = touch(
+            &local
+                .join("Programs")
+                .join("herdr-app")
+                .join("herdr-app.exe"),
+        );
+        let core = touch(
+            &local
+                .join("Programs")
+                .join("herdr-core")
+                .join("herdr-core.exe"),
+        );
+        let home = dir.path().join("home");
+        touch(&home.join(".local").join("bin").join("herdr-app.exe"));
+        let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), true),
+            vec![hc.clone(), app.clone(), core.clone()]
+        );
+        let app_on_path = std::env::join_paths([&bin, app.parent().unwrap()]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&app_on_path), Some(&local), Some(&home), true),
+            vec![hc, app, core],
+            "the app found twice is named once"
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_off_windows_are_found_on_path_and_in_local_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let hc = touch(&bin.join("hc"));
+        touch(&bin.join("herdr-core.exe"));
+        let local = dir.path().join("local");
+        touch(
+            &local
+                .join("Programs")
+                .join("herdr-app")
+                .join("herdr-app.exe"),
+        );
+        touch(
+            &local
+                .join("Programs")
+                .join("herdr-core")
+                .join("herdr-core.exe"),
+        );
+        let home = dir.path().join("home");
+        let app = touch(&home.join(".local").join("bin").join("herdr-app"));
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), false),
+            vec![hc, app]
+        );
+    }
+
+    #[test]
+    fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let none =
+            |windows| herdr_lookalikes(Some(&path), Some(dir.path()), Some(dir.path()), windows);
+        assert!(none(true).is_empty());
+        assert!(none(false).is_empty());
+        assert!(herdr_lookalikes(None, None, None, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_search_a_dir_on_path_twice_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let app = touch(&bin.join("herdr-app"));
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&bin, &linked).unwrap();
+        let path = std::env::join_paths([&bin, &linked]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![app]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let core = touch(&bin.join("herdr-core"));
+        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_an_hc_link_earlier_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let core = touch(&b.join("herdr-core"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::os::unix::fs::symlink(&core, a.join("hc")).unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3109,7 +3421,8 @@ mod tests {
                     Ok(config) => config,
                     Err(_) => return,
                 },
-                Err(_) => json!({}),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return,
             };
             let Some(projects) = config
                 .as_object_mut()
@@ -3191,7 +3504,7 @@ mod tests {
                 native_windows: false,
                 long_paths: None,
                 git_bash: None,
-                herdr_lookalikes: vec![],
+                herdr_lookalikes: Box::new(Vec::new),
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
@@ -4191,13 +4504,37 @@ mod tests {
     fn missing_herdr_failure(native_windows: bool, lookalikes: &[&str]) -> String {
         let mut m = machine(&ALL);
         m.install.native_windows = native_windows;
-        m.install.herdr_lookalikes = lookalikes.iter().map(PathBuf::from).collect();
+        let lookalikes: Vec<PathBuf> = lookalikes.iter().map(PathBuf::from).collect();
+        m.install.herdr_lookalikes = Box::new(move || lookalikes.clone());
         let mut herdr = herdr();
         herdr.server = Some(Server::Missing);
         let (out, code) = run(&m, &herdr);
         assert_eq!(code, 1, "{out}");
         let line = out.lines().find(|l| l.starts_with("failure herdr:"));
         line.unwrap_or_else(|| panic!("{out}")).to_string()
+    }
+
+    #[test]
+    fn herdr_lookalikes_are_not_probed_while_herdr_answers() {
+        let mut m = machine(&ALL);
+        m.install.herdr_lookalikes = Box::new(|| panic!("probed for lookalikes"));
+        let (out, code) = run(&m, &herdr());
+        assert_eq!(code, 0, "{out}");
+    }
+
+    #[test]
+    fn a_missing_herdr_probes_for_lookalikes_once() {
+        let mut m = machine(&ALL);
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = probes.clone();
+        m.install.herdr_lookalikes = Box::new(move || {
+            counted.set(counted.get() + 1);
+            vec![PathBuf::from("/opt/bin/herdr-core")]
+        });
+        let mut herdr = herdr();
+        herdr.server = Some(Server::Missing);
+        run(&m, &herdr);
+        assert_eq!(probes.get(), 1);
     }
 
     const WINDOWS_CLI: &str = r#"install the herdr CLI: powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
@@ -4265,71 +4602,6 @@ mod tests {
                  not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
             )
         );
-    }
-
-    fn touch(path: &Path) -> PathBuf {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "").unwrap();
-        path.to_path_buf()
-    }
-
-    #[test]
-    fn herdr_lookalikes_on_windows_are_found_on_path_and_under_local_app_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let core = touch(&bin.join("herdr-core.exe"));
-        touch(&bin.join("herdr-core"));
-        let local = dir.path().join("local");
-        let app = touch(&local.join("Programs/herdr-app/herdr-app.exe"));
-        let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), true),
-            vec![core.clone(), app.clone()]
-        );
-        let app_on_path =
-            std::env::join_paths([&bin, &app.parent().unwrap().to_path_buf()]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&app_on_path), Some(&local), true),
-            vec![core, app],
-            "the app found twice is named once"
-        );
-    }
-
-    #[test]
-    fn herdr_lookalikes_off_windows_are_found_on_path_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let hc = touch(&bin.join("hc"));
-        let app = touch(&bin.join("herdr-app"));
-        touch(&bin.join("herdr-core.exe"));
-        let local = dir.path().join("local");
-        touch(&local.join("Programs/herdr-app/herdr-app.exe"));
-        let linked = dir.path().join("linked");
-        std::os::unix::fs::symlink(&bin, &linked).unwrap();
-        let path = std::env::join_paths([&bin, &linked]).unwrap();
-        assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), false),
-            vec![app, hc],
-            "a dir on PATH twice under another name is searched once"
-        );
-    }
-
-    #[test]
-    fn herdr_lookalikes_name_herdr_core_over_its_hc_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let core = touch(&bin.join("herdr-core"));
-        std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
-        let path = std::env::join_paths([&bin]).unwrap();
-        assert_eq!(herdr_lookalikes(Some(&path), None, false), vec![core]);
-    }
-
-    #[test]
-    fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = std::env::join_paths([dir.path()]).unwrap();
-        assert!(herdr_lookalikes(Some(&path), Some(dir.path()), true).is_empty());
-        assert!(herdr_lookalikes(None, None, false).is_empty());
     }
 
     #[test]
@@ -4454,6 +4726,47 @@ mod tests {
         ledger.record(retired).unwrap();
 
         assert!(members_host_check(&ledger, Ok(false)).is_none());
+    }
+
+    #[test]
+    fn a_joined_machine_warns_of_each_lead_of_its_own_whose_herd_no_shepherd_watches_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let lead = |name: &str, herd: &str, host: &str| AgentRecord {
+            host: Some(host.into()),
+            role: Some(crate::ledger::Role::Lead),
+            ..member(name, herd, "w1:p1", None)
+        };
+        let retired = AgentRecord {
+            retired: true,
+            ..lead("lead-gamma-laptop", "gamma", "laptop")
+        };
+        for record in [
+            lead("lead-alpha-laptop", "alpha", "laptop"),
+            lead("lead-beta-laptop", "beta", "laptop"),
+            lead("lead-delta", "delta", "desktop"),
+            retired,
+            AgentRecord {
+                host: Some("laptop".into()),
+                ..member("pr-7", "epsilon", "w1:p2", None)
+            },
+        ] {
+            ledger.record(record).unwrap();
+        }
+
+        let checks = joined_lead_watch_checks(&ledger, &|herd| Ok(herd == "beta"));
+
+        assert_eq!(checks.len(), 1, "{checks:#?}");
+        assert_eq!(checks[0].name, "herd alpha shepherd");
+        assert_eq!(checks[0].status, Status::Warning);
+        assert!(
+            checks[0]
+                .detail
+                .starts_with("lead-alpha-laptop leads alpha here"),
+            "{}",
+            checks[0].detail
+        );
     }
 
     /// GitHub's answer to whether a token may push, and each `(slug, token)` it was asked.
@@ -5184,6 +5497,151 @@ mod tests {
         );
     }
 
+    /// Lead `lead-h` of herd `h`, recorded as launched with every flag loopherd
+    /// passes a lead, claiming the Claude `FakeProcs::pane` runs as pid 30.
+    fn launched_lead(m: &Machine) -> (AgentRecord, Vec<String>) {
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        lead.claude_args = vec![
+            "--settings".into(),
+            crate::sandbox::settings_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            crate::sandbox::mcp_file(m.paths(), "lead-h")
+                .display()
+                .to_string(),
+        ];
+        lead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+        let args = lead.claude_args.clone();
+        (lead, args)
+    }
+
+    fn launch_problems(m: &Machine, herdr: &FakeHerdr) -> Vec<String> {
+        problems(m, herdr)
+            .into_iter()
+            .filter(|p| p.contains(" lead lead-h launch:"))
+            .collect()
+    }
+
+    #[test]
+    fn a_live_lead_running_without_its_launch_flags_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+        m.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings \
+                 {}, --strict-mcp-config and --mcp-config {}, which its launch passed it, so \
+                 its settings' denies don't hold and it reaches every MCP server you \
+                 configure; fix: quit its Claude, then run loopherd revive --name lead-h",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display(),
+                crate::sandbox::mcp_file(m.paths(), "lead-h").display(),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_live_lead_passed_another_settings_file_fails_and_one_with_its_own_flags_passes() {
+        let mut m = machine(&ALL);
+        let (lead, args) = launched_lead(&m);
+        m.ledger(&[lead]);
+        let live = |args: &[String]| -> Vec<String> {
+            ["claude".to_string()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect()
+        };
+        let set = |m: &mut Machine, args: Vec<String>| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            m.procs.set_cmdline(30, &args);
+        };
+
+        set(&mut m, live(&args));
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+
+        let mut other = args.clone();
+        other[1] = "/elsewhere/lead-h.json".into();
+        set(&mut m, live(&other));
+        let found = launch_problems(&m, &herdr());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings {}, \
+                 which its launch passed it,",
+                crate::sandbox::settings_file(m.paths(), "lead-h").display()
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_live_lead_whose_command_line_cant_be_read_warns_naming_why() {
+        let m = machine(&ALL);
+        let (lead, _) = launched_lead(&m);
+        m.ledger(&[lead]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: doctor can't \
+              read its Claude's, pid 30; fix: run loopherd doctor as the user its Claude runs \
+              as"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_herdr_lists_with_no_claimed_claude_warns_and_one_not_running_says_nothing() {
+        let m = machine(&ALL);
+        let (mut lead, _) = launched_lead(&m);
+        lead.process = None;
+        m.ledger(&[lead]);
+
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+        assert_eq!(
+            launch_problems(&m, &herdr().with_agent("lead-h")),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+              running, but no Claude process is claimed for it; fix: quit its Claude, then run \
+              loopherd revive --name lead-h, so its hook claims the new one"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_a_lead_relaunched_as_a_bare_resume_fails_naming_revive() {
+        let mut m = machine(&ALL);
+        on_windows(&mut m);
+        windows_lead(&m, "sandbox = \"prefer\"");
+        let (mut lead, _) = launched_lead(&m);
+        lead.unsandboxed = Some(crate::sandbox::no_windows_sandbox().why);
+        m.ledger(&[lead]);
+        m.procs
+            .add(30, r"C:\Users\u\.local\bin\claude.exe", 20, 300);
+        m.procs.set_cmdline(
+            30,
+            &[r"C:\Users\u\.local\bin\claude.exe", "--resume", "abc"],
+        );
+
+        let found = launch_problems(&m, &herdr());
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings "
+            ) && found[0].ends_with("fix: quit its Claude, then run loopherd revive --name lead-h"),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn a_running_lead_whose_sandbox_cant_block_unix_sockets_is_named() {
         let m = machine(&ALL);
@@ -5606,6 +6064,37 @@ mod tests {
                  never began, so it may serve an older PATH or loopherd than its lead's; fix: \
                  the shepherd runs loopherd broker-restart lead-h"
             ]
+        );
+    }
+
+    #[test]
+    fn a_request_its_broker_answered_long_ago_but_cant_remove_is_warned_about() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        let requests = crate::broker::requests_dir(m.paths(), "lead-h");
+        let replies = crate::broker::dir(m.paths()).join("lead-h/replies");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        for (id, answered_ago) in [("0-001", 20 * 60), ("0-002", 60)] {
+            std::fs::write(requests.join(format!("{id}.json")), "{}").unwrap();
+            let reply = std::fs::File::create(replies.join(format!("{id}.json"))).unwrap();
+            reply
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(answered_ago))
+                .unwrap();
+        }
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(
+            brokers,
+            [format!(
+                "warning broker lead-h: lead-h's broker answered 1 request over 10m ago but \
+                 can't remove it, so it keeps the reply and tries again each round: {}; fix: \
+                 close what holds it open, such as a virus scanner, or delete it by hand, as \
+                 it is answered already",
+                requests.join("0-001.json").display()
+            )]
         );
     }
 
@@ -7563,6 +8052,110 @@ mod tests {
         )));
     }
 
+    /// A machine with herd `h` and a gone trusted clone, so both trust
+    /// checks read `.claude.json`.
+    fn machine_with_a_gone_trusted_clone() -> Machine {
+        let m = machine(&ALL);
+        m.herd("h");
+        std::fs::create_dir_all(m.state()).unwrap();
+        let gone = m.dir.path().join("gone-clone");
+        std::fs::write(
+            m.state().join("trusted.json"),
+            json!([gone.to_str().unwrap()]).to_string(),
+        )
+        .unwrap();
+        m
+    }
+
+    fn assert_trust_checks_hidden(problems: &[String], file: &Path) {
+        for check in ["herd h trust", "trusted clones"] {
+            assert!(
+                problems.contains(&format!(
+                    "warning {check}: {} is hidden from this sandbox, so this check didn't run; \
+                     fix: run loopherd doctor from your own shell",
+                    file.display()
+                )),
+                "{problems:?}"
+            );
+        }
+    }
+
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_open_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    /// Gives `dir` back its search bit when dropped, so its tempdir can be removed.
+    struct Searchable(PathBuf);
+
+    impl Drop for Searchable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn a_claude_json_this_process_cant_even_stat_warns_that_the_trust_checks_didnt_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        let dir = m.dir.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&file, dir.join(".claude.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".claude.json"), &file).unwrap();
+        let _searchable = Searchable(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if file.try_exists().is_ok() {
+            eprintln!("skipped: this process stats past a dir without its search bit");
+            return;
+        }
+
+        assert_trust_checks_hidden(&problems(&m, &herdr()), &file);
+    }
+
+    #[test]
+    fn a_user_scope_this_process_cant_open_outside_a_sandbox_still_fails_the_mcp_check() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\nmcp_servers = [\"trello\"]\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let file = m.paths().home.join(".claude.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let problems = problems(&m, &herdr());
+
+        assert!(
+            problems
+                .iter()
+                .any(|l| l.starts_with("failure herd h mcp_servers: ")),
+            "{problems:?}"
+        );
+    }
+
     #[test]
     fn a_leads_mcp_server_missing_from_the_user_scope_fails() {
         let m = machine(&ALL);
@@ -7804,8 +8397,8 @@ mod tests {
             problems(&m, &herdr()),
             [
                 "warning herd h gh_account: template issue's prompt writes {gh_account}, but \
-                 herd h records no gh account; fix: name it with `gh auth token --user <login>` \
-                 in a template's merged check"
+                 herd h records no gh account; fix: record it as `gh_account = \"<login>\"` \
+                 in the herd file"
             ]
         );
     }
@@ -8525,6 +9118,24 @@ mod tests {
                 0
             )
         );
+    }
+
+    #[test]
+    fn a_member_live_in_its_pane_on_another_session_warns_of_the_mismatch_not_gone() {
+        let m = machine(&ALL);
+        let herdr = herdr().with_live_agent(Some("lead"), Some("new"), "w1:p1");
+        let mut lead = member("lead", "h", "w1:p1", None);
+        lead.session_id = Some("old".into());
+        m.ledger(&[lead]);
+        let (out, _) = run(&m, &herdr);
+        assert!(
+            out.contains(
+                "warning member lead: ledger session old differs from herdr's new in pane w1:p1; \
+                 fix: set lead's session_id to new in the ledger by hand\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("no live agent matches"), "{out}");
     }
 
     #[test]

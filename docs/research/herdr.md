@@ -439,6 +439,47 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
   `pane_info` or `pane_not_found` (checked on the dev session, LH-479). `plugin pane open` answers its new
   pane as `.result.plugin_pane.pane.pane_id`.
 
+## herdr-app, herdr-core and the CLI's install dirs (LH-1221)
+
+herdr ships three programs, and only `herdr`, the CLI and TUI, is what
+loopherd drives. `loopherd doctor` names the other two when `herdr` is
+missing (`doctor::herdr_lookalikes`). Read from the live install scripts on
+2026-12-20. They aren't versioned; herdr.dev/tui showed v0.9.5.
+
+| Program | Linux | macOS | Windows |
+|---|---|---|---|
+| herdr-app (desktop app) | `${XDG_DATA_HOME:-~/.local/share}/herdr-app/herdr-app`, symlinked from `~/.local/bin/herdr-app` | `~/Applications/Herdr.app`, symlinked from `~/.local/bin/herdr-app` (or the `.dmg`, dragged anywhere) | `%LOCALAPPDATA%\Programs\herdr-app\herdr-app.exe` |
+| herdr-core | `~/.local/bin/herdr-core` | `~/.local/bin/herdr-core`, installed as a "Herdr Core.app" bundle when under `$HOME` (the bundle's path is unconfirmed) | `%LOCALAPPDATA%\Programs\herdr-core\herdr-core.exe` |
+| `hc` | symlink `~/.local/bin/hc -> herdr-core` | as Linux | **hard link** `hc.exe` beside `herdr-core.exe` |
+| herdr CLI | `~/.local/bin/herdr` | as Linux | `%USERPROFILE%\.herdr\packages\standalone\releases\<ver>-<triple>\herdr.exe`, with junctions `current` and `%LOCALAPPDATA%\Programs\Herdr\bin` to it |
+
+- **Installers.** The desktop app installs with
+  `curl -fsSL https://releases.herdr.dev/app/install.sh | sh` or
+  `irm https://releases.herdr.dev/app/install.ps1 | iex` (herdr.dev/download).
+  Those run herdr-core's installer (`releases.herdr.dev/core/install.{sh,ps1}`)
+  only when no herdr-core exists. The CLI's commands, from herdr.dev/tui, are
+  `curl -fsSL https://herdr.dev/install.sh | sh` and
+  `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`
+  (the long form is from herdr.dev/docs/install). They install `herdr`
+  alone, never herdr-core or the app.
+- **`hc` only when there is none.** Both core installers create `hc` only when
+  no `hc` is on PATH and none sits in the target dir (core install.sh lines
+  119-120, install.ps1 lines 83-84). Other tools ship an `hc`, so doctor
+  hedges an `hc` it can't tie to a herdr-core.
+- **PATH.** On Linux and macOS every installer only warns when
+  `~/.local/bin` isn't on PATH (app install.sh lines 146-149, core
+  install.sh 123-126, CLI install.sh 119-129). So doctor probes
+  `~/.local/bin` itself. On Windows every installer adds its dir to the user
+  PATH in the registry (app install.ps1 73-85, core install.ps1 87-100, CLI
+  install.ps1 890). A shell opened before the install keeps its old PATH, so
+  doctor also probes both `Programs` dirs.
+- **The Windows hard link** canonicalizes to its own path, so doctor's
+  `same_file` doesn't tie `hc.exe` to `herdr-core.exe`. It names both, the
+  `hc` hedged.
+- **Install dir overrides.** `HC_INSTALL_DIR` (core) and `HERDR_INSTALL_DIR`
+  (CLI) move the install dir, and `HERDR_HOME` moves the Windows CLI's
+  releases (install.ps1 lines 5, 715-731). Doctor reads none of them.
+
 ## Oldest supported herdr (LH-247)
 
 Still unknown. `loopherd doctor` fails below `MIN_HERDR` in
@@ -474,3 +515,10 @@ vendor its source.
 - herdr v0.9.5 source: https://github.com/herdrdev/herdr/tree/v0.9.5
 - herdr 0.9.5 docs: CLI reference (panes), socket API (`pane.report_metadata`),
   configuration (agent sidebar rows), https://herdr.dev/llms.txt
+- Install pages and scripts, read 2026-12-20: https://herdr.dev/tui/,
+  https://herdr.dev/download/, https://herdr.dev/core/,
+  https://herdr.dev/docs/install/, https://herdr.dev/install.sh,
+  https://herdr.dev/install.ps1, https://releases.herdr.dev/app/install.sh,
+  https://releases.herdr.dev/app/install.ps1,
+  https://releases.herdr.dev/core/install.sh,
+  https://releases.herdr.dev/core/install.ps1

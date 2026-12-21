@@ -34,6 +34,10 @@ lock_wait_timeout = 24
 # set <herd> shepherd <name>`; only its watch reads the herd. Optional;
 # unset, the default shepherd, `shepherd` (D336, D354).
 # shepherd = "caelum"
+# The herd's gh account, which a prompt's or check's {gh_account} fills
+# with where a machine's [gh_accounts] names none. Optional; unset, the
+# first `gh auth token --user <login>` in a template's check (D308, D388).
+# gh_account = "alice"
 
 # What `loopherd feed` starts.
 [queue]
@@ -79,6 +83,9 @@ branch = "{type}/{number}-{slug}"
 # Exits 0 once the member's task is finished, so feed retires it and frees
 # its slot. Placeholder values arrive shell-quoted.
 done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | grep -qx CLOSED"
+# A task whose PR never merges, such as a throwaway prototype, is done once
+# that PR is open as a draft instead (or, on a board, once its card is in Review):
+# done = "gh pr list --repo my-org/my-app --head {branch} --draft --json number --jq 'length > 0' | grep -qx true"
 # Exits 0 once its work is merged; the lead's watch wakes on it. A
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"

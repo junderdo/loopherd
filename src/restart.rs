@@ -13,6 +13,7 @@ use crate::herdr::{AgentStatus, Herdr};
 use crate::lead::{LeadPrompt, rendered};
 use crate::ledger::{Ledger, Process};
 use crate::lock::Lock;
+use crate::process::Procs;
 use crate::report::{Body, Entry, Mailboxes, SinceHandoff, member_of_own_pane};
 use crate::sandbox::{self, Running};
 use crate::shell::quote;
@@ -24,6 +25,8 @@ pub struct RestartRequest<'a> {
     pub name: &'a str,
     /// Restart even if the member isn't finished since its handoff.
     pub force: bool,
+    /// Skip the `/clear` and its wait, for a pane already showing a cleared session.
+    pub resume_only: bool,
     /// `$HERDR_PANE_ID` of the caller; a member can't restart itself mid-turn.
     pub own_pane: Option<&'a str>,
     /// The caller and its ancestors, which carry a moved member's old pane id.
@@ -36,6 +39,8 @@ pub struct RestartRequest<'a> {
     pub handoffs: &'a dyn Handoffs,
     /// Where a lead's switches and review-round limit are read from.
     pub paths: &'a Paths,
+    /// Reads a lead's live Claude, to judge the flags it runs with.
+    pub procs: &'a dyn Procs,
     /// The lead whose sandboxed Claude runs this loopherd, if one does: it
     /// may restart only its own herd's members.
     pub caller: Option<&'a str>,
@@ -51,7 +56,8 @@ pub struct RestartRequest<'a> {
 /// showing a subagent's view, where `/clear` opens a dialog instead. Refuses,
 /// without `force`, unless it reported a handoff since its last start, its
 /// last stop since is `finished` with nothing in flight, and herdr shows it
-/// idle or done.
+/// idle or done. With `resume_only` it sends no `/clear` and keeps the
+/// session the ledger has, for a pane a timed-out restart already cleared.
 pub fn restart(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
@@ -144,14 +150,8 @@ pub fn restart(
             let worktree = record.worktree.as_ref().unwrap_or(&record.repo);
             let prompt = rendered(req.paths, herd, name, worktree)
                 .with_context(|| format!("{name}'s prompt, from herd {herd}"))?;
-            let running = sandbox::check_running(
-                req.paths,
-                name,
-                herd,
-                &record.claude_args,
-                record.sockets_unblocked.as_deref(),
-            )
-            .context("sandbox")?;
+            let running =
+                sandbox::check_running(req.paths, req.procs, &record, herd).context("sandbox")?;
             (Some(prompt), Some(running))
         }
     };
@@ -177,38 +177,17 @@ pub fn restart(
         &format!("run loopherd restart {name} again"),
     )?;
     let lead = lead.as_ref();
-    let old = record.session_id;
-    let old_live = old.as_deref().map(req.live);
-    herdr.prompt(name, "/clear")?;
-    let new = wait_for_new_session(ledger, name, old.as_deref(), old_live, req);
-    if let Err(e) = &new {
-        // A narrow pane wraps the dialog's text inside its box.
-        let shows_dialog = herdr.visible_text(pane).is_ok_and(|t| {
-            t.replace('│', " ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .contains(CLEAR_DIALOG)
-        });
-        if shows_dialog {
-            bail!(
-                "{e:#}: {name}'s pane {pane} shows Claude's \"{CLEAR_DIALOG}\" dialog, so it was in a subagent's view. \
-                 No handoff prompt was sent and the handoff is still at {}. Pick Cancel, switch the pane back to the \
-                 main conversation, then run loopherd restart {name} again.",
-                handoff.display()
-            );
-        }
-        let resume = resume_prompt(lead, &handoff);
-        bail!(
-            "{e:#}: the /clear may be queued behind a running turn, or loopherd's SessionStart hook isn't installed. \
-             No handoff prompt was sent and the handoff is still at {}. Once {name}'s pane shows a cleared session, \
-             run: loopherd tell {} {}",
-            handoff.display(),
-            quote(name),
-            quote(&resume)
-        );
-    }
-    let new = new?;
+    let new = match req.resume_only {
+        true => None,
+        false => Some(clear(
+            herdr,
+            ledger,
+            req,
+            record.session_id,
+            pane,
+            &handoff,
+        )?),
+    };
     let entries = ledger.entries()?;
     let current = entries
         .get(name)
@@ -216,7 +195,8 @@ pub fn restart(
     let live = follow_recorded(ledger, &entries, current, req.live)?
         .unwrap_or_else(|| current.clone())
         .session_id
-        .unwrap_or(new);
+        .or(new)
+        .unwrap_or_else(|| "unset".into());
     // Moved aside once the new session is confirmed, so no later restart resumes from it.
     let aside = req.handoffs.set_aside(name, &handoff)?;
     let read = aside.prev;
@@ -260,10 +240,55 @@ pub fn restart(
         .chain(&uncleared)
         .map(|w| format!("\nwarning: {w}"))
         .collect();
+    let done = match req.resume_only {
+        true => "resumed",
+        false => "restarted",
+    };
     Ok(format!(
-        "restarted {name} in session {live}; prompted it to read {}{unread}{warning}",
+        "{done} {name} in session {live}; prompted it to read {}{unread}{warning}",
         read.display()
     ))
+}
+
+/// Sends `/clear` and waits for the ledger to record the new session.
+fn clear(
+    herdr: &dyn Herdr,
+    ledger: &dyn Ledger,
+    req: &RestartRequest,
+    old: Option<String>,
+    pane: &str,
+    handoff: &Path,
+) -> Result<String> {
+    let name = req.name;
+    let old_live = old.as_deref().map(req.live);
+    herdr.prompt(name, "/clear")?;
+    let new = wait_for_new_session(ledger, name, old.as_deref(), old_live, req);
+    if let Err(e) = &new {
+        // A narrow pane wraps the dialog's text inside its box.
+        let shows_dialog = herdr.visible_text(pane).is_ok_and(|t| {
+            t.replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(CLEAR_DIALOG)
+        });
+        if shows_dialog {
+            bail!(
+                "{e:#}: {name}'s pane {pane} shows Claude's \"{CLEAR_DIALOG}\" dialog, so it was in a subagent's view. \
+                 No handoff prompt was sent and the handoff is still at {}. Pick Cancel, switch the pane back to the \
+                 main conversation, then run loopherd restart {name} again.",
+                handoff.display()
+            );
+        }
+        bail!(
+            "{e:#}: the /clear may be queued behind a running turn, or loopherd's SessionStart hook isn't installed. \
+             No handoff prompt was sent and the handoff is still at {}. Once {name}'s pane shows a cleared session, \
+             run: loopherd restart --resume-prompt-only {}",
+            handoff.display(),
+            quote(name)
+        );
+    }
+    new
 }
 
 /// Whether `name`'s handoff waits for a plain restart: its file is there and
@@ -363,6 +388,7 @@ fn wait_paced(
 ) -> Result<Waited> {
     let req = RestartRequest {
         force: false,
+        resume_only: false,
         own_pane: None,
         own_lineage: &[],
         ..*req
@@ -875,6 +901,8 @@ mod tests {
         /// Whether the ledger refuses every update, as a read-only ledger.json does.
         fails_update: bool,
         native_windows: bool,
+        procs: crate::process::FakeProcs,
+        resume_only: std::sync::atomic::AtomicBool,
     }
 
     impl World {
@@ -894,6 +922,8 @@ mod tests {
                 caller: None,
                 fails_update: false,
                 native_windows: false,
+                procs: crate::process::FakeProcs::pane(),
+                resume_only: Default::default(),
             }
         }
 
@@ -996,17 +1026,24 @@ mod tests {
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
                 name: "lh-1",
                 force,
+                resume_only: self.resume_only.load(std::sync::atomic::Ordering::Relaxed),
                 own_pane,
                 state: self.state.path(),
                 mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
+                procs: &self.procs,
                 caller: self.caller,
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live,
             };
-            let result = restart(&self.herdr, &mut ledger, &req, SystemTime::UNIX_EPOCH);
+            let result = restart(
+                &self.herdr,
+                &mut ledger,
+                &req,
+                humantime::parse_rfc3339("2026-11-02T10:00:00Z").unwrap(),
+            );
             let mut after = ledger.ledger.clone();
             after.0 = ledger.entries().unwrap();
             (result, after)
@@ -1093,6 +1130,7 @@ mod tests {
             let req = RestartRequest {
                 name: "lh-1",
                 force: false,
+                resume_only: false,
                 own_pane: None,
                 own_lineage: &[],
                 pane_shell: &|_| Ok(Some(crate::process::PANE_SHELL)),
@@ -1100,6 +1138,7 @@ mod tests {
                 mailboxes: &FileMailboxes::in_state(self.state.path()),
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
+                procs: &self.procs,
                 caller: None,
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
@@ -1756,8 +1795,7 @@ mod tests {
                 "sent /clear, but lh-1's ledger session is still old after 50ms: the /clear may be \
                  queued behind a running turn, or loopherd's SessionStart hook isn't installed. No \
                  handoff prompt was sent and the handoff is still at {md}. Once lh-1's pane shows a \
-                 cleared session, run: loopherd tell 'lh-1' 'Read your handoff at {md}, then \
-                 continue from it.'"
+                 cleared session, run: loopherd restart --resume-prompt-only 'lh-1'"
             )
         );
         assert_eq!(w.herdr.prompts().len(), 1);
@@ -1765,6 +1803,55 @@ mod tests {
 
         let (retry, _) = w.restart(false, true);
         assert!(retry.is_ok(), "{retry:?}");
+    }
+
+    #[test]
+    fn after_a_timed_out_restart_the_resume_prompt_only_route_sets_the_handoff_aside() {
+        let w = World::new();
+        w.handed_off();
+        let (timed_out, _) = w.restart(false, false);
+        assert!(timed_out.is_err());
+        let handoffs = w.state.path().join("handoffs/lh-1");
+
+        w.resume_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (resumed, _) = w.restart(false, false);
+
+        assert_eq!(
+            resumed.unwrap(),
+            format!(
+                "resumed lh-1 in session old; prompted it to read {}",
+                handoffs.join("prev.md").display()
+            )
+        );
+        let prompts: Vec<_> = w.herdr.prompts().into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            prompts,
+            [
+                "/clear".to_string(),
+                format!(
+                    "Read your handoff at {}, then continue from it.",
+                    handoffs.join("prev.md").display()
+                )
+            ]
+        );
+        assert!(!handoffs.join("handoff.md").exists());
+        let mailboxes = FileMailboxes::in_state(w.state.path());
+        let files = crate::handoff::FileHandoffs::new(w.state.path());
+        assert!(!handoff_waiting(&mailboxes, &files, "lh-1").unwrap());
+
+        w.resume_only
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (again, _) = w.restart(false, true);
+        assert!(format!("{:#}", again.unwrap_err()).starts_with("lh-1 has no handoff at "));
+        fs::write(handoffs.join("handoff.md"), "## State\n").unwrap();
+        let (stale, _) = w.restart(false, true);
+        let stale = format!("{:#}", stale.unwrap_err());
+        assert!(
+            stale.starts_with("lh-1 hasn't handed off since it started"),
+            "{stale}"
+        );
+        assert_eq!(w.herdr.prompts().len(), 2);
     }
 
     #[test]
@@ -2546,6 +2633,71 @@ mod tests {
              sandbox = \"prefer\" in herd h to run it guarded by its tool hook alone"
         );
         assert!(w.herdr.prompts().is_empty());
+    }
+
+    /// lh-1 as a lead whose ledger records its sandboxed launch, claiming the
+    /// Claude `FakeProcs::pane` runs as pid 30.
+    fn claimed_lead(r: &mut AgentRecord) {
+        as_lead(r);
+        r.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+    }
+
+    #[test]
+    fn a_lead_relaunched_without_its_settings_is_not_cleared_under_require_whatever_its_ledger_says()
+     {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        w.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "sandbox: lh-1 can't run sandboxed: it was started without its sandbox; quit its \
+             Claude and run loopherd revive --name lh-1 to resume it sandboxed, or set [lead] \
+             sandbox = \"prefer\" in herd h to run it guarded by its tool hook alone"
+        );
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_lead_whose_live_claude_runs_with_its_launch_flags_is_restarted() {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        let args = w.sandboxed_args();
+        let live: Vec<&str> = ["claude"]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        w.procs.set_cmdline(30, &live);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        assert!(!result.unwrap().contains("warning"));
+    }
+
+    #[test]
+    fn a_lead_with_no_kept_record_whose_live_claude_has_its_launch_flags_is_restarted() {
+        let mut w = World::new();
+        w.handed_off();
+        w.prepared();
+        fs::remove_file(w.paths().config_dir().join("sandbox/lh-1.lead.json")).unwrap();
+        let args = w.sandboxed_args();
+        let live: Vec<&str> = [crate::process::NODE, crate::process::NPM_CLI]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        w.procs.set_cmdline(30, &live);
+
+        let (result, _) = w.restart_as(false, true, None, &claimed_lead);
+
+        let out = result.unwrap();
+        assert!(!out.contains("warning"), "{out}");
     }
 
     #[test]

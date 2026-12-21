@@ -265,22 +265,55 @@ pub fn report(
 const DIR: &str = "reports";
 
 /// The time of `name`'s latest report since its latest start, if it is a done
-/// report; an unreadable mailbox says none.
-pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str) -> Option<String> {
+/// report; an unreadable mailbox says none. A restart after a handoff in the
+/// run spawned at `spawned` doesn't end the search, and the handoff it
+/// answered, with any note between them, doesn't count.
+pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) -> Option<String> {
     let Ok((mut entries, _)) = mailboxes.history(name) else {
         return None;
     };
     // An older release may still append to the flat file, which reads first.
     entries.sort_by(|a, b| a.at.cmp(&b.at));
-    entries
+    let mut answered = false;
+    for (i, e) in entries.iter().enumerate().rev() {
+        match (&e.body, e.report()) {
+            (Body::Start { resumed: false }, _) if handoff_restart(&entries[..i], spawned) => {
+                answered = true;
+            }
+            (Body::Start { .. }, _) => return None,
+            (_, Some((Kind::Note, _))) if answered => {}
+            (_, Some((Kind::Handoff, _))) if answered => answered = false,
+            (_, Some((kind, _))) => return (kind == Kind::Done).then(|| e.at.clone()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a non-resumed start after `before`, entries in mailbox order,
+/// restarted the run spawned at `spawned` (its ledger `created`) from a
+/// handoff: its latest report other than a note, looking past revives, is a
+/// handoff from that run. A respawn after release can follow an earlier run's
+/// handoff too.
+pub fn handoff_restart(before: &[Entry], spawned: &str) -> bool {
+    let Ok(spawned) = humantime::parse_rfc3339_weak(spawned) else {
+        return false;
+    };
+    before
         .iter()
         .rev()
         .find_map(|e| match (&e.body, e.report()) {
+            (Body::Start { resumed: true }, _) => None,
             (Body::Start { .. }, _) => Some(None),
-            (_, Some((kind, _))) => Some((kind == Kind::Done).then(|| e.at.clone())),
+            (_, Some((Kind::Note, _))) => None,
+            (_, Some((kind, _))) => Some(Some((kind, e))),
             _ => None,
         })
         .flatten()
+        .is_some_and(|(kind, e)| {
+            kind == Kind::Handoff
+                && humantime::parse_rfc3339_weak(&e.at).is_ok_and(|at| at >= spawned)
+        })
 }
 
 /// The members' mailboxes and the cursors that read them.
@@ -569,6 +602,7 @@ impl Marks for FileMarks<'_> {
 
     fn hold(&self, member: &str, kind: &str, wait: Duration) -> Result<Held> {
         let given_up = Instant::now() + wait;
+        let mut pause = Duration::from_millis(1);
         loop {
             if let Some(held) = self.try_hold(member, kind)? {
                 return Ok(held);
@@ -583,7 +617,8 @@ impl Marks for FileMarks<'_> {
                     humantime::format_duration(wait)
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
     }
 

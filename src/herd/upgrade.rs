@@ -182,8 +182,9 @@ static MIGRATIONS: [Migration; 12] = [
     },
     Migration {
         id: "gh-account",
-        explanation: "Writes {gh_account} where the prompts name the herd's gh account, so a member pushes\n\
-                      as the account of the host that runs it. Checks and the queue keep the login.",
+        explanation: "Writes {gh_account} where the prompts and checks name the herd's gh account, so a\n\
+                      member pushes, and a check reads, as the account of the host that runs it. The herd\n\
+                      records the login as gh_account; the queue keeps it.",
         lead_reads_at_start: true,
         state: gh_account_prompts,
     },
@@ -215,6 +216,12 @@ fn gh_account_prompts(herd: &Herd) -> State {
         let edit = edit.clone();
         changes.push(Change::Herd(Box::new(move |doc| {
             placeholders_inline(doc, &edit);
+        })));
+    }
+    if placeholders_in_checks(&mut herd.doc.clone(), &edit) {
+        let edit = edit.clone();
+        changes.push(Change::Herd(Box::new(move |doc| {
+            placeholders_in_checks(doc, &edit);
         })));
     }
     // Prompts naming two logins or another login, or whose quoting can't hold the change.
@@ -279,27 +286,88 @@ fn prompt_tables(doc: &DocumentMut) -> impl Iterator<Item = (String, &dyn toml_e
 
 /// Writes `{gh_account}` into each inline prompt that takes it; whether any did.
 fn placeholders_inline(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -> bool {
-    let place = |table: &mut dyn toml_edit::TableLike| {
-        let edited = (table.get("prompt").and_then(Item::as_value))
-            .and_then(|prompt| edit.place_in_toml(prompt));
-        let Some(Placed::Edited(new)) = edited else {
-            return false;
-        };
-        table.insert("prompt", Item::Value(new));
-        true
-    };
     let mut placed = false;
     if let Some(templates) = doc.get_mut("template").and_then(Item::as_table_like_mut) {
         for (_, template) in templates.iter_mut() {
             if let Some(template) = template.as_table_like_mut() {
-                placed |= place(template);
+                placed |= place_account(template, "prompt", edit);
             }
         }
     }
     if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
-        placed |= place(lead);
+        placed |= place_account(lead, "prompt", edit);
     }
     placed
+}
+
+/// Writes `{gh_account}` in each template's `done` and `merged` that runs gh
+/// as the recorded account alone, recording it as the herd's `gh_account`,
+/// which the checks then no longer name (D388).
+fn placeholders_in_checks(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -> bool {
+    let mut placed = false;
+    if let Some(templates) = doc.get_mut("template").and_then(Item::as_table_like_mut) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                placed |= place_account(template, "done", edit);
+                placed |= place_account(template, "merged", edit);
+            }
+        }
+    }
+    let recorded = doc
+        .get("gh_account")
+        .and_then(Item::as_str)
+        .is_some_and(crate::init::is_github_name);
+    if placed && !recorded {
+        doc.insert("gh_account", value(&edit.account));
+    }
+    placed
+}
+
+/// Whether `table`'s string `key` named the account and now says
+/// `{gh_account}`, in its own quoting and with its comments kept.
+fn place_account(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    edit: &gh_account::GhAccount,
+) -> bool {
+    let Some(item) = table.get_mut(key) else {
+        return false;
+    };
+    let Some(old) = item.as_value() else {
+        return false;
+    };
+    let new = match edit.place_in_toml(old) {
+        Some(Placed::Edited(new)) => new,
+        // A check also names the login as the repo's owner, so it is
+        // replaced only where it follows `--user`.
+        Some(Placed::Unquotable) => match after_user(old, edit) {
+            Some(new) => new,
+            None => return false,
+        },
+        _ => return false,
+    };
+    *item = Item::Value(new);
+    true
+}
+
+/// `old` with `--user <account>` written `--user {gh_account}` in its raw
+/// text, when that is what the edit makes of it.
+fn after_user(old: &toml_edit::Value, edit: &gh_account::GhAccount) -> Option<toml_edit::Value> {
+    let Placed::Edited(edited) = edit.place(old.as_str()?) else {
+        return None;
+    };
+    let toml_edit::Value::String(formatted) = old else {
+        return None;
+    };
+    let raw = formatted.as_repr()?.as_raw().as_str()?;
+    let user = format!("--user {}", edit.account);
+    let raw = raw.replace(
+        &user,
+        &format!("--user {}", crate::herd::gh_account::PLACEHOLDER),
+    );
+    let mut new: toml_edit::Value = raw.parse().ok()?;
+    *new.decor_mut() = old.decor().clone();
+    (new.as_str() == Some(edited.as_str())).then_some(new)
 }
 
 /// A local source cuts each id to fit; elsewhere `<herd>-grill-batch-<number>`
@@ -2885,6 +2953,12 @@ merge = false # the human merges
     const MERGED_AS_ACME: &str =
         "GH_TOKEN=$(gh auth token --user acme) gh pr list --repo acme/widgets";
 
+    /// The herd file's own record of acme, as init writes it now.
+    const ACME_RECORDED: &str = "gh_account = \"acme\"\n";
+
+    const MERGED_AS_PLACEHOLDER: &str =
+        "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets";
+
     fn issue_herd(prompt: &str, merged: &str) -> String {
         format!(
             "repo = \"/src/repo\"\n\n[queue]\ntemplate = \"issue\"\nsource = \"list\"\nmax = 2\n\n\
@@ -2906,17 +2980,30 @@ merge = false # the human merges
         assert!(!offers_gh_account(&herd), "hand-written");
         let unrecorded = issue_herd(PUSH_AS_ACME, "gh pr list --repo acme/widgets");
         assert!(!offers_gh_account(&format!("{BY_INIT}{unrecorded}")));
-        let placed = issue_herd(
+        let prompt_placed = issue_herd(
             "Push with `gh auth token --user {gh_account}`.\n",
             MERGED_AS_ACME,
         );
-        assert!(!offers_gh_account(&format!("{BY_INIT}{placed}")));
+        assert!(
+            offers_gh_account(&format!("{BY_INIT}{prompt_placed}")),
+            "its check still names acme"
+        );
+        let placed = issue_herd(
+            "Push with `gh auth token --user {gh_account}`.\n",
+            MERGED_AS_PLACEHOLDER,
+        );
+        assert!(!offers_gh_account(&format!(
+            "{BY_INIT}{ACME_RECORDED}{placed}"
+        )));
     }
 
     #[test]
     fn a_prompt_naming_two_logins_is_shown_for_a_hand_edit_not_skipped() {
         let prompt = "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
-        let herd = format!("{BY_INIT}{}", issue_herd(prompt, MERGED_AS_ACME));
+        let herd = format!(
+            "{BY_INIT}{ACME_RECORDED}{}",
+            issue_herd(prompt, MERGED_AS_PLACEHOLDER)
+        );
         let (_dir, paths) = herds(&herd);
 
         let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
@@ -2936,7 +3023,10 @@ merge = false # the human merges
     #[test]
     fn a_prompt_running_gh_as_a_login_the_herd_does_not_record_is_shown_for_a_hand_edit() {
         let prompt = "Push as bot with `GH_TOKEN=$(gh auth token --user bot) git push`.\n";
-        let herd = format!("{BY_INIT}{}", issue_herd(prompt, MERGED_AS_ACME));
+        let herd = format!(
+            "{BY_INIT}{ACME_RECORDED}{}",
+            issue_herd(prompt, MERGED_AS_PLACEHOLDER)
+        );
         let (_dir, paths) = herds(&herd);
 
         let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
@@ -2953,7 +3043,7 @@ merge = false # the human merges
     }
 
     #[test]
-    fn a_yes_to_gh_account_rewrites_the_prompt_and_keeps_the_check() {
+    fn a_yes_to_gh_account_rewrites_the_prompt_and_the_check_and_records_the_account() {
         let (_dir, paths) = herds(&format!(
             "{BY_INIT}{}",
             issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
@@ -2973,6 +3063,51 @@ merge = false # the human merges
                 "Push as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git push`.\n"
             )
         );
-        assert_eq!(issue["merged"].as_str(), Some(MERGED_AS_ACME));
+        assert_eq!(issue["merged"].as_str(), Some(MERGED_AS_PLACEHOLDER));
+        assert_eq!(herd["gh_account"].as_str(), Some("acme"));
+        assert_eq!(
+            crate::init::recorded_account(&paths, "h").as_deref(),
+            Some("acme")
+        );
+    }
+
+    #[test]
+    fn a_yes_to_gh_account_replaces_a_recorded_key_that_is_not_a_login() {
+        for bad in ["gh_account = \"\"\n", "gh_account = \"acme corp\"\n"] {
+            let (_dir, paths) = herds(&format!(
+                "{BY_INIT}{bad}{}",
+                issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+            ));
+
+            answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+            let herd: toml::Table = text(&paths).parse().unwrap();
+            assert_eq!(herd["gh_account"].as_str(), Some("acme"), "{bad}");
+            assert_eq!(
+                crate::init::recorded_account(&paths, "h").as_deref(),
+                Some("acme"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_account_rewrites_only_the_checks_that_run_gh_as_the_recorded_account() {
+        let as_bob = "GH_TOKEN=$(gh auth token --user bob) gh pr list";
+        let herd = format!(
+            "{BY_INIT}{}\n[template.other]\nparams = []\nprompt = \"go\"\ndone = {as_bob:?}\n",
+            issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+        );
+        let (_dir, paths) = herds(&herd);
+
+        answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        let herd: toml::Table = text(&paths).parse().unwrap();
+        let templates = &herd["template"];
+        assert_eq!(
+            templates["issue"]["merged"].as_str(),
+            Some(MERGED_AS_PLACEHOLDER)
+        );
+        assert_eq!(templates["other"]["done"].as_str(), Some(as_bob));
     }
 }

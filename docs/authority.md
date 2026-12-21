@@ -10,16 +10,22 @@ runs the herd, such as a desktop
 This page covers what ships today: starting the server on the host, pairing
 another machine with it, listing and removing paired machines, the people
 they belong to, reading and steering the host's herds from the joined
-machine, and a phone page for the same from a phone on the LAN.
+machine, running members and a lead of its own there with `loopherd host`,
+publishing to a remote authority, and a phone page for steering from a
+phone on the LAN.
 
 Commands run on the host unless a step says otherwise. Every command here
 also answers `--help`.
 
 ## 1. Pick the host
 
-The host is the machine whose herdr runs the herd's members: the one with
-the repo, the credentials and the herd files. It must stay on and awake
-while other machines use it (see [Keep the host up](#keep-the-host-up)).
+The host is the machine with the herd files, the repo, the credentials and
+the herd's main lead. Joined machines can run members and a lead of their
+own ([Read the host's herds](#8-read-the-hosts-herds-from-the-joined-machine)).
+Every herd file change stays on the host; each joined machine keeps its own
+members' records and sends them through `loopherd host`. The host must stay
+on and awake while other machines use it (see
+[Keep the host up](#keep-the-host-up)).
 
 A machine either hosts an authority or joins one, never both.
 
@@ -261,9 +267,12 @@ existed move to the owner person, so a host with one human sees no change.
 Each herd has one keeper: the person its herd file's `keeper` names, by
 name or ID, or the owner person when it names no one. Any shepherd may
 watch any herd, but only the keeper's acts on it. On the host, whose own
-commands are the owner person's, a shepherd's watch tags `out of work`,
-`merged` and a lead's handoff lines with `(keeper: <name>)` for a herd
-someone else keeps, and its watches send no `[notify]` for that herd.
+commands are the owner person's, a shepherd's watch tags `out of work`
+and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
+its watches send no `[notify]` for that herd. A lead's `handoff` and `no
+start after handoff` lines are the lead's own machine's shepherd's, whoever
+keeps the herd ([D389](decisions/D389.md)); every other machine's watch
+ends them `(on <host>)`.
 Give a herd a keeper on the host:
 
 ```bash
@@ -409,6 +418,31 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   host runs.
 - **`--host`.** `lead --host <other>` refuses: a lead starts where `lead`
   runs.
+- **Merging.** Its `gate` and `land` run here, and `land` merges as this
+  machine's account for the herd: `[gh_accounts] <herd>`, else the herd's
+  recorded one, with that account's `gh auth token`. Without it, `land`
+  reports `<login> isn't logged in to gh on <host>` and merges nothing. Its
+  prompt's `{gh_account}` fills the same way ([D388](decisions/D388.md)).
+- **Checks.** A template's `done` and `merged` may write `{gh_account}`,
+  filled on the machine that runs the check: this machine's account here,
+  the recorded one on the herd's host. The herd records its login as the
+  herd file's top-level `gh_account = "<login>"`, which `init` writes and
+  `herd upgrade`'s `gh-account` change adds when it rewrites the checks.
+- **`after_merge` and `install`** run here, for this machine's own members.
+  The herd's host's feed leaves a member to its host's lead: `left <name>:
+  <lead> reaps it on <host>`.
+- **Credentials guard.** `lead` refuses a herd whose `[lead]` has
+  `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
+  merge for a credentials-guarded herd (D114); its token stays on <herd
+  host>`.
+- **Its shepherd.** Only this machine can revive the lead's pane, so this
+  machine's shepherd acts on its `handoff` and `no start after handoff`
+  lines ([D389](decisions/D389.md)). Keep a shepherd's `loopherd watch`
+  running here over the herd: it asks `<lead> no start after handoff` of
+  this machine's leads, and ends other machines' leads' handoffs `(on
+  <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
+  a herd with a lead here. `loopherd restart <lead>` runs here for a lead
+  this machine hosts; every other `restart` stays the herd's host's.
 
 A machine's `config.toml` says where a herd's members find their repo and
 which gh account they act as on it ([D328](decisions/D328.md),
@@ -513,6 +547,12 @@ template and slots, and whether the herd is paused, updating as they
 change. From it you can tell a member, answer a member's question, feed a
 herd, and pause or resume one. Each runs on the host as the joined
 machine's commands do. It never shows a member's screen.
+
+Each herd collapses from its heading, which still shows the herd's name,
+member count, paused state, and whether a question is waiting. Each herd's
+Mailbox, its report timeline, collapses on its own. Herds start open and
+timelines collapsed; the page remembers which are open per herd in the
+browser's storage, across updates and reloads.
 
 1. On the host, run `loopherd authority pair` (with `--person <name>` for
    someone else's phone) and scan the QR with the phone's camera.
