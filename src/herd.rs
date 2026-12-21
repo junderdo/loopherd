@@ -6710,6 +6710,11 @@ args = ["--model", "opus"]
             2,
             "{prompt}"
         );
+        assert_eq!(
+            prompt.matches("or if the command fails, tell").count(),
+            2,
+            "{prompt}"
+        );
         assert!(!prompt.contains("herdr agent focus"), "{prompt}");
         assert!(prompt.contains("runs no focus"), "{prompt}");
         assert!(!prompt.contains("git worktree remove"), "{prompt}");
