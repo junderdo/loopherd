@@ -1277,9 +1277,11 @@ pub fn alone_on_a_hidden_console_its_children_share() -> bool {
 /// Starts a console program with no creation flags, as a broker starts git.
 #[cfg(all(test, windows))]
 fn a_console_child_joins_this_console() -> bool {
+    use std::os::windows::process::CommandExt;
     use std::time::{Duration, Instant};
     let mut waits_for_input = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "set /p line="])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
