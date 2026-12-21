@@ -107,6 +107,88 @@ pub fn live_shepherd(
     })
 }
 
+/// Why no live shepherd can be focused in this herdr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoShepherd {
+    pub why: String,
+    /// It runs in another herdr, which is worth a warning wherever focus goes.
+    pub elsewhere: bool,
+}
+
+/// The pane of the live shepherd in this herdr, as [`live_shepherd`] finds it.
+pub fn shepherd_here(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    shepherd: &dyn ShepherdRecord,
+) -> Result<String, NoShepherd> {
+    let none = |why: String, elsewhere| Err(NoShepherd { why, elsewhere });
+    match live_shepherd(herdr, procs, shepherd) {
+        Ok(Live::Here(pane)) => Ok(pane),
+        Ok(Live::Elsewhere(place)) => none(
+            format!(
+                "the shepherd runs outside this herdr, in pane {}",
+                place.pane
+            ),
+            true,
+        ),
+        Ok(Live::Gone) => none("no live shepherd".into(), false),
+        Err(e) => none(format!("find the shepherd: {e:#}"), false),
+    }
+}
+
+/// Whether the human is looking at `pane`, by herdr's focused pane.
+pub fn human_on(herdr: &dyn Herdr, pane: &str) -> Result<bool> {
+    Ok(herdr.focused_pane()?.as_deref() == Some(pane))
+}
+
+/// What [`hand_back`] did with focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handback {
+    Focused(String),
+    /// The human had moved on from this pane, so focus stays where they are.
+    LeftAlone(String),
+    /// The human is still on the pane, or may be, but no shepherd took focus, for the reason given.
+    Unfocused(String),
+}
+
+impl std::fmt::Display for Handback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Handback::Focused(pane) => write!(f, "focused the shepherd's pane {pane}"),
+            Handback::LeftAlone(pane) => {
+                write!(f, "left focus alone: the human is no longer in pane {pane}")
+            }
+            Handback::Unfocused(why) => write!(
+                f,
+                "focused no shepherd: {why}; the human switches back themselves"
+            ),
+        }
+    }
+}
+
+/// Focuses the live shepherd only while the human is still on `pane`: an
+/// attended member finishing after the human moved on mustn't pull them back.
+pub fn hand_back(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    shepherd: &dyn ShepherdRecord,
+    pane: &str,
+) -> Handback {
+    match human_on(herdr, pane) {
+        Ok(true) => {}
+        Ok(false) => return Handback::LeftAlone(pane.into()),
+        Err(e) => return Handback::Unfocused(format!("read the focused pane: {e:#}")),
+    }
+    let live = match shepherd_here(herdr, procs, shepherd) {
+        Ok(live) => live,
+        Err(none) => return Handback::Unfocused(none.why),
+    };
+    match herdr.focus(&live) {
+        Ok(()) => Handback::Focused(live),
+        Err(e) => Handback::Unfocused(format!("focus {live}: {e:#}")),
+    }
+}
+
 /// The shepherd the herd view's `s` brings up: the one `herd`'s file names,
 /// else the one the herds holding `cwd` all name, else the default (D336).
 pub fn shepherd_for(paths: &crate::herd::Paths, herd: Option<&str>, cwd: &Path) -> String {
@@ -1936,5 +2018,113 @@ mod tests {
         };
         assert!(why.contains("popup"), "{why}");
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    /// A herdr with the `shepherd` agent in w9:p9 and a grill in w1:p2,
+    /// the human looking at `focused`.
+    fn grill_beside_shepherd(focused: &str) -> FakeHerdr {
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(Some("grill"), None, "w1:p2")
+            .with_live_agent(Some("other"), None, "w1:p3")
+            .with_agent(SHEPHERD);
+        herdr.focus(focused).unwrap();
+        herdr
+    }
+
+    #[test]
+    fn hand_back_from_the_focused_pane_focuses_the_live_shepherd() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = grill_beside_shepherd("w1:p2");
+
+        let handback = hand_back(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            "w1:p2",
+        );
+
+        assert_eq!(handback, Handback::Focused("w9:p9".into()));
+        assert_eq!(herdr.focused(), ["w1:p2", "w9:p9"]);
+        assert_eq!(handback.to_string(), "focused the shepherd's pane w9:p9");
+    }
+
+    #[test]
+    fn hand_back_while_the_human_is_in_another_pane_leaves_focus_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = grill_beside_shepherd("w1:p3");
+
+        let handback = hand_back(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            "w1:p2",
+        );
+
+        assert_eq!(handback, Handback::LeftAlone("w1:p2".into()));
+        assert_eq!(herdr.focused(), ["w1:p3"]);
+        assert_eq!(
+            handback.to_string(),
+            "left focus alone: the human is no longer in pane w1:p2"
+        );
+    }
+
+    #[test]
+    fn hand_back_with_no_shepherd_to_focus_changes_nothing_and_says_why() {
+        let gone = FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some("grill"), None, "w1:p2");
+        let mut failing = grill_beside_shepherd("w1:p2");
+        failing.fail_focus_of = Some("w9:p9".into());
+        let elsewhere = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(Some("grill"), None, "w1:p2")
+            .with_live_agent(None, None, "w1:p7");
+        let cases = [
+            (gone, None, "no live shepherd"),
+            (failing, None, "focus w9:p9: focus failed"),
+            (
+                elsewhere,
+                Some("/run/other/herdr.sock"),
+                "the shepherd runs outside this herdr, in pane w1:p7",
+            ),
+        ];
+        for (herdr, record_socket, why) in cases {
+            let state = tempfile::tempdir().unwrap();
+            if let Some(socket) = record_socket {
+                recorded(state.path(), "w1:p7", socket);
+            }
+            herdr.focus("w1:p2").unwrap();
+
+            let handback = hand_back(
+                &herdr,
+                &shepherd_alive(),
+                EmbeddedAuthority::at(state.path()).shepherd(),
+                "w1:p2",
+            );
+
+            assert_eq!(handback, Handback::Unfocused(why.into()), "{why}");
+            assert!(herdr.focused().iter().all(|p| p == "w1:p2"), "{why}");
+            assert_eq!(
+                handback.to_string(),
+                format!("focused no shepherd: {why}; the human switches back themselves")
+            );
+        }
+    }
+
+    #[test]
+    fn hand_back_that_cant_read_the_focused_pane_focuses_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let herdr = grill_beside_shepherd("w1:p2");
+        herdr.set_unreachable(true);
+
+        let handback = hand_back(
+            &herdr,
+            &FakeProcs::default(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            "w1:p2",
+        );
+
+        let Handback::Unfocused(why) = handback else {
+            panic!("{handback:?}");
+        };
+        assert!(why.starts_with("read the focused pane:"), "{why}");
+        assert_eq!(herdr.focused(), ["w1:p2"]);
     }
 }

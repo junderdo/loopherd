@@ -13,7 +13,7 @@ use serde::Deserialize;
 /// SessionStart hooks (10s each) go on without its answer.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The subagent hook's listing budget: the hook itself gets 5s (D402).
+/// The subagent hook's listing budget: the hook itself gets 5s (D403).
 pub const SUBAGENT_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The short id of the running background session that holds `session`, if

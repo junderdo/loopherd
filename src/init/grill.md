@@ -6,9 +6,9 @@ Read AGENTS.md and @TRACKER_DOC@, then @GRILL_READ@
 Claim it first, so no worker starts on it beside you: @GRILL_CLAIM@
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
-@WORK@'s merge reaches the herd. Run no `loopherd` command but the one
-`report` under Outcome: no `feed`, `tell`, `add`, `spawn` or `retire`; the
-human is here.
+@WORK@'s merge reaches the herd. Run no `loopherd` command but
+`report` under Outcome and `focus-shepherd` at the end: no `feed`, `tell`,
+`add`, `spawn` or `retire`; the human is here.
 
 Once claimed, end your turn without asking anything: the shepherd sends
 background next with `loopherd tell`, and only then brings the human here.
@@ -53,8 +53,10 @@ Outcome:
 
 When the conversation ends (issues filed, your work handed in), tell the human
 you're done and that this pane stays open until the merge, then run
-`herdr agent focus {shepherd_pane}` to send them back. If that names no
-pane, tell them to switch back themselves.
+`loopherd focus-shepherd` to send them back. It focuses the shepherd only
+while the human is still in this pane, and says what it did: on `focused no
+shepherd`, tell them to switch back themselves; on `left focus alone`, they
+have moved on, so leave them be.
 
 Do no close-out after the merge: the merge closes the issue, and the herd's
 checks retire you.
