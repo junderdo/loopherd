@@ -2,7 +2,7 @@
 //! environment variables through `var`, which counts an empty one as unset.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The variable naming the human's home: `HOME`, or `USERPROFILE` on Windows,
 /// where Claude Code takes its home from too.
@@ -59,6 +59,16 @@ pub fn lasting(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     home(var)
         .filter(|home| home.is_absolute() && home.is_dir())
         .unwrap_or_else(|| "/".into())
+}
+
+/// Where to run a command that should meet the programs `repo` pins, as a
+/// version manager's per-directory `claude`: `repo`, else a [`lasting`] dir
+/// while it's missing.
+pub fn repo_or_lasting(repo: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    match repo.is_absolute() && repo.is_dir() {
+        true => repo.to_path_buf(),
+        false => lasting(var),
+    }
 }
 
 /// A dir that can't be found because the variable it comes from is unset.
@@ -134,6 +144,19 @@ mod tests {
             let dir = lasting(|_| unusable.map(Into::into));
 
             assert_eq!(dir, PathBuf::from("/"), "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn a_repo_is_used_while_it_exists_and_a_lasting_dir_when_it_cant_be() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let var = |_: &str| Some(home.path().into());
+
+        assert_eq!(repo_or_lasting(repo.path(), var), repo.path());
+        for unusable in ["/no/such/repo", "."] {
+            let dir = repo_or_lasting(Path::new(unusable), var);
+
+            assert_eq!(dir, home.path(), "{unusable}");
         }
     }
 

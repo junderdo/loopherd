@@ -23,7 +23,7 @@ pub struct RestartRequest<'a> {
     /// Resolves a session to the one Claude continued it in.
     pub live: &'a dyn Fn(&str) -> String,
     /// Names a session running in the background, which `live` isn't followed into.
-    pub backgrounded: &'a dyn Fn(&str) -> Option<String>,
+    pub backgrounded: &'a dyn Fn(&str, &Path) -> Option<String>,
     pub name: &'a str,
     /// Restart even if the member isn't finished since its handoff.
     pub force: bool,
@@ -1042,7 +1042,7 @@ mod tests {
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live,
-                backgrounded: &|s| (Some(s) == self.background).then(|| "9dcf060f".into()),
+                backgrounded: &|s, _| (Some(s) == self.background).then(|| "9dcf060f".into()),
             };
             let result = restart(
                 &self.herdr,
@@ -1149,7 +1149,7 @@ mod tests {
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live: &|s| s.to_string(),
-                backgrounded: &|_| None,
+                backgrounded: &|_, _| None,
             };
             wait_paced(
                 &self.herdr,

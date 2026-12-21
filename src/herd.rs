@@ -617,7 +617,7 @@ pub fn add(
         paths,
         &spawn_req,
         inherited_workspace,
-        &req.sandbox,
+        &|| (req.sandbox)(&spawn_req.repo),
     )?;
     let past_max = max.filter(|&max| held >= max).map(|max| {
         format!(
@@ -2750,7 +2750,7 @@ args = ["--model", "opus"]
             ready_timeout: Duration::from_secs(60),
             return_pane: None,
             focus: true,
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             requester: None,
         }
     }
@@ -2841,7 +2841,9 @@ args = ["--model", "opus"]
         (Config::with(&[("prs", &herd)]), root)
     }
 
-    fn unavailable() -> std::result::Result<crate::sandbox::Sockets, crate::sandbox::Unavailable> {
+    fn unavailable(
+        _: &Path,
+    ) -> std::result::Result<crate::sandbox::Sockets, crate::sandbox::Unavailable> {
         Err(crate::sandbox::Unavailable {
             why: "bubblewrap isn't installed".into(),
             fix: "install bubblewrap".into(),
@@ -3227,7 +3229,12 @@ args = ["--model", "opus"]
         let herdr = herdr();
         let mut ledger = MemLedger::default();
         let req = AddRequest {
-            sandbox: unavailable,
+            sandbox: |repo| {
+                Err(crate::sandbox::Unavailable {
+                    why: format!("seen from {}", repo.display()),
+                    fix: "none".into(),
+                })
+            },
             ..request("prs", "pr", &["1050"])
         };
 
@@ -3246,6 +3253,11 @@ args = ["--model", "opus"]
             format!("{err:#}").contains("zpr-1050 can't start sandboxed"),
             "{err:#}"
         );
+        let probed = format!(
+            "seen from {}",
+            repo(&config.paths(), "prs").unwrap().display()
+        );
+        assert!(format!("{err:#}").contains(&probed), "{err:#}");
         assert!(herdr.tabs().is_empty());
         assert!(ledger.0.is_empty());
     }
