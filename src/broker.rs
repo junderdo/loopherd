@@ -12854,7 +12854,7 @@ mod windows_tests {
     const CONSOLE_CHECK: &str = "LOOPHERD_TEST_STARTED_BY_A_BROKER";
 
     #[test]
-    fn a_detached_start_runs_alone_on_a_console_no_window_shows() {
+    fn a_detached_start_shares_its_hidden_console_with_its_children() {
         let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
         inner
             .args([
@@ -12887,6 +12887,6 @@ mod windows_tests {
         if std::env::var_os(CONSOLE_CHECK).is_none() {
             return;
         }
-        assert!(crate::process::alone_on_a_hidden_console());
+        assert!(crate::process::alone_on_a_hidden_console_its_children_share());
     }
 }

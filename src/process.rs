@@ -1261,19 +1261,50 @@ pub fn suspended_child(args: &[&str]) -> std::process::Child {
         .unwrap()
 }
 
-/// Whether this process is alone on a console, which its children inherit,
-/// and no window shows that console.
+/// Whether this process is alone on a console no window shows, and a console
+/// program it starts joins it there rather than getting a console of its own.
 #[cfg(all(test, windows))]
-pub fn alone_on_a_hidden_console() -> bool {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+pub fn alone_on_a_hidden_console_its_children_share() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    let mut pids = [0u32; 1];
-    // SAFETY: `pids` holds the one entry the call is told it holds; a
-    // longer list only makes it return the count.
-    let alone = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 1) } == 1;
+    let alone = on_this_console() == [std::process::id()];
+    let shared = a_console_child_joins_this_console();
     // SAFETY: neither call takes a pointer, and a null window is never visible.
     let shown = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
-    alone && !shown
+    alone && shared && !shown
+}
+
+/// Starts a console program with no creation flags, as a broker starts git.
+#[cfg(all(test, windows))]
+fn a_console_child_joins_this_console() -> bool {
+    use std::time::{Duration, Instant};
+    let mut waits_for_input = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "set /p line="])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let given_up = Instant::now() + Duration::from_secs(10);
+    let mut joined = false;
+    while !joined && Instant::now() < given_up {
+        std::thread::sleep(Duration::from_millis(10));
+        joined = on_this_console().contains(&waits_for_input.id());
+    }
+    let _ = waits_for_input.kill();
+    let _ = waits_for_input.wait();
+    joined
+}
+
+/// The processes on this process's console; none without one.
+#[cfg(all(test, windows))]
+fn on_this_console() -> Vec<u32> {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut pids = [0u32; 64];
+    // SAFETY: `pids` holds as many entries as the call is told.
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } as usize;
+    assert!(count <= pids.len(), "{count} processes share this console");
+    pids[..count].to_vec()
 }
 
 #[cfg(test)]
@@ -2281,7 +2312,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn a_detached_start_inheriting_a_handle_runs_alone_on_a_console_no_window_shows() {
+    fn a_detached_start_inheriting_a_handle_shares_its_hidden_console_with_its_children() {
         use std::os::windows::io::AsHandle;
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
@@ -2301,7 +2332,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(&report).unwrap(),
-            "alone on a hidden console true"
+            "alone on a hidden console its children share true"
         );
     }
 
@@ -2312,7 +2343,11 @@ mod tests {
         let Some(report) = std::env::var_os(CONSOLE_REPORT) else {
             return;
         };
-        let hidden = alone_on_a_hidden_console();
-        std::fs::write(report, format!("alone on a hidden console {hidden}")).unwrap();
+        let hidden = alone_on_a_hidden_console_its_children_share();
+        std::fs::write(
+            report,
+            format!("alone on a hidden console its children share {hidden}"),
+        )
+        .unwrap();
     }
 }
