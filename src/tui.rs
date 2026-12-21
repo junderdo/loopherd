@@ -18,7 +18,11 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1444,18 +1448,41 @@ where
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(
-        &mut terminal,
-        opening(options, theme, &config).noting(note),
-        &reader,
-        &watch,
-        terminal_key,
-        &STOP_SIGNAL,
-        &config,
-    );
-    let restored = ratatui::try_restore();
+    release_mouse_on_panic();
+    let result = execute!(std::io::stdout(), EnableMouseCapture)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            run_loop(
+                &mut terminal,
+                opening(options, theme, &config).noting(note),
+                &reader,
+                &watch,
+                terminal_event,
+                &STOP_SIGNAL,
+                &config,
+            )
+        });
+    let restored = execute!(std::io::stdout(), DisableMouseCapture).and(ratatui::try_restore());
     // A hung read keeps the reader thread blocked; exiting the process ends it.
     settle(result, restored, &STOP_SIGNAL, await_hangup)
+}
+
+/// Puts mouse capture's release ahead of the panic hook `ratatui::try_init`
+/// installed, so a panic hands back a shell that doesn't capture the mouse.
+fn release_mouse_on_panic() {
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        releasing_first(release_mouse, || restore(info));
+    }));
+}
+
+fn release_mouse() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+}
+
+fn releasing_first(release: impl FnOnce(), earlier_hook: impl FnOnce()) {
+    release();
+    earlier_hook();
 }
 
 /// The loop's exit once the terminal is restored. A stop signal wins over an
@@ -1479,14 +1506,24 @@ fn settle(
     result
 }
 
-fn terminal_key(timeout: Duration) -> Result<Option<KeyEvent>> {
-    if event::poll(timeout)?
-        && let Event::Key(key) = event::read()?
-        && key.kind == KeyEventKind::Press
-    {
-        return Ok(Some(key));
+fn terminal_event(timeout: Duration) -> Result<Option<Event>> {
+    if event::poll(timeout)? {
+        return Ok(Some(event::read()?));
     }
     Ok(None)
+}
+
+/// The key an event stands for: a key press, or a wheel turn as Up or Down.
+fn input_key(event: Event) -> Option<KeyEvent> {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollDown => Some(KeyEvent::from(KeyCode::Down)),
+            MouseEventKind::ScrollUp => Some(KeyEvent::from(KeyCode::Up)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Never touches herdr or the ledger itself, so keys and signals are handled
@@ -1497,7 +1534,7 @@ fn run_loop<B>(
     mut app: App,
     (requests, responses): &(Sender<Request>, Receiver<Response>),
     watch: &Watch,
-    mut next_key: impl FnMut(Duration) -> Result<Option<KeyEvent>>,
+    mut next_event: impl FnMut(Duration) -> Result<Option<Event>>,
     stop: &AtomicI32,
     config: &std::path::Path,
 ) -> Result<i32>
@@ -1538,7 +1575,7 @@ where
             send(request)?;
         }
         terminal.draw(|f| app.draw(f, now))?;
-        let Some(key) = next_key(TICK)? else {
+        let Some(key) = next_event(TICK)?.and_then(input_key) else {
             continue;
         };
         let ctrl_c =
@@ -1563,6 +1600,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Cell;
+    use ratatui::crossterm::event::{MouseButton, MouseEvent};
     use ratatui::style::{Color, Modifier};
 
     use super::*;
@@ -4009,19 +4047,30 @@ max = 3
         stop: i32,
         wait: Duration,
     ) -> Option<i32> {
+        let events = keys.into_iter().map(|key| key.map(Event::Key)).collect();
+        run_events_within(herdr, events, stop, wait)
+    }
+
+    /// The loop's exit code, if it ends within `wait`, reading `events` one per tick.
+    fn run_events_within(
+        herdr: FakeHerdr,
+        events: Vec<Option<Event>>,
+        stop: i32,
+        wait: Duration,
+    ) -> Option<i32> {
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
             let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
             let watch = watch(FakeSubscriber::default());
             let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
-            let mut keys = keys.into_iter();
+            let mut events = events.into_iter();
             let stop = AtomicI32::new(stop);
             let code = run_loop(
                 &mut terminal,
                 App::new(Options::default(), truecolor()),
                 &reader,
                 &watch,
-                |_| Ok(keys.next().flatten()),
+                |_| Ok(events.next().flatten()),
                 &stop,
                 std::path::Path::new("/nonexistent/config.toml"),
             );
@@ -4058,7 +4107,8 @@ max = 3
             Some(key(KeyCode::Char('t'))),
             Some(key(KeyCode::Char('q'))),
         ]
-        .into_iter();
+        .into_iter()
+        .map(|key| key.map(Event::Key));
         let code = run_loop(
             &mut Terminal::new(TestBackend::new(72, 14)).unwrap(),
             App::new(Options::default(), truecolor()),
@@ -4109,6 +4159,93 @@ max = 3
 
         assert_eq!(summon_then(1), None);
         assert_eq!(summon_then(2), Some(0));
+    }
+
+    fn mouse(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn the_mouse_wheel_moves_the_selection_exactly_as_the_arrows_do() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mut wheeled = app(&herdr, &ledger, now);
+        let mut arrowed = app(&herdr, &ledger, now);
+        let turns = [MouseEventKind::ScrollDown; 2]
+            .into_iter()
+            .chain([MouseEventKind::ScrollUp; 3])
+            .chain([MouseEventKind::ScrollDown; 9]);
+        let mut rows = HashSet::new();
+        for turn in turns {
+            let key = input_key(mouse(turn)).expect("a wheel turn reads as a key");
+            press(&mut wheeled, &[key.code], &herdr, &ledger);
+            let arrow = match turn {
+                MouseEventKind::ScrollDown => KeyCode::Down,
+                _ => KeyCode::Up,
+            };
+            press(&mut arrowed, &[arrow], &herdr, &ledger);
+            let row = selected(&render(&wheeled, now));
+            assert_eq!(row, selected(&render(&arrowed, now)), "{turn:?}");
+            rows.insert(row);
+        }
+        assert!(rows.len() > 2, "the selection moved: {rows:?}");
+    }
+
+    #[test]
+    fn clicks_drags_and_moves_are_not_keys() {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Right),
+            MouseEventKind::Moved,
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            assert_eq!(input_key(mouse(kind)), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn clicks_drags_and_moves_leave_the_loop_running() {
+        let events = [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Moved,
+        ]
+        .into_iter()
+        .map(|kind| Some(mouse(kind)))
+        .collect();
+        let code = run_events_within(herdr(), events, 0, Duration::from_millis(500));
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn a_wheel_turn_leaves_the_loop_running_until_q() {
+        let events = vec![
+            None,
+            Some(mouse(MouseEventKind::ScrollDown)),
+            Some(mouse(MouseEventKind::ScrollUp)),
+            Some(Event::Key(key(KeyCode::Char('q')))),
+        ];
+        assert_eq!(
+            run_events_within(herdr(), events, 0, Duration::from_secs(5)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_panic_releases_the_mouse_before_the_earlier_hook_restores_the_terminal() {
+        let calls = std::sync::Mutex::new(vec![]);
+        releasing_first(
+            || calls.lock().unwrap().push("release mouse"),
+            || calls.lock().unwrap().push("earlier hook"),
+        );
+        assert_eq!(*calls.lock().unwrap(), ["release mouse", "earlier hook"]);
     }
 
     #[test]
@@ -4374,7 +4511,10 @@ max = 3
                 &watch,
                 |timeout| {
                     std::thread::sleep(timeout.min(Duration::from_millis(5)));
-                    Ok(quitting.try_recv().ok().map(|()| key(KeyCode::Char('q'))))
+                    Ok(quitting
+                        .try_recv()
+                        .ok()
+                        .map(|()| Event::Key(key(KeyCode::Char('q')))))
                 },
                 &AtomicI32::new(0),
                 std::path::Path::new("/nonexistent/config.toml"),
