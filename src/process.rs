@@ -53,6 +53,9 @@ mod os {
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
 
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     };
@@ -73,6 +76,7 @@ mod os {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     use super::WorkingIn;
@@ -142,11 +146,9 @@ mod os {
         pid: u32,
         parent: u32,
         image: String,
-        threads: u32,
     }
 
-    /// Every process running now, with its parent and image name, and those that
-    /// have exited while a handle keeps them, which have no threads left.
+    /// Every process running now, with its parent and image name.
     fn snapshot() -> Vec<Listed> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -168,7 +170,6 @@ mod os {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 image,
-                threads: entry.cntThreads,
             });
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
@@ -176,15 +177,55 @@ mod os {
         listed
     }
 
-    /// Whether `pid` runs; one this process may not open runs too while it has
-    /// threads, as EPERM says on Unix, though a pid another user reused still counts.
+    /// Whether `pid` runs; one this process may not open runs too while it holds
+    /// handles, as EPERM says on Unix, though a pid another user reused still counts.
     pub fn alive(pid: u32) -> bool {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
-            Err(e) => {
-                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                    && snapshot().iter().any(|p| p.pid == pid && p.threads > 0)
+            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && open_handles(pid) > 0,
+        }
+    }
+
+    /// How many handles `pid` holds, read without opening it. An exiting process
+    /// closes them all before its exit is signalled, but stays listed with its
+    /// last thread for a while after, so a thread count can't say it has ended.
+    fn open_handles(pid: u32) -> u32 {
+        // u64s, so each entry in the buffer is aligned.
+        let mut buf = vec![0u64; 64 * 1024];
+        loop {
+            let size = (buf.len() * 8) as u32;
+            let mut needed = 0;
+            // SAFETY: `buf` holds `size` bytes for the call to fill.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut needed,
+                )
+            };
+            if status < 0 && needed > size {
+                // Twice what was needed, as processes may start before the next call.
+                buf.resize((needed as usize).div_ceil(8) * 2, 0);
+                continue;
             }
+            if status < 0 {
+                return 0;
+            }
+            break;
+        }
+        let mut entry = buf.as_ptr().cast::<SYSTEM_PROCESS_INFORMATION>();
+        loop {
+            // SAFETY: the call wrote a chain of entries, each inside `buf`.
+            let listed = unsafe { &*entry };
+            if listed.UniqueProcessId as usize == pid as usize {
+                return listed.HandleCount;
+            }
+            if listed.NextEntryOffset == 0 {
+                return 0;
+            }
+            // SAFETY: a nonzero offset leads to the next entry in the chain.
+            entry = unsafe { entry.byte_add(listed.NextEntryOffset as usize) };
         }
     }
 
