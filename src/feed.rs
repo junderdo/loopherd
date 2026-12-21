@@ -81,7 +81,7 @@ pub trait Reserve {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CheckedBy {
     Authority,
-    /// This machine, in the log of the authority it serves, which is down (D408).
+    /// This machine, in the log of the authority it serves, which is down (D410).
     OwnLog,
 }
 
@@ -207,7 +207,6 @@ pub fn feed(
 
     let waits = crate::lock_wait::LockWaits::of(paths, &req.herd);
     let probed = std::cell::OnceCell::new();
-    let probe = || probed.get_or_init(req.sandbox).clone();
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
     let mut said_down = false;
@@ -296,6 +295,11 @@ pub fn feed(
             }
         };
         free -= 1;
+        let probe = || {
+            probed
+                .get_or_init(|| (req.sandbox)(&spawn_req.repo))
+                .clone()
+        };
         if req.dry_run {
             match crate::worker_sandbox::refusal(paths, &spawn_req, &probe) {
                 Ok(None) => {
@@ -746,7 +750,7 @@ fn unclaimed(
             continue;
         }
         let Ok(spawn_req) = task_params(queue, task).and_then(|(template, params)| {
-            let blocked = || Ok(crate::sandbox::Sockets::Blocked);
+            let blocked = |_: &Path| Ok(crate::sandbox::Sockets::Blocked);
             task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
         }) else {
             continue;
@@ -1888,7 +1892,7 @@ mod tests {
                         paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
                         locks: &crate::authority::MemLocks::default(),
                         lead: None,
-                        sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+                        sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
                         lfs: &crate::lfs_lock::GitLfs,
                         requester: None,
                         elsewhere: None,
@@ -2372,10 +2376,11 @@ mod tests {
         setup
     }
 
-    fn sandbox_unavailable()
-    -> std::result::Result<crate::sandbox::Sockets, crate::sandbox::Unavailable> {
+    fn sandbox_unavailable(
+        repo: &Path,
+    ) -> std::result::Result<crate::sandbox::Sockets, crate::sandbox::Unavailable> {
         Err(crate::sandbox::Unavailable {
-            why: "bubblewrap isn't installed".into(),
+            why: format!("bubblewrap isn't installed, seen from {}", repo.display()),
             fix: "install bubblewrap".into(),
         })
     }
@@ -2723,6 +2728,8 @@ mod tests {
             "{:?}",
             fed.lines
         );
+        let probed = format!("seen from {}", locking.repo.display());
+        assert!(fed.lines[1].contains(&probed), "{:?}", fed.lines);
         assert_eq!(server.locks(), []);
         assert_eq!(locking.recorded(&me), []);
     }
@@ -3133,7 +3140,7 @@ mod tests {
             ..setup.paths()
         };
         let req = FeedRequest {
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             ..setup.request(true, None)
         };
 
@@ -3182,7 +3189,7 @@ mod tests {
             ..setup.paths()
         };
         let req = FeedRequest {
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             ..setup.request(true, None)
         };
 
@@ -3510,7 +3517,7 @@ mod tests {
             ..setup.paths()
         };
         let req = FeedRequest {
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             ..setup.request(false, None)
         };
 
@@ -4022,7 +4029,7 @@ mod tests {
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             locks: &crate::authority::MemLocks::default(),
             lead: None,
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
@@ -4159,7 +4166,7 @@ mod tests {
             locks: &crate::authority::MemLocks::default(),
             lead: None,
             own_lineage: vec![],
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
@@ -4236,7 +4243,7 @@ mod tests {
             paused: Box::leak(Box::new(crate::authority::MemPaused::default())),
             locks: &crate::authority::MemLocks::default(),
             lead: None,
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
@@ -4388,7 +4395,7 @@ mod tests {
             paused: &crate::pause::FilePaused::new(&setup.paths().paused),
             locks: &crate::authority::MemLocks::default(),
             lead: None,
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
@@ -5821,7 +5828,7 @@ mod tests {
             locks: Box::leak(Box::new(crate::brief_lock::FileLocks::new(&state))),
             lead: None,
             own_lineage: vec![],
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,
@@ -6968,7 +6975,7 @@ mod clone_tests {
             paused: &crate::authority::MemPaused::default(),
             locks: &crate::authority::MemLocks::default(),
             lead: None,
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             lfs: &crate::lfs_lock::GitLfs,
             requester: None,
             elsewhere: None,

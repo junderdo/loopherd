@@ -33,7 +33,7 @@ pub fn follow_recorded(
     entries: &BTreeMap<String, AgentRecord>,
     member: &AgentRecord,
     live: &dyn Fn(&str) -> String,
-    backgrounded: &dyn Fn(&str) -> Option<String>,
+    backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
 ) -> Result<Option<AgentRecord>> {
     let Some(recorded) = &member.session_id else {
         return Ok(None);
@@ -60,7 +60,7 @@ pub fn live_for(
     member: &AgentRecord,
     session: &str,
     live: &dyn Fn(&str) -> String,
-    backgrounded: &dyn Fn(&str) -> Option<String>,
+    backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
 ) -> String {
     let resolved = live(session);
     if resolved == session {
@@ -69,7 +69,7 @@ pub fn live_for(
     let owned = entries.values().any(|e| {
         !e.retired && e.name != member.name && e.session_id.as_deref() == Some(resolved.as_str())
     });
-    match owned || backgrounded(&resolved).is_some() {
+    match owned || backgrounded(&resolved, &member.repo).is_some() {
         true => session.to_string(),
         false => resolved,
     }
@@ -297,8 +297,8 @@ mod tests {
         }
     }
 
-    fn listed(session: &str) -> Option<String> {
-        (session == "bg").then(|| "9dcf060f".into())
+    fn listed(session: &str, repo: &Path) -> Option<String> {
+        (session == "bg" && repo == Path::new("/src/repo")).then(|| "9dcf060f".into())
     }
 
     #[test]
@@ -329,14 +329,14 @@ mod tests {
         let m = member("lh-1", "stub");
         let entries = BTreeMap::from([("lh-1".to_string(), m.clone())]);
         let mut ledger = MemLedger(entries.clone(), vec![]);
-        follow_recorded(&mut ledger, &entries, &m, &continued, &|_| None).unwrap();
+        follow_recorded(&mut ledger, &entries, &m, &continued, &|_, _| None).unwrap();
         assert_eq!(ledger.0["lh-1"].session_id.as_deref(), Some("bg"));
     }
 
     #[test]
     fn the_listing_is_asked_only_about_a_session_that_would_move() {
         let asked = RefCell::new(vec![]);
-        let backgrounded = |s: &str| {
+        let backgrounded = |s: &str, _: &Path| {
             asked.borrow_mut().push(s.to_string());
             None
         };

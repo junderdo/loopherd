@@ -641,7 +641,7 @@ wakes on what happened meanwhile. The herd's members on the host keep their
 state; they pause only if the host itself sleeps.
 
 The host's own `feed`, yours or its lead's, keeps starting workers while
-its `serve` is stopped ([D408](decisions/D408.md)). It checks each name in
+its `serve` is stopped ([D410](decisions/D410.md)). It checks each name in
 the log `serve` keeps in the state dir, skips one another machine holds
 there, and prints one line:
 

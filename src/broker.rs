@@ -234,8 +234,8 @@ pub trait Elsewhere {
 pub type LiveSession = fn(&str) -> String;
 
 /// The short id of the background session holding a session, if `claude
-/// agents` lists one (D398).
-pub type Backgrounded = fn(&str) -> Option<String>;
+/// agents`, run from its member's repo, lists one (D398).
+pub type Backgrounded = fn(&str, &Path) -> Option<String>;
 
 /// A detached waiter a broker or the shepherd starts.
 #[derive(Debug, Clone, Copy)]
@@ -4997,7 +4997,7 @@ mod tests {
             claude_dir: None,
             process: me(),
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -5069,7 +5069,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs,
@@ -6160,7 +6160,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -6210,7 +6210,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -6259,7 +6259,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -6320,7 +6320,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -6387,7 +6387,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -6450,7 +6450,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,
@@ -9818,7 +9818,7 @@ mod tests {
                 requester: None,
             },
             live: same_session,
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: no_waiter,
             prs: &NO_PRS,
             lfs: &crate::lfs_lock::GitLfs,

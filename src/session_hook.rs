@@ -37,7 +37,7 @@ pub fn session_hook(
     pane: &Pane,
     input: &[u8],
     live_session: &dyn Fn(&str) -> String,
-    backgrounded: &dyn Fn(&str) -> Option<String>,
+    backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<String>> {
     let Some((source, session)) = parse(input) else {
@@ -197,7 +197,7 @@ mod tests {
             &pane,
             input.as_bytes(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &mut |_| {},
         )
         .unwrap()
@@ -211,13 +211,13 @@ mod tests {
     }
 
     fn run_continued(ledger: &mut MemLedger, input: &str) -> Option<String> {
-        run_listed(ledger, input, &|_| None)
+        run_listed(ledger, input, &|_, _| None)
     }
 
     fn run_listed(
         ledger: &mut MemLedger,
         input: &str,
-        backgrounded: &dyn Fn(&str) -> Option<String>,
+        backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
     ) -> Option<String> {
         let pane = Pane {
             id: "w1:p1",
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn a_continuation_into_a_background_session_is_not_followed_on_any_start() {
-        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+        let listed = |s: &str, _: &Path| (s == "live").then(|| "9dcf060f".to_string());
         let mut l = ledger(vec![member("lh-1", "w1:p1", Some(SOCKET), "stub")]);
         run_listed(&mut l, &start("startup", "unrelated"), &listed);
         assert_eq!(session_of(&l, "lh-1").as_deref(), Some("stub"));
@@ -649,7 +649,7 @@ mod tests {
             &pane,
             start("fork", "n").as_bytes(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &mut |w| said.push(w),
         )
         .unwrap();
@@ -702,7 +702,7 @@ mod tests {
             &pane,
             start(source, "new").as_bytes(),
             &|s| s.to_string(),
-            &|_| None,
+            &|_, _| None,
             &mut |w| said.push(w),
         )
         .unwrap();
