@@ -4,7 +4,7 @@
 //! with `[lead] merge` off asks the human to. It wakes the lead with a `land`
 //! report when the land needs it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -593,11 +593,11 @@ impl Github for GhCli {
 }
 
 impl GhCli {
-    /// Each job of every workflow run on `sha`, then each commit status on it.
+    /// Each job of the workflow runs that count on `sha`, then each commit status on it.
     fn actions_checks(&self, sha: &str) -> Result<Vec<Check>> {
         let runs = self.api(&format!("actions/runs?head_sha={sha}&per_page=100"))?;
         let mut checks = vec![];
-        for id in parse_run_ids(&runs)? {
+        for id in parse_counted_run_ids(&runs)? {
             checks.extend(parse_jobs(
                 &self.api(&format!("actions/runs/{id}/jobs?per_page=100"))?,
             )?);
@@ -615,17 +615,19 @@ fn refused_the_token(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("Resource not accessible by personal access token")
 }
 
-fn parse_run_ids(json: &str) -> Result<Vec<u64>> {
+/// Each workflow's newest run, and its newest uncancelled one when that differs:
+/// a cancelled run neither clears an older failure nor passes itself.
+fn parse_counted_run_ids(json: &str) -> Result<BTreeSet<u64>> {
     #[derive(Deserialize)]
     struct Runs {
         workflow_runs: Vec<Run>,
     }
-    #[derive(Deserialize)]
-    struct Run {
-        id: u64,
-    }
     let runs: Runs = serde_json::from_str(json).context("read the Actions API's runs")?;
-    Ok(runs.workflow_runs.into_iter().map(|r| r.id).collect())
+    let newest = newest_per_workflow(runs.workflow_runs.iter());
+    let uncancelled = newest_uncancelled_per_workflow(&runs.workflow_runs);
+    Ok((newest.values().chain(uncancelled.values()))
+        .map(|run| run.id)
+        .collect())
 }
 
 /// A run's jobs as the Actions API spells them, read as rollup check runs.
@@ -773,38 +775,48 @@ fn parse_ref(json: &str) -> Result<String> {
     Ok(read.object.sha)
 }
 
-fn parse_runs(json: &str) -> Result<Runs> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Run {
-        #[serde(default)]
-        database_id: u64,
-        #[serde(default)]
-        workflow_database_id: u64,
-        status: String,
-        #[serde(default)]
-        conclusion: String,
-        #[serde(default)]
-        workflow_name: String,
+/// A workflow run as the Actions API spells it, or `gh run list` by the aliases.
+#[derive(Deserialize)]
+struct Run {
+    #[serde(alias = "databaseId")]
+    id: u64,
+    #[serde(alias = "workflowDatabaseId")]
+    workflow_id: u64,
+    status: String,
+    conclusion: Option<String>,
+    #[serde(default, rename = "workflowName")]
+    workflow_name: String,
+}
+
+impl Run {
+    fn conclusion(&self) -> &str {
+        self.conclusion.as_deref().unwrap_or_default()
     }
-    fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64, &'a Run> {
-        let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
-        for run in runs {
-            let kept = newest.entry(run.workflow_database_id).or_insert(run);
-            if run.database_id > kept.database_id {
-                *kept = run;
-            }
+}
+
+fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64, &'a Run> {
+    let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
+    for run in runs {
+        let kept = newest.entry(run.workflow_id).or_insert(run);
+        if run.id > kept.id {
+            *kept = run;
         }
-        newest
     }
+    newest
+}
+
+fn newest_uncancelled_per_workflow(runs: &[Run]) -> BTreeMap<u64, &Run> {
+    newest_per_workflow(runs.iter().filter(|r| r.conclusion() != "cancelled"))
+}
+
+fn parse_runs(json: &str) -> Result<Runs> {
     let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
     let newest = newest_per_workflow(runs.iter());
-    let newest_uncancelled =
-        newest_per_workflow(runs.iter().filter(|r| r.conclusion != "cancelled"));
+    let newest_uncancelled = newest_uncancelled_per_workflow(&runs);
     let concluded = |newest: &BTreeMap<u64, &Run>, conclusions: &[&str]| -> Vec<String> {
         (newest.values())
-            .filter(|r| r.status == "completed" && conclusions.contains(&r.conclusion.as_str()))
-            .map(|r| format!("{} ({})", r.workflow_name, r.conclusion))
+            .filter(|r| r.status == "completed" && conclusions.contains(&r.conclusion()))
+            .map(|r| format!("{} ({})", r.workflow_name, r.conclusion()))
             .collect()
     };
     Ok(Runs {
@@ -1763,7 +1775,7 @@ mod tests {
             r#"case "$*" in
 *statusCheckRollup*) echo 'GraphQL: Resource not accessible by personal access token (repository.pullRequest.statusCheckRollup)' >&2; exit 1 ;;
 "pr view"*) echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}' ;;
-*"runs?head_sha=abc"*) echo '{"workflow_runs":[{"id":5},{"id":6}]}' ;;
+*"runs?head_sha=abc"*) echo '{"workflow_runs":[{"id":5,"workflow_id":1,"status":"in_progress","conclusion":null},{"id":6,"workflow_id":2,"status":"completed","conclusion":"failure"}]}' ;;
 *runs/5/jobs*) echo '{"jobs":[{"name":"check (ubuntu-latest)","status":"completed","conclusion":"success"},{"name":"check (windows-2025)","status":"in_progress","conclusion":null}]}' ;;
 *runs/6/jobs*) echo '{"jobs":[{"name":"docs","status":"completed","conclusion":"skipped"},{"name":"lint","status":"completed","conclusion":"failure"}]}' ;;
 *commits/abc/status*) echo '{"statuses":[{"context":"ci/external","state":"pending"},{"context":"ci/other","state":"error"}]}' ;;
@@ -1795,6 +1807,84 @@ esac
              api repos/o/r/actions/runs/5/jobs?per_page=100\n\
              api repos/o/r/actions/runs/6/jobs?per_page=100\n\
              api repos/o/r/commits/abc/status?per_page=100\n"
+        );
+    }
+
+    /// gh for a token refused the rollup, with "ci" run as 5 then 6 on one sha.
+    #[cfg(unix)]
+    fn two_ci_runs_without_a_rollup(dir: &Path, older: &str, newer: &str) -> GhCli {
+        let run = |id: u64, conclusion: &str| {
+            format!(
+                r#"{{"id":{id},"workflow_id":1,"status":"completed","conclusion":"{conclusion}"}}"#
+            )
+        };
+        let jobs = |conclusion: &str| {
+            format!(
+                r#"{{"jobs":[{{"name":"test","status":"completed","conclusion":"{conclusion}"}}]}}"#
+            )
+        };
+        fake_gh(
+            dir,
+            &format!(
+                r#"case "$*" in
+*statusCheckRollup*) echo 'Resource not accessible by personal access token' >&2; exit 1 ;;
+"pr view"*) echo '{{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}}' ;;
+*"runs?head_sha=abc"*) echo '{{"workflow_runs":[{},{}]}}' ;;
+*runs/5/jobs*) echo '{}' ;;
+*runs/6/jobs*) echo '{}' ;;
+*commits/abc/status*) echo '{{"statuses":[]}}' ;;
+esac
+"#,
+                run(6, newer),
+                run(5, older),
+                jobs(older),
+                jobs(newer),
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_rollup_a_failed_job_a_newer_run_passed_no_longer_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_ci_runs_without_a_rollup(dir.path(), "failure", "success");
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(view.checks, [checked("test", CheckState::Passed)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_rollup_a_cancelled_newer_run_leaves_an_older_failed_job_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_ci_runs_without_a_rollup(dir.path(), "failure", "cancelled");
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(
+            view.checks,
+            [
+                checked("test", CheckState::Failed("failure".into())),
+                checked("test", CheckState::Failed("cancelled".into())),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_rollup_a_cancelled_newest_run_s_jobs_still_hold_the_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_ci_runs_without_a_rollup(dir.path(), "success", "cancelled");
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(
+            view.checks,
+            [
+                checked("test", CheckState::Passed),
+                checked("test", CheckState::Failed("cancelled".into())),
+            ]
         );
     }
 
@@ -1902,7 +1992,7 @@ esac
                 ..Runs::default()
             }
         );
-        let done = parse_runs(r#"[{"status":"completed","conclusion":"success"}]"#).unwrap();
+        let done = parse_runs(r#"[{"databaseId":1,"workflowDatabaseId":1,"status":"completed","conclusion":"success"}]"#).unwrap();
         assert_eq!(done, Runs::default());
     }
 

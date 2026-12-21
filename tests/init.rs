@@ -9236,7 +9236,7 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
             "the body ending with the line `Closes #{number}`.",
             "`loopherd focus-shepherd` to send them back. It focuses the shepherd only\n\
              while the human is still in this pane",
-            "on `focused no\nshepherd`, tell them to switch back themselves",
+            "on `focused no\nshepherd`, or if the command fails, tell them to switch back themselves",
             "Do no close-out after the merge",
         ],
     );
