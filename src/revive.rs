@@ -3650,6 +3650,7 @@ mod tests {
     ) -> Result<String> {
         let restart = restart::RestartRequest {
             live: &|s| s.to_string(),
+            backgrounded: &|_| None,
             name,
             force: false,
             resume_only,

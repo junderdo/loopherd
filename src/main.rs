@@ -2730,6 +2730,7 @@ fn run_op(
             requester: None,
         },
         live: live_session,
+        backgrounded: background::backgrounded,
         spawn_waiter,
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
@@ -3008,6 +3009,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         claude_dir: install_hook::claude_dir().ok(),
         process: own_process()?,
         live: live_session,
+        backgrounded: background::backgrounded,
         spawn_waiter,
         prs: &github::GhCli::default(),
         lfs: &crate::lfs_lock::GitLfs,
@@ -3171,6 +3173,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
         live: &live_session,
+        backgrounded: &background::backgrounded,
     };
     restart::wait_then_restart(
         &CliHerdr,
@@ -3788,6 +3791,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             &note,
         )
     };
+    let listing = background::Listing::within(background::LIST_TIMEOUT);
     let stopped = stop_hook::stop_hook(
         authority.ledger_mut(),
         &process::ProcFs,
@@ -3796,6 +3800,7 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         &input,
         SystemTime::now(),
         &live_session,
+        &|session| listing.backgrounded(session),
         &handoff,
         &mut |warning| eprintln!("loopherd stop-hook: {warning}"),
     )?;
@@ -3866,12 +3871,14 @@ fn run_session_hook(authority: Result<impl Authority>) -> Result<i32> {
             pane.id
         );
     }
+    let listing = background::Listing::within(background::LIST_TIMEOUT);
     session_hook::session_hook(
         authority.ledger_mut(),
         &process::ProcFs,
         &pane,
         &input,
         &live_session,
+        &|session| listing.backgrounded(session),
         &mut |warning| eprintln!("loopherd session-hook: {warning}"),
     )?;
     Ok(0)
@@ -3970,6 +3977,7 @@ fn run_subagent_hook(authority: Result<impl Authority>) -> Result<i32> {
         lineage: &own_lineage(),
         socket: socket.as_deref(),
     };
+    let listing = background::Listing::within(background::SUBAGENT_LIST_TIMEOUT);
     subagent_hook::subagent_hook(
         authority.ledger_mut(),
         &*mailboxes,
@@ -3977,6 +3985,7 @@ fn run_subagent_hook(authority: Result<impl Authority>) -> Result<i32> {
         &input,
         SystemTime::now(),
         &live_session,
+        &|session| listing.backgrounded(session),
     )?;
     Ok(0)
 }
@@ -4682,6 +4691,7 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
             process: own_process()?,
             claude_dir: install_hook::claude_dir().ok(),
             live: live_session,
+            backgrounded: background::backgrounded,
             spawn_waiter,
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
@@ -4725,6 +4735,7 @@ fn run_host_loop(
             process: own_process()?,
             claude_dir: install_hook::claude_dir().ok(),
             live: live_session,
+            backgrounded: background::backgrounded,
             spawn_waiter,
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
