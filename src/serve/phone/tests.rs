@@ -472,3 +472,19 @@ fn a_scanned_code_is_offered_for_pairing_only_after_the_stored_token_is_checked(
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
 }
+
+#[test]
+fn a_collapse_is_saved_on_the_tap_itself_and_a_failed_save_is_ignored() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "summary.onclick = () => saveOpen(herd, part, !node.open);",
+        "try {\n    localStorage.setItem(OPEN, JSON.stringify(saved));\n  } catch {",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+    assert!(
+        !script.contains("ontoggle"),
+        "creating an open <details> fires toggle too, so a render could overwrite a tap"
+    );
+}

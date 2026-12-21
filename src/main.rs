@@ -1171,8 +1171,9 @@ fn main() -> ExitCode {
         return finish(name, result);
     }
     let hosting = joined.zip(hosts_members(&command));
-    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote.
-    let queues = hosting.is_some() && !matches!(command, Command::Feed { .. });
+    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote; a read writes nothing.
+    let queues =
+        hosting.is_some() && !matches!(command, Command::Feed { .. } | Command::Read { .. });
     let authority = match &hosting {
         Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
         None => EmbeddedAuthority::from_env(),
@@ -1486,6 +1487,23 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                 run_reports(&a, names.clone(), herd.clone(), *all, *since, *tail)
             }),
         ),
+        Command::Stats {
+            herd,
+            since,
+            until,
+            json,
+        } => (
+            "stats",
+            run_stats(
+                joined_authority().map(|(a, _)| a),
+                herd.clone(),
+                usage::Window {
+                    since: *since,
+                    until: *until,
+                },
+                *json,
+            ),
+        ),
         Command::Watch { herds, timeout, .. } => (
             "watch",
             run_joined_watch(herds, timeout.map(Duration::from_secs)),
@@ -1523,6 +1541,12 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                 },
             ),
         ),
+        Command::Herd {
+            action: HerdAction::Get { herd, key },
+        } => (
+            "herd",
+            run_joined_request(Some(herd), &Request::HerdGet { key: key.clone() }),
+        ),
         Command::Resume { herds } => (
             "resume",
             run_joined_request(herds.herd.as_ref(), &Request::Resume),
@@ -1533,13 +1557,6 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "shepherd claim",
             Err(anyhow!(
                 "`shepherd claim --split` writes herd files, which stay on the herd's host; \
-                 this machine is joined to {url} (D277)"
-            )),
-        ),
-        Command::Read { .. } => (
-            "read",
-            Err(anyhow!(
-                "`read` shows a member's pane, which stays on the herd's host; \
                  this machine is joined to {url} (D277)"
             )),
         ),
@@ -1556,9 +1573,10 @@ fn hosts_members(command: &Command) -> Option<joined::Members> {
         Command::Broker { .. } | Command::LandWait { .. } => Some(joined::Members::Every),
         Command::Feed { .. } => Some(joined::Members::Own),
         // Every host's, so a member hosted elsewhere is refused by name, not unknown.
-        Command::Retire { .. } | Command::Release { .. } | Command::Revive { .. } => {
-            Some(joined::Members::Every)
-        }
+        Command::Retire { .. }
+        | Command::Release { .. }
+        | Command::Revive { .. }
+        | Command::Read { .. } => Some(joined::Members::Every),
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
         // Only a member this machine hosts gets here; every other restart is the herd's host's.
         Command::Restart { .. } | Command::RestartWait { .. } => Some(joined::Members::Own),
@@ -1605,7 +1623,7 @@ fn host_only(command: &Command) -> Option<&'static str> {
 }
 
 /// Whether `command` restarts a member this machine hosts, whose pane only it
-/// can reach (D411), joined to the authority at `url`.
+/// can reach (D412), joined to the authority at `url`.
 fn restarts_here(command: &Command, url: &str) -> bool {
     match command {
         Command::Restart { own: true, .. } => in_own_lead(url),

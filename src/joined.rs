@@ -1487,12 +1487,14 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         "pane.state" if matches!(body["state"].as_str(), Some("blocked" | "gone")) => {
             vec![format!("{member} {} (herd {herd})", text("state"))]
         }
-        "request.done" if !applied_host_verb(body) => vec![format!(
-            "request {} done (herd {herd}): exit {}, {}",
-            text("verb"),
-            body["code"],
-            text("message")
-        )],
+        "request.done" if !applied_host_verb(body) && body["verb"] != requests::HERD_GET => {
+            vec![format!(
+                "request {} done (herd {herd}): exit {}, {}",
+                text("verb"),
+                body["code"],
+                text("message")
+            )]
+        }
         _ => vec![],
     }
 }
@@ -1500,7 +1502,7 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
 /// A host verb's answer is news only when it failed: every stop hook on a host sends one.
 fn applied_host_verb(body: &Value) -> bool {
     let verb = body["verb"].as_str().unwrap_or_default();
-    body["code"] == 0 && crate::host_loop::requests::HOST_VERBS.contains(&verb)
+    body["code"] == 0 && requests::HOST_VERBS.contains(&verb)
 }
 
 fn wakes(entry: &Entry) -> bool {
@@ -2083,6 +2085,26 @@ mod watch_tests {
                 "request pane_state done (herd alpha): exit 2, refused: lh-1 runs on desktop, not laptop"
             ]
         );
+    }
+
+    #[test]
+    fn a_herd_gets_answer_wakes_no_watch_whatever_its_code() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        for (code, message, id) in [
+            (0, "\"/r\"", "authority:done-1"),
+            (1, "max is not set in alpha", "authority:done-2"),
+        ] {
+            let get = json!({"kind": "request", "verb": "herd_get", "key": "max"});
+            let done = json!({
+                "kind": "request.done", "verb": "herd_get", "code": code, "message": message,
+            });
+            desktop.requested("alpha", get, &[(id, Value::Null)], done);
+            assert_eq!(watched(&desktop, state.path(), &[]), None, "{message}");
+        }
     }
 
     #[test]

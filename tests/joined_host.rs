@@ -722,3 +722,31 @@ fn a_joined_machines_lead_restarts_itself_here_and_queues_its_writes() {
     assert_eq!(laptop.ledger()["lead-alpha-laptop"]["session_id"], "s2");
     assert!(!handoffs.join("handoff.md").exists());
 }
+
+#[test]
+fn a_joined_machine_reads_its_own_members_pane_and_refuses_a_desktop_members_naming_its_host() {
+    let laptop = Laptop::new(desktop_member("pr-1"));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let queued = laptop.outbox();
+    let agents = r#"{"result": {"agents": [{"name": "pr-7", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "working", "agent_session": {"value": "s1"}}]}}"#;
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2 $3\" in\n  \"agent list \") echo '{agents}' ;;\n  \
+             \"agent read w1:p1\") echo 'running the tests' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+
+    let own = laptop.run(&["read", "pr-7"], "");
+    let desktops = laptop.run(&["read", "pr-1"], "");
+
+    succeeded(&own);
+    assert_eq!(String::from_utf8_lossy(&own.stdout), "running the tests\n");
+    assert_eq!(laptop.outbox(), queued);
+    assert_eq!(
+        String::from_utf8_lossy(&desktops.stderr),
+        "loopherd read: refused: pr-1 runs on desktop.lan; run it there\n"
+    );
+    assert_eq!(desktops.status.code(), Some(1));
+    assert!(desktops.stdout.is_empty());
+}

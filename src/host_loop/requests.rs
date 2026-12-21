@@ -67,6 +67,9 @@ pub enum Request {
     },
     Resume,
     MarkRead,
+    HerdGet {
+        key: String,
+    },
     MemberSet {
         member: String,
         record: Box<AgentRecord>,
@@ -134,6 +137,9 @@ pub enum Request {
     },
 }
 
+/// The verb that reads a value of the herd's file, whose answer is news only to its sender.
+pub const HERD_GET: &str = "herd_get";
+
 /// The verbs a member's host sends to write that member's stores here.
 pub const HOST_VERBS: [&str; 8] = [
     "member_set",
@@ -154,6 +160,7 @@ impl Request {
             Request::Pause { .. } => "pause",
             Request::Resume => "resume",
             Request::MarkRead => "mark_read",
+            Request::HerdGet { .. } => HERD_GET,
             Request::MemberSet { .. } => "member_set",
             Request::MemberRemoved { .. } => "member_removed",
             Request::MailboxAppend { .. } => "mailbox_append",
@@ -188,6 +195,7 @@ impl Request {
             | Request::Pause { .. }
             | Request::Resume
             | Request::MarkRead
+            | Request::HerdGet { .. }
             | Request::Add { .. }
             | Request::Retire { .. }
             | Request::Release { .. }
@@ -214,6 +222,7 @@ impl Request {
             }
             Request::Pause { reason } => body["reason"] = json!(reason),
             Request::Resume | Request::MarkRead => {}
+            Request::HerdGet { key } => body["key"] = json!(key),
             Request::MemberSet { record, .. } => body["record"] = json!(record),
             Request::MemberRemoved { .. } | Request::HandoffSetAside { .. } => {}
             Request::MailboxAppend { index, entry, .. } => {
@@ -322,6 +331,7 @@ impl Request {
             }),
             Some("resume") => Ok(Request::Resume),
             Some("mark_read") => Ok(Request::MarkRead),
+            Some(HERD_GET) => Ok(Request::HerdGet { key: text("key")? }),
             Some("member_set") => Ok(Request::MemberSet {
                 member: text("member")?,
                 record: parsed(body, "record")?,
@@ -403,7 +413,7 @@ impl Request {
                 card: text("card")?,
             }),
             _ => Err(format!(
-                "refused: the host runs only tell, feed, pause, resume, mark_read, reserve, the member verbs \
+                "refused: the host runs only tell, feed, pause, resume, mark_read, herd_get, reserve, the member verbs \
                  {} and the host verbs {}, not {}",
                 MEMBER_VERBS.join(", "),
                 HOST_VERBS.join(", "),
@@ -1048,6 +1058,10 @@ impl Desk<'_> {
                 );
                 Ok(0)
             }
+            Request::HerdGet { key } => crate::herd::get(self.paths, herd, &key).map(|value| {
+                kept.0.push(value);
+                0
+            }),
             member_verb @ (Request::Add { .. }
             | Request::Retire { .. }
             | Request::Release { .. }
@@ -2063,6 +2077,31 @@ mod tests {
 
         assert_eq!(done_of(&host, "alpha").0, 2);
         assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn a_herd_get_answers_the_hosts_herd_file_value_and_is_refused_without_a_key() {
+        let host = Host::new();
+        let definition = "repo = \"/r\"\n[lead]\nprompt = \"go\"\nmerge = false\n";
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", definition, &[]).unwrap();
+        for (n, key) in [json!("lead.merge"), json!("lead.install"), Value::Null]
+            .into_iter()
+            .enumerate()
+        {
+            let get = json!({"kind": "request", "verb": "herd_get", "key": key});
+            host.send("gamma", &format!("laptop-{n}"), get);
+        }
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            codes(&host, "gamma"),
+            [
+                (0, "false".into()),
+                (1, "lead.install is not set in gamma".into()),
+                (2, "a \"herd_get\" request needs key".into()),
+            ]
+        );
     }
 
     #[test]
@@ -3605,6 +3644,9 @@ mod tests {
             },
             Request::Resume,
             Request::MarkRead,
+            Request::HerdGet {
+                key: "queue.max".into(),
+            },
             Request::MemberRemoved {
                 member: "lt-1".into(),
             },
@@ -3671,6 +3713,7 @@ mod tests {
                 json!({"kind": "request", "verb": "pause", "reason": "lunch"}),
                 json!({"kind": "request", "verb": "resume"}),
                 json!({"kind": "request", "verb": "mark_read"}),
+                json!({"kind": "request", "verb": "herd_get", "key": "queue.max"}),
                 json!({"kind": "request", "verb": "member_removed", "member": "lt-1"}),
                 json!({"kind": "request", "verb": "mark_removed", "member": "lt-1", "mark": "pr"}),
                 json!({"kind": "request", "verb": "handoff_written", "member": "lt-1", "written_at": "2026-12-17T10:00:00Z"}),

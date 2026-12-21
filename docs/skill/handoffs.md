@@ -87,7 +87,7 @@ arrives, restart the lead yourself; the locks make that safe beside a
 waiter. A note naming a revive's start is the exception: after a revive,
 forcing it is the human's, only as `loopherd docs revive` says. A lead on a joined machine runs `restart --self` there too; when it needs
 restarting by hand, that machine's shepherd does it (`loopherd restart
-<name>` runs there for its own members, D411).
+<name>` runs there for its own members, D412).
 
 A lead getting ready for a revive keeps its watch armed, so its handoff
 gets no `finished` and no `start`, and its stops read `paused` while the
