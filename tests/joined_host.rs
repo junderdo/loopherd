@@ -682,10 +682,7 @@ fn a_joined_machines_lead_restarts_itself_here_and_queues_its_writes() {
         "lead-alpha-laptop",
         "alpha",
     );
-    // A broker refuses to start under its lead's Claude, which this test process then stands in for.
-    write_lead(alive());
-    let claude = std::process::id().to_string();
-    let in_lead = [("HERDR_PANE_ID", "w1:p-lead"), ("CLAUDE_PID", &claude)];
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
     succeeded(&laptop.run_in(&in_lead, &["report", "--kind", "handoff", "at step 3"], ""));
 
     let out = laptop.run_in(&in_lead, &["restart", "--self"], "");
@@ -696,12 +693,17 @@ fn a_joined_machines_lead_restarts_itself_here_and_queues_its_writes() {
         said.starts_with("lead-alpha-laptop restarts in this pane once"),
         "{said}"
     );
+    // A broker and its waiter refuse to start under their lead's Claude, so this
+    // test process stands in for that Claude only once the waiter holds its claim.
+    write_lead(alive());
+    let claude = std::process::id().to_string();
+    let in_claude = [in_lead[0], ("CLAUDE_PID", &claude)];
     let before_stop = laptop.outbox().len();
     let stop = json!({
         "session_id": "s1", "hook_event_name": "Stop", "stop_hook_active": false,
         "background_tasks": [], "session_crons": [],
     });
-    succeeded(&laptop.run_in(&in_lead, &["stop-hook"], &stop.to_string()));
+    succeeded(&laptop.run_in(&in_claude, &["stop-hook"], &stop.to_string()));
 
     let restarted = |line: &Value| line["body"]["record"]["session_id"] == "s2";
     let started = |line: &Value| line["body"]["entry"]["kind"] == "start";
