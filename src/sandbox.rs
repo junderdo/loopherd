@@ -292,13 +292,15 @@ fn npm_helpers(claude: Option<&Path>) -> Vec<Filter> {
         .collect()
 }
 
-/// `command`'s output, with no stdin, run in its own process group; once it,
+/// `command`'s output, with no stdin, run in a [lasting dir](crate::dirs::lasting)
+/// and its own process group; once it,
 /// or a descendant holding its output, has run `secs` seconds the group is
 /// killed and this errs `TimedOut`.
 fn output_within(
     command: &mut std::process::Command,
     secs: u64,
 ) -> std::io::Result<std::process::Output> {
+    command.current_dir(crate::dirs::lasting(crate::dirs::env));
     crate::shell::run_within(command, std::time::Duration::from_secs(secs))
         .map_err(std::io::Error::other)?
         .ok_or_else(|| {

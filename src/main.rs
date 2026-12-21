@@ -3028,6 +3028,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         reserver()?;
         return Ok(0);
     }
+    broker::leave_callers_dir(&paths, lead)?;
     let path = env
         .iter()
         .find(|(name, _)| name == "PATH")
