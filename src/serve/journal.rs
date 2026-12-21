@@ -20,6 +20,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::herd_log::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot};
+use crate::lock::{self, Lock};
 use crate::platform::{self, Create};
 
 const MAX_HERD_NAME: usize = 200;
@@ -28,6 +29,9 @@ const ESCAPED: &str = "journal";
 const LITERAL: &str = "jsonl";
 const LOCK_FILE: &str = ".lock";
 const LOCK_POLL: Duration = Duration::from_millis(20);
+/// Held by whoever opens or probes the log without serving it, so its holder knows that a held `LOCK_FILE` means `serve`.
+const TURN_FILE: &str = ".unserved.lock";
+const TURN_WAIT: Duration = Duration::from_secs(4);
 const WINDOWS_DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
 
 /// The herds that have a journal file, each by the path its writes go to.
@@ -49,6 +53,8 @@ pub struct JournaledLog {
     journals: Mutex<Journals>,
     broken: AtomicBool,
     _lock: DirLock,
+    /// Kept until `_lock`, dropped before it, is free again.
+    _turn: Option<Lock>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,31 +71,40 @@ impl JournaledLog {
         Self::open_within(dir, fold, Duration::ZERO)
     }
 
-    /// As [`JournaledLog::open_if_free`], refusing while another holds the log.
+    /// Opens the log to serve it, waiting up to `wait` for a reserve that is
+    /// reading it; refuses while another authority serves it.
     pub fn open_within(dir: &Path, fold: Fold, wait: Duration) -> Result<Self> {
-        Self::open_if_free(dir, fold, wait)?
-            .with_context(|| format!("another authority is serving {}", dir.display()))
-    }
-
-    /// Takes the directory's lock for this process, waiting up to `wait` for
-    /// it; `None` while an authority serves it.
-    pub fn open_if_free(dir: &Path, fold: Fold, wait: Duration) -> Result<Option<Self>> {
-        platform::create_private_dir_all(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
+        create(dir)?;
         let deadline = Instant::now() + wait;
-        let lock = loop {
+        loop {
             match lock_dir(dir)? {
-                Some(lock) => break lock,
-                None if Instant::now() >= deadline => return Ok(None),
+                Some(lock) => return Self::replayed(dir, fold, lock, None),
+                None if Instant::now() >= deadline => {
+                    bail!("another authority is serving {}", dir.display())
+                }
                 None => std::thread::sleep(LOCK_POLL),
             }
-        };
+        }
+    }
+
+    /// Opens the log for this machine's own reserve while no authority serves
+    /// it, after any other reserve or probe here; `None` while one does.
+    pub fn open_unserved(dir: &Path, fold: Fold) -> Result<Option<Self>> {
+        create(dir)?;
+        let turn = turn(dir)?;
+        lock_dir(dir)?
+            .map(|lock| Self::replayed(dir, fold, lock, Some(turn)))
+            .transpose()
+    }
+
+    fn replayed(dir: &Path, fold: Fold, lock: DirLock, turn: Option<Lock>) -> Result<Self> {
         let log = JournaledLog {
             dir: dir.to_path_buf(),
             memory: InProcessLog::new(fold),
             journals: Mutex::default(),
             broken: AtomicBool::new(false),
             _lock: lock,
+            _turn: turn,
         };
         let mut journals = Journals::default();
         let listed = fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
@@ -116,7 +131,7 @@ impl JournaledLog {
             journals.hold(herd, path, None);
         }
         *log.journals.lock().unwrap() = journals;
-        Ok(Some(log))
+        Ok(log)
     }
 
     #[cfg(test)]
@@ -386,6 +401,7 @@ pub fn is_served(dir: &Path) -> Result<bool> {
     let Some(key) = found(dir_key(dir)).with_context(read)? else {
         return Ok(false);
     };
+    let _turn = turn(dir)?;
     // Held past the probe: closing the lock file here would release a lock this process took meanwhile.
     let serving = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
     if serving.contains(&key) {
@@ -396,6 +412,17 @@ pub fn is_served(dir: &Path) -> Result<bool> {
         return Ok(false);
     };
     is_locked(&file).with_context(|| format!("check the lock in {}", dir.display()))
+}
+
+fn create(dir: &Path) -> Result<()> {
+    platform::create_private_dir_all(dir).with_context(|| format!("create {}", dir.display()))
+}
+
+fn turn(dir: &Path) -> Result<Lock> {
+    let path = dir.join(TURN_FILE);
+    lock::open(&path)
+        .and_then(|file| Lock::wait(file, TURN_WAIT))
+        .with_context(|| format!("wait for another loopherd reading {}", path.display()))
 }
 
 fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {

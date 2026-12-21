@@ -15,9 +15,6 @@ use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, WriteIds};
 use crate::serve;
 
-/// How long a reserve waits for the log of a `serve` that's down, which another command may be probing.
-const FREE_WAIT: Duration = Duration::from_millis(100);
-
 pub struct Addressed {
     label: String,
     pairing: Box<dyn Fn() -> Result<serve::Joined> + Sync>,
@@ -117,7 +114,7 @@ impl Reserve for Addressed {
     /// host itself, while no `serve` holds the log, reserved in the log here.
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
         if let Some(dir) = &self.own_log
-            && let Some(log) = serve::JournaledLog::open_if_free(dir, herd_state::fold, FREE_WAIT)?
+            && let Some(log) = serve::JournaledLog::open_unserved(dir, herd_state::fold)?
         {
             let reserved = self.reserve_in(&log, herd, member, card)?;
             return Ok((reserved, CheckedBy::OwnLog));
@@ -339,6 +336,63 @@ mod tests {
 
         assert!(error.starts_with("reach https://127.0.0.1:"), "{error}");
         assert!(serving.herds().unwrap().is_empty());
+    }
+
+    /// Runs `ask` while a reserve on this machine holds the log for half a second.
+    fn during_a_slow_reserve<T: Send>(desk: &Desk, ask: impl FnOnce() -> T + Send) -> T {
+        let dir = serve::log_dir(desk.dir.path());
+        let reserving = serve::JournaledLog::open_unserved(&dir, herd_state::fold)
+            .unwrap()
+            .unwrap();
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(ask);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(reserving);
+            asked.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_reserve_waits_out_another_on_this_machine_and_never_takes_it_for_serve() {
+        let desk = Desk::new();
+        let started = Instant::now();
+
+        let answer = during_a_slow_reserve(&desk, || desk.reserve().unwrap());
+
+        assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_request_during_a_reserve_on_this_machine_still_finds_serve_down() {
+        let desk = Desk::new();
+        let started = Instant::now();
+
+        let error = during_a_slow_reserve(&desk, || desk.desk.away("alpha").unwrap_err());
+
+        assert_eq!(
+            error.to_string(),
+            "the authority is down; start `loopherd authority serve`"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn reserves_racing_on_one_machine_while_serve_is_down_are_all_granted_here() {
+        let desk = Desk::new();
+        let names: Vec<String> = (1..=8).map(|n| format!("pr-{n}")).collect();
+
+        std::thread::scope(|scope| {
+            for name in &names {
+                let reserve = || desk.desk.reserve("alpha", name, "7").unwrap();
+                scope.spawn(move || {
+                    assert_eq!(reserve(), (Reserved::Granted, CheckedBy::OwnLog));
+                });
+            }
+        });
+
+        let state = desk.log().snapshot("alpha").unwrap().state;
+        assert_eq!(state["reservations"].as_object().unwrap().len(), 8);
     }
 
     #[test]
