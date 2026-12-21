@@ -3306,7 +3306,8 @@ pub(crate) fn is_github_name(name: &str) -> bool {
 
 /// `wanted` if gh is logged in as it, else the logged-in account named
 /// `owner` (the remote's owner, or a re-run's account), asked on a terminal
-/// from the logged-in ones, defaulting to the only one when none matches.
+/// from the logged-in ones, defaulting to the only one when none matches and
+/// saying that it isn't the owner.
 fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String> {
     let logins = gh_logins()?;
     let logins: Vec<&str> = logins.iter().map(String::as_str).collect();
@@ -3322,14 +3323,20 @@ fn account(owner: &str, wanted: Option<&str>, ask: &ask::Asker) -> Result<String
     if wanted.is_none() && !ask.terminal && logged_in(owner).is_none() {
         return Err(unmatched.into());
     }
-    let default = match (logged_in(owner), logins.as_slice()) {
-        (Some(login), _) => Some(*login),
-        (None, [only]) => Some(*only),
-        (None, _) => None,
+    let (default, explanation) = match (logged_in(owner), logins.as_slice()) {
+        (Some(login), _) => (Some(*login), explain::GH_ACCOUNT.to_string()),
+        (None, [only]) => (
+            Some(*only),
+            format!(
+                "{}\nThe remote owner is {owner}, but gh is logged in only as {only}, the default here.",
+                explain::GH_ACCOUNT
+            ),
+        ),
+        (None, _) => (None, explain::GH_ACCOUNT.to_string()),
     };
     ask.value(
         &format!("gh account (logged in: {found})"),
-        explain::GH_ACCOUNT,
+        &explanation,
         wanted,
         default,
         &format!(
