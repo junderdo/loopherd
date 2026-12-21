@@ -1,11 +1,15 @@
 //! A joined machine runs its own members of the authority's herds in its own
 //! herdr, and queues their writes for the authority as host verbs.
 
+mod brokers;
 mod fakes;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use brokers::Broker;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -99,19 +103,13 @@ impl Laptop {
 
     fn run_in(&self, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Output {
         use std::io::Write;
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        let mut child = self
+            .loopherd()
             .args(args)
-            .env_clear()
-            .envs(fakes::base_env())
-            .env("HOME", self.root.path())
-            .env("LOOPHERD_CONFIG_DIR", self.config())
-            .env("XDG_STATE_HOME", self.root.path().join("state"))
-            .env("HERDR_SOCKET_PATH", "/run/laptop/herdr.sock")
-            .env("PATH", fakes::path_with([self.bin()]))
             .envs(env.iter().copied())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child
@@ -121,6 +119,19 @@ impl Laptop {
             .write_all(stdin.as_bytes())
             .unwrap();
         child.wait_with_output().unwrap()
+    }
+
+    fn loopherd(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopherd"));
+        command
+            .env_clear()
+            .envs(fakes::base_env())
+            .env("HOME", self.root.path())
+            .env("LOOPHERD_CONFIG_DIR", self.config())
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("HERDR_SOCKET_PATH", "/run/laptop/herdr.sock")
+            .env("PATH", fakes::path_with([self.bin()]));
+        command
     }
 
     fn ledger(&self) -> Value {
@@ -581,14 +592,39 @@ fn a_joined_machine_runs_the_restart_of_a_lead_it_hosts_here() {
 }
 
 #[test]
-fn a_joined_machine_still_refuses_to_restart_a_desktop_lead_or_its_own_worker() {
-    let mut desktop_lead = desktop_member("lead-alpha");
-    desktop_lead["lead-alpha"]["role"] = json!("lead");
-    let laptop = Laptop::new(desktop_lead);
+fn a_joined_machine_runs_the_restart_of_its_own_worker_here() {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let handoffs = laptop.state().join("handoffs/pr-7");
+    fs::create_dir_all(&handoffs).unwrap();
+    fs::write(handoffs.join("handoff.md"), "step 3\n").unwrap();
+
+    let out = laptop.run(&["restart", "pr-7"], "");
+
+    // It reaches restart's own checks against this machine's herdr, whose fake has no agents.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "loopherd restart: no live agent is named pr-7; run loopherd revive first\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn a_joined_machine_refuses_to_restart_a_desktop_member_or_itself_outside_its_own_lead() {
+    let mut desktop = desktop_member("lead-alpha");
+    desktop["lead-alpha"]["role"] = json!("lead");
+    desktop["pr-1"] = desktop_member("pr-1")["pr-1"].take();
+    let laptop = Laptop::new(desktop);
     succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
 
-    for name in ["lead-alpha", "pr-7", "nobody"] {
-        let out = laptop.run(&["restart", name], "");
+    for args in [
+        ["restart", "lead-alpha"],
+        ["restart", "pr-1"],
+        ["restart", "nobody"],
+        ["restart", "--self"],
+    ] {
+        // The pane pr-7 has here and the desktop's members have there.
+        let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p1")], &args, "");
 
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
@@ -596,10 +632,95 @@ fn a_joined_machine_still_refuses_to_restart_a_desktop_lead_or_its_own_worker() 
                 "loopherd restart: `restart` runs on the herd's host; this machine is joined \
                  to {URL} (D277)\n"
             ),
-            "{name}"
+            "{args:?}"
         );
-        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
     }
+}
+
+/// Herdr with an idle `lead-alpha-laptop`, whose `/clear` records session `s2`
+/// in `ledger`, as Claude's SessionStart hook would.
+fn herdr_with_a_lead_that_clears(ledger: &std::path::Path) -> String {
+    let ledger = fakes::sh_path(ledger);
+    let agent = r#"{"name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "tab_id": "w1:t1", "workspace_id": "w1", "agent_status": "idle", "agent_session": {"value": "s1"}}"#;
+    let cases = format!(
+        r#"case "$1 $2" in
+  "agent list") echo '{{"result": {{"agents": [{agent}]}}}}'; exit ;;
+esac
+case "$*" in
+  "agent prompt lead-alpha-laptop /clear"*) sed -i 's/"s1"/"s2"/' "{ledger}" ;;
+esac
+"#
+    );
+    HERDR.replacen("case ", &format!("{cases}case "), 1)
+}
+
+#[test]
+fn a_joined_machines_lead_restarts_itself_here_and_queues_its_writes() {
+    let laptop = Laptop::with_herd(
+        json!({}),
+        "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n",
+    );
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        herdr_with_a_lead_that_clears(&laptop.state().join("ledger.json")),
+    );
+    fs::create_dir_all(laptop.state()).unwrap();
+    let write_lead = |process| {
+        let mut lead = laptop_lead(process);
+        lead["session_id"] = json!("s1");
+        let ledger = json!({"lead-alpha-laptop": lead});
+        fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    };
+    write_lead(Value::Null);
+    let handoffs = laptop.state().join("handoffs/lead-alpha-laptop");
+    fs::create_dir_all(&handoffs).unwrap();
+    fs::write(handoffs.join("handoff.md"), "step 3\n").unwrap();
+    let _broker = Broker::start(
+        laptop.loopherd(),
+        &laptop.config(),
+        "lead-alpha-laptop",
+        "alpha",
+    );
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
+    succeeded(&laptop.run_in(&in_lead, &["report", "--kind", "handoff", "at step 3"], ""));
+
+    let out = laptop.run_in(&in_lead, &["restart", "--self"], "");
+
+    succeeded(&out);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.starts_with("lead-alpha-laptop restarts in this pane once"),
+        "{said}"
+    );
+    // A broker and its waiter refuse to start under their lead's Claude, so this
+    // test process stands in for that Claude only once the waiter holds its claim.
+    write_lead(alive());
+    let claude = std::process::id().to_string();
+    let in_claude = [in_lead[0], ("CLAUDE_PID", &claude)];
+    let before_stop = laptop.outbox().len();
+    let stop = json!({
+        "session_id": "s1", "hook_event_name": "Stop", "stop_hook_active": false,
+        "background_tasks": [], "session_crons": [],
+    });
+    succeeded(&laptop.run_in(&in_claude, &["stop-hook"], &stop.to_string()));
+
+    let restarted = |line: &Value| line["body"]["record"]["session_id"] == "s2";
+    let started = |line: &Value| line["body"]["entry"]["kind"] == "start";
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let queued = laptop.outbox().split_off(before_stop);
+        if queued.iter().any(restarted) && queued.iter().any(started) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never queued the restart: {queued:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(laptop.ledger()["lead-alpha-laptop"]["session_id"], "s2");
+    assert!(!handoffs.join("handoff.md").exists());
 }
 
 #[test]
