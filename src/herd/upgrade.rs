@@ -12,7 +12,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 use super::edit::edit;
 use super::{NEW_CARDS, Paths, SwitchValues, expand_home, lead_defaults, load, rename_new_cards};
 use crate::authority::{Backed, Backups};
-use prompt::{Anchored, Place, Placed, PromptEdit};
+use prompt::{Anchored, Place, Placed, PromptEdit, Reworded};
 
 mod gh_account;
 mod prompt;
@@ -109,7 +109,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 12] = [
+static MIGRATIONS: [Migration; 13] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -194,6 +194,13 @@ static MIGRATIONS: [Migration; 12] = [
                       keeping its value; loopherd still reads new_cards.",
         lead_reads_at_start: true,
         state: new_tasks,
+    },
+    Migration {
+        id: "grill-focus-shepherd",
+        explanation: "Has the grill send the human back with `loopherd focus-shepherd`, which focuses\n\
+                      the shepherd only while they're still in the grill's pane, not wherever they went.",
+        lead_reads_at_start: false,
+        state: |herd| table_prompt(herd, &["template", "grill"], &GRILL_FOCUS_SHEPHERD),
     },
 ];
 
@@ -600,6 +607,32 @@ const REVIEW_ROUNDS: Anchored = Anchored {
     text: "Your review-round limit: {review_rounds}.\n\n",
 };
 
+/// The grill's rule on loopherd commands and its last step, as init wrote them
+/// before `focus-shepherd`, and as it writes them now.
+const GRILL_FOCUS_SHEPHERD: Reworded = Reworded {
+    has: "loopherd focus-shepherd",
+    needs: "herdr agent focus {shepherd_pane}",
+    sentences: &[
+        (
+            "Run no `loopherd` command but the one\n\
+             `report` under Outcome: no `feed`, `tell`, `add`, `spawn` or `retire`; the\n\
+             human is here.",
+            "Run no `loopherd` command but\n\
+             `report` under Outcome and `focus-shepherd` at the end: no `feed`, `tell`,\n\
+             `add`, `spawn` or `retire`; the human is here.",
+        ),
+        (
+            "`herdr agent focus {shepherd_pane}` to send them back. If that names no\n\
+             pane, tell them to switch back themselves.",
+            "`loopherd focus-shepherd` to send them back. It focuses the shepherd only\n\
+             while the human is still in this pane, and says what it did: on `focused no\n\
+             shepherd`, tell them to switch back themselves; on `left focus alone`, they\n\
+             have moved on, so leave them be.",
+        ),
+    ],
+    place: "in place of its rule on loopherd commands and its `herdr agent focus` step",
+};
+
 const DRAINED: Anchored = Anchored {
     has: "{herd} drained",
     anchor: "re-arm after every exit.",
@@ -609,19 +642,24 @@ const DRAINED: Anchored = Anchored {
 
 /// `edit` made in the lead's prompt, inline or in its prompt file.
 fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
-    let Some(lead) = herd.doc.get("lead").and_then(Item::as_table_like) else {
+    table_prompt(herd, &["lead"], edit)
+}
+
+/// `edit` made in the prompt of the table at `at`, inline or in its prompt file.
+fn table_prompt(herd: &Herd, at: &'static [&'static str], edit: &'static dyn PromptEdit) -> State {
+    let Some(table) = table_at(herd.doc, at) else {
         return State::Current;
     };
     // How often the anchor appears; none when the quoting can't hold the change.
-    let (matches, source, prompt) = match (lead.get("prompt"), lead.get("prompt_file")) {
+    let (matches, source, prompt) = match (table.get("prompt"), table.get("prompt_file")) {
         (Some(inline), _) => {
             let prompt = inline.as_str().unwrap_or_default().to_string();
-            let source = "[lead]'s prompt".to_string();
+            let source = format!("[{}]'s prompt", at.join("."));
             match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
                 None | Some(Placed::Has) => return State::Current,
                 Some(Placed::Edited(_)) => {
-                    return State::Pending(vec![Change::Herd(Box::new(|doc| {
-                        place_inline(doc, edit)
+                    return State::Pending(vec![Change::Herd(Box::new(move |doc| {
+                        place_inline(doc, at, edit)
                     }))]);
                 }
                 Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
@@ -662,18 +700,29 @@ fn lead_prompt(herd: &Herd, edit: &'static dyn PromptEdit) -> State {
     }
 }
 
+/// The table at the path of keys `at`, such as `["template", "grill"]`.
+fn table_at<'a>(doc: &'a DocumentMut, at: &[&str]) -> Option<&'a dyn toml_edit::TableLike> {
+    at.iter()
+        .try_fold(doc.as_item(), |item, key| item.get(key))?
+        .as_table_like()
+}
+
 /// Makes `edit` in the inline prompt as it reads now, so a hand edit made
 /// while the offer waited is kept.
-fn place_inline(doc: &mut DocumentMut, edit: &dyn PromptEdit) {
-    let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) else {
+fn place_inline(doc: &mut DocumentMut, at: &[&str], edit: &dyn PromptEdit) {
+    let table = at
+        .iter()
+        .try_fold(doc.as_item_mut(), |item, key| item.get_mut(key))
+        .and_then(Item::as_table_like_mut);
+    let Some(table) = table else {
         return;
     };
-    let placed = lead
+    let placed = table
         .get("prompt")
         .and_then(Item::as_value)
         .and_then(|v| edit.place_in_toml(v));
     if let Some(Placed::Edited(new)) = placed {
-        lead.insert("prompt", Item::Value(new));
+        table.insert("prompt", Item::Value(new));
     }
 }
 
@@ -1929,6 +1978,68 @@ merge = false # the human merges
                              prompt = \"batch\"\n\n[template.groom]\nparams = []\n\
                              slot = false\nprompt = \"groom\"\n\n[template.issue]\nparams = [\"number\"]\n\
                              prompt = \"work {number}\"\ndone = \"exit 0\"\n";
+
+    /// A herd with init's grill, whose prompt file holds `prompt`.
+    fn grilled(prompt: &str) -> (tempfile::TempDir, Paths) {
+        let (dir, paths) = herds(&format!(
+            "{GRILLLESS}\n[template.grill]\nparams = [\"number\"]\nattended = true\n\
+             prompt_file = \"h-grill.md\"\n"
+        ));
+        fs::write(paths.herds_dir().join("h-grill.md"), prompt).unwrap();
+        (dir, paths)
+    }
+
+    /// Init's grill prompt as it was before `focus-shepherd`.
+    fn grill_before_focus_shepherd() -> String {
+        let mut prompt = include_str!("../init/grill.md").to_string();
+        for (old, new) in GRILL_FOCUS_SHEPHERD.sentences {
+            assert_eq!(prompt.matches(new).count(), 1, "init's grill lacks {new:?}");
+            prompt = prompt.replace(new, old);
+        }
+        prompt
+    }
+
+    #[test]
+    fn a_yes_rewords_a_grill_prompt_init_wrote_before_focus_shepherd_to_inits_text_now() {
+        let (_dir, paths) = grilled(&grill_before_focus_shepherd());
+
+        let printed = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(
+            printed.starts_with("grill-focus-shepherd — Has the grill send the human back"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("-`herdr agent focus {shepherd_pane}` to send them back."),
+            "{printed}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
+            include_str!("../init/grill.md")
+        );
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn a_grill_prompt_written_by_hand_is_shown_the_new_step_and_left_alone() {
+        let mine = "Grill {number}, then run `herdr agent focus {shepherd_pane}`.\n";
+        let (_dir, paths) = grilled(mine);
+
+        let printed = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(printed.contains("grill-focus-shepherd — "), "{printed}");
+        assert!(
+            printed.contains("`loopherd focus-shepherd` to send them back."),
+            "{printed}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.herds_dir().join("h-grill.md")).unwrap(),
+            mine
+        );
+    }
 
     #[test]
     fn a_herd_without_a_grill_is_offered_one_and_a_yes_writes_the_template_and_its_prompt() {

@@ -527,6 +527,15 @@ enum Command {
         /// `.gitattributes` marks `lockable`.
         path: String,
     },
+    /// Focus the live shepherd's pane, as the herd view's `s` finds it, only
+    /// while the human is still looking at the given pane; otherwise change
+    /// nothing. Always exits 0, saying what it did, so an attended member can
+    /// tell the human to switch back themselves when it focused nothing.
+    FocusShepherd {
+        /// The pane the human must be on; defaults to $HERDR_PANE_ID.
+        #[arg(long, value_name = "PANE")]
+        if_on: Option<String>,
+    },
     /// Print members' unread reports, questions first, and mark them read.
     Reports {
         /// Only these members, retired ones included.
@@ -1320,6 +1329,10 @@ fn main() -> ExitCode {
             state().and_then(|mut a| run_report(&mut a, kind, as_name, &text)),
         ),
         Command::Handoff => ("handoff", run_handoff(state())),
+        Command::FocusShepherd { if_on } => (
+            "focus-shepherd",
+            state().and_then(|a| run_focus_shepherd(&a, if_on)),
+        ),
         Command::Lock { path } => ("lock", state().and_then(|a| run_lock(&a, &path))),
         Command::Reports {
             names,
@@ -2531,6 +2544,41 @@ fn run_view_beside_shepherd(authority: &EmbeddedAuthority) -> Result<i32> {
         view_pane::Opened::Popup { why } => println!("opened the view in the popup: {why}"),
     }
     Ok(0)
+}
+
+fn run_focus_shepherd(authority: &EmbeddedAuthority, if_on: Option<String>) -> Result<i32> {
+    let pane = if_on
+        .or_else(own_pane)
+        .context("refused: no pane to check; pass --if-on <pane>, or run it in a herdr pane")?;
+    let named = shepherd_of_pane(authority, &pane);
+    let named = (named != context::SHEPHERD).then(|| authority.shepherd().of(&named));
+    let shepherd = named.as_deref().unwrap_or(authority.shepherd());
+    let handback = shepherd_pane::hand_back(&CliHerdr, &process::ProcFs, shepherd, &pane);
+    println!("{handback}");
+    Ok(0)
+}
+
+/// The shepherd of the member in `pane`: its herd's, else the named shepherd
+/// that spawned it, else the one the herd view's `s` would bring up from here.
+fn shepherd_of_pane(authority: &EmbeddedAuthority, pane: &str) -> String {
+    let member = authority.ledger().entries().ok().and_then(|entries| {
+        entries
+            .into_values()
+            .find(|r| !r.retired && (r.pane_id == pane || r.env_pane_id.as_deref() == Some(pane)))
+    });
+    if let Some(named) = member
+        .as_ref()
+        .filter(|m| m.herd.is_none())
+        .and_then(|m| m.shepherd.clone())
+    {
+        return named;
+    }
+    let herd = member.and_then(|m| m.herd);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match Paths::of(authority) {
+        Ok(paths) => shepherd_pane::shepherd_for(&paths, herd.as_deref(), &cwd),
+        Err(_) => context::SHEPHERD.into(),
+    }
 }
 
 fn run_view_in_popup() -> Result<i32> {
