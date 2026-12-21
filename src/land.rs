@@ -4,6 +4,7 @@
 //! with `[lead] merge` off asks the human to. It wakes the lead with a `land`
 //! report when the land needs it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -130,9 +131,12 @@ pub struct Runs {
     /// A run yet to finish may still add checks: a job waiting on another
     /// reports none until it starts.
     pub unfinished: bool,
-    /// Each failed run as `workflow (conclusion)`. A run that failed before
-    /// starting a job, say on a broken workflow file, adds no check to the rollup.
+    /// Each workflow whose newest run failed, as `workflow (conclusion)`. A
+    /// run that failed before starting a job, say on a broken workflow file,
+    /// adds no check to the rollup.
     pub failed: Vec<String>,
+    /// Each workflow whose newest run was cancelled, as `workflow (cancelled)`.
+    pub cancelled: Vec<String>,
 }
 
 pub trait Github {
@@ -443,6 +447,13 @@ fn read(pr: u64, sha: &str, github: &dyn Github) -> Result<Read> {
         let why = format!("workflow runs failed: {}", runs.failed.join(", "));
         return Ok(Read::Over(Waited::Woken(why)));
     }
+    if view.checks.is_empty() && !runs.unfinished && !runs.cancelled.is_empty() {
+        let why = format!(
+            "workflow runs were cancelled before any check started: {}",
+            runs.cancelled.join(", ")
+        );
+        return Ok(Read::Over(Waited::Woken(why)));
+    }
     // An empty rollup is a push GitHub hasn't started checking yet.
     let pending = view.checks.is_empty()
         || view.checks.iter().any(|c| c.state == CheckState::Pending)
@@ -563,7 +574,7 @@ impl Github for GhCli {
     }
 
     fn runs(&self, sha: &str) -> Result<Runs> {
-        let fields = "status,conclusion,workflowName";
+        let fields = "databaseId,workflowDatabaseId,status,conclusion,workflowName";
         let args = [
             "run", "list", "--commit", sha, "--json", fields, "--limit", "100",
         ];
@@ -766,24 +777,43 @@ fn parse_runs(json: &str) -> Result<Runs> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Run {
+        #[serde(default)]
+        database_id: u64,
+        #[serde(default)]
+        workflow_database_id: u64,
         status: String,
         #[serde(default)]
         conclusion: String,
         #[serde(default)]
         workflow_name: String,
     }
+    fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64, &'a Run> {
+        let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
+        for run in runs {
+            let kept = newest.entry(run.workflow_database_id).or_insert(run);
+            if run.database_id > kept.database_id {
+                *kept = run;
+            }
+        }
+        newest
+    }
     let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
+    let newest = newest_per_workflow(runs.iter());
+    let newest_uncancelled =
+        newest_per_workflow(runs.iter().filter(|r| r.conclusion != "cancelled"));
+    let concluded = |newest: &BTreeMap<u64, &Run>, conclusions: &[&str]| -> Vec<String> {
+        (newest.values())
+            .filter(|r| r.status == "completed" && conclusions.contains(&r.conclusion.as_str()))
+            .map(|r| format!("{} ({})", r.workflow_name, r.conclusion))
+            .collect()
+    };
     Ok(Runs {
         unfinished: runs.iter().any(|r| r.status != "completed"),
-        failed: (runs.iter())
-            .filter(|r| r.status == "completed")
-            // A cancelled run is one a newer run superseded; any job it started is in the rollup.
-            .filter(|r| {
-                ["failure", "startup_failure", "timed_out", "action_required"]
-                    .contains(&r.conclusion.as_str())
-            })
-            .map(|r| format!("{} ({})", r.workflow_name, r.conclusion))
-            .collect(),
+        failed: concluded(
+            &newest_uncancelled,
+            &["failure", "startup_failure", "timed_out", "action_required"],
+        ),
+        cancelled: concluded(&newest, &["cancelled"]),
     })
 }
 
@@ -1391,8 +1421,8 @@ mod tests {
     fn a_failed_run_with_no_checks_wakes_the_lead_rather_than_waiting() {
         let github = FakeGithub::answering(vec![view(vec![])]);
         github.runs.replace(vec![Runs {
-            unfinished: false,
             failed: vec!["ci (startup_failure)".into()],
+            ..Runs::default()
         }]);
         let mut herd = FakeHerd::merging();
 
@@ -1401,6 +1431,46 @@ mod tests {
         let text = "PR 12 at 0123456789ab: workflow runs failed: ci (startup_failure); not merged";
         assert_eq!(ending, Ending::Woke(text.into()));
         assert_eq!(herd.gated, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_run_cancelled_before_any_check_started_wakes_the_lead_rather_than_waiting() {
+        let github = FakeGithub::answering(vec![view(vec![])]);
+        github.runs.replace(vec![Runs {
+            cancelled: vec!["ci (cancelled)".into()],
+            ..Runs::default()
+        }]);
+        let mut herd = FakeHerd::merging();
+
+        let ending = run(&github, &mut herd);
+
+        let text = "PR 12 at 0123456789ab: workflow runs were cancelled before any check \
+                    started: ci (cancelled); not merged";
+        assert_eq!(ending, Ending::Woke(text.into()));
+        assert_eq!(herd.gated, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_cancelled_run_beside_checks_or_an_unfinished_run_waits() {
+        let cancelled = Runs {
+            cancelled: vec!["ci (cancelled)".into()],
+            ..Runs::default()
+        };
+        let github = FakeGithub::answering(vec![view(vec![]), green()]);
+        github.runs.replace(vec![
+            Runs {
+                unfinished: true,
+                ..cancelled.clone()
+            },
+            cancelled,
+        ]);
+        let mut herd = FakeHerd::merging();
+        let mut clock = FakeClock(Duration::ZERO);
+
+        let ending = land(12, SHA, &github, &mut herd, &mut clock);
+
+        assert_eq!(ending, Ending::Merged);
+        assert_eq!(clock.0, POLL);
     }
 
     #[test]
@@ -1816,11 +1886,11 @@ esac
     #[test]
     fn gh_s_runs_read_unfinished_and_failing_runs() {
         let json = r#"[
-            {"status":"queued","conclusion":"","workflowName":"docs"},
-            {"status":"completed","conclusion":"success","workflowName":"ci"},
-            {"status":"completed","conclusion":"cancelled","workflowName":"ci"},
-            {"status":"completed","conclusion":"startup_failure","workflowName":"lint"},
-            {"status":"completed","conclusion":"failure","workflowName":"release"}]"#;
+            {"databaseId":5,"workflowDatabaseId":1,"status":"queued","conclusion":"","workflowName":"docs"},
+            {"databaseId":4,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":3,"workflowDatabaseId":2,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":2,"workflowDatabaseId":3,"status":"completed","conclusion":"startup_failure","workflowName":"lint"},
+            {"databaseId":1,"workflowDatabaseId":4,"status":"completed","conclusion":"failure","workflowName":"release"}]"#;
 
         let runs = parse_runs(json).unwrap();
 
@@ -1829,10 +1899,55 @@ esac
             Runs {
                 unfinished: true,
                 failed: vec!["lint (startup_failure)".into(), "release (failure)".into()],
+                ..Runs::default()
             }
         );
         let done = parse_runs(r#"[{"status":"completed","conclusion":"success"}]"#).unwrap();
         assert_eq!(done, Runs::default());
+    }
+
+    #[test]
+    fn a_failed_run_a_newer_run_of_its_workflow_passed_no_longer_counts() {
+        let json = r#"[
+            {"databaseId":30,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"},
+            {"databaseId":11,"workflowDatabaseId":2,"status":"completed","conclusion":"failure","workflowName":"lint"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(runs.failed, ["lint (failure)"]);
+    }
+
+    #[test]
+    fn a_cancelled_newer_run_leaves_an_older_failure_counting() {
+        let json = r#"[
+            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":15,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(runs.failed, ["ci (failure)"]);
+    }
+
+    #[test]
+    fn a_workflow_whose_newest_run_was_cancelled_reads_as_cancelled() {
+        let json = r#"[
+            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":12,"workflowDatabaseId":2,"status":"completed","conclusion":"cancelled","workflowName":"lint"},
+            {"databaseId":13,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(
+            runs,
+            Runs {
+                cancelled: vec!["ci (cancelled)".into()],
+                ..Runs::default()
+            }
+        );
     }
 
     #[cfg(windows)]
