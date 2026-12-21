@@ -21,6 +21,11 @@ pub const FORCE_PUSH_RULESET: &str = "loopherd: no force-push";
 pub fn setup(paths: &Paths, herd: &str) -> Result<Vec<String>> {
     match herd::merge_guard(paths, herd)? {
         Some(MergeGuard::Credentials) => {}
+        Some(MergeGuard::Hook) if paths.native_windows => bail!(
+            "herd {herd}'s lead keeps merge_guard = \"hook\" on native Windows, where Claude Code \
+             has no sandbox to hide GitHub credentials from it; run the herd in WSL2 to guard it \
+             by credentials"
+        ),
         Some(MergeGuard::Hook) => bail!(
             "herd {herd}'s lead has merge_guard = \"hook\"; run {} first",
             herd::set_credentials_guard(paths, herd)
@@ -266,6 +271,29 @@ mod tests {
             "{steps}"
         );
         assert!(!steps.contains("can't read check results"), "{steps}");
+    }
+
+    #[test]
+    fn on_native_windows_setup_on_a_hook_herd_does_not_send_it_to_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::under(dir.path());
+        paths.native_windows = true;
+        std::fs::create_dir_all(paths.herds_dir()).unwrap();
+        std::fs::write(
+            paths.herds_dir().join("h.toml"),
+            "repo = \"/r\"\n[template.t]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \
+             \"go\"\nsandbox = \"prefer\"\n",
+        )
+        .unwrap();
+
+        let refusal = setup(&paths, "h").unwrap_err();
+
+        assert_eq!(
+            format!("{refusal:#}"),
+            "herd h's lead keeps merge_guard = \"hook\" on native Windows, where Claude Code has \
+             no sandbox to hide GitHub credentials from it; run the herd in WSL2 to guard it by \
+             credentials"
+        );
     }
 
     #[test]
