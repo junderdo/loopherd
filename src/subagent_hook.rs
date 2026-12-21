@@ -30,7 +30,7 @@ pub fn subagent_hook(
     input: &[u8],
     now: SystemTime,
     live: &dyn Fn(&str) -> String,
-    backgrounded: &dyn Fn(&str) -> Option<String>,
+    backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
 ) -> Result<Option<String>> {
     let Some((event, mut subagent)) = parse(input) else {
         return Ok(None);
@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn run(ledger: &mut MemLedger, dir: &Path, input: &str) -> Option<String> {
-        run_continued(ledger, dir, input, &|s| s.to_string(), &|_| None)
+        run_continued(ledger, dir, input, &|s| s.to_string(), &|_, _| None)
     }
 
     fn run_continued(
@@ -195,7 +195,7 @@ mod tests {
         dir: &Path,
         input: &str,
         live: &dyn Fn(&str) -> String,
-        backgrounded: &dyn Fn(&str) -> Option<String>,
+        backgrounded: &dyn Fn(&str, &Path) -> Option<String>,
     ) -> Option<String> {
         let pane = Pane {
             id: "w1:p1",
@@ -317,7 +317,7 @@ mod tests {
         let t = transcript(claude.path(), "live");
         let input = start_input(&t, "live", "a1f", "reviewer");
 
-        let named = run_continued(&mut l, mail.path(), &input, &continued, &|_| None);
+        let named = run_continued(&mut l, mail.path(), &input, &continued, &|_, _| None);
 
         assert_eq!(named.as_deref(), Some("lh-1"));
         assert_eq!(l.0["lh-1"].session_id.as_deref(), Some("live"));
@@ -329,7 +329,7 @@ mod tests {
         let mut l = ledger(vec![member("lh-1", "w1:p1", "stub")]);
         let t = transcript(claude.path(), "live");
         let input = start_input(&t, "live", "a1f", "reviewer");
-        let listed = |s: &str| (s == "live").then(|| "9dcf060f".to_string());
+        let listed = |s: &str, _: &Path| (s == "live").then(|| "9dcf060f".to_string());
 
         let named = run_continued(&mut l, mail.path(), &input, &continued, &listed);
 

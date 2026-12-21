@@ -62,7 +62,9 @@ pub fn lead(
             .ensured(&spawn_req.repo, herdr)
             .context("worktree")?,
     );
-    let launch = match sandbox::prepare(paths, &spawn_req.name, &kept, req.sandbox) {
+    let launch = match sandbox::prepare(paths, &spawn_req.name, &kept, || {
+        (req.sandbox)(&spawn_req.repo)
+    }) {
         Ok(launch) => launch,
         // A retry would reuse the worktree as it is, not as origin then has it.
         Err(e) if fresh => {
@@ -487,7 +489,7 @@ mod tests {
             herd: "h".into(),
             claude_args: claude_args.iter().map(|a| a.to_string()).collect(),
             ready_timeout: Duration::from_secs(60),
-            sandbox: || Ok(Sockets::Blocked),
+            sandbox: |_| Ok(Sockets::Blocked),
             broker: |_, _| Ok(true),
         }
     }
@@ -1964,11 +1966,38 @@ mod tests {
         );
     }
 
-    fn no_socket_filter() -> Result<Sockets, Unavailable> {
+    fn no_socket_filter(_: &Path) -> Result<Sockets, Unavailable> {
         Ok(Sockets::Open(Unavailable {
             why: "Claude Code finds no seccomp filter".into(),
             fix: "npm install -g @anthropic-ai/sandbox-runtime".into(),
         }))
+    }
+
+    #[test]
+    fn a_leads_sandbox_is_probed_from_its_herds_repo() {
+        let setup = Setup::with_lead(PROMPT);
+        let req = LeadRequest {
+            sandbox: |repo| {
+                Err(Unavailable {
+                    why: format!("seen from {}", repo.display()),
+                    fix: "none".into(),
+                })
+            },
+            ..request(&[])
+        };
+
+        let err = lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &req,
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        let probed = format!("seen from {}", setup.repo.display());
+        assert!(format!("{err:#}").contains(&probed), "{err:#}");
     }
 
     #[test]
@@ -2069,7 +2098,7 @@ mod tests {
         let setup = Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"");
         let herdr = herdr();
         let req = LeadRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),
@@ -3135,7 +3164,7 @@ mod tests {
         store_credentials(&setup, true, Some("github_pat_1"));
         let herdr = herdr();
         let req = LeadRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),
@@ -3297,7 +3326,7 @@ mod tests {
         let setup = Setup::with_lead("prompt = \"go\"");
         let herdr = herdr();
         let req = LeadRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),
@@ -3878,7 +3907,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
         let req = LeadRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),
@@ -3929,7 +3958,7 @@ mod tests {
     /// A request whose probe fails the test: native Windows has no sandbox to probe.
     fn unprobed() -> LeadRequest {
         LeadRequest {
-            sandbox: || panic!("the sandbox was probed"),
+            sandbox: |_| panic!("the sandbox was probed"),
             broker: |paths, lead| {
                 let dir = paths.state_dir();
                 fs::create_dir_all(dir)?;
@@ -4648,7 +4677,7 @@ mod tests {
                 requester: None,
             },
             live: |session| session.into(),
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             spawn_waiter: |_, _| Ok(()),
             prs: &crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None)),
             lfs: &crate::lfs_lock::GitLfs,

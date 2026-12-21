@@ -73,7 +73,7 @@ pub struct ReviveRequest {
     /// The check `terminate` runs before it signals, so a dry run can report a refusal.
     pub signalable: fn() -> Result<()>,
     /// The short id of the background Claude Code session holding a session, if one runs.
-    pub backgrounded: fn(&str) -> Option<String>,
+    pub backgrounded: crate::broker::Backgrounded,
     /// The handoffs a lead's re-arm checks for one waiting; revive never moves them.
     pub handoffs: std::sync::Arc<dyn Handoffs + Send>,
 }
@@ -136,9 +136,14 @@ pub fn revive(
     if let Some(here) = &req.startup {
         entries.retain(|_, r| r.socket.as_ref() == Some(here));
     }
-    let probed = std::cell::OnceCell::new();
-    let probe = || probed.get_or_init(req.sandbox).clone();
+    let probed = std::cell::RefCell::new(BTreeMap::new());
     for mut record in entries.into_values() {
+        let repo = record.repo.clone();
+        let probe = || {
+            (probed.borrow_mut().entry(repo.clone()))
+                .or_insert_with(|| (req.sandbox)(&repo))
+                .clone()
+        };
         if !record.retired {
             record.session_id = record.session_id.map(|s| live(&s));
         }
@@ -1343,7 +1348,7 @@ fn revive_one(
         return Outcome::Skipped("no session ID recorded".into());
     };
     // Claude refuses to resume it with args and exits, which herdr waits out as a startup timeout.
-    if let Some(short) = (req.backgrounded)(session) {
+    if let Some(short) = (req.backgrounded)(session, &record.repo) {
         let name = &record.name;
         return Outcome::Failed {
             step: "start",
@@ -1596,13 +1601,13 @@ mod tests {
             startup: None,
             server: None,
             paths: own_paths(),
-            sandbox: || Ok(crate::sandbox::Sockets::Blocked),
+            sandbox: |_| Ok(crate::sandbox::Sockets::Blocked),
             broker: |_, _| Ok(false),
             restart_broker: |_, _, _| Ok(()),
             brokers_only: false,
             terminate: terminate_watch,
             signalable: || Ok(()),
-            backgrounded: |_| None,
+            backgrounded: |_, _| None,
             handoffs: std::sync::Arc::new(crate::handoff::FileHandoffs::new(&own_paths().state)),
         }
     }
@@ -2392,7 +2397,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap isn't installed".into(),
                     fix: "install bubblewrap".into(),
@@ -2414,7 +2419,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap isn't installed".into(),
                     fix: "install bubblewrap".into(),
@@ -3650,7 +3655,7 @@ mod tests {
     ) -> Result<String> {
         let restart = restart::RestartRequest {
             live: &|s| s.to_string(),
-            backgrounded: &|_| None,
+            backgrounded: &|_, _| None,
             name,
             force: false,
             resume_only,
@@ -3914,7 +3919,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            backgrounded: |s| (s == "sess-lead-h").then(|| "9dcf060f".into()),
+            backgrounded: |s, _| (s == "sess-lead-h").then(|| "9dcf060f".into()),
             ..request()
         };
         let (out, code) = run(&herdr, &mut ledger, &req);
@@ -3930,12 +3935,27 @@ mod tests {
     }
 
     #[test]
+    fn revive_asks_what_runs_in_the_background_from_the_members_repo() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            backgrounded: |_, repo| Some(format!("asked-from:{}", repo.display())),
+            ..request()
+        };
+
+        let (out, _) = run(&herdr(), &mut ledger, &req);
+
+        let asked = format!("asked-from:{}", cwd.path().display());
+        assert!(out.contains(&asked), "{out}");
+    }
+
+    #[test]
     fn an_entry_whose_session_continued_into_a_background_one_fails_naming_that_one() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
         let mut ledger = ledger([stub("a", cwd.path())]);
         let req = ReviveRequest {
-            backgrounded: |s| (s == "live").then(|| "9dcf060f".into()),
+            backgrounded: |s, _| (s == "live").then(|| "9dcf060f".into()),
             ..request()
         };
         let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &continued)
@@ -5056,7 +5076,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-a", cwd.path()), lead("lead-b", cwd.path())]);
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(crate::sandbox::Sockets::Blocked)
             },
@@ -5067,6 +5087,30 @@ mod tests {
 
         assert_eq!(herdr.started().len(), 2);
         assert_eq!(PROBES.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reviving_leads_of_two_repos_probes_the_sandbox_from_each() {
+        let cwd = tempfile::tempdir().unwrap();
+        let of_repo = |name: &str, repo: &str| AgentRecord {
+            repo: repo.into(),
+            ..lead(name, cwd.path())
+        };
+        let mut ledger = ledger([of_repo("lead-a", "/src/a"), of_repo("lead-b", "/src/b")]);
+        let req = ReviveRequest {
+            sandbox: |repo| {
+                Err(Unavailable {
+                    why: format!("seen from {}", repo.display()),
+                    fix: "none".into(),
+                })
+            },
+            ..request()
+        };
+
+        let (out, _) = run(&herdr(), &mut ledger, &req);
+
+        assert!(out.contains("seen from /src/a"), "{out}");
+        assert!(out.contains("seen from /src/b"), "{out}");
     }
 
     #[test]
@@ -5304,7 +5348,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),
@@ -5344,7 +5388,7 @@ mod tests {
                 native_windows: true,
                 ..own_paths()
             },
-            sandbox: || panic!("the sandbox was probed"),
+            sandbox: |_| panic!("the sandbox was probed"),
             ..request()
         };
         std::fs::write(
@@ -5442,7 +5486,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Ok(sandbox::Sockets::Open(Unavailable {
                     why: "Claude Code finds no seccomp filter".into(),
                     fix: "npm install -g @anthropic-ai/sandbox-runtime".into(),
@@ -5582,7 +5626,7 @@ mod tests {
         let herdr = herdr();
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let req = ReviveRequest {
-            sandbox: || {
+            sandbox: |_| {
                 Err(Unavailable {
                     why: "bubblewrap not installed".into(),
                     fix: "install bubblewrap".into(),

@@ -49,7 +49,8 @@ pub enum Sockets {
     Open(Unavailable),
 }
 
-pub type Probe = fn() -> Result<Sockets, Unavailable>;
+/// Asked with the repo of the herd whose member would run in the sandbox.
+pub type Probe = fn(&Path) -> Result<Sockets, Unavailable>;
 
 /// Why a member has no sandbox on native Windows, and where it would have one.
 pub fn no_windows_sandbox() -> Unavailable {
@@ -69,13 +70,16 @@ const MIN_CLAUDE: [u64; 3] = [2, 1, 319];
 /// macOS has its sandbox built in.
 ///
 /// Claude Code has no way to run its own check short of starting a session,
-/// so this tries what that check needs.
-pub fn probe() -> Result<Sockets, Unavailable> {
+/// so this tries what that check needs, with the `claude` found from `repo`,
+/// or from a [lasting dir](crate::dirs::lasting) while that is missing.
+pub fn probe(repo: &Path) -> Result<Sockets, Unavailable> {
     if cfg!(windows) {
         return Err(no_windows_sandbox());
     }
+    let dir = &crate::dirs::repo_or_lasting(repo, crate::dirs::env);
     let version = output_within(
         std::process::Command::new("claude").arg("--version"),
+        dir,
         PROBE_SECS,
     )
     .map_err(|e| Unavailable {
@@ -109,12 +113,13 @@ pub fn probe() -> Result<Sockets, Unavailable> {
         std::process::Command::new("bwrap")
             .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
             .args(["--unshare-pid", "true"]),
+        dir,
         PROBE_SECS,
     );
     let fix = "run under WSL2, not WSL1, and let bubblewrap make user namespaces \
                (kernel.unprivileged_userns_clone, or an AppArmor profile for bwrap)";
     match tried {
-        Ok(out) if out.status.success() => Ok(socket_filter(seccomp_filters())),
+        Ok(out) if out.status.success() => Ok(socket_filter(seccomp_filters(dir), dir)),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let last = stderr.lines().last().unwrap_or("no message").trim();
@@ -178,8 +183,8 @@ fn tried(succeeded: bool, stderr: &str) -> Tried {
 }
 
 /// Tries a Unix-socket connect under each of `filters` in turn, with socat,
-/// which the sandbox needs anyway, until one answers.
-fn socket_filter(filters: impl Iterator<Item = Filter>) -> Sockets {
+/// which the sandbox needs anyway, from `cwd`, until one answers.
+fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path) -> Sockets {
     let open = |why: String, fix: String| Sockets::Open(Unavailable { why, fix });
     let tmp_fix = || "set TMPDIR to a writable dir on a local filesystem".to_string();
     let Ok(dir) = tempfile::tempdir() else {
@@ -205,7 +210,7 @@ fn socket_filter(filters: impl Iterator<Item = Filter>) -> Sockets {
         command
             .args(["socat", "-d", "-d", "-u", "OPEN:/dev/null"])
             .arg(format!("UNIX-CONNECT:{}", socket.display()));
-        let result = match output_within(&mut command, PROBE_SECS) {
+        let result = match output_within(&mut command, cwd, PROBE_SECS) {
             Ok(out) => tried(out.status.success(), &String::from_utf8_lossy(&out.stderr)),
             Err(_) => Tried::NotAFilter,
         };
@@ -241,7 +246,7 @@ fn socket_filter(filters: impl Iterator<Item = Filter>) -> Sockets {
 /// The seccomp filters Claude Code could use, looked up lazily: its native
 /// binary's own, chosen by `ARGV0`, which a version manager's shim passes on,
 /// then an npm install's helper where Claude Code looks for it.
-fn seccomp_filters() -> impl Iterator<Item = Filter> {
+fn seccomp_filters(dir: &Path) -> impl Iterator<Item = Filter> {
     let claude = crate::on_path("claude");
     let native = claude.clone().map(|claude| {
         let mut command = std::process::Command::new(claude);
@@ -251,12 +256,12 @@ fn seccomp_filters() -> impl Iterator<Item = Filter> {
             command,
         }
     });
-    let helpers = std::iter::once_with(move || npm_helpers(claude.as_deref())).flatten();
+    let helpers = std::iter::once_with(move || npm_helpers(claude.as_deref(), dir)).flatten();
     native.into_iter().chain(helpers)
 }
 
 /// npm's `apply-seccomp` beside the `claude` on PATH, or in the global sandbox-runtime.
-fn npm_helpers(claude: Option<&Path>) -> Vec<Filter> {
+fn npm_helpers(claude: Option<&Path>, dir: &Path) -> Vec<Filter> {
     let Some(claude) = claude else {
         return vec![];
     };
@@ -272,6 +277,7 @@ fn npm_helpers(claude: Option<&Path>) -> Vec<Filter> {
         .and_then(|real| real.parent().map(Path::to_path_buf));
     let global = output_within(
         std::process::Command::new("npm").args(["root", "-g"]),
+        dir,
         PROBE_SECS,
     )
     .ok()
@@ -292,15 +298,15 @@ fn npm_helpers(claude: Option<&Path>) -> Vec<Filter> {
         .collect()
 }
 
-/// `command`'s output, with no stdin, run in a [lasting dir](crate::dirs::lasting)
-/// and its own process group; once it,
+/// `command`'s output, with no stdin, run in `dir` and its own process group; once it,
 /// or a descendant holding its output, has run `secs` seconds the group is
 /// killed and this errs `TimedOut`.
 fn output_within(
     command: &mut std::process::Command,
+    dir: &Path,
     secs: u64,
 ) -> std::io::Result<std::process::Output> {
-    command.current_dir(crate::dirs::lasting(crate::dirs::env));
+    command.current_dir(dir);
     crate::shell::run_within(command, std::time::Duration::from_secs(secs))
         .map_err(std::io::Error::other)?
         .ok_or_else(|| {
@@ -946,7 +952,12 @@ pub fn hook_only_warning(name: &str, why: &str) -> String {
 /// `require` when `probe` says the sandbox can't start, and for args that
 /// pass their own `--settings`, which would displace or double the lead's.
 /// `lead`'s args are fresh from its herd file and the command line.
-pub fn prepare(paths: &Paths, name: &str, lead: &Lead, probe: Probe) -> Result<Launch> {
+pub fn prepare(
+    paths: &Paths,
+    name: &str,
+    lead: &Lead,
+    probe: impl Fn() -> Result<Sockets, Unavailable>,
+) -> Result<Launch> {
     start(
         paths,
         name,
@@ -4156,7 +4167,7 @@ mod tests {
             panic!("looked up the next filter after one blocked")
         }));
 
-        assert_eq!(socket_filter(filters), Sockets::Blocked);
+        assert_eq!(socket_filter(filters, Path::new("/")), Sockets::Blocked);
     }
 
     #[test]
@@ -4167,7 +4178,7 @@ mod tests {
             1,
         );
 
-        let Sockets::Open(open) = socket_filter(std::iter::once(failed)) else {
+        let Sockets::Open(open) = socket_filter(std::iter::once(failed), Path::new("/")) else {
             panic!("a filter that failed its setup blocked");
         };
         assert_eq!(
@@ -4181,7 +4192,12 @@ mod tests {
     fn a_probe_command_still_running_at_its_deadline_is_killed() {
         let started = std::time::Instant::now();
 
-        let err = output_within(std::process::Command::new("sleep").arg("30"), 1).unwrap_err();
+        let err = output_within(
+            std::process::Command::new("sleep").arg("30"),
+            Path::new("/"),
+            1,
+        )
+        .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert_eq!(err.to_string(), "still running after 1s");
@@ -4194,6 +4210,7 @@ mod tests {
 
         let out = output_within(
             std::process::Command::new("sh").args(["-c", "sleep 30 & echo forked"]),
+            Path::new("/"),
             1,
         )
         .unwrap();
@@ -4475,7 +4492,10 @@ mod windows_tests {
 
     #[test]
     fn the_probe_on_windows_says_there_is_no_sandbox_without_running_claude() {
-        assert_eq!(super::probe(), Err(super::no_windows_sandbox()));
+        assert_eq!(
+            super::probe(Path::new("/")),
+            Err(super::no_windows_sandbox())
+        );
     }
 
     #[test]
