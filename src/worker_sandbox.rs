@@ -1833,6 +1833,39 @@ mod tests {
     }
 
     #[test]
+    fn require_refuses_a_new_or_running_worker_the_claude_config_dirs_settings_loosen() {
+        let mut h = herd_with_args("sandbox = \"require\"", "", "");
+        let worktree = worktree_of(&h);
+        let kept = member(Some(&worktree));
+        prepare(&h.paths, "w1", &kept, ArgsFrom::Fresh, &blocked).unwrap();
+        std::fs::write(
+            member_file(&h.paths, "w1"),
+            serde_json::to_string(&kept).unwrap(),
+        )
+        .unwrap();
+        let record = running_worker(&h, &worktree);
+        let config_dir = h._root.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let file = config_dir.join("settings.json");
+        std::fs::write(&file, r#"{"sandbox": {"excludedCommands": ["docker"]}}"#).unwrap();
+        h.paths.claude_config_dir = Some(config_dir);
+
+        let started = prepare(&h.paths, "w1", &kept, ArgsFrom::Fresh, &blocked);
+        let running = check_running(&h.paths, &record);
+
+        for err in [started.err().unwrap(), running.err().unwrap()] {
+            let shown = format!("{err:#}");
+            assert!(
+                shown.contains(&format!(
+                    "{}: sandbox.excludedCommands runs \"docker\" outside it",
+                    file.display()
+                )),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn prefer_starts_a_worker_the_users_settings_loosen_sandboxed_with_a_warning() {
         let h = herd_with_args("sandbox = \"prefer\"", "", "");
         let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");

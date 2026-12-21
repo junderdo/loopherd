@@ -3375,6 +3375,38 @@ mod tests {
     }
 
     #[test]
+    fn require_refuses_a_lead_whose_claude_config_dirs_settings_loosen_its_sandbox() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let config_dir = setup.root.join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let file = config_dir.join("settings.json");
+        fs::write(&file, r#"{"sandbox": {"excludedCommands": ["docker *"]}}"#).unwrap();
+        let paths = Paths {
+            claude_config_dir: Some(config_dir),
+            ..home_with_settings(&setup, "{}")
+        };
+
+        let err = lead(
+            &herdr(),
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains(&format!(
+                "{}: sandbox.excludedCommands runs \"docker *\" outside it",
+                file.display()
+            )),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn prefer_starts_a_lead_in_its_loosened_sandbox_warning_of_each_key() {
         let setup = Setup::with_lead("prompt = \"go\"\nsandbox = \"prefer\"");
         let herdr = herdr();
