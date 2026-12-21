@@ -77,6 +77,18 @@ impl Laptop {
         laptop
     }
 
+    /// Marks herd `alpha` as published by `device`, as a sync that read its log does.
+    fn published_by(self, device: &str) -> Laptop {
+        let key: [u8; 32] = Sha256::digest(URL).into();
+        let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = self.state().join("authority/cursors").join(prefix);
+        let path = path.join("alpha");
+        let mut synced: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        synced["publisher"] = json!({"device": device});
+        fs::write(path, synced.to_string()).unwrap();
+        self
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("config")
     }
@@ -283,6 +295,30 @@ fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
         .map(|(_, member)| member.to_string())
         .collect();
     assert!(members.iter().all(|m| m == "pr-7"), "{members:?}");
+}
+
+#[test]
+fn add_and_lead_refuse_for_a_herd_another_device_publishes() {
+    let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop");
+
+    for args in [
+        &["add", "alpha", "pr", "7"][..],
+        &["add", "alpha", "pr", "7", "--host", "alices-laptop"],
+        &["add", "alpha", "pr", "7", "--dry-run"],
+        &["lead", "alpha"],
+        &["lead", "alpha", "--dry-run"],
+    ] {
+        let out = laptop.run(args, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert_eq!(
+            err, "alpha is hosted on alices-laptop; its members run there\n",
+            "{args:?}"
+        );
+    }
+    assert!(!laptop.state().join("ledger.json").exists());
+    assert_eq!(laptop.outbox(), Vec::<Value>::new());
 }
 
 #[test]

@@ -30,6 +30,11 @@ pub struct Join<'a> {
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
+    if join.host
+        && let Some(url) = crate::config::joined_authority(&config)?
+    {
+        refuse_running_members(join.members, &url)?;
+    }
     let label = match join.host {
         true => file.host.as_deref().unwrap_or(join.device),
         false => join.device,
@@ -133,6 +138,21 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
             crate::config::set_host(&config, join.device)?;
             writeln!(out, "joined {url} as {}", join.device)?;
         }
+    }
+    Ok(())
+}
+
+/// Fails while this machine, joined to `url`, runs members: it hosts either
+/// those or herds of its own, and switching would leave no loop sending
+/// theirs, whichever authority it joins next (D399).
+fn refuse_running_members(members: &BTreeMap<String, AgentRecord>, url: &str) -> Result<()> {
+    let running = members.values().filter(|record| !record.retired);
+    let names: Vec<&str> = running.map(|record| record.name.as_str()).collect();
+    if !names.is_empty() {
+        bail!(
+            "this machine runs members of {url}'s herds: {}; retire them before hosting its own herds",
+            names.join(", ")
+        );
     }
     Ok(())
 }

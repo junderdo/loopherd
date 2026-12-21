@@ -339,11 +339,16 @@ fn join_from(laptop: &Machine, desktop: &Machine, url: &str) {
 
 /// `status --json` on `laptop` once it shows `lh-1` with `status`, within ten seconds.
 fn status_once(laptop: &Machine, status: &str) -> Value {
+    status_showing(laptop, "status", status)
+}
+
+/// `status --json` on `laptop` once `lh-1`'s `key` reads `value`, within ten seconds.
+fn status_showing(laptop: &Machine, key: &str, value: &str) -> Value {
     let start = Instant::now();
     loop {
         let (out, err, code) = laptop.run_loopherd(&["status", "--json"], "");
         let json: Value = serde_json::from_str(&out).unwrap_or_default();
-        if json["herds"][0]["members"][0]["status"] == status {
+        if json["herds"][0]["members"][0][key] == value {
             assert_eq!(code, Some(0), "{err}");
             return json;
         }
@@ -698,6 +703,57 @@ fn a_laptop_retires_its_own_worker_and_the_desktop_shows_it_once_loopherd_host_s
 
     let record = desktop_record_once(&desktop, "pr-7", |r| r["retired"] == true);
     assert_eq!(record["host"], "laptop");
+}
+
+#[test]
+fn a_herd_a_laptop_hosts_on_the_desktops_serve_reads_as_on_the_laptop_and_starts_nothing_elsewhere()
+{
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (said, err, code) = laptop.run(
+        &[
+            "join",
+            &url,
+            "--host",
+            "--device",
+            "alices",
+            "--pin",
+            &pin_in(&said),
+        ],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(0), "{said}{err}");
+    let hosting = laptop
+        .loopherd(&["host"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _hosting = Served(hosting);
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    let json = status_showing(&other, "host", "alices");
+    assert_eq!(json["strays"]["count"], 0, "{json}");
+
+    for args in [
+        &["feed", "alpha"][..],
+        &["add", "alpha", "pr", "7"],
+        &["lead", "alpha"],
+    ] {
+        let (out, err, code) = other.run_loopherd(args, "");
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert_eq!(
+            err, "alpha is hosted on alices; its members run there\n",
+            "{args:?}"
+        );
+    }
+
+    let (out, err, code) = other.run_loopherd(&["pause", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(laptop.state().join("paused").exists());
 }
 
 /// A certificate authority that a test's machines can trust, standing in for the public roots.

@@ -445,7 +445,8 @@ impl Done {
 
 /// Who writes a host's events, as their write IDs show: `serve`, which is
 /// the authority, or a device publishing its herds to a remote authority.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Writer {
     Authority,
     Device(String),
@@ -457,6 +458,15 @@ impl Writer {
         match self {
             Writer::Authority => format!("authority:{name}"),
             Writer::Device(device) => format!("{device}-{name}"),
+        }
+    }
+
+    /// The writer that published the event written as `write_id`, `None` for any other event.
+    pub fn publishing(write_id: &str) -> Option<Writer> {
+        let prefix = publisher(write_id)?;
+        match prefix.strip_suffix('-') {
+            Some(device) => Some(Writer::Device(device.into())),
+            None => (prefix == "authority:").then_some(Writer::Authority),
         }
     }
 }
@@ -902,16 +912,18 @@ pub(crate) fn answers_its_request(
 /// The writer that publishes `herd`, whose answers alone count: the last whose
 /// `adopt-<n>` or `sync-<n>` events its log holds, else the authority itself.
 pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
+    Ok(last_publisher(log, herd)?.unwrap_or(Writer::Authority))
+}
+
+/// The last writer whose published events `herd`'s log holds, `None` when it holds none.
+pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
     let events = match log.read_after(herd, 0) {
         Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
         Err(LogError::UnknownHerd(_)) => Ok(vec![]),
         read => read,
     }?;
-    let last = events.iter().rev().find_map(|e| publisher(&e.write_id));
-    Ok(match last.and_then(|prefix| prefix.strip_suffix('-')) {
-        Some(device) if last != Some("authority:") => Writer::Device(device.into()),
-        _ => Writer::Authority,
-    })
+    let mut newest_first = events.iter().rev();
+    Ok(newest_first.find_map(|e| Writer::publishing(&e.write_id)))
 }
 
 /// Retries of a write that may not have landed, and of one refused as `rate_limited`.
