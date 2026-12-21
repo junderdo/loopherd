@@ -84,7 +84,7 @@ A laptop runs that `join` command and types the code at its prompt
 (below); a phone scans the QR ([Steer from a phone](#9-steer-from-a-phone)).
 The `--pin` is the host's certificate fingerprint. The code stays out of
 the command, so it never lands in shell history. With no address to put
-in the command (no `[authority] listen` and no `--url`), `pair` prints
+in the command (no `[authority] listen` address but loopback, and no `--url`), `pair` prints
 `https://<host>:<port>` in its place for you to fill in, beside the hint
 on setting one.
 
@@ -203,7 +203,7 @@ laptop  dana  paired 2026-12-17T19:36:10Z
 Each line is the device, the person it belongs to, and when it paired.
 `this machine` marks the device `serve` pairs its own CLI as, anew at each
 start, which sends requests for members on other machines; no pairing
-takes its name.
+takes its name. `phone` marks one paired from the phone page.
 
 To unpair one, such as a lost laptop:
 
@@ -589,10 +589,19 @@ browser's storage, across updates and reloads.
 The phone keeps its token in the browser's storage for that page. List it
 with `loopherd authority devices` and remove it with `loopherd authority
 revoke <name>`; the page stops getting data at once and asks to pair again.
+The token works only for the phone page's own requests, so it can't read a
+herd's full log. A phone paired before loopherd recorded this has no `phone`
+mark in `devices` and keeps a full token; revoke it and pair it again.
+
+Text you type for a member stays in its box, across updates and reloads,
+until the host's `serve` has taken it, so a failed send loses nothing. The
+queue line shows the herd's template and slots, not the tasks waiting: those
+are in the tracker, which `serve` doesn't read.
 
 `pair` builds the link from the first `[authority] listen` address that
 isn't loopback, naming
 a `0.0.0.0` one by the address this machine's network traffic leaves from.
+With only loopback addresses it prints no phone link.
 When that isn't the one the phone reaches, such as on WSL2 without mirrored
 networking, or when `serve` was started with `--listen` alone, give it:
 

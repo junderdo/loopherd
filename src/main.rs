@@ -4535,7 +4535,7 @@ fn run_authority(
                 None => {
                     laptop("https://<host>:<port>");
                     println!(
-                        "no phone link: set [authority] listen in {}, or pass --url",
+                        "no phone link: set [authority] listen in {} to an address other than loopback, or pass --url",
                         config.display()
                     );
                 }
@@ -4577,7 +4577,11 @@ fn run_authority(
                     .iter()
                     .find(|p| Some(&p.person.id) == device.person.as_ref())
                     .map_or("-", |p| p.person.name.as_str());
-                let this = if device.local { "  this machine" } else { "" };
+                let this = match (device.local, device.phone) {
+                    (true, _) => "  this machine",
+                    (false, true) => "  phone",
+                    (false, false) => "",
+                };
                 println!(
                     "{}  {owner}  paired {}{this}",
                     device.name, device.paired_at
