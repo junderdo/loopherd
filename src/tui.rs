@@ -1448,6 +1448,7 @@ where
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
     let mut terminal = ratatui::try_init()?;
+    release_mouse_on_panic();
     let result = execute!(std::io::stdout(), EnableMouseCapture)
         .map_err(anyhow::Error::from)
         .and_then(|()| {
@@ -1464,6 +1465,24 @@ where
     let restored = execute!(std::io::stdout(), DisableMouseCapture).and(ratatui::try_restore());
     // A hung read keeps the reader thread blocked; exiting the process ends it.
     settle(result, restored, &STOP_SIGNAL, await_hangup)
+}
+
+/// Puts mouse capture's release ahead of the panic hook `ratatui::try_init`
+/// installed, so a panic hands back a shell that doesn't capture the mouse.
+fn release_mouse_on_panic() {
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        releasing_first(release_mouse, || restore(info));
+    }));
+}
+
+fn release_mouse() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+}
+
+fn releasing_first(release: impl FnOnce(), earlier_hook: impl FnOnce()) {
+    release();
+    earlier_hook();
 }
 
 /// The loop's exit once the terminal is restored. A stop signal wins over an
@@ -4217,6 +4236,16 @@ max = 3
             run_events_within(herdr(), events, 0, Duration::from_secs(5)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_panic_releases_the_mouse_before_the_earlier_hook_restores_the_terminal() {
+        let calls = std::sync::Mutex::new(vec![]);
+        releasing_first(
+            || calls.lock().unwrap().push("release mouse"),
+            || calls.lock().unwrap().push("earlier hook"),
+        );
+        assert_eq!(*calls.lock().unwrap(), ["release mouse", "earlier hook"]);
     }
 
     #[test]
