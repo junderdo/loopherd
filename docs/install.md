@@ -192,9 +192,11 @@ start either way). The installers' run asks no lead defaults, so they stay
 unset and every switch is off: `loopherd init` asks each unset one right
 after a yes to giving the herd a lead, and doctor warns about them only
 once a herd file has a `[lead]`. `loopherd setup` run by hand, or
-`--lead-defaults`, still asks them. The context window comes from each session's model; set
-`context_windows.<model>` (one model) or `context_window` (every model) only
-to override it. Token counts take `250k` or `1.5M`,
+`--lead-defaults`, still asks them. The context window comes from each session's model, and
+no limit goes over 80% of it. A model loopherd doesn't know gets a default of
+200000 tokens, so a limit of at most 160000, until you set its real window
+with `loopherd config set context_windows.<model> <tokens>`;
+`context_window` overrides every model's. Token counts take `250k` or `1.5M`,
 and a handoff limit may be a percentage of the window (`65%`). Run it again
 with `--again`.
 
