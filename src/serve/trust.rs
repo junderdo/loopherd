@@ -58,6 +58,8 @@ pub struct Holder {
     pub person: Option<String>,
     pub device: String,
     pub role: Role,
+    /// Paired by the phone page, so its token opens only the `/v1/phone/` endpoints.
+    pub phone: bool,
 }
 
 impl Holder {
@@ -106,6 +108,9 @@ pub struct Device {
     /// The serving machine's own CLI, which `serve` pairs itself under its label.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
+    /// Paired by the phone page; a phone paired before this was recorded has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phone: bool,
 }
 
 /// A person and the names of their devices still paired.
@@ -200,6 +205,7 @@ impl Trust {
             person: device.person.clone(),
             device: device.name.clone(),
             role: person.map_or(Role::Owner, |p| p.role),
+            phone: device.phone,
         }))
     }
 
@@ -230,11 +236,12 @@ impl Trust {
         Ok(Issued { code, person })
     }
 
-    /// Trades the pending `code` for a new token paired as `device`; the code is spent only when it pairs.
+    /// Trades the pending `code` for a new token paired as `device`, a `phone` or not; the code is spent only when it pairs.
     pub fn redeem(
         &self,
         code: &str,
         device: &str,
+        phone: bool,
         now: SystemTime,
     ) -> Result<Result<String, Refused>> {
         if !is_device_name(device) {
@@ -285,6 +292,7 @@ impl Trust {
             person: Some(person),
             revoked_at: None,
             local: false,
+            phone,
         });
         self.save(&store)?;
         self.spend_code()?;
@@ -318,6 +326,7 @@ impl Trust {
             person: Some(owner),
             revoked_at: None,
             local: true,
+            phone: false,
         });
         self.save(&store)?;
         Ok((token, revoked))

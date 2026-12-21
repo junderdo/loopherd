@@ -82,6 +82,11 @@ write IDs. Clients act on the desktop through `request` events (below).
   bytes, base64url without padding, and is shown only this once. The server
   keeps only its SHA-256, with the device's name and pairing date, in
   `authority/devices.json`.
+- **A phone's token** opens only the `/v1/phone/` endpoints. The phone page
+  adds `"phone": true` to its `POST /v1/pair`, which `devices.json` keeps as
+  the device's `phone`; any other path then answers `forbidden` (403). A
+  device paired without it, as a phone was before the field existed, has a
+  full token until it is revoked and paired again (D332).
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
 - `loopherd authority join https://<host>:<port> [--pin <sha256>]`
@@ -664,9 +669,10 @@ and never opens the log socket (D332).
 - **The page** (`/phone` and its script and style) holds no herd data and
   needs no token. It is served with a `Content-Security-Policy` that loads
   only its own files. Opened with `#code=<code>`, it asks for a device name
-  and sends `POST /v1/pair`; the fragment never reaches the server. It
+  and sends `POST /v1/pair` with `"phone": true`; the fragment never reaches the server. It
   keeps the token in the browser's local storage for the page, and drops
-  it on any `401`.
+  it on any `401`. Text typed for a member stays there too, with the write
+  ID it was sent under, until a send of it answers with a `seq`.
 - **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
   one entry per herd with a log, built from its snapshot:
 
@@ -686,7 +692,8 @@ and never opens the log socket (D332).
   `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
-  left out. With `?since=<version>` equal to the current version, the
+  left out. `queue` is the herd file's settings; the tasks waiting to be fed
+  aren't in the log (D332). With `?since=<version>` equal to the current version, the
   server holds the reply until a herd's log moves or 25 seconds pass.
 - **`POST /v1/phone/herds/<herd>/requests`** takes
   `{"write_id": …, "request": {"verb": …, …}}` and appends the request
@@ -747,7 +754,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_herd_name` | 400 | frame, socket stays open | The path's herd isn't a herd name; on the socket or a phone request, a new herd differing only in case from a held one (carries `held`) |
 | `not_found` | 404 | | No such path |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` with an optional boolean `phone`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
@@ -755,7 +762,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow, or a phone's token on a path outside `/v1/phone/` |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |

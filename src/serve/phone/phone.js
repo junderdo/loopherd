@@ -3,10 +3,14 @@
 const TOKEN = "loopherd-token";
 const DEVICE = "loopherd-device";
 const OPEN = "loopherd-open";
+const DRAFTS = "loopherd-drafts";
 const OPEN_BY_DEFAULT = { herd: true, timeline: false };
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
-const drafts = {};
+const drafts = saved(DRAFTS);
+const sending = new Set();
+const RENDER_AFTER_BLUR_MS = 300;
+let deferred = null;
 let writes = 0;
 const writer = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -17,6 +21,22 @@ function el(tag, props, ...children) {
     if (child !== null && child !== undefined) node.append(child);
   }
   return node;
+}
+
+function saved(name) {
+  try {
+    return JSON.parse(localStorage.getItem(name)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function save(name, value) {
+  try {
+    localStorage.setItem(name, JSON.stringify(value));
+  } catch {
+    // Remembering is optional: with storage full or blocked, the page still works until it is closed.
+  }
 }
 
 function sleep(ms) {
@@ -35,6 +55,7 @@ function toast(text, failed) {
 class Unauthorized extends Error {}
 
 function unpaired(why) {
+  deferred = null;
   main.replaceChildren(
     el("p", { textContent: why || "This browser isn't paired with the authority." }),
     el("p", { className: "muted", textContent: "On the host, run `loopherd authority pair` and scan the QR it prints." }),
@@ -49,7 +70,7 @@ function pairing(code) {
     const reply = await fetch("/v1/pair", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, device: device.value.trim() }),
+      body: JSON.stringify({ code, device: device.value.trim(), phone: true }),
     });
     const json = await reply.json().catch(() => ({}));
     if (!reply.ok) return toast(json.message || "pairing failed", true);
@@ -95,72 +116,109 @@ async function write(path, body) {
   }
 }
 
-async function send(herd, request, what) {
-  const device = localStorage.getItem(DEVICE) || "phone";
-  const write_id = `${device}-${writer}-${++writes}`;
-  const requests = `/v1/phone/herds/${encodeURIComponent(herd)}/requests`;
-  try {
-    toast(`${what}: sent, waiting for the host…`);
-    const { seq } = await write(requests, { write_id, request });
-    const until = Date.now() + ANSWER_WAIT_MS;
-    while (Date.now() < until) {
-      try {
-        const { done } = await api("GET", `${requests}/${seq}`);
-        if (done) return toast(`${what}: ${done.message || "done"}`, done.code !== 0);
-      } catch (error) {
-        if (error instanceof Unauthorized || error instanceof Refused) throw error;
-        await sleep(2000);
-      }
+function newWriteId() {
+  return `${localStorage.getItem(DEVICE) || "phone"}-${writer}-${++writes}`;
+}
+
+function requestsPath(herd) {
+  return `/v1/phone/herds/${encodeURIComponent(herd)}/requests`;
+}
+
+function sendFailed(error, what) {
+  if (error instanceof Unauthorized) unpaired(error.message);
+  else toast(`${what}: ${error.message}`, true);
+}
+
+async function showAnswer(herd, seq, what) {
+  const until = Date.now() + ANSWER_WAIT_MS;
+  while (Date.now() < until) {
+    try {
+      const { done } = await api("GET", `${requestsPath(herd)}/${seq}`);
+      if (done) return toast(`${what}: ${done.message || "done"}`, done.code !== 0);
+    } catch (error) {
+      if (error instanceof Unauthorized || error instanceof Refused) return sendFailed(error, what);
+      await sleep(2000);
     }
-    toast(`${what}: no answer in 10 minutes; it still runs once`, true);
+  }
+  toast(`${what}: no answer in 10 minutes; it still runs once`, true);
+}
+
+// Resolves once the authority has the request or has failed to take it, saying which; the host's answer comes later as a toast.
+async function send(herd, request, what, write_id = newWriteId()) {
+  toast(`${what}: sending…`);
+  try {
+    const { seq } = await write(requestsPath(herd), { write_id, request });
+    toast(`${what}: sent, waiting for the host…`);
+    showAnswer(herd, seq, what);
+    return true;
   } catch (error) {
-    if (error instanceof Unauthorized) return unpaired(error.message);
-    toast(`${what}: ${error.message}`, true);
+    sendFailed(error, what);
+    return false;
   }
 }
 
+function setDraft(key, draft) {
+  if (draft) drafts[key] = draft;
+  else delete drafts[key];
+  save(DRAFTS, drafts);
+}
+
+function shownText(key) {
+  return Array.from(main.querySelectorAll("textarea")).find((text) => text.dataset.key === key);
+}
+
+function showSending(key) {
+  const text = shownText(key);
+  if (text) text.form.querySelector("button").disabled = sending.has(key);
+}
+
+// A draft keeps the write ID it was sent under, so sending the same text again after a lost reply applies once.
+async function sendDraft(key, submit) {
+  const draft = drafts[key];
+  if (!draft?.text.trim() || sending.has(key)) return;
+  draft.write_id ||= newWriteId();
+  setDraft(key, draft);
+  sending.add(key);
+  showSending(key);
+  const sent = await submit(draft.text, draft.write_id);
+  sending.delete(key);
+  showSending(key);
+  if (!sent || drafts[key] !== draft) return;
+  setDraft(key, null);
+  const text = shownText(key);
+  if (!text) return;
+  text.value = "";
+  if (text.form.contains(document.activeElement)) document.activeElement.blur();
+}
+
 function textForm(key, placeholder, label, submit) {
-  const text = el("textarea", { rows: 2, placeholder, value: drafts[key] || "" });
+  const text = el("textarea", { rows: 2, placeholder, value: drafts[key]?.text || "" });
   text.dataset.key = key;
-  text.oninput = () => (drafts[key] = text.value);
-  const form = el("form", {}, text, el("button", { className: "primary", textContent: label }));
+  text.oninput = () => setDraft(key, text.value ? { text: text.value } : null);
+  const button = el("button", { className: "primary", textContent: label, disabled: sending.has(key) });
+  const form = el("form", {}, text, button);
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!text.value.trim()) return;
-    submit(text.value);
-    delete drafts[key];
-    text.value = "";
+    sendDraft(key, submit);
   };
   return form;
 }
 
-function savedOpen() {
-  try {
-    return JSON.parse(localStorage.getItem(OPEN)) || {};
-  } catch {
-    return {};
-  }
-}
-
 function saveOpen(herd, part, open) {
-  const saved = savedOpen();
-  saved[herd] = { ...saved[herd], [part]: open };
-  try {
-    localStorage.setItem(OPEN, JSON.stringify(saved));
-  } catch {
-    // Remembering is optional: with storage full or blocked, the tap still opens or closes the herd.
-  }
+  const herds = saved(OPEN);
+  herds[herd] = { ...herds[herd], [part]: open };
+  save(OPEN, herds);
 }
 
 function collapsible(herd, part, summary, ...body) {
-  const node = el("details", { className: part, open: savedOpen()[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
+  const node = el("details", { className: part, open: saved(OPEN)[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
   // A click runs before the browser flips `open`; the later toggle event also fires for a newly built open <details>.
-  summary.onclick = () => saveOpen(herd, part, !node.open);
+  summary.onclick = () => saveOpen(herd, part, !summary.parentElement.open);
   return node;
 }
 
 function memberView(herd, member) {
-  const tell = (what) => (text) => send(herd, { verb: "tell", member: member.name, text }, `${what} ${member.name}`);
+  const tell = (what) => (text, write_id) => send(herd, { verb: "tell", member: member.name, text }, `${what} ${member.name}`, write_id);
   return el(
     "div",
     { className: "member" },
@@ -227,15 +285,36 @@ function herdView(herd) {
   );
 }
 
-function render(herds) {
-  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-  const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
-  main.replaceChildren(...(herds.length ? herds.map(herdView) : [el("p", { textContent: "No herds on this authority." })]));
-  for (const text of main.querySelectorAll("textarea")) {
-    if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
-    if (text.dataset.key === focused) text.focus();
-  }
+// Replaces everything in `live` with `fresh`'s content except `kept`, never detaching it: a detached textarea loses its keyboard and caret.
+function replaceAround(kept, twin, live, fresh) {
+  if (live === kept) return;
+  const liveBranch = Array.from(live.childNodes).find((node) => node.contains(kept));
+  const freshBranch = Array.from(fresh.childNodes).find((node) => node.contains(twin));
+  for (const node of Array.from(live.childNodes)) if (node !== liveBranch) node.remove();
+  const nodes = Array.from(fresh.childNodes);
+  const at = nodes.indexOf(freshBranch);
+  liveBranch.before(...nodes.slice(0, at));
+  liveBranch.after(...nodes.slice(at + 1));
+  replaceAround(kept, twin, liveBranch, freshBranch);
 }
+
+function render(herds) {
+  deferred = null;
+  const fresh = el("main", {}, herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
+  const texts = Array.from(fresh.querySelectorAll("textarea"));
+  const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
+  for (const text of texts) {
+    if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
+  }
+  const typing = document.activeElement?.closest("main textarea");
+  if (!typing) return main.replaceChildren(...fresh.childNodes);
+  const twin = texts.find((text) => text.dataset.key === typing.dataset.key);
+  if (twin) replaceAround(typing.form, twin.form, main, fresh);
+  else deferred = herds;
+}
+
+// The wait lets the tap that took the focus land before its button is rebuilt.
+main.addEventListener("focusout", () => setTimeout(() => deferred && render(deferred), RENDER_AFTER_BLUR_MS));
 
 async function follow() {
   const live = document.getElementById("live");
