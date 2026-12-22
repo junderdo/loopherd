@@ -200,6 +200,15 @@ fn wait_for_host(
     Ok(Some(format!("{line}; try it again on a later pass")))
 }
 
+/// A reservation in `herd`'s log with no member recorded for it since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unrecorded {
+    pub herd: String,
+    pub host: String,
+    /// Whether it was ended, rather than left while `host` may be starting the member.
+    pub cleared: bool,
+}
+
 /// Has the machine that hosts a member run a request for it, through the
 /// authority this machine serves or joined.
 pub trait Elsewhere {
@@ -227,6 +236,11 @@ pub trait Elsewhere {
     /// Records in `herd`'s log that `wait` holds a step for `member`; `None` clears it.
     fn set_waiting(&self, _herd: &str, _member: &str, _wait: Option<&Wait>) -> Result<()> {
         Ok(())
+    }
+    /// Ends the reservations of `member` that no machine can still be
+    /// starting it under, and returns every one found.
+    fn clear_reservations(&self, _member: &str) -> Result<Vec<Unrecorded>> {
+        Ok(vec![])
     }
 }
 
@@ -493,6 +507,16 @@ impl Op {
         ) = (self, ctx.elsewhere)
         {
             bail!("refused: --host {host}: this machine has no host label to reach {host} from");
+        }
+        if let Op::Release {
+            name,
+            keep_branch: false,
+            drop_branch: false,
+        } = self
+            && ctx.caller.lead.is_none()
+            && clear_reservations(ctx, name, sink)?
+        {
+            return Ok(0);
         }
         let steers = |e: &dyn Elsewhere| {
             !e.joined()
@@ -1201,6 +1225,47 @@ fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> 
     let unmerged = || crate::lfs_lock::unmerged_of(record);
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
     crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving)
+}
+
+/// Frees `name` where only a reservation holds it, before a request could go
+/// to a host that may be gone; false when there is none to clear. A name is
+/// reserved only while it has no record or a released one.
+fn clear_reservations(ctx: &Ctx, name: &str, sink: &mut dyn Sink) -> Result<bool> {
+    let Some(elsewhere) = ctx.elsewhere else {
+        return Ok(false);
+    };
+    let record = ctx.ledger.entries()?.remove(name);
+    if record.as_ref().is_some_and(|r| r.released_at.is_none()) {
+        return Ok(false);
+    }
+    let found = match elsewhere.clear_reservations(name) {
+        Ok(found) => found,
+        Err(e) if record.is_some() => {
+            sink.err(&format!("warning: can't check {name}'s reservation: {e:#}"));
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(e.context(format!(
+                "{name} is not in the ledger, and its reservation can't be checked"
+            )));
+        }
+    };
+    let (cleared, live): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| r.cleared);
+    for Unrecorded { herd, host, .. } in &cleared {
+        sink.out(&format!(
+            "cleared {host}'s reservation of {name} in {herd}: feed may spawn it again"
+        ));
+    }
+    if cleared.is_empty()
+        && record.is_none()
+        && let Some(Unrecorded { host, .. }) = live.first()
+    {
+        bail!(
+            "refused: {host} reserved {name} less than 30 minutes ago, so it may be starting it; \
+             release it after that"
+        );
+    }
+    Ok(!cleared.is_empty())
 }
 
 fn release(
@@ -5099,6 +5164,7 @@ mod tests {
         joined: bool,
         /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
         fold: Mutex<serde_json::Value>,
+        reserved: Vec<Unrecorded>,
     }
 
     impl Sends {
@@ -5113,6 +5179,19 @@ mod tests {
                 waits: Mutex::default(),
                 joined: false,
                 fold: Mutex::default(),
+                reserved: vec![],
+            }
+        }
+
+        /// An authority where laptop reserved a name it recorded no member for.
+        fn reserved_by_laptop(cleared: bool) -> Self {
+            Sends {
+                reserved: vec![Unrecorded {
+                    herd: "h".into(),
+                    host: "laptop".into(),
+                    cleared,
+                }],
+                ..Sends::answering(0, "released lh-1")
             }
         }
 
@@ -5183,6 +5262,60 @@ mod tests {
             self.fold_in(crate::away::wait_body(member, wait));
             Ok(())
         }
+
+        fn clear_reservations(&self, _member: &str) -> Result<Vec<Unrecorded>> {
+            Ok(self.reserved.clone())
+        }
+    }
+
+    #[test]
+    fn releasing_a_name_only_a_reservation_holds_clears_it_without_asking_its_host() {
+        let world = World::new();
+        let mut released = on("laptop", "lh-1");
+        released.retired = true;
+        released.released_at = Some("2026-12-19T10:00:00Z".into());
+        let laptop = Sends::reserved_by_laptop(true);
+
+        let unrecorded = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+        world.add(released);
+        let fed_before = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+        let line = "cleared laptop's reservation of lh-1 in h: feed may spawn it again";
+        for (code, kept) in [unrecorded, fed_before] {
+            assert_eq!((code, kept.out), (0, vec![line.to_string()]));
+        }
+        assert!(laptop.sent().is_empty());
+    }
+
+    #[test]
+    fn releasing_a_name_reserved_minutes_ago_is_refused_and_an_unknown_name_is_not_in_the_ledger() {
+        let world = World::new();
+        let release = |elsewhere: &Sends| {
+            let released = reaching(&world, elsewhere, &release_op("lh-1", false));
+            format!("{:#}", released.err().unwrap())
+        };
+
+        let starting = release(&Sends::reserved_by_laptop(false));
+        let unknown = release(&Sends::answering(0, ""));
+
+        assert_eq!(
+            starting,
+            "refused: laptop reserved lh-1 less than 30 minutes ago, so it may be starting it; \
+             release it after that"
+        );
+        assert_eq!(unknown, "lh-1 is not in the ledger");
+    }
+
+    #[test]
+    fn a_member_not_yet_released_is_released_as_ever_whatever_its_authority_holds() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Sends::reserved_by_laptop(true);
+
+        let (_, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+        assert_eq!(kept.out, ["released lh-1"]);
+        assert_eq!(laptop.sent().len(), 1);
     }
 
     fn reaching(world: &World, elsewhere: &Sends, op: &Op) -> Result<(i32, Kept)> {
