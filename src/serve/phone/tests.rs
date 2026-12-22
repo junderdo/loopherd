@@ -51,6 +51,21 @@ impl Reply {
 }
 
 fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
+    let request = request_head(method, path, token, body) + body;
+    exchange(served, |stream| {
+        stream.write_all(request.as_bytes()).unwrap()
+    })
+}
+
+fn request_head(method: &str, path: &str, token: Option<&str>, body: &str) -> String {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: phone\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+}
+
+fn exchange(served: &Served, send: impl FnOnce(&mut dyn Write)) -> Reply {
     let remote = RemoteLog::new(
         served.running.addrs()[0].into(),
         Certificate::Pinned(served.running.fingerprint()),
@@ -58,12 +73,7 @@ fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &s
     )
     .unwrap();
     let mut stream = remote.tls_stream().unwrap();
-    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: phone\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).unwrap();
+    send(&mut stream);
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     let text = String::from_utf8(raw).unwrap();
@@ -670,6 +680,35 @@ fn only_an_owners_phone_messages_the_shepherd_and_every_other_sender_is_forbidde
         200
     );
     assert_eq!(written(), 12);
+}
+
+#[test]
+fn a_phone_revoked_while_its_request_arrives_writes_nothing() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let written = || super::super::tests::written(served.log.as_ref(), "alpha");
+    let before = written();
+    for (device, request) in [
+        (
+            "pocket",
+            json!({"verb": "shepherd_tell", "text": "feed it"}),
+        ),
+        ("tablet", json!({"verb": "pause"})),
+    ] {
+        let token = phone_of(&served, None, device, true);
+        let body = json!({"write_id": device, "request": request}).to_string();
+        let path = "/v1/phone/herds/alpha/requests";
+        let head = request_head("POST", path, Some(&token), &body);
+        let reply = exchange(&served, |stream| {
+            stream.write_all(head.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let trust = Trust::at(served.dir.path().join("authority"));
+            assert!(trust.revoke(device).unwrap());
+            stream.write_all(body.as_bytes()).unwrap();
+        });
+        assert_eq!(reply.status, 401, "{}", reply.body);
+    }
+    assert_eq!(written(), before);
 }
 
 #[test]

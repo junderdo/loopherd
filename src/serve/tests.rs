@@ -1905,6 +1905,86 @@ fn removing_the_last_owner_or_a_keeper_is_refused_naming_the_herds() {
     assert_eq!(person(&people, "alice").person.removed_at, None);
 }
 
+#[test]
+fn a_persons_name_in_another_case_picks_them_and_never_makes_a_second_person() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let alice = trust
+        .issue(SystemTime::now(), Some("alice"))
+        .unwrap()
+        .person;
+
+    let again = trust
+        .issue(SystemTime::now(), Some("Alice"))
+        .unwrap()
+        .person;
+    assert_eq!(again, alice);
+    let set = trust.set_person("ALICE", None, Some("alice-gh")).unwrap();
+    assert_eq!(set.unwrap().id, alice.id);
+    let keepers = [("alpha".to_string(), "Alice".to_string())];
+    assert_eq!(
+        trust.remove_person("alice", &keepers).unwrap(),
+        Err(PeopleRefused::Keeper("alice".into(), vec!["alpha".into()]))
+    );
+    assert!(trust.remove_person("aLICE", &[]).unwrap().is_ok());
+}
+
+#[test]
+fn two_people_whose_names_already_differ_only_by_case_are_each_picked_by_their_exact_name() {
+    let dir = TempDir::new().unwrap();
+    let people = json!([
+        {"id": "p-0", "name": "dana", "role": "owner"},
+        {"id": "p-1", "name": "Alice", "role": "operator"},
+        {"id": "p-2", "name": "alice", "role": "operator"},
+    ]);
+    write_store(dir.path(), &json!({"people": people, "devices": []}));
+    let trust = trust(dir.path());
+
+    let picked = trust.issue(SystemTime::now(), Some("alice")).unwrap();
+    assert_eq!(picked.person.id, "p-2");
+    let keepers = [("alpha".to_string(), "Alice".to_string())];
+    assert!(trust.remove_person("alice", &keepers).unwrap().is_ok());
+    assert_eq!(
+        trust.remove_person("Alice", &keepers).unwrap(),
+        Err(PeopleRefused::Keeper("Alice".into(), vec!["alpha".into()]))
+    );
+}
+
+#[test]
+fn a_device_naming_a_person_no_one_is_is_refused_and_one_from_before_people_is_an_owners() {
+    let dir = TempDir::new().unwrap();
+    let device =
+        |name: &str, token: &str| json!({"name": name, "token_sha256": token_sha256(token)});
+    let mut unknown = device("phone", "tok-unknown");
+    unknown["person"] = json!("p-gone");
+    write_store(
+        dir.path(),
+        &json!({"people": [], "devices": [unknown, device("laptop", "tok-old")]}),
+    );
+    let trust = trust(dir.path());
+
+    assert_eq!(trust.authorize("tok-unknown").unwrap(), None);
+    let old = trust.authorize("tok-old").unwrap().unwrap();
+    assert_eq!((old.person, old.role), (None, Role::Owner));
+}
+
+#[test]
+fn a_code_for_a_person_no_longer_on_record_pairs_no_one() {
+    let dir = TempDir::new().unwrap();
+    let trust = trust(dir.path());
+    let issued = trust.issue(SystemTime::now(), Some("alice")).unwrap();
+    write_store(dir.path(), &json!({"people": [], "devices": []}));
+
+    let redeemed = trust.redeem(&issued.code, "phone", false, SystemTime::now());
+    assert_eq!(redeemed.unwrap(), Err(super::trust::Refused::BadCode));
+}
+
+fn write_store(dir: &Path, store: &Value) {
+    let path = dir.join("authority/devices.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, store.to_string()).unwrap();
+}
+
 fn request(verb: &str) -> Value {
     json!({"kind": "request", "verb": verb})
 }
@@ -1960,20 +2040,61 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             .append("alpha", "own-stub", request("stub_shape"))
             .is_ok()
     );
-    assert!(
-        operator
-            .append("alpha", "op-note", json!({"kind": "note"}))
-            .is_ok()
-    );
 }
 
 #[test]
-fn a_request_sent_right_after_its_device_is_revoked_is_refused() {
+fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "alices-laptop"),
+    );
+    let owner = client(&running, TOKEN);
+
+    for kind in ["wait.set", "wait.cleared", "reservation.cleared"] {
+        let body = json!({"kind": kind, "member": "pr-7"});
+        let written = operator.append("alpha", &format!("op-{kind}"), body);
+        assert!(written.is_ok(), "{kind}: {written:?}");
+    }
+    let refused_bodies = [
+        json!({"kind": "ledger.member_set", "member": "pr-7", "record": {}}),
+        json!({"kind": "reservation", "member": "pr-7"}),
+        json!({"kind": "a.kind.added.later"}),
+        json!({"no": "kind"}),
+        json!("text"),
+    ];
+    for (n, body) in refused_bodies.into_iter().enumerate() {
+        let refused = operator.append("alpha", &format!("op-refused-{n}"), body.clone());
+        assert!(
+            matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+            "{body}: {refused:?}"
+        );
+        let written = owner.append("alpha", &format!("own-{n}"), body);
+        assert!(written.is_ok(), "{written:?}");
+    }
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 8);
+}
+
+#[test]
+fn a_write_of_any_kind_sent_right_after_its_device_is_revoked_is_refused() {
+    for body in [
+        request("tell"),
+        request("shepherd_claim"),
+        request("shepherd_tell"),
+        json!({"kind": "shepherd.message"}),
+        json!({"kind": "note"}),
+    ] {
+        assert_refused_once_revoked(body);
+    }
+}
+
+fn assert_refused_once_revoked(body: Value) {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
     let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
     assert!(trust(dir.path()).revoke("laptop").unwrap());
-    let write = json!({"type": "write", "write_id": "w1", "body": request("tell")});
+    let write = json!({"type": "write", "write_id": "w1", "body": body});
     let _ = socket.send(tungstenite::Message::text(write.to_string()));
     let close = loop {
         match socket.read() {
@@ -2253,8 +2374,12 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
     let mut forged = request("tell");
     forged["actor"] = json!({"person": "p-owner", "device": "laptop"});
     phone.append("alpha", "phone-1", forged).unwrap();
-    phone
-        .append("alpha", "phone-2", json!({"kind": "note", "actor": "kept"}))
+    client(&running, TOKEN)
+        .append(
+            "alpha",
+            "laptop-1",
+            json!({"kind": "note", "actor": "kept"}),
+        )
         .unwrap();
 
     let alice = person(&trust(dir.path()).people().unwrap(), "alice")

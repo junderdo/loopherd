@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::serve::{Person, Role, Trust};
+use crate::serve::{Person, Role, Trust, person_by_name_or_id};
 
 /// The people on the authority this machine hosts, read to resolve keepers.
 pub struct Roster {
@@ -44,15 +44,12 @@ impl Roster {
             return Keeper::Here;
         };
         let owner = self.owner();
-        match self
-            .people
-            .iter()
-            .find(|p| p.name == named || p.id == named)
-        {
+        let is_default = || named.eq_ignore_ascii_case(&crate::serve::default_person_name());
+        match person_by_name_or_id(&self.people, named) {
             Some(person) if person.removed_at.is_some() => Keeper::Removed(person.name.clone()),
             Some(person) if owner.is_some_and(|o| o.id == person.id) => Keeper::Here,
             Some(person) => Keeper::Elsewhere(person.name.clone()),
-            None if owner.is_none() && named == crate::serve::default_person_name() => Keeper::Here,
+            None if owner.is_none() && is_default() => Keeper::Here,
             None => Keeper::Unknown(named.to_string()),
         }
     }
@@ -170,6 +167,17 @@ mod tests {
             roster.keeper(Some(&bob.id)),
             Keeper::Elsewhere("bob".into())
         );
+    }
+
+    #[test]
+    fn a_keeper_named_in_another_case_is_that_person() {
+        let authority = Authority::new();
+        authority.add("bob");
+        let roster = authority.roster();
+
+        assert_eq!(roster.keeper(Some("Bob")), Keeper::Elsewhere("bob".into()));
+        let owner = authority.owner().name.to_ascii_uppercase();
+        assert_eq!(roster.keeper(Some(&owner)), Keeper::Here);
     }
 
     #[test]
