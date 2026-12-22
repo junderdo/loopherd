@@ -854,7 +854,12 @@ impl TestRoot {
 
     /// Gives `desktop`'s `serve` a fresh certificate for 127.0.0.1 signed by this root.
     fn certify(&self, desktop: &Machine) {
-        let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        self.certify_as(desktop, &["localhost", "127.0.0.1"]);
+    }
+
+    /// Gives `desktop`'s `serve` a fresh certificate for `names` signed by this root.
+    fn certify_as(&self, desktop: &Machine, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let params = rcgen::CertificateParams::new(names).unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &self.0).unwrap();
@@ -1176,6 +1181,54 @@ fn a_join_without_a_pin_refuses_a_self_signed_authority_pointing_at_pair() {
     assert!(!out.contains(&pin) && !err.contains(&pin), "{out}{err}");
     assert!(!out.contains("pairing code"), "{out}");
     assert!(!laptop.config().join("authority/client.json").exists());
+}
+
+#[test]
+fn a_join_without_a_pin_refuses_a_trusted_roots_certificate_for_another_name_saying_why() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify_as(&desktop, &["desk.lan"]);
+    let (_served, url) = serve(&desktop);
+
+    let (out, err, code) = laptop.run(&["join", &url, "--device", "laptop"], "");
+
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("doesn't chain to a root this machine trusts (invalid peer certificate"),
+        "{err}"
+    );
+    assert!(err.contains("not valid for name"), "{err}");
+    assert!(!out.contains("pairing code"), "{out}");
+    assert!(!laptop.config().join("authority/client.json").exists());
+}
+
+#[test]
+fn doctor_on_a_joined_machine_without_its_pairing_points_at_the_join_command_pair_prints() {
+    let laptop = Machine::new();
+    std::fs::create_dir_all(laptop.config()).unwrap();
+    std::fs::write(
+        laptop.config().join("config.toml"),
+        "authority = \"https://desk.lan:7443\"\n",
+    )
+    .unwrap();
+
+    let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+
+    let checks: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let account = checks["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "gh account")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(
+        account["fix"],
+        "pair again with the `loopherd authority join` command \
+         the host's `loopherd authority pair` prints",
+        "{account}"
+    );
 }
 
 #[test]
