@@ -998,7 +998,7 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
         stdout.contains("updating without offering the extras"),
         "{stdout}"
     );
-    assert!(!stdout.contains("no terminal"), "{stdout}");
+    assert!(!stdout.contains("skipped"), "{stdout}");
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
     assert!(
         stdout
