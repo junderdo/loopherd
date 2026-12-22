@@ -66,7 +66,6 @@ pub struct Running {
     addrs: Vec<SocketAddr>,
     fingerprint: [u8; 32],
     stop: Arc<AtomicBool>,
-    accepting: Vec<JoinHandle<()>>,
     publishing: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
 }
@@ -109,18 +108,14 @@ pub fn start(config: Config) -> Result<Running> {
         let Shared { log, hosts, .. } = &*publishing;
         host_states::run(log.as_ref(), hosts, started, &stopping)
     });
-    let accepting = listeners
-        .into_iter()
-        .map(|listener| {
-            let (shared, stop) = (shared.clone(), stop.clone());
-            thread::spawn(move || accept(listener, &shared, &stop))
-        })
-        .collect();
+    for listener in listeners {
+        let (shared, stop) = (shared.clone(), stop.clone());
+        thread::spawn(move || accept(listener, &shared, &stop));
+    }
     Ok(Running {
         addrs,
         fingerprint: identity.fingerprint,
         stop,
-        accepting,
         publishing: Some(publishing),
         shared,
     })
@@ -139,12 +134,6 @@ impl Running {
 
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
-    }
-
-    pub fn wait(&mut self) {
-        for handle in self.accepting.drain(..) {
-            let _ = handle.join();
-        }
     }
 }
 
