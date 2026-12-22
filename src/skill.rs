@@ -834,6 +834,7 @@ pub(crate) mod tests {
             "a failed check or workflow run, a failed gate, or a conflict",
             "A moved head",
             "A closed PR",
+            "Another machine's PR",
             "a base that kept moving",
             "a base changed to another branch",
             "checks that went pending again",

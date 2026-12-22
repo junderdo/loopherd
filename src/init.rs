@@ -1886,11 +1886,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 /// else the first `--user <login>` in a template's `done` or `merged`,
 /// `[template.issue]`'s first (D308, D388).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    let recorded = herd_table(paths, herd)?
-        .get("gh_account")
-        .and_then(|login| login.as_str())
-        .filter(|login| is_github_name(login))
-        .map(str::to_string);
+    let recorded = account_key(paths, herd).filter(|login| is_github_name(login));
     recorded.or_else(|| {
         checks_issue_first(paths, herd)
             .into_iter()
@@ -1899,6 +1895,12 @@ pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
                 login_starting(after).map(str::to_string)
             })
     })
+}
+
+/// The herd file's `gh_account` as written, a valid login or not.
+pub(crate) fn account_key(paths: &Paths, herd: &str) -> Option<String> {
+    let table = herd_table(paths, herd)?;
+    table.get("gh_account")?.as_str().map(str::to_string)
 }
 
 fn herd_table(paths: &Paths, herd: &str) -> Option<toml::Table> {

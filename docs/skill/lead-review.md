@@ -68,6 +68,8 @@ and what it says decides what's next:
   conflict. Land the fixed PR's new head after its next round passes.
 - **A moved head:** land the new head once your reviewer verified it.
 - **A closed PR:** nothing to land; close it out as above.
+- **Another machine's PR:** its member runs on another host, so the lead the
+  wake names lands it (D431). Don't land or merge it yourself.
 - **Land the same head again:** a base that kept moving while it gated (it
   gates again on a moved base up to `regate_rounds` times, D374), a base
   changed to another branch, checks that went pending again while the gate
