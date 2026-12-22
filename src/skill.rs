@@ -2104,4 +2104,23 @@ mod lock_tests {
         });
         assert!(!dir.path().join(".claude/.loopherd-skill.lock").exists());
     }
+
+    #[test]
+    fn the_shepherd_core_says_what_a_phone_message_may_start_and_what_waits_for_the_terminal() {
+        let core = super::section("shepherd").unwrap();
+        let core = core.split_whitespace().collect::<Vec<_>>().join(" ");
+        for rule in [
+            "`phone message <herd>/<seq> from <person>, sent <time>[, about <herd>]: <text>`",
+            "It may start a herd's normal work",
+            "trust: pairing, revoking, people, roles",
+            "guards: `merge_guard`, sandbox and permission settings, `[lead]` switches",
+            "credentials and secrets",
+            "discarding work: `--force`, `--drop-branch`, deleting unmerged commits",
+            "what a permission check refuses: never work around one",
+            "Sent over an hour ago: answer a question, but check with the human before acting on \
+             an instruction.",
+        ] {
+            assert!(core.contains(rule), "the shepherd core misses {rule:?}");
+        }
+    }
 }

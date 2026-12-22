@@ -3,21 +3,29 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::http::Failure;
 use super::socket::Hosts;
-use super::trust::Holder;
+use super::trust::{Holder, Role};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
-use crate::host_loop::requests::{Answerer, Writer, answers, publisher_of};
+use crate::host_loop::requests::{Answerer, Request, Writer, answers, publisher_of};
+use crate::shepherd_mail;
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
 const LONG_POLL: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_millis(100);
 /// The verbs a phone steers with; it never writes a host's stores.
-const VERBS: [&str; 4] = ["tell", "feed", "pause", "resume"];
+const VERBS: [&str; 6] = [
+    "tell",
+    "feed",
+    "pause",
+    "resume",
+    "shepherd_tell",
+    "shepherd_withdraw",
+];
 const MAILBOX_SHOWN: usize = 30;
 const REPORT_KINDS: [&str; 6] = ["done", "question", "note", "handoff", "gate", "land"];
 
@@ -39,8 +47,8 @@ pub fn asset(path: &str) -> Option<Asset> {
     Some(Asset { content_type, body })
 }
 
-/// Every herd's view and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
-pub fn state(log: &dyn HerdLog, since: Option<&str>) -> Result<Value, Failure> {
+/// Every herd's view as `role` may see it and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
+pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
     let mut cursors = BTreeMap::new();
     let mut herds = vec![];
@@ -49,7 +57,12 @@ pub fn state(log: &dyn HerdLog, since: Option<&str>) -> Result<Value, Failure> {
         cursors.insert(herd.clone(), cursor);
         if state.is_object() {
             let publisher = publisher_of(log, &herd).map_err(log_failure)?;
-            herds.push(herd_view(&herd, &state, &publisher));
+            let mut view = herd_view(&herd, &state, &publisher);
+            if role == Role::Owner {
+                view["shepherd"] = json!(shepherd_of(&state));
+                view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
+            }
+            herds.push(view);
         }
     }
     let version = serde_json::to_string(&cursors).unwrap_or_default();
@@ -58,10 +71,11 @@ pub fn state(log: &dyn HerdLog, since: Option<&str>) -> Result<Value, Failure> {
             thread::sleep(POLL);
         }
         if Instant::now() < deadline {
-            return state(log, None);
+            return state(log, role, None);
         }
     }
-    Ok(json!({"version": version, "herds": herds}))
+    let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+    Ok(json!({"version": version, "now": now, "herds": herds}))
 }
 
 /// Whether a herd gained an event past `cursors` or a herd came or went; cheaper than a snapshot, which clones the fold.
@@ -80,6 +94,13 @@ fn moved(log: &dyn HerdLog, cursors: &BTreeMap<String, u64>) -> Result<bool, Fai
         }
     }
     Ok(false)
+}
+
+/// The shepherd a herd's definition names; `None` when it has none that can be read, so no shepherd reads it.
+fn shepherd_of(state: &Value) -> Option<String> {
+    let definition = state["herd"]["definition"].as_str()?.parse().ok()?;
+    let key = crate::herd::shepherd_in(&definition)?;
+    Some(crate::context::shepherd_named(key.as_deref()))
 }
 
 /// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.
@@ -172,6 +193,10 @@ pub fn request(
         .unwrap_or_default();
     if !VERBS.contains(&verb) {
         return Err(bad(&format!("the phone sends {}", VERBS.join(", "))));
+    }
+    if shepherd_mail::PHONE_VERBS.contains(&verb) {
+        shepherd_mail::sender_allowed(holder).map_err(|why| Failure::new(403, "forbidden", why))?;
+        Request::parse(&sent["request"]).map_err(|why| bad(why.trim_start_matches("refused: ")))?;
     }
     if request.contains_key("host") {
         return Err(bad(

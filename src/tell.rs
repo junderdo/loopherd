@@ -11,10 +11,23 @@ use crate::subagent_view::{TEXT_REACHES_SUBAGENT, ensure_main_view};
 /// How long `tell` waits for the member to go working.
 pub const WORKING_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Who messages a shepherd, since `tell` never does (D409).
+pub const SHEPHERDS_ARE_MESSAGED_FROM: &str =
+    "an owner messages a shepherd from the phone page (docs/authority.md, section 9)";
+
+/// Fails when `name` is a shepherd's, naming the phone page.
+pub fn refuse_shepherd(name: &str) -> Result<()> {
+    if crate::context::is_shepherd(name) {
+        bail!("refused: loopherd tell doesn't reach {name}; {SHEPHERDS_ARE_MESSAGED_FROM}");
+    }
+    Ok(())
+}
+
 /// Sends `text` to `name` after checking its pane shows the main
 /// conversation, then waits up to `timeout` for it to go `working`. Once the
 /// text is sent it returns `Ok`, so a caller never resends it.
 pub fn tell(herdr: &dyn Herdr, name: &str, text: &str, timeout: Duration) -> Result<String> {
+    refuse_shepherd(name)?;
     let agent = herdr
         .agents()?
         .into_iter()
@@ -63,6 +76,21 @@ mod tests {
             herdr.prompts(),
             vec![("lh-1".into(), "rebase onto main".into())]
         );
+    }
+
+    #[test]
+    fn a_shepherd_is_refused_naming_the_phone_page_and_sent_nothing() {
+        for name in ["shepherd", "shepherd-caelum"] {
+            let herdr = FakeHerdr::new(&[]).with_agent(name);
+            herdr.set_screen(PANE, MAIN_VIEW);
+            let err = tell(&herdr, name, "feed it", WAIT).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("refused: loopherd tell doesn't reach {name};")),
+                "{err}"
+            );
+            assert!(err.contains("phone page"), "{err}");
+            assert!(herdr.prompts().is_empty(), "{name}");
+        }
     }
 
     #[test]

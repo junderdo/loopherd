@@ -1812,7 +1812,8 @@ pub fn shepherd_key(paths: &Paths, herd: &str) -> Option<Option<String>> {
     shepherd_in(&table)
 }
 
-fn shepherd_in(table: &toml::Table) -> Option<Option<String>> {
+/// The valid `shepherd` key `table`, a herd file, sets, as [`shepherd_key`] reads it.
+pub fn shepherd_in(table: &toml::Table) -> Option<Option<String>> {
     let Some(value) = table.get("shepherd") else {
         return Some(None);
     };

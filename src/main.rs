@@ -65,6 +65,8 @@ mod session_hook;
 mod setup;
 mod shell;
 mod shepherd_claim;
+mod shepherd_inbox;
+mod shepherd_mail;
 mod shepherd_pane;
 mod shepherd_restart;
 mod shepherd_resume;
@@ -1670,6 +1672,7 @@ fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
 const REQUEST_WAIT: Duration = Duration::from_secs(600);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
+    tell::refuse_shepherd(name)?;
     let (authority, pairing) = joined_authority()?;
     let (herd, host) = authority
         .addressee(name)
@@ -1840,6 +1843,35 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),
         None => Ok(None),
     };
+    let shepherd = hosting.as_ref().and_then(|hosting| {
+        joined_shepherd(hosting, herds)
+            .inspect_err(|e| {
+                eprintln!("loopherd watch: warning: phone messages go unclaimed here: {e:#}")
+            })
+            .ok()
+            .flatten()
+    });
+    let inbox = shepherd_inbox::Inbox::new(
+        std::sync::Arc::new(|| {
+            let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+            serve::joined(&config).map(connection)
+        }),
+        authority.place().message_claims.clone(),
+    );
+    let mut unclaimed = None;
+    let mut claim = || {
+        let (name, own) = shepherd.as_ref()?;
+        let claimed = inbox.claim(name, own);
+        let failure = claimed.as_ref().err().map(|e| format!("{e:#}"));
+        watch::warn_once(&mut unclaimed, failure, &mut |why| {
+            eprintln!("loopherd watch: warning: claim the phone's messages: {why}")
+        });
+        claimed.ok().flatten()
+    };
+    let claims: Option<&mut joined::ClaimMessages> = match shepherd.is_some() {
+        true => Some(&mut claim),
+        false => None,
+    };
     let remote = pairing.log;
     let follows: std::sync::Arc<joined::Follows> =
         std::sync::Arc::new(move |herd: &str, cursor: u64| {
@@ -1849,7 +1881,15 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         true => Some(&mut poll),
         false => None,
     };
-    let woke = joined::watch(&mut authority, follows, herds, timeout, &hosts, restarts)?;
+    let woke = joined::watch(
+        &mut authority,
+        follows,
+        herds,
+        timeout,
+        &hosts,
+        restarts,
+        claims,
+    )?;
     let Some(wake) = woke else {
         return Ok(2);
     };
@@ -3632,6 +3672,7 @@ fn run_watch(
         pane_label: false,
         kept_by: None,
         shepherd: None,
+        inbox: None,
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -3662,7 +3703,9 @@ fn run_watch(
             sleep: &std::thread::sleep,
         })
     };
+    let inbox = own_inbox(&herd_paths, &state);
     let req = watch::Request {
+        inbox: inbox.as_ref(),
         shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
         shepherd_handoff: Some(&handoff),
@@ -3694,6 +3737,76 @@ fn run_watch(
         eprintln!("loopherd watch: warning: {warning}")
     })?;
     Ok(0)
+}
+
+/// Where this machine's watch claims phone messages, through the `serve` it
+/// runs; `None` on one publishing its herds to a remote authority, whose
+/// phone page can't reach its shepherd yet.
+fn own_inbox(paths: &Paths, state: &Path) -> Option<shepherd_inbox::Inbox> {
+    let config = paths.config_dir().to_path_buf();
+    let setting = config::read(&config.join("config.toml")).ok()?.authority;
+    if let Some(config::AuthoritySetting::Hosts(_)) = setting {
+        return None;
+    }
+    let connect = move || serve::local(&config).map(connection);
+    let claims = state.join("authority").join("message-claims").join("own");
+    Some(shepherd_inbox::Inbox::new(
+        std::sync::Arc::new(connect),
+        claims,
+    ))
+}
+
+fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {
+    let remote = pairing.log.clone();
+    shepherd_inbox::Connection {
+        log: std::sync::Arc::new(pairing.log),
+        follows: std::sync::Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+        }),
+        device: pairing.device,
+    }
+}
+
+/// The shepherd a joined machine's watch claims phone messages for, and
+/// those of `herds`, every one when empty, whose files name it; `None` in a member's pane.
+fn joined_shepherd(
+    hosting: &EmbeddedAuthority,
+    herds: &[String],
+) -> Result<Option<(String, Vec<String>)>> {
+    let pane = own_pane();
+    let ledger = hosting.ledger();
+    let entries = ledger.entries()?;
+    let member = pane.as_deref().and_then(|pane| {
+        let socket = socket_from_env();
+        report::member_of_own_pane(
+            &entries,
+            pane,
+            &own_lineage(),
+            socket.as_deref(),
+            ledger.host(),
+        )
+    });
+    if member.is_some() {
+        return Ok(None);
+    }
+    let paths = Paths::of(hosting).context("herd")?;
+    let cwd = std::env::current_dir().context("the current directory")?;
+    let name = shepherd_claim::watching(&shepherd_claim::Ground {
+        paths: &paths,
+        herdr: &CliHerdr,
+        procs: &process::ProcFs,
+        shepherd: hosting.shepherd(),
+        pane: pane.as_deref(),
+        cwd: &cwd,
+        sleep: &std::thread::sleep,
+    })?;
+    let mut own = paths.definitions.names()?;
+    own.retain(|herd| {
+        let key = herd::shepherd_key(&paths, herd);
+        (herds.is_empty() || herds.contains(herd))
+            && key.is_some_and(|key| context::shepherd_named(key.as_deref()) == name)
+    });
+    Ok(Some((name, own)))
 }
 
 /// `gh` while `config`'s `[notify]` would send a merge alert, else `None`,
