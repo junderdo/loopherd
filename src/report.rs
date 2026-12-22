@@ -817,11 +817,12 @@ fn plain_file(path: &Path, options: &mut OpenOptions, create: Create) -> std::io
         {
             return Err(not_plain());
         }
-        // Windows refuses to open a directory before its type can be checked.
+        // Windows refuses to open a directory before its type can be checked,
+        // and calls a junction or directory symlink a link, not a directory.
         #[cfg(windows)]
         Err(e)
             if e.kind() == ErrorKind::PermissionDenied
-                && path.symlink_metadata().is_ok_and(|m| m.is_dir()) =>
+                && (path.symlink_metadata()).is_ok_and(|m| m.is_dir() || m.is_symlink()) =>
         {
             return Err(not_plain());
         }
