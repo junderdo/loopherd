@@ -942,7 +942,7 @@ mod tests {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
-    use crate::ledger::{Attended, MemLedger, Process, Role};
+    use crate::ledger::{Attended, FileLedger, MemLedger, Process, Role};
     use crate::process::{CLAUDE, FakeProcs};
     use crate::spawn::{Checkout, SpawnRequest, spawn};
     use crate::worktree::testing::{
@@ -2382,6 +2382,46 @@ mod tests {
             )
         );
         assert!(lead_wt.exists());
+    }
+
+    #[test]
+    fn a_name_another_host_took_while_this_one_was_offline_is_refused_before_its_tab_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, spawned, _repo) = spawned_in_worktree(root.path(), "feat/new");
+        let on = |host: &str| AgentRecord {
+            host: Some(host.into()),
+            ..spawned.0["a"].clone()
+        };
+        let path = root.path().join("ledger.json");
+        let laptop = |others| FileLedger::beside(path.clone(), "laptop".into(), others);
+        laptop(BTreeMap::new()).record(on("laptop")).unwrap();
+        let mut ledger = laptop(BTreeMap::from([("a".to_string(), on("desk"))]));
+        let ours = ledger.entries().unwrap().remove("a").unwrap();
+        refuse_hosted_elsewhere(&ours, ledger.host()).unwrap();
+
+        let mut out = vec![];
+        let err = retire_and_close(
+            &herdr,
+            &FakeProcs::default(),
+            &mut ledger,
+            &crate::authority::MemShepherd::default(),
+            &open_guard(),
+            "a",
+            halloween_noon(),
+            Outcome::Retired,
+            &FileMailboxes::at(&root.path().join("reports")),
+            None,
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "a runs on desk; run it there");
+        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(herdr.tabs().len(), 1);
+        assert!(ours.worktree.unwrap().exists());
+        assert!(!ledger.entries().unwrap()["a"].retired);
     }
 
     #[test]
