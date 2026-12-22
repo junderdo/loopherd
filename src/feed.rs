@@ -1,6 +1,6 @@
 //! `loopherd feed`: fill a herd's free slots from its queue's source (D14).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, SystemTime};
@@ -808,17 +808,29 @@ fn unclaimed(
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
-        let Ok(spawn_req) = task_params(queue, task).and_then(|(template, params)| {
-            let blocked = |_: &Path| Ok(crate::sandbox::Sockets::Blocked);
-            task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
-        }) else {
+        let Ok(name) = task_name(paths, queue, herd, task) else {
             continue;
         };
-        if taken.insert(spawn_req.name.clone()) {
-            names.push(spawn_req.name);
+        if taken.insert(name.clone()) {
+            names.push(name);
         }
     }
     Ok(names)
+}
+
+/// The member each task in `tasks` would start, running or not.
+pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> BTreeSet<String> {
+    (tasks.lines().map(str::trim))
+        .filter(|task| !task.is_empty() && !task.starts_with('#'))
+        .filter_map(|task| task_name(paths, queue, herd, task).ok())
+        .collect()
+}
+
+fn task_name(paths: &Paths, queue: &Queue, herd: &str, task: &str) -> Result<String> {
+    let (template, params) = task_params(queue, task)?;
+    let blocked = |_: &Path| Ok(crate::sandbox::Sockets::Blocked);
+    let request = task_request(paths, herd, Duration::ZERO, blocked, template, params, None)?;
+    Ok(request.name)
 }
 
 struct Reaped {
