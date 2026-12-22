@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Handoffs, Locks};
-use crate::broker::{self, LockHeld, RestartBroker, StartBroker};
+use crate::broker::{self, LockHeld, RestartBroker, RestartRunning, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{
@@ -327,6 +327,7 @@ pub fn revive(
                 true => (req.restart_broker)(&req.paths, &record.name, RESTART_WITHIN),
                 false => (req.broker)(&req.paths, &record.name).map(|_| ()),
             }
+            && !e.is::<RestartRunning>()
         {
             warnings.push(match e.downcast_ref::<LockHeld>() {
                 _ if restart => format!(
@@ -6006,6 +6007,57 @@ mod tests {
         assert!(!out.contains("warning"), "{out}");
         drop(restarting);
         assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    #[test]
+    fn a_restart_that_takes_its_lock_after_revives_check_neither_warns_nor_fails() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-old", cwd.path())]);
+        let old = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        std::fs::write(
+            own_paths().config_dir().join("sandbox/lead-old.lead.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let req = ReviveRequest {
+            restart_broker: |paths, lead, within| {
+                let _restarting = broker::testing::hold_restart(paths, lead);
+                broker::testing::restart_broker(paths, lead, within)
+            },
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("warning"), "{out}");
+        assert!(broker::restart_owed(&own_paths(), "lead-old"));
+    }
+
+    #[test]
+    fn a_restart_refused_as_a_lead_holds_its_lock_is_still_a_failure() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        broker::testing::owe_restart(&own_paths(), "lead-h");
+        let _held = broker::testing::hold_restart_read_only(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            restart_broker: broker::testing::restart_broker,
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("warning lead-h: its broker wasn't restarted onto its PATH"),
+            "{out}"
+        );
     }
 
     /// A ledger whose update panics, as a revive killed just after relaunching a member.
