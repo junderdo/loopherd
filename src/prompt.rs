@@ -113,8 +113,9 @@ pub enum Delivery {
     Missed,
     /// The agent went to work, or the text sits in its input box.
     Seen,
-    /// Only a block shows. It is taken as a dialog the text raised, but one
-    /// of the agent's own would look the same.
+    /// The agent is blocked, or can't be read, once the wait for it to react
+    /// ends. That is taken as a dialog the text raised, but one of the
+    /// agent's own would look the same.
     JudgedFromBlock,
 }
 
