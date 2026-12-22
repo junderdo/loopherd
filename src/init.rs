@@ -201,6 +201,22 @@ and switches back, then runs
 kept branch to origin's and starts a fresh member on it, which writes the
 decision.";
 
+pub(crate) const GRILL_CLAIM_FIRST: &str = "Claim it first";
+/// Tracker-neutral, so `herd upgrade` can reword any herd's grill prompt to it.
+pub(crate) const GRILL_BATCH_CHECK: &str =
+    "If it's marked `grill:batch` (a label, or a word on its `Status:` line),
+don't claim it: a batch grill runs unattended as `grill-batch`, never here.
+Tell the human in this pane that it's a batch grill and the shepherd should
+retire you, then end your turn.
+
+Otherwise claim it first";
+pub(crate) const GRILL_MODE: &str =
+    "Mode: grill interactively, one question at a time, unless the human asks for
+batch. Either way, switch when the human asks:";
+pub(crate) const GRILL_INTERACTIVE_MODE: &str =
+    "Mode: grill interactively, one question at a time. Switch when the human
+asks:";
+
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
@@ -2480,9 +2496,15 @@ fn grill(herd: &Herd, prompt_file: &str, values: &[(&str, &str)], done: &str) ->
     let checks = check_lines(&[&done, value(values, "MERGED")]);
     let prompt_file = toml_string(prompt_file);
     let steps = grill_steps(herd, values);
+    let (claim_first, mode) = match herd.grill_batch {
+        true => (GRILL_BATCH_CHECK, GRILL_INTERACTIVE_MODE),
+        false => (GRILL_CLAIM_FIRST, GRILL_MODE),
+    };
     let values = [
         values,
         &[
+            ("GRILL_CLAIM_FIRST", claim_first),
+            ("GRILL_MODE", mode),
             ("GRILL_KEY", key),
             ("GRILL_PARAMS", params),
             ("GRILL_USAGE", usage),

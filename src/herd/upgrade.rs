@@ -109,7 +109,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 13] = [
+static MIGRATIONS: [Migration; 14] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -201,6 +201,13 @@ static MIGRATIONS: [Migration; 13] = [
                       the shepherd only while they're still in the grill's pane, not wherever they went.",
         lead_reads_at_start: false,
         state: |herd| table_prompt(herd, &["template", "grill"], &GRILL_FOCUS_SHEPHERD),
+    },
+    Migration {
+        id: "grill-leaves-batch",
+        explanation: "Has the attended grill leave a task marked grill:batch for the queue's grill-batch\n\
+                      template, and start interactively instead of offering batch from the start.",
+        lead_reads_at_start: false,
+        state: grill_leaves_batch,
     },
 ];
 
@@ -384,6 +391,14 @@ fn grill_batch(herd: &Herd) -> State {
         Some(true) => template(herd, "grill-batch"),
         Some(false) if member_name_fits(herd, "grill-batch") => template(herd, "grill-batch"),
         _ => State::Current,
+    }
+}
+
+/// Only for a herd with a grill-batch template; without one, batch in the pane stands.
+fn grill_leaves_batch(herd: &Herd) -> State {
+    match table_at(herd.doc, &["template", "grill-batch"]) {
+        Some(_) => table_prompt(herd, &["template", "grill"], &GRILL_LEAVES_BATCH),
+        None => State::Current,
     }
 }
 
@@ -631,6 +646,21 @@ const GRILL_FOCUS_SHEPHERD: Reworded = Reworded {
         ),
     ],
     place: "in place of its rule on loopherd commands and its `herdr agent focus` step",
+};
+
+/// The attended grill's claim and mode, as init writes them without a
+/// grill-batch template, and as it writes them with one.
+const GRILL_LEAVES_BATCH: Reworded = Reworded {
+    has: "marked `grill:batch`",
+    needs: "unless the human asks for",
+    sentences: &[
+        (
+            crate::init::GRILL_CLAIM_FIRST,
+            crate::init::GRILL_BATCH_CHECK,
+        ),
+        (crate::init::GRILL_MODE, crate::init::GRILL_INTERACTIVE_MODE),
+    ],
+    place: "in place of its claim step's opening and its Mode paragraph's first sentences",
 };
 
 const DRAINED: Anchored = Anchored {
