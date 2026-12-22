@@ -47,6 +47,8 @@ fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
 }
 
 /// Records the view and clears its socket's gone-stamp: the herdr is back.
+/// A stamp that can't be cleared fails the record, which a sweep would
+/// otherwise judge by that old stamp.
 pub fn record(state: &Path, view: &OpenView) -> Result<()> {
     record_racing(state, view, || {})
 }
@@ -61,7 +63,7 @@ fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
     let mut temp = temp.into_temp_path();
-    let _ = fs::remove_file(gone_stamp(&dir));
+    clear_gone_stamp(&dir)?;
     for attempt in 1.. {
         before_persist();
         match replace::persist(temp, &path) {
@@ -187,12 +189,22 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// beside its records, and finding the socket again clears the stamp. Only a
 /// socket path reported as not found is gone. One line per record forgotten.
 pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<String> {
+    sweep_racing(state, socket, now, || {})
+}
+
+/// `before_remove` runs where the herdr can come back and record a view again.
+fn sweep_racing(
+    state: &Path,
+    socket: &Path,
+    now: SystemTime,
+    mut before_remove: impl FnMut(),
+) -> Vec<String> {
     let own = dir(state, socket);
-    let _ = fs::remove_file(gone_stamp(&own));
-    let Some(Ok(entries)) = own.parent().map(fs::read_dir) else {
-        return vec![];
-    };
     let mut lines = vec![];
+    warn_on_err(clear_gone_stamp(&own), &mut lines);
+    let Some(Ok(entries)) = own.parent().map(fs::read_dir) else {
+        return lines;
+    };
     for dir in entries.flatten().map(|e| e.path()) {
         if dir == own || !dir.is_dir() {
             continue;
@@ -210,15 +222,10 @@ pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<Stri
         let Some((_, first)) = records.first() else {
             continue;
         };
-        let stamp = gone_stamp(&dir);
-        match first.socket.try_exists() {
-            Ok(false) => {}
-            Ok(true) => {
-                let _ = fs::remove_file(&stamp);
-                continue;
-            }
-            Err(_) => continue,
+        if !still_gone(&first.socket, &dir, &mut lines) {
+            continue;
         }
+        let stamp = gone_stamp(&dir);
         let since = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -236,6 +243,10 @@ pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<Stri
             continue;
         }
         for (path, view) in records {
+            before_remove();
+            if !still_gone(&view.socket, &dir, &mut lines) {
+                break;
+            }
             lines.push(match fs::remove_file(&path) {
                 Ok(()) => format!(
                     "view in {} forgotten: its herdr at {} has been gone 30 days",
@@ -247,10 +258,40 @@ pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<Stri
         }
         // Fails while any file is left, which keeps the directory and its stamp.
         if fs::remove_dir(&dir).is_ok() {
-            let _ = fs::remove_file(&stamp);
+            warn_on_err(clear_gone_stamp(&dir), &mut lines);
         }
     }
     lines
+}
+
+/// Whether `socket` is reported as not found. Finding it clears the stamp
+/// beside its records in `dir`.
+fn still_gone(socket: &Path, dir: &Path, lines: &mut Vec<String>) -> bool {
+    match socket.try_exists() {
+        Ok(false) => true,
+        Ok(true) => {
+            warn_on_err(clear_gone_stamp(dir), lines);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn clear_gone_stamp(dir: &Path) -> Result<()> {
+    let stamp = gone_stamp(dir);
+    let removed = replace::retry_denied(replace::REPLACE_DENIED_WAIT, || fs::remove_file(&stamp));
+    match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", stamp.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn warn_on_err(outcome: Result<()>, lines: &mut Vec<String>) {
+    if let Err(e) = outcome {
+        lines.push(format!("warning: {e:#}"));
+    }
 }
 
 /// Beside a socket's records, not among them, so a reopen never reads it.
@@ -1019,6 +1060,119 @@ mod tests {
         .unwrap();
 
         assert!(path(state.path(), named, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_record_that_cant_land_for_another_reason_fails_at_its_first_attempt() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        let taken = path(state.path(), named, "w1:p2");
+        let mut attempts = 0;
+
+        let error = record_racing(state.path(), &on_socket(named, "w1:p2"), || {
+            attempts += 1;
+            fs::create_dir_all(&taken).unwrap();
+        })
+        .unwrap_err();
+
+        let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+        assert!(
+            matches!(
+                kind,
+                io::ErrorKind::IsADirectory | io::ErrorKind::PermissionDenied
+            ),
+            "{error:#}"
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    /// Puts a directory where the stamp goes, which no file removal clears.
+    fn with_unclearable_stamp(state: &Path, socket: &Path) -> PathBuf {
+        let stamp = gone_stamp(&dir(state, socket));
+        fs::create_dir_all(&stamp).unwrap();
+        stamp
+    }
+
+    #[test]
+    fn a_view_whose_gone_stamp_cant_be_cleared_isnt_recorded_and_says_why() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        let stamp = with_unclearable_stamp(state.path(), named);
+
+        let error = record(state.path(), &on_socket(named, "w1:p2")).unwrap_err();
+
+        let error = format!("{error:#}");
+        assert!(error.contains(stamp.to_str().unwrap()), "{error}");
+        assert!(!path(state.path(), named, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_sweep_warns_of_its_own_gone_stamp_it_cant_clear() {
+        let state = tempfile::tempdir().unwrap();
+        let stamp = with_unclearable_stamp(state.path(), Path::new(FAKE_SOCKET));
+
+        let lines = sweep_at(state.path(), SystemTime::now());
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("warning: "), "{lines:?}");
+        assert!(lines[0].contains(stamp.to_str().unwrap()), "{lines:?}");
+    }
+
+    #[test]
+    fn a_sweep_warns_of_a_returned_herdrs_gone_stamp_it_cant_clear() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let socket = sockets.path().join("named.sock");
+        fs::write(&socket, "").unwrap();
+        record(state.path(), &on_socket(&socket, "w1:p2")).unwrap();
+        let stamp = with_unclearable_stamp(state.path(), &socket);
+
+        let lines = sweep_at(state.path(), SystemTime::now());
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("warning: "), "{lines:?}");
+        assert!(lines[0].contains(stamp.to_str().unwrap()), "{lines:?}");
+    }
+
+    #[test]
+    fn a_view_recorded_again_during_a_sweep_is_kept() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let socket = sockets.path().join("named.sock");
+        let view = on_socket(&socket, "w1:p2");
+        record(state.path(), &view).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+
+        let lines = sweep_racing(state.path(), Path::new(FAKE_SOCKET), t0 + MONTH, || {
+            fs::write(&socket, "").unwrap();
+            record(state.path(), &view).unwrap();
+        });
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(path(state.path(), &socket, "w1:p2").exists());
+    }
+
+    #[test]
+    fn a_herdr_that_comes_back_partway_through_a_sweep_keeps_the_records_left() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let socket = sockets.path().join("named.sock");
+        for pane in ["w1:p2", "w1:p3"] {
+            record(state.path(), &on_socket(&socket, pane)).unwrap();
+        }
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        let mut removals = 0;
+
+        let lines = sweep_racing(state.path(), Path::new(FAKE_SOCKET), t0 + MONTH, || {
+            removals += 1;
+            if removals == 2 {
+                fs::write(&socket, "").unwrap();
+            }
+        });
+
+        let dir = dir(state.path(), &socket);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(!gone_stamp(&dir).exists());
     }
 
     #[test]
