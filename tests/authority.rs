@@ -36,6 +36,10 @@ impl Machine {
         self.0.path().join("bin")
     }
 
+    fn claude(&self) -> PathBuf {
+        self.0.path().join("claude")
+    }
+
     /// The only roots the machine trusts: none until a test writes some.
     fn roots(&self) -> PathBuf {
         self.0.path().join("roots.pem")
@@ -47,6 +51,8 @@ impl Machine {
             .args(args)
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("XDG_STATE_HOME", self.0.path().join("state"))
+            .env("HOME", self.0.path())
+            .env("CLAUDE_CONFIG_DIR", self.claude())
             .env("PATH", fakes::path_with([self.bin()]))
             .env("HERDR_SOCKET_PATH", self.0.path().join("no-herdr.sock"))
             .env("SSL_CERT_FILE", self.roots())
@@ -1145,6 +1151,7 @@ fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
 }
 
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
+#[cfg(unix)]
 fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
     use std::io::Write;
     let journal = desktop.state().join("authority/log/alpha.journal");
@@ -1158,6 +1165,7 @@ fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
 }
 
 /// `path`'s text once it holds `lines` lines, within ten seconds.
+#[cfg(unix)]
 fn once_written(path: &Path, lines: usize) -> String {
     let start = Instant::now();
     loop {
@@ -1210,6 +1218,10 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
     assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
     assert!(err.contains(&format!("{id} isn't claimed yet")), "{err}");
 
+    let settings = desktop.claude().join("settings.json");
+    let settings = settings.to_str().unwrap();
+    let (out, err, code) = desktop.run_loopherd(&["install-hook", "--settings", settings], "");
+    assert_eq!(code, Some(0), "{out}{err}");
     let wakes = || desktop.run_loopherd(&["watch", "--timeout", "20"], "");
     // The first wake may hold only lh-1's report, if it comes before the claim is answered.
     let (out, err, _) = std::iter::repeat_with(wakes)
