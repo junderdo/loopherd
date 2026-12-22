@@ -529,6 +529,14 @@ pub struct Done {
 }
 
 impl Done {
+    fn told_by(answer: &Event) -> Done {
+        Done {
+            code: answer.body["code"].as_i64().unwrap_or(1) as i32,
+            message: answer.body["message"].as_str().unwrap_or_default().into(),
+            unreached: false,
+        }
+    }
+
     /// The answer to a request the authority refused because `host` isn't connected.
     pub fn not_connected(host: &str) -> Done {
         Done {
@@ -866,7 +874,8 @@ impl Requests {
 /// labelled `to` if given, again under the same ID when the write may not
 /// have landed, and waits up to `wait` for that machine's `request.done`, or
 /// the herd's host's. A request sent before under `write_id` isn't run
-/// again: its answer comes back.
+/// again: its answer comes back. A follow that compaction overtakes goes on,
+/// after looking for the answer among the events compaction left.
 pub fn send(
     log: &dyn HerdLog,
     follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
@@ -894,12 +903,7 @@ pub fn send(
         ),
     };
     let deadline = Instant::now() + wait;
-    let not_yet = || {
-        anyhow!(
-            "the host hasn't answered request {seq} in herd {herd} yet; \
-             it runs it once, and `loopherd watch` shows when it's done"
-        )
-    };
+    let mut compacted = false;
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
     let answerer = host.clone();
@@ -918,16 +922,42 @@ pub fn send(
         let left = deadline.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
             Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
-                return Ok(Done {
-                    code: event.body["code"].as_i64().unwrap_or(1) as i32,
-                    message: event.body["message"].as_str().unwrap_or_default().into(),
-                    unreached: false,
-                });
+                return Ok(Done::told_by(&event));
+            }
+            Ok(Ok(Followed::Restarted(_))) => {
+                let left = events_left_after(log, herd, seq)
+                    .map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
+                if let Some(answer) = left.iter().find(|e| answers(e, seq, &host)) {
+                    return Ok(Done::told_by(answer));
+                }
+                compacted = true;
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
-            Err(_) => return Err(not_yet()),
+            Err(_) => return Err(unanswered(herd, seq, compacted)),
         }
+    }
+}
+
+/// `herd`'s events after `cursor`, less any that compaction dropped.
+fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+    match log.read_after(herd, cursor) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        read => read,
+    }
+}
+
+fn unanswered(herd: &str, seq: u64, compacted: bool) -> anyhow::Error {
+    match compacted {
+        true => anyhow!(
+            "no answer to request {seq} in herd {herd} could be read: the herd's log was \
+             compacted meanwhile, which may have dropped it; the host runs the request once, \
+             and `loopherd status` shows the herd as it is now"
+        ),
+        false => anyhow!(
+            "the host hasn't answered request {seq} in herd {herd} yet; \
+             it runs it once, and `loopherd watch` shows when it's done"
+        ),
     }
 }
 

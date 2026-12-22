@@ -594,7 +594,9 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   read failed) wakes nothing, and the `watch` goes on.
 - **A client** writes the request, retrying a write that may not have
   landed under the same ID, then follows the log after the request's `seq`
-  until its `request.done` comes, and exits with its `code`. With no
+  until its `request.done` comes, and exits with its `code`. If compaction
+  overtakes that follow, it looks for the answer in the events still in the
+  log and follows on ([Compaction](#compaction)). With no
   answer in 10 minutes it stops waiting and fails, saying so; the request
   still runs once, and a `watch` wakes on its answer.
 - **Sent for a member elsewhere.** `tell`, `retire`, `release` and
@@ -672,6 +674,18 @@ compaction changes nothing. Compaction has no message of its own on the
 socket, only the refusal of a follow it overtakes; it is the authority's
 own act. `HerdLog::compact` past the last `seq` is refused
 with `LogError::CursorAhead`, which no client ever sees.
+
+What each of loopherd's own clients does when compaction has dropped events
+it still needed, at the start of a follow or mid-stream (D326, D425):
+
+| Client | What it does |
+|---|---|
+| A joined machine's reads (`herds`, `status`, `reports`) | Replace the herd's state with a snapshot |
+| A joined `watch` | Goes on after the snapshot's cursor, with the herd's leads read again from the snapshot. The events up to that cursor wake nothing |
+| The shepherd's inbox | Replaces its messages with the snapshot's |
+| A sender waiting on its request (`tell`, `feed`, `pause` and the rest) | Looks for its `request.done` in the events still in the log, since a snapshot holds no answers, then follows on after the snapshot's cursor. If the answer was dropped it waits out its time, then fails, saying the log was compacted; the request still runs at most once |
+| Readers of the events themselves (a host's request runner, the outbox's answers, who publishes a herd) | Go on from the first event still in the log |
+| The phone page | Reads its state from snapshots. An answer asked for a `seq` below the compaction is refused with `cursor_compacted` (HTTP 409), which the page shows |
 
 ### Write IDs
 
@@ -819,8 +833,9 @@ and never opens the log socket (D332).
   written (D419), and again before a held reply is sent; without one it is
   `unauthorized` (401) and nothing is written. Errors are the JSON objects below, with HTTP statuses:
   `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
-  `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
-  for a `seq` past the log's last) 409.
+  `unknown_herd` 404, `write_id_reused`, `cursor_ahead` (an answer asked
+  for a `seq` past the log's last) and `cursor_compacted` (for one below the
+  log's compaction) 409.
 
 ## Errors
 
