@@ -311,9 +311,11 @@ pub fn watch(
     let mut seen_live: HashSet<String> = HashSet::new();
     // When each member was last seen working or blocked, which restarts its stall clock.
     let mut busy_at: HashMap<String, SystemTime> = HashMap::new();
+    let lockable = crate::lfs_lock::LockableRepos::default();
     let lock_poll = |now| LockPoll {
         herdr,
         lfs: req.lfs,
+        lockable: &lockable,
         now,
     };
     let mut code = 0;
@@ -1084,12 +1086,13 @@ struct HerdRound<'a> {
     lock_poll: LockPoll<'a>,
 }
 
-/// What a round needs to poll its herd's Git LFS lock waits (D299).
+/// What a round needs to poll its herd's Git LFS locks and waits on them (D299).
 #[derive(Clone, Copy)]
 struct LockPoll<'a> {
     /// Tells a waiting member its lock is free.
     herdr: &'a dyn Herdr,
     lfs: &'a dyn LockServers,
+    lockable: &'a crate::lfs_lock::LockableRepos,
     now: SystemTime,
 }
 
@@ -1312,13 +1315,10 @@ impl HerdRound<'_> {
         let herd = self.herd;
         // Feed and doctor report a repo they can't read.
         let lockable = herd::repo(self.paths, herd)
-            .and_then(|repo| Ok((crate::lfs_lock::lockable_paths(&repo)?, repo)));
-        let Ok((lockable, repo)) = lockable else {
+            .and_then(|repo| Ok((self.lock_poll.lockable.has_lockable(&repo)?, repo)));
+        let Ok((true, repo)) = lockable else {
             return Ok(vec![]);
         };
-        if lockable.is_empty() {
-            return Ok(vec![]);
-        }
         let server = self.lock_poll.lfs.at(&repo);
         let locks = crate::lfs_lock::unrecorded(&*server, &self.paths.state)
             .context("list this git user's LFS locks")?;
@@ -9025,6 +9025,39 @@ mod tests {
         me.lock("a.psd").unwrap();
 
         assert_eq!(world.once_on(&me, false).unwrap(), [UNRECORDED_A]);
+    }
+
+    #[test]
+    fn a_watchs_later_rounds_dont_rescan_an_unchanged_repo_for_lockable_files() {
+        let world = Checked::new();
+        world.lockable();
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        let me = server.as_user("me");
+        let dir = world.config.path().join("reports");
+        let req = Request {
+            lfs: &me,
+            timeout: Some(CHECK_EVERY * 2),
+            poll: CHECK_EVERY,
+            ..world.request("w9:p0")
+        };
+        let attributes = world.repo.path().join(".gitattributes");
+        let mut unmark_after_the_first_round = steps(|poll| {
+            if poll == 1 {
+                fs::write(&attributes, "").unwrap();
+            }
+        });
+
+        let woke = run(
+            &world.herdr,
+            &world.ledger,
+            &dir,
+            &req,
+            &mut unmark_after_the_first_round,
+        );
+
+        assert_eq!(woke, None);
+        let listings = server.calls().iter().filter(|c| *c == "ours").count();
+        assert!(listings > 1, "{listings}");
     }
 
     #[test]

@@ -818,7 +818,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
         );
     };
     let started = SystemTime::now();
-    let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
+    let member = gated_member(ctx, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
     for left in &merged.left {
@@ -912,8 +912,8 @@ fn unlocked_edits(
              declare them in the card's locks: line, or take them with loopherd lock <path>"
         ),
         None => format!(
-            "no member's branch is at it, so nobody holds a lock on the lockable paths it \
-             changes:\n{unheld}\ngate it from the member's branch"
+            "no running member's branch is at it, nor that of a retired one still holding locks, \
+             so nobody holds a lock on the lockable paths it changes:\n{unheld}\ngate it from the member's branch"
         ),
     })
 }
@@ -943,30 +943,39 @@ fn land(ctx: &mut Ctx, pr: u64, sha: &str, sink: &mut dyn Sink) -> Result<i32> {
     Ok(0)
 }
 
-/// The unretired member of `herd` whose branch on origin points at `sha`,
-/// else the one whose branch has moved past it; two such name neither.
-fn gated_member(ledger: &dyn Ledger, repo: &Path, herd: &str, sha: &str) -> Option<String> {
+/// The member of `herd` whose branch on origin points at `sha`, else the one
+/// whose branch has moved past it; two such name neither. In each case an
+/// unretired member comes first, then a retired one whose locks were kept.
+fn gated_member(ctx: &Ctx, repo: &Path, herd: &str, sha: &str) -> Option<String> {
+    use crate::lfs_lock::LockServers;
     let branches = crate::worktree::origin_branches_containing(repo, sha).ok()?;
-    let entries = ledger.entries().ok()?;
-    let members: Vec<(&str, bool)> = entries
-        .values()
-        .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
-        .filter_map(|r| {
-            let branch = r.branch.as_deref()?;
-            let (tip, _) = branches.iter().find(|(_, name)| name == branch)?;
-            Some((r.name.as_str(), tip == sha))
-        })
-        .collect();
-    let only = |members: Vec<&str>| match members[..] {
-        [one] => Some(one.to_string()),
-        _ => None,
+    let entries = ctx.ledger.entries().ok()?;
+    let server = crate::lfs_lock::GitLfs.at(repo);
+    let keeps_locks = |member: &str| {
+        let holder = crate::lfs_lock::Taker { herd, member };
+        crate::lfs_lock::may_hold(&*server, &ctx.paths.state, holder)
     };
-    let at_tip = members
-        .iter()
-        .filter(|(_, at)| *at)
-        .map(|(n, _)| *n)
-        .collect();
-    only(at_tip).or_else(|| only(members.iter().map(|(n, _)| *n).collect()))
+    let only = |retired: bool, at_tip: bool| {
+        let members: Vec<&str> = entries
+            .values()
+            .filter(|r| r.retired == retired && r.herd.as_deref() == Some(herd))
+            .filter(|r| {
+                branches
+                    .iter()
+                    .any(|(tip, name)| r.branch.as_ref() == Some(name) && (!at_tip || tip == sha))
+            })
+            .map(|r| r.name.as_str())
+            .filter(|name| !retired || keeps_locks(name))
+            .collect();
+        match members[..] {
+            [one] => Some(one.to_string()),
+            _ => None,
+        }
+    };
+    only(false, true)
+        .or_else(|| only(true, true))
+        .or_else(|| only(false, false))
+        .or_else(|| only(true, false))
 }
 
 fn is_sha(rev: &str) -> bool {
@@ -1261,11 +1270,28 @@ fn retire(
 }
 
 /// Frees the LFS locks of `record`, retired without its change on the
-/// default branch, keeping those its unmerged commits touch.
+/// default branch, keeping those its unmerged commits touch, and asks about
+/// any failed unlock left if it was the herd's last open worker.
 fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
     let unmerged = || crate::lfs_lock::unmerged_of(record);
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
-    crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving)
+    let mut lines =
+        crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving);
+    lines.extend(ask_if_drained(ctx, record));
+    lines
+}
+
+/// Asks about the failed unlocks `record`'s leaving may have left in a herd
+/// with no open worker.
+fn ask_if_drained(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    crate::lfs_lock::ask_if_drained(
+        ctx.lfs,
+        &ctx.paths.state,
+        ctx.mailboxes,
+        &*ctx.ledger,
+        &record.repo,
+        record.herd.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Frees `name` where only a reservation holds it, before a request could go
@@ -1354,6 +1380,7 @@ fn release(
             &record,
             leaving,
         ));
+        lines.extend(ask_if_drained(ctx, &record));
     }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
@@ -6339,6 +6366,30 @@ mod tests {
             kept.out
         );
         assert_eq!(locked.questions().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_unlock_as_the_last_worker_is_retired_or_released_is_asked_about() {
+        let release = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+        for (op, retired) in [
+            (retire_op("pr-1", false, true), false),
+            (retire_op("pr-1", true, true), false),
+            (release, true),
+        ] {
+            let locked = Locked::new("notes.txt", retired);
+            locked.server.fail_unlock("L1");
+
+            let kept = locked.run(&op);
+
+            assert_eq!(locked.locked(), ["art/a.psd"], "{:?}", kept.out);
+            let questions = locked.questions();
+            assert_eq!(questions.len(), 1, "{:?}", kept.out);
+            assert!(questions[0].contains("art/a.psd (L1)"), "{questions:?}");
+        }
     }
 
     #[test]
@@ -12525,11 +12576,85 @@ mod tests {
         assert_eq!(code, 1);
         assert!(
             out.contains(
-                ": failed: no member's branch is at it, so nobody holds a lock on \
-                 the lockable paths it changes:\nhero.psd\n"
+                ": failed: no running member's branch is at it, nor that of a retired one \
+                 still holding locks, so nobody holds a lock on the lockable paths it \
+                 changes:\nhero.psd\n"
             ),
             "{out}"
         );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_fails_a_pr_that_unmarks_a_lockable_path_and_edits_it_with_no_lock() {
+        let (world, _) = lockable_gating_world();
+        let unmarked = [(".gitattributes", "*.psd binary\n"), ("hero.psd", "new\n")];
+        let pr = push_files(&world, "feat/x", "main", &unmarked);
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("lh-1 changes lockable paths it holds no LFS lock on:\nhero.psd\n"),
+            "{out}"
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_fails_a_pr_that_marks_a_path_lockable_and_edits_it_with_no_lock() {
+        let (world, _) = lockable_gating_world();
+        let marked = [
+            (".gitattributes", "*.psd lockable\nfrom-main lockable\n"),
+            ("hero.psd", "old\n"),
+            ("from-main", "new\n"),
+        ];
+        push_files(&world, "main", "main", &[("from-main", "old\n")]);
+        let pr = push_files(&world, "feat/x", "main", &marked);
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("no LFS lock on:\nfrom-main\n"), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_finds_the_retired_member_whose_kept_lock_covers_the_branch() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-1");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        world.retire("lh-1");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_prefers_a_retired_lock_holder_at_the_head_to_a_member_stacked_past_it() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-1");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        world.retire("lh-1");
+        let mut stacked = member("lh-2", Some("h"));
+        stacked.branch = Some("feat/y".into());
+        world.add(stacked);
+        push_file_on(&world, "feat/y", "feat/x", "child");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lh-2");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

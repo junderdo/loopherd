@@ -1661,7 +1661,7 @@ pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -
 /// For each herd repo whose `.gitattributes` mark files `lockable` (D299):
 /// git-lfs is installed and its lock endpoint answers, `lfs.locksverify`
 /// isn't off, and every lock the server lists as this git user's has a
-/// ledger entry. A repo with nothing lockable gets no check.
+/// ledger entry. A repo marking nothing gets no check.
 pub fn lfs_lock_checks(
     paths: &Paths,
     only: Option<&str>,
@@ -1706,9 +1706,8 @@ fn lfs_repo_checks(
 ) -> Vec<Check> {
     let shown = repo.display();
     // The herd checks report a repo git can't read.
-    match crate::lfs_lock::lockable_paths(repo) {
-        Ok(lockable) if !lockable.is_empty() => {}
-        _ => return vec![],
+    if !crate::lfs_lock::marks_lockable(repo).unwrap_or(false) {
+        return vec![];
     }
     let server = servers.at(repo);
     if let Err(e) = server.installed() {
@@ -8696,6 +8695,32 @@ mod tests {
 
         assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
         assert_eq!(server.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_repo_marking_a_pattern_lockable_before_any_file_matches_is_checked() {
+        for marked in [
+            "*.umap lockable\n",
+            "# maps\n*.umap filter=lfs -text lockable",
+        ] {
+            let (m, _) = on_a_lockable_repo(marked);
+            let server = crate::lfs_lock::fake::FakeLfs::new("o");
+            server.without_lfs();
+
+            let lines = lfs_lines(&m, &server);
+
+            assert_eq!(lines.len(), 1, "{marked}: {lines:?}");
+            assert!(lines[0].contains("git-lfs isn't installed"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_repo_that_only_unmarks_or_comments_on_lockable_gets_no_lfs_lock_checks() {
+        let (m, _) = on_a_lockable_repo("# *.psd lockable\n*.psd -lockable\nlockable text\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        server.without_lfs();
+
+        assert_eq!(lfs_lines(&m, &server), Vec::<String>::new());
     }
 
     #[test]
