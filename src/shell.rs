@@ -135,10 +135,10 @@ impl BashSources {
     }
 }
 
-/// The first of `sources` that is a `bash.exe` or `sh.exe` file by absolute
-/// path, never one in `System32`, whose `bash.exe` is WSL's launcher. A
-/// setting that names no such file is an error, not skipped, so a typo can't
-/// pass unnoticed.
+/// The first of `sources` that is a bash or sh file, with or without `.exe`,
+/// by absolute path, never one in `System32`, whose `bash.exe` is WSL's
+/// launcher. A setting that names no such file is an error, not skipped, so a
+/// typo can't pass unnoticed.
 #[cfg(any(windows, test))]
 pub(crate) fn find_git_bash(sources: &BashSources) -> Result<PathBuf, NoGitBash> {
     if let Some(bash) = &sources.explicit {
@@ -187,7 +187,7 @@ fn unusable(bash: &std::path::Path) -> Option<&'static str> {
     } else if in_system32(bash) {
         Some("is WSL's bash, not Git Bash")
     } else if !is_bash_or_sh(bash) {
-        Some("is not bash.exe or sh.exe")
+        Some("is not bash.exe, sh.exe, bash or sh")
     } else {
         None
     }
@@ -196,7 +196,9 @@ fn unusable(bash: &std::path::Path) -> Option<&'static str> {
 #[cfg(any(windows, test))]
 fn is_bash_or_sh(path: &std::path::Path) -> bool {
     path.file_name().is_some_and(|name| {
-        name.eq_ignore_ascii_case("bash.exe") || name.eq_ignore_ascii_case("sh.exe")
+        ["bash.exe", "sh.exe", "bash", "sh"]
+            .iter()
+            .any(|shell| name.eq_ignore_ascii_case(shell))
     })
 }
 
@@ -720,7 +722,7 @@ mod lookup_tests {
         let root = tempfile::tempdir().unwrap();
         file(&root.path().join("default").join("bash.exe"));
         let git = root.path().join("Git");
-        for name in ["git-bash.exe", "cmd/git.exe"] {
+        for name in ["git-bash.exe", "cmd/git.exe", "git-bash"] {
             let other = file(&git.join(name));
 
             let found = find_git_bash(&BashSources {
@@ -732,14 +734,28 @@ mod lookup_tests {
                 found,
                 Err(NoGitBash {
                     why: format!(
-                        "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not bash.exe or sh.exe",
+                        "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not bash.exe, sh.exe, bash or sh",
                         other.display()
                     ),
                     remedy: FIX_SETTING,
                 })
             );
         }
-        for name in ["usr/bin/sh.exe", "bin/BASH.EXE", "usr/bin/Sh.Exe"] {
+    }
+
+    #[test]
+    fn a_setting_may_name_any_shell_claude_code_accepts() {
+        let root = tempfile::tempdir().unwrap();
+        let git = root.path().join("Git");
+        for name in [
+            "usr/bin/sh.exe",
+            "bin/BASH.EXE",
+            "usr/bin/Sh.Exe",
+            "usr/bin/bash",
+            "usr/bin/sh",
+            "extensionless/BASH",
+            "extensionless/Sh",
+        ] {
             let shell = file(&git.join(name));
 
             let found = find_git_bash(&BashSources {
