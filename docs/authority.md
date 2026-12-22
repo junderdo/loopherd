@@ -421,10 +421,13 @@ time ([D363](decisions/D363.md)):
 - **Restart.** `<herd>.sent`, beside the outbox, counts the writes the host
   acked, so a restart sends only what's after it. A write sent twice is
   acked as a duplicate and applied once. On start, `loopherd host` also
-  queues whatever the host's copy of this machine's members lacks.
+  queues whatever the host's copy of this machine's members lacks. Writes
+  the host has acked and answered are trimmed from the outbox.
 - **Refused for good.** A write the host refuses, or answers with code 2,
   is dropped without holding up the rest; `loopherd host` prints it and
-  `doctor` warns of each one.
+  `doctor` warns of each one. A restart doesn't send it again until the
+  outbox's `<herd>.refused` file, which lists it, is removed
+  ([D428](decisions/D428.md)).
 - **Refused for now.** `rate_limited` sends the write again after
   `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
   until the host takes it. `status` shows the held write.

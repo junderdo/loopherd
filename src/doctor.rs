@@ -3230,8 +3230,8 @@ pub fn joined_account_checks(
 /// On a joined machine: a warning for each queued write the authority
 /// refused for good, which `loopherd host` dropped (`Outbox::refused`).
 pub fn refused_writes_checks(refused: Vec<String>) -> Vec<Check> {
-    let fix = "restart loopherd host, which queues again what the authority lacks; \
-               remove the outbox's .refused files to clear this list";
+    let fix = "fix what each refusal names, then remove the outbox's .refused files and restart \
+               loopherd host, which queues again what the authority still lacks";
     let check = |line| warning("outbox", line, fix.into());
     refused.into_iter().map(check).collect()
 }
