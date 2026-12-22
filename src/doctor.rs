@@ -181,8 +181,9 @@ pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
 }
 
 /// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. Skipped on native Windows, where `update` can't run,
-/// and when config.toml can't be found, since it may opt out.
+/// doctor stays clean. Skipped on native Windows, where `update` can't run.
+/// Also skipped when config and state can't be found, or config.toml can't be
+/// read or parsed, since it may opt out; a missing config.toml doesn't.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
     let config = crate::herd::config_file(&setup.as_ref().ok()?.paths);
@@ -4497,6 +4498,19 @@ mod tests {
         let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
         assert_eq!(asked, 0);
         assert_eq!(release_line(&checks), None);
+    }
+
+    #[test]
+    fn a_missing_config_toml_still_makes_the_lookup() {
+        let mut m = machine(&ALL);
+        std::fs::remove_file(m.config()).unwrap();
+        let (checks, asked) = with_release(&mut m, Ok("v999.0.0"));
+        assert_eq!(asked, 1);
+        assert!(
+            release_line(&checks)
+                .unwrap()
+                .starts_with("warning release: loopherd v999.0.0 is out")
+        );
     }
 
     #[test]

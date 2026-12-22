@@ -15,7 +15,8 @@ refuses.
   warns only. A newer loopherd release than the running one warns, naming
   `loopherd update, then herdr plugin update loopherd`; the lookup gives up
   after 5s, says nothing when it fails, and is skipped with
-  `doctor.release_check = false` in `config.toml`. A
+  `doctor.release_check = false` in `config.toml`, or when `config.toml`
+  can't be read or parsed. A
   `config.toml` or `[notify]` that doesn't load fails; unset lead
   defaults or limits warn, naming `loopherd setup`. A member's percentage
   context limit that grew when loopherd learned its model's window warns,

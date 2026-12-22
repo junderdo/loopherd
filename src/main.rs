@@ -623,11 +623,11 @@ enum Command {
     /// settings, the binary they call against the `loopherd` on PATH, herdr's
     /// server and version, whether loopherd's herdr plugin is installed,
     /// enabled and at loopherd's version (warnings only), whether a newer
-    /// loopherd release is out (a warning; silent when the lookup fails or
-    /// `doctor.release_check = false`), config.toml, herd
-    /// files and their repos, the ledger, pause files, mailboxes and members'
-    /// panes, and with `--trackers` each herd's `source` and `backlog`. Only
-    /// reads. Prints each warning and failure with the command that fixes
+    /// loopherd release is out (a warning; silent when the lookup fails,
+    /// `doctor.release_check = false`, or config.toml can't be read or
+    /// parsed), config.toml, herd files and their repos, the ledger, pause
+    /// files, mailboxes and members' panes, and with `--trackers` each herd's
+    /// `source` and `backlog`. Only reads. Prints each warning and failure with the command that fixes
     /// it, and an info line per herd with new features from `herd upgrade`,
     /// then `doctor: <n> ok, <n> warnings, <n> failures`. Exits 0 when clean,
     /// or only info or warnings, 1 on any failure, 2 when it couldn't run.
