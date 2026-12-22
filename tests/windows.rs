@@ -312,16 +312,26 @@ fn file_url(dir: &Path) -> String {
 /// zip, holding the binary under test, and its `SHA256SUMS`. A zip
 /// `packaged_by` a shell comes from release.yml's own packaging script.
 fn release(base: &Path, tag: &str, packaged_by: Option<&str>) {
+    release_of(
+        Path::new(env!("CARGO_BIN_EXE_loopherd")),
+        base,
+        tag,
+        packaged_by,
+    );
+}
+
+/// `release`, holding `exe` as its `loopherd.exe`.
+fn release_of(exe: &Path, base: &Path, tag: &str, packaged_by: Option<&str>) {
     let dir = base.join("download").join(tag);
     std::fs::create_dir_all(&dir).unwrap();
-    let exe = env!("CARGO_BIN_EXE_loopherd");
     if let Some(shell) = packaged_by {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/package-windows.ps1");
         powershell_in(
             shell,
             &format!(
-                "& '{}' -Exe '{exe}' -Out '{}'",
+                "& '{}' -Exe '{}' -Out '{}'",
                 script.display(),
+                exe.display(),
                 dir.display()
             ),
         );
@@ -573,6 +583,66 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         std::fs::read_to_string(profile.path().join("AppData/Roaming/loopherd/config.toml"))
             .unwrap();
     assert!(!config.contains("lead_defaults"), "{config}");
+}
+
+/// An `exe` standing in for a release from before `--skip-lead-defaults`: it
+/// appends its arguments to `LOOPHERD_STUB_LOG` and refuses that flag as clap does.
+fn older_loopherd(exe: &Path) {
+    powershell(&format!(
+        "Add-Type -OutputType ConsoleApplication -OutputAssembly '{}' -TypeDefinition @'
+using System;
+using System.IO;
+static class Stub {{
+    static int Main(string[] args) {{
+        File.AppendAllText(Environment.GetEnvironmentVariable(\"LOOPHERD_STUB_LOG\"), string.Join(\" \", args) + \"\\n\");
+        if (Array.IndexOf(args, \"--skip-lead-defaults\") < 0) return 0;
+        Console.Error.WriteLine(\"error: unexpected argument '--skip-lead-defaults' found\");
+        return 2;
+    }}
+}}
+'@",
+        exe.display()
+    ));
+}
+
+#[test]
+fn install_ps1_runs_plain_setup_once_for_a_release_that_refuses_skip_lead_defaults() {
+    let profile = tempfile::tempdir().unwrap();
+    let stub = profile.path().join("older.exe");
+    older_loopherd(&stub);
+    let releases = profile.path().join("releases");
+    release_of(&stub, &releases, "v0.0.6", None);
+    let log = profile.path().join("stub.log");
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[
+            ("LOOPHERD_VERSION", "v0.0.6"),
+            ("LOOPHERD_STUB_LOG", log.to_str().unwrap()),
+        ],
+    );
+
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(succeeded(&out), "{said}");
+    let ran = std::fs::read_to_string(&log).unwrap();
+    let setups: Vec<&str> = ran
+        .lines()
+        .filter(|line| line.starts_with("setup") && !line.ends_with("--help"))
+        .collect();
+    assert_eq!(setups, ["setup"], "{ran}");
+    assert!(
+        said.contains("install: next: loopherd start")
+            && !said.contains("unexpected argument")
+            && !said.contains("setup failed"),
+        "{said}"
+    );
 }
 
 #[test]

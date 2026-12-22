@@ -10,9 +10,9 @@ use anyhow::{Result, bail};
 use toml_edit::{DocumentMut, Item, value};
 
 use super::{
-    GitHub, Herd, Limit, MERGE_ON_GUARDED, MergeGuard, MergeMethod, Paths, Recorded, Request,
-    account, ask, ask_context_limit, ask_max, asked_lead_defaults, checks, explain, gh_output,
-    herd, lead_default_list, lead_defaults, lead_file, merge_guard, merge_method, parse_branch,
+    GitHub, Herd, Limit, MergeGuard, MergeMethod, Paths, Recorded, Request, account, ask,
+    ask_context_limit, ask_max, asked_lead_defaults, checks, explain, gh_output, herd,
+    lead_default_list, lead_defaults, lead_file, merge_guard, merge_method, parse_branch,
     prompt_file, rendered, switch_lines, tracker,
 };
 use crate::line_ending;
@@ -364,9 +364,8 @@ impl Rerun<'_> {
             );
             return Ok(());
         }
-        let (new_lead_defaults, defaults) = asked_lead_defaults(self.paths, self.ask)?;
+        let (new_lead_defaults, defaults) = asked_lead_defaults(self.paths, self.ask, guard)?;
         let guard = match defaults.merge {
-            true if guard.is_some() => bail!("{MERGE_ON_GUARDED}"),
             true => None,
             false => Some(merge_guard(self.ask, guard, None)?),
         };
