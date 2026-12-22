@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Result, anyhow, bail};
 use serde_json::json;
 
-use crate::away::{Away, Wait, wait_body};
+use crate::away::{Away, HostedHerd, Wait, wait_body};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
 use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog};
@@ -97,6 +97,22 @@ impl Elsewhere for Addressed {
             Ok(snapshot) => Ok(Away::of(&snapshot.state)),
             Err(e) => bail!("read {herd} from {}: {e}; {}", pairing.url, self.unreached),
         }
+    }
+
+    fn hosted_elsewhere(&self) -> Result<Vec<HostedHerd>> {
+        if !self.serves() {
+            return Ok(vec![]);
+        }
+        let published_by = (self.pairing)()?.log.listing()?.published_by;
+        let hosted = published_by.into_iter().map(|(herd, host)| {
+            let away = self.away(&herd)?;
+            Ok(HostedHerd {
+                unreachable_since: away.disconnected_since(&host).map(str::to_string),
+                herd,
+                host,
+            })
+        });
+        hosted.collect()
     }
 
     fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {

@@ -4690,7 +4690,7 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     std::thread::spawn(move || {
         let never = Arc::new(AtomicBool::new(false));
         let (label, people) = (Writer::Authority, People::Local);
-        if let Err(e) = run_host_loop(&*log, label, None, people, REQUEST_POLL, never) {
+        if let Err(e) = run_host_loop(&*log, None, label, None, people, REQUEST_POLL, never) {
             eprintln!("loopherd: no request will run and nothing is published: {e:#}");
         }
     });
@@ -4735,8 +4735,10 @@ fn run_host() -> Result<i32> {
         "hosting this machine's herds on {url} as {}",
         pairing.device
     );
+    let remote = pairing.log.clone();
     run_host_loop(
         &pairing.log,
+        Some(following_as_host(remote)),
         label,
         Some(places),
         People::Remote,
@@ -4745,6 +4747,13 @@ fn run_host() -> Result<i32> {
     )?;
     eprintln!("stopped hosting on {url}");
     Ok(0)
+}
+
+/// Follows `log`'s herds as their host, which the authority takes as this device being connected.
+fn following_as_host(log: serve::RemoteLog) -> Arc<joined::Follows> {
+    Arc::new(move |herd: &str, cursor: u64| {
+        Box::new(log.follow_as_host(herd, cursor)) as Box<dyn herd_log::Follow>
+    })
 }
 
 /// Where a host keeps its place in each herd of the authority `key` tells apart.
@@ -4791,9 +4800,7 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
     let remote = pairing.log.clone();
     let host = host_loop::MembersHost {
         log: Arc::new(pairing.log.clone()),
-        hosting: Arc::new(move |herd: &str, cursor: u64| {
-            Box::new(remote.follow_as_host(herd, cursor)) as Box<dyn herd_log::Follow>
-        }),
+        hosting: following_as_host(remote),
         key: pairing.key,
         url,
         dirs,
@@ -4829,6 +4836,7 @@ const HOST_POLL: Duration = Duration::from_secs(1);
 /// Runs the host loop for `log` as `label`, on this machine's stores, herdr and credentials, until `stop` is set.
 fn run_host_loop(
     log: &dyn herd_log::HerdLog,
+    hosting: Option<Arc<joined::Follows>>,
     label: Writer,
     places: Option<PathBuf>,
     people: People,
@@ -4840,6 +4848,7 @@ fn run_host_loop(
     let prs = github::GhCli::default();
     let host = HostLoop {
         log,
+        hosting,
         label,
         desk: Desk {
             authority,
