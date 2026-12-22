@@ -411,6 +411,8 @@ fn a_second_restart_self_while_one_is_pending_names_it_and_changes_nothing() {
     cancel_and_wait_out_the_shepherds_waiter(state.path());
 }
 
+/// Rarely hits the race itself. Its deterministic guard is the unit test
+/// `an_arm_racing_one_that_holds_the_claim_but_has_not_recorded_names_it_once_recorded`.
 #[test]
 fn two_concurrent_restart_selfs_arm_one_waiter_and_both_succeed() {
     let state = tempfile::tempdir().unwrap();
