@@ -241,7 +241,7 @@ fn status_needs_no_home_when_xdg_state_home_is_set() {
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         format!(
-            "loopherd status: warning: no config dir (set {HOME} or XDG_CONFIG_HOME), \
+            "loopherd status: warning: no config dir (set {HOME}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR), \
              so a paused herd with no members isn't shown\n"
         )
     );

@@ -213,7 +213,10 @@ pub struct NoConfigDir;
 impl std::fmt::Display for NoConfigDir {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
-        write!(f, "no config dir (set {home} or XDG_CONFIG_HOME)")
+        write!(
+            f,
+            "no config dir (set {home}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)"
+        )
     }
 }
 
@@ -2358,7 +2361,7 @@ fn c() {}
         let err = definitions.read("prs").unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            "no config dir (set HOME or XDG_CONFIG_HOME)"
+            "no config dir (set HOME, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)"
         );
     }
 

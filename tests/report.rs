@@ -694,7 +694,9 @@ fn reports_of_a_herd_with_no_config_dir_blames_the_config_dir_not_the_name() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        format!("loopherd reports: herd nope: no config dir (set {HOME} or XDG_CONFIG_HOME)\n")
+        format!(
+            "loopherd reports: herd nope: no config dir (set {HOME}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)\n"
+        )
     );
 }
 
