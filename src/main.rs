@@ -1671,7 +1671,8 @@ fn is_hook(command: &Command) -> bool {
 /// Queues the writes this machine's own members made for the authority it joined.
 fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
     let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
-    host_loop::outbox::Outbox::in_state(authority.local_paths().state).queue(authority, &home, None)
+    let own = authority.with_own_members();
+    host_loop::outbox::Outbox::in_state(own.local_paths().state).queue(&own, &home, None)
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
