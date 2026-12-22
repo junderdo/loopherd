@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::install_hook::{self, Outcome};
 use crate::sandbox::LEAD_ROUTINE_COMMANDS;
 
-const SHEPHERD_COMMANDS: [&str; 4] = ["watch", "broker-restart", "lead", "spawn"];
+const SHEPHERD_COMMANDS: [&str; 5] = ["watch", "broker-restart", "lead", "spawn", "shepherd reply"];
 
 /// The commands whose rules this adds: the lead's routine list, then the shepherd's own.
 pub fn commands() -> Vec<&'static str> {
@@ -306,7 +306,7 @@ mod tests {
                 "{command}"
             );
         }
-        assert_eq!(rules.len(), 2 * (LEAD_ROUTINE_COMMANDS.len() + 4));
+        assert_eq!(rules.len(), 2 * (LEAD_ROUTINE_COMMANDS.len() + 5));
         for command in [
             "pause",
             "resume",

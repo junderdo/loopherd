@@ -12225,7 +12225,7 @@ mod tests {
             };
             assert_eq!(
                 told(&served, &inbox, &nobody, default),
-                [format!("phone message alpha/{alpha} {sent} one")]
+                [format!("phone message alpha/{alpha} {sent} one\n    reply with: loopherd shepherd reply alpha/{alpha} \"<text>\"")]
             );
             let inbox = served.inbox("desk");
             let named = Request {
@@ -12234,7 +12234,7 @@ mod tests {
             };
             assert_eq!(
                 told(&served, &inbox, &nobody, named),
-                [format!("phone message beta/{beta} {sent} two")]
+                [format!("phone message beta/{beta} {sent} two\n    reply with: loopherd shepherd reply beta/{beta} \"<text>\"")]
             );
         });
     }

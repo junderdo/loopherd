@@ -30,6 +30,7 @@ pub fn empty() -> Value {
         "waiting": {},
         "reservations": {},
         "shepherd_messages": [],
+        "shepherd_replies": [],
     })
 }
 
@@ -170,9 +171,7 @@ pub fn fold(state: &mut Value, event: &Event) {
                 remove(&mut state["reservations"], member);
             }
         }
-        kind if kind.starts_with(shepherd_mail::KIND_PREFIX) => {
-            shepherd_mail::fold(&mut state["shepherd_messages"], event)
-        }
+        kind if kind.starts_with(shepherd_mail::KIND_PREFIX) => shepherd_mail::fold(state, event),
         _ => {}
     }
 }

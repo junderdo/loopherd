@@ -61,6 +61,7 @@ pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value
             if role == Role::Owner {
                 view["shepherd"] = json!(shepherd_of(&state));
                 view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
+                view["shepherd_replies"] = json!(shepherd_mail::replies(&state));
             }
             herds.push(view);
         }

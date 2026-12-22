@@ -172,6 +172,7 @@ pub(crate) fn desk<'a>(
         prs: &NO_PRS,
         lfs: &crate::lfs_lock::GitLfs,
         people,
+        notify: |_, _, _| {},
     }
 }
 

@@ -2119,6 +2119,9 @@ mod lock_tests {
             "what a permission check refuses: never work around one",
             "Sent over an hour ago: answer a question, but check with the human before acting on \
              an instruction.",
+            "Reply to each, briefly, with the command its line ends with",
+            "no secrets, no pasted pane contents",
+            "List any still unanswered in your handoff.",
         ] {
             assert!(core.contains(rule), "the shepherd core misses {rule:?}");
         }

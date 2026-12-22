@@ -720,7 +720,7 @@ enum Command {
         remove: bool,
     },
     /// Allow the shepherd's routine loopherd commands in Claude's user settings: the
-    /// lead's list plus watch, broker-restart, lead and spawn, each as `Bash(loopherd
+    /// lead's list plus watch, broker-restart, lead, spawn and shepherd reply, each as `Bash(loopherd
     /// <cmd>)` and `Bash(loopherd <cmd> *)`. Records the rules it adds to each settings
     /// file in `allows` in the state dir; one already there is yours and never recorded
     /// or removed. A
@@ -875,6 +875,45 @@ enum ShepherdAction {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Answer a message from the phone page, `<herd>/<seq>` as the watch
+    /// printed it, on the page. Runs on the herd's host or a joined machine
+    /// of its keeper, as often as needed per message; refused from a lead or
+    /// a member, and for a message no watch has claimed.
+    Reply {
+        #[arg(value_name = "HERD/SEQ")]
+        message: MessageId,
+        #[arg(
+            required_unless_present = "text_file",
+            conflicts_with = "text_file",
+            allow_hyphen_values = true
+        )]
+        text: Option<String>,
+        /// Read the reply from this file, as for one holding quotes or backticks.
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+    },
+}
+
+/// A phone message as its watch line names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageId {
+    herd: String,
+    seq: u64,
+}
+
+impl std::str::FromStr for MessageId {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let named = text.rsplit_once('/').filter(|(herd, _)| !herd.is_empty());
+        named
+            .and_then(|(herd, seq)| {
+                let seq = seq.parse().ok()?;
+                let herd = herd.into();
+                Some(MessageId { herd, seq })
+            })
+            .ok_or_else(|| "name the message as its watch line does, such as alpha/12".into())
+    }
 }
 
 #[derive(Subcommand)]
@@ -1211,6 +1250,18 @@ fn main() -> ExitCode {
         } => (
             "shepherd claim",
             state().and_then(|a| run_shepherd_claim(&a, &split, name.as_deref())),
+        ),
+        Command::Shepherd {
+            action:
+                ShepherdAction::Reply {
+                    message,
+                    text,
+                    text_file,
+                },
+        } => (
+            "shepherd reply",
+            tell_text(text, text_file)
+                .and_then(|text| run_shepherd_reply(&state()?, &own_serve()?, &message, text)),
         ),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
         Command::Config { action } => ("config", run_config(action)),
@@ -1563,6 +1614,21 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
                  this machine is joined to {url} (D277)"
             )),
         ),
+        Command::Shepherd {
+            action:
+                ShepherdAction::Reply {
+                    message,
+                    text,
+                    text_file,
+                },
+        } => (
+            "shepherd reply",
+            tell_text(text.clone(), text_file.clone()).and_then(|text| {
+                let hosting = joined::hosting_from_env(url, joined::Members::Own)?;
+                let (_, pairing) = joined_unsynced()?;
+                run_shepherd_reply(&hosting, &pairing, message, text)
+            }),
+        ),
         _ => return None,
     })
 }
@@ -1727,15 +1793,63 @@ fn send_requests(
     for herd in herds {
         let id = ids.next_id();
         let done = authority.send(&follow, herd, &id, request, to, REQUEST_WAIT)?;
-        for line in done.message.lines() {
-            match done.code {
-                0 => println!("{line}"),
-                _ => eprintln!("{line}"),
-            }
-        }
-        worst = worst.max(done.code);
+        worst = worst.max(print_answer(&done));
     }
     Ok(worst)
+}
+
+/// Prints what the host answered, on stderr when it failed; returns its code.
+fn print_answer(done: &host_loop::requests::Done) -> i32 {
+    for line in done.message.lines() {
+        match done.code {
+            0 => println!("{line}"),
+            _ => eprintln!("{line}"),
+        }
+    }
+    done.code
+}
+
+/// Has the authority `pairing` reaches log `text` as this session's
+/// shepherd's reply to `message`.
+fn run_shepherd_reply(
+    authority: &EmbeddedAuthority,
+    pairing: &serve::Joined,
+    message: &MessageId,
+    text: String,
+) -> Result<i32> {
+    use herd_log::HerdLog;
+    let shepherd = match own_lead(authority) {
+        Some(_) => None,
+        None => shepherd_here(authority)?,
+    };
+    let Some(shepherd) = shepherd else {
+        bail!("refused: replying to a phone message is the shepherd's");
+    };
+    let MessageId { herd, seq } = message;
+    // Sent to a herd the authority doesn't have, the request would start a log for it.
+    let known = pairing.log.herds().context("list the authority's herds")?;
+    if !known.contains(herd) {
+        bail!("{} has no herd {herd}", pairing.url);
+    }
+    let request = Request::ShepherdReply {
+        message: *seq,
+        shepherd,
+        text,
+    };
+    let follow = |herd: &str, cursor: u64| {
+        Box::new(pairing.log.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    };
+    let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
+    let done = host_loop::requests::send(
+        &pairing.log,
+        &follow,
+        herd,
+        &id,
+        &request,
+        None,
+        REQUEST_WAIT,
+    )?;
+    Ok(print_answer(&done))
 }
 
 fn run_joined_herds(url: &str) -> Result<i32> {
@@ -1917,6 +2031,7 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
     const HERD_FILE: &str = "a herd file is the human's to change";
     const CONFIG: &str = "config.toml is the human's to change";
     const PAUSE: &str = "pausing a herd is the human's";
+    const REPLYING: &str = "replying to a phone message is the shepherd's";
     Some(match command {
         Command::Lead(_) => ("lead", "starting a lead is the shepherd's"),
         Command::Revive { .. } => ("revive", "reviving members is the shepherd's"),
@@ -1932,7 +2047,12 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
-        Command::Shepherd { .. } => ("shepherd claim", "naming a shepherd is the shepherd's"),
+        Command::Shepherd {
+            action: ShepherdAction::Claim { .. },
+        } => ("shepherd claim", "naming a shepherd is the shepherd's"),
+        Command::Shepherd {
+            action: ShepherdAction::Reply { .. },
+        } => ("shepherd reply", REPLYING),
         Command::Start => ("start", "a first run's setup is the human's"),
         Command::LeadDefaults { set: Some(_) } => ("lead-defaults", CONFIG),
         Command::Config {
@@ -3752,8 +3872,7 @@ fn run_watch(
 /// phone page can't reach its shepherd yet.
 fn own_inbox(paths: &Paths, state: &Path) -> Option<shepherd_inbox::Inbox> {
     let config = paths.config_dir().to_path_buf();
-    let setting = config::read(&config.join("config.toml")).ok()?.authority;
-    if let Some(config::AuthoritySetting::Hosts(_)) = setting {
+    if publishes_elsewhere(&config).ok()? {
         return None;
     }
     let connect = move || serve::local(&config).map(connection);
@@ -3762,6 +3881,24 @@ fn own_inbox(paths: &Paths, state: &Path) -> Option<shepherd_inbox::Inbox> {
         std::sync::Arc::new(connect),
         claims,
     ))
+}
+
+/// Whether the machine configured in `config` publishes its herds to a remote authority.
+fn publishes_elsewhere(config: &Path) -> Result<bool> {
+    let setting = config::read(&config.join("config.toml"))?.authority;
+    Ok(matches!(setting, Some(config::AuthoritySetting::Hosts(_))))
+}
+
+/// This machine's pairing with the `serve` it runs, whose phone page messages its shepherd.
+fn own_serve() -> Result<serve::Joined> {
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    if publishes_elsewhere(&config)? {
+        bail!(
+            "this host publishes its herds to a remote authority, whose phone page can't \
+             message its shepherd yet"
+        );
+    }
+    serve::local(&config)
 }
 
 fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {
@@ -3781,8 +3918,23 @@ fn joined_shepherd(
     hosting: &EmbeddedAuthority,
     herds: &[String],
 ) -> Result<Option<(String, Vec<String>)>> {
+    let Some(name) = shepherd_here(hosting)? else {
+        return Ok(None);
+    };
+    let paths = Paths::of(hosting).context("herd")?;
+    let mut own = paths.definitions.names()?;
+    own.retain(|herd| {
+        let key = herd::shepherd_key(&paths, herd);
+        (herds.is_empty() || herds.contains(herd))
+            && key.is_some_and(|key| context::shepherd_named(key.as_deref()) == name)
+    });
+    Ok(Some((name, own)))
+}
+
+/// The shepherd this session is, resolved as its watch resolves it; `None` in a member's pane.
+fn shepherd_here(authority: &EmbeddedAuthority) -> Result<Option<String>> {
     let pane = own_pane();
-    let ledger = hosting.ledger();
+    let ledger = authority.ledger();
     let entries = ledger.entries()?;
     let member = pane.as_deref().and_then(|pane| {
         let socket = socket_from_env();
@@ -3797,24 +3949,18 @@ fn joined_shepherd(
     if member.is_some() {
         return Ok(None);
     }
-    let paths = Paths::of(hosting).context("herd")?;
+    let paths = Paths::of(authority).context("herd")?;
     let cwd = std::env::current_dir().context("the current directory")?;
-    let name = shepherd_claim::watching(&shepherd_claim::Ground {
+    shepherd_claim::watching(&shepherd_claim::Ground {
         paths: &paths,
         herdr: &CliHerdr,
         procs: &process::ProcFs,
-        shepherd: hosting.shepherd(),
+        shepherd: authority.shepherd(),
         pane: pane.as_deref(),
         cwd: &cwd,
         sleep: &std::thread::sleep,
-    })?;
-    let mut own = paths.definitions.names()?;
-    own.retain(|herd| {
-        let key = herd::shepherd_key(&paths, herd);
-        (herds.is_empty() || herds.contains(herd))
-            && key.is_some_and(|key| context::shepherd_named(key.as_deref()) == name)
-    });
-    Ok(Some((name, own)))
+    })
+    .map(Some)
 }
 
 /// `gh` while `config`'s `[notify]` would send a merge alert, else `None`,
@@ -3860,7 +4006,11 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &dyn re
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let spawned = command.spawn();
         match spawned {
-            Ok(_) => Ok(()),
+            Ok(mut child) => {
+                // `serve` runs on, and a child nobody waits for stays a zombie.
+                std::thread::spawn(move || child.wait());
+                Ok(())
+            }
             Err(e) => {
                 let problem = format!("could not start {}: {e}", exe.display());
                 notify::failed(&launch, mailboxes, &problem, SystemTime::now())
@@ -4935,6 +5085,7 @@ fn run_members_host(paths: &Paths, url: &str) -> Result<i32> {
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Remote,
+            notify: notify_waiting,
         },
         places: Some(host_places(paths, &pairing.key)),
         watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
@@ -4981,6 +5132,7 @@ fn run_host_loop(
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people,
+            notify: notify_waiting,
         },
         watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
         places,

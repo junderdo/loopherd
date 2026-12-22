@@ -33,6 +33,9 @@ pub enum Kind {
     /// A card or member waiting on a Git LFS lock held elsewhere (D299).
     #[serde(rename = "lock_wait")]
     LockWait,
+    /// The shepherd answered a message from the phone page (D409); sent only when `kinds` names it.
+    #[serde(rename = "shepherd_reply")]
+    ShepherdReply,
 }
 
 impl Kind {
@@ -44,6 +47,7 @@ impl Kind {
             Kind::SelfRestart => "self_restart",
             Kind::NoBroker => "no_broker",
             Kind::LockWait => "lock_wait",
+            Kind::ShepherdReply => "shepherd_reply",
         }
     }
 }
@@ -205,7 +209,9 @@ pub fn send(
             Kind::Blocked if event.text.is_empty() => Kind::Blocked.as_str().to_string(),
             Kind::Blocked => format!("blocked: {}", summary(&event.text)),
             Kind::NoBroker => "no broker".to_string(),
-            Kind::MergeAlert | Kind::SelfRestart | Kind::LockWait => event.text.clone(),
+            Kind::MergeAlert | Kind::SelfRestart | Kind::LockWait | Kind::ShepherdReply => {
+                event.text.clone()
+            }
         };
         let marked = match &event.at {
             Some(at) => first_to_notify(mailboxes, &event.member, event.kind, at),
@@ -1316,6 +1322,32 @@ mod tests {
         assert_eq!(again, []);
         let toml: Table = toml::from_str("kinds = ['lock_wait']").unwrap();
         assert_eq!(toml.kinds, Some(vec![Kind::LockWait]));
+    }
+
+    #[test]
+    fn a_shepherds_reply_is_sent_only_when_kinds_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = |herd: Option<&str>| Waiting {
+            herd: herd.map(str::to_string),
+            member: "shepherd-caelum".into(),
+            kind: Kind::ShepherdReply,
+            text: "replied on the phone page".into(),
+            at: Some("alpha/12".into()),
+        };
+        let by_default = enabled("command = ['n', '{kind}', '{herd}', '{member}', '{text}']\n");
+        assert_eq!(sent(&by_default, dir.path(), &[reply(Some("beta"))]), []);
+
+        let named = enabled(
+            "kinds = ['shepherd_reply']\ncommand = ['n', '{kind}', '{herd}', '{member}', '{text}']\n",
+        );
+        let launched = sent(&named, dir.path(), &[reply(Some("beta"))]);
+        assert_eq!(launched[0].args[3], "beta: shepherd-caelum");
+        let text = "replied on the phone page";
+        assert_eq!(
+            launched[1].args,
+            args(&["n", "shepherd_reply", "beta", "shepherd-caelum", text])
+        );
+        assert_eq!(sent(&named, dir.path(), &[reply(Some("beta"))]), []);
     }
 
     #[test]
