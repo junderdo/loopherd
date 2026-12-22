@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ledger::AgentRecord;
+use crate::ledger::{AgentRecord, Ledger};
 use crate::report::{Body, Entry, Mailboxes};
 
 /// How long one taker waits for another's turn at a ledger.
@@ -453,6 +453,9 @@ pub struct Held {
     /// Due to unlock, with how many tries have failed so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub releasing: Option<u32>,
+    /// Asked about by [`ask_if_drained`], so its third failure isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 impl Held {
@@ -542,6 +545,12 @@ impl LockLedger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
             Err(e) => Err(e).with_context(|| format!("read {}", self.file.display())),
         }
+    }
+
+    /// Whether any lock recorded now is one `is` picks.
+    fn records(&self, is: impl Fn(&Held) -> bool) -> Result<bool> {
+        let _turn = self.turn()?;
+        Ok(self.read()?.iter().any(is))
     }
 
     fn write(&self, locks: &[Held]) -> Result<()> {
@@ -705,6 +714,7 @@ fn take_one(
         member: taker.member.to_string(),
         taken: humantime::format_rfc3339_seconds(now).to_string(),
         releasing: None,
+        asked: false,
     };
     held.push(entry.clone());
     if let Err(e) = ledger.write(held) {
@@ -802,7 +812,7 @@ pub enum Leaving<'a> {
     /// Its change is on the default branch: every lock goes.
     Merged,
     /// It ends without that: a lock its unmerged commits touch stays, and
-    /// so does every lock when those commits can't be read.
+    /// so does every lock not already due when those commits can't be read.
     Unmerged(&'a dyn Fn() -> Result<BTreeSet<String>>),
 }
 
@@ -814,7 +824,7 @@ pub struct Freed {
     pub gone: Vec<Held>,
     /// Kept over unmerged work, for the human to decide.
     pub kept: Vec<Held>,
-    /// Why the unmerged work couldn't be read, keeping every lock.
+    /// Why the unmerged work couldn't be read, keeping every lock not already due.
     pub unread: Option<String>,
     /// Kept for the next round because the unlock failed, each with why.
     pub failed: Vec<(Held, String)>,
@@ -870,7 +880,7 @@ impl Freed {
             ));
         }
         for (lock, why) in &self.failed {
-            if lock.releasing == Some(UNLOCK_TRIES) {
+            if lock.releasing == Some(UNLOCK_TRIES) && !lock.asked {
                 asks.push(format!(
                     "{name}'s unlock of {} ({}) failed {UNLOCK_TRIES} times: {why}. loopherd retries it each round; free it by hand with `git lfs unlock --id {}`?",
                     lock.path, lock.id, lock.id
@@ -889,6 +899,9 @@ fn plural(n: usize) -> &'static str {
 /// them when it merged, else those its unmerged commits don't touch. A lock
 /// the server no longer has drops its entry; one whose unlock fails stays,
 /// due, for [`retry`]. Locks the ledger doesn't record are never touched.
+///
+/// Reading the unmerged commits asks origin, so it is done before the
+/// ledger is locked for the unlocks.
 pub fn free(
     server: &dyn LockServer,
     state: &Path,
@@ -896,31 +909,27 @@ pub fn free(
     leaving: Leaving,
 ) -> Result<Freed> {
     let ledger = LockLedger::of(state, server)?;
-    let _turn = ledger.turn()?;
-    let mut held = ledger.read()?;
-    let theirs: Vec<Held> = held.iter().filter(|h| holder.holds(h)).cloned().collect();
     let mut freed = Freed::default();
-    if theirs.is_empty() {
+    if !ledger.records(|h| holder.holds(h))? {
         return Ok(freed);
     }
-    let mut due = vec![];
-    match leaving {
-        Leaving::Merged => due = theirs,
+    let unmerged = match leaving {
+        Leaving::Merged => Some(BTreeSet::new()),
         Leaving::Unmerged(touched) => match touched() {
-            Ok(touched) => {
-                for lock in theirs {
-                    match lock.releasing.is_none() && touched.contains(&lock.path) {
-                        true => freed.kept.push(lock),
-                        false => due.push(lock),
-                    }
-                }
-            }
+            Ok(touched) => Some(touched),
             Err(e) => {
                 freed.unread = Some(format!("{e:#}"));
-                freed.kept = theirs;
+                None
             }
         },
-    }
+    };
+    let protects = |path: &String| unmerged.as_ref().is_none_or(|paths| paths.contains(path));
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let theirs = held.iter().filter(|h| holder.holds(h)).cloned();
+    let (kept, due): (Vec<Held>, Vec<Held>) =
+        theirs.partition(|h| h.releasing.is_none() && protects(&h.path));
+    freed.kept = kept;
     unlock_due(server, &mut held, &due, &mut freed);
     ledger.write(&held)?;
     Ok(freed)
@@ -996,6 +1005,21 @@ fn any_recorded(state: &Path) -> bool {
 /// Whether the ledger records a lock for `record`; when it can't be read,
 /// yes, so a caller reads what it needs to keep the locks safe.
 pub fn holds_any(servers: &dyn LockServers, state: &Path, record: &AgentRecord) -> bool {
+    holds(servers, state, record, |_| true)
+}
+
+/// Whether the ledger records a lock of `record` that isn't due to unlock,
+/// as one kept over unmerged work isn't; when it can't be read, yes.
+pub fn holds_kept(servers: &dyn LockServers, state: &Path, record: &AgentRecord) -> bool {
+    holds(servers, state, record, |h| h.releasing.is_none())
+}
+
+fn holds(
+    servers: &dyn LockServers,
+    state: &Path,
+    record: &AgentRecord,
+    is: impl Fn(&Held) -> bool,
+) -> bool {
     if !any_recorded(state) {
         return false;
     }
@@ -1005,11 +1029,8 @@ pub fn holds_any(servers: &dyn LockServers, state: &Path, record: &AgentRecord) 
     };
     let server = servers.at(&record.repo);
     LockLedger::of(state, &*server)
-        .and_then(|ledger| {
-            let _turn = ledger.turn()?;
-            ledger.read()
-        })
-        .map_or(true, |held| held.iter().any(|h| holder.holds(h)))
+        .and_then(|ledger| ledger.records(|h| holder.holds(h) && is(h)))
+        .unwrap_or(true)
 }
 
 /// The paths `record`'s unmerged commits change, as
@@ -1065,6 +1086,68 @@ pub fn retry_herd(
     }
 }
 
+/// Asks the human, once each, about the locks of `herd` whose unlock failed
+/// when it has no open worker left: with none, no later feed round may come
+/// to retry them. Returns what to print.
+pub fn ask_if_drained(
+    servers: &dyn LockServers,
+    state: &Path,
+    mailboxes: &dyn Mailboxes,
+    ledger: &dyn Ledger,
+    repo: &Path,
+    herd: &str,
+) -> Vec<String> {
+    if !any_recorded(state) {
+        return vec![];
+    }
+    let asking =
+        ledger.entries().and_then(
+            |entries| match crate::herd::has_open_worker(&entries, herd) {
+                true => Ok(vec![]),
+                false => stranded(&*servers.at(repo), state, herd),
+            },
+        );
+    let locks = match asking {
+        Ok(locks) => locks,
+        Err(e) => return vec![format!("warning: {herd}: check its failed unlocks: {e:#}")],
+    };
+    if locks.is_empty() {
+        return vec![];
+    }
+    let named: Vec<String> = locks
+        .iter()
+        .map(|h| format!("{}'s {} ({})", h.member, h.path, h.id))
+        .collect();
+    let text = format!(
+        "{herd} has no open worker left, so no feed may come to retry its failed unlock{} of {}. Free by hand with `git lfs unlock --id <id>`, or run `loopherd feed {herd}` to retry?",
+        plural(locks.len()),
+        named.join(", ")
+    );
+    let mut lines = vec![format!("question: {text}")];
+    lines.extend(ask(mailboxes, herd, text));
+    lines
+}
+
+/// The locks of `herd` due to unlock that no question has named, now
+/// recorded as asked about.
+fn stranded(server: &dyn LockServer, state: &Path, herd: &str) -> Result<Vec<Held>> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let unasked = |h: &Held| {
+        h.herd == herd && !h.asked && h.releasing.is_some_and(|tries| tries < UNLOCK_TRIES)
+    };
+    let mut locks = vec![];
+    for lock in held.iter_mut().filter(|h| unasked(h)) {
+        lock.asked = true;
+        locks.push(lock.clone());
+    }
+    if !locks.is_empty() {
+        ledger.write(&held)?;
+    }
+    Ok(locks)
+}
+
 /// The mailbox where `herd`'s lock questions wait for its lead's watch, or
 /// the shepherd's when no lead runs: the member who left is retired, so no
 /// watch reads its own. No member is named so, as a name holds no `+`.
@@ -1075,13 +1158,19 @@ pub fn mailbox(herd: &str) -> String {
 fn said(mailboxes: &dyn Mailboxes, herd: &str, name: &str, freed: &Freed) -> Vec<String> {
     let mut lines = freed.lines(name);
     if let Some(text) = freed.question(name) {
-        let entry = Entry::new(SystemTime::now(), Body::Question { text });
-        let mailbox = mailbox(herd);
-        if let Err(e) = mailboxes.append(&mailbox, &entry) {
-            lines.push(format!("warning: ask in {mailbox}: {e:#}"));
-        }
+        lines.extend(ask(mailboxes, herd, text));
     }
     lines
+}
+
+/// Puts question `text` in `herd`'s lock mailbox. Returns a warning if it can't.
+fn ask(mailboxes: &dyn Mailboxes, herd: &str, text: String) -> Option<String> {
+    let entry = Entry::new(SystemTime::now(), Body::Question { text });
+    let mailbox = mailbox(herd);
+    let asked = mailboxes.append(&mailbox, &entry);
+    asked
+        .err()
+        .map(|e| format!("warning: ask in {mailbox}: {e:#}"))
 }
 
 /// What a herd's card wants locked, ready to take.
@@ -1686,6 +1775,7 @@ mod tests {
                 member: "lh-1".into(),
                 taken: humantime::format_rfc3339_seconds(now()).to_string(),
                 releasing: None,
+                asked: false,
             }
         );
         assert_eq!(recorded.len(), 3);
@@ -2311,6 +2401,54 @@ mod tests {
         assert_eq!(paths_of(&freed.kept), strings(&["a.psd"]));
         assert_eq!(holders(&server), [("a.psd".into(), "me".into())]);
         assert!(freed.question("m").unwrap().contains("no such branch"));
+    }
+
+    #[test]
+    fn unmerged_work_is_read_without_holding_the_ledgers_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        let ledger_is_free = || {
+            LockLedger::of(state.path(), &me)?.turn_within(Duration::from_millis(50))?;
+            Ok(set(&["a.psd"]))
+        };
+
+        let freed = free(
+            &me,
+            state.path(),
+            taker("h", "m"),
+            Leaving::Unmerged(&ledger_is_free),
+        )
+        .unwrap();
+
+        assert_eq!(freed.unread, None);
+        assert_eq!(paths_of(&freed.kept), strings(&["a.psd"]));
+    }
+
+    #[test]
+    fn a_due_lock_stays_due_and_out_of_the_question_when_unmerged_work_cant_be_read() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd", "b.psd"], "h", "m");
+        server.fail_unlock("L1");
+        let touched = || Ok(set(&["b.psd"]));
+        let unreadable = || bail!("no such branch");
+        let leave = |leaving| free(&me, state.path(), taker("h", "m"), leaving).unwrap();
+        leave(Leaving::Unmerged(&touched));
+
+        let freed = leave(Leaving::Unmerged(&unreadable));
+
+        assert_eq!(paths_of(&freed.kept), strings(&["b.psd"]));
+        let question = freed.question("m").unwrap();
+        assert!(question.contains("b.psd (id L2)"), "{question}");
+        assert!(!question.contains("a.psd"), "{question}");
+        let releasing: Vec<Option<u32>> = ledger(state.path(), &me)
+            .iter()
+            .map(|h| h.releasing)
+            .collect();
+        assert_eq!(releasing, [Some(2), None]);
     }
 
     #[test]

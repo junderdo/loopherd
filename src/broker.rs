@@ -1261,11 +1261,28 @@ fn retire(
 }
 
 /// Frees the LFS locks of `record`, retired without its change on the
-/// default branch, keeping those its unmerged commits touch.
+/// default branch, keeping those its unmerged commits touch, and asks about
+/// any failed unlock left if it was the herd's last open worker.
 fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
     let unmerged = || crate::lfs_lock::unmerged_of(record);
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
-    crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving)
+    let mut lines =
+        crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving);
+    lines.extend(ask_if_drained(ctx, record));
+    lines
+}
+
+/// Asks about the failed unlocks `record`'s leaving may have left in a herd
+/// with no open worker.
+fn ask_if_drained(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    crate::lfs_lock::ask_if_drained(
+        ctx.lfs,
+        &ctx.paths.state,
+        ctx.mailboxes,
+        &*ctx.ledger,
+        &record.repo,
+        record.herd.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Frees `name` where only a reservation holds it, before a request could go
@@ -1354,6 +1371,7 @@ fn release(
             &record,
             leaving,
         ));
+        lines.extend(ask_if_drained(ctx, &record));
     }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
@@ -6339,6 +6357,30 @@ mod tests {
             kept.out
         );
         assert_eq!(locked.questions().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_unlock_as_the_last_worker_is_retired_or_released_is_asked_about() {
+        let release = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+        for (op, retired) in [
+            (retire_op("pr-1", false, true), false),
+            (retire_op("pr-1", true, true), false),
+            (release, true),
+        ] {
+            let locked = Locked::new("notes.txt", retired);
+            locked.server.fail_unlock("L1");
+
+            let kept = locked.run(&op);
+
+            assert_eq!(locked.locked(), ["art/a.psd"], "{:?}", kept.out);
+            let questions = locked.questions();
+            assert_eq!(questions.len(), 1, "{:?}", kept.out);
+            assert!(questions[0].contains("art/a.psd (L1)"), "{questions:?}");
+        }
     }
 
     #[test]
