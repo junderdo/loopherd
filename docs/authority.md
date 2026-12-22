@@ -237,6 +237,19 @@ within a tenth of a second, and its next request is refused. The host
 keeps it on record as revoked, so the name is free to pair again: run
 `pair` and `join` again.
 
+### Leave an authority
+
+No command undoes a `join`. On the joined machine:
+
+1. Retire the members it runs, and stop its `loopherd host` if one runs.
+2. Remove the `authority = "https://…"` line from `config.toml`.
+3. Delete `authority/client.json` from the same config dir.
+
+Do both 2 and 3. `client.json` holds this machine's pairing, and while it
+is there, a `config.toml` that can't be read, such as one with a typo, makes
+the machine act as joined again ([D322](decisions/D322.md)). Then `revoke`
+the device on the host, as above, so its token stops working too.
+
 ## 7. People and roles
 
 Each person has one of two roles:
@@ -345,7 +358,10 @@ live ([D322](decisions/D322.md)):
   gone, or a request finishes on the host, prints what woke it, and exits.
   Like `reports`, it keeps its place on this machine only, so the host's
   watch and this one each see everything. The first `watch` here starts
-  from now.
+  from now. For a herd with a lead, on any machine, it wakes on the lead's
+  news and on finished requests, and leaves the other members to the lead,
+  as the host's own watch does. Run in this machine's lead, it wakes on
+  every member.
 - **`loopherd stats`** reports from the host's herd log: every machine's
   members, their reports and the herd's gate runs. Tokens are those recorded
   when a member retired; an open member's, and a lead's, show only on the
