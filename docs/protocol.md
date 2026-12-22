@@ -775,7 +775,7 @@ The server answers each write with
 error naming the `write_id`. The writer also receives its own event on the
 stream like everyone else; acks and events may interleave in either order.
 
-Keepalive is the client's job (D448). A client sends the exact text
+Keepalive is the client's job (D450). A client sends the exact text
 `{"type":"ping"}` at any time, and every authority answers
 `{"type":"pong"}`; any other spelling of a ping, spaces included, is
 `bad_message`.

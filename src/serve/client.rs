@@ -28,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TRIES: u32 = 20;
 /// How long a followed socket may stay silent before it is pinged, and then how long the ping may go unanswered before the socket counts as dead.
 const PING_AFTER: Duration = Duration::from_secs(15);
-/// The one spelling of a ping an authority answers, with a `pong` (D448).
+/// The one spelling of a ping an authority answers, with a `pong` (D450).
 pub(super) const PING: &str = r#"{"type":"ping"}"#;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 /// How often a follower whose socket dropped tries to open another before giving up.
