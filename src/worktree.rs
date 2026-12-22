@@ -2234,8 +2234,15 @@ fn in_build_dir(entry: &str) -> bool {
     dirs.split('/').any(|dir| BUILD_DIRS.contains(&dir))
 }
 
+/// The shell command that removes `repo`'s linked worktree at `path`, along
+/// with any files git would keep it for.
+pub fn remove_linked_worktree_command(repo: &Path, path: &Path) -> String {
+    let [repo, path] = [repo, path].map(|p| crate::shell::quote(&p.to_string_lossy()));
+    format!("git -C {repo} worktree remove --force {path}")
+}
+
 /// `path` is one of `repo`'s worktrees other than its main checkout.
-fn is_linked_worktree(repo: &Path, path: &Path) -> Result<bool> {
+pub fn is_linked_worktree(repo: &Path, path: &Path) -> Result<bool> {
     let Ok(path) = path.canonicalize() else {
         return Ok(false);
     };

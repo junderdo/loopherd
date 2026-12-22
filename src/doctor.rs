@@ -23,6 +23,7 @@ use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
 use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
+use crate::worktree::remove_linked_worktree_command;
 use serde_json::Value;
 
 /// What the install checks read, gathered by the caller.
@@ -626,7 +627,10 @@ fn linked_worktree_lead_check(lead: &AgentRecord) -> Option<Check> {
         ),
         format!(
             "once it has handed off and finished, run loopherd retire --force --close {name}, \
-             then loopherd lead {herd}, which starts it in its own clone"
+             then loopherd lead {herd}, which starts it in its own clone; if the retire keeps \
+             the worktree, save any untracked files, changes or commits in it you want to keep \
+             and run {} before loopherd lead",
+            remove_linked_worktree_command(&lead.repo, tree)
         ),
     ))
 }
@@ -5842,7 +5846,10 @@ mod tests {
                  sets no upstream, git branch -d leaves its config, git config and git remote \
                  add fail; deleting the lock lasts only until its next sandboxed command; fix: \
                  once it has handed off and finished, run loopherd retire --force --close \
-                 lead-old, then loopherd lead old, which starts it in its own clone",
+                 lead-old, then loopherd lead old, which starts it in its own clone; if the retire \
+                 keeps the worktree, save any untracked files, changes or commits in it you want \
+                 to keep and run git -C '/r' worktree remove --force '{}' before loopherd lead",
+                linked.display(),
                 linked.display()
             )]
         );

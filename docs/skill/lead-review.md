@@ -60,24 +60,45 @@ head sha>` with the head your reviewer verified, then end your turn
 waiter your broker starts waits for every check on that head, Windows
 included, runs your gate on it merged with its PR's base, sockets and
 all, then squash-merges pinned to the sha with `merge` on, or with
-`merge` off files the merge question for you. With `merge` on, success brings the usual
-`<member> merged` line. It wakes you with a `land` line only on a failed
-check, gate or merge, a conflict, a moved head, or a base that kept
-moving while it gated (it gates again on a moved base up to
-`regate_rounds` times, D374): send a failure or conflict back to the
-member, land a fixed PR's new head after its next round passes, and land
-the same head again for a moved base. One land runs per PR, so a second for it is refused;
-it stops without merging if you retire. Where it refuses (on Windows), run `loopherd gate
+`merge` off files the merge question for you. With `merge` on, success
+brings the usual `<member> merged` line. It wakes you with a `land` line,
+and what it says decides what's next:
+
+- **Back to the member:** a failed check or workflow run, a failed gate, or a
+  conflict. Land the fixed PR's new head after its next round passes.
+- **A moved head:** land the new head once your reviewer verified it.
+- **A closed PR:** nothing to land; close it out as above.
+- **Land the same head again:** a base that kept moving while it gated (it
+  gates again on a moved base up to `regate_rounds` times, D374), a base
+  changed to another branch, checks that went pending again while the gate
+  ran, or a gate interrupted before it decided. After you fix the cause:
+  GitHub or the base's tip unreadable, checks unfinished after 6h, workflow
+  runs cancelled before any check started, a gate your broker refused to
+  run, no broker to take the gate or the merge question for 6h, a land that
+  couldn't start, or a failed merge.
+- **A question your broker refused to file:** ask it yourself, with the
+  merge line the wake carries.
+- **No gate:** your herd file sets no `[lead] gate`, so land waited on the
+  checks and ran none. Ask the human to add one, then land the same head
+  again, or ask the shepherd to gate it as below. Once the shepherd's gate
+  passes, merge it yourself with `merge` on (`gh pr merge <n> --squash
+  --match-head-commit <full head sha>`), or ask as Asking to merge in your
+  core says with it off.
+- **It merged:** land says so itself when no `<member> merged` line will
+  come, as the herd has no `merged` check or the PR is from no member's
+  branch. Run the after-merge steps.
+
+One land runs per PR. A second for it is refused while the first runs, so
+wait for the first's report, and don't gate or merge the PR beside it. A
+short sha is refused too: pass the full one. land stops without merging if
+you retire. On Windows land always refuses: there, run `loopherd gate
 <full head sha>` yourself, adding `--base <branch>` from `gh pr view <n> --json
 baseRefName` for a PR into another branch (a stacked PR's parent, a
 release branch), and merge or ask as Asking to merge in your core says.
 It prints `gate <sha> merged with origin/<base> <base sha>: pass`, or
 `failed:` with the command and its output's tail (exit 1), which goes
 back to the member. It refuses a sha not on one of origin's branches.
-When your herd file sets no `[lead] gate`, land waits on the checks,
-then wakes you saying it ran none: ask the human to add one, or ask the
-shepherd as below. Once a stacked PR's
-parent is squash-merged, `loopherd tell` the member to merge
+Once a stacked PR's parent is squash-merged, `loopherd tell` the member to merge
 `origin/<default>` into the child and push, never force-push, before the
 child's land.
 When the shepherd runs your herd's gates instead, ask with `loopherd
