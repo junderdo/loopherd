@@ -411,8 +411,14 @@ mod tests {
         );
     }
 
-    /// A log that panics when the runner asks for its herds.
-    struct Panicking;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Half {
+        Runner,
+        Publisher,
+    }
+
+    /// A log that panics when the given half of the loop asks for its herds.
+    struct Panicking(Half);
 
     impl HerdLog for Panicking {
         fn append(
@@ -433,10 +439,12 @@ mod tests {
         }
 
         fn herds(&self) -> Result<Vec<String>, LogError> {
-            match std::thread::current().name() {
-                Some("requests") => panic!("the runner's log broke"),
-                _ => Ok(vec![]),
-            }
+            let asking = match std::thread::current().name() {
+                Some("requests") => Half::Runner,
+                _ => Half::Publisher,
+            };
+            assert!(asking != self.0, "the log broke");
+            Ok(vec![])
         }
 
         fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
@@ -444,14 +452,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_runner_that_dies_ends_the_whole_loop() {
+    /// Whether a loop whose `half` panics passes the panic on; an error if it's still running after 10 s.
+    fn panics_on(half: Half) -> Result<bool, RecvTimeoutError> {
         let dir = tempfile::tempdir().unwrap();
         let herdr = FakeHerdr::new(&[("w9", "desk")]);
         let paths = Paths::under(dir.path());
         let authority = EmbeddedAuthority::at(dir.path());
         let host = HostLoop {
-            log: &Panicking,
+            log: &Panicking(half),
             hosting: None,
             label: Writer::Authority,
             desk: crate::test_fakes::desk(authority, &paths, &herdr, People::Local),
@@ -462,7 +470,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (ended, received) = std::sync::mpsc::channel();
 
-        let in_time = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let stopping = stop.clone();
             scope.spawn(move || {
                 let ran = catch_unwind(AssertUnwindSafe(|| host.run(stopping)));
@@ -471,9 +479,17 @@ mod tests {
             let in_time = received.recv_timeout(Duration::from_secs(10));
             stop.store(true, Ordering::SeqCst);
             in_time
-        });
+        })
+    }
 
-        assert_eq!(in_time, Ok(true));
+    #[test]
+    fn a_runner_that_dies_ends_the_whole_loop() {
+        assert_eq!(panics_on(Half::Runner), Ok(true));
+    }
+
+    #[test]
+    fn a_publisher_that_dies_ends_the_whole_loop() {
+        assert_eq!(panics_on(Half::Publisher), Ok(true));
     }
 
     /// The `request` bodies `log` holds for `herd`, as `(write_id, verb)`.
