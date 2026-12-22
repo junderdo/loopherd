@@ -2,6 +2,7 @@
 //! that change it: the fold `serve` builds each herd's log with, and what it
 //! diffs the desktop's files against (D277, `docs/protocol.md` "Events").
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +11,8 @@ use serde_json::{Map, Value, json};
 
 use crate::authority::{Authority, Herds};
 use crate::herd_log::Event;
+use crate::ledger::AgentRecord;
+use crate::report::{MailboxVersion, Mailboxes, MarkListing};
 use crate::shepherd_mail;
 
 /// The state of a herd that holds nothing yet.
@@ -193,37 +196,96 @@ fn put_at(list: &mut Value, index: &Value, item: &Value) {
     items.push(item.clone());
 }
 
-/// `herd`'s stores as they are now, in the fold's shape, without `panes`,
-/// which herdr has. Locks and the shepherd record are never read, and a
-/// handoff is only when it was written.
-pub fn observe(authority: &dyn Authority, herd: &str, home: &Path) -> Result<Value> {
-    let mut state = empty();
-    state["herd"] = definition(authority.herds(), herd, home)?;
-    let mailboxes = authority.mailboxes();
-    let marks = mailboxes.marks();
-    let members = authority.ledger().entries()?.into_iter();
-    for (name, record) in members.filter(|(_, r)| r.herd.as_deref() == Some(herd)) {
-        state["ledger"][&name] = serde_json::to_value(&record)?;
-        let (entries, _) = mailboxes.history(&name)?;
-        if !entries.is_empty() {
-            state["mailboxes"][&name] = serde_json::to_value(entries)?;
+/// What one pass reads once, however many herds it observes: the ledger, and
+/// which marks there are.
+pub struct Observer<'a> {
+    authority: &'a dyn Authority,
+    home: &'a Path,
+    members: BTreeMap<String, AgentRecord>,
+    marks: MarkListing,
+}
+
+/// The mailboxes earlier passes read, each used again while its files' sizes
+/// and times stay the same.
+#[derive(Default)]
+pub struct MailboxCache(BTreeMap<String, (MailboxVersion, Value)>);
+
+impl MailboxCache {
+    /// `name`'s entries. One whose older file couldn't be read is never kept,
+    /// as its files may look the same once they can be.
+    fn entries(&mut self, mailboxes: &dyn Mailboxes, name: &str) -> Result<Value> {
+        let version = mailboxes.version(name).ok();
+        if let Some((read_at, entries)) = self.0.get(name)
+            && Some(read_at) == version.as_ref()
+        {
+            return Ok(entries.clone());
         }
-        for kind in marks.kinds(&name)? {
-            if let Some(text) = marks.read(&name, &kind)? {
-                state["marks"][&name][kind] = text.into();
+        self.0.remove(name);
+        let (entries, skipped) = mailboxes.history(name)?;
+        let entries = serde_json::to_value(entries)?;
+        if let Some(version) = version
+            && skipped.unreadable_flat_file.is_none()
+        {
+            self.0.insert(name.into(), (version, entries.clone()));
+        }
+        Ok(entries)
+    }
+
+    fn forget_all_but(&mut self, members: &BTreeMap<String, AgentRecord>) {
+        self.0.retain(|name, _| members.contains_key(name));
+    }
+}
+
+impl<'a> Observer<'a> {
+    pub fn new(authority: &'a dyn Authority, home: &'a Path) -> Result<Self> {
+        Ok(Observer {
+            authority,
+            home,
+            members: authority.ledger().entries()?,
+            marks: authority.mailboxes().marks().listing()?,
+        })
+    }
+
+    /// `herd`'s stores as they are now, in the fold's shape, without `panes`,
+    /// which herdr has. Locks and the shepherd record are never read, and a
+    /// handoff is only when it was written.
+    pub fn observe(&self, herd: &str, cache: &mut MailboxCache) -> Result<Value> {
+        cache.forget_all_but(&self.members);
+        let authority = self.authority;
+        let mut state = empty();
+        state["herd"] = definition(authority.herds(), herd, self.home)?;
+        let mailboxes = authority.mailboxes();
+        let marks = mailboxes.marks();
+        let members = self.members.iter();
+        for (name, record) in members.filter(|(_, r)| r.herd.as_deref() == Some(herd)) {
+            state["ledger"][name] = serde_json::to_value(record)?;
+            let entries = cache.entries(mailboxes, name)?;
+            if !items(&entries).is_empty() {
+                state["mailboxes"][name] = entries;
+            }
+            for kind in self.marks.kinds(name) {
+                if let Some(text) = marks.read(name, &kind)? {
+                    state["marks"][name][kind] = text.into();
+                }
+            }
+            let handoffs = authority.handoffs();
+            let written = handoffs.find(name).map(|h| handoffs.written_at(&h));
+            if let Some(at) = written.transpose()?.flatten() {
+                state["handoffs"][name] = json!({"written_at": timestamp(at)});
             }
         }
-        let handoffs = authority.handoffs();
-        let written = handoffs.find(&name).map(|h| handoffs.written_at(&h));
-        if let Some(at) = written.transpose()?.flatten() {
-            state["handoffs"][&name] = json!({"written_at": timestamp(at)});
+        if let Some(pause) = authority.paused().read(herd).pause() {
+            state["paused"] = json!({"since": pause.since, "reason": pause.reason});
         }
+        state["gates"] = serde_json::to_value(authority.gates().read(herd).0)?;
+        Ok(state)
     }
-    if let Some(pause) = authority.paused().read(herd).pause() {
-        state["paused"] = json!({"since": pause.since, "reason": pause.reason});
-    }
-    state["gates"] = serde_json::to_value(authority.gates().read(herd).0)?;
-    Ok(state)
+}
+
+/// One herd's stores as they are now, for a caller that keeps nothing between readings.
+#[cfg(test)]
+pub fn observe(authority: &dyn Authority, herd: &str, home: &Path) -> Result<Value> {
+    Observer::new(authority, home)?.observe(herd, &mut MailboxCache::default())
 }
 
 fn timestamp(at: SystemTime) -> String {
@@ -262,6 +324,28 @@ fn prompt_files(definition: &str) -> Vec<String> {
     files.sort();
     files.dedup();
     files
+}
+
+/// The kinds of event [`diff`] makes, which only a herd's publisher writes.
+const PUBLISHED_KINDS: [&str; 14] = [
+    "herd.defined",
+    "herd.removed",
+    "ledger.member_set",
+    "ledger.member_removed",
+    "mailbox.appended",
+    "marks.set",
+    "marks.removed",
+    "paused.set",
+    "paused.cleared",
+    "gates.recorded",
+    "gates.trimmed",
+    "handoff.written",
+    "handoff.set_aside",
+    "pane.state",
+];
+
+pub fn is_published(kind: &str) -> bool {
+    PUBLISHED_KINDS.contains(&kind)
 }
 
 /// The event bodies that fold `folded` into `observed`, in the order they
@@ -412,6 +496,31 @@ mod tests {
         };
         fold(&mut state, &next);
         assert_eq!(state, after);
+    }
+
+    #[test]
+    fn every_kind_a_diff_makes_is_a_published_one_and_the_list_names_no_other() {
+        let full = |text: &str| {
+            let mut state = empty();
+            state["herd"] = json!({"definition": text, "prompts": {}});
+            state["ledger"]["ann"] = json!({"name": text});
+            state["ledger"][text] = json!({"name": text});
+            state["mailboxes"]["ann"] = json!([text]);
+            state["marks"]["ann"] = json!({text: text});
+            state["paused"] = json!({"since": text, "reason": null});
+            state["gates"] = json!([text]);
+            state["handoffs"]["ann"] = json!({"written_at": text});
+            state["panes"]["ann"] = json!(text);
+            state
+        };
+        let mut bare = empty();
+        bare["ledger"]["ann"] = json!({"name": "ann"});
+        let bodies = [diff(&full("a"), &full("b")), diff(&full("a"), &bare)].concat();
+
+        let made: std::collections::BTreeSet<&str> =
+            bodies.iter().map(|b| b["kind"].as_str().unwrap()).collect();
+
+        assert_eq!(made, PUBLISHED_KINDS.into_iter().collect());
     }
 
     fn reserving(member: &str, host: &str, at: &str) -> Value {

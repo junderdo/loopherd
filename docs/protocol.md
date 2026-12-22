@@ -179,7 +179,8 @@ beside the devices:
   device answers a request (D334). Of the other event kinds an operator may
   write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
   own `feed` and `release` do; any other kind, or a body with none, is an
-  owner's and refused with `forbidden` (D419).
+  owner's and refused with `forbidden` (D419). An owner's device writes a
+  herd's state only as its publisher ([Herd state](#herd-state)).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
@@ -298,6 +299,12 @@ described under [Host states](#host-states).
 The four `shepherd.` kinds fold only under an `authority:` write ID, and a
 socket write of one is `forbidden`, so no paired device can forge one.
 
+The kinds from `herd.defined` to `pane.state` are a herd's publisher's alone
+(D422). A socket write of one is `forbidden` unless its write ID is the sending
+device's own `<device>-adopt-<n>` or `<device>-sync-<n>`, or its request
+runner's `<device>-pane-<seq>` or `<device>-handoff-<seq>` for a member another
+machine hosts, and the authority doesn't publish the herd itself.
+
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
   pass numbers its events on from the last `seq` its snapshot held, so an ID
@@ -328,7 +335,7 @@ socket write of one is `forbidden`, so no paired device can forge one.
   pane lifecycle events and to agent status for every unretired member's
   pane that herdr's latest answer has, since herdr refuses a whole
   subscription naming a closed pane. It asks herdr for the panes only when
-  an event arrives. `gone` means
+  an event arrives, and again each pass until herdr answers. `gone` means
   herdr has no agent in the member's pane; `idle` covers herdr's idle, done
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each
@@ -850,7 +857,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, or a socket write of a `shepherd.` event |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event, or one of a herd's state from a device that isn't its publisher |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
