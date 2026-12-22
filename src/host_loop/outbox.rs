@@ -56,11 +56,7 @@ impl Outbox {
         let mut mailboxes = herd_state::MailboxCache::default();
         let mut ids = WriteIds::load(&self.dir.join("ids.json"), label)?;
         for herd in &herds {
-            let shadow = self.dir.join(format!("{herd}.queued"));
-            let queued = fs::read_to_string(&shadow)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or(Value::Null);
+            let queued = self.last_queued(herd);
             let observed = observer
                 .observe(herd, &mut mailboxes)
                 .with_context(|| format!("read {herd}'s stores"))?;
@@ -79,7 +75,7 @@ impl Outbox {
                 self.append(herd, &lines)?;
             }
             if own != queued {
-                write_replacing(&shadow, &serde_json::to_string(&own)?)?;
+                write_replacing(&self.queued_file(herd), &serde_json::to_string(&own)?)?;
             }
         }
         Ok(())
@@ -87,7 +83,8 @@ impl Outbox {
 
     /// Takes what `folds`, the authority's herds, hold of `label`'s members
     /// as what was last queued, so the next [`Outbox::queue`] queues what the
-    /// authority lacks. A write still unsent is queued again, which applies once.
+    /// authority lacks. A write in flight counts as held, and so does one the
+    /// authority refused, until `<herd>.refused` no longer lists it.
     pub fn rebase(&self, folds: &BTreeMap<String, Synced>, label: &str) -> Result<()> {
         let _held = self.lock()?;
         let queued = self.herds_with(".queued").unwrap_or_default();
@@ -101,14 +98,49 @@ impl Outbox {
                 };
                 herd_state::fold(&mut fold, &event);
             }
+            self.fold_refused(herd, &mut fold);
             let mut known = own_members(&fold, label);
             super::mirror::add_panes(&mut known, &fold, None, Some(label));
-            let shadow = self.dir.join(format!("{herd}.queued"));
             if queued.contains(herd) || known != herd_state::empty() {
-                write_replacing(&shadow, &serde_json::to_string(&known)?)?;
+                write_replacing(&self.queued_file(herd), &serde_json::to_string(&known)?)?;
             }
         }
         Ok(())
+    }
+
+    /// Folds onto `fold` each write that would bring it to what was last
+    /// queued and that the authority has refused: sent again, it would be
+    /// refused again. One refused for its reused ID is left out, since a new
+    /// ID cures it.
+    fn fold_refused(&self, herd: &str, fold: &mut Value) {
+        let refused: Vec<Value> = self
+            .refused_in(herd)
+            .into_iter()
+            .filter(|refused| refused.code != REUSED)
+            .map(|refused| refused.body)
+            .collect();
+        for body in herd_state::diff(fold, &self.last_queued(herd)) {
+            if host_verb(body.clone()).is_some_and(|verb| refused.contains(&verb)) {
+                let event = Event {
+                    seq: 0,
+                    write_id: String::new(),
+                    body,
+                };
+                herd_state::fold(fold, &event);
+            }
+        }
+    }
+
+    fn queued_file(&self, herd: &str) -> PathBuf {
+        self.dir.join(format!("{herd}.queued"))
+    }
+
+    /// The state `herd`'s writes queued so far bring the authority to, `null` when that's lost.
+    fn last_queued(&self, herd: &str) -> Value {
+        fs::read_to_string(self.queued_file(herd))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null)
     }
 
     /// The events of `herd`'s queued writes that may not be on the authority yet.
@@ -176,23 +208,36 @@ impl Outbox {
             Ok(dropped) => dropped,
             Err(e) => failed(e),
         };
-        match self.refusals_answered(log, herd, &mut sent, now) {
-            Ok(refusals) => {
-                for refused in refusals {
-                    match self.keep_refused(herd, &refused) {
-                        Ok(true) => said.push(refused.line()),
-                        Ok(false) => {}
-                        Err(e) => said.extend(failed(e)),
-                    }
-                }
-            }
+        match self.read_answers(log, herd, &lines, &mut sent, now) {
+            Ok(refusals) => said.extend(refusals),
             // The answers are read again next pass.
             Err(e) => said.push(format!("{e:#}")),
+        }
+        if let Err(e) = self.trim(herd, &lines, &mut sent) {
+            said.extend(failed(e));
         }
         if let Err(e) = sent.save(&cursor) {
             said.extend(failed(e));
         }
         said
+    }
+
+    /// Drops the start of `herd`'s outbox, read as `lines`, that the
+    /// authority has acked and answered. A crash before `sent` is saved leaves
+    /// a cursor that doesn't match the outbox, which sends what's left of it again.
+    fn trim(&self, herd: &str, lines: &[&str], sent: &mut Sent) -> Result<()> {
+        let done = sent.first_in_flight();
+        if done == 0 {
+            return Ok(());
+        }
+        let _held = self.lock()?;
+        let path = self.dir.join(format!("{herd}.jsonl"));
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        if let Some(left) = text.strip_prefix(&lines[..done].concat()) {
+            write_replacing(&path, left)?;
+            sent.trimmed(done);
+        }
+        Ok(())
     }
 
     /// Sends `lines` after `sent`'s cursor, saving it after each; returns the
@@ -214,7 +259,7 @@ impl Outbox {
             let Queued { write_id, body } = serde_json::from_str(text)
                 .with_context(|| format!("parse line {} of {herd}'s outbox", line + 1))?;
             let verb = body["verb"].as_str().unwrap_or_default().to_string();
-            match log.append(herd, &write_id, body) {
+            match log.append(herd, &write_id, body.clone()) {
                 Ok(Appended::New(seq) | Appended::Duplicate(seq)) => {
                     sent.held = None;
                     let awaited = Awaited {
@@ -241,7 +286,8 @@ impl Outbox {
                     None => {
                         sent.held = None;
                         let (code, message) = (refusal.code(), refusal.to_string());
-                        let refused = Refused::new(herd, &write_id, &verb, code, &message, now);
+                        let refused =
+                            Refused::new(herd, &write_id, &verb, body, code, &message, now);
                         if self.keep_refused(herd, &refused)? {
                             dropped.push(refused.line());
                         }
@@ -255,20 +301,26 @@ impl Outbox {
         Ok(dropped)
     }
 
-    /// The writes in `sent.awaiting` the herd's host has answered, dropped
-    /// from it, and those it refused with code 2.
-    fn refusals_answered(
+    /// Drops from `sent.awaiting` the writes the herd's host has answered, and
+    /// lists those it refused with code 2, returning one line for each. One
+    /// that can't be listed is still awaited, so its answer is read again.
+    fn read_answers(
         &self,
         log: &dyn HerdLog,
         herd: &str,
+        lines: &[&str],
         sent: &mut Sent,
         now: SystemTime,
-    ) -> Result<Vec<Refused>> {
+    ) -> Result<Vec<String>> {
         if sent.awaiting.is_empty() {
             return Ok(vec![]);
         }
+        let mut dropped_through = 0;
         let events = match log.read_after(herd, sent.answers_read) {
-            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                dropped_through = compacted;
+                log.read_after(herd, compacted)
+            }
             // Another history's: none of the writes awaited are in it.
             Err(LogError::CursorAhead { .. }) => {
                 sent.awaiting.clear();
@@ -284,7 +336,9 @@ impl Outbox {
                 && request.is_some_and(|r| sent.awaiting.contains_key(&r))
         };
         let answers: Vec<&Event> = events.iter().filter(awaited).collect();
-        let mut refused = vec![];
+        let mut said = vec![];
+        let mut unlisted = BTreeMap::new();
+        let mut read_through = events.last().map_or(dropped_through, |last| last.seq);
         if !answers.is_empty() {
             let host = publisher_of(log, herd).with_context(|| format!("read {herd}'s host"))?;
             let host = Answerer::Publisher(host);
@@ -292,19 +346,32 @@ impl Outbox {
                 let Some(request) = answered(answer, &host) else {
                     continue;
                 };
-                let Some(Awaited { write_id, verb, .. }) = sent.awaiting.remove(&request) else {
+                let Some(awaited) = sent.awaiting.remove(&request) else {
                     continue;
                 };
-                if answer.body["code"] == 2 {
-                    let message = answer.body["message"].as_str().unwrap_or_default();
-                    refused.push(Refused::new(herd, &write_id, &verb, "code 2", message, now));
+                if answer.body["code"] != 2 {
+                    continue;
+                }
+                let message = answer.body["message"].as_str().unwrap_or_default();
+                let Awaited { write_id, verb, .. } = &awaited;
+                let body = awaited.body(lines);
+                let refused = Refused::new(herd, write_id, verb, body, "code 2", message, now);
+                match self.keep_refused(herd, &refused) {
+                    Ok(true) => said.push(refused.line()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        said.push(format!("list {herd}'s refused write {write_id:?}: {e:#}"));
+                        read_through = read_through.min(answer.seq - 1);
+                        unlisted.insert(request, awaited);
+                    }
                 }
             }
         }
-        if let Some(last) = events.last() {
-            sent.answers_read = last.seq;
-        }
-        Ok(refused)
+        sent.awaiting
+            .retain(|&request, _| request > dropped_through);
+        sent.awaiting.append(&mut unlisted);
+        sent.answers_read = sent.answers_read.max(read_through);
+        Ok(said)
     }
 
     /// Each herd's next write while the authority refuses it for now, one line each.
@@ -320,25 +387,27 @@ impl Outbox {
     /// The writes the authority refused for good, which were dropped, one line each.
     pub fn refused(&self) -> Vec<String> {
         let herds = self.herds_with(".refused").unwrap_or_default();
-        let read = |herd: &String| fs::read_to_string(self.dir.join(format!("{herd}.refused")));
-        let texts: Vec<String> = herds.iter().filter_map(|herd| read(herd).ok()).collect();
-        let lines = texts.iter().flat_map(|text| text.lines());
-        lines
-            .filter_map(|line| serde_json::from_str::<Refused>(line).ok())
-            .map(|refused| refused.line())
+        let refused = herds.iter().flat_map(|herd| self.refused_in(herd));
+        refused.map(|refused| refused.line()).collect()
+    }
+
+    fn refused_file(&self, herd: &str) -> PathBuf {
+        self.dir.join(format!("{herd}.refused"))
+    }
+
+    fn refused_in(&self, herd: &str) -> Vec<Refused> {
+        let text = fs::read_to_string(self.refused_file(herd)).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
     }
 
     /// Appends `refused` to `<herd>.refused` unless that write is there
     /// already; returns whether it was new.
     fn keep_refused(&self, herd: &str, refused: &Refused) -> Result<bool> {
-        let path = self.dir.join(format!("{herd}.refused"));
-        let kept = fs::read_to_string(&path).unwrap_or_default();
-        let listed = kept
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Refused>(line).ok())
-            .any(|kept| kept.write_id == refused.write_id);
-        if listed {
+        let path = self.refused_file(herd);
+        let mut kept = self.refused_in(herd).into_iter();
+        if kept.any(|kept| kept.write_id == refused.write_id) {
             return Ok(false);
         }
         let mut file = fs::OpenOptions::new()
@@ -427,15 +496,22 @@ struct Refused {
     at: String,
     write_id: String,
     verb: String,
+    /// The request itself, `null` when its line had left the outbox.
+    #[serde(default)]
+    body: Value,
     code: String,
     message: String,
 }
+
+/// The `code` of a write refused because its ID was already used for another.
+const REUSED: &str = "write_id_reused";
 
 impl Refused {
     fn new(
         herd: &str,
         write_id: &str,
         verb: &str,
+        body: Value,
         code: &str,
         message: &str,
         at: SystemTime,
@@ -445,6 +521,7 @@ impl Refused {
             at: humantime::format_rfc3339_seconds(at).to_string(),
             write_id: write_id.into(),
             verb: verb.into(),
+            body,
             code: code.into(),
             message: message.into(),
         }
@@ -458,6 +535,7 @@ impl Refused {
             verb,
             code,
             message,
+            ..
         } = self;
         format!(
             "herd {herd}, {at}: the authority refused queued write {write_id:?} ({verb}) with {code}, so it was dropped: {message}"
@@ -468,7 +546,8 @@ impl Refused {
 /// `<herd>.sent`: how far `loopherd host` has sent the herd's outbox.
 #[derive(Default, Serialize, Deserialize)]
 struct Sent {
-    /// The outbox's lines the authority has acked or refused for good, from its start.
+    /// The outbox's lines the authority has acked or refused for good, from
+    /// its start, less those trimmed.
     lines: usize,
     /// The write ID of the last of them, so an outbox lost under the cursor is sent from its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,6 +569,17 @@ struct Awaited {
     verb: String,
     /// Its line in the outbox, from 0.
     line: usize,
+}
+
+impl Awaited {
+    /// The request as queued in `lines`, `null` when its line has left them.
+    fn body(&self, lines: &[&str]) -> Value {
+        let queued = lines
+            .get(self.line)
+            .and_then(|line| serde_json::from_str::<Queued>(line).ok())
+            .filter(|queued| queued.write_id == self.write_id);
+        queued.map_or(Value::Null, |queued| queued.body)
+    }
 }
 
 #[derive(Deserialize)]
@@ -582,6 +672,17 @@ impl Sent {
     fn first_in_flight(&self) -> usize {
         let awaited = self.awaiting.values().map(|a| a.line);
         awaited.chain([self.lines]).min().unwrap_or(self.lines)
+    }
+
+    /// Counts from the outbox's new start, its first `count` lines gone.
+    fn trimmed(&mut self, count: usize) {
+        self.lines -= count;
+        if self.lines == 0 {
+            self.last = None;
+        }
+        for awaited in self.awaiting.values_mut() {
+            awaited.line -= count;
+        }
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -944,7 +1045,7 @@ mod tests {
             .into_iter()
             .map(|(v, _)| v)
             .collect();
-        assert_eq!(verbs[2..], ["\"member_set\"", "\"mailbox_append\""]);
+        assert_eq!(verbs, ["\"member_set\"", "\"mailbox_append\""]);
     }
 
     #[test]
@@ -1078,5 +1179,244 @@ mod tests {
         let set = ("\"member_set\"".to_string(), "\"pr-7\"".to_string());
         assert_eq!(queued_verbs(root.path()), [set]);
         assert!(outbox.send(&log, NOW).is_empty());
+    }
+
+    fn lacking_pr_7() -> BTreeMap<String, Synced> {
+        let synced = Synced {
+            cursor: 0,
+            state: herd_state::empty(),
+            publisher: None,
+            self_hosted: false,
+        };
+        BTreeMap::from([("alpha".to_string(), synced)])
+    }
+
+    fn answer(log: &crate::test_fakes::RefusingLog, request: u64, code: i64) {
+        let id = format!("authority:done-{request}");
+        let done = done(request, code, "desk");
+        log.inner.append("alpha", &id, done).unwrap();
+    }
+
+    fn restart(outbox: &Outbox, root: &Path) {
+        outbox.rebase(&lacking_pr_7(), "laptop").unwrap();
+        outbox.queue(&hosting(root), root, None).unwrap();
+    }
+
+    fn cursor(root: &Path) -> Sent {
+        Sent::load(&root.join("authority/outbox/alpha.sent")).unwrap()
+    }
+
+    #[test]
+    fn a_restart_does_not_queue_a_refused_write_or_one_in_flight_behind_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+        outbox.send(&log, NOW);
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+        let while_append_in_flight = log.tried_ids().len();
+        answer(&log, 2, 2);
+        outbox.send(&log, NOW);
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        assert_eq!(while_append_in_flight, 2);
+        assert_eq!(log.tried_ids().len(), 2);
+        assert_eq!(outbox.refused().len(), 2, "{:?}", outbox.refused());
+    }
+
+    #[test]
+    fn a_restart_queues_neither_of_two_refused_reports_of_one_member_again() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let authority = hosting(root.path());
+        let entry = mailbox_entry("rebased");
+        authority.mailboxes().append("pr-7", &entry).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        for request in 1..=3 {
+            answer(&log, request, 2);
+        }
+        outbox.send(&log, NOW);
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        assert_eq!(log.tried_ids().len(), 3);
+    }
+
+    #[test]
+    fn a_restart_queues_a_refused_write_again_once_its_refused_file_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+        answer(&log, 2, 2);
+        outbox.send(&log, NOW);
+        fs::remove_file(root.path().join("authority/outbox/alpha.refused")).unwrap();
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        assert_eq!(log.tried_ids().len(), 4);
+    }
+
+    #[test]
+    fn a_restart_queues_a_write_refused_as_reused_again_under_a_new_id() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let reused = LogError::WriteIdReused("laptop-x-1".into());
+        let log = crate::test_fakes::RefusingLog::new([reused]);
+        outbox.send(&log, NOW);
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        let ids = log.tried_ids();
+        assert!(ids.len() > 2, "{ids:?}");
+        assert!(!ids[..2].contains(&ids[2]), "{ids:?}");
+    }
+
+    #[test]
+    fn a_restart_leaves_out_a_refused_write_that_a_later_one_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+        answer(&log, 2, 0);
+        outbox.send(&log, NOW);
+        hosting(root.path()).ledger_mut().remove("pr-7").unwrap();
+        outbox
+            .queue(&hosting(root.path()), root.path(), None)
+            .unwrap();
+        outbox.send(&log, NOW);
+        let removal = log
+            .inner
+            .read_after("alpha", 0)
+            .unwrap()
+            .last()
+            .unwrap()
+            .seq;
+        answer(&log, removal, 0);
+        outbox.send(&log, NOW);
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        assert_eq!(log.tried_ids().len(), 3);
+    }
+
+    #[test]
+    fn a_refusal_that_could_not_be_listed_is_listed_by_a_later_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+        answer(&log, 2, 0);
+        let refused = root.path().join("authority/outbox/alpha.refused");
+        fs::create_dir(&refused).unwrap();
+
+        let unlisted = outbox.send(&log, NOW);
+        fs::remove_dir(&refused).unwrap();
+        let listed = outbox.send(&log, NOW);
+
+        let id = &log.tried_ids()[0];
+        assert_eq!(unlisted.len(), 1, "{unlisted:?}");
+        assert!(unlisted[0].contains(&format!("{id:?}")), "{unlisted:?}");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(outbox.refused(), listed);
+        assert!(cursor(root.path()).awaiting.is_empty());
+    }
+
+    #[test]
+    fn writes_whose_answers_were_compacted_away_are_no_longer_awaited() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 0);
+        log.compact("alpha", 3).unwrap();
+
+        let said = outbox.send(&log, NOW);
+
+        assert!(said.is_empty(), "{said:?}");
+        assert!(cursor(root.path()).awaiting.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_compaction_left_in_the_log_is_listed_though_its_request_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        let unrelated = json!({"kind": "pane.state", "member": "lh-1", "state": "idle"});
+        log.inner
+            .append("alpha", "authority:sync-1", unrelated)
+            .unwrap();
+        answer(&log, 1, 2);
+        log.compact("alpha", 3).unwrap();
+
+        let said = outbox.send(&log, NOW);
+
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(outbox.refused(), said);
+        assert!(cursor(root.path()).awaiting.is_empty());
+    }
+
+    #[test]
+    fn the_outbox_keeps_only_the_writes_from_the_first_unanswered_one_on() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 1, 0);
+        outbox.send(&log, NOW);
+        let while_one_awaits = queued_verbs(root.path());
+        answer(&log, 2, 0);
+        outbox.send(&log, NOW);
+        let once_answered = queued_verbs(root.path());
+
+        let entry = mailbox_entry("rebased");
+        let authority = hosting(root.path());
+        authority.mailboxes().append("pr-7", &entry).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let said = outbox.send(&log, NOW);
+
+        let append = ("\"mailbox_append\"".to_string(), "\"pr-7\"".to_string());
+        assert_eq!(while_one_awaits, [append]);
+        assert_eq!(once_answered, []);
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(log.tried_ids().len(), 3);
+    }
+
+    #[test]
+    fn a_crash_between_trimming_the_outbox_and_saving_its_cursor_loses_no_write() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        let saved = root.path().join("authority/outbox/alpha.sent");
+        let before_trim = fs::read_to_string(&saved).unwrap();
+        answer(&log, 1, 0);
+        outbox.send(&log, NOW);
+        fs::write(&saved, before_trim).unwrap();
+        let entry = mailbox_entry("rebased");
+        let authority = hosting(root.path());
+        authority.mailboxes().append("pr-7", &entry).unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+
+        let said = outbox.send(&log, NOW);
+
+        assert!(said.is_empty(), "{said:?}");
+        let events = log.inner.read_after("alpha", 0).unwrap();
+        let requests = events.iter().filter(|e| e.body["kind"] == "request");
+        assert_eq!(requests.count(), 3);
     }
 }
