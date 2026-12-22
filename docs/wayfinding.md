@@ -437,6 +437,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D428](decisions/D428.md) | From LH-1433, refines D363: a restart doesn't queue a write `<herd>.refused` lists again until that file is removed; a refusal stays awaited until it is listed; an awaited write whose request was compacted is taken as answered; the outbox is trimmed up to the first write unsent or unanswered |
 | [D429](decisions/D429.md) | From LH-1464, amends D67: `loopherd pr` matches a member hosted elsewhere only by its recorded branch, comparing the PR's head repo to the `origin` of this machine's checkout of the member's herd's repo, and runs no git on paths another machine recorded. |
 | [D430](decisions/D430.md) | From LH-1624: an authority that accepts a connection but never answers the TLS handshake is reported as unreachable, not as the OS's raw read-timeout error, and isn't retried. |
+| [D431](decisions/D431.md) | Refines D311 (LH-1270): when `git lfs lock` errs or times out, the path is listed again and a lock now there for this git user is named by id in the error, never recorded, as another machine of that user may have taken it; a second taker still waits 60 seconds for the ledger, then fails saying another take or release is in progress, and feed says the card is retried next feed. |
 
 ## Emerging model
 
