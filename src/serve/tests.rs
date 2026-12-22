@@ -2463,6 +2463,44 @@ fn a_follower_overtaken_by_compaction_restarts_from_a_snapshot_and_follows_on() 
     assert_eq!(followed_through(&mut follower, 5), [5]);
 }
 
+/// Sends a resume whose follow opens once `done` answers it at seq 3 and the log is compacted `through`.
+fn send_overtaken_by_compaction(
+    done: Value,
+    through: u64,
+    wait: Duration,
+) -> anyhow::Result<crate::host_loop::requests::Done> {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let follow = |herd: &str, cursor: u64| {
+        log.append(herd, "w-1", json!({"kind": "note"})).unwrap();
+        log.append(herd, "authority:done-1", done.clone()).unwrap();
+        log.compact(herd, through).unwrap();
+        Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>
+    };
+    let resume = crate::host_loop::requests::Request::Resume;
+    crate::host_loop::requests::send(&laptop, &follow, "alpha", "laptop-1", &resume, None, wait)
+}
+
+fn resumed() -> Value {
+    json!({"kind": "request.done", "request": 1, "verb": "resume", "code": 0, "message": "resumed alpha"})
+}
+
+#[test]
+fn a_sender_overtaken_by_compaction_reads_its_answer_from_the_events_left() {
+    let done = send_overtaken_by_compaction(resumed(), 2, Duration::from_secs(2)).unwrap();
+    assert_eq!((done.code, done.message.as_str()), (0, "resumed alpha"));
+}
+
+#[test]
+fn a_sender_whose_answer_was_compacted_says_it_may_have_been_dropped() {
+    let error = send_overtaken_by_compaction(resumed(), 3, Duration::from_millis(500))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("request 1"), "{error}");
+    assert!(error.contains("compacted"), "{error}");
+}
+
 #[test]
 fn an_open_follow_at_the_compacted_seq_keeps_following() {
     let dir = TempDir::new().unwrap();
