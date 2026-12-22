@@ -42,6 +42,7 @@ pub fn lead(
 ) -> Result<(String, Spawned, Vec<String>)> {
     let mut spawn_req = resolve(ledger, paths, req)?;
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
+    crate::spawn::refuse_member_clone(ledger, &spawn_req).context("worktree")?;
     // Spawn's refusals, before the worktree and the launch files they would leave.
     crate::spawn::preview(herdr, &spawn_req, inherited_workspace)?;
     let kept = sandbox::Lead {
@@ -222,6 +223,7 @@ pub fn dry_run(
 ) -> Result<String> {
     let spawn_req = resolve(ledger, paths, req)?;
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
+    crate::spawn::refuse_member_clone(ledger, &spawn_req).context("worktree")?;
     let kept = sandbox::Lead {
         herd: req.herd.clone(),
         args: spawn_req.claude_args.clone(),
@@ -546,6 +548,42 @@ mod tests {
         );
 
         assert_refused_leaving_nothing(&setup, result, "workspace");
+    }
+
+    #[test]
+    fn a_lead_whose_herds_repo_is_an_unmarked_member_clone_is_refused_before_any_git_runs() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = MemLedger::default();
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let mut start = |herd: &str| {
+            lead(
+                &herdr(),
+                &mut ledger,
+                &mailboxes,
+                &paths,
+                &request_for(herd),
+                Some("w1"),
+            )
+        };
+        start("h").unwrap();
+        let clone = setup.worktree();
+        testing::git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+        let herd = format!("repo = {clone:?}\n[lead]\nprompt = \"go\"\n");
+        fs::write(setup.root.join("config/herds/g.toml"), herd).unwrap();
+        let before = testing::git_processes();
+
+        let started = start("g").unwrap_err();
+        let previewed =
+            dry_run(&herdr(), &ledger, &paths, &request_for("g"), Some("w1")).unwrap_err();
+
+        for err in [started, previewed] {
+            assert!(
+                format!("{err:#}").contains("is a member's clone, not a main checkout"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(testing::git_processes(), before);
     }
 
     #[test]
