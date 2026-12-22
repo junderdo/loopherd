@@ -45,6 +45,16 @@ such as `192.168.1.20:7443`, to listen on that interface only. Any free
 port works; this page uses `7443`. To listen on more than one address, list
 each.
 
+Anyone who can reach that address and port, such as anyone on the same
+Wi-Fi, can try to pair, and a valid
+[pairing code](#4-pair-pair-on-the-host) is all `serve` asks of them. So
+prefer the host's one LAN address over `0.0.0.0` where that fits: the host
+keeps the same address, and every machine you pair reaches it there. That
+keeps `serve` off the host's other networks, though anyone on that LAN can
+still try. `serve` can't start on an address the host no longer has, so if
+your router hands out a new one now and then, reserve it there or keep
+`0.0.0.0`.
+
 Or pass the addresses on the command line instead, repeating `--listen` for
 each: `loopherd authority serve --listen 0.0.0.0:7443`. Flags win over
 `config.toml`.
@@ -91,6 +101,16 @@ on setting one.
 The code is a one-time password for one machine. It is good for one
 pairing and for 10 minutes, and a new `pair` replaces it. A running
 `serve` picks it up without a restart.
+
+**Keep the code private.** Until it is used or expires, anyone who has it
+and can reach `serve` can pair a machine of their own as the person it was
+made for. Type it on the joining machine, and don't share it, paste it or
+send it anywhere else, such as a team chat to copy it from on the laptop.
+The phone link and its QR code contain the code, so scan the QR straight
+from the host's screen and keep both as private. If a code gets out, run
+`pair` again: the new code replaces it. If someone may have used it already,
+check `loopherd authority devices` and
+[revoke](#6-list-and-revoke-devices) any machine you don't know.
 
 Every paired machine belongs to a **person** ([D278](decisions/D278.md)).
 Without a flag, the machine is yours: it goes to the host's owner person,
