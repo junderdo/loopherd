@@ -1118,20 +1118,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_removes_a_clone_whose_tag_only_origins_other_branch_holds() {
-        let mut s = Setup::new();
-        let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit_file(&wt, "g", "another branch's work");
-        push_head(&wt, "feat/other");
-        git_in(&wt, &["tag", "v1"]);
-        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
-
-        s.release("zpr-1", Fate::Clear).unwrap();
-
-        assert!(!wt.exists());
-    }
-
-    #[test]
     fn drop_branch_removes_a_clone_detached_at_its_branchs_unpushed_tip() {
         let mut s = Setup::new();
         let wt = s.retired_on("zpr-1", "feat/zpr-1");

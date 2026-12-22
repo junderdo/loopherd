@@ -1050,15 +1050,17 @@ pub fn plan_clear(
         }
         InBase::Not | InBase::Unknown(_) => count(&heads, &[&base])?,
     };
-    if ahead > 0 && fate == Fate::Clear && !on_no_commit {
-        return Ok(Plan::Ahead { count: ahead, base });
-    }
-    if ahead > 0 || on_no_commit {
+    let mut lost = None;
+    if on_no_commit || (ahead > 0 && fate != Fate::Clear) {
         for clone in &clones {
-            if let Some(lost) = clone.lost_refs(repo, branch, &base)?.refusal() {
-                return Ok(Plan::Taken(format!("{} {lost}", clone.clone.display())));
+            if let Some(refs) = clone.lost_refs(repo, branch, &base)?.refusal() {
+                lost = Some(format!("{} {refs}", clone.clone.display()));
+                break;
             }
         }
+    }
+    if let Some(refusal) = refuse_loss(fate, lost, ahead, &base) {
+        return Ok(refusal);
     }
     // Past the refusal above, every other ref a clone holds is safe elsewhere or on the member's own branch.
     let mut own_heads: Vec<String> = worktrees
@@ -1459,6 +1461,19 @@ fn packed_heads(packed: &Path, names: &[String]) -> Vec<Option<String>> {
         if let Some(i) = names.iter().position(|n| n == name) {
             heads[i].get_or_insert_with(|| head.to_string());
         }
+    }
+}
+
+/// The refusal over the refs a clone would lose, if any, else [`Fate::Clear`]'s
+/// over commits not on `base`, which it never deletes.
+fn refuse_loss(fate: Fate, lost: Option<String>, ahead: usize, base: &str) -> Option<Plan> {
+    match lost {
+        Some(why) => Some(Plan::Taken(why)),
+        None if ahead > 0 && fate == Fate::Clear => Some(Plan::Ahead {
+            count: ahead,
+            base: base.into(),
+        }),
+        None => None,
     }
 }
 
@@ -5402,6 +5417,37 @@ mod tests {
             clearing.delete_remote().unwrap();
         }
         plan
+    }
+
+    #[test]
+    fn clear_refuses_commits_not_on_the_base_even_when_no_ref_would_be_lost() {
+        assert_eq!(
+            refuse_loss(Fate::Clear, None, 2, "origin/main"),
+            Some(Plan::Ahead {
+                count: 2,
+                base: "origin/main".into()
+            })
+        );
+        assert_eq!(refuse_loss(Fate::Drop, None, 2, "origin/main"), None);
+        assert_eq!(refuse_loss(Fate::Clear, None, 0, "origin/main"), None);
+    }
+
+    #[test]
+    fn clear_removes_a_clone_whose_tag_only_origins_other_branch_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = single_branch_repo(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "another branch's work\n");
+        push_head(&wt, "feat/y");
+        git_in(&wt, &["tag", "v1"]);
+        let tagged = head(&wt);
+        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
+
+        let plan = clear(&repo, Some(&wt), Fate::Clear);
+
+        assert!(matches!(plan, Plan::Clear(_)), "{plan:?}");
+        assert!(!wt.exists());
+        assert!(!has_commit(&repo, &tagged));
     }
 
     #[test]
