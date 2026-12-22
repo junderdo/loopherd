@@ -141,14 +141,19 @@ pub fn read(config: &Path) -> Result<ConfigFile> {
 }
 
 /// Whether `config_dir`'s `config.toml` joins an authority or hosts its
-/// herds on a remote one, so this machine reaches it through a pairing.
+/// herds on a remote one, so this machine reaches it through a pairing. One
+/// that can't be read leaves a machine holding a pairing paired, unless
+/// `serve` has run there.
 pub fn paired(config_dir: &Path) -> bool {
-    matches!(
-        read(&config_dir.join("config.toml")).map(|f| f.authority),
-        Ok(Some(
-            AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_)
-        ))
-    )
+    match read(&config_dir.join("config.toml")) {
+        Ok(file) => matches!(
+            file.authority,
+            Some(AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_))
+        ),
+        Err(_) => {
+            crate::serve::paired_url(config_dir).is_some() && !crate::serve::has_served(config_dir)
+        }
+    }
 }
 
 /// The addresses `[authority] listen` names, none when `config` has no such table.

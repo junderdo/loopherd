@@ -34,8 +34,8 @@ use deadline::DeadlineStream;
 use identity::Identity;
 pub use identity::hex;
 pub use join::{
-    Join, Joined, default_device_name, host_label, join, joined, local, paired_device, paired_url,
-    pairing_key,
+    Join, Joined, default_device_name, has_served, host_label, join, joined, local, paired_device,
+    paired_url, pairing_key,
 };
 pub use journal::{JournaledLog, is_served};
 pub use phone::{lan_ip, phone_url, qr};

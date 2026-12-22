@@ -101,6 +101,8 @@ pub enum Reserved {
 pub struct ForLead {
     pub name: String,
     pub herd: String,
+    /// It runs on another machine, which keeps its launch record and sent its request here.
+    pub elsewhere: bool,
 }
 
 /// One line per task, then a summary, and the exit code.
@@ -6625,6 +6627,7 @@ mod tests {
             lead: Some(ForLead {
                 name: "lead-prs".into(),
                 herd: "prs".into(),
+                elsewhere: false,
             }),
             ..setup.request(false, None)
         };
@@ -6735,6 +6738,7 @@ mod tests {
             lead: Some(ForLead {
                 name: "lead-prs".into(),
                 herd: "prs".into(),
+                elsewhere: false,
             }),
             ..setup.request(false, None)
         };

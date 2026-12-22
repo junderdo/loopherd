@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::broker::{self, LiveSession, SpawnWaiter};
-use crate::feed::{CheckedBy, Reserved};
+use crate::feed::{CheckedBy, ForLead, Reserved};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
@@ -119,16 +119,20 @@ pub enum Request {
         member: String,
         close: bool,
         force: bool,
+        /// The lead whose broker sent it, held here to the checks its own broker makes.
+        lead: Option<String>,
     },
     Release {
         member: String,
         keep_branch: bool,
         drop_branch: bool,
+        lead: Option<String>,
     },
     Restart {
         member: String,
         force: bool,
         resume_only: bool,
+        lead: Option<String>,
     },
     Note {
         member: String,
@@ -263,6 +267,11 @@ impl Request {
     }
 
     pub fn body(&self) -> Value {
+        fn set_lead(body: &mut Value, lead: &Option<String>) {
+            if let Some(lead) = lead {
+                body["lead"] = json!(lead);
+            }
+        }
         let mut body = json!({"kind": "request", "verb": self.verb()});
         match self {
             Request::Tell { member, text } => {
@@ -307,30 +316,36 @@ impl Request {
                 member,
                 close,
                 force,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["close"] = json!(close);
                 body["force"] = json!(force);
+                set_lead(&mut body, lead);
             }
             Request::Release {
                 member,
                 keep_branch,
                 drop_branch,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["keep_branch"] = json!(keep_branch);
                 body["drop_branch"] = json!(drop_branch);
+                set_lead(&mut body, lead);
             }
             Request::Restart {
                 member,
                 force,
                 resume_only,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["force"] = json!(force);
                 if *resume_only {
                     body["resume_only"] = json!(true);
                 }
+                set_lead(&mut body, lead);
             }
             Request::Note { member, text } => {
                 body["member"] = json!(member);
@@ -388,6 +403,7 @@ impl Request {
         let text = |key: &str| needed::<String>(body, key, "a string");
         let flag = |key: &str| needed::<bool>(body, key, "true or false");
         let number = |key: &str| needed::<u64>(body, key, "a whole number");
+        let lead = || needed::<Option<String>>(body, "lead", "a lead's name, when one sent it");
         let ready_timeout = || match number("ready_timeout")? {
             secs if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
             secs => Err(format!(
@@ -454,17 +470,20 @@ impl Request {
                 member: text("member")?,
                 close: flag("close")?,
                 force: flag("force")?,
+                lead: lead()?,
             }),
             Some("release") => Ok(Request::Release {
                 member: text("member")?,
                 keep_branch: flag("keep_branch")?,
                 drop_branch: flag("drop_branch")?,
+                lead: lead()?,
             }),
             Some("restart") => Ok(Request::Restart {
                 member: text("member")?,
                 force: flag("force")?,
                 resume_only: needed::<Option<bool>>(body, "resume_only", "true or false")?
                     .unwrap_or(false),
+                lead: lead()?,
             }),
             Some("note") => Ok(Request::Note {
                 member: text("member")?,
@@ -1476,6 +1495,17 @@ impl Desk<'_> {
                 .push(format!("refused: only an owner may {}", request.verb()));
             return Ok(REFUSED);
         }
+        let lead = match &request {
+            Request::Retire { lead, .. }
+            | Request::Release { lead, .. }
+            | Request::Restart { lead, .. } => lead.clone(),
+            _ => None,
+        };
+        let lead = lead.map(|name| ForLead {
+            name,
+            herd: herd.into(),
+            elsewhere: true,
+        });
         let member = match &request {
             Request::Retire { member, .. }
             | Request::Release { member, .. }
@@ -1523,6 +1553,7 @@ impl Desk<'_> {
                 member,
                 close,
                 force,
+                ..
             } => broker::Op::Retire {
                 name: member,
                 close,
@@ -1533,6 +1564,7 @@ impl Desk<'_> {
                 member,
                 keep_branch,
                 drop_branch,
+                ..
             } => broker::Op::Release {
                 name: member,
                 keep_branch,
@@ -1542,6 +1574,7 @@ impl Desk<'_> {
                 member,
                 force,
                 resume_only,
+                ..
             } => broker::Op::Restart {
                 name: member,
                 force,
@@ -1549,7 +1582,7 @@ impl Desk<'_> {
             },
             other => bail!("{} isn't a member verb", other.verb()),
         };
-        self.op(&op, Some(actor.requester.clone()), None, kept)
+        self.op_for(lead, &op, Some(actor.requester.clone()), None, kept)
     }
 
     /// Retires `record`, which feed on the herd's host found finished as
@@ -1946,6 +1979,18 @@ impl Desk<'_> {
         reserve: Option<&dyn crate::feed::Reserve>,
         kept: &mut Kept,
     ) -> Result<i32> {
+        self.op_for(None, op, requester, reserve, kept)
+    }
+
+    /// Runs `op` with the reach of `lead`, whose broker asked for it, or with an owner's.
+    fn op_for(
+        &self,
+        lead: Option<ForLead>,
+        op: &broker::Op,
+        requester: Option<Requester>,
+        reserve: Option<&dyn crate::feed::Reserve>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
         let mut authority = self.authority.clone();
         let a = self.authority.clone();
         let mut ctx = broker::Ctx {
@@ -1966,7 +2011,7 @@ impl Desk<'_> {
                 lineage: vec![],
                 workspace: None,
                 process: self.process,
-                lead: None,
+                lead,
                 requested: None,
                 requester,
             },
@@ -3159,6 +3204,42 @@ mod tests {
             answers[1].1.starts_with("pr-7 has no handoff"),
             "{answers:?}"
         );
+    }
+
+    #[test]
+    fn a_leads_release_sent_here_is_held_to_its_herds_worktrees_as_on_its_own_machine() {
+        let host = Host::new();
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        host.desk()
+            .authority
+            .herds()
+            .create(
+                "gamma",
+                &format!("repo = {:?}\n", repo.to_str().unwrap()),
+                &[],
+            )
+            .unwrap();
+        let mut away = member("pr-7", "gamma");
+        away.repo = repo;
+        away.worktree = Some(root.path().join("mine/feat-x"));
+        away.host = Some("laptop".into());
+        away.retired = true;
+        host.desk().authority.ledger_mut().record(away).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let release = json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": false});
+        let mut by_lead = release.clone();
+        by_lead["lead"] = json!("lead-gamma");
+
+        host.send("gamma", "desk-1", to_laptop_as("owner", by_lead));
+        host.send("gamma", "desk-2", to_laptop_as("owner", release));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answers = codes(&host, "gamma");
+        let refusal = "which isn't beside herd gamma's worktrees";
+        assert!(answers[0].1.contains(refusal), "{answers:?}");
+        assert!(!answers[1].1.contains(refusal), "{answers:?}");
     }
 
     #[test]
@@ -4389,21 +4470,25 @@ mod tests {
                 member: "pr-7".into(),
                 close: true,
                 force: false,
+                lead: None,
             },
             Request::Release {
                 member: "pr-7".into(),
                 keep_branch: false,
                 drop_branch: true,
+                lead: Some("lead-h".into()),
             },
             Request::Restart {
                 member: "pr-7".into(),
                 force: false,
                 resume_only: false,
+                lead: None,
             },
             Request::Restart {
                 member: "pr-7".into(),
                 force: false,
                 resume_only: true,
+                lead: Some("lead-h".into()),
             },
             Request::Note {
                 member: "pr-7".into(),
@@ -4437,9 +4522,9 @@ mod tests {
                 json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
                 json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 60}),
                 json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
-                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
+                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true, "lead": "lead-h"}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
-                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true, "lead": "lead-h"}),
                 json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
                 json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
                 json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),

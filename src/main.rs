@@ -3429,7 +3429,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         handoffs: handoffs.handoffs(),
         paths: &paths,
         procs: &process::ProcFs,
-        caller: None,
+        guard: &sandbox::Guard::new(paths.clone(), None),
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
         live: &live_session,
@@ -4947,6 +4947,15 @@ const SERVE_WAIT: Duration = Duration::from_secs(5);
 fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     let paths = Paths::from_env()?;
     let config = paths.config_dir().join("config.toml");
+    if config::paired(paths.config_dir()) {
+        bail!(
+            "refused: this machine is paired with another authority, so its members can read \
+             {}, where serve would keep an owner's token; to serve here, remove `authority` \
+             from {} and delete client.json there first",
+            paths.config_dir().join("authority").display(),
+            config.display()
+        );
+    }
     let listen = match listen.is_empty() {
         true => config::authority_listen(&config)?,
         false => listen,

@@ -4460,6 +4460,7 @@ fn feed_on(
             lead: lead.map(|name| crate::feed::ForLead {
                 name: name.into(),
                 herd: "alpha".into(),
+                elsewhere: false,
             }),
             requested: None,
             requester: None,

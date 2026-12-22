@@ -389,9 +389,9 @@ stores and credentials, and appends a `request.done` answering it.
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
 | `herd_get` | `key`, a dotted key of the herd file | `loopherd herd get <herd> <key>`: `message` is the value as TOML; an unset key answers `code` 1 |
 | `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
-| `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
-| `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
-| `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
+| `retire` | `member`; `close`, `force`, booleans; `lead`, optional | `loopherd retire <member>`, with `--close` and `--force` as given |
+| `release` | `member`; `keep_branch`, `drop_branch`, booleans; `lead`, optional | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
+| `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional; `lead`, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
 | `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
 | `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
@@ -414,6 +414,8 @@ would. Feed on the herd's host sends `note` and `reap` for a member on
 another host: the note feed would append to its mailbox, and its retire
 once its `done` check passes. A `reap` answers its retire's lines, joined
 by `; `, and again for a member already retired answers `code` 0.
+`lead` on a `retire`, `release` or `restart` names the lead whose broker
+sent it, and the host then makes the checks it makes for its own lead.
 
 `reserve` (D369 item 1, D379) is how a feed claims a name before it
 spawns, so two machines' feeds never start the same task. It is sent

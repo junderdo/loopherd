@@ -3667,7 +3667,7 @@ mod tests {
             handoffs: &*req.handoffs,
             paths: &req.paths,
             procs: &FakeProcs::pane(),
-            caller: None,
+            guard: &sandbox::Guard::new(req.paths.clone(), None),
             settle_timeout: Duration::from_millis(20),
             poll: Duration::from_millis(1),
         };

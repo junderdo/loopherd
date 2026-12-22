@@ -207,6 +207,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   such table isn't caught, so don't run `join` there. Joining another URL
   replaces the earlier join and says so. `join --host` refuses on a joined
   machine with unretired members, whichever authority it names.
+- **`serve` refuses on a paired machine**, joined or with `[authority] url`,
+  even with `--listen`: a machine reaches one authority or serves its own.
 
 ## 6. List and revoke devices
 

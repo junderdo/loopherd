@@ -605,11 +605,26 @@ pub struct Guard {
     paths: Paths,
     /// The lead whose sandboxed Claude runs this loopherd, if one does.
     caller: Option<String>,
+    /// The caller's herd, when it runs on another machine, which keeps its launch record.
+    elsewhere_in: Option<String>,
 }
 
 impl Guard {
     pub fn new(paths: Paths, caller: Option<String>) -> Guard {
-        Guard { paths, caller }
+        Guard {
+            paths,
+            caller,
+            elsewhere_in: None,
+        }
+    }
+
+    /// The guard on what `lead`, running on another machine, asked this one to do in `herd`.
+    pub fn for_lead_elsewhere(paths: Paths, lead: String, herd: String) -> Guard {
+        Guard {
+            paths,
+            caller: Some(lead),
+            elsewhere_in: Some(herd),
+        }
     }
 
     /// Removes a retired lead's MCP config, and its settings once `ended`
@@ -654,7 +669,10 @@ impl Guard {
         let Some(caller) = &self.caller else {
             return Ok(None);
         };
-        let own = Lead::kept(&self.paths, caller)?.map(|lead| lead.herd);
+        let own = match &self.elsewhere_in {
+            Some(herd) => Some(herd.clone()),
+            None => Lead::kept(&self.paths, caller)?.map(|lead| lead.herd),
+        };
         Ok((own.is_none() || herd != own.as_deref()).then(|| {
             format!("{name} isn't a member of {caller}'s herd, and {caller} runs this loopherd")
         }))
@@ -3878,6 +3896,27 @@ mod tests {
         .unwrap();
         let joined = settings(&paths, "lead-h", "h").unwrap();
         assert_eq!(hidden(&joined), (false, false));
+    }
+
+    #[test]
+    fn an_unreadable_config_toml_leaves_a_pairing_readable_but_not_a_serving_machines_token() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let authority = paths.config_dir().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(paths.config_dir().join("config.toml"), "authority = \n").unwrap();
+        let denied = || serving_authority(paths.config_dir());
+
+        let unpaired = denied();
+        let client = r#"{"url": "https://desk:7443", "device": "laptop", "token": "t"}"#;
+        std::fs::write(authority.join("client.json"), client).unwrap();
+        let joined = denied();
+        std::fs::write(authority.join("local.json"), "{}").unwrap();
+        let served_here = denied();
+
+        assert_eq!(unpaired, Some(authority.clone()));
+        assert_eq!(joined, None);
+        assert_eq!(served_here, Some(authority));
     }
 
     #[test]
