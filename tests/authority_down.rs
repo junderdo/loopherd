@@ -214,6 +214,21 @@ fn a_name_a_laptop_reserved_and_never_started_waits_for_release_while_serve_is_d
 }
 
 #[test]
+fn a_feed_on_the_host_whose_config_toml_cant_be_read_starts_nobody() {
+    let desk = Machine::new(&format!("{LISTENS}[max]\nalpha = 0\n"));
+
+    let out = desk.feed();
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
+    assert!(desk.members().is_empty());
+}
+
+#[test]
 fn a_leads_broker_on_the_host_feeds_while_serve_is_down() {
     let desk = Machine::new(LISTENS);
     desk.pair("local.json", DROPS);
