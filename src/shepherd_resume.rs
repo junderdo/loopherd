@@ -75,6 +75,9 @@ pub struct Attempt {
     pub state: AttemptState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Its waiter was started, so a pending attempt really is waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiter_started: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
