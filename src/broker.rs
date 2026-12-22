@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{Authority, Gates, Handoffs, Locks, Paused, ShepherdRecord};
-use crate::away::{Away, Wait};
+use crate::away::{Away, HostedHerd, Wait};
 use crate::context::SHEPHERD;
 use crate::feed::{FeedRequest, ForLead, run_after_merge};
 use crate::github::PullRequests;
@@ -232,6 +232,10 @@ pub trait Elsewhere {
     /// What `herd`'s log holds of its members' hosts and the steps waiting for them.
     fn away(&self, _herd: &str) -> Result<Away> {
         Ok(Away::default())
+    }
+    /// The herds other devices publish to the authority this machine serves.
+    fn hosted_elsewhere(&self) -> Result<Vec<HostedHerd>> {
+        Ok(vec![])
     }
     /// Records in `herd`'s log that `wait` holds a step for `member`; `None` clears it.
     fn set_waiting(&self, _herd: &str, _member: &str, _wait: Option<&Wait>) -> Result<()> {

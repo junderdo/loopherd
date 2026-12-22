@@ -52,7 +52,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413) |
+| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
 | `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
@@ -343,7 +343,8 @@ socket write of one is `forbidden`, so no paired device can forge one.
   host ([The log socket](#the-log-socket)); the label is the one requests
   are addressed to. The serving machine's own label is never published.
 - **When.** A herd gets a `host.state` for each host its unretired members'
-  records name, once when `serve` first sees the herd and again each time
+  records name, and for the device that publishes the herd when that isn't
+  `serve` ([D399](decisions/D399.md) item 6), once when `serve` first sees the herd and again each time
   the connection changes, and only when its fold's `hosts` entry differs.
   `since` is when the connection last changed; a host not seen since
   `serve` started is disconnected since then, unless the fold already says
@@ -469,7 +470,7 @@ wakes a `watch`.
   only the machine that claimed it. It is refused for a message the herd
   doesn't hold, one still waiting and one withdrawn. Once it is logged, the
   runner sends the `shepherd_reply` notification its host's `[notify]` asks
-  for, without the text (D420).
+  for, without the text (D421).
 
 ### Host verbs
 
@@ -558,6 +559,12 @@ line per line. Its write ID is `authority:done-<seq>`, or
   duplicate instead. A client exits with code 2, printing `refused: host
   <label> is not connected`. The phone page addresses no host: a phone
   request with `host` is refused with `bad_message`.
+- **Unaddressed, to an away publisher.** In a herd another device publishes
+  to `serve`, a `request` with no `host` is that device's to run, so while
+  it isn't connected `serve` refuses it the same way, naming the device
+  ([D399](decisions/D399.md) item 7). The phone page's requests get the
+  refusal as HTTP 409. Nothing was written, so the same request under the
+  same write ID is taken once the device is back.
 - **Counted answers.** A reader, the client waiting on its request or a
   `watch`, counts a `request.done` for an addressed request only when its
   `actor.device` is the request's `host`, and for any other only from the
@@ -695,7 +702,8 @@ A client that reads sends one of these, once per socket:
   cursor.
 - A `follow` may add `"host": true`: the device follows the herd as a
   host of its members, and while the socket stays open, requests addressed
-  to the device's name are taken ([Requests](#requests)). An operator's
+  to the device's name are taken, as are those addressed to no host in a
+  herd the device publishes ([Requests](#requests)). An operator's
   device can't answer a request, so its hosting follow counts for nothing.
 - To `follow`, the server sends every event after `cursor`, then
   `{"type": "caught_up", "cursor": <last seq sent>}`, then keeps following.
@@ -843,7 +851,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, or a socket write of a `shepherd.` event |
-| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
+| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |

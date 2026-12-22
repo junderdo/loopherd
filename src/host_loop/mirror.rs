@@ -18,7 +18,15 @@ use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
 /// shows a change, which is the only time herdr is asked for pane states.
-pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, stop: &AtomicBool) {
+/// Each pass's herds go to `published`.
+pub fn run(
+    mirror: &Mirror,
+    herdr: &dyn Herdr,
+    watch: &Watch,
+    poll: Duration,
+    stop: &AtomicBool,
+    published: &dyn Fn(Vec<Published>),
+) {
     let mut herdr_changed = true;
     let mut herdrs_panes: Vec<String> = vec![];
     while !stop.load(Ordering::SeqCst) {
@@ -33,6 +41,7 @@ pub fn run(mirror: &Mirror, herdr: &dyn Herdr, watch: &Watch, poll: Duration, st
         for failure in &pass.failed {
             eprintln!("loopherd: {failure}");
         }
+        published(pass.published);
         // herdr refuses a whole subscribe that names one pane it no longer has.
         let mut panes = pass.panes;
         panes.retain(|pane| herdrs_panes.contains(pane));
@@ -53,11 +62,20 @@ pub struct Mirror<'a> {
     publishers: Publishers,
 }
 
+/// A herd this host publishes, and its log's cursor when last read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Published {
+    pub herd: String,
+    pub cursor: u64,
+}
+
 /// What one [`Mirror::pass`] did.
 #[derive(Debug, Default)]
 pub struct Pass {
     /// The panes of the served herds' unretired members.
     pub panes: Vec<String>,
+    /// The herds brought in step that are this host's.
+    pub published: Vec<Published>,
     /// Each herd that couldn't be brought in step, and why.
     pub failed: Vec<String>,
 }
@@ -90,6 +108,7 @@ impl<'a> Mirror<'a> {
             Ok(names) => herds.extend(names),
             Err(e) => pass.failed.push(format!("the herd definitions: {e:#}")),
         }
+        let defined = herds.clone();
         match self.log.herds() {
             Ok(names) => {
                 let logged: Vec<String> = names
@@ -108,7 +127,12 @@ impl<'a> Mirror<'a> {
         }
         for herd in herds {
             match self.sync(&herd, agents) {
-                Ok(panes) => pass.panes.extend(panes),
+                Ok((panes, cursor)) => {
+                    pass.panes.extend(panes);
+                    if defined.contains(&herd) || self.publishers.known_own(&herd) {
+                        pass.published.push(Published { herd, cursor });
+                    }
+                }
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
             }
         }
@@ -117,8 +141,9 @@ impl<'a> Mirror<'a> {
         pass
     }
 
-    /// Brings `herd`'s log in step; returns its unretired members' panes.
-    fn sync(&self, herd: &str, agents: Option<&[Agent]>) -> Result<Vec<String>> {
+    /// Brings `herd`'s log in step; returns its unretired members' panes and
+    /// the cursor it was read at.
+    fn sync(&self, herd: &str, agents: Option<&[Agent]>) -> Result<(Vec<String>, u64)> {
         let (folded, head, prefix) = match self.log.snapshot(herd) {
             Ok(snapshot) => (snapshot.state, snapshot.cursor, "sync"),
             Err(LogError::UnknownHerd(_)) => (Value::Null, 0, "adopt"),
@@ -133,7 +158,7 @@ impl<'a> Mirror<'a> {
                 .append(herd, &self.writer.id(&format!("{prefix}-{n}")), body)
                 .map_err(|e| anyhow!(e))?;
         }
-        Ok(panes)
+        Ok((panes, head))
     }
 }
 
@@ -753,6 +778,7 @@ mod tests {
                 &watch,
                 Duration::from_millis(10),
                 &stop,
+                &|_| {},
             );
             watcher.join().unwrap();
             panes(&desk.log)

@@ -588,6 +588,11 @@ impl Publishers {
         }
         Ok(others == Some(true))
     }
+
+    /// Whether `herd` was found to be the writer's own when last asked.
+    pub fn known_own(&self, herd: &str) -> bool {
+        self.0.lock().unwrap().get(herd) == Some(&false)
+    }
 }
 
 /// The writer's prefix of `write_id` when it names a published event, `<prefix>adopt-<n>` or `<prefix>sync-<n>`.
@@ -1013,6 +1018,37 @@ pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, L
     }?;
     let mut newest_first = events.iter().rev();
     Ok(newest_first.find_map(|e| Writer::publishing(&e.write_id)))
+}
+
+/// Each herd's last publisher, kept with how far its log was read for it, so
+/// asking again reads only what came since. A compaction that dropped the
+/// events naming it keeps the one last known.
+#[derive(Default)]
+pub struct LastPublishers(Mutex<BTreeMap<String, (u64, Option<String>)>>);
+
+impl LastPublishers {
+    /// The device that publishes `herd` to `log`, `None` when the authority
+    /// itself does or nobody has yet.
+    pub fn device(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<String>, LogError> {
+        let mut known = self.0.lock().unwrap();
+        let (cursor, device) = known.get(herd).cloned().unwrap_or_default();
+        let events = match log.read_after(herd, cursor) {
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            Err(LogError::UnknownHerd(_)) => return Ok(None),
+            read => read,
+        }?;
+        let Some(last) = events.last() else {
+            return Ok(device);
+        };
+        let mut newest_first = events.iter().rev();
+        let device = match newest_first.find_map(|e| Writer::publishing(&e.write_id)) {
+            Some(Writer::Device(device)) => Some(device),
+            Some(Writer::Authority) => None,
+            None => device,
+        };
+        known.insert(herd.into(), (last.seq, device.clone()));
+        Ok(device)
+    }
 }
 
 /// Retries of a write that may not have landed, and of one refused as `rate_limited`.
@@ -3343,6 +3379,8 @@ mod tests {
             &[7; 32],
         );
         joined.sync().unwrap();
+        let mut following = desktop.follow_as_host("alpha", 0);
+        while !matches!(following.next(), Ok(Followed::CaughtUp(_))) {}
         assert_eq!(joined.herds().names().unwrap(), ["alpha", "beta"]);
         assert!(joined.ledger().entries().unwrap().contains_key("lh-1"));
 

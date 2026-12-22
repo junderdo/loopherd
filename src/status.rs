@@ -487,8 +487,10 @@ pub fn mark_reviews_in(
 }
 
 /// Marks each herd stale when `away` was read offline, each member whose
-/// host it holds disconnected, and lists under its herd each step waiting for one.
+/// host it holds disconnected, and lists under its herd each step waiting
+/// for one, and the herds other devices host.
 fn mark_away(view: &mut View, away: &HerdsAway) {
+    view.hosted_elsewhere = away.hosted_elsewhere().to_vec();
     for herd in &mut view.herds {
         herd.stale_since = away.stale_since().map(str::to_string);
         let Some(away) = away.herd(&herd.name) else {
@@ -676,6 +678,9 @@ fn text(view: &View, color: bool, strays: bool) -> String {
         for wait in waits.next().unwrap_or_default() {
             out += &format!("  {}\n", wait.text());
         }
+    }
+    for hosted in &view.hosted_elsewhere {
+        out += &format!("{}\n", hosted.text());
     }
     if strays {
         out += &stray_lines(view);
@@ -1653,6 +1658,74 @@ prs
                 "since": "2026-12-19T10:00:00Z",
             }])
         );
+    }
+
+    #[test]
+    fn a_herd_another_device_hosts_here_gets_one_line_saying_so_and_since_when_it_is_away() {
+        struct Desk;
+        impl crate::broker::Elsewhere for Desk {
+            fn label(&self) -> &str {
+                "desk"
+            }
+            fn serves(&self) -> bool {
+                true
+            }
+            fn send(
+                &self,
+                _: &str,
+                _: &str,
+                _: &crate::host_loop::requests::Request,
+                _: Duration,
+            ) -> Result<crate::host_loop::requests::Done> {
+                bail!("status sends nothing")
+            }
+            fn hosted_elsewhere(&self) -> Result<Vec<crate::away::HostedHerd>> {
+                let hosted = |herd: &str, since: Option<&str>| crate::away::HostedHerd {
+                    herd: herd.into(),
+                    host: "laptop".into(),
+                    unreachable_since: since.map(str::to_string),
+                };
+                let since = Some("2026-12-20T10:00:00Z");
+                Ok(vec![hosted("alpha", since), hosted("beta", None)])
+            }
+        }
+        let ledger = ledger();
+        let run = |format, only| {
+            let away = crate::away::read(Some(&Desk), &ledger, only);
+            let out = status(
+                &herdr(),
+                &ledger,
+                &not_paused(),
+                None,
+                Options::default(),
+                format,
+                None,
+                &no_watches(),
+                &away,
+            );
+            out.unwrap().stdout
+        };
+
+        let text = run(PLAIN, None);
+        let json: serde_json::Value = serde_json::from_str(&run(Format::Json, None)).unwrap();
+        let one_herd = run(PLAIN, Some("prs"));
+
+        let hosted: Vec<&str> = text.lines().filter(|l| l.contains("hosted")).collect();
+        assert_eq!(
+            hosted,
+            [
+                "alpha: hosted on laptop, unreachable since 2026-12-20T10:00:00Z",
+                "beta: hosted on laptop",
+            ]
+        );
+        assert_eq!(
+            json["hosted_elsewhere"],
+            serde_json::json!([
+                {"herd": "alpha", "host": "laptop", "unreachable_since": "2026-12-20T10:00:00Z"},
+                {"herd": "beta", "host": "laptop"},
+            ])
+        );
+        assert!(!one_herd.contains("hosted"), "{one_herd}");
     }
 
     #[test]
