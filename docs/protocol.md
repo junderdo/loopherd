@@ -775,10 +775,22 @@ The server answers each write with
 error naming the `write_id`. The writer also receives its own event on the
 stream like everyone else; acks and events may interleave in either order.
 
-The cloud authority answers the exact text `{"type":"ping"}` with
-`{"type":"pong"}`, a keepalive that doesn't wake its herd object (D341).
-Any other spelling of a ping, spaces included, is `bad_message`. `serve`
-has no such message; it sends WebSocket pings itself.
+Keepalive is the client's job (D450). A client sends the exact text
+`{"type":"ping"}` at any time, and every authority answers
+`{"type":"pong"}`; any other spelling of a ping, spaces included, is
+`bad_message`.
+
+- **A following client** pings a socket it has heard nothing on for 15 s,
+  and reconnects when another 15 s bring nothing. Anything the authority
+  sends counts as hearing from it.
+- **The cloud authority** sends no pings of its own, and answers the text
+  ping without waking its herd object (D341).
+- **`serve`** also sends a WebSocket ping every 30 s, which keeps v0.3.0
+  clients, which send no text ping, connected. It drops a socket it has
+  heard nothing on for 90 s.
+- **A `serve` from v0.3.0 or before** answers the text ping with
+  `bad_message` and keeps the socket open. A client that has pinged takes
+  that as the answer.
 
 Opening a socket to a herd with no log succeeds; its first write creates
 the herd's log. A `snapshot` or `follow` of a herd with no log is refused

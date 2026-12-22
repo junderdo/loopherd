@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2320,6 +2321,145 @@ fn a_follower_from_below_the_compaction_restarts_from_a_snapshot_and_follows_on(
     };
     assert_eq!(restarted, Followed::Restarted(snapshot));
     assert_eq!(followed_through(&mut follower, 5), [5]);
+}
+
+/// A fake authority that sends no WebSocket pings. Each connection's follow is
+/// caught up at 0, then its `n`th text ping, on the `c`th connection, both
+/// counted from 1, is answered with `on_ping(c, n)`. Returns the count of
+/// connections too.
+fn unpinging_authority(
+    dir: &Path,
+    on_ping: impl Fn(usize, usize) -> Option<Value> + Send + 'static,
+) -> (RemoteLog, Arc<AtomicUsize>) {
+    let identity = super::Identity::load_or_create(dir).unwrap();
+    let config = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let connection = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            let tls = rustls::StreamOwned::new(conn, tcp.unwrap());
+            let mut socket = tungstenite::accept(tls).unwrap();
+            let mut pings = 0;
+            while let Ok(message) = socket.read() {
+                let answer = match message.to_text() {
+                    Ok(r#"{"type":"ping"}"#) => {
+                        pings += 1;
+                        on_ping(connection, pings)
+                    }
+                    Ok(text) if text.contains("follow") => {
+                        Some(json!({"type": "caught_up", "cursor": 0}))
+                    }
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    let answer = tungstenite::Message::text(answer.to_string());
+                    socket.send(answer).unwrap();
+                }
+            }
+        }
+    });
+    let pin = Certificate::Pinned(identity.fingerprint);
+    let remote = RemoteLog::new(addr.into(), pin, TOKEN).unwrap();
+    (remote, connections)
+}
+
+fn first_event() -> Value {
+    json!({"type": "event", "seq": 1, "write_id": "w-1", "body": 1})
+}
+
+const SHORT_PING_AFTER: Duration = Duration::from_millis(300);
+
+/// Follows an authority that answers three pings with `answer` and the fourth
+/// with an event, and asserts the event came on the first connection.
+fn assert_idle_follow_keeps_its_connection(answer: Value) {
+    let dir = TempDir::new().unwrap();
+    let (remote, connections) = unpinging_authority(dir.path(), move |_, ping| match ping {
+        1..=3 => Some(answer.clone()),
+        _ => Some(first_event()),
+    });
+    let mut follower = remote.follow("alpha", 0).pinging_after(SHORT_PING_AFTER);
+    assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
+
+    let heard = follower.next().unwrap();
+
+    assert!(
+        matches!(&heard, Followed::Event(event) if event.seq == 1),
+        "{heard:?}"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_idle_follow_of_an_authority_that_answers_only_text_pings_keeps_its_connection() {
+    assert_idle_follow_keeps_its_connection(json!({"type": "pong"}));
+}
+
+#[test]
+fn an_idle_follow_of_a_serve_from_before_text_pings_keeps_its_connection() {
+    assert_idle_follow_keeps_its_connection(
+        json!({"type": "error", "code": "bad_message", "message": "unknown message type"}),
+    );
+}
+
+#[test]
+fn a_follow_whose_ping_goes_unanswered_reconnects_after_two_silences() {
+    let dir = TempDir::new().unwrap();
+    let (remote, connections) = unpinging_authority(dir.path(), |connection, _| {
+        (connection > 1).then(first_event)
+    });
+    let mut follower = remote.follow("alpha", 0).pinging_after(SHORT_PING_AFTER);
+    assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
+    let silent_from = Instant::now();
+
+    let reconnected = follower.next().unwrap();
+
+    let waited = silent_from.elapsed();
+    assert_eq!(reconnected, Followed::CaughtUp(0));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert!(waited > SHORT_PING_AFTER * 3 / 2, "waited {waited:?}");
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+}
+
+#[test]
+fn an_idle_follow_of_serve_keeps_its_connection() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "w-1", json!(1)).unwrap();
+    let mut follower = client(&running, TOKEN)
+        .follow("alpha", 1)
+        .pinging_after(SHORT_PING_AFTER);
+    assert_eq!(follower.next().unwrap(), Followed::CaughtUp(1));
+
+    let appending = std::thread::spawn(move || {
+        std::thread::sleep(SHORT_PING_AFTER * 5);
+        log.append("alpha", "w-2", json!(2)).unwrap();
+    });
+    let heard = follower.next().unwrap();
+
+    appending.join().unwrap();
+    assert!(
+        matches!(&heard, Followed::Event(event) if event.seq == 2),
+        "{heard:?}"
+    );
+}
+
+#[test]
+fn serve_answers_only_the_exact_text_ping_with_a_pong() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let mut answer = |ping: &str| -> Value {
+        socket.send(tungstenite::Message::text(ping)).unwrap();
+        serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    };
+
+    assert_eq!(answer(r#"{"type":"ping"}"#), json!({"type": "pong"}));
+    assert_eq!(answer(r#"{"type": "ping"}"#)["code"], "bad_message");
+    assert_eq!(answer(r#"{"type":"ping"}"#), json!({"type": "pong"}));
 }
 
 /// A client whose connections reach `running` through a relay that drops the `dropped`th, counted from 1.
