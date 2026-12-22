@@ -7,10 +7,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
-use crate::away::{Away, HostedHerd, Wait, wait_body};
+use crate::away::{Away, HostedHerd, Unreached, Wait, wait_body};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere, Unrecorded};
 use crate::feed::{CheckedBy, Reserve, Reserved};
-use crate::herd_log::{Follow, HerdLog};
+use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, WriteIds};
 use crate::serve;
@@ -72,6 +72,23 @@ impl Addressed {
             ..Addressed::paired(config, label)
         }
     }
+
+    /// Reads `what` from the authority's log, failing as [`Unreached`] when
+    /// nothing else could be read from it either.
+    fn read<T>(
+        &self,
+        what: &str,
+        read: impl FnOnce(&serve::RemoteLog) -> Result<T, LogError>,
+    ) -> Result<T> {
+        let pairing = (self.pairing)().map_err(|e| Unreached(format!("{e:#}")))?;
+        read(&pairing.log).map_err(|e| {
+            let failed = format!("read {what} from {}: {e}; {}", pairing.url, self.unreached);
+            match e {
+                LogError::Transport(_) => Unreached(failed).into(),
+                _ => anyhow!(failed),
+            }
+        })
+    }
 }
 
 impl Elsewhere for Addressed {
@@ -92,18 +109,16 @@ impl Elsewhere for Addressed {
     }
 
     fn away(&self, herd: &str) -> Result<Away> {
-        let pairing = (self.pairing)()?;
-        match pairing.log.snapshot(herd) {
-            Ok(snapshot) => Ok(Away::of(&snapshot.state)),
-            Err(e) => bail!("read {herd} from {}: {e}; {}", pairing.url, self.unreached),
-        }
+        let snapshot = self.read(herd, |log| log.snapshot(herd))?;
+        Ok(Away::of(&snapshot.state))
     }
 
     fn hosted_elsewhere(&self) -> Result<Vec<HostedHerd>> {
-        if !self.serves() {
+        let has_served = self.own_log.as_ref().is_some_and(|dir| dir.exists());
+        if !has_served {
             return Ok(vec![]);
         }
-        let published_by = (self.pairing)()?.log.listing()?.published_by;
+        let published_by = self.read("its herds", |log| log.listing())?.published_by;
         let hosted = published_by.into_iter().map(|(herd, host)| {
             let away = self.away(&herd)?;
             Ok(HostedHerd {
@@ -270,12 +285,16 @@ fn held_by_another(
 mod tests {
     use std::io::Read;
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use serde_json::Value;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::herdr::fake::FakeHerdr;
+    use crate::ledger::{Ledger, MemLedger};
 
     /// A desk that serves its own authority, with nothing running `serve`.
     struct Desk {
@@ -534,5 +553,72 @@ mod tests {
             "the authority is down; start `loopherd authority serve`"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// `status`'s stderr on `desk`, whose ledger has a member on laptop in each of `herds`.
+    fn status_warnings(desk: &Desk, herds: &[&str]) -> String {
+        let mut ledger = MemLedger::default();
+        for herd in herds {
+            let member = serde_json::from_value(json!({
+                "name": format!("{herd}-1"), "pane_id": "w1:p2", "session_id": null, "repo": "/r",
+                "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-01T00:00:00Z", "herd": herd, "host": "laptop",
+            }));
+            ledger.record(member.unwrap()).unwrap();
+        }
+        let out = crate::status::status(
+            &FakeHerdr::new(&[]),
+            &ledger,
+            &crate::pause::Pauses::under(desk.dir.path()),
+            None,
+            crate::herd_view::Options::default(),
+            crate::status::Format::Text { color: false },
+            None,
+            &crate::watch::WatchLocks::in_dir(desk.dir.path()),
+            &crate::away::read(Some(&desk.desk), &ledger, None),
+        );
+        out.unwrap().stderr
+    }
+
+    #[test]
+    fn status_warns_once_that_host_states_are_unread_while_serve_is_down() {
+        let desk = Desk::new().logged(&[("alpha", recorded("laptop", false))]);
+
+        let warned = status_warnings(&desk, &["alpha", "beta"]);
+
+        assert_eq!(
+            warned,
+            "warning: read which hosts are connected: the authority is down; \
+             start `loopherd authority serve`\n"
+        );
+    }
+
+    #[test]
+    fn status_tries_an_authority_that_does_not_answer_once_however_many_herds_it_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desk = Desk::paired_at(&format!("https://{}", listener.local_addr().unwrap()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.unwrap().read(&mut [0; 1]);
+            }
+        });
+        let _serving = desk.log();
+
+        let warned = status_warnings(&desk, &["alpha", "beta", "gamma"]);
+
+        assert!(
+            warned.starts_with("warning: read which hosts are connected: "),
+            "{warned}"
+        );
+        assert_eq!(warned.lines().count(), 1, "{warned}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn status_on_a_machine_that_never_served_warns_of_nothing() {
+        assert_eq!(status_warnings(&Desk::new(), &[]), "");
     }
 }

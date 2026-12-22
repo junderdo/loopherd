@@ -308,6 +308,11 @@ fn status_of(
     } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
     mark_trust_dialogs(&mut view, herdr);
     mark_away(&mut view, away);
+    let lines: Vec<String> = problem
+        .into_iter()
+        .chain(away.warnings().iter().cloned())
+        .collect();
+    problem = (!lines.is_empty()).then(|| lines.join("\n"));
     if let Some(mailboxes) = subagents {
         let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);

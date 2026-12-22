@@ -5465,6 +5465,50 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_retire_release_and_restart_wait_for_a_disconnected_host_too() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Arc::new(Sends::answering(0, "ran on laptop"));
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+        let restart = Op::Restart {
+            name: "lh-1".into(),
+            force: false,
+            resume_only: false,
+        };
+
+        for (step, op) in [
+            ("retire", retire_op("lh-1", true, false)),
+            ("release", release_op("lh-1", false)),
+            ("restart", restart),
+        ] {
+            let sent_before = laptop.sent().len();
+            laptop.laptop(false);
+            let (out, err, code) = world.client().call(&op).unwrap();
+            let wait_while_away = laptop.waiting();
+            let sent_while_away = laptop.sent().len() - sent_before;
+            laptop.laptop(true);
+            let back = world.client().call(&op).unwrap();
+
+            let line = format!(
+                "waiting: {step} for lh-1, laptop disconnected since 2026-12-19T10:00:00Z; \
+                 try it again on a later pass"
+            );
+            assert_eq!((out, err, code), (String::new(), line, WAITING_EXIT));
+            assert_eq!(
+                wait_while_away,
+                serde_json::json!({"lh-1": {"step": step, "host": "laptop"}})
+            );
+            assert_eq!(sent_while_away, 0, "{step}");
+            assert_eq!((back.0.as_str(), back.2), ("ran on laptop", 0), "{step}");
+            assert_eq!(laptop.sent().len() - sent_before, 1, "{step}");
+            assert_eq!(laptop.waiting(), serde_json::json!({}), "{step}");
+        }
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
     fn a_leads_step_on_a_member_whose_host_is_disconnected_waits_and_runs_on_a_later_try() {
         let world = World::new();
         world.add(on("laptop", "lh-1"));

@@ -1729,7 +1729,9 @@ fn own_joined_lead(url: &str) -> Option<String> {
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let (mut authority, pairing) = joined_unsynced()?;
-    authority.sync()?;
+    if let Some(warning) = authority.sync()? {
+        eprintln!("loopherd: {warning}");
+    }
     Ok((authority, pairing))
 }
 

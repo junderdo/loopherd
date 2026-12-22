@@ -25,7 +25,21 @@ pub struct HerdsAway {
     herds: BTreeMap<String, Away>,
     stale_since: Option<String>,
     hosted_elsewhere: Vec<HostedHerd>,
+    warnings: Vec<String>,
 }
+
+/// The authority couldn't be reached at all, so no other herd can be read
+/// from it either.
+#[derive(Debug)]
+pub struct Unreached(pub String);
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreached {}
 
 /// A herd another device publishes to the authority this machine serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -113,6 +127,19 @@ impl HerdsAway {
     pub fn stale_since(&self) -> Option<&str> {
         self.stale_since.as_deref()
     }
+
+    /// Why some hosts' states couldn't be read, one line each.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Warns of `error`; returns whether another herd may still be read.
+    fn unread(&mut self, error: &anyhow::Error) -> bool {
+        self.warnings.push(format!(
+            "warning: read which hosts are connected: {error:#}"
+        ));
+        !error.is::<Unreached>()
+    }
 }
 
 pub fn waiting_line(step: &str, member: &str, host: &str, since: &str) -> String {
@@ -136,8 +163,8 @@ pub fn wait_body(member: &str, wait: Option<&Wait>) -> Value {
 
 /// What the logs of the herds with an unretired member on another host hold
 /// of their hosts, `only` herd's when given, and without `only` the herds
-/// other devices publish here. A log that can't be read holds no host
-/// disconnected, so its members read as they did before.
+/// other devices publish here. A log that can't be read is warned of and
+/// holds no host disconnected, so its members read as they did before.
 pub fn read(
     elsewhere: Option<&dyn Elsewhere>,
     ledger: &dyn Ledger,
@@ -148,7 +175,11 @@ pub fn read(
         return away;
     };
     if only.is_none() {
-        away.hosted_elsewhere = elsewhere.hosted_elsewhere().unwrap_or_default();
+        match elsewhere.hosted_elsewhere() {
+            Ok(hosted) => away.hosted_elsewhere = hosted,
+            Err(e) if away.unread(&e) => {}
+            Err(_) => return away,
+        }
     }
     let here = ledger.host();
     let elsewhere_members = entries
@@ -159,8 +190,10 @@ pub fn read(
         .filter(|herd| only.is_none_or(|only| only == *herd))
         .collect();
     for herd in herds {
-        if let Ok(read) = elsewhere.away(herd) {
-            away.insert(herd, read);
+        match elsewhere.away(herd) {
+            Ok(read) => away.insert(herd, read),
+            Err(e) if away.unread(&e) => {}
+            Err(_) => break,
         }
     }
     away
