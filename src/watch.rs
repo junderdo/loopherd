@@ -10438,17 +10438,18 @@ mod tests {
         assert!(printed.contains(&"lh-1 merged".to_string()), "{printed:?}");
     }
 
-    #[test]
-    fn a_leads_watch_armed_during_the_merged_check_keeps_the_shepherd_from_printing_it() {
-        let world = Checked::new().attended(true);
+    /// A led herd whose merged check waits for `armed`, then ends as `outcome` does.
+    fn merged_check_waiting_for_armed(outcome: &str) -> Checked {
+        let world = Checked::with_template(&format!(
+            "merged = \"touch checking; until test -f armed; do sleep 0.01; done; {outcome}\"\n"
+        ))
+        .attended(true);
         world.herdr.set_status("lead-cards", AgentStatus::Idle);
-        world.touch("merged-1", "");
-        world.edit_herd(|h| {
-            h.replace(
-                "merged = \"test -f merged-{n}\"",
-                "merged = \"touch checking; until test -f armed; do sleep 0.01; done; test -f merged-{n}\"",
-            )
-        });
+        world
+    }
+
+    /// What the shepherd prints when the lead's watch arms while its merged check runs.
+    fn shepherd_rounds_while_the_lead_arms(world: &Checked) -> Option<Vec<String>> {
         let lock = lead_lock_path(&world.reports(), "lead-cards");
         let (repo, (release, released)) = (world.repo.path(), std::sync::mpsc::channel::<()>());
         std::thread::scope(|s| {
@@ -10467,12 +10468,57 @@ mod tests {
             });
             let printed = world.shepherd_rounds(&[false, false]);
             let _ = release.send(());
-            assert_eq!(printed, None, "its lead's watch prints it");
-        });
+            printed
+        })
+    }
+
+    fn assert_only_failing(printed: &[String]) {
+        assert!(
+            printed.len() == 1 && printed[0].starts_with("cards failing  lh-1 merged "),
+            "{printed:?}"
+        );
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_the_merged_check_keeps_the_shepherd_from_printing_it() {
+        let world = merged_check_waiting_for_armed("true");
+        assert_eq!(
+            shepherd_rounds_while_the_lead_arms(&world),
+            None,
+            "its lead's watch prints it"
+        );
         assert_eq!(
             world.shepherd_rounds(&[false, false]).unwrap(),
             ["lh-1 merged"],
             "dropped, not marked fired"
+        );
+    }
+
+    #[test]
+    fn a_leads_watch_armed_during_a_failing_merged_check_keeps_the_shepherd_from_printing_it() {
+        let world = merged_check_waiting_for_armed("exit 3");
+        assert_eq!(
+            shepherd_rounds_while_the_lead_arms(&world),
+            None,
+            "its lead's watch prints it"
+        );
+        assert_only_failing(&world.shepherd_rounds(&[false, false]).unwrap());
+    }
+
+    #[test]
+    fn a_leads_watch_armed_as_the_merged_check_recovers_delays_the_shepherds_recovered() {
+        let world = merged_check_waiting_for_armed("test ! -f broken || exit 3");
+        world.touch("broken", "");
+        world.touch("armed", "");
+        assert_only_failing(&world.shepherd_rounds(&[false, false]).unwrap());
+
+        for file in ["broken", "armed", "checking"] {
+            fs::remove_file(world.repo.path().join(file)).unwrap();
+        }
+        assert_eq!(shepherd_rounds_while_the_lead_arms(&world), None);
+        assert_eq!(
+            world.shepherd_rounds(&[false, false]).unwrap(),
+            ["cards recovered  lh-1 merged", "lh-1 merged"]
         );
     }
 
