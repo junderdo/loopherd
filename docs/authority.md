@@ -711,7 +711,7 @@ Other machines `join` the same authority as in step 5.
 - While this host is disconnected from the `serve` it publishes to, its
   herds keep running here, and what other machines ask of them is refused
   at once with exit code 2, not run later
-  ([D418](decisions/D418.md)):
+  ([D420](decisions/D420.md)):
 
   ```text
   refused: host laptop is not connected
