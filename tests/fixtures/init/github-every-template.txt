@@ -85,7 +85,12 @@ Run every gh command as {gh_account}, prefixed with
 Read AGENTS.md and docs/agents/issue-tracker.md, then the issue and every comment:
 `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`.
 
-Claim it first, so no worker starts on it beside you: first check it's yours:
+If it's marked `grill:batch` (a label, or a word on its `Status:` line),
+don't claim it: a batch grill runs unattended as `grill-batch`, never here.
+Tell the human in this pane that it's a batch grill and the shepherd should
+retire you, then end your turn.
+
+Otherwise claim it first, so no worker starts on it beside you: first check it's yours:
 `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[] | select(.author.login | ascii_downcase == ("{gh_account}" | ascii_downcase)) | .body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
 must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
 `claimed by`; else claim nothing:
@@ -108,8 +113,8 @@ installed: ask one question at a time, each with your recommended answer;
 look up in the code and docs any fact you can instead of asking it; go on
 until every branch of the decision is settled.
 
-Mode: grill interactively, one question at a time, unless the human asks for
-batch. Either way, switch when the human asks:
+Mode: grill interactively, one question at a time. Switch when the human
+asks:
 - **Batch** ("batch the rest"): answer every remaining question yourself,
   verifying facts in the code as you would live, then show them all in one
   message, numbered, each with your pick and why, plus the decision and
