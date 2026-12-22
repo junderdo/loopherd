@@ -9247,6 +9247,52 @@ fn the_grill_prompt_claims_waits_grills_records_hands_in_and_focuses_the_shepher
 }
 
 #[test]
+fn with_grill_batch_the_attended_grill_leaves_a_batch_task_unclaimed_and_starts_interactive() {
+    let desc = "Issues live in Linear, team WID.";
+    for tracker in [
+        &["--tracker", "github"][..],
+        &["--tracker", "local"][..],
+        &["--tracker", "other", "--tracker-desc", desc][..],
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        if tracker.contains(&"local") {
+            fixture.push_local_issues(LOCAL_ISSUES);
+        }
+        assert_ok(&fixture.init(&[tracker, &["--with", "grill-batch"]].concat()));
+
+        let prompt = grill_prompt(&fixture);
+
+        let check = prompt
+            .find("If it's marked `grill:batch`")
+            .unwrap_or_else(|| panic!("{tracker:?} never checks grill:batch:\n{prompt}"));
+        let read = prompt.find("Read AGENTS.md").unwrap();
+        let claim = prompt.find("Otherwise claim it first").unwrap();
+        assert!(read < check && check < claim, "{prompt}");
+        assert_has(
+            &prompt,
+            &[
+                "don't claim it: a batch grill runs unattended as `grill-batch`, never here.",
+                "the shepherd should\nretire you, then end your turn.",
+                "one question at a time. Switch when the human\nasks:",
+                "(\"batch the rest\")",
+            ],
+        );
+        assert!(!prompt.contains("unless the human asks for"), "{prompt}");
+    }
+}
+
+#[test]
+fn without_grill_batch_the_attended_grill_offers_batch_from_the_start() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+
+    let prompt = grill_prompt(&fixture);
+
+    assert_has(&prompt, &["unless the human asks for\nbatch."]);
+    assert!(!prompt.contains("grill:batch"), "{prompt}");
+}
+
+#[test]
 fn the_grill_prompt_runs_only_report_and_focus_shepherd_of_loopherds_commands() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
@@ -11037,6 +11083,46 @@ fn herd_upgrade_skips_grill_batch_over_a_source_the_human_edited_and_keeps_its_e
     );
     assert!(!shown.contains("And the prompt it names"), "{shown}");
     assert_eq!(fs::read_to_string(&prompt).unwrap(), "mine\n");
+}
+
+#[test]
+fn herd_upgrade_has_a_batch_herds_older_grill_prompt_leave_batch_tasks_as_inits_does_now() {
+    let batch = &[
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ];
+    let without = Fixture::new(&["acme"]);
+    assert_ok(&without.init(&batch[..4]));
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(batch));
+    let current = grill_prompt(&fixture);
+    let older = grill_prompt(&without);
+    fs::write(fixture.herds().join("widgets-grill.md"), older).unwrap();
+    let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    assert!(
+        text(&listed.stdout).contains("widgets: 1 new feature: grill-leaves-batch\n"),
+        "{}",
+        text(&listed.stdout)
+    );
+    assert_eq!(grill_prompt(&fixture), current);
+    let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
+    let unbatched = without.loopherd(&["herd", "upgrade", "widgets"]);
+    assert!(
+        !text(&unbatched.stdout).contains("grill-leaves-batch"),
+        "{}",
+        text(&unbatched.stdout)
+    );
 }
 
 #[test]

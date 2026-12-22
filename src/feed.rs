@@ -21,8 +21,9 @@ use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
 use crate::shell::{posix, posix_path, run_tree_within, snippet};
-use crate::spawn::BLOCKED_EXIT;
+use crate::spawn::{BLOCKED_EXIT, SpawnRequest};
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
+use crate::worktree::same_dir;
 
 /// Feed's exit code when every error was a malformed source line.
 pub const LINE_ERRORS_EXIT: i32 = 4;
@@ -282,6 +283,14 @@ pub fn feed(
                 continue;
             }
         }
+        if let Some((worktree, user)) = worktree_in_use(&*ledger, &spawn_req, &reaped.retiring)? {
+            lines.push(format!(
+                "skipped: {name}'s worktree {} is in use by {user}",
+                worktree.display()
+            ));
+            skipped += 1;
+            continue;
+        }
         match waits.get(&name) {
             Ok(Some(wait)) => {
                 lines.push(format!("skipped: {name} waits on a lock: {}", wait.held()));
@@ -463,6 +472,27 @@ pub fn feed(
         pending,
         tally: Some(tally),
     })
+}
+
+/// The worktree `req` would start in and the open member here already using it,
+/// if any; `retiring` are the members a dry run would have retired by now.
+fn worktree_in_use(
+    ledger: &dyn Ledger,
+    req: &SpawnRequest,
+    retiring: &[String],
+) -> Result<Option<(PathBuf, String)>> {
+    // A worktree that can't be planned fails the spawn itself, which says why.
+    let Ok(Some(worktree)) = req.planned_worktree() else {
+        return Ok(None);
+    };
+    let entries = ledger.entries().context("ledger")?;
+    let user = entries.into_values().find(|member| {
+        !member.retired
+            && !retiring.contains(&member.name)
+            && member.hosted_elsewhere(ledger.host()).is_none()
+            && (member.worktree.as_deref()).is_some_and(|used| same_dir(used, &worktree))
+    });
+    Ok(user.map(|member| (worktree, member.name)))
 }
 
 /// Asks about the failed unlocks this feed leaves in a herd with no open worker.
@@ -5960,6 +5990,68 @@ mod tests {
                 "would add grill-batch-11 (template grill-batch)",
                 "prs: 0 would retire, 1 would add, 0 skipped, 0 errors",
             ]
+        );
+    }
+
+    /// `documented_routed` over a checkout with an origin, so a feed clones for real.
+    fn documented_routed_with_origin(cards: &str, root: &Path) -> (Setup, PathBuf) {
+        let setup = Setup::documented_routed(cards);
+        let repo = crate::worktree::testing::repo_with_origin(root);
+        fs::rename(setup.repo.path().join("scripts"), repo.join("scripts")).unwrap();
+        let file = setup.config.path().join("herds/prs.toml");
+        let herd = fs::read_to_string(&file).unwrap().replace(
+            &format!("repo = {:?}\n", setup.repo.path().display().to_string()),
+            &format!("repo = {repo:?}\n"),
+        );
+        fs::write(&file, format!("{herd}\n[worker]\nsandbox = \"off\"\n")).unwrap();
+        (setup, repo)
+    }
+
+    fn attended_grill_on(repo: &Path, branch: &str) -> AgentRecord {
+        AgentRecord {
+            repo: repo.to_path_buf(),
+            worktree: Some(crate::worktree::ensure_worktree(repo, branch, None).unwrap()),
+            branch: Some(branch.into()),
+            template: Some("grill".into()),
+            attended: Some(crate::ledger::Attended { return_pane: None }),
+            ..member("grill-11", Some("prs"), false)
+        }
+    }
+
+    #[test]
+    fn a_batch_card_whose_worktree_an_attended_grill_is_in_is_skipped_until_the_grill_is_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let (setup, repo) = documented_routed_with_origin(
+            "LH-11\\tBacklog\\twayfinding:grilling,grill:batch\\tBatch the grill\\n",
+            root.path(),
+        );
+        let grill = attended_grill_on(&repo, "docs/LH-11-batch-the-grill");
+        let clone = grill.worktree.clone().unwrap();
+        let herdr = herdr().with_agent_at("grill-11", "w1:p9", &clone);
+        let mut held = ledger(std::slice::from_ref(&grill));
+        let skipped = [
+            format!(
+                "skipped: grill-batch-11's worktree {} is in use by grill-11",
+                clone.display()
+            ),
+            "prs: 0 would retire, 0 would add, 1 skipped, 0 errors".into(),
+        ];
+
+        let dry = setup.feed(&herdr, &mut held, true).unwrap();
+        let fed = setup.feed(&herdr, &mut held, false).unwrap();
+        let retired = AgentRecord {
+            retired: true,
+            ..grill
+        };
+        let after = setup.feed(&herdr, &mut ledger(&[retired]), true).unwrap();
+
+        assert_eq!(dry.lines, skipped);
+        assert_eq!(fed.lines[0], skipped[0]);
+        assert_eq!(fed.code, 0);
+        assert!(!held.entries().unwrap().contains_key("grill-batch-11"));
+        assert_eq!(
+            after.lines[0],
+            "would add grill-batch-11 (template grill-batch)"
         );
     }
 
