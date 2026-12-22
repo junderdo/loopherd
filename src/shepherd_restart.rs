@@ -125,7 +125,10 @@ pub fn arm_at_stop(
         } else if r.handoff_written {
             Some(Found::Unarmed)
         } else {
-            no_handoff_notice(r, now).map(Found::NoHandoffSince)
+            no_handoff_notice(r, now).map(|since| match r.handoff_skipped.take() {
+                Some(why) => Found::Skipped { since, why },
+                None => Found::NoHandoffSince(since),
+            })
         }
     })?;
     match found.flatten() {
@@ -135,6 +138,11 @@ pub fn arm_at_stop(
                 "handoff asked at {since}, none written; resume by hand"
             ));
             label(a, &format!("shepherd: no handoff since {since}"));
+            return Ok(());
+        }
+        Some(Found::Skipped { since, why }) => {
+            notify(&format!("handoff asked at {since}, skipped: {why}"));
+            label(a, &format!("shepherd: handoff skipped: {why}"));
             return Ok(());
         }
         None => return Ok(()),
@@ -160,6 +168,11 @@ pub fn arm_at_stop(
 enum Found {
     Unarmed,
     NoHandoffSince(String),
+    /// A handoff is there, but older than the one last resumed from.
+    Skipped {
+        since: String,
+        why: String,
+    },
 }
 
 /// Marks the record's no-handoff notice sent, once it's due, returning the handoff line's time.
@@ -871,6 +884,17 @@ mod tests {
             self.arm_at_stop_at(ARMED, switches)
         }
 
+        /// Leaves `prev` a minute newer than the handoff.
+        fn skip_handoff_for(&self, prev: &Path) {
+            fs::write(prev, "resumed").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(prev)
+                .unwrap()
+                .set_modified(at(HANDOFF) + Duration::from_secs(60))
+                .unwrap();
+        }
+
         /// The label a shepherd's stop at `now` left on its pane, if it labelled it.
         fn arm_at_stop_at(&self, now: &str, switches: Switches) -> Option<String> {
             let authority = self.authority();
@@ -1138,6 +1162,34 @@ mod tests {
         assert!(w.saved().get("self_restart").is_none());
         assert_eq!(w.arm_at_stop_at("2026-11-19T11:30:00Z", on()), None);
         assert_eq!(w.notified.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_30_minutes_after_the_handoff_line_with_a_skipped_handoff_names_its_file() {
+        let w = World::new();
+        let handoff = handoff::path(w.path(), context::SHEPHERD);
+        let prev = handoff::prev(w.path(), context::SHEPHERD);
+        w.skip_handoff_for(&prev);
+
+        let label = w.arm_at_stop_at("2026-11-19T10:30:00Z", on()).unwrap();
+
+        let skipped = format!(
+            "shepherd's handoff {} is older than {}, which it resumed from; rewrite the handoff first",
+            handoff.display(),
+            prev.display()
+        );
+        let notified = w.notified.borrow();
+        assert_eq!(notified.len(), 1);
+        assert!(
+            notified[0].starts_with(&format!(
+                "handoff asked at 2026-11-19T10:00:00Z, skipped: {skipped}"
+            )),
+            "{notified:?}"
+        );
+        assert!(
+            label.starts_with(&format!("shepherd: handoff skipped: {skipped}")),
+            "{label}"
+        );
     }
 
     #[test]
@@ -1884,13 +1936,7 @@ mod tests {
         let w = World::new();
         let handoff = w.path().join("handoffs/shepherd/handoff.md");
         let prev = w.path().join("handoffs/shepherd/prev.md");
-        fs::write(&prev, "resumed").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&prev)
-            .unwrap()
-            .set_modified(at(HANDOFF) + Duration::from_secs(60))
-            .unwrap();
+        w.skip_handoff_for(&prev);
         let e = format!("{:#}", w.arm_at(ARMED, on()).err().unwrap());
         assert!(
             e.starts_with(&format!(
