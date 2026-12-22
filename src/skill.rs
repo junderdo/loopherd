@@ -682,6 +682,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_shepherd_and_lead_cores_point_to_herdrs_skill_and_the_references() {
+        let pointer = "Read `herdr --skill` before controlling herdr; plain `loopherd --skill` lists the references.";
+        for role in ["shepherd", "lead"] {
+            let core = super::section(role).unwrap();
+            let core = core.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(core.contains(pointer), "the {role} core misses {pointer:?}");
+        }
+        assert!(router().contains("\n## References\n"));
+    }
+
+    #[test]
     fn the_lead_core_leans_on_no_shepherd_section_but_the_handoff_outline() {
         let lead = super::section("lead").unwrap();
         for leaning in [
