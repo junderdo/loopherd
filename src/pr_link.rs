@@ -3,7 +3,7 @@
 //! browser.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Result, anyhow};
@@ -46,6 +46,14 @@ pub trait PrHeads {
     fn repo_at(&self, dir: &Path) -> Option<String>;
 }
 
+/// The machine a click lands on, whose paths are the only ones it may read.
+pub struct Here<'a> {
+    /// This machine's host label.
+    pub host: Option<&'a str>,
+    /// A herd's repo as checked out on this machine.
+    pub herd_repo: &'a dyn Fn(&str) -> Option<PathBuf>,
+}
+
 /// Shows `url`'s owner in the popup, or opens `url` as clicked.
 pub fn click(
     url: &str,
@@ -53,10 +61,11 @@ pub fn click(
     mailboxes: &dyn Mailboxes,
     herdr: &dyn Herdr,
     heads: &dyn PrHeads,
+    here: &Here,
     browser: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Shown> {
     if let Some(pr) = pr_url(url)
-        && let Some(member) = owner(pr, entries, mailboxes, heads)
+        && let Some(member) = owner(pr, entries, mailboxes, heads, here)
     {
         let env = [
             ("LOOPHERD_PR_MEMBER", member.as_str()),
@@ -78,6 +87,7 @@ fn owner(
     entries: &BTreeMap<String, AgentRecord>,
     mailboxes: &dyn Mailboxes,
     heads: &dyn PrHeads,
+    here: &Here,
 ) -> Option<String> {
     let head = heads.head_of(pr).unwrap_or_else(|e| {
         eprintln!("loopherd pr: can't ask GitHub for {pr}'s branch: {e:#}");
@@ -87,7 +97,9 @@ fn owner(
         let branches = status::Branches::default();
         let on_head: Vec<&AgentRecord> = entries
             .values()
-            .filter(|r| on_branch(r, &head.branch, &branches) && in_repo(r, &head.repo, heads))
+            .filter(|r| {
+                on_branch(r, &head.branch, &branches, here) && in_repo(r, &head.repo, heads, here)
+            })
             .collect();
         for refusal in branches.into_refusals() {
             eprintln!("loopherd pr: {refusal}");
@@ -99,24 +111,43 @@ fn owner(
     named_in_reports(pr, entries, mailboxes)
 }
 
-/// `record` is on `branch`: its recorded branch or, for a detached spawn,
-/// its worktree's branch now.
-fn on_branch(record: &AgentRecord, branch: &str, branches: &status::Branches) -> bool {
+/// `record` is on `branch`: its recorded branch or, for a detached spawn on
+/// this machine, its worktree's branch now.
+fn on_branch(record: &AgentRecord, branch: &str, branches: &status::Branches, here: &Here) -> bool {
     match record.branch.as_deref() {
         Some(recorded) if !recorded.is_empty() => recorded == branch,
-        _ => !record.retired && branches.of(record).is_some_and(|now| now == branch),
+        _ => {
+            !record.retired
+                && record.hosted_elsewhere(here.host).is_none()
+                && branches.of(record).is_some_and(|now| now == branch)
+        }
     }
 }
 
-/// `record`'s worktree's origin is `repo` on github.com, or, when that can't
-/// be read (a removed worktree), the origin of the repo it was spawned from.
-fn in_repo(record: &AgentRecord, repo: &str, heads: &dyn PrHeads) -> bool {
+/// `record`'s origin is `repo` on github.com.
+fn in_repo(record: &AgentRecord, repo: &str, heads: &dyn PrHeads, here: &Here) -> bool {
+    let origin = match record.hosted_elsewhere(here.host) {
+        Some(_) => origin_of_herd(record, heads, here),
+        None => origin_of_checkout(record, heads),
+    };
+    origin.is_some_and(|own| own.eq_ignore_ascii_case(repo))
+}
+
+/// The origin of `record`'s worktree or, when that can't be read (a removed
+/// worktree), of the repo it was spawned from.
+fn origin_of_checkout(record: &AgentRecord, heads: &dyn PrHeads) -> Option<String> {
     record
         .worktree
         .as_deref()
         .and_then(|wt| heads.repo_at(wt))
         .or_else(|| heads.repo_at(&record.repo))
-        .is_some_and(|own| own.eq_ignore_ascii_case(repo))
+}
+
+/// The origin of this machine's checkout of `record`'s herd's repo, for a
+/// member whose recorded paths are another machine's.
+fn origin_of_herd(record: &AgentRecord, heads: &dyn PrHeads, here: &Here) -> Option<String> {
+    let checkout = (here.herd_repo)(record.herd.as_deref()?)?;
+    heads.repo_at(&checkout)
 }
 
 /// `https://github.com/<owner>/<repo>/pull/<n>` at the start of `url`.
@@ -291,7 +322,8 @@ mod tests {
     use crate::report::Body;
     use crate::report::FileMailboxes;
     use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
-    use std::path::PathBuf;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::Duration;
 
     const PR: &str = "https://github.com/o/r/pull/12";
@@ -365,6 +397,7 @@ mod tests {
     struct Heads {
         head: Result<Option<PrHead>, &'static str>,
         origins: Vec<(PathBuf, Option<&'static str>)>,
+        asked: Rc<RefCell<Vec<PathBuf>>>,
     }
 
     impl Heads {
@@ -376,6 +409,7 @@ mod tests {
             Heads {
                 head: Ok(Some(head)),
                 origins: vec![],
+                asked: Rc::default(),
             }
         }
 
@@ -383,6 +417,7 @@ mod tests {
             Heads {
                 head: Ok(None),
                 origins: vec![],
+                asked: Rc::default(),
             }
         }
 
@@ -390,6 +425,7 @@ mod tests {
             Heads {
                 head: Err(err),
                 origins: vec![],
+                asked: Rc::default(),
             }
         }
 
@@ -416,6 +452,7 @@ mod tests {
         }
 
         fn repo_at(&self, dir: &Path) -> Option<String> {
+            self.asked.borrow_mut().push(dir.into());
             match self.origins.iter().find(|(d, _)| d == dir) {
                 Some((_, repo)) => repo.map(str::to_string),
                 None => Some("o/r".into()),
@@ -434,6 +471,10 @@ mod tests {
         heads: Heads,
         herdr: FakeHerdr,
     ) -> Clicked {
+        let here = Here {
+            host: Some("desktop"),
+            herd_repo: &|herd| (herd == "loopherd").then(|| "/here/repo".into()),
+        };
         let mut opened = vec![];
         let shown = click(
             url,
@@ -441,6 +482,7 @@ mod tests {
             &FileMailboxes::at(dir),
             &herdr,
             &heads,
+            &here,
             &mut |url| {
                 opened.push(url.to_string());
                 Ok(())
@@ -669,13 +711,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_detached_spawn_matches_by_its_worktrees_branch_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = dir.path().join("wt");
+    fn checkout_on(dir: &Path, branch: &str) -> PathBuf {
+        let worktree = dir.join("wt");
         std::fs::create_dir(&worktree).unwrap();
         let ok = std::process::Command::new("git")
-            .args(["init", "--quiet", "-b", "feat/own-branch"])
+            .args(["init", "--quiet", "-b", branch])
             .current_dir(&worktree)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -684,6 +724,100 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "git init");
+        worktree
+    }
+
+    /// A member on `laptop`, whose recorded paths are that machine's.
+    fn on_laptop(name: &str) -> AgentRecord {
+        AgentRecord {
+            host: Some("laptop".into()),
+            repo: "/laptop/repo".into(),
+            worktree: Some("/laptop/wt".into()),
+            ..record(name)
+        }
+    }
+
+    #[test]
+    fn a_detached_spawn_hosted_elsewhere_never_matches_by_a_checkout_at_its_path_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let away = AgentRecord {
+            branch: None,
+            worktree: Some(checkout_on(dir.path(), "feat/own-branch")),
+            ..on_laptop("lh-1")
+        };
+
+        let c = click_with(
+            PR,
+            vec![away],
+            dir.path(),
+            Heads::on("feat/own-branch"),
+            FakeHerdr::new(&[]),
+        );
+
+        assert_browser(&c, PR);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_matches_by_its_recorded_branch_reading_only_the_herds_repo_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let heads = Heads::on("feat/lh-1");
+        let asked = heads.asked.clone();
+
+        let c = click_with(
+            PR,
+            vec![on_laptop("lh-1")],
+            dir.path(),
+            heads,
+            FakeHerdr::new(&[]),
+        );
+
+        assert_eq!(
+            c.shown,
+            Shown::Popup {
+                member: "lh-1".into()
+            }
+        );
+        assert_eq!(*asked.borrow(), [PathBuf::from("/here/repo")]);
+    }
+
+    #[test]
+    fn a_pr_from_another_repo_isnt_a_member_hosted_elsewheres() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let c = click_with(
+            PR,
+            vec![on_laptop("lh-1")],
+            dir.path(),
+            Heads::on("feat/lh-1").origin("/here/repo", Some("someone/else")),
+            FakeHerdr::new(&[]),
+        );
+
+        assert_browser(&c, PR);
+    }
+
+    #[test]
+    fn a_member_hosted_elsewhere_whose_herds_repo_isnt_known_here_never_matches_by_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let away = AgentRecord {
+            herd: Some("unknown".into()),
+            ..on_laptop("lh-1")
+        };
+
+        let c = click_with(
+            PR,
+            vec![away],
+            dir.path(),
+            Heads::on("feat/lh-1"),
+            FakeHerdr::new(&[]),
+        );
+
+        assert_browser(&c, PR);
+    }
+
+    #[test]
+    fn a_detached_spawn_matches_by_its_worktrees_branch_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = checkout_on(dir.path(), "feat/own-branch");
         let detached = AgentRecord {
             branch: Some(String::new()),
             repo: worktree.clone(),

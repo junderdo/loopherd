@@ -2848,12 +2848,18 @@ fn run_pr(authority: &dyn Authority, url: Option<String>, popup: bool) -> Result
         eprintln!("loopherd pr: can't read the ledger, so no member owns {url}: {e:#}");
         Default::default()
     });
+    let paths = Paths::from_env();
+    let herd_repo = |herd: &str| herd::repo(paths.as_ref().ok()?, herd).ok();
     let shown = pr_link::click(
         &url,
         &entries,
         mailboxes,
         &CliHerdr,
         &github::GhCli::default(),
+        &pr_link::Here {
+            host: ledger.host(),
+            herd_repo: &herd_repo,
+        },
         &mut open_in_browser,
     )?;
     match shown {

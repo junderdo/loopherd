@@ -435,6 +435,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D426](decisions/D426.md) | From LH-1612, refines D415: a cloud compaction step's SQLite writes and peak memory grow with the herd's stored snapshot, since the fold holds the whole state, and that limit stays; only the events a step folds are capped; a compaction whose snapshot is too big for the isolate's 128 MB stalls without losing events. |
 | [D427](decisions/D427.md) | From LH-1400, extends D423 to `loopherd host`: a publisher panic stops the request runner too, after the running request is answered; a host loop that can't read its own process ID and start time doesn't start, so nothing is published without a runner. |
 | [D428](decisions/D428.md) | From LH-1433, refines D363: a restart doesn't queue a write `<herd>.refused` lists again until that file is removed; a refusal stays awaited until it is listed; an awaited write whose request was compacted is taken as answered; the outbox is trimmed up to the first write unsent or unanswered |
+| [D429](decisions/D429.md) | From LH-1464, amends D67: `loopherd pr` matches a member hosted elsewhere only by its recorded branch, comparing the PR's head repo to the `origin` of this machine's checkout of the member's herd's repo, and runs no git on paths another machine recorded. |
 
 ## Emerging model
 
