@@ -559,7 +559,7 @@ impl Github for GhCli {
         let with_rollup = format!("{VIEW_FIELDS},statusCheckRollup");
         let unrolled = match self.gh(&["pr", "view", &pr, "--json", &with_rollup]) {
             Ok(json) => return parse_view(&json),
-            Err(e) if refused_the_token(&e) => e,
+            Err(e) if crate::github::refused_the_token(&format!("{e:#}")) => e,
             Err(e) => return Err(e),
         };
         let mut view = parse_view(&self.gh(&["pr", "view", &pr, "--json", VIEW_FIELDS])?)?;
@@ -607,12 +607,6 @@ impl GhCli {
         )?);
         Ok(checks)
     }
-}
-
-/// GitHub's refusal of a fine-grained token, as opposed to an outage or a
-/// rate limit, which must not drop the non-Actions checks the rollup holds.
-fn refused_the_token(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("Resource not accessible by personal access token")
 }
 
 /// Each workflow's newest run, and its newest uncancelled one when that differs:
