@@ -149,6 +149,7 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
             "name": "alpha",
             "shepherd": "shepherd",
             "shepherd_messages": [],
+            "shepherd_replies": [],
             "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
             "queue": {"templates": ["card"], "max": 3},
             "members": [
@@ -721,6 +722,14 @@ fn an_owners_state_names_each_herds_shepherd_and_its_messages_and_an_operators_l
     append(log, "alpha", "laptop-forged", sent);
     let claimed = json!({"kind": "shepherd.claimed", "message": 2, "host": "desk", "at": "2026-12-21T10:01:00Z"});
     append(log, "alpha", "authority:shepherd-claimed-3", claimed);
+    let replied = json!({"kind": "shepherd.replied", "message": 2, "from": "shepherd-caelum", "host": "desk", "at": "2026-12-21T10:02:00Z", "text": "fed"});
+    let reply = append(
+        log,
+        "alpha",
+        "authority:shepherd-replied-4",
+        replied.clone(),
+    );
+    append(log, "alpha", "laptop-forged-reply", replied);
 
     let owner = phone_of(&served, None, "pocket", true);
     let operator = phone_of(&served, Some("alice"), "alices", true);
@@ -739,12 +748,20 @@ fn an_owners_state_names_each_herds_shepherd_and_its_messages_and_an_operators_l
         seen[0]["shepherd_messages"],
         json!([{
             "seq": 2, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": "alpha",
-            "text": "feed it", "state": "read", "host": "desk",
+            "text": "feed it", "state": "replied", "host": "desk",
+        }])
+    );
+    assert_eq!(
+        seen[0]["shepherd_replies"],
+        json!([{
+            "seq": reply, "message": 2, "from": "shepherd-caelum", "host": "desk",
+            "at": "2026-12-21T10:02:00Z", "text": "fed",
         }])
     );
     for herd in herds(&operator) {
         assert!(herd.get("shepherd").is_none(), "{herd}");
         assert!(herd.get("shepherd_messages").is_none(), "{herd}");
+        assert!(herd.get("shepherd_replies").is_none(), "{herd}");
     }
 }
 
@@ -763,6 +780,22 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
         "...shepherdDraftKeys(herds).map((key) => [key, null])",
         "closest(\"main textarea, main select\")?.form.querySelector(\"textarea\")",
         "setInterval(() => main.querySelectorAll(\".waiting\").forEach(showAge)",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+#[test]
+fn a_shepherds_thread_merges_replies_in_time_order_and_counts_the_unread_ones_per_phone() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "const SHOWN_ENTRIES = 50;",
+        "order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES)",
+        "entry.seq > (seen[entry.herd] ?? 0)",
+        "if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));",
+        "save(SEEN, seen);",
+        "scrollBy(0, typing.getBoundingClientRect().top - top);",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }

@@ -1938,6 +1938,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         "reserve",
         "herd_get",
         "shepherd_claim",
+        "shepherd_reply",
     ];
     for verb in operator_verbs.into_iter().chain(host_verbs) {
         let write_id = format!("op-{verb}");
@@ -1954,7 +1955,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 16);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 17);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -2525,6 +2526,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Remote,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: Some(desk_dir.path().join("authority/host")),
@@ -2756,6 +2758,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
@@ -3513,6 +3516,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
@@ -4248,6 +4252,7 @@ fn two_devices_after(
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,

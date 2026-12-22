@@ -166,7 +166,7 @@ beside the devices:
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
   requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
-  `reserve`, as feeding is (D369 item 8), `shepherd_claim`, which the runner
+  `reserve`, as feeding is (D369 item 8), `shepherd_claim` and `shepherd_reply`, which the runner
   limits to the herd's keeper (D409), `herd_get`, which reads a value of
   the definition the fold already serves them (D411), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
@@ -237,7 +237,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
   "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
   "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}},
-  "shepherd_messages": [{"seq": 41, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "…", "state": "read", "host": "<label>"}]
+  "shepherd_messages": [{"seq": 41, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "…", "state": "replied", "host": "<label>"}],
+  "shepherd_replies": [{"seq": 45, "message": 41, "from": "shepherd", "host": "<label>", "at": "2026-12-21T10:05:00Z", "text": "…"}]
 }
 ```
 
@@ -253,8 +254,11 @@ machines (D417).
 `shepherd_messages` holds the latest 50 messages an owner's phone
 sent the herd's shepherd, oldest first ([Messages to the
 shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
-`waiting`, `read` or `withdrawn`, and only a read one has `host`, the
-machine whose watch claimed it. The other per-member keys hold only members in `ledger`,
+`waiting`, `read`, `replied` or `withdrawn`, and only a read or replied one
+has `host`, the machine whose watch claimed it. `shepherd_replies` holds the
+shepherd's latest 50 replies, oldest first: `message` is the `seq` of the
+message answered, `from` the shepherd's name and `host` the machine it
+replied from. The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
 described under [Host states](#host-states).
 
@@ -284,8 +288,9 @@ described under [Host states](#host-states).
 | `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, dropping the oldest past 50 |
 | `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message becomes `read`, with `host` |
 | `shepherd.withdrawn` | `message`; `at` | that message becomes `withdrawn` |
+| `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message becomes `replied`; the reply is added to `shepherd_replies`, dropping the oldest past 50 |
 
-The three `shepherd.` kinds fold only under an `authority:` write ID, and a
+The four `shepherd.` kinds fold only under an `authority:` write ID, and a
 socket write of one is `forbidden`, so no paired device can forge one.
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
@@ -380,6 +385,7 @@ stores and credentials, and appends a `request.done` answering it.
 | `shepherd_tell` | `text`, at most 4,000 characters; `about`, a herd, optional | logs a `shepherd.message` for the herd's shepherd |
 | `shepherd_withdraw` | `seq`, a message's | logs a `shepherd.withdrawn` while that message waits |
 | `shepherd_claim` | `seq`; `shepherd`, the name the claiming watch runs as | logs a `shepherd.claimed` for the sending device while that message waits |
+| `shepherd_reply` | `seq`; `shepherd`, the name replying; `text`, at most 4,000 characters | logs a `shepherd.replied` for the sending device, once that message is claimed |
 | `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
 | `member_removed` | `member` | removes `member`'s ledger record |
 | `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
@@ -434,7 +440,7 @@ request's `actor.device`, so a device reserves only for itself.
 
 An owner's phone sends the shepherd a message through a herd's log, and one
 watch of that shepherd's claims it, then prints it (D409, D416). The runner
-answers all three verbs, one request at a time, and none of their answers
+answers all four verbs, one request at a time, and none of their answers
 wakes a `watch`.
 
 - **Who sends.** `shepherd_tell` and `shepherd_withdraw` are taken only by
@@ -444,7 +450,7 @@ wakes a `watch`.
 - **A tell is refused** with `code` 2 when `about` names no herd on the
   authority, or when the herd holds 50 messages and the oldest still waits,
   so no unread one is dropped. A host on a remote authority refuses all
-  three verbs.
+  four verbs.
 - **A claim is granted once,** `claimed <herd>/<seq> for <device>`, to a
   device of the person who keeps the herd, sending the shepherd name the
   herd file gives. It is refused for a message already read, naming its
@@ -453,6 +459,12 @@ wakes a `watch`.
   message, so one cut off after its claim was granted sends it again, is
   answered as before, and the message is still printed.
 - **A withdraw is refused** once the message is read or withdrawn.
+- **A reply** may be sent any number of times to a message that is read or
+  already replied, by the devices and shepherd name a claim takes, though not
+  only the machine that claimed it. It is refused for a message the herd
+  doesn't hold, one still waiting and one withdrawn. Once it is logged, the
+  runner sends the `shepherd_reply` notification its host's `[notify]` asks
+  for, without the text (D419).
 
 ### Host verbs
 
@@ -752,8 +764,9 @@ and never opens the log socket (D332).
   left out. `queue` is the herd file's settings; the tasks waiting to be fed
   aren't in the log (D332). An owner's reply also has each herd's
   `shepherd`, the name its file gives (`null` when it has no file that can
-  be read), and its `shepherd_messages`, as the fold keeps them; an
-  operator's leaves both out. With `?since=<version>` equal to the current version, the
+  be read), and its `shepherd_messages` and `shepherd_replies`, as the fold keeps
+  them; an operator's leaves all three out. The page merges them into one
+  thread per shepherd and shows its latest 50 entries. With `?since=<version>` equal to the current version, the
   server holds the reply until a herd's log moves or 25 seconds pass.
 - **`POST /v1/phone/herds/<herd>/requests`** takes
   `{"write_id": …, "request": {"verb": …, …}}` and appends the request

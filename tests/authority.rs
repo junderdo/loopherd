@@ -1143,3 +1143,108 @@ fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
     assert!(said.contains("no address to listen on"), "{said}");
     assert!(!desktop.state().join("authority").exists());
 }
+
+/// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
+fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
+    use std::io::Write;
+    let journal = desktop.state().join("authority/log/alpha.journal");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    let line = serde_json::json!({"write_id": write_id, "body": body});
+    writeln!(file, "{line}").unwrap();
+    std::fs::read_to_string(journal).unwrap().lines().count()
+}
+
+/// `path`'s text once it holds `lines` lines, within ten seconds.
+fn once_written(path: &Path, lines: usize) -> String {
+    let start = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.lines().count() >= lines {
+            return text;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{text:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_machine() {
+    let desktop = desktop_with_a_herd();
+    let told = desktop.0.path().join("told");
+    let command = desktop.bin().join("tell-human");
+    fakes::executable(
+        &command,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", told.display()),
+    );
+    std::fs::write(
+        desktop.config().join("config.toml"),
+        format!(
+            "host = \"desktop\"\n[notify]\nenabled = true\nherdr = false\n\
+             kinds = [\"shepherd_reply\"]\ncommand = \"{} {{kind}} {{member}} {{herd}} {{text}}\"\n",
+            command.display()
+        ),
+    )
+    .unwrap();
+    let (served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    drop(served);
+    let message = serde_json::json!({
+        "kind": "shepherd.message", "from": "dana", "at": "2026-12-21T10:00:00Z",
+        "about": "alpha", "text": "what needs me?",
+    });
+    let seq = logged_unserved(&desktop, "authority:shepherd-message-1", message);
+    let address = url.strip_prefix("https://").unwrap();
+    let (_served, _) = serve_on(&desktop, address);
+    let id = format!("alpha/{seq}");
+    let reply = |machine: &Machine, id: &str, text: &str| {
+        machine.run_loopherd(&["shepherd", "reply", id, text], "")
+    };
+
+    let (out, err, code) = reply(&desktop, &id, "too soon");
+    assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+    assert!(err.contains(&format!("{id} isn't claimed yet")), "{err}");
+
+    let wakes = || desktop.run_loopherd(&["watch", "--timeout", "20"], "");
+    // The first wake may hold only lh-1's report, if it comes before the claim is answered.
+    let (out, err, _) = std::iter::repeat_with(wakes)
+        .take(3)
+        .find(|(out, ..)| out.contains("phone message"))
+        .expect("a watch prints the message");
+    let ends = format!("reply with: loopherd shepherd reply {id} \"<text>\"\n");
+    assert!(out.ends_with(&ends), "{out}{err}");
+
+    let said = format!("replied to {id}\n");
+    let from_host = reply(&desktop, &id, "looking");
+    assert_eq!(from_host, (said.clone(), String::new(), Some(0)));
+    let file = laptop.0.path().join("reply.md");
+    std::fs::write(&file, "nothing: `lh-1` is \"done\"").unwrap();
+    let file = file.to_str().unwrap();
+    let from_laptop = laptop.run_loopherd(&["shepherd", "reply", &id, "--text-file", file], "");
+    assert_eq!(from_laptop, (said, String::new(), Some(0)));
+
+    let sent = once_written(&told, 2);
+    let line = "shepherd_reply shepherd alpha replied on the phone page\n";
+    assert_eq!(sent, line.repeat(2));
+
+    let (_, err, code) = reply(&laptop, "beta/1", "hi");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(&format!("{url} has no herd beta")), "{err}");
+    let in_a_workers_pane = desktop
+        .loopherd(&["shepherd", "reply", &id, "forged"])
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env_remove("HERDR_SOCKET_PATH")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&in_a_workers_pane.stderr);
+    assert_eq!(in_a_workers_pane.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("replying to a phone message is the shepherd's"),
+        "{err}"
+    );
+}

@@ -355,6 +355,7 @@ mod tests {
                 prs: &NO_PRS,
                 lfs: &crate::lfs_lock::GitLfs,
                 people: People::Local,
+                notify: |_, _, _| {},
             },
             watch: crate::tui::watcher::watch(FakeSubscriber::default()),
             places: None,

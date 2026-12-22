@@ -317,7 +317,10 @@ fn on_a_terminal_the_question_names_the_commands_and_defaults_to_no() {
     };
 
     assert!(out.contains("feed, add, tell"), "{out}");
-    assert!(out.contains("broker-restart, lead, spawn"), "{out}");
+    assert!(
+        out.contains("broker-restart, lead, spawn, shepherd reply"),
+        "{out}"
+    );
     assert!(out.contains("[y/N]"), "{out}");
     assert!(
         out.contains("Project commands such as scripts/trello are yours to allow"),

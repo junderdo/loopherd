@@ -133,8 +133,8 @@ Auto mode can deny a routine `loopherd feed` or `loopherd watch` the
 shepherd runs. The allow-rules offer adds `Bash(loopherd <cmd>)` and
 `Bash(loopherd <cmd> *)` to `permissions.allow` in Claude's user settings
 for the commands a lead runs (`feed`, `add`, `tell`, `report`, `status`,
-`retire`, `restart`, …) plus `watch`, `broker-restart`, `lead` and
-`spawn`; the question lists them all. `loopherd install-allows` (or
+`retire`, `restart`, …) plus `watch`, `broker-restart`, `lead`,
+`spawn` and `shepherd reply`; the question lists them all. `loopherd install-allows` (or
 `scripts/install --with-allows`) adds them without asking, after backing
 the settings file up, and writes no deny rules. Your project's own
 commands are yours to allow.

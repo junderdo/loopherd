@@ -5,15 +5,20 @@ const DEVICE = "loopherd-device";
 const OPEN = "loopherd-open";
 const DRAFTS = "loopherd-drafts";
 const ABOUT = "loopherd-about";
+const SEEN = "loopherd-seen";
 const OPEN_BY_DEFAULT = { herd: true, timeline: false, messages: true };
 const MAX_MESSAGE = 4000;
-const SHOWN_MESSAGES = 50;
+const SHOWN_ENTRIES = 50;
+const QUOTED_CHARS = 60;
 const UNREAD_AFTER_MS = 5 * 60 * 1000;
 const AGE_EVERY_MS = 15 * 1000;
 let hostAheadMs = 0;
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
+// The last reply this phone has shown of each herd, by its `seq` in that herd's log.
+const seen = saved(SEEN);
+let threads = new Map();
 const sending = new Set();
 let shownQuestions = new Map();
 const RENDER_AFTER_BLUR_MS = 300;
@@ -363,6 +368,7 @@ function showAge(node) {
 
 function messageState(message) {
   if (message.state === "read") return el("span", { className: "badge", textContent: `read on ${message.host}` });
+  if (message.state === "replied") return el("span", { className: "badge", textContent: "replied" });
   if (message.state === "withdrawn") return el("span", { className: "badge", textContent: "withdrawn" });
   const age = el("span", { className: "badge blocked waiting" });
   age.dataset.sent = message.at;
@@ -370,11 +376,79 @@ function messageState(message) {
   return age;
 }
 
-function messageView(herd, message) {
-  const withdraw = () => send(herd, { verb: "shepherd_withdraw", seq: message.seq }, "withdraw the message");
+// A shepherd's messages and replies across its herds, oldest first.
+function threadOf(herds) {
+  const entries = herds.flatMap((herd) => [
+    ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
+    ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
+  ]);
+  const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  return entries.sort((a, b) => order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
+}
+
+function isUnread(entry) {
+  return !!entry.isReply && entry.seq > (seen[entry.herd] ?? 0);
+}
+
+function showUnread() {
+  let total = 0;
+  for (const badge of main.querySelectorAll(".unread")) {
+    const unread = (threads.get(badge.dataset.shepherd) || []).filter(isUnread).length;
+    badge.textContent = `${unread} unread`;
+    badge.hidden = !unread;
+    total += unread;
+  }
+  document.title = total ? `(${total}) loopherd` : "loopherd";
+}
+
+// A reply counts as read once it has been on the screen; the browser reports none while the page is hidden.
+const reading = new IntersectionObserver((changes) => {
+  for (const { isIntersecting, target } of changes) {
+    const { herd, seq } = target.dataset;
+    if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));
+  }
+  save(SEEN, seen);
+  showUnread();
+});
+
+function forgetGoneHerds(herds) {
+  const names = new Set(herds.map((herd) => herd.name));
+  for (const herd of Object.keys(seen)) if (!names.has(herd)) delete seen[herd];
+}
+
+function threadPlaces() {
+  return new Map(Array.from(main.querySelectorAll(".thread"), (box) => {
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 8;
+    return [box.dataset.shepherd, atEnd ? null : box.scrollTop];
+  }));
+}
+
+// Back to where it was read, or, for one read to its end, to its first unread reply, else its new end.
+function placeThread(box, place) {
+  const firstNew = box.querySelector(".new");
+  box.scrollTop = place ?? (firstNew ? firstNew.offsetTop : box.scrollHeight);
+}
+
+function entryHead(entry, from) {
+  return el("div", { className: "muted", textContent: `${String(entry.at ?? "").slice(5, 16).replace("T", " ")} ${from}` });
+}
+
+function replyView(reply) {
+  const asked = reply.answers?.text ?? "";
+  const quoted = asked.length > QUOTED_CHARS ? `${asked.slice(0, QUOTED_CHARS)}…` : asked;
+  const node = el("div", { className: isUnread(reply) ? "entry reply new" : "entry reply" },
+    entryHead(reply, `${reply.from} on ${reply.host}`),
+    quoted ? el("div", { className: "muted quoted", textContent: quoted }) : null,
+    el("div", { className: "message", textContent: reply.text }));
+  Object.assign(node.dataset, { herd: reply.herd, seq: reply.seq });
+  return node;
+}
+
+function messageView(message) {
+  const withdraw = () => send(message.herd, { verb: "shepherd_withdraw", seq: message.seq }, "withdraw the message");
   const about = message.about ? `, about ${message.about}` : "";
   return el("div", { className: "entry" },
-    el("div", { className: "muted", textContent: `${String(message.at ?? "").slice(5, 16).replace("T", " ")} ${message.from}${about}` }),
+    entryHead(message, `${message.from}${about}`),
     el("div", { className: "message", textContent: message.text }),
     el("div", { className: "row" }, messageState(message),
       message.state === "waiting" ? el("button", { type: "button", textContent: "Withdraw", onclick: withdraw }) : null));
@@ -390,17 +464,22 @@ function shepherdView([shepherd, herds]) {
   };
   const form = textForm(key, `Message for ${shepherd}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;
-  const messages = herds
-    .flatMap((herd) => herd.shepherd_messages.map((message) => [herd.name, message]))
-    .sort(([, a], [, b]) => (a.at === b.at ? b.seq - a.seq : a.at < b.at ? 1 : -1))
-    .slice(0, SHOWN_MESSAGES);
+  const unread = el("span", { className: "badge unread", hidden: true });
+  unread.dataset.shepherd = shepherd;
   return el("section", { className: "shepherd" },
-    el("h2", { textContent: shepherd }),
-    form,
-    messages.length
-      ? collapsible(key, "messages", el("summary", {}, el("h3", { textContent: "Messages" })),
-          messages.map(([herd, message]) => messageView(herd, message)))
-      : null);
+    el("div", { className: "row" }, el("h2", { textContent: shepherd }), unread),
+    threads.get(shepherd).length ? threadView(shepherd, key) : null,
+    form);
+}
+
+function threadView(shepherd, key) {
+  const box = el("div", { className: "thread" }, threads.get(shepherd).map((entry) => (entry.isReply ? replyView(entry) : messageView(entry))));
+  box.dataset.shepherd = shepherd;
+  const summary = el("summary", {}, el("h3", { textContent: "Messages" }));
+  const node = collapsible(key, "messages", summary, box);
+  // A closed thread has no height to scroll, so it is placed once the tap has opened it.
+  summary.addEventListener("click", () => setTimeout(() => placeThread(box, null)));
+  return node;
 }
 
 // Replaces everything in `live` with `fresh`'s content except `kept`, never detaching it: a detached textarea loses its keyboard and caret.
@@ -424,6 +503,9 @@ function render(herds) {
     return;
   }
   deferred = null;
+  forgetGoneHerds(herds);
+  threads = new Map(shepherdsOf(herds).map(([shepherd, theirs]) => [shepherd, threadOf(theirs)]));
+  const places = threadPlaces();
   shownQuestions = questions;
   settleDrafts(herds);
   const fresh = el("main", {}, shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
@@ -432,9 +514,19 @@ function render(herds) {
   for (const text of texts) {
     if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
   }
-  if (!typing) return main.replaceChildren(...fresh.childNodes);
-  const twin = texts.find((text) => text.dataset.key === typing.dataset.key);
-  replaceAround(typing.form, twin.form, main, fresh);
+  reading.disconnect();
+  if (typing) {
+    const twin = texts.find((text) => text.dataset.key === typing.dataset.key);
+    const top = typing.getBoundingClientRect().top;
+    replaceAround(typing.form, twin.form, main, fresh);
+    // What grew above the box being typed in mustn't move it.
+    scrollBy(0, typing.getBoundingClientRect().top - top);
+  } else {
+    main.replaceChildren(...fresh.childNodes);
+  }
+  for (const box of main.querySelectorAll(".thread")) placeThread(box, places.get(box.dataset.shepherd) ?? null);
+  showUnread();
+  for (const reply of main.querySelectorAll(".reply.new")) reading.observe(reply);
 }
 
 // The wait lets the tap that took the focus land before its button is rebuilt.
