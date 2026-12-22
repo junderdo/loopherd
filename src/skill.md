@@ -369,10 +369,12 @@ What differs from the shepherd:
   `stalled_after`. Read its pane with `loopherd read <worker>`; if the
   shell or task it waits on is hung, `loopherd tell` it to stop that and
   carry on. Never kill its shells yourself.
+- **Exit 6** with `waiting:`: nothing ran, as the member's host is
+  disconnected. Try again on a later pass; don't relay it.
 - **Switches.** Your prompt lists seven, each `on` or `off`; off means the
   human does it, so ask instead. Each comes from your herd file's `[lead]`,
-  else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml` (set by
-  `loopherd init` or `loopherd setup`), else off; `loopherd herds` shows which:
+  else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml`, else
+  off; `loopherd herds` shows which:
 
   | Switch | When on, you may |
   |---|---|
@@ -404,9 +406,8 @@ What differs from the shepherd:
   denies `loopherd herd set`, `unset` and `remove` in your pane, and also `loopherd
   lead-defaults --set`, `loopherd config set` and `unset`, `loopherd
   setup`, and `scripts/install --lead-defaults`, `--context` or
-  `--revive-on-startup`, whatever your switches, so you can't turn your
-  own switches on, raise your own handoff or review-round limit, or turn
-  on the startup revive; `loopherd herd get`, `loopherd config get` and `loopherd
+  `--revive-on-startup`, whatever your switches, so you can't loosen your
+  own limits; `loopherd herd get`, `loopherd config get` and `loopherd
   lead-defaults` are fine. Ask for a change instead.
 - **Retiring a lead is the shepherd's or the human's.** `loopherd retire`
   refuses to retire you from your own pane, and the hook also denies

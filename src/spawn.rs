@@ -16,7 +16,7 @@ use crate::report::{Mailboxes, member_of_own_pane};
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
-    ensure_detached_clone, ensure_worktree, is_clone, planned_worktree, worktree_path,
+    LiveAgent, ensure_detached_clone, ensure_worktree, is_clone, planned_worktree, worktree_path,
 };
 
 pub const BLOCKED_EXIT: i32 = 3;
@@ -105,25 +105,34 @@ impl Checkout {
     }
 }
 
-/// A live agent whose pane's directory is `dir` or inside it, or one herdr
+/// A live agent whose pane's directory is `dir` or inside it, else one herdr
 /// can't say the directory of, as `<name> in pane <id>`.
-fn live_agent_in(herdr: &dyn Herdr, dir: &Path) -> Result<Option<String>> {
+fn live_agent_in(herdr: &dyn Herdr, dir: &Path) -> Result<Option<LiveAgent>> {
     let agents = herdr.agents()?;
     let Ok(dir) = dir.canonicalize() else {
         return Ok(None);
     };
-    let inside = |cwd: &PathBuf| cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&dir));
-    Ok(agents.into_iter().find_map(|a| {
+    let describe = |a: &Agent| {
         let name = a.name.as_deref().unwrap_or("an agent");
-        match &a.cwd {
-            None => Some(format!(
-                "{name} in pane {}, whose directory herdr can't say,",
-                a.pane_id
-            )),
-            Some(cwd) if inside(cwd) => Some(format!("{name} in pane {}", a.pane_id)),
-            Some(_) => None,
-        }
-    }))
+        format!("{name} in pane {}", a.pane_id)
+    };
+    let inside = |a: &&Agent| a.cwd.as_deref().is_some_and(|cwd| is_inside(cwd, &dir));
+    let unplaced = |a: &&Agent| a.cwd.is_none();
+    Ok(match agents.iter().find(inside) {
+        Some(a) => Some(LiveAgent::Inside(describe(a))),
+        None => agents
+            .iter()
+            .find(unplaced)
+            .map(|a| LiveAgent::Unplaced(describe(a))),
+    })
+}
+
+/// Whether `cwd` is in `dir`, a canonical path. A deleted `cwd`, which herdr
+/// may report as `<path> (deleted)`, is where its nearest existing ancestor is.
+fn is_inside(cwd: &Path, dir: &Path) -> bool {
+    cwd.ancestors()
+        .find_map(|existing| existing.canonicalize().ok())
+        .is_some_and(|existing| existing.starts_with(dir))
 }
 
 #[cfg(test)]
@@ -1201,6 +1210,58 @@ mod tests {
 
         assert_eq!(herdr.tabs()[0].cwd, kept);
         assert_eq!(head(&kept), before);
+    }
+
+    #[test]
+    fn a_kept_worktree_is_not_moved_under_an_agent_whose_directory_in_it_was_deleted() {
+        for gone in ["target (deleted)", "target/debug (deleted)"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let kept = ensure_worktree(&repo, "feat/x", None).unwrap();
+            let (kept, _) = behind_origin(root.path(), kept);
+            let before = head(&kept);
+            let herdr = herdr().with_agent_at("b-x", "w2:p7", &kept.join(gone));
+            let req = SpawnRequest {
+                repo: repo.clone(),
+                worktree: Some("feat/x".into()),
+                ..request("a")
+            };
+
+            run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+            assert_eq!(head(&kept), before, "{gone}");
+        }
+    }
+
+    #[test]
+    fn an_agent_whose_deleted_directory_was_elsewhere_doesnt_stop_catch_up() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let kept = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let (kept, theirs) = behind_origin(root.path(), kept);
+        let herdr = herdr().with_agent_at("b-y", "w2:p7", &root.path().join("gone (deleted)"));
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/x".into()),
+            ..request("a")
+        };
+
+        run(&herdr, &mut MemLedger::default(), &req).unwrap();
+
+        assert_eq!(head(&kept), theirs);
+    }
+
+    #[test]
+    fn an_agent_in_a_worktree_is_named_before_one_herdr_cant_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = herdr()
+            .with_live_agent(Some("b-y"), None, "w2:p7")
+            .with_agent_at("b-x", "w2:p8", dir.path());
+
+        assert_eq!(
+            live_agent_in(&herdr, dir.path()).unwrap(),
+            Some(LiveAgent::Inside("b-x in pane w2:p8".into()))
+        );
     }
 
     #[test]

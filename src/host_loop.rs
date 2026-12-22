@@ -181,8 +181,9 @@ impl MembersHost<'_> {
     ) -> (Vec<String>, Vec<String>) {
         let mut failed = vec![];
         let synced = fold.sync();
-        if let Err(e) = &synced {
-            failed.push(format!("sync the authority's herds: {e:#}"));
+        match &synced {
+            Ok(warning) => failed.extend(warning.clone()),
+            Err(e) => failed.push(format!("sync the authority's herds: {e:#}")),
         }
         let ran = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Every).and_then(
             |hosting| {
