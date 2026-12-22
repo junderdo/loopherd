@@ -4,7 +4,7 @@
 //! snapshot to follow from.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -23,6 +23,21 @@ pub struct Event {
 pub struct Snapshot {
     pub cursor: u64,
     pub state: Value,
+}
+
+/// A [`Snapshot`] still sharing its state with the log it came from.
+pub struct SharedSnapshot {
+    cursor: u64,
+    state: Arc<Value>,
+}
+
+impl SharedSnapshot {
+    pub fn into_owned(self) -> Snapshot {
+        Snapshot {
+            cursor: self.cursor,
+            state: Arc::unwrap_or_clone(self.state),
+        }
+    }
 }
 
 /// Folds one event into a herd's state, which starts as `null`.
@@ -226,7 +241,7 @@ struct Herd {
     applied: HashMap<String, u64>,
     /// Compacted writes' bodies, so a retry of one is still compared.
     compacted_bodies: HashMap<String, Value>,
-    state: Value,
+    state: Arc<Value>,
 }
 
 impl Herd {
@@ -249,6 +264,20 @@ impl InProcessLog {
             herds: Mutex::default(),
         }
     }
+
+    /// `herd`'s cursor and state without copying the state, so a caller
+    /// copies it holding no lock that writers wait on.
+    pub fn shared_snapshot(&self, herd: &str) -> Result<SharedSnapshot, LogError> {
+        check_herd(herd)?;
+        let herds = self.herds.lock().unwrap();
+        let log = herds
+            .get(herd)
+            .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
+        Ok(SharedSnapshot {
+            cursor: log.head(),
+            state: log.state.clone(),
+        })
+    }
 }
 
 impl HerdLog for InProcessLog {
@@ -261,7 +290,7 @@ impl HerdLog for InProcessLog {
             compacted: 0,
             compacted_bodies: HashMap::new(),
             applied: HashMap::new(),
-            state: Value::Null,
+            state: Arc::default(),
         });
         if let Some(&seq) = log.applied.get(write_id) {
             return match *log.body_of(write_id, seq) == body {
@@ -275,7 +304,7 @@ impl HerdLog for InProcessLog {
             write_id: write_id.into(),
             body,
         };
-        (self.fold)(&mut log.state, &event);
+        (self.fold)(Arc::make_mut(&mut log.state), &event);
         log.applied.insert(write_id.into(), seq);
         log.events.push(event);
         Ok(Appended::New(seq))
@@ -299,15 +328,7 @@ impl HerdLog for InProcessLog {
     }
 
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
-        check_herd(herd)?;
-        let herds = self.herds.lock().unwrap();
-        let log = herds
-            .get(herd)
-            .ok_or_else(|| LogError::UnknownHerd(herd.into()))?;
-        Ok(Snapshot {
-            cursor: log.head(),
-            state: log.state.clone(),
-        })
+        Ok(self.shared_snapshot(herd)?.into_owned())
     }
 
     fn herds(&self) -> Result<Vec<String>, LogError> {

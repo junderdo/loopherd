@@ -52,6 +52,8 @@ impl Outbox {
             .collect();
         // A herd whose members here all left the ledger still owes their removal.
         herds.extend(self.herds_with(".queued")?);
+        let observer = herd_state::Observer::new(authority, home)?;
+        let mut mailboxes = herd_state::MailboxCache::default();
         let mut ids = WriteIds::load(&self.dir.join("ids.json"), label)?;
         for herd in &herds {
             let shadow = self.dir.join(format!("{herd}.queued"));
@@ -59,7 +61,8 @@ impl Outbox {
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null);
-            let observed = herd_state::observe(authority, herd, home)
+            let observed = observer
+                .observe(herd, &mut mailboxes)
                 .with_context(|| format!("read {herd}'s stores"))?;
             let mut own = own_members(&observed, label);
             super::mirror::add_panes(&mut own, &queued, agents, Some(label));

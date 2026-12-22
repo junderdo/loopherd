@@ -23,7 +23,7 @@ use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
 use crate::tui::watcher::{Signal, Watch};
-use mirror::{Mirror, Published};
+use mirror::{Mirror, Published, PushedAgents};
 use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
 
@@ -136,17 +136,10 @@ impl MembersHost<'_> {
         let _stop_following = followed.stopping();
         let mut rebased = false;
         let mut said: Vec<String> = vec![];
-        let mut herdr_changed = true;
-        let mut herdrs_panes: Vec<String> = vec![];
+        let mut pushed = PushedAgents::default();
         while !stop.load(Ordering::SeqCst) {
-            let agents = match std::mem::take(&mut herdr_changed) {
-                true => self.desk.herdr.agents().ok(),
-                false => None,
-            };
-            if let Some(agents) = &agents {
-                herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
-            }
-            let (mut panes, failed) =
+            let agents = pushed.read(self.desk.herdr);
+            let (panes, failed) =
                 self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
             let herds = self.log.herds().unwrap_or_default().into_iter();
@@ -159,10 +152,9 @@ impl MembersHost<'_> {
                 eprintln!("loopherd: {failure}");
             }
             said = failed;
-            panes.retain(|pane| herdrs_panes.contains(pane));
-            self.watch.show(panes);
+            self.watch.show(pushed.still_open(panes));
             match self.watch.signals.recv_timeout(self.poll) {
-                Ok(Signal::Invalidated) => herdr_changed = true,
+                Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
             }

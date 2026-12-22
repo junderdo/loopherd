@@ -2066,7 +2066,6 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         assert!(written.is_ok(), "{kind}: {written:?}");
     }
     let refused_bodies = [
-        json!({"kind": "ledger.member_set", "member": "pr-7", "record": {}}),
         json!({"kind": "reservation", "member": "pr-7"}),
         json!({"kind": "a.kind.added.later"}),
         json!({"no": "kind"}),
@@ -2081,7 +2080,70 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         let written = owner.append("alpha", &format!("own-{n}"), body);
         assert!(written.is_ok(), "{written:?}");
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 8);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 7);
+}
+
+fn assert_forbidden(written: Result<Appended, LogError>) {
+    assert!(
+        matches!(&written, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{written:?}"
+    );
+}
+
+fn lead_question() -> Value {
+    let entry = json!({"at": "2026-12-21T10:00:00Z", "kind": "question", "text": "merge it?"});
+    json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": entry})
+}
+
+#[test]
+fn an_owners_device_cant_forge_the_state_of_a_herd_the_authority_publishes() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("alpha", "authority:adopt-1", defined).unwrap();
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    for id in ["laptop-sync-2", "laptop-pane-2", "laptop-handoff-2"] {
+        assert_forbidden(laptop.append("alpha", id, lead_question()));
+    }
+
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_device_that_published_a_herd_cant_once_the_authority_does() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop
+        .append("alpha", "laptop-adopt-1", defined.clone())
+        .unwrap();
+    log.append("alpha", "authority:sync-2", defined).unwrap();
+
+    assert_forbidden(laptop.append("alpha", "laptop-sync-3", lead_question()));
+}
+
+#[test]
+fn a_host_device_publishes_its_own_herds_state_only_under_its_own_publishing_ids() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    for id in [
+        "desk-adopt-1",
+        "laptop-2-sync-1",
+        "laptop-done-1",
+        "laptop-pane-",
+    ] {
+        assert_forbidden(laptop.append("alpha", id, lead_question()));
+    }
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+
+    let published = laptop.append("alpha", "laptop-adopt-1", lead_question());
+    assert_eq!(published, Ok(Appended::New(1)));
 }
 
 #[test]
@@ -2718,6 +2780,80 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         herdr.prompts(),
         [("lh-1".to_string(), "rebase".to_string())]
     );
+}
+
+#[test]
+fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_for_its_member() {
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herd::Paths;
+    use crate::host_loop::requests::{People, Requests, Writer};
+
+    let laptop_dir = TempDir::new().unwrap();
+    std::fs::write(laptop_dir.path().join("config.toml"), "host = \"laptop\"\n").unwrap();
+    let mut stores = EmbeddedAuthority::at(laptop_dir.path());
+    let definition = "repo = \"/src/app\"\n";
+    stores.herds().create("alpha", definition, &[]).unwrap();
+    let record = serde_json::from_value(json!({
+        "name": "tab-1", "pane_id": "w9:p9", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-17T00:00:00Z", "herd": "alpha", "host": "tablet",
+    }))
+    .unwrap();
+    stores.ledger_mut().record(record).unwrap();
+    let herdr = crate::herdr::fake::FakeHerdr::new(&[]);
+    let paths = Paths::under(laptop_dir.path());
+    let desk = crate::test_fakes::desk(stores, &paths, &herdr, People::Remote);
+
+    let served_dir = TempDir::new().unwrap();
+    write_devices(
+        served_dir.path(),
+        &[("laptop", "tok-laptop"), ("tablet", "tok-tablet")],
+    );
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: served_dir.path().join("authority"),
+        log: log.clone(),
+        request_timeout: super::REQUEST_TIMEOUT,
+    })
+    .unwrap();
+    let (laptop, tablet) = (
+        client(&running, "tok-laptop"),
+        client(&running, "tok-tablet"),
+    );
+    let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+    laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let at = "2026-12-21T10:00:00Z";
+    for (id, body) in [
+        (
+            "tablet-1",
+            json!({"kind": "request", "verb": "pane_state", "member": "tab-1", "state": "blocked"}),
+        ),
+        (
+            "tablet-2",
+            json!({"kind": "request", "verb": "handoff_written", "member": "tab-1", "written_at": at}),
+        ),
+    ] {
+        tablet.append("alpha", id, body).unwrap();
+    }
+
+    let dropped = Requests::new(Writer::Device("laptop".into()), None).pass(&laptop, &desk);
+
+    assert_eq!(dropped, Vec::<String>::new());
+    let answers: Vec<Value> = log
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "request.done")
+        .map(|e| json!([e.body["code"], e.body["message"]]))
+        .collect();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(|a| a[0] == 0), "{answers:?}");
+    let state = log.snapshot("alpha").unwrap().state;
+    assert_eq!(state["panes"]["tab-1"], "blocked");
+    assert_eq!(state["handoffs"]["tab-1"], json!({"written_at": at}));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Keeps each herd log this host publishes in step with its state files and herdr panes (D277).
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,7 @@ use serde_json::Value;
 
 use crate::authority::Authority;
 use crate::herd_log::{HerdLog, LogError};
-use crate::herd_state;
+use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{Publishers, Writer};
 use crate::tui::watcher::{Signal, Watch};
@@ -27,30 +28,60 @@ pub fn run(
     stop: &AtomicBool,
     published: &dyn Fn(Vec<Published>),
 ) {
-    let mut herdr_changed = true;
-    let mut herdrs_panes: Vec<String> = vec![];
+    let mut pushed = PushedAgents::default();
     while !stop.load(Ordering::SeqCst) {
-        let agents = match std::mem::take(&mut herdr_changed) {
-            true => herdr.agents().ok(),
-            false => None,
-        };
-        if let Some(agents) = &agents {
-            herdrs_panes = agents.iter().map(|a| a.pane_id.clone()).collect();
-        }
+        let agents = pushed.read(herdr);
         let pass = mirror.pass(agents.as_deref());
         for failure in &pass.failed {
             eprintln!("loopherd: {failure}");
         }
         published(pass.published);
-        // herdr refuses a whole subscribe that names one pane it no longer has.
-        let mut panes = pass.panes;
-        panes.retain(|pane| herdrs_panes.contains(pane));
-        watch.show(panes);
+        watch.show(pushed.still_open(pass.panes));
         match watch.signals.recv_timeout(poll) {
-            Ok(Signal::Invalidated) => herdr_changed = true,
+            Ok(Signal::Invalidated) => pushed.changed(),
             Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(poll),
         }
+    }
+}
+
+/// herdr's agents, asked for at the start and after each push, and again on
+/// every pass until herdr answers, so a failed call loses no push.
+pub(super) struct PushedAgents {
+    unread: bool,
+    panes: Vec<String>,
+}
+
+impl Default for PushedAgents {
+    fn default() -> Self {
+        PushedAgents {
+            unread: true,
+            panes: vec![],
+        }
+    }
+}
+
+impl PushedAgents {
+    pub(super) fn changed(&mut self) {
+        self.unread = true;
+    }
+
+    /// herdr's answer to a push not read yet, or `None`.
+    pub(super) fn read(&mut self, herdr: &dyn Herdr) -> Option<Vec<Agent>> {
+        if !self.unread {
+            return None;
+        }
+        let agents = herdr.agents().ok()?;
+        self.unread = false;
+        self.panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+        Some(agents)
+    }
+
+    /// Those of `panes` in herdr's latest answer, as herdr refuses a whole
+    /// subscribe that names one pane it no longer has.
+    pub(super) fn still_open(&self, mut panes: Vec<String>) -> Vec<String> {
+        panes.retain(|pane| self.panes.contains(pane));
+        panes
     }
 }
 
@@ -60,6 +91,7 @@ pub struct Mirror<'a> {
     home: &'a Path,
     writer: Writer,
     publishers: Publishers,
+    mailboxes: RefCell<MailboxCache>,
 }
 
 /// A herd this host publishes, and its log's cursor when last read.
@@ -93,6 +125,7 @@ impl<'a> Mirror<'a> {
             home,
             writer,
             publishers: Publishers::default(),
+            mailboxes: RefCell::default(),
         }
     }
 
@@ -125,8 +158,15 @@ impl<'a> Mirror<'a> {
             }
             Err(e) => pass.failed.push(format!("the logs: {e}")),
         }
+        let observer = match Observer::new(self.authority, self.home) {
+            Ok(observer) => observer,
+            Err(e) => {
+                pass.failed.push(format!("the stores: {e:#}"));
+                return pass;
+            }
+        };
         for herd in herds {
-            match self.sync(&herd, agents) {
+            match self.sync(&observer, &herd, agents) {
                 Ok((panes, cursor)) => {
                     pass.panes.extend(panes);
                     if defined.contains(&herd) || self.publishers.known_own(&herd) {
@@ -143,13 +183,18 @@ impl<'a> Mirror<'a> {
 
     /// Brings `herd`'s log in step; returns its unretired members' panes and
     /// the cursor it was read at.
-    fn sync(&self, herd: &str, agents: Option<&[Agent]>) -> Result<(Vec<String>, u64)> {
+    fn sync(
+        &self,
+        observer: &Observer,
+        herd: &str,
+        agents: Option<&[Agent]>,
+    ) -> Result<(Vec<String>, u64)> {
         let (folded, head, prefix) = match self.log.snapshot(herd) {
             Ok(snapshot) => (snapshot.state, snapshot.cursor, "sync"),
             Err(LogError::UnknownHerd(_)) => (Value::Null, 0, "adopt"),
             Err(e) => return Err(anyhow!(e)),
         };
-        let mut observed = herd_state::observe(self.authority, herd, self.home)?;
+        let mut observed = observer.observe(herd, &mut self.mailboxes.borrow_mut())?;
         let here = self.authority.ledger().host();
         let panes = add_panes(&mut observed, &folded, agents, here);
         for (n, mut body) in (head + 1..).zip(herd_state::diff(&folded, &observed)) {
@@ -791,5 +836,98 @@ mod tests {
                 json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "blocked"}),
             ]
         );
+    }
+
+    #[test]
+    fn a_push_whose_herdr_read_fails_is_read_again_on_the_next_pass() {
+        use crate::herdr::fake::{FakeHerdr, FakeSubscriber, Which};
+        use std::time::Instant;
+
+        let desk = Desk::new().with_member("ann");
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.set_status("ann", AgentStatus::Working);
+        let subscriber = FakeSubscriber::default();
+        let watch = crate::tui::watcher::watch(subscriber.clone());
+        let stop = AtomicBool::new(false);
+        let shown = || {
+            desk.log.snapshot("alpha").ok()?.state["panes"]["ann"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let becomes = |state: &str| {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            while shown().as_deref() != Some(state) && Instant::now() < given_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            shown()
+        };
+
+        let after_push = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let _stops_the_mirror = StopOnDrop(&stop);
+                assert_eq!(becomes("working").as_deref(), Some("working"));
+                let given_up = Instant::now() + Duration::from_secs(10);
+                while subscriber.open().is_empty() {
+                    assert!(Instant::now() < given_up, "never subscribed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                herdr.fail_next_agents(1);
+                herdr.set_status("ann", AgentStatus::Blocked);
+                subscriber.push(Which::Lifecycle);
+                becomes("blocked")
+            });
+            run(
+                &desk.mirror(),
+                &herdr,
+                &watch,
+                Duration::from_millis(10),
+                &stop,
+                &|_| {},
+            );
+            watcher.join().unwrap()
+        });
+
+        assert_eq!(after_push.as_deref(), Some("blocked"));
+    }
+
+    fn rewrite_keeping_size_and_time(path: &Path, from: &str, to: &str) {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(from) && from.len() == to.len());
+        std::fs::write(path, text.replace(from, to)).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_mailbox_is_read_again_only_once_its_size_or_time_changes() {
+        let desk = Desk::new().with_member("ann");
+        let note = |text: &str| Entry::new(std::time::UNIX_EPOCH, Body::Done { text: text.into() });
+        desk.authority
+            .mailboxes()
+            .append("ann", &note("first"))
+            .unwrap();
+        let mirror = desk.mirror();
+        let texts = || {
+            assert!(mirror.pass(None).failed.is_empty());
+            let state = desk.log.snapshot("alpha").unwrap().state;
+            let entries = state["mailboxes"]["ann"].as_array().unwrap().clone();
+            entries
+                .iter()
+                .map(|e| e["text"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(), ["first"]);
+
+        let path = desk.dir.path().join("reports/ann/mailbox.jsonl");
+        rewrite_keeping_size_and_time(&path, "first", "FIRST");
+        assert_eq!(texts(), ["first"], "an unchanged mailbox was read again");
+
+        desk.authority
+            .mailboxes()
+            .append("ann", &note("second"))
+            .unwrap();
+        assert_eq!(texts(), ["FIRST", "second"]);
     }
 }
