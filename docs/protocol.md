@@ -663,7 +663,7 @@ own act. `HerdLog::compact` past the last `seq` is refused
 with `LogError::CursorAhead`, which no client ever sees.
 
 What each of loopherd's own clients does when compaction has dropped events
-it still needed, at the start of a follow or mid-stream (D326, D423):
+it still needed, at the start of a follow or mid-stream (D326, D424):
 
 | Client | What it does |
 |---|---|
