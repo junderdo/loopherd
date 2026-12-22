@@ -19,6 +19,14 @@ const BEFORE_LOGIN: [&str; 3] = ["--user ", "assignee ", " as "];
 /// The claim check's comparison, which init writes against the lowercased login.
 const CLAIM_CHECK: &str = r#"("{gh_account}" | ascii_downcase)"#;
 
+/// The jq for every comment's body, which the claim check read claims from
+/// while prompts named the account itself.
+pub const EVERY_COMMENT: &str = ".comments[].body";
+
+/// The jq for the bodies of the herd's own account's comments, which the claim
+/// check reads claims from (D313).
+pub const OWN_COMMENTS: &str = r#".comments[] | select(.author.login | ascii_downcase == ("{gh_account}" | ascii_downcase)) | .body"#;
+
 /// The logins `prompt` runs gh as literally, one per `gh auth token --user <login>`.
 pub fn literal_logins(prompt: &str) -> BTreeSet<&str> {
     prompt
@@ -35,9 +43,15 @@ pub fn literal_logins(prompt: &str) -> BTreeSet<&str> {
 
 /// `prompt` with each place it names `login` as the account it acts as
 /// written as `{gh_account}`; any other mention, such as `login/repo`, is kept.
+/// A claim check that names `login` then counts only that account's claims.
 pub fn with_placeholder(prompt: &str, login: &str) -> String {
     let claim = format!(". == \"{}\"", login.to_ascii_lowercase());
-    let mut out = prompt.replace(&claim, &format!(". == {CLAIM_CHECK}"));
+    let mut out = match prompt.contains(&claim) {
+        true => prompt
+            .replace(&claim, &format!(". == {CLAIM_CHECK}"))
+            .replace(EVERY_COMMENT, OWN_COMMENTS),
+        false => prompt.to_string(),
+    };
     for before in BEFORE_LOGIN {
         out = replaced_after(&out, &format!("{before}{login}"), before);
     }
@@ -205,6 +219,18 @@ mod tests {
              It pushes as {gh_account} with `git push`.\n\
              all(.assignees[].login | ascii_downcase; . == (\"{gh_account}\" | ascii_downcase))"
         );
+    }
+
+    #[test]
+    fn a_claim_check_naming_the_account_comes_to_count_only_its_claims() {
+        let placed = with_placeholder("[.comments[].body] | . == \"acme\"", "acme");
+        assert_eq!(
+            placed,
+            format!("[{OWN_COMMENTS}] | . == (\"{{gh_account}}\" | ascii_downcase)")
+        );
+        assert_eq!(with_placeholder(&placed, "acme"), placed);
+        let other = "[.comments[].body] | . == \"bob\"";
+        assert_eq!(with_placeholder(other, "acme"), other);
     }
 
     #[test]

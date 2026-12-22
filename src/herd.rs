@@ -3949,9 +3949,12 @@ args = ["--model", "opus"]
 
         let now = resolved_prompts("github-every-template.txt");
 
-        // The claim check now lowercases the filled account itself.
+        // The claim check now lowercases the filled account itself, and counts
+        // only that account's claims.
+        let own = r#".comments[] | select(.author.login | ascii_downcase == "acme") | .body"#;
         let now: Vec<String> = (now.iter())
             .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
+            .map(|p| p.replace(own, ".comments[].body"))
             .collect();
         assert_eq!(now, before);
         assert!(before.iter().all(|p| !p.contains("{gh_account}")));
