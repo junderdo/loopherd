@@ -2716,6 +2716,56 @@ mod tests {
         assert!(error.contains("request 1"), "{error}");
     }
 
+    /// Follows as `follow` does, with the host answering request 1 only once compaction has overtaken it.
+    struct AnsweredAfterRestart {
+        follow: Box<dyn Follow>,
+        log: Arc<InProcessLog>,
+        restarted: bool,
+    }
+
+    impl Follow for AnsweredAfterRestart {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            if std::mem::take(&mut self.restarted) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let done = json!({
+                    "kind": "request.done", "request": 1, "verb": "resume",
+                    "code": 0, "message": "resumed",
+                });
+                self.log.append("alpha", "authority:done-1", done)?;
+            }
+            let next = self.follow.next();
+            self.restarted = matches!(next, Ok(Followed::Restarted(_)));
+            next
+        }
+    }
+
+    #[test]
+    fn a_request_compacted_while_its_host_still_runs_it_gets_the_answer_written_later() {
+        let host = Host::new();
+        let follow = |herd: &str, cursor: u64| {
+            host.send(herd, "phone-1", json!({"kind": "note"}));
+            host.log.compact(herd, 2).unwrap();
+            let log = host.log.clone();
+            Box::new(AnsweredAfterRestart {
+                follow: crate::test_fakes::restarting_follow(log.clone(), herd, cursor),
+                log,
+                restarted: false,
+            }) as Box<dyn Follow>
+        };
+        let wait = std::time::Duration::from_secs(5);
+        let done = send(
+            &*host.log,
+            &follow,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+        .unwrap();
+        assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
+    }
+
     #[test]
     fn a_rate_limited_request_is_sent_again_under_its_write_id_after_retry_after_ms() {
         let too_fast = || LogError::RateLimited {

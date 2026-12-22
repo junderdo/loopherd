@@ -2302,6 +2302,55 @@ fn a_follower_from_below_the_compaction_restarts_from_a_snapshot_and_follows_on(
     assert_eq!(followed_through(&mut follower, 5), [5]);
 }
 
+/// A client whose connections reach `running` through a relay that drops the `dropped`th, counted from 1.
+fn client_dropping(running: &Running, dropped: usize) -> RemoteLog {
+    let served = running.addrs()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (n, near) in listener.incoming().enumerate() {
+            let near = near.unwrap();
+            if n + 1 == dropped {
+                continue;
+            }
+            let far = TcpStream::connect(served).unwrap();
+            relay(near.try_clone().unwrap(), far.try_clone().unwrap());
+            relay(far, near);
+        }
+    });
+    let pin = Certificate::Pinned(running.fingerprint());
+    RemoteLog::new(addr.into(), pin, TOKEN).unwrap()
+}
+
+fn relay(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+}
+
+#[test]
+fn a_drop_during_a_restarts_snapshot_fetch_is_retried_as_any_other() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    for n in 1..=3 {
+        log.append("alpha", &format!("w-{n}"), json!(n)).unwrap();
+    }
+    log.compact("alpha", 2).unwrap();
+    let snapshot_fetch = 2;
+    let mut follower = client_dropping(&running, snapshot_fetch).follow("alpha", 0);
+
+    let restarted = follower.next().unwrap();
+
+    let snapshot = Snapshot {
+        cursor: 3,
+        state: json!([1, 2, 3]),
+    };
+    assert_eq!(restarted, Followed::Restarted(snapshot));
+    log.append("alpha", "w-4", json!(4)).unwrap();
+    assert_eq!(followed_through(&mut follower, 4), [4]);
+}
+
 /// A log whose appends and compactions in [`SteppedLog::at_once`] reach the
 /// serving socket's poll together, so a test decides what the poll can see.
 struct SteppedLog {

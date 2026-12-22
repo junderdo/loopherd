@@ -207,6 +207,19 @@ impl Follower {
         }
     }
 
+    /// The next frame, or the herd's snapshot when compaction dropped the events still owed.
+    fn read_frame_or_restart(&mut self) -> Result<Followed, LogError> {
+        match self.read_frame() {
+            Err(LogError::CursorCompacted { .. }) => {
+                self.socket = None;
+                let snapshot = self.log.snapshot(&self.herd)?;
+                self.cursor = snapshot.cursor;
+                Ok(Followed::Restarted(snapshot))
+            }
+            read => read,
+        }
+    }
+
     /// Cuts the socket under the follower, as a network drop would.
     #[cfg(test)]
     pub fn drop_connection(&mut self) {
@@ -222,17 +235,11 @@ impl Follow for Follower {
     fn next(&mut self) -> Result<Followed, LogError> {
         let mut tries = 0;
         loop {
-            match self.read_frame() {
+            match self.read_frame_or_restart() {
                 Err(LogError::Transport(_)) if tries < RECONNECT_TRIES => {
                     self.socket = None;
                     tries += 1;
                     std::thread::sleep(RECONNECT_BACKOFF * tries);
-                }
-                Err(LogError::CursorCompacted { .. }) => {
-                    self.socket = None;
-                    let snapshot = self.log.snapshot(&self.herd)?;
-                    self.cursor = snapshot.cursor;
-                    return Ok(Followed::Restarted(snapshot));
                 }
                 Err(e) => {
                     self.socket = None;
