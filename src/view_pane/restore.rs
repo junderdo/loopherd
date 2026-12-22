@@ -42,6 +42,37 @@ fn views_dir(state: &Path) -> PathBuf {
     state.join("views")
 }
 
+/// The directories of the herdr at `socket`, one per form of the socket path
+/// its views saw.
+fn dirs_of(state: &Path, socket: &Path) -> Vec<PathBuf> {
+    let own = dir(state, socket);
+    fs::read_dir(views_dir(state))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| {
+            *dir == own
+                || records_in(dir)
+                    .iter()
+                    .any(|(_, view)| crate::worktree::same_dir(&view.socket, socket))
+        })
+        .collect()
+}
+
+fn records_in(dir: &Path) -> Vec<(PathBuf, OpenView)> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter_map(|path| {
+            let view = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            Some((path, view))
+        })
+        .collect()
+}
+
 fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
     dir(state, socket).join(format!("{pane}.json"))
 }
@@ -92,15 +123,10 @@ pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
 /// each is a bare shell that belongs to its view's reopen, not to a member.
 /// A record matches whatever form of the socket path its view saw.
 pub fn recorded_panes(state: &Path, socket: &Path) -> Vec<String> {
-    fs::read_dir(views_dir(state))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .flat_map(|socket_dir| fs::read_dir(socket_dir.path()).into_iter().flatten())
-        .flatten()
-        .filter_map(|e| serde_json::from_slice::<OpenView>(&fs::read(e.path()).ok()?).ok())
-        .filter(|view| crate::worktree::same_dir(&view.socket, socket))
-        .map(|view| view.pane)
+    dirs_of(state, socket)
+        .iter()
+        .flat_map(|dir| records_in(dir))
+        .map(|(_, view)| view.pane)
         .collect()
 }
 
@@ -117,10 +143,11 @@ pub fn reopen(
     prompt_timeout: Duration,
     handed_off: &mut dyn FnMut() -> bool,
 ) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir(state, socket)) else {
-        return vec![];
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = dirs_of(state, socket)
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path()))
+        .collect();
     paths.sort();
     let mut lines = vec![];
     let mut views = vec![];
@@ -187,26 +214,19 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// beside its records, and finding the socket again clears the stamp. Only a
 /// socket path reported as not found is gone. One line per record forgotten.
 pub fn sweep_abandoned(state: &Path, socket: &Path, now: SystemTime) -> Vec<String> {
-    let own = dir(state, socket);
-    let _ = fs::remove_file(gone_stamp(&own));
-    let Some(Ok(entries)) = own.parent().map(fs::read_dir) else {
+    let own = dirs_of(state, socket);
+    for dir in &own {
+        let _ = fs::remove_file(gone_stamp(dir));
+    }
+    let Ok(entries) = fs::read_dir(views_dir(state)) else {
         return vec![];
     };
     let mut lines = vec![];
     for dir in entries.flatten().map(|e| e.path()) {
-        if dir == own || !dir.is_dir() {
+        if own.contains(&dir) || !dir.is_dir() {
             continue;
         }
-        let records: Vec<(PathBuf, OpenView)> = fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter_map(|path| {
-                let view = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-                Some((path, view))
-            })
-            .collect();
+        let records = records_in(&dir);
         let Some((_, first)) = records.first() else {
             continue;
         };
@@ -1141,5 +1161,76 @@ mod tests {
         reopen_here(&herdr, state.path());
 
         assert_eq!(herdr.plugin_panes().len(), 1);
+    }
+
+    /// A socket's directory under its real path and under a symlink to it.
+    fn real_and_linked_dirs(root: &Path) -> (PathBuf, PathBuf) {
+        let (real, link) = (root.join("real"), root.join("link"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        (real, link)
+    }
+
+    fn reopen_on(herdr: &FakeHerdr, state: &Path, socket: &Path) -> Vec<String> {
+        reopen(
+            herdr,
+            state,
+            socket,
+            Layout::SideBySide,
+            Duration::ZERO,
+            &mut || false,
+        )
+    }
+
+    #[test]
+    fn a_view_recorded_on_another_form_of_the_socket_path_reopens() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (real, link) = real_and_linked_dirs(sockets.path());
+        let recorded = real.join("herdr.sock");
+        fs::write(&recorded, "").unwrap();
+        let herdr = restarted();
+        record(state.path(), &on_socket(&recorded, "w1:p2")).unwrap();
+
+        let lines = reopen_on(&herdr, state.path(), &link.join("herdr.sock"));
+
+        assert_eq!(lines, ["view in w1:p2 reopened beside w1:p1"]);
+        assert!(!herdr.has_pane("w1:p2"));
+        assert!(!path(state.path(), &recorded, "w1:p2").exists());
+    }
+
+    #[test]
+    fn the_starting_herdrs_records_under_another_form_of_its_socket_path_are_never_swept() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (real, link) = real_and_linked_dirs(sockets.path());
+        let (recorded, own) = (real.join("herdr.sock"), link.join("herdr.sock"));
+        record(state.path(), &on_socket(&recorded, "w1:p2")).unwrap();
+        let t0 = SystemTime::now();
+        sweep_at(state.path(), t0);
+        let stamp = gone_stamp(&dir(state.path(), &recorded));
+        assert!(stamp.exists());
+
+        let lines = sweep_abandoned(state.path(), &own, t0 + MONTH);
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(path(state.path(), &recorded, "w1:p2").exists());
+        assert!(!stamp.exists());
+    }
+
+    #[test]
+    fn a_view_with_the_same_pane_id_on_another_existing_socket_doesnt_match() {
+        let (state, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [ours, theirs] = ["ours.sock", "theirs.sock"].map(|name| sockets.path().join(name));
+        fs::write(&ours, "").unwrap();
+        fs::write(&theirs, "").unwrap();
+        let herdr = restarted();
+        record(state.path(), &on_socket(&theirs, "w1:p2")).unwrap();
+
+        assert_eq!(recorded_panes(state.path(), &ours), Vec::<String>::new());
+        let lines = reopen_on(&herdr, state.path(), &ours);
+
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(herdr.has_pane("w1:p2"));
+        assert!(herdr.plugin_panes().is_empty());
+        assert!(path(state.path(), &theirs, "w1:p2").exists());
     }
 }
