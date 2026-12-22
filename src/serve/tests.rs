@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::client::{Certificate, Follower, Pairing, Refusal, exchange};
+use super::client::{Certificate, Follower, Pairing, Refusal, Socket, exchange, write_on};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::herd_log::{
@@ -121,16 +121,35 @@ mod journaled_across_restarts_conformance {
 }
 
 /// A log reached only through a pinned TLS socket; compaction goes to the served log, which the socket doesn't carry.
+/// Appends reuse idle sockets: one each would exhaust Windows' ephemeral ports in the race.
 struct Placement {
     remote: RemoteLog,
+    idle: Mutex<BTreeMap<String, Vec<Socket>>>,
     served: Arc<dyn HerdLog>,
     _running: Running,
     _dir: TempDir,
 }
 
+impl Placement {
+    fn idle_socket(&self, herd: &str) -> Option<Socket> {
+        self.idle.lock().unwrap().get_mut(herd)?.pop()
+    }
+
+    fn keep(&self, herd: &str, socket: Socket) {
+        let mut idle = self.idle.lock().unwrap();
+        idle.entry(herd.to_string()).or_default().push(socket);
+    }
+}
+
 impl HerdLog for Placement {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        self.remote.append(herd, write_id, body)
+        let mut socket = match self.idle_socket(herd) {
+            Some(socket) => socket,
+            None => self.remote.open(herd, Some(write_id))?,
+        };
+        let appended = write_on(&mut socket, herd, write_id, body)?;
+        self.keep(herd, socket);
+        Ok(appended)
     }
 
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
@@ -157,6 +176,7 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
     let remote = client(&running, TOKEN);
     Box::new(Placement {
         remote,
+        idle: Mutex::default(),
         served,
         _running: running,
         _dir: dir,
@@ -2599,8 +2619,9 @@ fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_o
 
 /// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
 /// carries, through the client, on herd names of its own, against one
-/// authority that all of them share. The race already runs through the client
-/// above; a second copy's 8000 connections would exhaust Windows' ephemeral ports.
+/// authority that all of them share. The race runs only above, on reused
+/// sockets: the client opens one per append, so its 8000 appends would exhaust
+/// Windows' ephemeral ports.
 mod on_one_shared_authority {
     use std::sync::{Arc, OnceLock};
 
