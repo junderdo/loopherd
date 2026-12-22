@@ -431,7 +431,7 @@ request's `actor.device`, so a device reserves only for itself.
   when an unreleased ledger record of any herd (`released_at` unset, retired
   or not) has the name, naming its
   `host` or the herd's host's label for a record naming none, or when
-  another device's reservation in any herd does, naming that device (D432). For a reservation
+  another device's reservation in any herd does, naming that device (D433). For a reservation
   no longer live, `<host>` goes on ` since <at> with no member recorded; …`
   and names the command that clears it. A `reserve` with no `actor.device`
   is refused too.
