@@ -5656,6 +5656,7 @@ fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         ledger: setup.authority.ledger(),
         tab,
         layout: config::view_layout(&config).0,
+        sandbox: sandbox::probe,
     };
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut yes = |question: &str| -> Result<bool> {

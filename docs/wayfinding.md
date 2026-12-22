@@ -446,6 +446,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D438](decisions/D438.md) | Refines D269, amends D344 (LH-1279): a shepherd started fresh reads plain `loopherd --skill`, then its core, while a resume reads only the core; the Shepherd and Lead cores each open by pointing to `herdr --skill` and to the router's list of references. |
 | [D439](decisions/D439.md) | Amends D319 (LH-1282): the gate counts a path `lockable` when the base's or the merged tree's `.gitattributes` marks it, so a PR can't unmark a path and edit it unlocked; it also finds a retired member that still holds locks; unrecorded locks are listed while the ledger is locked; doctor checks a repo marking a pattern no file matches yet; the watch rescans a repo for lockable files only once its `HEAD` moves. |
 | [D442](decisions/D442.md) | Amends D264 and D310. `loopherd lead` refuses a linked worktree at the lead's path that an earlier retire kept, naming the command that removes it, instead of reusing it; doctor's fix names it too; `revive` and workers are unchanged (LH-1303). |
+| [D444](decisions/D444.md) | Amends D275. `loopherd start` drops its invalid-herd step and its Windows lead exception, which doctor's checks already cover; it checks every herd of the repo, names `herd:<name>` for a non-default one, offers `revive` for a stopped lead, and says why feed would refuse work instead of offering it. |
 
 ## Emerging model
 
