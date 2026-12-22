@@ -715,6 +715,26 @@ fn a_laptop_retires_its_own_worker_and_the_desktop_shows_it_once_loopherd_host_s
     assert_eq!(record["host"], "laptop");
 }
 
+#[test]
+fn a_joined_machines_tell_is_addressed_to_the_host_the_members_record_names() {
+    let desktop = desktop_with_a_herd();
+    let worker = r#"{"pr-7": {"name": "pr-7", "pane_id": "w1:p1", "session_id": "s7",
+        "repo": "/tower/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+        "host": "tower"}}"#;
+    std::fs::create_dir_all(desktop.state()).unwrap();
+    std::fs::write(desktop.state().join("ledger.json"), worker).unwrap();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    status_showing(&laptop, "name", "pr-7");
+
+    let (out, err, code) = laptop.run_loopherd(&["tell", "pr-7", "rebase"], "");
+
+    assert_eq!(code, Some(2), "{out}{err}");
+    assert_eq!(err, "refused: host tower is not connected\n");
+}
+
 /// `laptop` hosting its herds on `desktop`'s `serve` as `alices`, its `loopherd host` running.
 fn hosting_on(laptop: &Machine, desktop: &Machine, url: &str) -> Served {
     let (said, err, code) = desktop.run(&["pair"], "");
@@ -1274,6 +1294,27 @@ fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("no address to listen on"), "{said}");
     assert!(!desktop.state().join("authority").exists());
+}
+
+#[test]
+fn serve_refuses_on_a_machine_paired_with_another_authority_and_writes_no_owner_token() {
+    for config in [
+        "authority = \"https://desk:7443\"\n",
+        "[authority]\nurl = \"https://desk:7443\"\n",
+    ] {
+        let laptop = Machine::new();
+        std::fs::create_dir_all(laptop.config()).unwrap();
+        std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+
+        let (_, said, code) = laptop.run(&["serve", "--listen", "127.0.0.1:0"], "");
+
+        assert_eq!(code, Some(1), "{said}");
+        assert!(
+            said.contains("this machine is paired with another authority"),
+            "{said}"
+        );
+        assert!(!laptop.config().join("authority/local.json").exists());
+    }
 }
 
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.

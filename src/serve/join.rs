@@ -260,6 +260,11 @@ pub(super) fn unpair_local(trust: &Trust, dir: &Path) -> Result<()> {
 
 const LOCAL: &str = "local.json";
 
+/// Whether `config_dir` holds the pairing `serve` makes for its own machine's CLI.
+pub fn has_served(config_dir: &Path) -> bool {
+    config_dir.join("authority").join(LOCAL).exists()
+}
+
 /// [`Joined::key`] of `config_dir`'s pairing, read without looking the authority up.
 pub fn pairing_key(config_dir: &Path) -> Result<[u8; 32]> {
     client(config_dir).map(|(_, _, key)| key)

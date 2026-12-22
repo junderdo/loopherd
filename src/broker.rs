@@ -350,6 +350,31 @@ impl Op {
         }
     }
 
+    /// Why no lead may run this operation as flagged, whichever member it names.
+    pub(crate) fn flag_refusal(&self) -> Option<&'static str> {
+        match self {
+            Op::Restart { force: true, .. } => Some(
+                "restart --force skips the checks that a member is finished since its handoff, \
+                 so the human forces a restart; restart it once its stop reads finished",
+            ),
+            Op::Retire { force: true, .. } => Some(
+                "retire --force skips the check that a member is finished, so the human forces \
+                 a retire; retire it once its stop reads finished",
+            ),
+            Op::Retire { tab: Some(_), .. } => Some(
+                "retire --tab closes a tab retire would keep, so the human confirms it is the \
+                 member's and closes it",
+            ),
+            Op::Release {
+                drop_branch: true, ..
+            } => Some(
+                "release --drop-branch deletes commits not on the base, so the human drops a \
+                 branch; release it plain or with --keep-branch",
+            ),
+            _ => None,
+        }
+    }
+
     /// The herd, host and request that carry this operation out on another
     /// machine, for a member that machine hosts or an add placed there;
     /// `None` runs it on this one, labelled `here`.
@@ -384,6 +409,7 @@ impl Op {
             };
             return Ok(Some((herd.clone(), host.clone(), request)));
         }
+        let lead = || ctx.caller.lead.as_ref().map(|lead| lead.name.clone());
         let (name, request) = match self {
             Op::Tell { name, text } => (
                 name,
@@ -400,6 +426,7 @@ impl Op {
                     member: name.clone(),
                     close: *close,
                     force: *force,
+                    lead: lead(),
                 },
             ),
             Op::Release {
@@ -412,6 +439,7 @@ impl Op {
                     member: name.clone(),
                     keep_branch: *keep_branch,
                     drop_branch: *drop_branch,
+                    lead: lead(),
                 },
             ),
             Op::Restart {
@@ -424,6 +452,7 @@ impl Op {
                     member: name.clone(),
                     force: *force,
                     resume_only: *resume_only,
+                    lead: lead(),
                 },
             ),
             _ => return Ok(None),
@@ -1114,6 +1143,7 @@ fn restart(
         }))
     };
     let caller = &ctx.caller;
+    let guard = ctx.guard();
     let req = RestartRequest {
         name,
         force,
@@ -1126,7 +1156,7 @@ fn restart(
         handoffs: ctx.handoffs,
         paths: ctx.paths,
         procs: ctx.procs,
-        caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
+        guard: &guard,
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
         live: &ctx.live,
@@ -1332,8 +1362,11 @@ fn release(
 impl Ctx<'_> {
     /// Refuses, for a broker, entries outside its lead's herd.
     fn guard(&self) -> Guard {
-        let lead = self.caller.lead.as_ref().map(|lead| lead.name.clone());
-        Guard::new(self.paths.clone(), lead)
+        let paths = self.paths.clone();
+        match self.caller.lead.clone() {
+            Some(lead) if lead.elsewhere => Guard::for_lead_elsewhere(paths, lead.name, lead.herd),
+            lead => Guard::new(paths, lead.map(|lead| lead.name)),
+        }
     }
 
     /// The workspace a new member joins when its herd names none: the caller's.
@@ -2231,6 +2264,7 @@ impl Broker<'_> {
             lead: Some(ForLead {
                 name: lead.into(),
                 herd: self.herd.into(),
+                elsewhere: false,
             }),
             requested: None,
             requester: None,
@@ -2263,36 +2297,8 @@ impl Broker<'_> {
             Reach::Member(target) | Reach::AnyMember(target) => target,
         };
         let retired_too = matches!(op.reach(), Reach::AnyMember(_));
-        if let Op::Restart { force: true, .. } = op {
-            return Ok(Some(
-                "restart --force skips the checks that a member is finished since its handoff, \
-                 so the human forces a restart; restart it once its stop reads finished"
-                    .into(),
-            ));
-        }
-        if let Op::Retire { force: true, .. } = op {
-            return Ok(Some(
-                "retire --force skips the check that a member is finished, so the human forces \
-                 a retire; retire it once its stop reads finished"
-                    .into(),
-            ));
-        }
-        if let Op::Retire { tab: Some(_), .. } = op {
-            return Ok(Some(
-                "retire --tab closes a tab retire would keep, so the human confirms it is the \
-                 member's and closes it"
-                    .into(),
-            ));
-        }
-        if let Op::Release {
-            drop_branch: true, ..
-        } = op
-        {
-            return Ok(Some(
-                "release --drop-branch deletes commits not on the base, so the human drops a \
-                 branch; release it plain or with --keep-branch"
-                    .into(),
-            ));
+        if let Some(why) = op.flag_refusal() {
+            return Ok(Some(why.into()));
         }
         let reach = format!("{lead} reaches only herd {herd}'s workers");
         if crate::context::is_shepherd(target) {
@@ -5584,16 +5590,19 @@ mod tests {
                     member: member(),
                     close: true,
                     force: false,
+                    lead: None,
                 }),
                 to_laptop(requests::Request::Release {
                     member: member(),
                     keep_branch: false,
                     drop_branch: false,
+                    lead: None,
                 }),
                 to_laptop(requests::Request::Restart {
                     member: member(),
                     force: true,
                     resume_only: false,
+                    lead: None,
                 }),
             ]
         );
@@ -5624,6 +5633,14 @@ mod tests {
         let told = world.client().call(&tell("lh-1", "rebase")).unwrap();
         let elsewhere = world.client().call(&tell("lh-9", "rebase")).unwrap_err();
         let added = world.client().call(&add).unwrap_err();
+        let restart = Op::Restart {
+            name: "lh-1".into(),
+            force: false,
+            resume_only: false,
+        };
+        for op in [release_op("lh-1", false), restart] {
+            world.client().call(&op).unwrap();
+        }
 
         assert_eq!(told.0, "told lh-1; it's working");
         assert_eq!(
@@ -5634,7 +5651,25 @@ mod tests {
             format!("{added:#}").contains("refused: a lead adds members on its herd's host alone"),
             "{added:#}"
         );
-        assert_eq!(laptop.sent().len(), 1);
+        let sent: Vec<requests::Request> = laptop.sent().into_iter().map(|(.., r)| r).collect();
+        let lead = Some("lead-h".to_string());
+        assert_eq!(
+            sent[1..],
+            [
+                requests::Request::Release {
+                    member: "lh-1".into(),
+                    keep_branch: false,
+                    drop_branch: false,
+                    lead: lead.clone(),
+                },
+                requests::Request::Restart {
+                    member: "lh-1".into(),
+                    force: false,
+                    resume_only: false,
+                    lead,
+                },
+            ]
+        );
         // Within the 120s the lead waits for a tell, whose lane the broker holds meanwhile.
         assert!(
             laptop.waits()[0] < Duration::from_secs(120),
@@ -6539,6 +6574,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },
@@ -6716,6 +6752,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },
@@ -6779,6 +6816,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },

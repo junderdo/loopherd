@@ -43,9 +43,8 @@ pub struct RestartRequest<'a> {
     pub paths: &'a Paths,
     /// Reads a lead's live Claude, to judge the flags it runs with.
     pub procs: &'a dyn Procs,
-    /// The lead whose sandboxed Claude runs this loopherd, if one does: it
-    /// may restart only its own herd's members.
-    pub caller: Option<&'a str>,
+    /// Refuses a lead any member but its own herd's.
+    pub guard: &'a sandbox::Guard,
     /// How long to wait for the SessionStart hook to record the new session.
     pub settle_timeout: Duration,
     pub poll: Duration,
@@ -75,8 +74,7 @@ pub fn restart(
         bail!("{name} is retired");
     }
     crate::retire::refuse_hosted_elsewhere(&record, ledger.host())?;
-    let guard = sandbox::Guard::new(req.paths.clone(), req.caller.map(String::from));
-    if let Some(why) = guard.caller_refusal(&record)? {
+    if let Some(why) = req.guard.caller_refusal(&record)? {
         bail!("refused: {why}");
     }
     let socket = herdr.socket();
@@ -129,9 +127,9 @@ pub fn restart(
         && let Some(why) = unfinished(req.mailboxes, name, agent.status)?
     {
         // A lead can't force a restart; its broker refuses --force.
-        let why = match req.caller {
-            Some(_) => why,
-            None => format!("{why}; pass --force to restart it anyway"),
+        let why = match req.guard.for_lead() {
+            true => why,
+            false => format!("{why}; pass --force to restart it anyway"),
         };
         return Err(Refusal::NotReady(why).into());
     }
@@ -1038,7 +1036,7 @@ mod tests {
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 procs: &self.procs,
-                caller: self.caller,
+                guard: &sandbox::Guard::new(self.paths(), self.caller.map(String::from)),
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live,
@@ -1145,7 +1143,7 @@ mod tests {
                 handoffs: &crate::handoff::FileHandoffs::new(self.state.path()),
                 paths: &self.paths(),
                 procs: &self.procs,
-                caller: None,
+                guard: &sandbox::Guard::new(self.paths(), None),
                 settle_timeout: Duration::from_millis(50),
                 poll: Duration::from_millis(1),
                 live: &|s| s.to_string(),
