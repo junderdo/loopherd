@@ -179,9 +179,26 @@ if ! [[ -x "$bin_dir/loopherd" ]] || ! cmp -s "$built" "$bin_dir/loopherd"; then
   trap - EXIT
 fi
 
+# loopherd's own state dir, as src/dirs.rs finds it.
+state_dir() {
+  local base=${XDG_STATE_HOME:-}
+  if [[ -z "$base" ]]; then
+    case "$(uname -s)" in
+      MINGW* | MSYS* | CYGWIN*) base=${LOCALAPPDATA:-} ;;
+      *) base=$HOME/.local/state ;;
+    esac
+  fi
+  printf '%s\n' "$base/loopherd"
+}
+
+# Compared as directories: on Windows the ledger has C:/... where Git Bash's pwd says /c/....
 trusted_clone() {
-  jq -e --arg tree "$1" 'any(.[]; if type == "string" then . == $tree else .dir == $tree end)' \
-    "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/trusted.json" >/dev/null 2>&1
+  local dir
+  while IFS= read -r dir; do
+    # A Windows jq ends its lines in CRLF.
+    [[ ! "${dir%$'\r'}" -ef "$1" ]] || return 0
+  done < <(jq -r '.[] | if type == "string" then . else .dir end' 2>/dev/null <"$(state_dir)/trusted.json")
+  return 1
 }
 
 # The main checkout of the repo whose common dir is $1, when git agrees it is one.
@@ -203,7 +220,7 @@ origin_of() {
   local url
   url=$(git -C "$1" config --local --get remote.origin.url) || return 0
   [[ "$url" == *:* || "$url" == /* ]] || url=$1/$url
-  [[ ! -d "$url" ]] || url=$(cd "$url" && pwd -P)
+  [[ ! -d "$url" ]] || url=$(cd -P "$url" && pwd)
   printf '%s\n' "$url"
 }
 
