@@ -114,3 +114,33 @@ fn start_outside_a_repo_says_to_run_it_in_one() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn start_stops_at_an_invalid_herd_file_with_the_line_herds_prints() {
+    let machine = Machine::new();
+    let work = machine.dir.path().join("work");
+    let init = Command::new("git").arg("init").arg(&work).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let herds = machine.dir.path().join("config/herds");
+    fs::create_dir_all(&herds).unwrap();
+    let repo = work.display().to_string();
+
+    for (rest, finding) in [
+        ("colour = 1\n", "unknown field `colour`"),
+        (
+            "[template.t]\nparams = []\nprompt = \"go\"\n[queue]\nsource = \"\"\ntemplate = \"t\"\nmax = 1\n",
+            "source",
+        ),
+    ] {
+        fs::write(herds.join("h.toml"), format!("repo = {repo:?}\n{rest}")).unwrap();
+
+        let out = machine.loopherd(&["start"]);
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stdout.contains("  herd h: invalid h.toml: "), "{stdout}");
+        assert!(stdout.contains(finding), "{stdout}");
+        assert!(stdout.contains("h.toml by hand"), "{stdout}");
+        assert_eq!(stdout.matches("    fix: ").count(), 1, "{stdout}");
+    }
+}

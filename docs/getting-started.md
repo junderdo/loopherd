@@ -43,21 +43,25 @@ step not yet done, says what it is, and on a terminal asks before running
 it. Run it again after each step; it picks up wherever you are.
 
 1. **Readiness.** It runs `loopherd doctor`'s checks and prints each
-   failure with its fix, such as herdr not running or `gh` not logged in.
+   failure with its fix, such as herdr not running, `gh` not logged in or
+   a herd file with a mistake in it.
 2. **A herd.** With no herd for the repo it offers `loopherd init`, which
    writes the herd file, asking as it goes.
 3. **Claude's trust.** A member in an untrusted repo stops at Claude's
    trust dialog, so it asks you to run `claude` in the repo once and
    accept.
-4. **A valid herd file.** It prints what's wrong with the file and stops
-   until you fix it.
-5. **A shepherd.** It opens `loopherd view` in a new herdr tab with the
+4. **A shepherd.** It opens `loopherd view` in a new herdr tab with the
    shepherd beside it.
-6. **A lead.** If the herd file has a `[lead]` table and no lead runs, it
-   offers `loopherd lead <herd>`.
-7. **A ready task.** It says how to mark a task ready in the herd's
+5. **A lead.** If the herd file has a `[lead]` table and no lead runs, it
+   offers `loopherd lead <herd>`, or `loopherd revive --name <lead>` for a
+   lead that stopped without being retired.
+6. **A ready task.** It says how to mark a task ready in the herd's
    tracker (a label, or a local issue file), then offers
-   `loopherd feed <herd>`, which starts a member per ready task.
+   `loopherd feed <herd>`, which starts a member per ready task. If feed
+   would refuse them all, it says why instead.
+
+When several herds run the repo, steps 5 and 6 look at each, the default
+herd first, and stop at the first herd with something to run.
 
 Your first pull request comes from that task.
 

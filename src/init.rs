@@ -3212,6 +3212,23 @@ pub fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
     Ok(running)
 }
 
+/// The `herd:<name>` label a task needs for `herd` to feed it, `None` for its
+/// repo's default herd (D280). A herd with no `default` key takes every task
+/// unless another herd runs its repo.
+pub fn feed_label(paths: &Paths, herd: &str) -> Option<String> {
+    let default = herd_table(paths, herd)?
+        .get("default")
+        .and_then(toml::Value::as_bool);
+    let labelled = match default {
+        Some(default) => !default,
+        None => {
+            let repo = herd::repo(paths, herd).ok()?;
+            herds_running(paths, &repo).is_ok_and(|herds| herds.len() > 1)
+        }
+    };
+    labelled.then(|| format!("herd:{herd}"))
+}
+
 /// The answers an earlier init left in its herd file, for `--diff` to render with.
 struct Recorded {
     lead: bool,
