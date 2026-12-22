@@ -6088,7 +6088,8 @@ mod tests {
             let mut forgot = false;
             let ran = run_recorded(|| exit(code), || forgot = true);
             assert_eq!(!forgot, kept, "{ran:?}");
-            assert_eq!(format!("{ran:?}"), format!("{:?}", exit(code)));
+            let shown = |ran: Result<i32>| ran.map_err(|e| format!("{e:#}"));
+            assert_eq!(shown(ran), shown(exit(code)));
         }
     }
 
