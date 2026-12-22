@@ -11,6 +11,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
+use super::client::PING;
 use super::deadline::DeadlineStream;
 use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
@@ -283,6 +284,9 @@ impl Session<'_> {
     }
 
     fn message(&mut self, text: &str) -> Flow {
+        if text == PING {
+            return self.reply(&json!({"type": "pong"}));
+        }
         let Ok(message) = serde_json::from_str::<Value>(text) else {
             return self.bad_message("a message is one JSON object");
         };
