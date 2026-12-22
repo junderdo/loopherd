@@ -384,14 +384,14 @@ stores and credentials, and appends a `request.done` answering it.
 |---|---|---|
 | `tell` | `member`, a member of this herd; `text` | `loopherd tell <member> <text>` |
 | `feed` | `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd feed <herd>` with them |
-| `pause` | `reason`, a string or `null` | `loopherd pause <herd> --reason <reason>` |
+| `pause` | `reason`, a string or `null`, optional | `loopherd pause <herd> --reason <reason>` |
 | `resume` | | `loopherd resume <herd>` |
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
 | `herd_get` | `key`, a dotted key of the herd file | `loopherd herd get <herd> <key>`: `message` is the value as TOML; an unset key answers `code` 1 |
 | `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
 | `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
 | `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
-| `restart` | `member`; `force`, a boolean | `loopherd restart <member>`, with `--force` as given |
+| `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
 | `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
 | `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
@@ -500,17 +500,30 @@ gave it; `code`, the exit code; and `message`, what the run printed, one
 line per line. Its write ID is `authority:done-<seq>`, or
 `<device>-done-<seq>` from a host on a remote authority.
 
+A run may print what another program did, such as a failing queue source's
+error, so each word of a `message` that looks like a credential, or is the
+value of a key like `token` or `password`, is replaced by `[redacted]`
+([D423](decisions/D423.md)). This is best effort: a secret in a shape it
+doesn't know gets through, so a source shouldn't print its own. The answers
+to `herd_get`, `reserve` and the `shepherd_` verbs quote no other program and
+are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
+
 - **Once.** A retry under the same write ID is a duplicate, so it adds no
   request and runs nothing again. `serve` answers each request it finds
   without a `request.done`, in `seq` order, one at a time; on a restart it
   reads the log again and runs only the requests still unanswered.
-- **Refused.** A `verb` not in the table, a request missing a field, a
+- **Refused.** A `verb` not in the table, a request missing a field the
+  table doesn't call optional or holding one of the wrong type, a
+  `ready_timeout` over 3600, a
   `tell` or member verb naming no member of the herd, a `reap` whose
   `outcome` is neither `merged` nor `closed`,
   a `tell` to an attended member from an operator who didn't start it,
   or a member verb not stamped an owner's
   is answered with `code` 2 and a `message` starting `refused:`, and
   nothing runs.
+- **Failed.** A request whose run crashes is answered with `code` 1, and the
+  next one runs. A `serve` that can't run requests at all exits with an
+  error rather than keep taking them.
 - **Host verbs, refused.** Each is refused the same way when it has no
   `actor.device` or comes from the desktop's own label; when its member's record has a `host` other than `actor.device`,
   or isn't of the herd; when it names a member the ledger hasn't, except

@@ -1,6 +1,7 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -16,7 +17,7 @@ use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Outcome, Process};
-use crate::notify::{self, Waiting};
+use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
 use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
@@ -215,6 +216,21 @@ impl Request {
         }
     }
 
+    /// Whether this request's answer may quote what another program printed.
+    /// The others' answers are loopherd's own lines, which clients read names
+    /// from, or a value of the herd file, which the herd's log already holds.
+    fn may_quote_a_command(&self) -> bool {
+        !matches!(
+            self,
+            Request::HerdGet { .. }
+                | Request::Reserve { .. }
+                | Request::ShepherdTell { .. }
+                | Request::ShepherdWithdraw { .. }
+                | Request::ShepherdClaim { .. }
+                | Request::ShepherdReply { .. }
+        )
+    }
+
     /// The member a host verb writes; `None` for the other verbs.
     fn host_member(&self) -> Option<&str> {
         match self {
@@ -357,42 +373,41 @@ impl Request {
 
     /// The request `body` holds, or why it can't be run.
     pub fn parse(body: &Value) -> Result<Request, String> {
-        let text = |key: &str| {
-            body[key]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| format!("a {} request needs {key}", body["verb"]))
-        };
+        fn needed<T: serde::de::DeserializeOwned>(
+            body: &Value,
+            key: &str,
+            what: &str,
+        ) -> Result<T, String> {
+            T::deserialize(&body[key])
+                .map_err(|_| format!("refused: a {} request needs {key}, {what}", body["verb"]))
+        }
         fn parsed<T: serde::de::DeserializeOwned>(body: &Value, key: &str) -> Result<T, String> {
-            serde_json::from_value(body[key].clone())
+            T::deserialize(&body[key])
                 .map_err(|e| format!("refused: a {} request's {key}: {e}", body["verb"]))
         }
-        let message = || {
-            body["seq"]
-                .as_u64()
-                .ok_or_else(|| format!("refused: a {} request needs seq", body["verb"]))
-        };
-        let flag = |key: &str| body[key].as_bool().unwrap_or(false);
-        let ready_timeout = || match body["ready_timeout"].as_u64() {
-            None => Ok(60),
-            Some(secs) if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
-            Some(secs) => Err(format!(
+        let text = |key: &str| needed::<String>(body, key, "a string");
+        let flag = |key: &str| needed::<bool>(body, key, "true or false");
+        let number = |key: &str| needed::<u64>(body, key, "a whole number");
+        let ready_timeout = || match number("ready_timeout")? {
+            secs if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
+            secs => Err(format!(
                 "refused: a {} request's ready_timeout of {secs}s is over the {}s a request may ask for",
                 body["verb"],
                 broker::MAX_READY_TIMEOUT_SECS
             )),
         };
+        needed::<Option<String>>(body, "host", "a host label, when it has one")?;
         match body["verb"].as_str() {
             Some("tell") => Ok(Request::Tell {
                 member: text("member")?,
                 text: text("text")?,
             }),
             Some("feed") => Ok(Request::Feed {
-                dry_run: body["dry_run"].as_bool().unwrap_or(false),
+                dry_run: flag("dry_run")?,
                 ready_timeout: ready_timeout()?,
             }),
             Some("pause") => Ok(Request::Pause {
-                reason: body["reason"].as_str().map(str::to_string),
+                reason: needed(body, "reason", "a string or null")?,
             }),
             Some("resume") => Ok(Request::Resume),
             Some("mark_read") => Ok(Request::MarkRead),
@@ -406,10 +421,7 @@ impl Request {
             }),
             Some("mailbox_append") => Ok(Request::MailboxAppend {
                 member: text("member")?,
-                index: body["index"]
-                    .as_u64()
-                    .ok_or_else(|| "a mailbox_append request needs index".to_string())?
-                    as usize,
+                index: number("index")? as usize,
                 entry: parsed(body, "entry")?,
             }),
             Some("mark_set") => Ok(Request::MarkSet {
@@ -434,27 +446,25 @@ impl Request {
             }),
             Some("add") => Ok(Request::Add {
                 template: text("template")?,
-                params: match body["params"].is_null() {
-                    true => vec![],
-                    false => parsed(body, "params")?,
-                },
-                dry_run: flag("dry_run"),
+                params: needed(body, "params", "a list of strings")?,
+                dry_run: flag("dry_run")?,
                 ready_timeout: ready_timeout()?,
             }),
             Some("retire") => Ok(Request::Retire {
                 member: text("member")?,
-                close: flag("close"),
-                force: flag("force"),
+                close: flag("close")?,
+                force: flag("force")?,
             }),
             Some("release") => Ok(Request::Release {
                 member: text("member")?,
-                keep_branch: flag("keep_branch"),
-                drop_branch: flag("drop_branch"),
+                keep_branch: flag("keep_branch")?,
+                drop_branch: flag("drop_branch")?,
             }),
             Some("restart") => Ok(Request::Restart {
                 member: text("member")?,
-                force: flag("force"),
-                resume_only: flag("resume_only"),
+                force: flag("force")?,
+                resume_only: needed::<Option<bool>>(body, "resume_only", "true or false")?
+                    .unwrap_or(false),
             }),
             Some("note") => Ok(Request::Note {
                 member: text("member")?,
@@ -486,14 +496,14 @@ impl Request {
                 },
             }),
             Some("shepherd_withdraw") => Ok(Request::ShepherdWithdraw {
-                message: message()?,
+                message: number("seq")?,
             }),
             Some("shepherd_claim") => Ok(Request::ShepherdClaim {
-                message: message()?,
+                message: number("seq")?,
                 shepherd: text("shepherd")?,
             }),
             Some("shepherd_reply") => Ok(Request::ShepherdReply {
-                message: message()?,
+                message: number("seq")?,
                 shepherd: text("shepherd")?,
                 text: shepherd_mail::checked_text("a shepherd's reply", &text("text")?)?,
             }),
@@ -739,7 +749,7 @@ impl Requests {
         {
             let verb = body["verb"].as_str().unwrap_or_default();
             let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
-                true => desk.run(log, herd, &body),
+                true => desk.run_caught(log, herd, &body),
                 false => {
                     let refused = Done {
                         code: REFUSED,
@@ -1152,6 +1162,27 @@ impl Desk<'_> {
         }
     }
 
+    /// Runs `body` as [`Desk::run`] does; one that panics is answered as
+    /// failed, so the requests behind it still run.
+    fn run_caught(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
+        catch_unwind(AssertUnwindSafe(|| self.run(log, herd, body))).unwrap_or_else(|panic| {
+            let why = match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+                (Some(why), _) => why,
+                (_, Some(why)) => why.as_str(),
+                _ => "no reason given",
+            };
+            let done = Done {
+                code: 1,
+                message: format!(
+                    "loopherd panicked running this request, which may have half run: {}",
+                    without_secrets(why)
+                ),
+                unreached: false,
+            };
+            (done, None)
+        })
+    }
+
     /// Runs `body`, a request in `herd`'s log, on this host.
     fn run(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         let request = match Request::parse(body) {
@@ -1178,6 +1209,7 @@ impl Desk<'_> {
             }
         };
         let mut logged = None;
+        let may_quote_a_command = request.may_quote_a_command();
         let ran = match request {
             Request::Tell { member, text } => self.tell(herd, &member, text, &actor, &mut kept),
             Request::Feed {
@@ -1245,9 +1277,13 @@ impl Desk<'_> {
             kept.0.push(format!("{e:#}"));
             1
         });
+        let said = kept.0.join("\n");
         let done = Done {
             code,
-            message: kept.0.join("\n"),
+            message: match may_quote_a_command {
+                true => without_secrets(&said),
+                false => said,
+            },
             unreached: false,
         };
         (done, logged)
@@ -2497,7 +2533,10 @@ mod tests {
             [
                 (0, "false".into()),
                 (1, "lead.install is not set in gamma".into()),
-                (2, "a \"herd_get\" request needs key".into()),
+                (
+                    2,
+                    "refused: a \"herd_get\" request needs key, a string".into()
+                ),
             ]
         );
     }
@@ -2987,7 +3026,7 @@ mod tests {
 
         pass(
             "phone-1",
-            json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": 5}),
+            json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 5}),
         );
         assert!(
             entry().is_some_and(|r| !r.retired),
@@ -3011,7 +3050,7 @@ mod tests {
         );
         pass(
             "phone-3",
-            json!({"kind": "request", "verb": "release", "member": "pr-7"}),
+            json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": false}),
         );
 
         let released = entry().and_then(|r| r.outcome);
@@ -3101,7 +3140,7 @@ mod tests {
         desktops.host = Some("desktop".into());
         host.desk().authority.ledger_mut().record(desktops).unwrap();
         let mut requests = joined_as_laptop(&host);
-        let retire = |member: &str| json!({"kind": "request", "verb": "retire", "member": member, "force": true});
+        let retire = |member: &str| json!({"kind": "request", "verb": "retire", "member": member, "close": false, "force": true});
         host.send("alpha", "phone-1", to_laptop_as("operator", retire("lh-1")));
         host.send("alpha", "phone-2", to_laptop_as("owner", retire("lh-2")));
         host.send(
@@ -3109,7 +3148,7 @@ mod tests {
             "phone-3",
             to_laptop_as(
                 "operator",
-                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"]}),
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 5}),
             ),
         );
         assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
@@ -3136,7 +3175,7 @@ mod tests {
         let mut laptops = member("lh-2", "alpha");
         laptops.host = Some("laptop".into());
         host.desk().authority.ledger_mut().record(laptops).unwrap();
-        let verb = |verb: &str, member: &str| json!({"kind": "request", "verb": verb, "member": member, "force": true});
+        let verb = |verb: &str, member: &str| json!({"kind": "request", "verb": verb, "member": member, "close": false, "force": true, "keep_branch": false, "drop_branch": false});
         for (n, (herd, person, request)) in [
             ("alpha", "p-bob", verb("retire", "lh-1")),
             ("alpha", "p-olive", verb("retire", "lh-2")),
@@ -3177,7 +3216,7 @@ mod tests {
         lh_1.host = Some("laptop".into());
         host.desk().authority.ledger_mut().record(lh_1).unwrap();
         let retire = |actor: Value| {
-            json!({"kind": "request", "verb": "retire", "member": "lh-1", "force": true,
+            json!({"kind": "request", "verb": "retire", "member": "lh-1", "close": false, "force": true,
                    "host": "laptop", "actor": actor})
         };
         host.send(
@@ -3207,12 +3246,13 @@ mod tests {
             "phone-1",
             to_laptop_as(
                 "owner",
-                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "ready_timeout": forever}),
+                json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": forever}),
             ),
         );
         host.send("alpha", "phone-2", tell_to("laptop", "rebase"));
         assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
-        let feed = json!({"kind": "request", "verb": "feed", "ready_timeout": forever});
+        let feed =
+            json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": forever});
         host.send("beta", "phone-3", feed);
         host.pass(&mut Requests::new(Writer::Authority, None));
 
@@ -3225,6 +3265,195 @@ mod tests {
         assert_eq!(codes(&host, "alpha")[0], (2, over("add")));
         assert_eq!(codes(&host, "alpha")[1].0, 0);
         assert_eq!(codes(&host, "beta"), [(2, over("feed"))]);
+    }
+
+    #[test]
+    fn a_request_missing_a_field_or_holding_one_of_the_wrong_type_is_refused_and_runs_nothing() {
+        let malformed = [
+            (json!({"verb": "feed", "ready_timeout": 5}), "dry_run"),
+            (
+                json!({"verb": "feed", "dry_run": "yes", "ready_timeout": 5}),
+                "dry_run",
+            ),
+            (json!({"verb": "feed", "dry_run": true}), "ready_timeout"),
+            (
+                json!({"verb": "feed", "dry_run": true, "ready_timeout": "5"}),
+                "ready_timeout",
+            ),
+            (json!({"verb": "tell", "member": "lh-1"}), "text"),
+            (json!({"verb": "tell", "member": 1, "text": "hi"}), "member"),
+            (
+                json!({"verb": "tell", "member": "lh-1", "text": "hi", "host": 7}),
+                "host",
+            ),
+            (json!({"verb": "pause", "reason": 7}), "reason"),
+            (
+                json!({"verb": "add", "template": "pr", "dry_run": false, "ready_timeout": 5}),
+                "params",
+            ),
+            (
+                json!({"verb": "add", "template": "pr", "params": [7], "dry_run": false, "ready_timeout": 5}),
+                "params",
+            ),
+            (
+                json!({"verb": "retire", "member": "lh-1", "close": false}),
+                "force",
+            ),
+            (
+                json!({"verb": "release", "member": "lh-1", "keep_branch": true}),
+                "drop_branch",
+            ),
+            (json!({"verb": "restart", "member": "lh-1"}), "force"),
+            (
+                json!({"verb": "shepherd_reply", "shepherd": "s", "text": "hi"}),
+                "seq",
+            ),
+            (
+                json!({"verb": "restart", "member": "lh-1", "force": true, "resume_only": 1}),
+                "resume_only",
+            ),
+        ];
+        let host = Host::new();
+        for (n, (body, _)) in malformed.iter().enumerate() {
+            let mut body = body.clone();
+            body["kind"] = json!("request");
+            host.send("alpha", &format!("laptop-{n}"), body);
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answered = codes(&host, "alpha");
+        assert_eq!(answered.len(), malformed.len());
+        for ((code, message), (body, field)) in answered.iter().zip(&malformed) {
+            let verb = &body["verb"];
+            let refusal = format!("refused: a {verb} request needs {field}, ");
+            assert_eq!(*code, 2, "{body}: {message}");
+            assert!(message.starts_with(&refusal), "{body}: {message}");
+        }
+        assert_eq!(host.herdr.mutations(), 0);
+        assert!(host.desk().authority.paused().all().unwrap().is_empty());
+    }
+
+    /// Herd `gamma`, whose queue source is the shell command `source`.
+    fn with_source(host: &Host, source: &str) {
+        let definition = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"p\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = {source:?}\nmax = 2\n",
+            host.state().join("repo").to_str().unwrap(),
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        authority.herds().create("gamma", &definition, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_source_errors_token_never_reaches_the_answer() {
+        let host = Host::new();
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        with_source(
+            &host,
+            &format!("echo 'GET /cards failed: Authorization: Bearer {token}' >&2; exit 3"),
+        );
+        let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
+        host.send("gamma", "laptop-1", feed);
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let (code, message) = done_of(&host, "gamma");
+        assert_eq!(code, 1, "{message}");
+        assert!(message.contains("GET /cards failed"), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(!message.contains(token), "{message}");
+    }
+
+    #[test]
+    fn a_reserve_of_a_long_name_still_names_it_whole() {
+        let host = desk();
+        let name = "fix-lh1294-serves-request-runner";
+        host.send("alpha", "laptop-1", reserve(name, "laptop"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            done_of(&host, "alpha"),
+            (0, format!("reserved {name} for laptop"))
+        );
+    }
+
+    #[test]
+    fn a_request_that_panics_is_answered_as_failed_and_the_next_one_runs() {
+        struct Panicking;
+        impl Procs for Panicking {
+            fn exe(&self, _: u32) -> Option<PathBuf> {
+                panic!("token=hunter22")
+            }
+            fn parent(&self, _: u32) -> Option<u32> {
+                panic!("token=hunter22")
+            }
+            fn start(&self, _: u32) -> Option<u64> {
+                panic!("token=hunter22")
+            }
+            fn cmdline(&self, _: u32) -> Option<Vec<String>> {
+                panic!("token=hunter22")
+            }
+            fn resolve(&self, _: u32, _: &str) -> Option<PathBuf> {
+                panic!("token=hunter22")
+            }
+        }
+        let host = Host::new();
+        let mut led = member("lead-1", "alpha");
+        led.role = Some(crate::ledger::Role::Lead);
+        led.process = Some(me());
+        host.desk().authority.ledger_mut().record(led).unwrap();
+        let retire = json!({"kind": "request", "verb": "retire", "member": "lead-1", "close": false, "force": true});
+        host.send("alpha", "laptop-1", retire);
+        host.send("alpha", "laptop-2", tell("rebase"));
+        let desk = Desk {
+            procs: &Panicking,
+            ..host.desk()
+        };
+
+        let failed = Requests::new(Writer::Authority, None).pass(&*host.log, &desk);
+
+        assert_eq!(failed, Vec::<String>::new());
+        assert_eq!(
+            codes(&host, "alpha"),
+            [
+                (
+                    1,
+                    "loopherd panicked running this request, which may have half run: [redacted]"
+                        .into()
+                ),
+                (0, "told lh-1; it's working".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_runner_whose_answer_fails_to_append_runs_and_answers_the_rest_once_the_log_is_back() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        for n in 1..=3 {
+            let request = tell(&format!("tell {n}"));
+            remote
+                .append("alpha", &format!("laptop-{n}"), request)
+                .unwrap();
+        }
+        let mut requests = Requests::new(Writer::Device("desktop".into()), None);
+        remote.refuse_answers(Some("connection reset"));
+        assert_eq!(requests.pass(&remote, &remote_desk(&host)).len(), 1);
+        assert_eq!(host.dones("alpha"), []);
+
+        remote.refuse_answers(None);
+        assert!(requests.pass(&remote, &remote_desk(&host)).is_empty());
+
+        let prompts: Vec<String> = host.herdr.prompts().into_iter().map(|(_, p)| p).collect();
+        assert_eq!(prompts, ["tell 1", "tell 2", "tell 3"]);
+        let answered: Vec<Value> = host
+            .dones("alpha")
+            .into_iter()
+            .map(|(_, done)| done["request"].clone())
+            .collect();
+        assert_eq!(answered, [json!(1), json!(2), json!(3)]);
     }
 
     #[test]
