@@ -565,11 +565,13 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// that name's history; a joined machine's would start over, so it may not.
 pub fn ensure_name_here(ledger: &dyn Ledger, name: &str) -> Result<()> {
     let entries = ledger.entries().context("ledger")?;
-    match entries
-        .get(name)
-        .filter(|r| !r.retired || ledger.joined())
-        .and_then(|r| r.hosted_elsewhere(ledger.host()))
-    {
+    let live_elsewhere = || {
+        entries
+            .get(name)
+            .filter(|r| !r.retired)
+            .and_then(|r| r.hosted_elsewhere(ledger.host()))
+    };
+    match ledger.held_elsewhere(name).or_else(live_elsewhere) {
         Some(host) => bail!("{name} runs on {host}; pick another name, or start it there"),
         None => Ok(()),
     }

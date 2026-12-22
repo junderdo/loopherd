@@ -81,6 +81,17 @@ impl Laptop {
         laptop
     }
 
+    /// The fold of herd `alpha` as a later sync leaves it, with `members`.
+    fn sync_members(&self, members: Value) {
+        let key: [u8; 32] = Sha256::digest(URL).into();
+        let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = self.state().join("authority/cursors").join(prefix);
+        let path = path.join("alpha");
+        let mut synced: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        synced["state"]["ledger"] = members;
+        fs::write(path, synced.to_string()).unwrap();
+    }
+
     /// Marks herd `alpha` as published by `device`, as a sync that read its
     /// log does, on an authority another machine serves when `self_hosted`.
     fn published_by(self, device: &str, self_hosted: bool) -> Laptop {
@@ -308,6 +319,61 @@ fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
         .map(|(_, member)| member.to_string())
         .collect();
     assert!(members.iter().all(|m| m == "pr-7"), "{members:?}");
+}
+
+/// A laptop that retired its own `pr-1`, whose name the desktop then reused.
+fn laptop_whose_retired_name_the_desktop_reused() -> Laptop {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "1"], ""));
+    succeeded(&laptop.run(&["retire", "pr-1"], ""));
+    laptop.sync_members(desktop_member("pr-1"));
+    laptop
+}
+
+#[test]
+fn a_name_the_desktop_reused_is_refused_before_a_tab_is_created() {
+    let laptop = laptop_whose_retired_name_the_desktop_reused();
+    let calls = laptop.root.path().join("herdr-calls");
+    let logging = format!("#!/bin/sh\necho \"$1 $2\" >> '{}'\n", calls.display());
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        HERDR.replacen("#!/bin/sh\n", &logging, 1),
+    );
+    let ledger = laptop.ledger();
+
+    let out = laptop.run(&["add", "alpha", "pr", "1"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let calls = fs::read_to_string(calls).unwrap_or_default();
+    assert!(!calls.contains("tab create"), "{calls}");
+    assert!(err.contains("pr-1 runs on desktop.lan"), "{err}");
+    assert_eq!(laptop.ledger(), ledger);
+}
+
+#[test]
+fn a_name_the_desktop_reused_is_read_as_the_desktops_member() {
+    let laptop = laptop_whose_retired_name_the_desktop_reused();
+
+    for args in [&["read", "pr-1"][..], &["retire", "pr-1"]] {
+        let out = laptop.run(args, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("pr-1 runs on desktop.lan"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_name_the_desktop_reused_queues_no_write_for_the_desktops_member() {
+    let laptop = laptop_whose_retired_name_the_desktop_reused();
+    let before = laptop.outbox().len();
+
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    assert_eq!(
+        verbs(&laptop.outbox()[before..]),
+        [("member_set", "pr-7"), ("mailbox_append", "pr-7")]
+    );
 }
 
 #[test]

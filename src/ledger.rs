@@ -317,6 +317,11 @@ pub trait Ledger {
     fn joined(&self) -> bool {
         false
     }
+    /// The host whose member holds `name`, retired or not, on a joined
+    /// machine, even while this machine's own record of it is the one shown.
+    fn held_elsewhere(&self, _name: &str) -> Option<&str> {
+        None
+    }
 }
 
 /// The ledger entries `remove_herd` changed, by name.
@@ -448,10 +453,18 @@ impl FileLedger {
     /// Fails while another host's member holds `name`, retired or not: the
     /// authority's stores for it continue that member's history.
     fn refuse_others(&self, name: &str) -> Result<()> {
-        let elsewhere = self.others.as_ref().and_then(|others| others.get(name));
-        match elsewhere.and_then(|r| r.host.as_deref()) {
+        match self.held_elsewhere(name) {
             Some(host) => anyhow::bail!("{name} runs on {host}; run it there"),
             None => Ok(()),
+        }
+    }
+
+    /// This ledger showing only this machine's own members, even one whose
+    /// name another host reused.
+    pub fn own(&self) -> Self {
+        FileLedger {
+            others: self.others.as_ref().map(|_| Arc::default()),
+            ..self.clone()
         }
     }
 
@@ -550,9 +563,19 @@ impl Ledger for FileLedger {
         self.others.is_some()
     }
 
+    fn held_elsewhere(&self, name: &str) -> Option<&str> {
+        self.others.as_ref()?.get(name)?.host.as_deref()
+    }
+
+    /// Another host's record shows over this machine's retired one of the
+    /// same name: that host reused the name since.
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
         let mut entries = self.others.as_deref().cloned().unwrap_or_default();
-        entries.extend(self.load()?);
+        for (name, own) in self.load()? {
+            if !own.retired || !entries.contains_key(&name) {
+                entries.insert(name, own);
+            }
+        }
         Ok(entries)
     }
 
@@ -856,6 +879,36 @@ mod tests {
         assert_eq!(format!("{refused:#}"), "d runs on desk; run it there");
         assert!(ledger.joined());
         assert!(!FileLedger::new(dir.path().join("own.json")).joined());
+    }
+
+    #[test]
+    fn another_hosts_record_shows_over_this_machines_retired_one_but_not_its_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut own = FileLedger::hosted(path.clone(), Some("laptop".into()));
+        for (name, retired) in [("old", true), ("live", false)] {
+            own.record(AgentRecord {
+                host: Some("laptop".into()),
+                retired,
+                ..record(name, true)
+            })
+            .unwrap();
+        }
+        let on_desk = |name: &str| AgentRecord {
+            host: Some("desk".into()),
+            ..record(name, true)
+        };
+        let others = ["old", "live"].map(|name| (name.to_string(), on_desk(name)));
+        let ledger = FileLedger::beside(path, "laptop".into(), others.into());
+
+        let entries = ledger.entries().unwrap();
+
+        assert_eq!(entries["old"].host.as_deref(), Some("desk"));
+        assert_eq!(entries["live"].host.as_deref(), Some("laptop"));
+        for name in ["old", "live"] {
+            let err = crate::spawn::ensure_name_here(&ledger, name).unwrap_err();
+            assert!(format!("{err:#}").contains("runs on desk"), "{err:#}");
+        }
     }
 
     #[test]
