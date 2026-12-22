@@ -3807,6 +3807,16 @@ fn pane_ids(server: &IsolatedServer) -> Vec<String> {
     ids
 }
 
+fn wait_for_pane_ids(server: &IsolatedServer, expected: &[&str]) {
+    for _ in 0..50 {
+        if pane_ids(server) == expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(pane_ids(server), expected);
+}
+
 #[test]
 fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
     if !live_enabled() {
@@ -3894,15 +3904,9 @@ fn a_view_typed_into_a_pane_comes_back_in_its_place_after_herdr_restarts() {
     let (_, env) = server.view();
     let after = var(&env, "HERDR_PANE_ID").unwrap().to_string();
     assert_eq!(var(&env, "HERDR_TAB_ID"), Some("w1:t1"));
-    let mut expected = vec!["w1:p2".to_string(), after];
+    let mut expected = ["w1:p2", after.as_str()];
     expected.sort();
-    for _ in 0..50 {
-        if pane_ids(&server) == expected {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert_eq!(pane_ids(&server), expected);
+    wait_for_pane_ids(&server, &expected);
 }
 
 #[test]
@@ -3915,6 +3919,7 @@ fn a_view_quit_with_q_before_herdr_restarts_stays_closed() {
     server.ok(&["pane", "send-text", &pane, "q"]);
     server.wait_for_loopherds(0);
     assert!(!view_record(&server, &pane).exists());
+    wait_for_pane_ids(&server, &["w1:p1", "w1:p2"]);
 
     server.restart();
 

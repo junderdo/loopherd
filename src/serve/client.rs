@@ -327,7 +327,7 @@ impl Pairing {
     /// the server presented, so it can't be pasted back as a pin.
     pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
         let mut stream = tls_stream(&address, &client_config(None)?)?;
-        stream.conn.complete_io(&mut stream.sock)?;
+        shake_hands(&mut stream)?;
         let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
             anyhow::bail!("the authority showed no certificate");
         };
@@ -455,6 +455,24 @@ fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogE
     tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     let conn = ClientConnection::new(tls.clone(), address.name.clone()).map_err(transport)?;
     Ok(StreamOwned::new(conn, tcp))
+}
+
+fn shake_hands(stream: &mut Stream) -> Result<()> {
+    match stream.conn.complete_io(&mut stream.sock) {
+        Ok(_) => Ok(()),
+        Err(e) if is_read_timeout(&e) => {
+            Err(transport("it accepted the connection but never answered").into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A socket's read timeout is `WouldBlock` on Unix and `TimedOut` on Windows.
+fn is_read_timeout(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 /// Sends one HTTP request and reads the reply to the end: its status and JSON body.
@@ -702,17 +720,14 @@ impl ServerCertVerifier for Pinned {
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind, Result};
+    use std::net::TcpListener;
     use std::time::Duration;
     #[cfg(target_os = "linux")]
-    use std::{
-        net::{TcpListener, TcpStream},
-        os::fd::AsRawFd,
-        time::Instant,
-    };
+    use std::{net::TcpStream, os::fd::AsRawFd, time::Instant};
 
     #[cfg(target_os = "linux")]
     use super::Pairing;
-    use super::{CONNECT_TRIES, retry_port_clashes};
+    use super::{CONNECT_TRIES, client_config, retry_port_clashes, shake_hands, tls_stream};
 
     /// Retries a connect that fails `failures` times with `kind`, then succeeds; returns the outcome and the tries made.
     fn retried(failures: u32, kind: ErrorKind) -> (Result<()>, u32) {
@@ -759,7 +774,34 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
         let queued = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        wait_until_queued(&listener);
         (listener, queued)
+    }
+
+    /// A connect can return before the kernel queues its connection, and until then the queue has room for another.
+    #[cfg(target_os = "linux")]
+    fn wait_until_queued(listener: &TcpListener) {
+        let mut waiting = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut waiting, 1, 10_000) }, 1);
+    }
+
+    #[test]
+    fn an_authority_that_accepts_but_never_answers_is_unreachable() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap().into();
+        let mut stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
+        stream
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(
+            shake_hands(&mut stream).unwrap_err().to_string(),
+            "the authority is unreachable: it accepted the connection but never answered"
+        );
     }
 
     #[test]

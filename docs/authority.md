@@ -913,6 +913,10 @@ loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
   is dropping the traffic, or the address is wrong. Check the Hyper-V rule
   above, that mirrored mode is on (`ip -4 addr` in WSL shows the LAN
   address), and that both machines are on the same network.
+- **It waits about 30 seconds, then `it accepted the connection but never
+  answered`:** something listens at that address, but `serve` is stuck or
+  overloaded, or another program holds the port. Check `serve` on the host
+  and restart it if it's stuck.
 
 ## Out of scope here
 
