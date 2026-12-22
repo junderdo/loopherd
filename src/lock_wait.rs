@@ -129,6 +129,12 @@ impl LockWaits {
             .map(drop)
     }
 
+    /// Clears `wait` alone, so one its name started since stays.
+    pub fn drop_wait(&self, wait: &Wait) -> Result<()> {
+        self.change(|waits| waits.retain(|w| !same_wait(w, wait)))
+            .map(drop)
+    }
+
     /// Runs `f` on the waits under the store's lock and writes them back,
     /// returning them and what `f` did.
     fn change<R>(&self, f: impl FnOnce(&mut Vec<Wait>) -> R) -> Result<(Vec<Wait>, R)> {
