@@ -17,6 +17,7 @@ use crate::context;
 use crate::handoff::FileHandoffs;
 use crate::ledger::Process;
 use crate::lock::Lock;
+use crate::replace;
 use crate::report::Stop;
 
 /// Where the shepherd's Claude runs. A `/clear` keeps the process.
@@ -177,8 +178,7 @@ fn write(s: &FileShepherd, record: &Record) -> Result<()> {
     fs::create_dir_all(state).with_context(written)?;
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, record).with_context(written)?;
-    temp.persist(&path).with_context(written)?;
-    Ok(())
+    replace::persist(temp.into_temp_path(), &path).with_context(written)
 }
 
 /// The last record's place and the shell its pane ran, used or not.
@@ -480,6 +480,40 @@ fn parse(input: &[u8]) -> Option<(String, String)> {
     let source = input.get("source")?.as_str()?;
     let session = input.get("session_id")?.as_str()?;
     (!session.is_empty()).then(|| (source.to_string(), session.to_string()))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_record_saved_while_another_process_reads_the_last_one_waits_the_reader_out() {
+        let state = tempfile::tempdir().unwrap();
+        let shepherd = FileShepherd::new(state.path());
+        let place = Place {
+            pane: "w1:p1".into(),
+            socket: "herdr.sock".into(),
+            process: Process {
+                pid: 30,
+                start: 300,
+            },
+        };
+        let save = |session| record(&shepherd, &place, None, session, SystemTime::now());
+        save("first").unwrap();
+        let reader = fs::File::open(shepherd.record_path()).unwrap();
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(reader);
+            });
+            save("second").unwrap();
+        });
+
+        assert_eq!(last_record(&shepherd).unwrap().session, "second");
+    }
 }
 
 #[cfg(all(test, unix))]

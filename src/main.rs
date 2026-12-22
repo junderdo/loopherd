@@ -54,6 +54,7 @@ mod prompt;
 mod read;
 mod references;
 mod release;
+mod replace;
 mod report;
 mod requester;
 mod restart;
