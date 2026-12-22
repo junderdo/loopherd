@@ -4795,24 +4795,20 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         herd_state::fold,
         SERVE_WAIT,
     )?);
-    let mut running = serve::start(serve::Config {
+    let running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
         request_timeout: serve::REQUEST_TIMEOUT,
         log: log.clone(),
     })?;
-    std::thread::spawn(move || {
-        let never = Arc::new(AtomicBool::new(false));
-        let (label, people) = (Writer::Authority, People::Local);
-        if let Err(e) = run_host_loop(&*log, None, label, None, people, REQUEST_POLL, never) {
-            eprintln!("loopherd: no request will run and nothing is published: {e:#}");
-        }
-    });
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
         eprintln!("serving herd logs on {addr}, certificate sha256 {certificate}");
     }
-    running.wait();
+    let never = Arc::new(AtomicBool::new(false));
+    let (label, people) = (Writer::Authority, People::Local);
+    run_host_loop(&*log, None, label, None, people, REQUEST_POLL, never)
+        .context("run requests and publish the herds")?;
     Ok(0)
 }
 

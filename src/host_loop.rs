@@ -51,7 +51,8 @@ pub struct HostLoop<'a> {
 impl HostLoop<'_> {
     /// Runs requests and publishes until `stop` is set. The two run apart,
     /// so a long `feed` never holds up the panes; a request running when the
-    /// stop comes finishes and is answered first.
+    /// stop comes finishes and is answered first. If either panics, the other
+    /// stops and the panic goes on, so no client waits on a loop half dead.
     pub fn run(&self, stop: Arc<AtomicBool>) {
         let mut requests =
             Requests::new(self.label.clone(), self.places.clone()).stopping(stop.clone());
@@ -65,14 +66,21 @@ impl HostLoop<'_> {
             }
         };
         std::thread::scope(|scope| {
-            let runner = scope.spawn(|| {
-                while !stop.load(Ordering::SeqCst) {
-                    for failure in requests.pass(log, desk) {
-                        eprintln!("loopherd: {failure}");
-                    }
-                    std::thread::sleep(poll);
-                }
-            });
+            let runner = std::thread::Builder::new()
+                .name("requests".into())
+                .spawn_scoped(scope, || {
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        while !stop.load(Ordering::SeqCst) {
+                            for failure in requests.pass(log, desk) {
+                                eprintln!("loopherd: {failure}");
+                            }
+                            std::thread::sleep(poll);
+                        }
+                    }));
+                    stop.store(true, Ordering::SeqCst);
+                    ran
+                })
+                .expect("start the requests thread");
             let published = catch_unwind(AssertUnwindSafe(|| {
                 mirror::run(
                     &mirror,
@@ -83,11 +91,9 @@ impl HostLoop<'_> {
                     &follow,
                 )
             }));
-            // A publisher that panicked stops the runner too, once its request is answered.
             stop.store(true, Ordering::SeqCst);
-            // A runner that panicked has said so on stderr; stopping goes on as usual.
-            let _ = runner.join();
-            if let Err(panic) = published {
+            let ran = runner.join().and_then(|ran| ran);
+            if let Err(panic) = published.and(ran) {
                 resume_unwind(panic);
             }
         });
@@ -304,7 +310,7 @@ mod tests {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herd::Paths;
-    use crate::herd_log::InProcessLog;
+    use crate::herd_log::{InProcessLog, LogError};
     use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
     use crate::ledger::Process;
     use crate::process::Procs;
@@ -402,6 +408,71 @@ mod tests {
             herdr.prompts(),
             [("lh-1".to_string(), "rebase".to_string())]
         );
+    }
+
+    /// A log that panics when the runner asks for its herds.
+    struct Panicking;
+
+    impl HerdLog for Panicking {
+        fn append(
+            &self,
+            herd: &str,
+            _: &str,
+            _: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            Err(LogError::UnknownHerd(herd.into()))
+        }
+
+        fn read_after(&self, _: &str, _: u64) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            Ok(vec![])
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            Err(LogError::UnknownHerd(herd.into()))
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            match std::thread::current().name() {
+                Some("requests") => panic!("the runner's log broke"),
+                _ => Ok(vec![]),
+            }
+        }
+
+        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_runner_that_dies_ends_the_whole_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]);
+        let paths = Paths::under(dir.path());
+        let authority = EmbeddedAuthority::at(dir.path());
+        let host = HostLoop {
+            log: &Panicking,
+            hosting: None,
+            label: Writer::Authority,
+            desk: crate::test_fakes::desk(authority, &paths, &herdr, People::Local),
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            places: None,
+            request_poll: Duration::from_millis(10),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ended, received) = std::sync::mpsc::channel();
+
+        let in_time = std::thread::scope(|scope| {
+            let stopping = stop.clone();
+            scope.spawn(move || {
+                let ran = catch_unwind(AssertUnwindSafe(|| host.run(stopping)));
+                ended.send(ran.is_err()).unwrap();
+            });
+            let in_time = received.recv_timeout(Duration::from_secs(10));
+            stop.store(true, Ordering::SeqCst);
+            in_time
+        });
+
+        assert_eq!(in_time, Ok(true));
     }
 
     /// The `request` bodies `log` holds for `herd`, as `(write_id, verb)`.

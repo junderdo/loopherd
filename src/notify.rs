@@ -461,22 +461,14 @@ pub fn summary(question: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
     let words: Vec<&str> = first.split_whitespace().collect();
-    let as_written = redacted(&words);
-    let ascii_quoted: Vec<String> = words.iter().map(|word| ascii_quoted(word)).collect();
-    let ascii_quoted = redacted(&ascii_quoted.iter().map(String::as_str).collect::<Vec<_>>());
-    let either: Vec<Shown> = as_written
-        .iter()
-        .zip(&ascii_quoted)
-        .map(|pair| match pair {
-            (Shown::Word, &shown) | (&shown, _) => shown,
-        })
-        .collect();
+    let (as_written, either) = both_readings(&words, token_shaped);
     let mut line = String::new();
     let mut room = MAX_TEXT;
     let mut cut = false;
     for (i, word) in words.iter().enumerate() {
-        let written = piece(i, word, as_written[i]);
-        let shown = piece(i, word, either[i]);
+        let space = if i == 0 { "" } else { " " };
+        let written = piece(space, word, as_written[i]);
+        let shown = piece(space, word, either[i]);
         let length = written.chars().count();
         if length > room {
             match written == shown {
@@ -496,9 +488,45 @@ pub fn summary(question: &str) -> String {
     }
 }
 
-/// The `i`th word as it adds to the line, with the space before it.
-fn piece(i: usize, word: &str, shown: Shown) -> String {
-    let space = if i == 0 { "" } else { " " };
+/// `text` whole, spacing and line breaks kept, with what [`summary`] hides hidden
+/// in each line, except that a long name of plain words and numbers, such as the
+/// branch `fix-LH-1294-serve-request-runner`, is shown unless a key makes it a value.
+pub fn without_secrets(text: &str) -> String {
+    let lines: Vec<String> = text.split('\n').map(line_without_secrets).collect();
+    lines.join("\n")
+}
+
+fn line_without_secrets(line: &str) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (_, shown) = both_readings(&words, |word| token_shaped(word) && !is_plain_name(word));
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    for (word, shown) in words.iter().zip(shown) {
+        let (space, from_word) = rest.split_at(rest.len() - rest.trim_start().len());
+        out.push_str(&piece(space, word, shown));
+        rest = &from_word[word.len()..];
+    }
+    out + rest
+}
+
+/// How each of `words` is shown as written, and with what reading its non-ASCII
+/// quotes as ASCII ones hides hidden too.
+fn both_readings(words: &[&str], is_token: fn(&str) -> bool) -> (Vec<Shown>, Vec<Shown>) {
+    let as_written = redacted(words, is_token);
+    let ascii_quoted: Vec<String> = words.iter().map(|word| ascii_quoted(word)).collect();
+    let ascii_quoted: Vec<&str> = ascii_quoted.iter().map(String::as_str).collect();
+    let either = as_written
+        .iter()
+        .zip(redacted(&ascii_quoted, is_token))
+        .map(|pair| match pair {
+            (Shown::Word, shown) | (&shown, _) => shown,
+        })
+        .collect();
+    (as_written, either)
+}
+
+/// The word as it adds to the line, with the `space` before it.
+fn piece(space: &str, word: &str, shown: Shown) -> String {
     match shown {
         Shown::Word => format!("{space}{}", without_userinfo(word)),
         Shown::Redacted(end) => format!("{space}[redacted]{}", last_chars(word, end)),
@@ -526,7 +554,7 @@ fn last_chars(word: &str, count: usize) -> &str {
 }
 
 /// How each of `words` is shown, by the key and value rules.
-fn redacted(words: &[&str]) -> Vec<Shown> {
+fn redacted(words: &[&str], is_token: fn(&str) -> bool) -> Vec<Shown> {
     let mut next = Next::Free;
     let mut runs: Vec<RunOn> = Vec::new();
     let mut shown_words = Vec::with_capacity(words.len());
@@ -558,7 +586,7 @@ fn redacted(words: &[&str]) -> Vec<Shown> {
                     clause_start(value)
                 }
                 Some((false, value)) => (Shown::redacted(), value_then(value)),
-                None if token_shaped(word) => (Shown::redacted(), key_named_by(word)),
+                None if is_token(word) => (Shown::redacted(), key_named_by(word)),
                 None => (Shown::Word, key_named_by(word)),
             },
         };
@@ -892,12 +920,29 @@ fn without_userinfo(word: &str) -> String {
 fn token_shaped(word: &str) -> bool {
     let token_char = |c: char| c.is_ascii_alphanumeric() || "_-+=".contains(c);
     word.split(|c| !token_char(c)).any(|part| {
-        let prefixed = TOKEN_PREFIXES.iter().any(|p| part.starts_with(p)) && part.len() >= 12;
+        let prefixed = has_token_prefix(part);
         let random = part.len() >= 24
             && part.contains(|c: char| c.is_ascii_digit())
             && part.contains(|c: char| c.is_ascii_alphabetic());
         prefixed || random
     })
+}
+
+fn has_token_prefix(part: &str) -> bool {
+    TOKEN_PREFIXES.iter().any(|p| part.starts_with(p)) && part.len() >= 12
+}
+
+/// Whether `word` holds no token prefix and, between its punctuation, only whole
+/// words and whole numbers, which a random token all but never does.
+fn is_plain_name(word: &str) -> bool {
+    let separated = |c: char| !(c.is_ascii_alphanumeric() || "_-+=".contains(c));
+    !word.split(separated).any(has_token_prefix)
+        && word
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .all(|part| {
+                part.chars().all(|c| c.is_ascii_digit())
+                    || part.chars().all(|c| c.is_ascii_alphabetic())
+            })
 }
 
 #[cfg(test)]
@@ -1351,6 +1396,22 @@ mod tests {
         );
 
         assert_eq!(launched[0].args[4..6], ["--body", "-- merge it?"]);
+    }
+
+    #[test]
+    fn a_text_without_secrets_keeps_its_lines_spacing_and_long_names() {
+        let text = "error:  released fix/LH-1294-pr-1024-follow-up-serve\n\n\
+                    \tGET https://me:pw@x.example/a failed \n\
+                    ghp_abcdefghijklmnopqrstuvwxyz0123456789, a1b2c3d4e5f6a7b8c9d0e1f2\n\
+                    API_TOKEN=correct-horse-battery-staple-42";
+
+        assert_eq!(
+            without_secrets(text),
+            "error:  released fix/LH-1294-pr-1024-follow-up-serve\n\n\
+             \tGET https://[redacted]@x.example/a failed \n\
+             [redacted] [redacted]\n\
+             [redacted]"
+        );
     }
 
     fn text_sent(question_text: &str) -> String {
