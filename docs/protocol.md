@@ -71,16 +71,20 @@ write IDs. Clients act on the desktop through `request` events (below).
   good. `pair` also prints the phone page's link with the code in its
   fragment, `https://<host>:<port>/phone#code=<code>`, and a terminal QR of
   it ([The phone page](#the-phone-page)).
-- The code is 16 random characters of Crockford base32 (80 bits), printed
+- Clients treat codes and tokens as opaque: they send a code as typed and
+  keep whatever token comes back. The form of each is the authority's own
+  choice; the forms below are `loopherd authority serve`'s, and the cloud's
+  name the account and region (D414).
+- `serve`'s code is 16 random characters of Crockford base32 (80 bits), printed
   in groups of four, such as `7K2M-QX9D-4RTW-H0BZ`. The server reads it as
   Crockford decoding does: case and hyphens are ignored, `I` and `L` read as
   `1`, and `O` as `0`. At 80 bits no attempt cap is needed; a cap would only
   let any host on the network burn the code with wrong guesses.
 - The client sends `POST /v1/pair` with
   `{"code": "<code>", "device": "<device name>"}`. The server answers
-  `{"device": "<device name>", "token": "<token>"}`. The token is 32 random
-  bytes, base64url without padding, and is shown only this once. The server
-  keeps only its SHA-256, with the device's name and pairing date, in
+  `{"device": "<device name>", "token": "<token>"}`. `serve`'s token is 32
+  random bytes, base64url without padding. A token is shown only this once.
+  The server keeps only its SHA-256, with the device's name and pairing date, in
   `authority/devices.json`.
 - **A phone's token** opens only the `/v1/phone/` endpoints. The phone page
   adds `"phone": true` to its `POST /v1/pair`, which `devices.json` keeps as
