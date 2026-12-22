@@ -332,6 +332,9 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// Every entry in `name`'s mailbox in file order, and what it skipped.
     /// Reads no cursor and takes no lock.
     fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)>;
+    /// `name`'s mailbox files as they are now, without reading them; fails
+    /// when they can't be checked.
+    fn version(&self, name: &str) -> Result<MailboxVersion>;
     /// Reads `name`'s mailbox back to its last handoff or start.
     fn since_handoff(&self, name: &str) -> Result<SinceHandoff>;
     /// The reports `filter` selects, one rendered line each, unread only
@@ -352,6 +355,25 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     fn marks(&self) -> Box<dyn Marks + '_>;
     /// Another handle on the same mailboxes, for a holder that outlives this borrow.
     fn shared(&self) -> std::sync::Arc<dyn Mailboxes>;
+}
+
+/// The size and modification time of each of a mailbox's two files, `None`
+/// for one that isn't there. An append changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxVersion {
+    flat: Option<(u64, SystemTime)>,
+    current: Option<(u64, SystemTime)>,
+}
+
+fn file_version(path: &Path) -> Result<Option<(u64, SystemTime)>> {
+    let read = || format!("stat {}", path.display());
+    match fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        meta => {
+            let meta = meta.with_context(read)?;
+            Ok(Some((meta.len(), meta.modified().with_context(read)?)))
+        }
+    }
 }
 
 /// The mailboxes as files in one directory.
@@ -400,6 +422,13 @@ impl Mailboxes for FileMailboxes {
         history(&self.dir, name)
     }
 
+    fn version(&self, name: &str) -> Result<MailboxVersion> {
+        Ok(MailboxVersion {
+            flat: file_version(&flat_mailbox_path(&self.dir, name))?,
+            current: file_version(&mailbox_path(&self.dir, name))?,
+        })
+    }
+
     fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
         since_handoff(&self.dir, name)
     }
@@ -442,7 +471,12 @@ pub trait Marks {
     /// Every member with a `kind` mark, and its stamp.
     fn list(&self, kind: &str) -> Result<Vec<(String, Stamp)>>;
     /// The kinds of `member`'s marks, sorted, without their locks and staging files.
-    fn kinds(&self, member: &str) -> Result<Vec<String>>;
+    #[cfg(test)]
+    fn kinds(&self, member: &str) -> Result<Vec<String>> {
+        Ok(self.listing()?.kinds(member))
+    }
+    /// Every member's marks, from one reading of the store.
+    fn listing(&self) -> Result<MarkListing>;
     /// The mark's text, or `None` when there is no mark.
     fn read(&self, member: &str, kind: &str) -> Result<Option<String>>;
     /// Replaces the mark's text whole, so a writer killed midway leaves the
@@ -463,6 +497,28 @@ pub trait Marks {
     /// two calls never split a set of lines between them. Returns how many
     /// it appended.
     fn add_lines(&self, member: &str, kind: &str, lines: &[String]) -> Result<usize>;
+}
+
+/// The names of the files beside the mailboxes when [`Marks::listing`] read them.
+#[derive(Debug, Default)]
+pub struct MarkListing(std::collections::BTreeSet<String>);
+
+impl MarkListing {
+    /// The kinds of `member`'s marks, sorted, without their locks and staging files.
+    pub fn kinds(&self, member: &str) -> Vec<String> {
+        let prefix = format!("{member}.");
+        self.0
+            .range(prefix.clone()..)
+            .map_while(|file| file.strip_prefix(&prefix))
+            .filter(|kind| {
+                !(kind.is_empty()
+                    || *kind == "jsonl"
+                    || kind.ends_with(".lock")
+                    || kind.ends_with(".new"))
+            })
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 /// The marks as `<member>.<kind>` files in the mailboxes' directory.
@@ -567,29 +623,19 @@ impl Marks for FileMarks<'_> {
         Ok(marks)
     }
 
-    fn kinds(&self, member: &str) -> Result<Vec<String>> {
+    fn listing(&self) -> Result<MarkListing> {
         let entries = match fs::read_dir(self.dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(MarkListing::default()),
             entries => entries.with_context(|| format!("read {}", self.dir.display()))?,
         };
-        let prefix = format!("{member}.");
-        let mut kinds = vec![];
+        let mut files = std::collections::BTreeSet::new();
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(kind) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            let mark = !(kind.is_empty()
-                || kind == "jsonl"
-                || kind.ends_with(".lock")
-                || kind.ends_with(".new"));
-            if mark && entry.file_type().is_ok_and(|t| t.is_file()) {
-                kinds.push(kind.to_string());
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                files.insert(entry.file_name().to_string_lossy().into_owned());
             }
         }
-        kinds.sort();
-        Ok(kinds)
+        Ok(MarkListing(files))
     }
 
     fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {

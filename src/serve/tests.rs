@@ -2058,7 +2058,6 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         assert!(written.is_ok(), "{kind}: {written:?}");
     }
     let refused_bodies = [
-        json!({"kind": "ledger.member_set", "member": "pr-7", "record": {}}),
         json!({"kind": "reservation", "member": "pr-7"}),
         json!({"kind": "a.kind.added.later"}),
         json!({"no": "kind"}),
@@ -2073,7 +2072,61 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         let written = owner.append("alpha", &format!("own-{n}"), body);
         assert!(written.is_ok(), "{written:?}");
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 8);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 7);
+}
+
+fn assert_forbidden(written: Result<Appended, LogError>) {
+    assert!(
+        matches!(&written, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{written:?}"
+    );
+}
+
+fn lead_question() -> Value {
+    let entry = json!({"at": "2026-12-21T10:00:00Z", "kind": "question", "text": "merge it?"});
+    json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": entry})
+}
+
+#[test]
+fn an_owners_device_cant_forge_the_state_of_a_herd_the_authority_publishes() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("alpha", "authority:adopt-1", defined).unwrap();
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    assert_forbidden(laptop.append("alpha", "laptop-sync-2", lead_question()));
+
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_device_that_published_a_herd_cant_once_the_authority_does() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop
+        .append("alpha", "laptop-adopt-1", defined.clone())
+        .unwrap();
+    log.append("alpha", "authority:sync-2", defined).unwrap();
+
+    assert_forbidden(laptop.append("alpha", "laptop-sync-3", lead_question()));
+}
+
+#[test]
+fn a_host_device_publishes_its_own_herds_state_only_under_its_own_publishing_ids() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    assert_forbidden(laptop.append("alpha", "desk-adopt-1", lead_question()));
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+
+    let published = laptop.append("alpha", "laptop-adopt-1", lead_question());
+    assert_eq!(published, Ok(Appended::New(1)));
 }
 
 #[test]

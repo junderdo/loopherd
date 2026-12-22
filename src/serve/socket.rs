@@ -14,6 +14,8 @@ use tungstenite::{Error, WebSocket};
 use super::deadline::DeadlineStream;
 use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
+use crate::herd_state;
+use crate::host_loop::requests::Writer;
 
 pub type Socket = WebSocket<StreamOwned<ServerConnection, DeadlineStream>>;
 
@@ -152,6 +154,7 @@ pub fn run(
         holder,
         hosts,
         hosting: None,
+        published: Published::default(),
         follow: None,
         opened: false,
         heard: Instant::now(),
@@ -174,6 +177,32 @@ type End = Option<u16>;
 /// `None` keeps the session going; `Some(end)` stops it.
 type Flow = Option<End>;
 
+/// Whether the authority publishes the socket's herd, as far as its log was read.
+#[derive(Default)]
+struct Published {
+    through: u64,
+    by_authority: bool,
+}
+
+impl Published {
+    /// Reads `herd`'s events since the last call for one the authority published.
+    fn by_authority(&mut self, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+        if self.by_authority {
+            return Ok(true);
+        }
+        let events = match log.read_after(herd, self.through) {
+            Err(LogError::UnknownHerd(_)) => return Ok(false),
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            read => read,
+        }?;
+        self.through = events.last().map_or(self.through, |event| event.seq);
+        self.by_authority = events
+            .iter()
+            .any(|event| Writer::publishing(&event.write_id) == Some(Writer::Authority));
+        Ok(self.by_authority)
+    }
+}
+
 struct Session<'a> {
     socket: Socket,
     herd: &'a str,
@@ -182,6 +211,7 @@ struct Session<'a> {
     hosts: &'a Hosts,
     /// Held while the socket follows the herd as its device's host.
     hosting: Option<Following<'a>>,
+    published: Published,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -271,6 +301,21 @@ impl Session<'_> {
         }
         if let Err(message) = holder.stamp(&mut body) {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
+        }
+        if herd_state::is_published(body["kind"].as_str().unwrap_or_default()) {
+            let own_id =
+                Writer::publishing(write_id) == Some(Writer::Device(holder.device.clone()));
+            let refused = match own_id {
+                false => Some("only a herd's publisher writes its state"),
+                true => match self.published.by_authority(self.log, self.herd) {
+                    Ok(true) => Some("the authority publishes this herd's state itself"),
+                    Ok(false) => None,
+                    Err(error) => return self.refuse(&error, Some(write_id)),
+                },
+            };
+            if let Some(why) = refused {
+                return self.reply(&error_frame("forbidden", why, Some(write_id)));
+            }
         }
         if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
             let message = format!(

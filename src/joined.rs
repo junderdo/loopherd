@@ -31,7 +31,7 @@ use crate::host_loop::requests::{self, Done, Request, Writer};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
-use crate::report::{SinceHandoff, Skipped};
+use crate::report::{MailboxVersion, SinceHandoff, Skipped};
 use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
@@ -804,6 +804,10 @@ impl Mailboxes for CopiedMailboxes {
 
     fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
         self.0.history(name)
+    }
+
+    fn version(&self, name: &str) -> Result<MailboxVersion> {
+        self.0.version(name)
     }
 
     fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
