@@ -1515,8 +1515,9 @@ impl Desk<'_> {
         ))
     }
 
-    /// The host holding `member`'s name at `now`: its unretired record's,
-    /// else a live reservation's other than `device`'s.
+    /// Who holds `member`'s name at `now`: its unretired record's host, else
+    /// a reservation's. `device`'s own never holds it, and with no `device`
+    /// this host's holds it only while live.
     fn holder(
         &self,
         log: &dyn HerdLog,
@@ -1536,10 +1537,13 @@ impl Desk<'_> {
             Err(LogError::UnknownHerd(_)) => Value::Null,
             Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
         };
-        let reserved = crate::herd_state::live_reservation(&state, member, now);
-        Ok(reserved
-            .filter(|host| Some(*host) != device)
-            .map(str::to_string))
+        let holds = |reserved: &crate::herd_state::Reservation| match device {
+            Some(device) => reserved.host != device,
+            None => reserved.live || Some(reserved.host) != ledger.host(),
+        };
+        Ok(crate::herd_state::reservation(&state, member, now)
+            .filter(holds)
+            .map(|reserved| reserved.holder()))
     }
 
     fn op(
@@ -1585,15 +1589,15 @@ impl Desk<'_> {
     }
 }
 
-/// The refusal of a reserve for `member`, whose name `host` holds.
-pub(crate) fn reserved_by(member: &str, host: &str) -> String {
-    format!("refused: {member} is reserved by {host}")
+/// The refusal of a reserve for `member`, whose name `holder` holds.
+pub(crate) fn reserved_by(member: &str, holder: &str) -> String {
+    format!("refused: {member} is reserved by {holder}")
 }
 
-/// The host a [`reserved_by`] refusal for `member` names, if `message` is one.
+/// The holder a [`reserved_by`] refusal for `member` names, if `message` is one.
 pub(crate) fn holder_named(member: &str, message: &str) -> Option<String> {
-    let host = message.strip_prefix(&format!("refused: {member} is reserved by "))?;
-    Some(host.to_string())
+    let holder = message.strip_prefix(&format!("refused: {member} is reserved by "))?;
+    Some(holder.to_string())
 }
 
 /// Reserves for a feed this runner runs, which no reserve request can
@@ -3785,10 +3789,8 @@ mod tests {
         );
         assert!(SystemTime::now().duration_since(at).unwrap() < Duration::from_secs(60));
         let state = host.log.snapshot("alpha").unwrap().state;
-        assert_eq!(
-            crate::herd_state::live_reservation(&state, "pr-7", SystemTime::now()),
-            Some("laptop")
-        );
+        let reserved = crate::herd_state::reservation(&state, "pr-7", SystemTime::now()).unwrap();
+        assert_eq!((reserved.host, reserved.live), ("laptop", true));
     }
 
     #[test]
@@ -3814,7 +3816,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_reservation_and_a_retired_record_hold_no_name() {
+    fn another_devices_reservation_holds_past_30_minutes_and_a_retired_record_holds_no_name() {
         let host = desk();
         let lapsed =
             humantime::format_rfc3339_seconds(SystemTime::now() - Duration::from_secs(31 * 60));
@@ -3833,16 +3835,47 @@ mod tests {
             .unwrap();
         host.send("alpha", "phone-1", reserve("pr-7", "phone"));
         host.send("alpha", "phone-2", reserve("lh-1", "phone"));
+        host.send("alpha", "laptop-1", reserve("pr-7", "laptop"));
 
         host.pass(&mut Requests::new(Writer::Authority, None));
 
+        let stuck = format!(
+            "refused: pr-7 is reserved by laptop since {lapsed} with no member recorded; if it \
+             isn't running there, the shepherd or the human clears it with `loopherd release pr-7`"
+        );
         assert_eq!(
             answers(&host, "alpha"),
             [
-                (0, "reserved pr-7 for phone".into()),
+                (2, stuck),
                 (0, "reserved lh-1 for phone".into()),
+                (0, "reserved pr-7 for laptop".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_feed_this_runner_runs_skips_anothers_old_reservation_but_not_its_own_labels() {
+        let host = desk();
+        let old = SystemTime::now() - Duration::from_secs(31 * 60);
+        for (n, member, label) in [(0, "pr-7", "laptop"), (1, "pr-8", "desk")] {
+            let reservation = json!({
+                "kind": "reservation", "member": member, "card": "7", "host": label,
+                "at": humantime::format_rfc3339_seconds(old).to_string(),
+            });
+            host.send("alpha", &format!("authority:reservation-{n}"), reservation);
+        }
+        let desk = host.desk();
+        let arbiter = Arbiter {
+            desk: &desk,
+            log: &*host.log,
+        };
+        let reserve = |member| crate::feed::Reserve::reserve(&arbiter, "alpha", member, "7");
+
+        let (on_laptop, _) = reserve("pr-7").unwrap();
+        let (on_desk, _) = reserve("pr-8").unwrap();
+
+        assert!(matches!(on_laptop, Reserved::HeldBy(by) if by.starts_with("laptop since ")));
+        assert_eq!(on_desk, Reserved::Granted);
     }
 
     #[test]

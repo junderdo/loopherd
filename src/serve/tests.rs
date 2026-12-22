@@ -3936,6 +3936,7 @@ struct TwoDevices {
     laptop_herdr: crate::herdr::fake::FakeHerdr,
     through_loopback: crate::addressed::Addressed,
     through_pairing: crate::addressed::Addressed,
+    log: Arc<dyn HerdLog>,
 }
 
 impl TwoDevices {
@@ -4068,6 +4069,7 @@ fn two_devices_after(
         laptop_herdr: FakeHerdr::new(&[("w1", "app")]),
         through_loopback,
         through_pairing: Addressed::new("laptop".into(), pairing, "check the authority"),
+        log: served.clone(),
     };
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -4205,6 +4207,40 @@ fn a_serve_started_after_the_desk_reserved_without_it_refuses_the_laptop_that_na
 }
 
 #[test]
+fn a_name_the_laptop_reserved_and_never_started_is_fed_once_either_machine_clears_it() {
+    use crate::broker::Elsewhere;
+
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+    let at = humantime::format_rfc3339_seconds(long_ago).to_string();
+    let reservation = json!({
+        "kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop", "at": at,
+    });
+
+    for from_laptop in [false, true] {
+        two_devices(&definition, "", |devices| {
+            let old = reservation.clone();
+            devices.log.append("alpha", "w-old", old).unwrap();
+
+            let stuck = devices.feed_desk(None);
+            let clearing = match from_laptop {
+                true => &devices.through_pairing,
+                false => &devices.through_loopback,
+            };
+            let found = clearing.clear_reservations("pr-7").unwrap();
+            let freed = devices.feed_desk(None);
+
+            let skipped = format!("skipped pr-7: reserved by laptop since {at} with no member");
+            assert!(stuck.1[0].starts_with(&skipped), "{stuck:?}");
+            assert!(stuck.1[0].ends_with("`loopherd release pr-7`"), "{stuck:?}");
+            assert!(found[0].cleared, "{found:?}");
+            assert_eq!(freed.1[0], "added pr-7", "{freed:?}");
+        });
+    }
+}
+
+#[test]
 fn a_starting_serve_waits_for_a_feed_to_let_go_of_the_log() {
     let dir = TempDir::new().unwrap();
     let feeding = JournaledLog::open(dir.path(), bodies).unwrap();
@@ -4223,6 +4259,26 @@ fn a_starting_serve_waits_for_a_feed_to_let_go_of_the_log() {
     opened.unwrap();
     assert!(!super::is_served(dir.path()).unwrap());
     assert!(!super::is_served(&dir.path().join("never-served")).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_dir_that_cant_be_written_still_says_whether_it_is_served() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let mode =
+        |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    let serving = JournaledLog::open(dir.path(), bodies).unwrap();
+    mode(0o555);
+
+    let up = super::is_served(dir.path());
+    drop(serving);
+    let down = super::is_served(dir.path());
+    mode(0o755);
+
+    assert!(up.unwrap());
+    assert!(!down.unwrap());
 }
 
 #[test]

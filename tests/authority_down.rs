@@ -181,6 +181,39 @@ fn the_hosts_feed_starts_workers_while_its_serve_is_down_even_when_connections_a
 }
 
 #[test]
+fn a_name_a_laptop_reserved_and_never_started_waits_for_release_while_serve_is_down() {
+    let desk = Machine::new(LISTENS);
+    desk.pair("local.json", DROPS);
+    let log = desk.state().join("authority/log");
+    fs::create_dir_all(&log).unwrap();
+    let reservation = json!({"write_id": "w1", "body": {
+        "kind": "reservation", "member": "pr-1", "card": "1", "host": "laptop",
+        "at": "2026-12-01T10:00:00Z",
+    }});
+    fs::write(log.join("alpha.journal"), format!("{reservation}\n")).unwrap();
+
+    let stuck = desk.feed();
+    let release = desk.loopherd().args(["release", "pr-1"]).output().unwrap();
+    let freed = desk.feed();
+
+    assert_eq!(
+        lines(&stuck)[1],
+        "skipped pr-1: reserved by laptop since 2026-12-01T10:00:00Z with no member recorded; \
+         if it isn't running there, the shepherd or the human clears it with \
+         `loopherd release pr-1`"
+    );
+    assert_eq!(
+        lines(&release),
+        ["cleared laptop's reservation of pr-1 in alpha: feed may spawn it again"],
+        "{release:?}"
+    );
+    assert!(
+        lines(&freed).contains(&"added pr-1".to_string()),
+        "{freed:?}"
+    );
+}
+
+#[test]
 fn a_leads_broker_on_the_host_feeds_while_serve_is_down() {
     let desk = Machine::new(LISTENS);
     desk.pair("local.json", DROPS);
