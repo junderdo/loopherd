@@ -2454,7 +2454,7 @@ mod watch_tests {
         assert_eq!(
             wake.lines,
             [format!(
-                "phone message alpha/{seq} from olive, sent 2026-12-21 10:00 UTC: feed it"
+                "phone message alpha/{seq} from olive, sent 2026-12-21 10:00 UTC: feed it\n    reply with: loopherd shepherd reply alpha/{seq} \"<text>\""
             )]
         );
 

@@ -2026,6 +2026,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         "reserve",
         "herd_get",
         "shepherd_claim",
+        "shepherd_reply",
     ];
     for verb in operator_verbs.into_iter().chain(host_verbs) {
         let write_id = format!("op-{verb}");
@@ -2042,7 +2043,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 16);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 17);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -2151,6 +2152,7 @@ fn a_write_of_any_kind_sent_right_after_its_device_is_revoked_is_refused() {
     for body in [
         request("tell"),
         request("shepherd_claim"),
+        request("shepherd_reply"),
         request("shepherd_tell"),
         json!({"kind": "shepherd.message"}),
         json!({"kind": "note"}),
@@ -2721,6 +2723,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Remote,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: Some(desk_dir.path().join("authority/host")),
@@ -3037,6 +3040,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
@@ -3795,6 +3799,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
@@ -4537,6 +4542,7 @@ fn two_devices_after(
             prs: &prs,
             lfs: &crate::lfs_lock::GitLfs,
             people: People::Local,
+            notify: |_, _, _| {},
         },
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
@@ -4784,6 +4790,22 @@ fn an_unaddressed_request_is_refused_while_its_herds_publisher_is_away_and_taken
     };
     assert_eq!(retried, Ok(Appended::Duplicate(seq)));
     assert_eq!(away_again, refused);
+}
+
+#[test]
+fn a_shepherds_reply_to_an_away_laptops_herd_is_refused_and_never_logged() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let phone = client(&running, "tok-phone");
+    let reply = json!({
+        "kind": "request", "verb": "shepherd_reply", "seq": 1, "shepherd": "shepherd", "text": "done",
+    });
+
+    let away = phone.append("alpha", "phone-1", reply);
+
+    assert_eq!(away, Err(LogError::HostNotConnected("laptop".into())));
+    let events = log.read_after("alpha", 0).unwrap();
+    assert!(events.iter().all(|e| e.write_id != "phone-1"), "{events:?}");
 }
 
 #[test]

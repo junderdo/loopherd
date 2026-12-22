@@ -192,6 +192,10 @@ const REFUSED_TO_LEADS: &[(&[&str], &str)] = &[
         &["restart-wait", "lead-h"],
         "a lead's broker starts its restart waiter",
     ),
+    (
+        &["shepherd", "reply", "h/1", "hi"],
+        "replying to a phone message is the shepherd's",
+    ),
     (&["update"], UPDATE_WHY),
     (&["update", "--version", "v0.1.0"], UPDATE_WHY),
 ];

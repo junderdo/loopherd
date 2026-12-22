@@ -1,7 +1,7 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,12 +16,13 @@ use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Outcome, Process};
+use crate::notify::{self, Waiting};
 use crate::pause;
 use crate::process::Procs;
-use crate::report::Entry;
+use crate::report::{Entry, Mailboxes};
 use crate::requester::Requester;
 use crate::serve::{Person, Role, Trust};
-use crate::shepherd_mail;
+use crate::shepherd_mail::{self, State};
 
 /// The exit code of a request refused without running anything.
 pub const REFUSED: i32 = 2;
@@ -40,7 +41,11 @@ pub struct Desk<'a> {
     pub prs: &'a (dyn crate::github::PullRequests + Sync),
     pub lfs: &'a (dyn crate::lfs_lock::LockServers + Sync),
     pub people: People,
+    pub notify: Notify,
 }
+
+/// Sends what `config.toml`, the path given, asks for of each event, marking it sent in the mailboxes.
+pub type Notify = fn(&[Waiting], &Path, &dyn Mailboxes);
 
 /// Who a request's `actor` can name.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,10 +153,21 @@ pub enum Request {
         /// The shepherd the claiming watch runs as.
         shepherd: String,
     },
+    ShepherdReply {
+        message: u64,
+        /// The shepherd replying.
+        shepherd: String,
+        text: String,
+    },
 }
 
-/// The verbs of the messages the phone page sends a shepherd (D409), whose answers are news only to their sender.
-pub const SHEPHERD_VERBS: [&str; 3] = ["shepherd_tell", "shepherd_withdraw", "shepherd_claim"];
+/// The verbs of the messages between the phone page and a shepherd (D409), whose answers are news only to their sender.
+pub const SHEPHERD_VERBS: [&str; 4] = [
+    "shepherd_tell",
+    "shepherd_withdraw",
+    "shepherd_claim",
+    "shepherd_reply",
+];
 
 /// The verb that reads a value of the herd's file, whose answer is news only to its sender.
 pub const HERD_GET: &str = "herd_get";
@@ -195,6 +211,7 @@ impl Request {
             Request::ShepherdTell { .. } => "shepherd_tell",
             Request::ShepherdWithdraw { .. } => "shepherd_withdraw",
             Request::ShepherdClaim { .. } => "shepherd_claim",
+            Request::ShepherdReply { .. } => "shepherd_reply",
         }
     }
 
@@ -224,7 +241,8 @@ impl Request {
             | Request::Reserve { .. }
             | Request::ShepherdTell { .. }
             | Request::ShepherdWithdraw { .. }
-            | Request::ShepherdClaim { .. } => None,
+            | Request::ShepherdClaim { .. }
+            | Request::ShepherdReply { .. } => None,
         }
     }
 
@@ -320,6 +338,15 @@ impl Request {
             Request::ShepherdClaim { message, shepherd } => {
                 body["seq"] = json!(message);
                 body["shepherd"] = json!(shepherd);
+            }
+            Request::ShepherdReply {
+                message,
+                shepherd,
+                text,
+            } => {
+                body["seq"] = json!(message);
+                body["shepherd"] = json!(shepherd);
+                body["text"] = json!(text);
             }
         }
         if let Some(member) = self.host_member() {
@@ -451,7 +478,7 @@ impl Request {
                 card: text("card")?,
             }),
             Some("shepherd_tell") => Ok(Request::ShepherdTell {
-                text: shepherd_mail::checked_text(&text("text")?)?,
+                text: shepherd_mail::checked_text("a message to the shepherd", &text("text")?)?,
                 about: match &body["about"] {
                     Value::Null => None,
                     Value::String(herd) => Some(herd.clone()),
@@ -464,6 +491,11 @@ impl Request {
             Some("shepherd_claim") => Ok(Request::ShepherdClaim {
                 message: message()?,
                 shepherd: text("shepherd")?,
+            }),
+            Some("shepherd_reply") => Ok(Request::ShepherdReply {
+                message: message()?,
+                shepherd: text("shepherd")?,
+                text: shepherd_mail::checked_text("a shepherd's reply", &text("text")?)?,
             }),
             _ => Err(format!(
                 "refused: the host runs only tell, feed, pause, resume, mark_read, herd_get, reserve, {}, the member verbs \
@@ -722,12 +754,15 @@ impl Requests {
             };
             if let Some(logged) = logged {
                 let id = self.writer.id(&format!("{}-{seq}", logged.name));
-                if let Err(e) = log.append(herd, &id, logged.body) {
-                    done = Done {
-                        code: 1,
-                        message: format!("append {id}: {e}"),
-                        unreached: false,
-                    };
+                match log.append(herd, &id, logged.body.clone()) {
+                    Ok(_) => desk.notify_of_reply(log, herd, seq, &logged.body),
+                    Err(e) => {
+                        done = Done {
+                            code: 1,
+                            message: format!("append {id}: {e}"),
+                            unreached: false,
+                        }
+                    }
                 }
             }
             let done = done_body(seq, &body, &done);
@@ -1113,6 +1148,7 @@ impl Desk<'_> {
             prs: self.prs,
             lfs: self.lfs,
             people: self.people,
+            notify: self.notify,
         }
     }
 
@@ -1164,7 +1200,8 @@ impl Desk<'_> {
                 }),
             mail @ (Request::ShepherdTell { .. }
             | Request::ShepherdWithdraw { .. }
-            | Request::ShepherdClaim { .. }) => {
+            | Request::ShepherdClaim { .. }
+            | Request::ShepherdReply { .. }) => {
                 self.shepherd_mail(log, herd, mail, &actor)
                     .map(|ran| match ran {
                         Ok((said, event)) => {
@@ -1644,7 +1681,7 @@ impl Desk<'_> {
         ))
     }
 
-    /// Sends, withdraws or claims a message for `herd`'s shepherd (D409):
+    /// Sends, withdraws, claims or answers a message for `herd`'s shepherd (D409):
     /// what to say and the event to log, or why it is refused.
     fn shepherd_mail(
         &self,
@@ -1672,15 +1709,40 @@ impl Desk<'_> {
             Ok(snapshot) => shepherd_mail::messages(&snapshot.state),
             Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
         };
-        let waiting = |seq: u64| match messages.iter().find(|m| m.seq == seq) {
+        let state_of = |seq: u64| match messages.iter().find(|m| m.seq == seq) {
             None => Err(format!("{herd} holds no message {seq}")),
-            Some(m) => match &m.state {
-                shepherd_mail::State::Waiting => Ok(()),
-                shepherd_mail::State::Read { host } => {
-                    Err(format!("{herd}/{seq} was read on {host}"))
-                }
-                shepherd_mail::State::Withdrawn => Err(format!("{herd}/{seq} was withdrawn")),
-            },
+            Some(m) => Ok(&m.state),
+        };
+        let withdrawn = |seq: u64| Err(format!("{herd}/{seq} was withdrawn"));
+        let waiting = |seq: u64| match state_of(seq)? {
+            State::Waiting => Ok(()),
+            State::Read { host } | State::Replied { host } => {
+                Err(format!("{herd}/{seq} was read on {host}"))
+            }
+            State::Withdrawn => withdrawn(seq),
+        };
+        let claimed = |seq: u64| match state_of(seq)? {
+            State::Read { .. } | State::Replied { .. } => Ok(()),
+            State::Waiting => Err(format!(
+                "{herd}/{seq} isn't claimed yet; a watch claims it before you reply"
+            )),
+            State::Withdrawn => withdrawn(seq),
+        };
+        let kept_by_sender = |does: &str| -> Result<Result<(), String>> {
+            let setting = crate::herd::keeper(self.paths, herd)?;
+            let roster = crate::keeper::Roster::read(self.paths.config_dir())?;
+            let keeper = roster.acting_keeper(setting.as_deref());
+            if keeper.map(|p| &p.id) == actor.requester.person.as_ref() {
+                return Ok(Ok(()));
+            }
+            let keeper = keeper.map_or("its keeper", |p| &p.name);
+            Ok(Err(format!(
+                "{keeper} keeps {herd}, so only their devices {does} its messages"
+            )))
+        };
+        let named = |sender: &str| match sender == shepherd {
+            true => Ok(()),
+            false => Err(format!("{herd} is {shepherd}'s, not {sender}'s")),
         };
         let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
         let owner = actor.role == Role::Owner;
@@ -1715,20 +1777,10 @@ impl Desk<'_> {
             Request::ShepherdClaim {
                 message,
                 shepherd: claimer,
-            } => {
-                let setting = crate::herd::keeper(self.paths, herd)?;
-                let roster = crate::keeper::Roster::read(self.paths.config_dir())?;
-                let keeper = roster.acting_keeper(setting.as_deref());
-                if keeper.map(|p| &p.id) != actor.requester.person.as_ref() {
-                    let keeper = keeper.map_or("its keeper", |p| &p.name);
-                    return Ok(Err(format!(
-                        "{keeper} keeps {herd}, so only their devices read its messages"
-                    )));
-                }
-                if claimer != shepherd {
-                    return Ok(Err(format!("{herd} is {shepherd}'s, not {claimer}'s")));
-                }
-                waiting(message).map(|()| {
+            } => kept_by_sender("read")?
+                .and_then(|()| named(&claimer))
+                .and_then(|()| waiting(message))
+                .map(|()| {
                     let body = json!({
                         "kind": shepherd_mail::CLAIMED, "message": message, "host": device, "at": at,
                     });
@@ -1737,10 +1789,52 @@ impl Desk<'_> {
                         format!("claimed {herd}/{message} for {device}"),
                         Logged { name, body },
                     )
-                })
-            }
+                }),
+            Request::ShepherdReply {
+                message,
+                shepherd: replier,
+                text,
+            } => kept_by_sender("reply to")?
+                .and_then(|()| named(&replier))
+                .and_then(|()| claimed(message))
+                .map(|()| {
+                    let body = json!({
+                        "kind": shepherd_mail::REPLIED, "message": message, "from": shepherd,
+                        "host": device, "at": at, "text": text,
+                    });
+                    let name = "shepherd-replied";
+                    (
+                        format!("replied to {herd}/{message}"),
+                        Logged { name, body },
+                    )
+                }),
             other => bail!("{} isn't about the shepherd's messages", other.verb()),
         })
+    }
+
+    /// Sends the `shepherd_reply` notification of `logged`, when request
+    /// `seq` logged a reply. It leaves the reply's text out, since the
+    /// notify command may go through an outside service (D409 item 8).
+    fn notify_of_reply(&self, log: &dyn HerdLog, herd: &str, seq: u64, logged: &Value) {
+        if logged["kind"] != shepherd_mail::REPLIED {
+            return;
+        }
+        let messages = log
+            .snapshot(herd)
+            .map(|s| shepherd_mail::messages(&s.state));
+        let answered = messages.unwrap_or_default().into_iter();
+        let about = { answered }
+            .find(|m| logged["message"] == m.seq)
+            .and_then(|m| m.about);
+        let waiting = Waiting {
+            herd: about,
+            member: logged["from"].as_str().unwrap_or_default().into(),
+            kind: notify::Kind::ShepherdReply,
+            text: "replied on the phone page".into(),
+            at: Some(format!("{herd}/{seq}")),
+        };
+        let config = self.paths.config_dir().join("config.toml");
+        (self.notify)(&[waiting], &config, self.authority.mailboxes());
     }
 
     /// Who holds `member`'s name at `now`: its unretired record's host, else
@@ -1982,6 +2076,7 @@ mod tests {
                 prs: &NO_PRS,
                 lfs: &crate::lfs_lock::GitLfs,
                 people: People::Local,
+                notify: |_, _, _| {},
             }
         }
 
@@ -4370,6 +4465,135 @@ mod tests {
         );
         let states: Vec<Value> = messages(&host).iter().map(|m| m["state"].clone()).collect();
         assert_eq!(states, ["withdrawn", "read"]);
+    }
+
+    /// A reply to `message` as `shepherd`, from `person`'s `device`.
+    fn reply(message: u64, shepherd: &str, person: &str, device: &str, text: &str) -> Value {
+        json!({
+            "kind": "request", "verb": "shepherd_reply", "seq": message, "shepherd": shepherd,
+            "text": text, "actor": {"person": person, "device": device, "role": "operator"},
+        })
+    }
+
+    #[test]
+    fn each_reply_to_a_claimed_message_is_kept_and_the_first_makes_it_replied() {
+        let host = mailed("");
+        host.send("alpha", "phone-1", shepherd_tell("what needs me?"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        let seq = message_seqs(&host)[0];
+        host.send("alpha", "c-1", claim(seq, "shepherd", "p-olive", "laptop"));
+        for (n, (device, text)) in [("laptop", "looking"), ("desk", "nothing")]
+            .into_iter()
+            .enumerate()
+        {
+            let reply = reply(seq, "shepherd", "p-olive", device, text);
+            host.send("alpha", &format!("r-{n}"), reply);
+        }
+
+        host.pass(&mut requests);
+
+        let said = format!("replied to alpha/{seq}");
+        assert_eq!(answers(&host, "alpha")[2..], [(0, said.clone()), (0, said)]);
+        assert_eq!(
+            messages(&host),
+            [
+                json!({"seq": seq, "from": "olive", "about": null, "text": "what needs me?", "state": "replied", "host": "laptop"})
+            ]
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        let kept: Vec<_> = shepherd_mail::replies(&state)
+            .into_iter()
+            .map(|r| (r.message, r.from, r.host, r.text))
+            .collect();
+        let from = |host: &str, text: &str| (seq, "shepherd".into(), host.into(), text.into());
+        assert_eq!(kept, [from("laptop", "looking"), from("desk", "nothing")]);
+    }
+
+    #[test]
+    fn a_reply_to_an_unknown_unclaimed_or_withdrawn_message_or_from_another_shepherd_is_refused() {
+        let host = mailed("");
+        for n in 0..3 {
+            host.send("alpha", &format!("phone-{n}"), shepherd_tell("hi"));
+        }
+        let mut requests = Requests::new(Writer::Authority, None);
+        host.pass(&mut requests);
+        let seqs = message_seqs(&host);
+        let (waits, gone, read) = (seqs[0], seqs[1], seqs[2]);
+        host.send("alpha", "phone-w", withdraw(gone));
+        host.send("alpha", "c-1", claim(read, "shepherd", "p-olive", "desk"));
+        let long = "é".repeat(4001);
+        for (n, reply) in [
+            reply(read + 90, "shepherd", "p-olive", "desk", "ok"),
+            reply(waits, "shepherd", "p-olive", "desk", "ok"),
+            reply(gone, "shepherd", "p-olive", "desk", "ok"),
+            reply(read, "shepherd-caelum", "p-olive", "desk", "ok"),
+            reply(read, "shepherd", "p-bob", "laptop", "ok"),
+            reply(read, "shepherd", "p-olive", "desk", " \n"),
+            reply(read, "shepherd", "p-olive", "desk", &long),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("alpha", &format!("r-{n}"), reply);
+        }
+
+        host.pass(&mut requests);
+
+        let refusals = [
+            format!("alpha holds no message {}", read + 90),
+            format!("alpha/{waits} isn't claimed yet; a watch claims it before you reply"),
+            format!("alpha/{gone} was withdrawn"),
+            "alpha is shepherd's, not shepherd-caelum's".into(),
+            "olive keeps alpha, so only their devices reply to its messages".into(),
+            "a shepherd's reply needs text".into(),
+            "a shepherd's reply is at most 4000 characters, not 4001".into(),
+        ];
+        assert_eq!(
+            answers(&host, "alpha")[5..],
+            refusals.map(|why| (2, format!("refused: {why}")))
+        );
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(shepherd_mail::replies(&state), []);
+    }
+
+    #[test]
+    fn a_reply_notifies_naming_the_shepherd_and_what_the_message_is_about_never_its_text() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<(Option<String>, String, String)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let host = mailed("");
+        let desk = Desk {
+            notify: |waiting, _, _| {
+                let told = waiting.iter();
+                let told = told.map(|w| (w.herd.clone(), w.member.clone(), w.text.clone()));
+                TOLD.with_borrow_mut(|all| all.extend(told));
+            },
+            ..host.desk()
+        };
+        let mut about = shepherd_tell("feed it");
+        about["about"] = json!("beta");
+        host.send("alpha", "phone-1", about);
+        host.send("alpha", "phone-2", shepherd_tell("what needs me?"));
+        let mut requests = Requests::new(Writer::Authority, None);
+        requests.pass(&*host.log, &desk);
+        for seq in message_seqs(&host) {
+            let claim = claim(seq, "shepherd", "p-olive", "desk");
+            host.send("alpha", &format!("c-{seq}"), claim);
+            let reply = reply(seq, "shepherd", "p-olive", "desk", "the token is hunter2");
+            host.send("alpha", &format!("r-{seq}"), reply);
+        }
+        let refused = reply(9000, "shepherd", "p-olive", "desk", "ok");
+        host.send("alpha", "r-refused", refused);
+
+        requests.pass(&*host.log, &desk);
+
+        let told = |herd: Option<&str>| {
+            let text = "replied on the phone page";
+            (herd.map(str::to_string), "shepherd".into(), text.into())
+        };
+        assert_eq!(TOLD.take(), [told(Some("beta")), told(None)]);
     }
 
     #[test]

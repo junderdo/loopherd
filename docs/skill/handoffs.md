@@ -214,7 +214,8 @@ shepherd.context_limit <tokens>`. When the line comes:
    take a shepherd's name. Write it in the outline above: what each
    member is doing and what you owe it (verifications running, PRs to
    check after merge, and whether each PR's minors and nits are gathered),
-   with each report from step 2 listed under State,
+   with each report from step 2 and each phone message you haven't
+   answered, by its `<herd>/<seq>`, listed under State,
    then next steps, then gotchas.
 4. Tell the human, with the path spelled out in full:
    > I'm past my context limit and wrote my handoff.

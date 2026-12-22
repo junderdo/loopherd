@@ -33,7 +33,8 @@ pub fn set(
         Kind::NoBroker => format!("{} has no broker", waiting.member),
         Kind::LockWait => format!("{} waits on a lock", waiting.member),
         // A lead's watch sends these for itself, and the shepherd's self-restart labels its own pane.
-        Kind::MergeAlert | Kind::SelfRestart => return Ok(()),
+        // No watch sends a reply.
+        Kind::MergeAlert | Kind::SelfRestart | Kind::ShepherdReply => return Ok(()),
     };
     label_until_prompted(herdr, mailboxes, pane, &label)
 }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::herd_log::{Followed, HerdLog};
 use crate::host_loop::requests::{self, Request, WriteIds};
@@ -123,7 +124,7 @@ impl Inbox {
         }
         let connection = (self.connect)()?;
         claims.add(new, &connection.device)?;
-        claims.ask(&connection)
+        claims.ask(&connection, herds)
     }
 
     fn unclaimed(&self, claims: &Claims, herds: &[String]) -> Vec<(String, Message)> {
@@ -167,10 +168,10 @@ impl Inbox {
 fn follow_once(connect: &Arc<Connect>, herd: &str, waiting: &Weak<Waiting>) -> Result<()> {
     let connection = connect()?;
     let mut snapshot = connection.log.snapshot(herd)?;
-    let mut kept = snapshot.state["shepherd_messages"].take();
+    let mut kept = shepherd_mail::taken(&mut snapshot.state);
     let mut follow = (connection.follows)(herd, snapshot.cursor);
     while let Some(inbox) = waiting.upgrade() {
-        let mut messages = shepherd_mail::listed(&kept);
+        let mut messages = shepherd_mail::messages(&kept);
         messages.retain(|m| m.state == State::Waiting);
         inbox.lock().unwrap().insert(herd.to_string(), messages);
         drop(inbox);
@@ -178,7 +179,7 @@ fn follow_once(connect: &Arc<Connect>, herd: &str, waiting: &Weak<Waiting>) -> R
             Followed::Event(event) => shepherd_mail::fold(&mut kept, &event),
             Followed::CaughtUp(_) => {}
             Followed::Restarted(mut snapshot) => {
-                kept = snapshot.state["shepherd_messages"].take();
+                kept = shepherd_mail::taken(&mut snapshot.state);
             }
         }
     }
@@ -229,9 +230,10 @@ impl Claims {
         store(&self.file, &self.unprinted)
     }
 
-    /// Asks for each claim not granted yet, returning the ones granted now.
-    fn ask(&mut self, connection: &Connection) -> Result<Option<Claimed>> {
-        let mut lines = vec![];
+    /// Asks for each claim not granted yet, returning the ones granted now,
+    /// each after what came before it in the thread of `herds`, the shepherd's.
+    fn ask(&mut self, connection: &Connection, herds: &[String]) -> Result<Option<Claimed>> {
+        let mut granted = vec![];
         let mut dropped = vec![];
         let mut failed = None;
         for claim in self.unprinted.iter_mut().filter(|c| !c.granted) {
@@ -251,7 +253,7 @@ impl Claims {
             match answer {
                 Ok(done) if done.code == 0 => {
                     claim.granted = true;
-                    lines.push(shepherd_mail::line(&claim.herd, &claim.message));
+                    granted.push((claim.herd.clone(), claim.message.clone()));
                 }
                 Ok(_) => dropped.push((claim.herd.clone(), claim.message.seq)),
                 Err(e) => {
@@ -267,9 +269,18 @@ impl Claims {
             self.refused.extend(dropped);
             store(&self.file, &self.unprinted)?;
         }
-        if lines.is_empty() {
+        if granted.is_empty() {
             return failed.map_or(Ok(None), Err);
         }
+        let states = thread(connection, herds);
+        let lines = granted
+            .iter()
+            .flat_map(|(herd, message)| {
+                let mut lines = shepherd_mail::earlier(&states, herd, message);
+                lines.push(shepherd_mail::line(herd, message));
+                lines
+            })
+            .collect();
         let left = self.unprinted.iter().filter(|c| !c.granted);
         let printed = Printed {
             file: self.file.clone(),
@@ -278,6 +289,16 @@ impl Claims {
         };
         Ok(Some(Claimed { lines, printed }))
     }
+}
+
+/// What each of `herds` keeps of its shepherd's thread. One that can't be
+/// read is left out: a granted message is printed even without what came before it.
+fn thread(connection: &Connection, herds: &[String]) -> Vec<(String, Value)> {
+    let kept = |herd: &String| {
+        let mut snapshot = connection.log.snapshot(herd).ok()?;
+        Some((herd.clone(), shepherd_mail::taken(&mut snapshot.state)))
+    };
+    herds.iter().filter_map(kept).collect()
 }
 
 fn claims_file(dir: &Path, shepherd: &str) -> PathBuf {
@@ -293,7 +314,7 @@ fn store(file: &Path, claims: &[Claim]) -> Result<()> {
 pub(crate) mod fake {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
@@ -303,8 +324,8 @@ pub(crate) mod fake {
     use crate::herdr::fake::FakeHerdr;
     use crate::host_loop::requests::{People, Requests, Writer};
 
-    /// Herd `alpha` is the default shepherd's, `beta` is `shepherd-caelum`'s,
-    /// both kept by olive, and `gamma` is the default's, kept by bob.
+    /// Herds `alpha` and `delta` are the default shepherd's, `beta` is
+    /// `shepherd-caelum`'s, all kept by olive, and `gamma` is the default's, kept by bob.
     pub(crate) struct Served {
         pub dir: TempDir,
         pub paths: Paths,
@@ -327,6 +348,7 @@ pub(crate) mod fake {
                 ("alpha", ""),
                 ("beta", "shepherd = \"caelum\"\n"),
                 ("gamma", "keeper = \"bob\"\n"),
+                ("delta", ""),
             ] {
                 let definition = format!("{keys}repo = {:?}\n", dir.path().to_str().unwrap());
                 authority.herds().create(herd, &definition, &[]).unwrap();
@@ -486,7 +508,10 @@ mod tests {
     }
 
     fn line(herd: &str, seq: u64, text: &str) -> String {
-        format!("phone message {herd}/{seq} from olive, sent 2026-12-21 10:00 UTC: {text}")
+        format!(
+            "phone message {herd}/{seq} from olive, sent 2026-12-21 10:00 UTC: {text}\n    \
+             reply with: loopherd shepherd reply {herd}/{seq} \"<text>\""
+        )
     }
 
     #[test]
@@ -521,6 +546,35 @@ mod tests {
             assert_eq!(next, [line("alpha", seq, "feed it")]);
             let later = claimed(&served.inbox("desk"), "shepherd", &["alpha"], true);
             assert_eq!(later, Vec::<String>::new());
+        });
+    }
+
+    #[test]
+    fn a_message_prints_after_what_was_said_before_it_in_any_of_the_shepherds_herds() {
+        let served = Served::new();
+        served.answering(|| {
+            let desk = served.inbox("desk");
+            let first = served.sent("alpha", "feed it");
+            assert_eq!(
+                claimed(&desk, "shepherd", &["alpha", "delta"], true).len(),
+                1
+            );
+            let reply = serde_json::json!({
+                "kind": shepherd_mail::REPLIED, "message": first, "from": "shepherd",
+                "host": "desk", "at": "2026-12-21T10:00:00Z", "text": "fed",
+            });
+            let id = "authority:shepherd-replied-1";
+            served.log.append("alpha", id, reply).unwrap();
+            let next = served.sent("delta", "and delta?");
+            assert_eq!(
+                claimed(&desk, "shepherd", &["alpha", "delta"], true),
+                [
+                    "earlier in this phone thread, for context:".to_string(),
+                    "    olive, 2026-12-21 10:00 UTC: feed it".into(),
+                    format!("    shepherd, 2026-12-21 10:00 UTC, replying to alpha/{first}: fed"),
+                    line("delta", next, "and delta?"),
+                ]
+            );
         });
     }
 
