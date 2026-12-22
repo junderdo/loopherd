@@ -803,7 +803,38 @@ pub fn claimable(
     let free = queue
         .max
         .saturating_sub(members(ledger, herd)?.saturating_sub(freed));
-    unclaimed(ledger, paths, queue, herd, tasks, free)
+    unclaimed(ledger, paths, queue, herd, tasks, free, &mut |_| Ok(false))
+}
+
+/// What [`claimable`] names, split by feed's worker sandbox refusals.
+#[derive(Debug, Default)]
+pub struct Startable {
+    pub names: Vec<String>,
+    /// Why feed would start none of the others, one per task.
+    pub refusals: Vec<String>,
+}
+
+/// The names feed would start now from `tasks`, and why its worker sandbox
+/// would refuse others. `probe` is asked once, and only by a sandboxed herd.
+pub fn startable(
+    ledger: &dyn Ledger,
+    paths: &Paths,
+    queue: &Queue,
+    herd: &str,
+    tasks: &str,
+    probe: sandbox::Probe,
+) -> Result<Startable> {
+    let free = queue.max.saturating_sub(members(ledger, herd)?);
+    let probed = std::cell::OnceCell::new();
+    let probe = || probed.get_or_init(|| probe(&queue.repo)).clone();
+    let mut refusals = vec![];
+    let names = unclaimed(ledger, paths, queue, herd, tasks, free, &mut |request| {
+        let refusal = crate::worker_sandbox::refusal(paths, request, &probe)?;
+        let refused = refusal.is_some();
+        refusals.extend(refusal);
+        Ok(refused)
+    })?;
+    Ok(Startable { names, refusals })
 }
 
 /// How many tasks [`claimable`] would name with no cap on slots.
@@ -814,11 +845,13 @@ pub fn claimable_count(
     herd: &str,
     tasks: &str,
 ) -> Result<usize> {
-    Ok(unclaimed(ledger, paths, queue, herd, tasks, usize::MAX)?.len())
+    let any = usize::MAX;
+    Ok(unclaimed(ledger, paths, queue, herd, tasks, any, &mut |_| Ok(false))?.len())
 }
 
 /// Up to `limit` names of tasks in `tasks` with no member and no wait on a
-/// lock. Unreadable lock waits count as none; a watch warns of them.
+/// lock, leaving out those `refused` says yes to. Unreadable lock waits count
+/// as none; a watch warns of them.
 fn unclaimed(
     ledger: &dyn Ledger,
     paths: &Paths,
@@ -826,6 +859,7 @@ fn unclaimed(
     herd: &str,
     tasks: &str,
     limit: usize,
+    refused: &mut dyn FnMut(&SpawnRequest) -> Result<bool>,
 ) -> Result<Vec<String>> {
     let mut taken = taken(ledger.entries().context("ledger")?);
     let waits = crate::lock_wait::LockWaits::of(paths, herd).all();
@@ -838,11 +872,11 @@ fn unclaimed(
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
-        let Ok(name) = task_name(paths, queue, herd, task) else {
+        let Ok(request) = planned(paths, queue, herd, task) else {
             continue;
         };
-        if taken.insert(name.clone()) {
-            names.push(name);
+        if taken.insert(request.name.clone()) && !refused(&request)? {
+            names.push(request.name);
         }
     }
     Ok(names)
@@ -852,15 +886,15 @@ fn unclaimed(
 pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> BTreeSet<String> {
     (tasks.lines().map(str::trim))
         .filter(|task| !task.is_empty() && !task.starts_with('#'))
-        .filter_map(|task| task_name(paths, queue, herd, task).ok())
+        .filter_map(|task| Some(planned(paths, queue, herd, task).ok()?.name))
         .collect()
 }
 
-fn task_name(paths: &Paths, queue: &Queue, herd: &str, task: &str) -> Result<String> {
+/// The request that would start `task`'s member, for reading, not spawning.
+fn planned(paths: &Paths, queue: &Queue, herd: &str, task: &str) -> Result<SpawnRequest> {
     let (template, params) = task_params(queue, task)?;
     let blocked = |_: &Path| Ok(crate::sandbox::Sockets::Blocked);
-    let request = task_request(paths, herd, Duration::ZERO, blocked, template, params, None)?;
-    Ok(request.name)
+    task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
 }
 
 struct Reaped {
@@ -934,11 +968,7 @@ fn reap(
     let mut away = None;
     let members: Vec<AgentRecord> = ledger.entries().context("ledger")?.into_values().collect();
     let in_herd = |e: &&AgentRecord| !e.retired && e.herd.as_deref() == Some(&req.herd);
-    // A host with its own lead of the herd reaps its members there, after_merge included.
-    let leads_elsewhere: BTreeMap<&str, &str> = (members.iter().filter(in_herd))
-        .filter(|e| e.is_lead())
-        .filter_map(|e| Some((e.hosted_elsewhere(here.as_deref())?, e.name.as_str())))
-        .collect();
+    let leads_elsewhere = crate::ledger::leads_elsewhere(&members, &req.herd, here.as_deref());
     for member in members.iter().filter(in_herd).filter(|e| !e.is_lead()) {
         let name = &member.name;
         let host = member.hosted_elsewhere(here.as_deref()).map(str::to_string);

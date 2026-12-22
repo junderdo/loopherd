@@ -502,6 +502,10 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   recorded one, with that account's `gh auth token`. Without it, `land`
   reports `<login> isn't logged in to gh on <host>` and merges nothing. Its
   prompt's `{gh_account}` fills the same way ([D388](decisions/D388.md)).
+  `land` lands only this machine's members' PRs, and the herd's host's
+  `land` leaves a member's PR to its own host's lead while one is unretired:
+  `it is from <name> on <host>, whose PRs <lead> lands`
+  ([D431](decisions/D431.md)).
 - **Checks.** A template's `done` and `merged` may write `{gh_account}`,
   filled on the machine that runs the check: this machine's account here,
   the recorded one on the herd's host. The herd records its login as the
@@ -513,7 +517,8 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
 - **Credentials guard.** `lead` refuses a herd whose `[lead]` has
   `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
   merge for a credentials-guarded herd (D114); its token stays on <herd
-  host>`.
+  host>`. `land` refuses with the same words when the herd turned guarded
+  after its lead started.
 - **Its shepherd.** Only this machine can revive the lead's pane, so this
   machine's shepherd acts on its `handoff` and `no start after handoff`
   lines ([D389](decisions/D389.md)). Keep a shepherd's `loopherd watch`

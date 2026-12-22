@@ -961,9 +961,6 @@ enum HerdAction {
     },
 }
 
-/// A struct rather than inline fields: clap builds an inline variant's args in
-/// `Command`'s own augment_subcommands, whose debug frame outgrew Windows's
-/// default 1 MB main-thread stack (build.rs raises it to 8 MB).
 #[derive(Args)]
 struct InstallAllowsArgs {
     /// Take out only the recorded rules still in the settings.
@@ -1174,7 +1171,21 @@ struct AddArgs {
     claude_args: Vec<String>,
 }
 
+/// clap builds every subcommand in one debug frame, which outgrows the 1 MB
+/// Windows gives the main thread, so the work runs on a thread of this size (D440).
+const STACK: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK)
+        .spawn(run)
+        .expect("start loopherd's main thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run() -> ExitCode {
     let cli = Cli::parse();
     if cli.skill {
         let Some(name) = cli.section else {
@@ -3254,7 +3265,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         .map(|(name, _)| (name.clone(), std::env::var_os(name)))
         .collect();
     for (name, value) in env {
-        // SAFETY: the broker has started no threads yet.
+        // SAFETY: the broker has started no threads yet, and main's only waits for this one.
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
@@ -3369,15 +3380,14 @@ fn run_land_wait(
         let herd = sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
             .herd;
-        let repo = herd::repo(&paths, &herd)?;
-        let token = herd::land_token(&paths, &herd)?;
+        let github = land::GhCli::for_herd(&paths, &herd)?;
         let created = (authority.ledger().entries()?.remove(lead))
             .with_context(|| format!("{lead} has no record in the ledger"))?
             .created;
-        Ok((claim, paths, herd, repo, token, created))
+        Ok((claim, paths, herd, github, created))
     })();
     // Its output goes nowhere, and the lead was told it would hear of trouble.
-    let (_claim, paths, herd, repo, token, created) = started.inspect_err(|e| {
+    let (_claim, paths, herd, github, created) = started.inspect_err(|e| {
         let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
         let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
         let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
@@ -3393,7 +3403,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo).with_token(token),
+        &github,
         &mut lead_side,
         &mut watch::RealClock::start(),
     );
@@ -3785,7 +3795,7 @@ fn run_watch(
         let env = broker::lead_env(&herd_paths, lead)
             .with_context(|| format!("{lead}'s watch can't start"))?;
         for (name, value) in env {
-            // SAFETY: the watch has started no threads yet.
+            // SAFETY: the watch has started no threads yet, and main's only waits for this one.
             unsafe { std::env::set_var(name, value) };
         }
         Ok(())
@@ -5656,6 +5666,7 @@ fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         ledger: setup.authority.ledger(),
         tab,
         layout: config::view_layout(&config).0,
+        sandbox: sandbox::probe,
     };
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut yes = |question: &str| -> Result<bool> {
@@ -5822,6 +5833,19 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parsing_the_command_line_fits_in_half_the_stack() {
+        use clap::Parser;
+
+        std::thread::Builder::new()
+            .stack_size(super::STACK / 2)
+            .spawn(|| super::Cli::try_parse_from(["loopherd", "min-herdr"]).is_ok())
+            .unwrap()
+            .join()
+            .map(|parsed| assert!(parsed))
+            .unwrap();
+    }
+
     #[test]
     fn a_handoff_is_the_leads_then_a_recorded_shepherds_then_the_members_then_a_named_shepherds() {
         use super::HandoffOf::{Member, Shepherd};

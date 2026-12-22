@@ -332,9 +332,21 @@ fn placeholders_in_checks(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -
         .and_then(Item::as_str)
         .is_some_and(crate::init::is_github_name);
     if placed && !recorded {
-        doc.insert("gh_account", value(&edit.account));
+        record_account(doc, &edit.account);
     }
     placed
+}
+
+/// Sets the herd's `gh_account`, keeping the comments around one already there.
+fn record_account(doc: &mut DocumentMut, account: &str) {
+    match doc.get_mut("gh_account").and_then(Item::as_value_mut) {
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = account.into();
+            *old.decor_mut() = decor;
+        }
+        None => drop(doc.insert("gh_account", value(account))),
+    }
 }
 
 /// Whether `table`'s string `key` named the account and now says
@@ -3262,6 +3274,23 @@ merge = false # the human merges
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_replaced_gh_account_key_keeps_its_comments() {
+        let (_dir, paths) = herds(&format!(
+            "{BY_INIT}# who merges\ngh_account = \"acme corp\"  # ask Ann\n{}",
+            issue_herd(PUSH_AS_ACME, MERGED_AS_ACME)
+        ));
+
+        answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+        let after = text(&paths);
+        assert!(after.starts_with(BY_INIT), "{after}");
+        assert!(
+            after.contains("# who merges\ngh_account = \"acme\"  # ask Ann\n"),
+            "{after}"
+        );
     }
 
     #[test]

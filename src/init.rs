@@ -807,12 +807,9 @@ fn settle(
         }
     };
     let (new_lead_defaults, defaults) = match lead {
-        true => asked_lead_defaults(paths, ask)?,
+        true => asked_lead_defaults(paths, ask, req.merge_guard)?,
         false => (vec![], lead_defaults(paths)?),
     };
-    if defaults.merge && req.merge_guard.is_some() {
-        bail!("{MERGE_ON_GUARDED}");
-    }
     let merge_guard = match lead && !defaults.merge {
         true => Some(merge_guard(
             ask,
@@ -1227,14 +1224,20 @@ const MERGE_ON_GUARDED: &str =
 
 /// On a terminal, the answers to each lead switch `[lead_defaults]` leaves
 /// unset, off by default, for the caller to write; and the switches with them.
+/// A merge guard `given` is for a lead with merge off, so merge isn't asked.
 fn asked_lead_defaults(
     paths: &Paths,
     ask: &ask::Asker,
+    given: Option<MergeGuard>,
 ) -> Result<(Vec<(&'static str, bool)>, herd::Switches)> {
     let mut layer = config_lead_defaults(paths)?;
+    if given.is_some() && layer.over(&Default::default()).merge {
+        bail!("{MERGE_ON_GUARDED}");
+    }
     let mut answers = vec![];
     if ask.terminal {
-        let unset = layer.unset();
+        let mut unset = layer.unset();
+        unset.retain(|&name| name != "merge" || given.is_none());
         let mut explanation = explain::LEAD_DEFAULTS;
         for (name, help) in crate::setup::SWITCH_HELP {
             if unset.contains(&name) {
@@ -1883,11 +1886,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 /// else the first `--user <login>` in a template's `done` or `merged`,
 /// `[template.issue]`'s first (D308, D388).
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
-    let recorded = herd_table(paths, herd)?
-        .get("gh_account")
-        .and_then(|login| login.as_str())
-        .filter(|login| is_github_name(login))
-        .map(str::to_string);
+    let recorded = account_key(paths, herd).filter(|login| is_github_name(login));
     recorded.or_else(|| {
         checks_issue_first(paths, herd)
             .into_iter()
@@ -1896,6 +1895,12 @@ pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
                 login_starting(after).map(str::to_string)
             })
     })
+}
+
+/// The herd file's `gh_account` as written, a valid login or not.
+pub(crate) fn account_key(paths: &Paths, herd: &str) -> Option<String> {
+    let table = herd_table(paths, herd)?;
+    table.get("gh_account")?.as_str().map(str::to_string)
 }
 
 fn herd_table(paths: &Paths, herd: &str) -> Option<toml::Table> {
@@ -3205,6 +3210,23 @@ pub fn herds_running(paths: &Paths, repo: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(running)
+}
+
+/// The `herd:<name>` label a task needs for `herd` to feed it, `None` for its
+/// repo's default herd (D280). A herd with no `default` key takes every task
+/// unless another herd runs its repo.
+pub fn feed_label(paths: &Paths, herd: &str) -> Option<String> {
+    let default = herd_table(paths, herd)?
+        .get("default")
+        .and_then(toml::Value::as_bool);
+    let labelled = match default {
+        Some(default) => !default,
+        None => {
+            let repo = herd::repo(paths, herd).ok()?;
+            herds_running(paths, &repo).is_ok_and(|herds| herds.len() > 1)
+        }
+    };
+    labelled.then(|| format!("herd:{herd}"))
 }
 
 /// The answers an earlier init left in its herd file, for `--diff` to render with.

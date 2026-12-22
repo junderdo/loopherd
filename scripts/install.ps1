@@ -315,6 +315,15 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
     }
 }
 
+# False for a release from before --skip-lead-defaults, which refuses it as a
+# usage error, exit 2; --help finds that out without running setup.
+function Test-SkipLeadDefaults([string]$Loopherd) {
+    # Under Stop, Windows PowerShell throws on a native command's redirected stderr.
+    $ErrorActionPreference = "Continue"
+    & $Loopherd setup --skip-lead-defaults --help 2>&1 | Out-Null
+    return $LASTEXITCODE -ne 2
+}
+
 function Install-Loopherd {
     if ($env:OS -ne "Windows_NT") { Fail "install.ps1 is for Windows; use install.sh on Linux or macOS" }
     if ($env:LOOPHERD_UPDATE -eq "1") {
@@ -389,9 +398,7 @@ function Install-Loopherd {
         }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
-        & $loopherd setup --skip-lead-defaults
-        # A pinned release from before --skip-lead-defaults refuses it as a usage error.
-        if ($LASTEXITCODE -eq 2) { & $loopherd setup }
+        if (Test-SkipLeadDefaults $loopherd) { & $loopherd setup --skip-lead-defaults } else { & $loopherd setup }
         if ($LASTEXITCODE -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
 
         foreach ($tool in "herdr", "claude") {

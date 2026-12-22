@@ -361,10 +361,7 @@ fn catch_up(
         return Ok(Some(format!("a {op} is in progress")));
     }
     if let Some(sub) = submodule(repo, path)? {
-        return Ok(Some(format!(
-            "it holds {}",
-            with_submodule_hint(sub, REMOVE_WORKTREE)
-        )));
+        return Ok(Some(format!("it holds {sub}")));
     }
     if !git_at(
         repo,
@@ -406,10 +403,7 @@ fn catch_up_clone(
         return Ok(Some(format!("a {op} is in progress")));
     }
     if let Some(sub) = clone.submodule()? {
-        return Ok(Some(format!(
-            "it holds {}",
-            with_submodule_hint(sub, DELETE_CLONE)
-        )));
+        return Ok(Some(format!("it holds {sub}")));
     }
     if !clone
         .git(&["status", "--porcelain", "--ignore-submodules=all"])?
@@ -785,8 +779,9 @@ pub enum Plan {
     Ahead { count: usize, base: String },
     /// Change nothing: a worktree has work that isn't committed.
     Dirty(String),
-    /// Change nothing: something else is on it or in the way, or git
-    /// couldn't tell whether its changes are all in the base.
+    /// Change nothing: something else is on it or in the way, a worktree holds
+    /// a submodule, or git couldn't tell whether its changes are all in the
+    /// base.
     Taken(String),
 }
 
@@ -1024,8 +1019,12 @@ pub fn plan_clear(
             return Ok(Plan::Dirty(format!("{} has a {op} in progress", w.path)));
         }
         if let Some(reason) = unclean {
-            let reason = with_submodule_hint(reason, how);
-            return Ok(Plan::Dirty(format!("{} has {reason}", w.path)));
+            let stuck = reason == HOLDS_SUBMODULE;
+            let why = format!("{} has {}", w.path, with_submodule_hint(reason, how));
+            return Ok(match stuck {
+                true => Plan::Taken(why),
+                false => Plan::Dirty(why),
+            });
         }
     }
     fetch(repo)?;
@@ -4859,15 +4858,8 @@ mod tests {
     }
 
     #[test]
-    fn catching_up_a_kept_tree_holding_a_submodule_says_how_to_remove_it() {
-        let cases: [(Kept, &str); 2] = [
-            (kept_behind_origin, "delete it by hand"),
-            (
-                kept_linked_behind_origin,
-                "run git worktree remove --force on it",
-            ),
-        ];
-        for (kept_behind, how) in cases {
+    fn catching_up_a_kept_tree_holding_a_submodule_never_says_to_remove_it() {
+        for kept_behind in [kept_behind_origin as Kept, kept_linked_behind_origin] {
             let root = tempfile::tempdir().unwrap();
             let repo = repo_with_origin(root.path());
             let (kept, _) = kept_behind(root.path(), &repo);
@@ -4880,11 +4872,8 @@ mod tests {
             let left = catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap();
 
             assert_eq!(
-                left,
-                Some(format!(
-                    "it holds a submodule, which loopherd won't look inside; \
-                     once its work is pushed, {how}"
-                ))
+                left.as_deref(),
+                Some("it holds a submodule, which loopherd won't look inside")
             );
         }
     }

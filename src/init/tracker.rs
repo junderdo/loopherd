@@ -131,19 +131,29 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
     })
 }
 
-/// How to make a task ready in the tracker the repo's tracker doc names.
-pub fn making_ready(repo: &Path) -> Result<String> {
+/// How to make a task ready in the tracker the repo's tracker doc names, for
+/// a herd that feeds only tasks labelled `herd_label` when there is one.
+pub fn making_ready(repo: &Path, herd_label: Option<&str>) -> Result<String> {
     let label = read_labels(repo)?.ready_for_agent;
     let kind = read(&repo.join(TRACKER_DOC))?.map_or(Kind::Other, |doc| kind_named(&doc));
     Ok(match kind {
-        Kind::GitHub => format!("add the `{label}` label to an open GitHub issue"),
+        Kind::GitHub => match herd_label {
+            Some(herd) => {
+                format!("add the `{label}` and `{herd}` labels to an open GitHub issue")
+            }
+            None => format!("add the `{label}` label to an open GitHub issue"),
+        },
         Kind::Local => format!(
             "write an issue file under .scratch/<feature>/issues/ whose `Status:` line says \
              `{label}`"
         ),
-        Kind::Other => format!(
-            "make a task ready as {TRACKER_DOC} says, so the herd's `[queue] source` prints it"
-        ),
+        Kind::Other => {
+            let labelled = herd_label.map_or(String::new(), |herd| format!(", labelled `{herd}`"));
+            format!(
+                "make a task ready as {TRACKER_DOC} says{labelled}, so the herd's `[queue] \
+                 source` prints it"
+            )
+        }
     })
 }
 

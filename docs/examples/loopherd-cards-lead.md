@@ -63,6 +63,8 @@ asks the human for you. It wakes you when:
   the member, and land the fixed head after its next round passes;
 - the head moved: land the new one once your reviewer verified it;
 - the PR was closed: there is nothing to land;
+- the PR is from a member on another host: leave it to the lead the wake
+  names, and don't merge it yourself;
 - the base kept moving or changed branch, checks went pending again, or the
   gate was interrupted: land the same head again;
 - GitHub or the base's tip couldn't be read, checks hadn't finished after
