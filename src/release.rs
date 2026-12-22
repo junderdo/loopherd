@@ -1451,7 +1451,7 @@ mod tests {
         let err = s.release("zpr-1", Fate::Drop).unwrap_err();
 
         assert!(
-            format!("{err:#}").contains(
+            format!("{err:#}").ends_with(
                 "a submodule, which loopherd won't look inside; \
                  once its work is pushed, delete it by hand"
             ),
@@ -1477,7 +1477,7 @@ mod tests {
         let err = s.release("zpr-1", Fate::Drop).unwrap_err();
 
         assert!(
-            format!("{err:#}").contains(
+            format!("{err:#}").ends_with(
                 "a submodule, which loopherd won't look inside; \
                  once its work is pushed, run git worktree remove --force on it"
             ),
