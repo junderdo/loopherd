@@ -61,6 +61,8 @@ pub struct Arming<'a> {
 
 /// A pending self-restart, claimed until the waiter holding `waiter` exits.
 struct Armed {
+    /// When its attempt was armed, as recorded, telling it from a later one.
+    at: String,
     waiter: Lock,
     message: String,
 }
@@ -101,7 +103,7 @@ pub fn arm(
             bail!("{why}; {MANUAL}")
         }
     };
-    if let Some(why) = start(a, clock.now(), armed.waiter, spawn, notify)? {
+    if let Some(why) = start(a, armed.at, armed.waiter, spawn, notify)? {
         bail!("self-restart gave up: {why}");
     }
     Ok(armed.message)
@@ -148,7 +150,7 @@ pub fn arm_at_stop(
         None => return Ok(()),
     }
     let why = match outcome(a, clock)? {
-        Outcome::Armed(armed) => return start(a, now, armed.waiter, spawn, notify).map(drop),
+        Outcome::Armed(armed) => return start(a, armed.at, armed.waiter, spawn, notify).map(drop),
         Outcome::AlreadyArmed(_) => return Ok(()),
         Outcome::Off => {
             label(a, "shepherd: handoff written; /clear and send go to resume");
@@ -197,6 +199,7 @@ fn record_unstarted(
             armed: time(now),
             state: AttemptState::GaveUp,
             why: Some(why.into()),
+            waiter_started: false,
         });
     })?;
     Ok(())
@@ -204,10 +207,10 @@ fn record_unstarted(
 
 /// Labels the pane armed, then starts the waiter, so a label the waiter
 /// gives up with lands after ours. A start that fails gives up as the
-/// waiter would, returning why.
+/// waiter would, returning why, but leaves alone a restart armed since.
 fn start(
     a: &Arming,
-    now: SystemTime,
+    armed: String,
     waiter: Lock,
     spawn: impl FnOnce(Lock) -> Result<()>,
     notify: &mut dyn FnMut(&str),
@@ -220,14 +223,47 @@ fn start(
         ),
     );
     let Err(e) = spawn(waiter) else {
+        if let Err(e) = update_attempt(a, &armed, |attempt| attempt.waiter_started = true) {
+            eprintln!("loopherd: warning: record that the self-restart's waiter started: {e:#}");
+        }
         return Ok(None);
     };
     let why = format!("its waiter couldn't start: {e:#}");
-    // Before the write, which can fail, so the armed label never outlives the failed start.
+    // Kept to the end, so a restart armed meanwhile doesn't get this one's label.
+    let _claim = restart::take(a.state, a.shepherd.name(), "waiter");
+    let recorded = update_attempt(a, &armed, |attempt| {
+        attempt.state = AttemptState::GaveUp;
+        attempt.why = Some(why.clone());
+    });
+    if matches!(recorded, Ok(Updated::ArmedSince)) {
+        return Ok(Some(format!("{why}; another was armed since")));
+    }
+    // Even when the write failed, so the armed label never outlives the failed start.
     label(a, &format!("shepherd: self-restart gave up: {why}"));
-    record_unstarted(a.shepherd, a.place, now, &why).with_context(|| why.clone())?;
+    recorded.with_context(|| why.clone())?;
     notify(&format!("self-restart gave up: {why}"));
     Ok(Some(why))
+}
+
+enum Updated {
+    Done,
+    /// Left alone: the record's attempt is another arm's.
+    ArmedSince,
+}
+
+/// Changes the attempt armed at `armed`, unless another was armed since.
+fn update_attempt(a: &Arming, armed: &str, change: impl FnOnce(&mut Attempt)) -> Result<Updated> {
+    let updated = a.shepherd.update(a.place, |r| {
+        let Some(attempt) = r.restart.self_restart.as_mut() else {
+            return Updated::Done;
+        };
+        if attempt.armed != armed {
+            return Updated::ArmedSince;
+        }
+        change(attempt);
+        Updated::Done
+    })?;
+    Ok(updated.unwrap_or(Updated::Done))
 }
 
 /// Best effort: the restart is armed or refused either way.
@@ -266,6 +302,7 @@ fn outcome(a: &Arming, clock: &mut dyn Clock) -> Result<Outcome> {
         })?;
     match armed {
         Ok(()) => Ok(Outcome::Armed(Armed {
+            at: time(now),
             waiter,
             message: format!(
                 "Armed: you restart yourself in pane {} once this turn ends and the human sends no \
@@ -281,16 +318,13 @@ fn outcome(a: &Arming, clock: &mut dyn Clock) -> Result<Outcome> {
     }
 }
 
-/// When the record's pending attempt was armed, if it holds one.
-fn pending_since(shepherd: &dyn ShepherdRecord, place: &Place) -> Result<Option<SystemTime>> {
-    let armed = shepherd.update(place, |r| {
-        r.restart
-            .self_restart
-            .as_ref()
-            .filter(|a| a.state == AttemptState::Pending && !r.used)
-            .and_then(|a| parse_time(&a.armed))
+/// The record's pending attempt, if it holds one.
+fn pending(shepherd: &dyn ShepherdRecord, place: &Place) -> Result<Option<Attempt>> {
+    let attempt = shepherd.update(place, |r| {
+        let attempt = r.restart.self_restart.clone();
+        attempt.filter(|a| a.state == AttemptState::Pending && !r.used)
     })?;
-    Ok(armed.flatten())
+    Ok(attempt.flatten())
 }
 
 enum Refused {
@@ -321,6 +355,7 @@ fn arm_record(r: &mut Recorded, now: SystemTime) -> Result<(), Refused> {
         armed: time(now),
         state: AttemptState::Pending,
         why: None,
+        waiter_started: false,
     });
     Ok(())
 }
@@ -333,7 +368,8 @@ enum Claim {
 
 /// The shepherd's waiter claim, waiting briefly for a cancelled waiter to
 /// exit. The record is read after each miss, since a concurrent arm takes
-/// the claim before it records its attempt.
+/// the claim before it records its attempt, and holds it before its waiter
+/// has started; if that start fails, the claim comes free for this arm.
 fn claim(
     state: &Path,
     shepherd: &dyn ShepherdRecord,
@@ -345,10 +381,18 @@ fn claim(
         if let Some(lock) = restart::take(state, shepherd.name(), "waiter")? {
             return Ok(Claim::Taken(lock));
         }
-        if let Some(armed) = pending_since(shepherd, place)? {
+        let pending = pending(shepherd, place)?;
+        let started = pending.as_ref().filter(|a| a.waiter_started);
+        if let Some(armed) = started.and_then(|a| parse_time(&a.armed)) {
             return Ok(Claim::Pending(armed));
         }
         if clock.now() >= give_up {
+            if let Some(Attempt { armed, .. }) = pending {
+                bail!(
+                    "the self-restart armed at {armed} hasn't started its waiter; \
+                     run `loopherd restart --self` again"
+                );
+            }
             bail!("a self-restart of yours is already waiting");
         }
         clock.sleep(Duration::from_millis(250));
@@ -1847,6 +1891,8 @@ mod tests {
         assert_eq!(w.claims.borrow().len(), 1);
     }
 
+    /// The deterministic guard for this race: the concurrent test in
+    /// `tests/restart.rs` rarely hits it, so doesn't replace this one.
     #[test]
     fn an_arm_racing_one_that_holds_the_claim_but_has_not_recorded_names_it_once_recorded() {
         let w = World::new();
@@ -1857,7 +1903,10 @@ mod tests {
         let mut other_records = |_| {
             shepherd
                 .shepherd()
-                .update(&place(), |r| arm_record(r, at(ARMED)).ok())
+                .update(&place(), |r| {
+                    arm_record(r, at(ARMED)).ok();
+                    r.restart.self_restart.as_mut().unwrap().waiter_started = true;
+                })
                 .unwrap();
         };
 
@@ -1877,6 +1926,68 @@ mod tests {
             w.saved()["self_restart"]["armed"],
             "2026-11-19T10:02:00.000000000Z"
         );
+    }
+
+    #[test]
+    fn an_arm_racing_one_whose_waiter_never_starts_arms_its_own() {
+        let w = World::new();
+        let mut other = restart::take(w.path(), context::SHEPHERD, "waiter").unwrap();
+        assert!(other.is_some());
+        let shepherd = EmbeddedAuthority::at(w.path());
+        shepherd
+            .shepherd()
+            .update(&place(), |r| arm_record(r, at(ARMED)).ok())
+            .unwrap();
+        let mut other_fails_to_spawn = |_| drop(other.take());
+
+        let message = w
+            .arm_on(
+                &place(),
+                &mut clock_at("2026-11-19T10:02:01Z", &mut other_fails_to_spawn),
+                on(),
+            )
+            .unwrap();
+
+        assert!(message.starts_with("Armed:"), "{message}");
+        assert_eq!(w.claims.borrow().len(), 1);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+    }
+
+    #[test]
+    fn an_arm_racing_one_that_never_shows_its_waiter_started_errs() {
+        let w = World::new();
+        let _other = restart::take(w.path(), context::SHEPHERD, "waiter")
+            .unwrap()
+            .unwrap();
+        let shepherd = EmbeddedAuthority::at(w.path());
+        shepherd
+            .shepherd()
+            .update(&place(), |r| arm_record(r, at(ARMED)).ok())
+            .unwrap();
+
+        let e = w.arm_at("2026-11-19T10:02:01Z", on()).unwrap_err();
+
+        assert!(
+            format!("{e:#}").contains("hasn't started its waiter"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_leaves_a_restart_armed_since_pending() {
+        let w = World::new();
+        let authority = EmbeddedAuthority::at(w.path());
+
+        w.arm_at_stop_on(authority.shepherd(), ARMED, on(), |waiter| {
+            drop(waiter);
+            w.arm_at("2026-11-19T10:02:01Z", on())?;
+            bail!("no spawn here")
+        })
+        .unwrap();
+
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
+        assert!(w.notified.borrow().is_empty());
     }
 
     #[test]
