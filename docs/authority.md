@@ -628,7 +628,31 @@ The token works only for the phone page's own requests, so it can't read a
 herd's full log. A phone paired before loopherd recorded this has no `phone`
 mark in `devices` and keeps a full token; revoke it and pair it again.
 
-Text you type for a member stays in its box, across updates and reloads,
+### Message the shepherd
+
+An owner's page opens with a section for each shepherd its herds name
+([D409](decisions/D409.md)). Type a message, pick the herd it is about if
+there is one, and tap **Send**. It isn't typed into the shepherd's
+terminal: it waits in the herd's log until that shepherd's `loopherd watch`,
+on the host or on a joined machine of the herd's keeper, claims it and prints
+it once.
+
+- **Waiting** shows how long ago you sent it. While it waits, **Withdraw**
+  takes it back. After 5 minutes the page adds `no shepherd has picked this
+  up`: the shepherd is busy, or no watch of its is running. It keeps waiting.
+- **Read on `<host>`** names the machine whose shepherd took it. Replies
+  aren't on the page yet, so look at the shepherd's terminal for its answer.
+- A message can start a herd's normal work. The shepherd leaves pairing and
+  roles, guards and permission settings, secrets, and anything that discards
+  work to you at the terminal.
+- Only an owner's phone sends one; an operator's page has no such section.
+  A phone paired before loopherd marked phones is told to pair again.
+- `loopherd tell` refuses a shepherd on every machine. On a
+  [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
+
+### Drafts and links
+
+Text you type for a member or the shepherd stays in its box, across updates and reloads,
 until the host's `serve` has taken it, so a failed send loses nothing. The
 queue line shows the herd's template and slots, not the tasks waiting: those
 are in the tracker, which `serve` doesn't read.
@@ -644,8 +668,7 @@ networking, or when `serve` was started with `--listen` alone, give it:
 loopherd authority pair --url https://192.168.1.20:7443
 ```
 
-Telling the shepherd, pausing a single member, and feeding a named card
-aren't on the page yet.
+Pausing a single member and feeding a named card aren't on the page yet.
 
 ## Host on a remote authority
 

@@ -266,6 +266,9 @@ impl Session<'_> {
             Ok(holder) => holder,
             Err(end) => return Some(end),
         };
+        if let Some(why) = crate::shepherd_mail::refused_on_socket(&body) {
+            return self.reply(&error_frame("forbidden", why, Some(write_id)));
+        }
         if let Err(message) = holder.stamp(&mut body) {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }

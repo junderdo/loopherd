@@ -147,12 +147,12 @@ beside the devices:
 ```
 
 - A person's `id` is stable and is the identity; `name` follows the
-  device-name rules and is unique ignoring case (D418), so `Alice` picks
+  device-name rules and is unique ignoring case (D419), so `Alice` picks
   `alice`; `github` is an optional linked login,
   never the identity; `removed_at` marks a removed person, who still names
   history. A device's `person` is that ID; `revoked_at` marks a revoked
   device, whose token is refused, as is one whose `person` is no one on
-  record (D418). Times are RFC 3339, UTC, to the second.
+  record (D419). Times are RFC 3339, UTC, to the second.
 - `loopherd authority pair --person <name>` pairs the next device to that
   person, made an operator when no one has the name; its ID waits in
   `pairing.json` as `person`. Without `--person` the device goes to the
@@ -168,7 +168,8 @@ beside the devices:
   removed.
 - **Roles.** An `owner` may do everything; an `operator` may send the
   requests D277 names (`tell`, `feed`, `pause`, `resume` and `mark_read`),
-  `reserve`, as feeding is (D369 item 8), `herd_get`, which reads a value of
+  `reserve`, as feeding is (D369 item 8), `shepherd_claim`, which the runner
+  limits to the herd's keeper (D409), `herd_get`, which reads a value of
   the definition the fold already serves them (D411), and the eight host verbs, which the runner limits to the sending device's
   own members (D369 item 8). Every other verb is an owner's. A write whose body is
   `{"kind": "request", "verb": …}` is checked against the sending device's
@@ -178,7 +179,7 @@ beside the devices:
   device answers a request (D334). Of the other event kinds an operator may
   write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
   own `feed` and `release` do; any other kind, or a body with none, is an
-  owner's and refused with `forbidden` (D418).
+  owner's and refused with `forbidden` (D419).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
@@ -240,7 +241,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "panes": {"<member>": "working"},
   "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
   "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
-  "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}}
+  "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}},
+  "shepherd_messages": [{"seq": 41, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "…", "state": "read", "host": "<label>"}]
 }
 ```
 
@@ -252,7 +254,12 @@ each name's latest reservation until that name's `ledger.member_set` or a
 `reservation.cleared`; one whose `at` is 30 minutes or more from the
 reader's clock, either way, is no longer live, which each reader checks, as
 the fold never reads a clock (D379). It still holds its name against other
-machines (D417). The other per-member keys hold only members in `ledger`,
+machines (D417).
+`shepherd_messages` holds the latest 50 messages an owner's phone
+sent the herd's shepherd, oldest first ([Messages to the
+shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
+`waiting`, `read` or `withdrawn`, and only a read one has `host`, the
+machine whose watch claimed it. The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
 described under [Host states](#host-states).
 
@@ -279,6 +286,12 @@ described under [Host states](#host-states).
 | `wait.cleared` | `member` | `member` leaves `waiting` |
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 | `reservation.cleared` | `member`; `host` and `at`, the reservation's | `member` leaves `reservations` if its entry has that `host` and `at` |
+| `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, dropping the oldest past 50 |
+| `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message becomes `read`, with `host` |
+| `shepherd.withdrawn` | `message`; `at` | that message becomes `withdrawn` |
+
+The three `shepherd.` kinds fold only under an `authority:` write ID, and a
+socket write of one is `forbidden`, so no paired device can forge one.
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -369,6 +382,9 @@ stores and credentials, and appends a `request.done` answering it.
 | `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
 | `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
+| `shepherd_tell` | `text`, at most 4,000 characters; `about`, a herd, optional | logs a `shepherd.message` for the herd's shepherd |
+| `shepherd_withdraw` | `seq`, a message's | logs a `shepherd.withdrawn` while that message waits |
+| `shepherd_claim` | `seq`; `shepherd`, the name the claiming watch runs as | logs a `shepherd.claimed` for the sending device while that message waits |
 | `member_set` | `member`; `record`, its whole ledger record | sets `member`'s ledger record to `record` |
 | `member_removed` | `member` | removes `member`'s ledger record |
 | `mailbox_append` | `member`; `index`, the entry's place from 0; `entry`, a mailbox line | appends `entry` to `member`'s mailbox |
@@ -418,6 +434,32 @@ request's `actor.device`, so a device reserves only for itself.
   label's included while live, since another feed on that machine may be
   starting the name, and logs none, as no reserve can run before that feed
   ends.
+
+### Messages to the shepherd
+
+An owner's phone sends the shepherd a message through a herd's log, and one
+watch of that shepherd's claims it, then prints it (D409, D416). The runner
+answers all three verbs, one request at a time, and none of their answers
+wakes a `watch`.
+
+- **Who sends.** `shepherd_tell` and `shepherd_withdraw` are taken only by
+  the phone page's `POST`, from an owner's device paired as a phone. Any
+  other sender, and either verb on the log socket, is `forbidden`, with
+  nothing appended.
+- **A tell is refused** with `code` 2 when `about` names no herd on the
+  authority, or when the herd holds 50 messages and the oldest still waits,
+  so no unread one is dropped. A host on a remote authority refuses all
+  three verbs.
+- **A claim is granted once,** `claimed <herd>/<seq> for <device>`, to a
+  device of the person who keeps the herd, sending the shepherd name the
+  herd file gives. It is refused for a message already read, naming its
+  host, or withdrawn. An operator may send one, as an operator may keep a
+  herd. A watch keeps each claim's write ID until it has printed the
+  message, so one cut off after its claim was granted sends it again, is
+  answered as before, and the message is still printed.
+- **A withdraw is refused** once the message is read or withdrawn.
+
+### Host verbs
 
 The last eight are **host verbs** (D328): a member's host sends them to
 write that member's stores on the desktop, one per event family, and the
@@ -689,9 +731,11 @@ and never opens the log socket (D332).
   ID it was sent under, until a send of it answers with a `seq` or the
   member or herd is gone from the state. The write ID is dropped sooner,
   once the question it answered is closed or replaced, so a later answer
-  is a new write.
-- **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
-  one entry per herd with a log, built from its snapshot:
+  is a new write. A message for a shepherd is kept the same way, until it
+  is sent or no herd in the state names that shepherd.
+- **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
+  `now` being the host's clock and `herds` one entry per herd with a log,
+  built from its snapshot:
 
   ```json
   {
@@ -711,13 +755,18 @@ and never opens the log socket (D332).
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
   left out. `queue` is the herd file's settings; the tasks waiting to be fed
-  aren't in the log (D332). With `?since=<version>` equal to the current version, the
+  aren't in the log (D332). An owner's reply also has each herd's
+  `shepherd`, the name its file gives (`null` when it has no file that can
+  be read), and its `shepherd_messages`, as the fold keeps them; an
+  operator's leaves both out. With `?since=<version>` equal to the current version, the
   server holds the reply until a herd's log moves or 25 seconds pass.
 - **`POST /v1/phone/herds/<herd>/requests`** takes
   `{"write_id": …, "request": {"verb": …, …}}` and appends the request
   with `"kind": "request"`, checked against the role and stamped with the
-  `actor` as a socket write is. Only `tell`, `feed`, `pause` and `resume`
-  are taken (`bad_message`, 400, otherwise), and only to a herd with a log
+  `actor` as a socket write is. Only `tell`, `feed`, `pause`, `resume`,
+  `shepherd_tell` and `shepherd_withdraw`
+  are taken (`bad_message`, 400, otherwise), the last two only from an
+  owner's device paired as a phone (`forbidden`, 403), and only to a herd with a log
   (`unknown_herd`, 404). It answers `{"seq": …, "duplicate": …}`; write
   IDs work as on the socket.
 - **`GET /v1/phone/herds/<herd>/requests/<seq>`** answers
@@ -725,9 +774,9 @@ and never opens the log socket (D332).
   `request.done` for that `seq` is in the log, holding the reply up to 25
   seconds for it, else `{"done": null}`.
 - **Every `/v1/phone/` endpoint above** needs a paired device's bearer
-  token, checked before a body is read and again before a held reply is
-  sent; without one it is `unauthorized` (401) and nothing is read or
-  written. Errors are the JSON objects below, with HTTP statuses:
+  token, checked before a body is read, again before what it asks is
+  written (D419), and again before a held reply is sent; without one it is
+  `unauthorized` (401) and nothing is written. Errors are the JSON objects below, with HTTP statuses:
   `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
   `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
   for a `seq` past the log's last) 409.
@@ -780,7 +829,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, or a phone's token on a path outside `/v1/phone/` |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, or a socket write of a `shepherd.` event |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |

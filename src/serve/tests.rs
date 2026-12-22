@@ -2017,6 +2017,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         "mark_read",
         "reserve",
         "herd_get",
+        "shepherd_claim",
     ];
     for verb in operator_verbs.into_iter().chain(host_verbs) {
         let write_id = format!("op-{verb}");
@@ -2033,7 +2034,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 15);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 16);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -2077,7 +2078,13 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
 
 #[test]
 fn a_write_of_any_kind_sent_right_after_its_device_is_revoked_is_refused() {
-    for body in [request("tell"), json!({"kind": "note"})] {
+    for body in [
+        request("tell"),
+        request("shepherd_claim"),
+        request("shepherd_tell"),
+        json!({"kind": "shepherd.message"}),
+        json!({"kind": "note"}),
+    ] {
         assert_refused_once_revoked(body);
     }
 }

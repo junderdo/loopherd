@@ -54,6 +54,18 @@ impl Roster {
         }
     }
 
+    /// The person whose shepherd acts on a herd whose file names `setting` as
+    /// its `keeper`: the owner person while that names no one still here.
+    pub fn acting_keeper(&self, setting: Option<&str>) -> Option<&Person> {
+        match self.keeper(setting) {
+            Keeper::Elsewhere(name) => self
+                .people
+                .iter()
+                .find(|p| p.name == name && p.removed_at.is_none()),
+            Keeper::Here | Keeper::Unknown(_) | Keeper::Removed(_) => self.owner(),
+        }
+    }
+
     /// How many people the authority has, removed ones left out; one before it has any.
     pub fn people(&self) -> usize {
         let present = self.people.iter().filter(|p| p.removed_at.is_none());

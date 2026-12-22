@@ -37,10 +37,10 @@ pub use join::{
 };
 pub use journal::{JournaledLog, is_served};
 pub use phone::{lan_ip, phone_url, qr};
+use trust::Refused;
 #[cfg(test)]
 pub(crate) use trust::token_sha256;
-use trust::{Holder, Refused};
-pub use trust::{Person, Role, Trust, default_person_name, person_by_name_or_id};
+pub use trust::{Holder, Person, Role, Trust, default_person_name, person_by_name_or_id};
 
 /// How long a connection may take to send its whole request, TLS handshake included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -255,9 +255,10 @@ impl Shared {
         }
         match (method, segments.as_slice()) {
             ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
-                let sent = http::read_body(stream, head)
+                let sent = http::read_body(stream, head, http::REQUEST_BODY)
                     .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
-                let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &holder, &sent)?;
+                let (_, now) = self.authorize(head)?;
+                let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &now, &sent)?;
                 http::reply_json(stream, 200, &sent);
                 Ok(None)
             }
@@ -275,8 +276,11 @@ impl Shared {
             }
             ("GET", ["v1", "phone", "state"]) => {
                 let since = http::query_value(query, "since");
-                let state = phone::state(self.log.as_ref(), since.as_deref())?;
-                self.authorize(head)?;
+                let mut state = phone::state(self.log.as_ref(), holder.role, since.as_deref())?;
+                let (_, now) = self.authorize(head)?;
+                if now.role != holder.role {
+                    state = phone::state(self.log.as_ref(), now.role, None)?;
+                }
                 http::reply_json(stream, 200, &state);
                 Ok(None)
             }
@@ -304,7 +308,8 @@ impl Shared {
         head: &http::Head,
     ) -> Result<serde_json::Value, http::Failure> {
         let bad = |why: &str| http::Failure::new(400, "bad_message", why.to_string());
-        let body = http::read_body(stream, head).map_err(|e| bad(&e.to_string()))?;
+        let body =
+            http::read_body(stream, head, http::PAIR_BODY).map_err(|e| bad(&e.to_string()))?;
         let request: serde_json::Value =
             serde_json::from_slice(&body).map_err(|_| bad("send {\"code\": …, \"device\": …}"))?;
         let (Some(code), Some(device)) = (request["code"].as_str(), request["device"].as_str())

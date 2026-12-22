@@ -589,7 +589,7 @@ impl Store {
 }
 
 /// Where the person named `name` is, ignoring case. An exact match wins, since
-/// a store from before D418 may hold two names that differ only by case.
+/// a store from before D419 may hold two names that differ only by case.
 fn position_named(people: &[Person], name: &str) -> Option<usize> {
     people.iter().position(|p| p.name == name).or_else(|| {
         people
@@ -606,19 +606,21 @@ pub fn person_by_name_or_id<'a>(people: &'a [Person], named: &str) -> Option<&'a
         .or_else(|| position_named(people, named).map(|at| &people[at]))
 }
 
-/// The event kinds an operator's own commands write besides requests (D418):
+/// The event kinds an operator's own commands write besides requests (D419):
 /// the steps their `feed` leaves waiting, and a dead reservation `release` ends.
 const OPERATOR_KINDS: [&str; 3] = ["wait.set", "wait.cleared", "reservation.cleared"];
 
 /// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
-/// `reserve`, as feeding is (D369 item 8), and `herd_get`, which reads what the fold serves them (D411).
-const OPERATOR_VERBS: [&str; 7] = [
+/// `reserve`, as feeding is (D369 item 8), `herd_get`, which reads what the fold serves them (D411), and `shepherd_claim`, as an operator
+/// may keep a herd (D409).
+const OPERATOR_VERBS: [&str; 8] = [
     "tell",
     "feed",
     "pause",
     "resume",
     "mark_read",
     "reserve",
+    "shepherd_claim",
     crate::host_loop::requests::HERD_GET,
 ];
 

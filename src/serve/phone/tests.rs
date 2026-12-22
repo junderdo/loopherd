@@ -51,6 +51,21 @@ impl Reply {
 }
 
 fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
+    let request = request_head(method, path, token, body) + body;
+    exchange(served, |stream| {
+        stream.write_all(request.as_bytes()).unwrap()
+    })
+}
+
+fn request_head(method: &str, path: &str, token: Option<&str>, body: &str) -> String {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: phone\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+}
+
+fn exchange(served: &Served, send: impl FnOnce(&mut dyn Write)) -> Reply {
     let remote = RemoteLog::new(
         served.running.addrs()[0].into(),
         Certificate::Pinned(served.running.fingerprint()),
@@ -58,12 +73,7 @@ fn http(served: &Served, method: &str, path: &str, token: Option<&str>, body: &s
     )
     .unwrap();
     let mut stream = remote.tls_stream().unwrap();
-    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: phone\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).unwrap();
+    send(&mut stream);
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     let text = String::from_utf8(raw).unwrap();
@@ -147,6 +157,8 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
         reply.json()["herds"],
         json!([{
             "name": "alpha",
+            "shepherd": "shepherd",
+            "shepherd_messages": [],
             "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
             "queue": {"templates": ["card"], "max": 3},
             "members": [
@@ -520,7 +532,7 @@ fn each_herd_and_its_timeline_collapse_remembered_in_the_browsers_storage() {
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "const OPEN = \"loopherd-open\";",
-        "const OPEN_BY_DEFAULT = { herd: true, timeline: false };",
+        "const OPEN_BY_DEFAULT = { herd: true, timeline: false, messages: true };",
         "save(OPEN, herds);",
         "collapsible(herd.name, \"herd\", heading",
         "collapsible(herd.name, \"timeline\", el(\"summary\"",
@@ -595,9 +607,201 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
-        "if (!members.has(key)) delete drafts[key];",
+        "if (!members.has(key) && !shepherds.has(key)) delete drafts[key];",
         "else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;",
         "draft.question = shownQuestions.get(key);",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+fn phone_of(served: &Served, person: Option<&str>, device: &str, phone: bool) -> String {
+    let trust = Trust::at(served.dir.path().join("authority"));
+    let code = trust.issue(SystemTime::now(), person).unwrap().code;
+    let paired = trust.redeem(&code, device, phone, SystemTime::now());
+    paired.unwrap().unwrap()
+}
+
+fn message_as(served: &Served, token: &str, write_id: &str, request: Value) -> Reply {
+    let body = json!({"write_id": write_id, "request": request}).to_string();
+    let path = "/v1/phone/herds/alpha/requests";
+    http(served, "POST", path, Some(token), &body)
+}
+
+#[test]
+fn only_an_owners_phone_messages_the_shepherd_and_every_other_sender_is_forbidden_appending_nothing()
+ {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let owner = phone_of(&served, None, "pocket", true);
+    let operator = phone_of(&served, Some("alice"), "alices", true);
+    let laptop = phone_of(&served, None, "laptop", false);
+    let tell = json!({"verb": "shepherd_tell", "text": "what needs me?"});
+    let withdraw = json!({"verb": "shepherd_withdraw", "seq": 11});
+    let written = || super::super::tests::written(served.log.as_ref(), "alpha");
+
+    for (token, why) in [
+        (operator.as_str(), "only an owner"),
+        (laptop.as_str(), "pair it again"),
+        (TOKEN, "pair it again"),
+    ] {
+        for request in [&tell, &withdraw] {
+            let reply = message_as(&served, token, "refused-1", request.clone());
+            assert_eq!(reply.status, 403, "{}", reply.body);
+            assert_eq!(reply.json()["code"], json!("forbidden"));
+            assert!(reply.body.contains(why), "{}", reply.body);
+        }
+    }
+    let socket = RemoteLog::new(
+        served.running.addrs()[0].into(),
+        Certificate::Pinned(served.running.fingerprint()),
+        laptop,
+    )
+    .unwrap();
+    let mut asked = tell.clone();
+    asked["kind"] = json!("request");
+    for body in [
+        asked,
+        json!({"kind": "request", "verb": "shepherd_withdraw", "seq": 11}),
+        json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-21T10:00:00Z", "text": "forged"}),
+        json!({"kind": "shepherd.claimed", "message": 11, "host": "laptop"}),
+    ] {
+        let refused = socket.append("alpha", "laptop-1", body);
+        assert!(
+            matches!(&refused, Err(crate::herd_log::LogError::Transport(m)) if m.starts_with("forbidden")),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(written(), 10);
+
+    assert_eq!(message_as(&served, &owner, "pocket-1", tell).status, 200);
+    assert_eq!(
+        message_as(&served, &owner, "pocket-2", withdraw).status,
+        200
+    );
+    assert_eq!(written(), 12);
+}
+
+#[test]
+fn a_phone_revoked_while_its_request_arrives_writes_nothing() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let written = || super::super::tests::written(served.log.as_ref(), "alpha");
+    let before = written();
+    for (device, request) in [
+        (
+            "pocket",
+            json!({"verb": "shepherd_tell", "text": "feed it"}),
+        ),
+        ("tablet", json!({"verb": "pause"})),
+    ] {
+        let token = phone_of(&served, None, device, true);
+        let body = json!({"write_id": device, "request": request}).to_string();
+        let path = "/v1/phone/herds/alpha/requests";
+        let head = request_head("POST", path, Some(&token), &body);
+        let reply = exchange(&served, |stream| {
+            stream.write_all(head.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let trust = Trust::at(served.dir.path().join("authority"));
+            assert!(trust.revoke(device).unwrap());
+            stream.write_all(body.as_bytes()).unwrap();
+        });
+        assert_eq!(reply.status, 401, "{}", reply.body);
+    }
+    assert_eq!(written(), before);
+}
+
+#[test]
+fn a_message_over_4000_characters_or_naming_no_seq_is_a_bad_message() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let owner = phone_of(&served, None, "pocket", true);
+    for request in [
+        json!({"verb": "shepherd_tell", "text": "é".repeat(4001)}),
+        json!({"verb": "shepherd_tell", "text": "  "}),
+        json!({"verb": "shepherd_tell", "text": "hi", "about": 7}),
+        json!({"verb": "shepherd_tell"}),
+        json!({"verb": "shepherd_withdraw"}),
+    ] {
+        let reply = message_as(&served, &owner, "pocket-1", request);
+        assert_eq!(reply.status, 400, "{}", reply.body);
+        assert_eq!(reply.json()["code"], json!("bad_message"));
+    }
+    let longest = json!({"verb": "shepherd_tell", "text": "é".repeat(4000), "about": "alpha"});
+    assert_eq!(message_as(&served, &owner, "pocket-2", longest).status, 200);
+}
+
+#[test]
+fn an_owners_state_names_each_herds_shepherd_and_its_messages_and_an_operators_leaves_both_out() {
+    let served = served();
+    let definition =
+        |shepherd: &str| json!({"kind": "herd.defined", "definition": shepherd, "prompts": {}});
+    let log = served.log.as_ref();
+    append(
+        log,
+        "alpha",
+        "authority:adopt-1",
+        definition("shepherd = \"caelum\"\n"),
+    );
+    append(
+        log,
+        "beta",
+        "authority:adopt-1",
+        definition("repo = \"/r\"\n"),
+    );
+    append(
+        log,
+        "gone",
+        "authority:adopt-1",
+        json!({"kind": "herd.removed"}),
+    );
+    let sent = json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-21T10:00:00Z", "about": "alpha", "text": "feed it"});
+    append(log, "alpha", "authority:shepherd-message-1", sent.clone());
+    append(log, "alpha", "laptop-forged", sent);
+    let claimed = json!({"kind": "shepherd.claimed", "message": 2, "host": "desk", "at": "2026-12-21T10:01:00Z"});
+    append(log, "alpha", "authority:shepherd-claimed-3", claimed);
+
+    let owner = phone_of(&served, None, "pocket", true);
+    let operator = phone_of(&served, Some("alice"), "alices", true);
+    let herds = |token: &str| {
+        let reply = http(&served, "GET", "/v1/phone/state", Some(token), "");
+        reply.json()["herds"].as_array().unwrap().clone()
+    };
+
+    let seen = herds(&owner);
+    let shepherds: Vec<&Value> = seen.iter().map(|h| &h["shepherd"]).collect();
+    assert_eq!(
+        shepherds,
+        [&json!("shepherd-caelum"), &json!("shepherd"), &Value::Null]
+    );
+    assert_eq!(
+        seen[0]["shepherd_messages"],
+        json!([{
+            "seq": 2, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": "alpha",
+            "text": "feed it", "state": "read", "host": "desk",
+        }])
+    );
+    for herd in herds(&operator) {
+        assert!(herd.get("shepherd").is_none(), "{herd}");
+        assert!(herd.get("shepherd_messages").is_none(), "{herd}");
+    }
+}
+
+#[test]
+fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView)",
+        "if (!herd.shepherd) continue;",
+        "return send(about || herds[0].name, request,",
+        "{ verb: \"shepherd_withdraw\", seq: message.seq }",
+        "const UNREAD_AFTER_MS = 5 * 60 * 1000;",
+        "no shepherd has picked this up",
+        "`read on ${message.host}`",
+        "...shepherdDraftKeys(herds).map((key) => [key, null])",
+        "closest(\"main textarea, main select\")?.form.querySelector(\"textarea\")",
+        "setInterval(() => main.querySelectorAll(\".waiting\").forEach(showAge)",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
