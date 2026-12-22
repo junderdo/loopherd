@@ -157,6 +157,8 @@ struct State {
     /// Text left unsubmitted in an agent's input box, by agent.
     typed: Vec<(String, String)>,
     agent_polls: u32,
+    /// How many more `agents()` calls fail before herdr answers again.
+    agents_failures: u32,
     /// `agent` calls left that answer without the session.
     sessionless_gets: u32,
     /// `agent` fails, as when herdr stops answering after a start.
@@ -764,6 +766,10 @@ impl FakeHerdr {
             .retain(|a| a.name.as_deref() != Some(name));
     }
 
+    pub fn fail_next_agents(&self, calls: u32) {
+        self.state.lock().unwrap().agents_failures = calls;
+    }
+
     pub fn set_unreachable(&self, down: bool) {
         self.state.lock().unwrap().down = down;
     }
@@ -844,6 +850,10 @@ impl FakeHerdr {
             return Err(anyhow!("expected an array").context(MalformedReply("agent list".into())));
         }
         let mut state = self.state.lock().unwrap();
+        if state.agents_failures > 0 {
+            state.agents_failures -= 1;
+            bail!("herdr agent list timed out");
+        }
         state.agent_polls += 1;
         let settled = self
             .resume_settles_after

@@ -312,6 +312,7 @@ impl HerdLog for RemoteLog {
         Ok(Listing {
             herds: serde_json::from_value(herds.clone()).map_err(transport)?,
             self_hosted: reply["self_hosted"] == json!(true),
+            published_by: serde_json::from_value(reply["published_by"].clone()).unwrap_or_default(),
         })
     }
 

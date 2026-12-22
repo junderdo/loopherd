@@ -14,6 +14,7 @@ mod tests;
 mod tls;
 mod trust;
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,9 +26,10 @@ use anyhow::{Context, Result};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::json;
 
-use crate::herd_log::HerdLog;
+use crate::herd_log::{HerdLog, LogError};
 #[cfg(test)]
-pub(crate) use client::{Certificate, RemoteLog};
+pub(crate) use client::Certificate;
+pub(crate) use client::RemoteLog;
 use deadline::DeadlineStream;
 use identity::Identity;
 pub use identity::hex;
@@ -227,6 +229,18 @@ impl Shared {
         }
     }
 
+    /// The device that publishes each of `herds` this machine doesn't.
+    fn published_by(&self, herds: &[String]) -> Result<BTreeMap<String, String>, LogError> {
+        let mut devices = BTreeMap::new();
+        for herd in herds {
+            let device = self.hosts.publishers.device(self.log.as_ref(), herd)?;
+            if let Some(device) = device {
+                devices.insert(herd.clone(), device);
+            }
+        }
+        Ok(devices)
+    }
+
     /// Every path but pairing and the phone page's files needs a paired device's token, checked before any route answers.
     fn dispatch(
         &self,
@@ -258,13 +272,22 @@ impl Shared {
                 let sent = http::read_body(stream, head, http::REQUEST_BODY)
                     .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
                 let (_, now) = self.authorize(head)?;
-                let sent = phone::request(self.log.as_ref(), &herd_name(raw)?, &now, &sent)?;
+                let sent = phone::request(
+                    self.log.as_ref(),
+                    &self.hosts,
+                    &herd_name(raw)?,
+                    &now,
+                    &sent,
+                )?;
                 http::reply_json(stream, 200, &sent);
                 Ok(None)
             }
             ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
-                http::reply_json(stream, 200, &json!({ "herds": herds, "self_hosted": true }));
+                let published_by = self.published_by(&herds).map_err(internal)?;
+                let listing =
+                    json!({"herds": herds, "self_hosted": true, "published_by": published_by});
+                http::reply_json(stream, 200, &listing);
                 Ok(None)
             }
             ("GET", ["v1", "herds", raw, "log"]) => {

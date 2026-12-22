@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use super::http::Failure;
+use super::socket::Hosts;
 use super::trust::{Holder, Role};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
 use crate::host_loop::requests::{Answerer, Request, Writer, answers, publisher_of};
@@ -174,6 +175,7 @@ fn herd_view(name: &str, state: &Value, publisher: &Writer) -> Value {
 /// Appends the page's `{"write_id", "request"}` to `herd`'s log as a request from `holder`, as a socket write would be.
 pub fn request(
     log: &dyn HerdLog,
+    hosts: &Hosts,
     herd: &str,
     holder: &Holder,
     sent: &[u8],
@@ -220,6 +222,12 @@ pub fn request(
     holder
         .stamp(&mut body)
         .map_err(|why| Failure::new(403, "forbidden", why))?;
+    if let Some(host) = hosts
+        .unconnected(log, herd, write_id, &body)
+        .map_err(log_failure)?
+    {
+        return Err(log_failure(LogError::HostNotConnected(host)));
+    }
     let (seq, duplicate) = match log.append(herd, write_id, body).map_err(log_failure)? {
         Appended::New(seq) => (seq, false),
         Appended::Duplicate(seq) => (seq, true),
@@ -253,6 +261,7 @@ fn log_failure(error: LogError) -> Failure {
         LogError::RateLimited { .. } => 429,
         LogError::CursorAhead { .. }
         | LogError::CursorCompacted { .. }
+        | LogError::HostNotConnected(_)
         | LogError::WriteIdReused(_) => 409,
         _ => 500,
     };

@@ -200,6 +200,14 @@ fn served_log(dir: &Path) -> (Arc<dyn HerdLog>, Running) {
     (log, running)
 }
 
+/// Follows `log`'s herds as their host, as `loopherd host` does.
+fn follows_as_host(log: &RemoteLog) -> Arc<crate::joined::Follows> {
+    let log = log.clone();
+    Arc::new(move |herd: &str, cursor: u64| {
+        Box::new(log.follow_as_host(herd, cursor)) as Box<dyn Follow>
+    })
+}
+
 fn client(running: &Running, token: &str) -> RemoteLog {
     let pin = Certificate::Pinned(running.fingerprint());
     RemoteLog::new(running.addrs()[0].into(), pin, token).unwrap()
@@ -2058,7 +2066,6 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         assert!(written.is_ok(), "{kind}: {written:?}");
     }
     let refused_bodies = [
-        json!({"kind": "ledger.member_set", "member": "pr-7", "record": {}}),
         json!({"kind": "reservation", "member": "pr-7"}),
         json!({"kind": "a.kind.added.later"}),
         json!({"no": "kind"}),
@@ -2073,7 +2080,70 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
         let written = owner.append("alpha", &format!("own-{n}"), body);
         assert!(written.is_ok(), "{written:?}");
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 8);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 7);
+}
+
+fn assert_forbidden(written: Result<Appended, LogError>) {
+    assert!(
+        matches!(&written, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
+        "{written:?}"
+    );
+}
+
+fn lead_question() -> Value {
+    let entry = json!({"at": "2026-12-21T10:00:00Z", "kind": "question", "text": "merge it?"});
+    json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": entry})
+}
+
+#[test]
+fn an_owners_device_cant_forge_the_state_of_a_herd_the_authority_publishes() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("alpha", "authority:adopt-1", defined).unwrap();
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    for id in ["laptop-sync-2", "laptop-pane-2", "laptop-handoff-2"] {
+        assert_forbidden(laptop.append("alpha", id, lead_question()));
+    }
+
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_device_that_published_a_herd_cant_once_the_authority_does() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop
+        .append("alpha", "laptop-adopt-1", defined.clone())
+        .unwrap();
+    log.append("alpha", "authority:sync-2", defined).unwrap();
+
+    assert_forbidden(laptop.append("alpha", "laptop-sync-3", lead_question()));
+}
+
+#[test]
+fn a_host_device_publishes_its_own_herds_state_only_under_its_own_publishing_ids() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "forged-1", lead_question()));
+    for id in [
+        "desk-adopt-1",
+        "laptop-2-sync-1",
+        "laptop-done-1",
+        "laptop-pane-",
+    ] {
+        assert_forbidden(laptop.append("alpha", id, lead_question()));
+    }
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+
+    let published = laptop.append("alpha", "laptop-adopt-1", lead_question());
+    assert_eq!(published, Ok(Appended::New(1)));
 }
 
 #[test]
@@ -2636,6 +2706,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
     let laptop = client(&running, "tok-laptop");
     let host = HostLoop {
         log: &desktop,
+        hosting: Some(follows_as_host(&desktop)),
         label: Writer::Device("desktop".into()),
         desk: Desk {
             authority: stores,
@@ -2667,7 +2738,11 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         let stopping = stop.clone();
         scope.spawn(move || host.run(stopping));
         let deadline = Instant::now() + Duration::from_secs(20);
-        while joined.herds().names().unwrap_or_default().len() < 2 && Instant::now() < deadline {
+        let ready = |joined: &crate::joined::JoinedAuthority| {
+            joined.herds().names().unwrap_or_default().len() == 2
+                && shows_connected(joined, "alpha", "desktop")
+        };
+        while !ready(&joined) && Instant::now() < deadline {
             let _ = joined.sync();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2705,6 +2780,80 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         herdr.prompts(),
         [("lh-1".to_string(), "rebase".to_string())]
     );
+}
+
+#[test]
+fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_for_its_member() {
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herd::Paths;
+    use crate::host_loop::requests::{People, Requests, Writer};
+
+    let laptop_dir = TempDir::new().unwrap();
+    std::fs::write(laptop_dir.path().join("config.toml"), "host = \"laptop\"\n").unwrap();
+    let mut stores = EmbeddedAuthority::at(laptop_dir.path());
+    let definition = "repo = \"/src/app\"\n";
+    stores.herds().create("alpha", definition, &[]).unwrap();
+    let record = serde_json::from_value(json!({
+        "name": "tab-1", "pane_id": "w9:p9", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-17T00:00:00Z", "herd": "alpha", "host": "tablet",
+    }))
+    .unwrap();
+    stores.ledger_mut().record(record).unwrap();
+    let herdr = crate::herdr::fake::FakeHerdr::new(&[]);
+    let paths = Paths::under(laptop_dir.path());
+    let desk = crate::test_fakes::desk(stores, &paths, &herdr, People::Remote);
+
+    let served_dir = TempDir::new().unwrap();
+    write_devices(
+        served_dir.path(),
+        &[("laptop", "tok-laptop"), ("tablet", "tok-tablet")],
+    );
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: served_dir.path().join("authority"),
+        log: log.clone(),
+        request_timeout: super::REQUEST_TIMEOUT,
+    })
+    .unwrap();
+    let (laptop, tablet) = (
+        client(&running, "tok-laptop"),
+        client(&running, "tok-tablet"),
+    );
+    let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+    laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let at = "2026-12-21T10:00:00Z";
+    for (id, body) in [
+        (
+            "tablet-1",
+            json!({"kind": "request", "verb": "pane_state", "member": "tab-1", "state": "blocked"}),
+        ),
+        (
+            "tablet-2",
+            json!({"kind": "request", "verb": "handoff_written", "member": "tab-1", "written_at": at}),
+        ),
+    ] {
+        tablet.append("alpha", id, body).unwrap();
+    }
+
+    let dropped = Requests::new(Writer::Device("laptop".into()), None).pass(&laptop, &desk);
+
+    assert_eq!(dropped, Vec::<String>::new());
+    let answers: Vec<Value> = log
+        .read_after("alpha", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.body["kind"] == "request.done")
+        .map(|e| json!([e.body["code"], e.body["message"]]))
+        .collect();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(|a| a[0] == 0), "{answers:?}");
+    let state = log.snapshot("alpha").unwrap().state;
+    assert_eq!(state["panes"]["tab-1"], "blocked");
+    assert_eq!(state["handoffs"]["tab-1"], json!({"written_at": at}));
 }
 
 #[test]
@@ -2760,6 +2909,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
     let tablet = client(&running, "tok-tablet");
     let serve_loop = HostLoop {
         log: &*log,
+        hosting: None,
         label: Writer::Authority,
         desk: crate::test_fakes::desk(desk_stores, &desk_paths, &desk_herdr, People::Remote),
         watch: crate::tui::watcher::watch(FakeSubscriber::default()),
@@ -2768,6 +2918,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
     };
     let laptop_loop = HostLoop {
         log: &laptop,
+        hosting: Some(follows_as_host(&laptop)),
         label: Writer::Device("laptop".into()),
         desk: crate::test_fakes::desk(laptop_stores, &laptop_paths, &laptop_herdr, People::Remote),
         watch: crate::tui::watcher::watch(FakeSubscriber::default()),
@@ -2785,7 +2936,11 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
             scope.spawn(move || host.run(stopping));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
-        while joined.ledger().entries().unwrap().len() < 2 && Instant::now() < deadline {
+        let ready = |joined: &JoinedAuthority| {
+            joined.ledger().entries().unwrap().len() == 2
+                && shows_connected(joined, "alpha", "laptop")
+        };
+        while !ready(&joined) && Instant::now() < deadline {
             let _ = joined.sync();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2823,7 +2978,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
     assert_eq!(desk_herdr.prompts(), []);
     let alpha = log.read_after("alpha", 0).unwrap();
     let by_serve: Vec<&Event> = (alpha.iter())
-        .filter(|e| e.write_id.starts_with("authority:"))
+        .filter(|e| e.write_id.starts_with("authority:") && e.body["kind"] != "host.state")
         .collect();
     assert!(by_serve.is_empty(), "{by_serve:?}");
     assert_eq!(answers(&*log), [Some(0)]);
@@ -2867,6 +3022,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
     .unwrap();
     let desktop = HostLoop {
         log: &*served,
+        hosting: None,
         label: Writer::Authority,
         desk: Desk {
             authority: desk.clone(),
@@ -3624,6 +3780,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
     .unwrap();
     let desktop = HostLoop {
         log: &*served,
+        hosting: None,
         label: Writer::Authority,
         desk: Desk {
             authority: desk.clone(),
@@ -3991,6 +4148,12 @@ fn host_state(log: &dyn HerdLog, herd: &str, host: &str, connected: bool) -> Val
     }
 }
 
+/// Whether `joined`'s fold of `herd` holds `host` connected.
+fn shows_connected(joined: &crate::joined::JoinedAuthority, herd: &str, host: &str) -> bool {
+    let synced = joined.states().get(herd);
+    synced.is_some_and(|synced| synced.state["hosts"][host]["connected"] == true)
+}
+
 fn host_states(log: &dyn HerdLog, herd: &str) -> Vec<Value> {
     let events = log.read_after(herd, 0).unwrap();
     let states = events
@@ -4356,6 +4519,7 @@ fn two_devices_after(
     let runner_herdr = FakeHerdr::new(&[("w1", "app")]);
     let runner = HostLoop {
         log: &*served,
+        hosting: None,
         label: Writer::Authority,
         desk: Desk {
             authority: desk,
@@ -4572,4 +4736,141 @@ fn a_running_serves_error_fails_the_desks_reserve_instead_of_checking_its_own_lo
     });
 
     assert!(reservations.is_empty(), "{reservations:?}");
+}
+
+/// Follows `herd` as `host`'s device, once the authority has taken it as connected.
+fn hosting(host: &RemoteLog, herd: &str) -> Follower {
+    let mut hosting = host.follow_as_host(herd, 0);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    hosting
+}
+
+/// `serve` on `desk`, whose log holds herd `alpha` as device `laptop` publishes
+/// it and herd `beta` as `serve` does.
+fn served_with_a_laptops_herd(dir: &Path) -> (Arc<dyn HerdLog>, Running) {
+    std::fs::write(dir.join("config.toml"), "host = \"desk\"\n").unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let running = serve_with_token(dir, log.clone(), TOKEN);
+    write_devices(dir, &[("laptop", TOKEN), ("phone", "tok-phone")]);
+    let defined = json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    for (herd, write_id) in [("alpha", "laptop-adopt-1"), ("beta", "authority:adopt-1")] {
+        log.append(herd, write_id, defined.clone()).unwrap();
+    }
+    (log, running)
+}
+
+#[test]
+fn an_unaddressed_request_is_refused_while_its_herds_publisher_is_away_and_taken_once_it_is_back() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let phone = client(&running, "tok-phone");
+    let resume = || json!({"kind": "request", "verb": "resume"});
+
+    let away = phone.append("alpha", "phone-1", resume());
+    let on_the_desk = phone.append("beta", "phone-1", resume());
+    let mut follow = hosting(&client(&running, TOKEN), "alpha");
+    let back = phone.append("alpha", "phone-1", resume());
+    follow.drop_connection();
+    drop(follow);
+    host_state(&*log, "alpha", "laptop", false);
+    let retried = phone.append("alpha", "phone-1", resume());
+    let away_again = phone.append("alpha", "phone-2", resume());
+
+    let refused = Err(LogError::HostNotConnected("laptop".into()));
+    assert_eq!(away, refused);
+    assert!(on_the_desk.is_ok(), "{on_the_desk:?}");
+    let Ok(Appended::New(seq)) = back else {
+        panic!("{back:?}");
+    };
+    assert_eq!(retried, Ok(Appended::Duplicate(seq)));
+    assert_eq!(away_again, refused);
+}
+
+#[test]
+fn a_herds_publisher_has_its_connection_published_there_though_no_record_names_it() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+
+    let before = host_state(&*log, "alpha", "laptop", false);
+    let follow = hosting(&client(&running, TOKEN), "alpha");
+    let while_hosting = host_state(&*log, "alpha", "laptop", true);
+    drop(follow);
+    let after = host_state(&*log, "alpha", "laptop", false);
+
+    let connected = |hosts: &Value| hosts["laptop"]["connected"].clone();
+    assert_eq!(connected(&before), false, "{before}");
+    assert_eq!(connected(&while_hosting), true, "{while_hosting}");
+    assert_eq!(connected(&after), false, "{after}");
+    assert_eq!(host_states(&*log, "beta"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_after_it_is_back() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::authority::{Authority, EmbeddedAuthority};
+    use crate::herd::Paths;
+    use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
+    use crate::host_loop::HostLoop;
+    use crate::host_loop::requests::{People, Request, Writer, send};
+
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let laptop_dir = TempDir::new().unwrap();
+    let repo = laptop_dir.path().join("app");
+    std::fs::create_dir(&repo).unwrap();
+    let stores = EmbeddedAuthority::at(laptop_dir.path());
+    let definition = queue_herd(&repo, "echo ran >> runs", 1);
+    stores.herds().create("alpha", &definition, &[]).unwrap();
+    let paths = Paths::under(laptop_dir.path());
+    let herdr = FakeHerdr::new(&[("w1", "lap")]);
+    let (laptop, phone) = (client(&running, TOKEN), client(&running, "tok-phone"));
+    let host = HostLoop {
+        log: &laptop,
+        hosting: Some(follows_as_host(&laptop)),
+        label: Writer::Device("laptop".into()),
+        desk: crate::test_fakes::desk(stores, &paths, &herdr, People::Remote),
+        watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+        places: None,
+        request_poll: Duration::from_millis(10),
+    };
+    let feed = || {
+        let follow =
+            |herd: &str, cursor: u64| Box::new(phone.follow(herd, cursor)) as Box<dyn Follow>;
+        let feed = Request::Feed {
+            dry_run: false,
+            ready_timeout: 5,
+        };
+        send(
+            &phone,
+            &follow,
+            "alpha",
+            "phone-1",
+            &feed,
+            None,
+            Duration::from_secs(20),
+        )
+        .unwrap()
+    };
+
+    let away = feed();
+    let runs = || std::fs::read_to_string(repo.join("runs")).unwrap_or_default();
+    let ran_while_away = runs();
+    let stop = Arc::new(AtomicBool::new(false));
+    let back = std::thread::scope(|scope| {
+        let _stopping = StopOnDrop(&stop);
+        let stopping = stop.clone();
+        scope.spawn(move || host.run(stopping));
+        host_state(&*log, "alpha", "laptop", true);
+        feed()
+    });
+
+    assert_eq!(
+        (away.code, away.message.as_str(), away.unreached),
+        (2, "refused: host laptop is not connected", true)
+    );
+    assert_eq!(ran_while_away, "");
+    assert_eq!(back.code, 0, "{}", back.message);
+    assert_eq!(runs().trim(), "ran");
+    assert_eq!(answers(&*log), [Some(0)]);
 }

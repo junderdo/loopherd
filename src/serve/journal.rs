@@ -580,8 +580,11 @@ impl HerdLog for JournaledLog {
     }
 
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
-        let _guard = self.guard()?;
-        self.memory.snapshot(herd)
+        let shared = {
+            let _guard = self.guard()?;
+            self.memory.shared_snapshot(herd)?
+        };
+        Ok(shared.into_owned())
     }
 
     fn herds(&self) -> Result<Vec<String>, LogError> {

@@ -52,6 +52,8 @@ impl Outbox {
             .collect();
         // A herd whose members here all left the ledger still owes their removal.
         herds.extend(self.herds_with(".queued")?);
+        let observer = herd_state::Observer::new(authority, home)?;
+        let mut mailboxes = herd_state::MailboxCache::default();
         let mut ids = WriteIds::load(&self.dir.join("ids.json"), label)?;
         for herd in &herds {
             let shadow = self.dir.join(format!("{herd}.queued"));
@@ -59,7 +61,8 @@ impl Outbox {
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null);
-            let observed = herd_state::observe(authority, herd, home)
+            let observed = observer
+                .observe(herd, &mut mailboxes)
                 .with_context(|| format!("read {herd}'s stores"))?;
             let mut own = own_members(&observed, label);
             super::mirror::add_panes(&mut own, &queued, agents, Some(label));
@@ -221,7 +224,11 @@ impl Outbox {
                     };
                     sent.await_answer(seq, awaited);
                 }
-                Err(e @ (LogError::Transport(_) | LogError::Internal(_))) => {
+                Err(
+                    e @ (LogError::Transport(_)
+                    | LogError::Internal(_)
+                    | LogError::HostNotConnected(_)),
+                ) => {
                     return Err(anyhow!(e).context(format!("write {write_id}")));
                 }
                 Err(refusal) => match Held::by(&write_id, &refusal, now) {
@@ -957,6 +964,23 @@ mod tests {
 
         assert!(outbox.held().is_empty(), "{:?}", outbox.held());
         assert_eq!(outbox.refused().len(), 1);
+    }
+
+    #[test]
+    fn writes_refused_while_the_herds_host_is_away_are_sent_once_it_is_back() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let away = LogError::HostNotConnected("alices".into());
+        let log = crate::test_fakes::RefusingLog::new([away]);
+
+        let while_away = outbox.send(&log, NOW);
+        let once_back = outbox.send(&log, NOW);
+
+        assert_eq!(while_away.len(), 1, "{while_away:?}");
+        assert!(while_away[0].contains("host alices is not connected"));
+        assert!(once_back.is_empty(), "{once_back:?}");
+        assert!(outbox.refused().is_empty(), "{:?}", outbox.refused());
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
     }
 
     #[test]

@@ -14,6 +14,8 @@ use tungstenite::{Error, WebSocket};
 use super::deadline::DeadlineStream;
 use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
+use crate::herd_state;
+use crate::host_loop::requests::{LastPublishers, Writer};
 
 pub type Socket = WebSocket<StreamOwned<ServerConnection, DeadlineStream>>;
 
@@ -36,6 +38,7 @@ pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 /// last changed, and every change is signalled.
 pub struct Hosts {
     pub(super) label: Option<String>,
+    pub(super) publishers: LastPublishers,
     links: Mutex<Links>,
     changed: Condvar,
 }
@@ -57,6 +60,7 @@ impl Hosts {
     pub fn new(label: Option<String>) -> Self {
         Hosts {
             label,
+            publishers: LastPublishers::default(),
             links: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -71,6 +75,23 @@ impl Hosts {
             || self
                 .link(host, herd)
                 .is_some_and(|(connected, _)| connected)
+    }
+
+    /// The host `request`, written to `herd` as `write_id`, would wait for:
+    /// the one it is addressed to, else the device that publishes the herd,
+    /// when that isn't connected. `None` when the write may land, or has.
+    pub(super) fn unconnected(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        write_id: &str,
+        request: &Value,
+    ) -> Result<Option<String>, LogError> {
+        let host = match request["host"].as_str() {
+            Some(host) => Some(host.to_string()),
+            None => self.publishers.device(log, herd)?,
+        };
+        Ok(host.filter(|host| !self.connected(host, herd) && !landed(log, herd, write_id)))
     }
 
     /// Whether `host` follows `herd` as its host, and since when; `None`
@@ -152,6 +173,7 @@ pub fn run(
         holder,
         hosts,
         hosting: None,
+        published: Published::default(),
         follow: None,
         opened: false,
         heard: Instant::now(),
@@ -174,6 +196,32 @@ type End = Option<u16>;
 /// `None` keeps the session going; `Some(end)` stops it.
 type Flow = Option<End>;
 
+/// Whether the authority publishes the socket's herd, as far as its log was read.
+#[derive(Default)]
+struct Published {
+    through: u64,
+    by_authority: bool,
+}
+
+impl Published {
+    /// Reads `herd`'s events since the last call for one the authority published.
+    fn by_authority(&mut self, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+        if self.by_authority {
+            return Ok(true);
+        }
+        let events = match log.read_after(herd, self.through) {
+            Err(LogError::UnknownHerd(_)) => return Ok(false),
+            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            read => read,
+        }?;
+        self.through = events.last().map_or(self.through, |event| event.seq);
+        self.by_authority = events
+            .iter()
+            .any(|event| Writer::publishing(&event.write_id) == Some(Writer::Authority));
+        Ok(self.by_authority)
+    }
+}
+
 struct Session<'a> {
     socket: Socket,
     herd: &'a str,
@@ -182,6 +230,7 @@ struct Session<'a> {
     hosts: &'a Hosts,
     /// Held while the socket follows the herd as its device's host.
     hosting: Option<Following<'a>>,
+    published: Published,
     /// The cursor the client has been sent through, once it has taken a snapshot or follow.
     follow: Option<u64>,
     opened: bool,
@@ -272,6 +321,20 @@ impl Session<'_> {
         if let Err(message) = holder.stamp(&mut body) {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
+        if herd_state::is_published(body["kind"].as_str().unwrap_or_default()) {
+            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id);
+            let refused = match own_id {
+                false => Some("only a herd's publisher writes its state"),
+                true => match self.published.by_authority(self.log, self.herd) {
+                    Ok(true) => Some("the authority publishes this herd's state itself"),
+                    Ok(false) => None,
+                    Err(error) => return self.refuse(&error, Some(write_id)),
+                },
+            };
+            if let Some(why) = refused {
+                return self.reply(&error_frame("forbidden", why, Some(write_id)));
+            }
+        }
         if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
             let message = format!(
                 "{} is the authority's own name; only the authority answers as it",
@@ -279,15 +342,15 @@ impl Session<'_> {
             );
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
-        if body["kind"] == "request"
-            && let Some(host) = body["host"].as_str()
-            && !self.hosts.connected(host, self.herd)
-            && !self.landed(write_id)
-        {
-            let error = LogError::HostNotConnected(host.into());
-            let mut frame = error_frame(error.code(), &error.to_string(), Some(write_id));
-            frame["host"] = json!(host);
-            return self.reply(&frame);
+        if body["kind"] == "request" {
+            let unconnected = self.hosts.unconnected(self.log, self.herd, write_id, &body);
+            match unconnected {
+                Ok(None) => {}
+                Ok(Some(host)) => {
+                    return self.refuse(&LogError::HostNotConnected(host), Some(write_id));
+                }
+                Err(error) => return self.refuse(&error, Some(write_id)),
+            }
         }
         match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
@@ -300,18 +363,6 @@ impl Session<'_> {
             }
             Err(error) => self.refuse(&error, Some(write_id)),
         }
-    }
-
-    /// Whether a write under `write_id` is in the log already, so a retry of
-    /// it is acked as a duplicate rather than refused.
-    fn landed(&self, write_id: &str) -> bool {
-        let events = match self.log.read_after(self.herd, 0) {
-            Err(LogError::CursorCompacted { compacted, .. }) => {
-                self.log.read_after(self.herd, compacted)
-            }
-            read => read,
-        };
-        events.is_ok_and(|events| events.iter().any(|e| e.write_id == write_id))
     }
 
     fn snapshot(&mut self) -> Flow {
@@ -406,6 +457,7 @@ impl Session<'_> {
                 frame["cursor"] = json!(cursor);
                 frame["compacted"] = json!(compacted);
             }
+            LogError::HostNotConnected(host) => frame["host"] = json!(host),
             LogError::CaseTwin { held, .. } => frame["held"] = json!(held),
             LogError::QuotaExceeded { message, .. } => frame["message"] = json!(message),
             LogError::RateLimited { retry_after_ms, .. } => {
@@ -429,6 +481,16 @@ impl Session<'_> {
     fn send(&mut self, frame: &Value) -> bool {
         self.socket.send(Message::text(frame.to_string())).is_ok()
     }
+}
+
+/// Whether a write under `write_id` is in `herd`'s log already, so a retry
+/// of it is acked as a duplicate rather than refused.
+fn landed(log: &dyn HerdLog, herd: &str, write_id: &str) -> bool {
+    let events = match log.read_after(herd, 0) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        read => read,
+    };
+    events.is_ok_and(|events| events.iter().any(|e| e.write_id == write_id))
 }
 
 fn error_frame(code: &str, message: &str, write_id: Option<&str>) -> Value {

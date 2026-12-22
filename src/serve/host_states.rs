@@ -1,5 +1,5 @@
 //! Publishes each host's connection to the herds with unretired members on
-//! it, as `host.state` events (`docs/protocol.md`, "Host states").
+//! it, and to those it publishes, as `host.state` events (`docs/protocol.md`, "Host states").
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +44,14 @@ fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String>
         };
         let state = &snapshot.state;
         let mut seq = snapshot.cursor;
-        for host in away(state, hosts.label.as_deref()) {
+        let publisher = match hosts.publishers.device(log, &herd) {
+            Ok(publisher) => publisher,
+            Err(e) => {
+                failed.push(format!("{herd}: {e}"));
+                continue;
+            }
+        };
+        for host in away(state, publisher, hosts.label.as_deref()) {
             let link = hosts.link(&host, &herd);
             let (connected, since) = link.unwrap_or((false, started));
             let since = humantime::format_rfc3339_seconds(since).to_string();
@@ -64,13 +71,15 @@ fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String>
     failed
 }
 
-/// The hosts other than `own` that unretired members of `state`'s ledger name.
-fn away(state: &Value, own: Option<&str>) -> BTreeSet<String> {
+/// The hosts other than `own` that unretired members of `state`'s ledger
+/// name, and the herd's `publisher`.
+fn away(state: &Value, publisher: Option<String>, own: Option<&str>) -> BTreeSet<String> {
     let records = state["ledger"].as_object().into_iter().flatten();
     let unretired = records.map(|(_, r)| r).filter(|r| r["retired"] != true);
     let hosts = unretired.filter_map(|r| r["host"].as_str());
     hosts
-        .filter(|host| Some(*host) != own)
         .map(str::to_string)
+        .chain(publisher)
+        .filter(|host| Some(host.as_str()) != own)
         .collect()
 }
