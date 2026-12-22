@@ -1333,3 +1333,34 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
         "{err}"
     );
 }
+
+#[test]
+fn a_joined_machines_lead_out_of_its_pane_is_refused_a_reply_and_sends_nothing() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let lead = serde_json::json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha",
+        "process": {"pid": std::process::id(), "start": start},
+    }});
+    std::fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let sandbox = laptop.config().join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(sandbox.join("lead-alpha-laptop.lead.json"), "{}").unwrap();
+
+    let (out, err, code) = laptop.run_loopherd(&["shepherd", "reply", "alpha/1", "forged"], "");
+
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(
+        err.contains("refused: replying to a phone message is the shepherd's"),
+        "{err}"
+    );
+    let journal = desktop.state().join("authority/log/alpha.journal");
+    let logged = std::fs::read_to_string(journal).unwrap();
+    assert!(!logged.contains("shepherd_reply"), "{logged}");
+}
