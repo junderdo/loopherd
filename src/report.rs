@@ -1885,6 +1885,23 @@ mod portable_tests {
             "remove or replace the mailbox with a plain file"
         );
     }
+
+    #[test]
+    fn a_link_to_a_directory_at_a_mailbox_path_is_fixed_by_removing_or_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mailbox = mailbox_path(dir.path(), "lh-1");
+        fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+        crate::platform::link_dir(target.path(), &mailbox).unwrap();
+
+        let e = FileMailboxes::at(dir.path()).history("lh-1").unwrap_err();
+
+        assert_eq!(
+            unreadable_fix("the mailbox", &e),
+            "remove or replace the mailbox with a plain file",
+            "{e:#}"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -3130,6 +3147,22 @@ mod tests {
             .unwrap_err();
 
         assert!(format!("{err:#}").contains("isn't a plain file"), "{err:#}");
+    }
+
+    #[test]
+    fn a_mark_append_refuses_a_fifo_with_no_reader_as_not_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch-lead.fired");
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let err = FileMailboxes::at(dir.path())
+            .marks()
+            .append("watch-lead", "fired", "resumed\n")
+            .unwrap_err();
+
+        assert!(refused_as_not_plain(&err), "{err:#}");
     }
 
     #[test]
