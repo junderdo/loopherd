@@ -68,7 +68,8 @@ supported with migrations.
    terminal, and turns the piped run back on.
 
    Each run checks the installer exits 0, `loopherd --version` names the
-   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
+   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, the
+   installer didn't print `setup failed` (it still exits 0 then), and
    the summary is printed with the extras' answers. `herdr` and `claude` are
    stubs that log their calls, so the offers that need them run, and the pty
    run checks they were asked to install the plugins. Doctor's herdr and
