@@ -50,6 +50,7 @@ pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
 
 /// Where `ensure_worktree` would put `branch`, without touching git state.
 pub fn planned_worktree(repo: &Path, branch: &str) -> Result<PathBuf> {
+    refuse_marked_clone(repo)?;
     Ok(find_worktree(repo, branch)?.unwrap_or_else(|| worktree_path(repo, branch)))
 }
 
@@ -108,6 +109,7 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
 /// path, which is then never moved. It is asked before catch-up reaches origin
 /// and again just before the fast-forward.
 pub fn ensure_worktree(repo: &Path, branch: &str, occupant: Option<Occupant>) -> Result<PathBuf> {
+    refuse_marked_clone(repo)?;
     if let Some(existing) = find_worktree(repo, branch)? {
         if same_dir(&existing, &worktree_path(repo, branch)) {
             catch_up_with_origin(repo, &existing, branch, occupant);
@@ -154,10 +156,47 @@ pub fn ensure_worktree(repo: &Path, branch: &str, occupant: Option<Occupant>) ->
 /// Names the main checkout a clone was made for, in the clone's config.
 const CLONE_MARKER: &str = "loopherd.checkout";
 
+/// Fails when `repo` is, or is a linked worktree of, a clone [`make_clone`]
+/// made: its member writes the config that git run there would obey. A member
+/// can unset the marker, so a caller with a ledger also asks
+/// [`is_in_member_clone`].
+fn refuse_marked_clone(repo: &Path) -> Result<()> {
+    let config = common_dir(repo)?.join("config");
+    let marked = config_values(&config, &["--get", CLONE_MARKER])?;
+    if !marked.trim().is_empty() {
+        bail!(not_a_main_checkout(repo));
+    }
+    Ok(())
+}
+
+pub(crate) fn not_a_main_checkout(repo: &Path) -> String {
+    format!(
+        "{} is a member's clone, not a main checkout",
+        repo.display()
+    )
+}
+
+/// Whether `repo`, or the git dir it uses, is inside `worktree`, which a
+/// member of `main` was recorded in, without sharing `main`'s git dir as a
+/// linked worktree does. Reads only paths, no config the member can write.
+pub(crate) fn is_in_member_clone(repo: &Path, worktree: &Path, main: &Path) -> Result<bool> {
+    let Ok(worktree) = worktree.canonicalize() else {
+        return Ok(false);
+    };
+    let main_itself = main.canonicalize().is_ok_and(|main| main == worktree);
+    let common = common_dir(repo)?;
+    let inside = [repo, &common]
+        .iter()
+        .any(|path| path.canonicalize().is_ok_and(|p| p.starts_with(&worktree)));
+    let shares_mains = common_dir(main).is_ok_and(|mains| same_dir(&mains, &common));
+    Ok(inside && !main_itself && !shares_mains)
+}
+
 /// Clones `repo`'s origin to `path`, borrowing `repo`'s objects only while it
 /// copies, then runs each git call of `checkout` in it. Removes the clone if
 /// one fails.
 fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
+    refuse_marked_clone(repo)?;
     if let Some(why) = other_origin(repo, path)? {
         bail!("{} is {why}", path.display());
     }
@@ -1050,27 +1089,17 @@ pub fn plan_clear(
         }
         InBase::Not | InBase::Unknown(_) => count(&heads, &[&base])?,
     };
-    if ahead > 0 && fate == Fate::Clear {
-        return Ok(Plan::Ahead { count: ahead, base });
-    }
-    if ahead > 0 || on_no_commit {
+    let mut lost = None;
+    if on_no_commit || (ahead > 0 && fate != Fate::Clear) {
         for clone in &clones {
-            let (on_commits, on_none) = clone.lost_refs(repo, branch, &base)?;
-            let shown = clone.clone.display();
-            if !on_commits.is_empty() {
-                return Ok(Plan::Taken(format!(
-                    "{shown} also holds {}, with commits nothing else on origin holds; \
-                     push or delete them, then rerun",
-                    crate::init::and_list(&on_commits)
-                )));
-            }
-            if !on_none.is_empty() {
-                return Ok(Plan::Taken(format!(
-                    "{shown} also holds {}, on no commit; delete them, then rerun",
-                    crate::init::and_list(&on_none)
-                )));
+            if let Some(refs) = clone.lost_refs(repo, branch, &base)?.refusal() {
+                lost = Some(format!("{} {refs}", clone.clone.display()));
+                break;
             }
         }
+    }
+    if let Some(refusal) = refuse_loss(fate, lost, ahead, &base) {
+        return Ok(refusal);
     }
     // Past the refusal above, every other ref a clone holds is safe elsewhere or on the member's own branch.
     let mut own_heads: Vec<String> = worktrees
@@ -1474,7 +1503,56 @@ fn packed_heads(packed: &Path, names: &[String]) -> Vec<Option<String>> {
     }
 }
 
+/// The refusal over the refs a clone would lose, if any, else [`Fate::Clear`]'s
+/// over commits not on `base`, which it never deletes.
+fn refuse_loss(fate: Fate, lost: Option<String>, ahead: usize, base: &str) -> Option<Plan> {
+    match lost {
+        Some(why) => Some(Plan::Taken(why)),
+        None if ahead > 0 && fate == Fate::Clear => Some(Plan::Ahead {
+            count: ahead,
+            base: base.into(),
+        }),
+        None => None,
+    }
+}
+
 const NOT_HELD: &str = "neither the main checkout nor origin holds";
+
+/// What a clone's detached HEAD is called among its refs; no ref's name has a space.
+const DETACHED_HEAD: &str = "its detached HEAD";
+
+/// The refs removing a clone would lose.
+#[derive(Default)]
+struct LostRefs {
+    detached_head: bool,
+    on_commits: Vec<String>,
+    on_no_commit: Vec<String>,
+}
+
+impl LostRefs {
+    /// What the clone holds, for a sentence starting with its path, with how
+    /// to resolve each kind of ref; `None` when nothing would be lost.
+    fn refusal(&self) -> Option<String> {
+        let unpushed = "with commits nothing else on origin holds";
+        let mut kinds = vec![];
+        if self.detached_head {
+            kinds.push(format!(
+                "also holds {DETACHED_HEAD}, {unpushed}; check out a branch at it, or push it"
+            ));
+        }
+        if !self.on_commits.is_empty() {
+            let names = crate::init::and_list(&self.on_commits);
+            kinds.push(format!(
+                "also holds {names}, {unpushed}; push or delete them"
+            ));
+        }
+        if !self.on_no_commit.is_empty() {
+            let names = crate::init::and_list(&self.on_no_commit);
+            kinds.push(format!("also holds {names}, on no commit; delete them"));
+        }
+        (!kinds.is_empty()).then(|| format!("{}, then rerun", kinds.join(". It ")))
+    }
+}
 
 /// A clone's state, read by git through a git dir loopherd makes: copies of
 /// the clone's HEAD, branches and index, its objects borrowed read-only. The
@@ -1490,16 +1568,7 @@ struct Borrowed {
 impl Borrowed {
     /// Borrows `clone`, a clone of `repo`, whose objects it can also read.
     fn new(repo: &Path, clone: &Path) -> Result<Borrowed> {
-        let main_config = common_dir(repo)?.join("config");
-        if !config_values(&main_config, &["--get", CLONE_MARKER])?
-            .trim()
-            .is_empty()
-        {
-            bail!(
-                "{} is a member's clone, not a main checkout",
-                repo.display()
-            );
-        }
+        refuse_marked_clone(repo)?;
         let dir = tempfile::tempdir().context("make a git dir to read a clone through")?;
         let own = clone.join(".git");
         for file in ["HEAD", "packed-refs", "index", "info/exclude"] {
@@ -1682,7 +1751,7 @@ impl Borrowed {
         let mut branches = self.branch_heads()?;
         branches.sort_by_key(|(name, _)| Some(name) != self.branch.as_ref());
         if self.branch.is_none() {
-            branches.push(("its detached HEAD".into(), self.head.clone()));
+            branches.push((DETACHED_HEAD.into(), self.head.clone()));
         }
         fetch(repo)?;
         let base = default_branch(repo)?;
@@ -1718,9 +1787,10 @@ impl Borrowed {
             }
         }
         let unheld = self.unheld(repo, self.other_refs()?, &[], None, &mut origin_tips)?;
-        Ok(unheld
-            .first()
-            .map(|(name, _)| format!("{name} is on commits {NOT_HELD}")))
+        Ok(unheld.first().map(|(name, commit)| match commit {
+            Some(_) => format!("{name} is on commits {NOT_HELD}"),
+            None => format!("{name} is on no commit, so only deleting it lets the clone go"),
+        }))
     }
 
     fn objects(&self) -> Result<PathBuf> {
@@ -1816,34 +1886,28 @@ impl Borrowed {
     /// The refs besides `branch`, the member's, that removing the clone would
     /// lose: other branches, tags, notes, and a HEAD detached while `branch`
     /// is named, with changes neither the main checkout, origin nor the
-    /// member's own branch holds and that aren't in `base`; then those on no commit.
-    fn lost_refs(
-        &self,
-        repo: &Path,
-        branch: Option<&str>,
-        base: &str,
-    ) -> Result<(Vec<String>, Vec<String>)> {
+    /// member's own branch holds and that aren't in `base`, and those on no commit.
+    fn lost_refs(&self, repo: &Path, branch: Option<&str>, base: &str) -> Result<LostRefs> {
         let (own, mut side): (Vec<_>, Vec<_>) = self
             .branch_heads()?
             .into_iter()
             .partition(|(name, _)| Some(name.as_str()) == branch);
         if branch.is_some() && self.branch.is_none() {
-            side.push(("its detached HEAD".into(), self.head.clone()));
+            side.push((DETACHED_HEAD.into(), self.head.clone()));
         }
         side.extend(self.other_refs()?);
         let own: Vec<String> = own.into_iter().map(|(_, head)| head).collect();
         let objects = [self.objects()?];
-        let (mut on_commits, mut on_none) = (vec![], vec![]);
+        let mut lost = LostRefs::default();
         for (name, commit) in self.unheld(repo, side, &own, None, &mut None)? {
             match commit {
-                None => on_none.push(name),
-                Some(c) if all_in(repo, &objects, &[&c], base)? != InBase::All => {
-                    on_commits.push(name)
-                }
-                Some(_) => {}
+                None => lost.on_no_commit.push(name),
+                Some(c) if all_in(repo, &objects, &[&c], base)? == InBase::All => {}
+                Some(_) if name == DETACHED_HEAD => lost.detached_head = true,
+                Some(_) => lost.on_commits.push(name),
             }
         }
-        Ok((on_commits, on_none))
+        Ok(lost)
     }
 
     fn has_ref(&self, name: &str) -> Result<bool> {
@@ -2361,6 +2425,7 @@ pub fn ensure_detached_worktree(repo: &Path, slug: &str) -> Result<PathBuf> {
 /// linked worktree already at that path is reused as
 /// [`ensure_detached_worktree`] reuses it.
 pub fn ensure_detached_clone(repo: &Path, slug: &str) -> Result<PathBuf> {
+    refuse_marked_clone(repo)?;
     let path = worktree_path(repo, slug);
     // Before the worktree list, which still names a deleted worktree's path.
     let reused = is_clone(repo, &path)?;
@@ -3831,6 +3896,37 @@ pub mod testing {
         );
     }
 
+    /// The hash of a blob written to `dir`'s store that no commit holds.
+    pub fn unique_blob(dir: &Path) -> String {
+        std::fs::write(dir.join("secret"), "unique\n").unwrap();
+        let blob = git(dir, &["hash-object", "-w", "secret"]).unwrap();
+        std::fs::remove_file(dir.join("secret")).unwrap();
+        blob.trim().to_string()
+    }
+
+    /// A tag's name, and what leaves it in the clone at a path.
+    pub type Tagging = (&'static str, fn(&Path));
+
+    /// Ways to leave a clone a tag on no commit, besides a plain one on a blob,
+    /// each with the tag's name.
+    pub fn tags_on_no_commit() -> [Tagging; 2] {
+        [
+            ("treetag", |dir| {
+                std::fs::write(dir.join("secret"), "unique\n").unwrap();
+                run(dir, &["add", "secret"]);
+                let tree = git(dir, &["write-tree"]).unwrap();
+                run(dir, &["rm", "--quiet", "--force", "secret"]);
+                run(dir, &["tag", "treetag", tree.trim()]);
+            }),
+            ("annotated", |dir| {
+                let blob = unique_blob(dir);
+                let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+                let tag = ["tag", "-a", "-m", "mine", "annotated", &blob];
+                run(dir, &[&id[..], &tag[..]].concat());
+            }),
+        ]
+    }
+
     /// Fast-forwards origin's `main` to its `branch` from a separate clone, as
     /// a PR merged on the forge would, leaving the repo's `origin/main` stale.
     pub fn merge_on_origin(root: &Path, branch: &str) {
@@ -4312,21 +4408,22 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_tagging_a_blob_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
-        std::fs::write(wt.join("secret"), "unique\n").unwrap();
-        let blob = git(&wt, &["hash-object", "-w", "secret"]).unwrap();
-        std::fs::remove_file(wt.join("secret")).unwrap();
-        git_in(&wt, &["tag", "blobtag", blob.trim()]);
+    fn a_clone_tagging_a_blob_or_tree_is_kept() {
+        let blobtag = |wt: &Path| git_in(wt, &["tag", "blobtag", &unique_blob(wt)]);
+        let tags = tags_on_no_commit().into_iter();
+        for (tag, on_no_commit) in tags.chain([("blobtag", blobtag as fn(&Path))]) {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+            on_no_commit(&wt);
 
-        assert_eq!(
-            remove_if_merged(&repo, &wt).unwrap(),
-            Removal::Kept(
-                "refs/tags/blobtag is on commits neither the main checkout nor origin holds".into()
-            )
-        );
+            assert_eq!(
+                remove_if_merged(&repo, &wt).unwrap(),
+                Removal::Kept(format!(
+                    "refs/tags/{tag} is on no commit, so only deleting it lets the clone go"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -4713,6 +4810,39 @@ mod tests {
             format!("{err:#}").contains("is a member's clone, not a main checkout"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_member_clone_as_repo_is_refused_before_any_git_runs_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let member = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let path = root.path().join("new");
+        type Make<'a> = &'a dyn Fn() -> Result<()>;
+        let makes: [(&str, Make); 4] = [
+            ("ensure_worktree", &|| {
+                ensure_worktree(&member, "feat/y", None).map(drop)
+            }),
+            ("ensure_detached_clone", &|| {
+                ensure_detached_clone(&member, "lead-y").map(drop)
+            }),
+            ("make_clone", &|| make_clone(&member, &path, &[])),
+            ("planned_worktree", &|| {
+                planned_worktree(&member, "feat/y").map(drop)
+            }),
+        ];
+
+        for (name, make) in makes {
+            let before = testing::git_processes();
+            let err = make().unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("is a member's clone, not a main checkout"),
+                "{name}: {err:#}"
+            );
+            assert_eq!(testing::git_processes(), before, "{name} ran git");
+        }
+        assert!(!path.exists());
     }
 
     #[test]
@@ -5351,6 +5481,37 @@ mod tests {
             clearing.delete_remote().unwrap();
         }
         plan
+    }
+
+    #[test]
+    fn clear_refuses_commits_not_on_the_base_even_when_no_ref_would_be_lost() {
+        assert_eq!(
+            refuse_loss(Fate::Clear, None, 2, "origin/main"),
+            Some(Plan::Ahead {
+                count: 2,
+                base: "origin/main".into()
+            })
+        );
+        assert_eq!(refuse_loss(Fate::Drop, None, 2, "origin/main"), None);
+        assert_eq!(refuse_loss(Fate::Clear, None, 0, "origin/main"), None);
+    }
+
+    #[test]
+    fn clear_removes_a_clone_whose_tag_only_origins_other_branch_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = single_branch_repo(root.path());
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        commit_file(&wt, "f", "another branch's work\n");
+        push_head(&wt, "feat/y");
+        git_in(&wt, &["tag", "v1"]);
+        let tagged = head(&wt);
+        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
+
+        let plan = clear(&repo, Some(&wt), Fate::Clear);
+
+        assert!(matches!(plan, Plan::Clear(_)), "{plan:?}");
+        assert!(!wt.exists());
+        assert!(!has_commit(&repo, &tagged));
     }
 
     #[test]

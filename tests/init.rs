@@ -4624,6 +4624,50 @@ fn a_setext_heading_naming_loopherd_is_a_loopherd_section() {
 }
 
 #[test]
+fn a_heading_naming_only_the_repo_or_another_project_is_not_a_loopherd_section() {
+    for agents in [
+        "# loopherd-cloud\n",
+        "# Loopherd Cloud\n\nRun `make`.\n",
+        "Loopherd Cloud\n==============\n",
+        "# Widgets\n\n## Deploying loopherd-cloud\n",
+        "# Widgets\n\n## my_loopherd setup\n",
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fs::write(fixture.repo().join("AGENTS.md"), agents).unwrap();
+
+        assert_ok(&fixture.init(&[]));
+
+        assert_eq!(
+            repo_file(&fixture, "AGENTS.md"),
+            format!(
+                "{agents}\n{}",
+                include_str!("../src/init/agents/section.md")
+            ),
+            "{agents:?}"
+        );
+    }
+}
+
+#[test]
+fn a_loopherd_section_under_a_title_naming_the_repo_is_left_alone() {
+    let section = include_str!("../src/init/agents/section.md");
+    for agents in [
+        format!("# loopherd-cloud\n\n{section}"),
+        "# loopherd-cloud\n\n## Working with Loopherd\n".into(),
+        "# loopherd-cloud\n\n## loopherd-cloud's `loopherd` herd\n".into(),
+        "# loopherd-cloud\n\n# Loopherd rules\n".into(),
+        "# Loopherd #\n".into(),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fs::write(fixture.repo().join("AGENTS.md"), &agents).unwrap();
+
+        assert_ok(&fixture.init(&[]));
+
+        assert_eq!(repo_file(&fixture, "AGENTS.md"), agents);
+    }
+}
+
+#[test]
 fn a_fence_closes_only_on_a_run_of_its_character_as_long_as_the_opener() {
     let agents = "# Widgets\n\n````md\n```\n````` x\n    ````\n## loopherd\n```\n~~~~\n````\n";
     let fixture = Fixture::new(&["acme"]);

@@ -210,8 +210,13 @@ fn owned_by_me(path: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
 }
 
 /// The controlling terminal to read answers from and write questions to:
-/// `/dev/tty`, or the console on Windows; `None` without one.
+/// `/dev/tty`, or on Windows the console stdin is on; `None` without one.
 pub fn terminal() -> Option<(File, File)> {
+    // `CONIN$` opens on a hidden console too, where nobody can answer.
+    #[cfg(windows)]
+    if !stdin_is_console() {
+        return None;
+    }
     #[cfg(unix)]
     let (input, output) = ("/dev/tty", "/dev/tty");
     #[cfg(windows)]
@@ -223,6 +228,17 @@ pub fn terminal() -> Option<(File, File)> {
         .open(output)
         .ok()?;
     Some((input, output))
+}
+
+/// Stricter than `IsTerminal`, which also takes the pipe an MSYS terminal
+/// like Git Bash's gives, whose keys never reach `CONIN$`.
+#[cfg(windows)]
+fn stdin_is_console() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+    let mut mode = 0;
+    // SAFETY: only reads the handle's mode into `mode`, and fails on a non-console.
+    unsafe { GetConsoleMode(io::stdin().as_raw_handle(), &mut mode) != 0 }
 }
 
 /// Whether `meta` is a character device, as `/dev/null` mounted over a file is.

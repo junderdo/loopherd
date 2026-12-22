@@ -249,14 +249,21 @@ pub(super) fn lands_inside(repo: &Path, rel: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether any heading outside a code block names loopherd, in any case:
-/// an ATX `#` heading or a setext one underlined with `=` or `-`.
+/// Whether any heading outside a code block is about loopherd: an ATX `#`
+/// heading or a setext one underlined with `=` or `-`.
 fn has_loopherd_section(text: &str) -> bool {
     let mut fence: Option<(char, usize)> = None;
     let mut paragraph = String::new();
     // In a list item or blockquote, where an underline can't make a heading.
     let mut container = false;
-    let names = |title: &str| title.to_ascii_lowercase().contains("loopherd");
+    let mut first_heading = true;
+    let mut is_section = |level: usize, heading: &str| {
+        let is_title = std::mem::take(&mut first_heading) && level == 1;
+        match is_title {
+            true => is_only_loopherd(heading),
+            false => names_loopherd(heading),
+        }
+    };
     for line in text.trim_start_matches('\u{feff}').lines() {
         let indent = line.len() - line.trim_start_matches(' ').len();
         let code = indent >= 4 || line.starts_with('\t');
@@ -293,7 +300,8 @@ fn has_loopherd_section(text: &str) -> bool {
                 .into_iter()
                 .any(|c| marks.chars().all(|m| m == c));
         if underline || thematic_break {
-            if underline && names(&paragraph) {
+            let level = if line.starts_with('=') { 1 } else { 2 };
+            if underline && !paragraph.is_empty() && is_section(level, &paragraph) {
                 return true;
             }
             paragraph.clear();
@@ -307,7 +315,7 @@ fn has_loopherd_section(text: &str) -> bool {
         let level = line.len() - title.len();
         if (1..=6).contains(&level) && (title.is_empty() || title.starts_with(char::is_whitespace))
         {
-            if names(title) {
+            if is_section(level, title) {
                 return true;
             }
             paragraph.clear();
@@ -326,6 +334,22 @@ fn has_loopherd_section(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `heading` names loopherd in any case as a word of its own, not as
+/// part of another project's name such as `loopherd-cloud`.
+fn names_loopherd(heading: &str) -> bool {
+    heading
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|word| word.eq_ignore_ascii_case("loopherd"))
+}
+
+/// Whether `heading` is the word loopherd alone. A file's title that says more,
+/// such as `# Loopherd Cloud`, names the repo.
+fn is_only_loopherd(heading: &str) -> bool {
+    heading
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .eq_ignore_ascii_case("loopherd")
 }
 
 /// Whether `line` starts a blockquote or a list item that holds text. Only a

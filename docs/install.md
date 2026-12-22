@@ -202,6 +202,10 @@ with `loopherd config set context_windows.<model> <tokens>`;
 and a handoff limit may be a percentage of the window (`65%`). Run it again
 with `--again`.
 
+With no terminal, setup asks nothing and names the flags for what's unset. On
+Windows that includes any run whose stdin isn't a console, such as one with
+input from a pipe or `NUL`, or in a Git Bash window without `winpty`.
+
 ## What the hooks do
 
 The hooks act only in a member's pane: they record each stop, each
