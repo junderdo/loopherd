@@ -132,10 +132,14 @@ pub enum Request {
     },
     Note {
         member: String,
+        /// The `created` of the run it is for; `None` from a loopherd that sends none.
+        created: Option<String>,
         text: String,
     },
     Reap {
         member: String,
+        /// As a `Note`'s.
+        created: Option<String>,
         outcome: Outcome,
     },
     Reserve {
@@ -332,12 +336,26 @@ impl Request {
                     body["resume_only"] = json!(true);
                 }
             }
-            Request::Note { member, text } => {
+            Request::Note {
+                member,
+                created,
+                text,
+            } => {
                 body["member"] = json!(member);
+                if let Some(created) = created {
+                    body["created"] = json!(created);
+                }
                 body["text"] = json!(text);
             }
-            Request::Reap { member, outcome } => {
+            Request::Reap {
+                member,
+                created,
+                outcome,
+            } => {
                 body["member"] = json!(member);
+                if let Some(created) = created {
+                    body["created"] = json!(created);
+                }
                 body["outcome"] = json!(outcome);
             }
             Request::Reserve { member, card } => {
@@ -468,10 +486,12 @@ impl Request {
             }),
             Some("note") => Ok(Request::Note {
                 member: text("member")?,
+                created: needed(body, "created", "a string")?,
                 text: text("text")?,
             }),
             Some("reap") => Ok(Request::Reap {
                 member: text("member")?,
+                created: needed(body, "created", "a string")?,
                 outcome: match body["outcome"].as_str() {
                     Some("merged") => Outcome::Merged,
                     Some("closed") => Outcome::Closed,
@@ -934,7 +954,7 @@ pub fn send(
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
-            Err(_) => return Err(unanswered(herd, seq, compacted)),
+            Err(_) => return Err(unanswered(herd, seq, compacted).into()),
         }
     }
 }
@@ -947,19 +967,31 @@ fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<E
     }
 }
 
-fn unanswered(herd: &str, seq: u64, compacted: bool) -> anyhow::Error {
-    match compacted {
-        true => anyhow!(
+fn unanswered(herd: &str, seq: u64, compacted: bool) -> Unanswered {
+    Unanswered(match compacted {
+        true => format!(
             "no answer to request {seq} in herd {herd} could be read: the herd's log was \
              compacted meanwhile, which may have dropped it; the host runs the request once, \
              and `loopherd status` shows the herd as it is now"
         ),
-        false => anyhow!(
+        false => format!(
             "the host hasn't answered request {seq} in herd {herd} yet; \
              it runs it once, and `loopherd watch` shows when it's done"
         ),
+    })
+}
+
+/// The error of a request its host left unanswered for as long as its sender waits.
+#[derive(Debug)]
+pub struct Unanswered(pub String);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for Unanswered {}
 
 /// Makes this run's write IDs: the device's name, a random part and a counter (`docs/protocol.md`, "Write IDs").
 pub struct WriteIds {
@@ -1491,8 +1523,18 @@ impl Desk<'_> {
             },
             None => None,
         };
+        if let Request::Note { created, .. } | Request::Reap { created, .. } = &request
+            && let (Some(meant), Some(record)) = (created, &record)
+            && *meant != record.created
+        {
+            kept.0.push(format!(
+                "refused: {} is a newer run, created {}, than the one created {meant}",
+                record.name, record.created
+            ));
+            return Ok(REFUSED);
+        }
         let op = match (request, record) {
-            (Request::Note { member, text }, _) => {
+            (Request::Note { member, text, .. }, _) => {
                 let entry = Entry::new(SystemTime::now(), crate::report::Body::Note { text });
                 self.authority.mailboxes().append(&member, &entry)?;
                 return Ok(0);
@@ -2711,8 +2753,9 @@ mod tests {
             None,
             wait,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        assert!(error.is::<Unanswered>());
+        let error = error.to_string();
         assert!(error.contains("request 1"), "{error}");
     }
 
@@ -3227,6 +3270,108 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    fn note_to(member: &str) -> Value {
+        json!({"kind": "request", "verb": "note", "member": member, "text": "after_merge ok"})
+    }
+
+    fn reap_of(member: &str) -> Value {
+        json!({"kind": "request", "verb": "reap", "member": member, "outcome": "merged"})
+    }
+
+    fn untouched(host: &Host, member: &str) {
+        let desk = host.desk();
+        assert!(!desk.authority.ledger().entries().unwrap()[member].retired);
+        let (mailbox, _) = desk.authority.mailboxes().history(member).unwrap();
+        assert!(mailbox.is_empty(), "{mailbox:?}");
+    }
+
+    #[test]
+    fn a_note_or_reap_for_an_earlier_run_of_a_reused_name_is_refused_and_one_for_this_run_runs() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let made = |mut request: Value, created: &str| {
+            request["created"] = json!(created);
+            to_laptop_as("owner", request)
+        };
+        let earlier = "2026-12-16T00:00:00Z";
+        host.send("alpha", "desk-1", made(note_to("lh-1"), earlier));
+        host.send("alpha", "desk-2", made(reap_of("lh-1"), earlier));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let newer = "refused: lh-1 is a newer run, created 2026-12-17T00:00:00Z, than the one \
+                     created 2026-12-16T00:00:00Z";
+        let refused = (2, newer.to_string());
+        assert_eq!(codes(&host, "alpha"), [refused.clone(), refused]);
+        untouched(&host, "lh-1");
+
+        let this = "2026-12-17T00:00:00Z";
+        host.send("alpha", "desk-3", made(note_to("lh-1"), this));
+        host.send("alpha", "desk-4", made(reap_of("lh-1"), this));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let ran: Vec<i64> = codes(&host, "alpha")[2..].iter().map(|c| c.0).collect();
+        assert_eq!(ran, [0, 0]);
+        assert!(host.desk().authority.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn a_note_or_reap_naming_another_herds_member_or_none_is_refused() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        for (n, request) in [
+            note_to("lh-1"),
+            reap_of("lh-1"),
+            note_to("lh-9"),
+            reap_of("lh-9"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("beta", &format!("desk-{n}"), to_laptop_as("owner", request));
+        }
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let refused = |name: &str| (2, format!("refused: {name} isn't a member of herd beta"));
+        assert_eq!(
+            codes(&host, "beta"),
+            [
+                refused("lh-1"),
+                refused("lh-1"),
+                refused("lh-9"),
+                refused("lh-9")
+            ]
+        );
+        untouched(&host, "lh-1");
+        let desk = host.desk();
+        assert!(
+            desk.authority
+                .mailboxes()
+                .history("lh-9")
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn serve_refuses_an_operators_note_or_reap_by_the_people_it_reads_here() {
+        let host = Host::new();
+        with_people(&host);
+        host.send("alpha", "phone-1", from("p-bob", note_to("lh-1")));
+        host.send("alpha", "phone-2", from("p-bob", reap_of("lh-1")));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            codes(&host, "alpha"),
+            [
+                (2, "refused: only an owner may note".into()),
+                (2, "refused: only an owner may reap".into()),
+            ]
+        );
+        untouched(&host, "lh-1");
     }
 
     #[test]
@@ -4407,14 +4552,17 @@ mod tests {
             },
             Request::Note {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 text: "after_merge ok".into(),
             },
             Request::Reap {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Merged,
             },
             Request::Reap {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Closed,
             },
         ]
@@ -4440,9 +4588,9 @@ mod tests {
                 json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true}),
-                json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
-                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
-                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),
+                json!({"kind": "request", "verb": "note", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "text": "after_merge ok"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "merged"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "closed"}),
             ]
         );
     }
