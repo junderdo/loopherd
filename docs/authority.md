@@ -285,6 +285,16 @@ refusal names those herds.
 On the first `serve` after upgrading, machines paired before people
 existed move to the owner person, so a host with one human sees no change.
 
+Restart `serve` after every upgrade. One still running from before people
+existed doesn't know a revoke when it reads one: `revoke` and
+`remove-person` print `revoked`, but it keeps accepting the token until you
+restart it.
+
+A person's name ignores case: `pair --person Alice` picks `alice`. A device
+whose person is missing from `devices.json`, as after restoring part of it,
+is refused; `devices` lists it with `-` for its person. `revoke` it and pair
+it again under a new name.
+
 ### Keepers
 
 Each herd has one keeper: the person its herd file's `keeper` names, by
@@ -698,8 +708,8 @@ Other machines `join` the same authority as in step 5.
   member takes a `tell` only from an owner; a member fed through this host
   records no `started_by`. The authority also checks each sender's role
   against the verb.
-- Pair the host as an owner's device: an operator's device can't answer
-  requests, and the host logs each answer the authority refuses.
+- Pair the host as an owner's device: an operator's device can't publish a
+  herd's state or answer requests, and the authority refuses each such write.
 - The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
 
 ## Keep the host up

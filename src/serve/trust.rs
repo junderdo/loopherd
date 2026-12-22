@@ -63,9 +63,9 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// Stamps a `request` or `request.done` body with this holder's `actor`,
-    /// refusing a verb their role doesn't allow and an operator's answer; any
-    /// other body is left as sent.
+    /// Refuses a body whose verb or kind this holder's role may not write, and
+    /// stamps a `request` or `request.done` with their `actor`; any other body
+    /// is left as sent.
     pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
         match body["kind"].as_str() {
             Some("request") => {
@@ -78,7 +78,13 @@ impl Holder {
                 return Err("an operator may not answer a request".into());
             }
             Some("request.done") => {}
-            _ => return Ok(()),
+            kind => {
+                let kind = kind.unwrap_or_default();
+                return match self.role.may_write(kind) {
+                    true => Ok(()),
+                    false => Err(format!("an operator may not write a {kind:?} event")),
+                };
+            }
         }
         body["actor"] =
             serde_json::json!({"person": self.person, "device": self.device, "role": self.role});
@@ -184,7 +190,8 @@ impl Trust {
         }
     }
 
-    /// Who holds the paired device `token` was issued to; `None` once it is revoked.
+    /// Who holds the paired device `token` was issued to; `None` once it is revoked,
+    /// or when it names a person not on record.
     /// A device from before people acts as an owner, as [`Trust::adopt`] will make it.
     pub fn authorize(&self, token: &str) -> Result<Option<Holder>> {
         let wanted = token_sha256(token);
@@ -197,14 +204,17 @@ impl Trust {
         else {
             return Ok(None);
         };
-        let person = store
-            .people
-            .iter()
-            .find(|p| Some(&p.id) == device.person.as_ref());
+        let role = match &device.person {
+            None => Role::Owner,
+            Some(id) => match store.people.iter().find(|p| p.id == *id) {
+                Some(person) => person.role,
+                None => return Ok(None),
+            },
+        };
         Ok(Some(Holder {
             person: device.person.clone(),
             device: device.name.clone(),
-            role: person.map_or(Role::Owner, |p| p.role),
+            role,
             phone: device.phone,
         }))
     }
@@ -272,7 +282,8 @@ impl Trust {
         }
         let person = match pending.person {
             Some(id) if store.people.iter().any(|p| p.id == id) => id,
-            _ => store.owner_or_new(&self.owner_name).id.clone(),
+            Some(_) => return Ok(Err(Refused::BadCode)),
+            None => store.owner_or_new(&self.owner_name).id.clone(),
         };
         if store
             .devices
@@ -412,7 +423,7 @@ impl Trust {
         }
         let _held = self.lock()?;
         let mut store = self.store()?;
-        let Some(at) = store.people.iter().position(|p| p.name == name) else {
+        let Some(at) = position_named(&store.people, name) else {
             return Ok(Err(PeopleRefused::NoSuchPerson(name.to_string())));
         };
         if role == Some(Role::Operator) && store.is_last_owner(at) {
@@ -441,7 +452,7 @@ impl Trust {
     ) -> Result<Result<Vec<String>, PeopleRefused>> {
         let _held = self.lock()?;
         let mut store = self.store()?;
-        let Some(at) = store.people.iter().position(|p| p.name == name) else {
+        let Some(at) = position_named(&store.people, name) else {
             return Ok(Err(PeopleRefused::NoSuchPerson(name.to_string())));
         };
         let person = store.people[at].clone();
@@ -453,7 +464,9 @@ impl Trust {
         }
         let kept: Vec<String> = keepers
             .iter()
-            .filter(|(_, keeper)| *keeper == person.name || *keeper == person.id)
+            .filter(|(_, keeper)| {
+                person_by_name_or_id(&store.people, keeper).is_some_and(|p| p.id == person.id)
+            })
             .map(|(herd, _)| herd.clone())
             .collect();
         if !kept.is_empty() {
@@ -534,7 +547,7 @@ impl Store {
     }
 
     fn named_or_new(&mut self, name: &str, role: Role) -> &Person {
-        match self.people.iter().position(|p| p.name == name) {
+        match position_named(&self.people, name) {
             Some(at) => &self.people[at],
             None => self.add_person(name, role),
         }
@@ -553,7 +566,7 @@ impl Store {
 
     /// `name`, or `name-2`, `name-3` … when someone already has it.
     fn free_name(&self, name: &str) -> String {
-        let taken = |candidate: &str| self.people.iter().any(|p| p.name == candidate);
+        let taken = |candidate: &str| position_named(&self.people, candidate).is_some();
         (1..)
             .map(|n| match n {
                 1 => name.to_string(),
@@ -575,6 +588,28 @@ impl Store {
     }
 }
 
+/// Where the person named `name` is, ignoring case. An exact match wins, since
+/// a store from before D418 may hold two names that differ only by case.
+fn position_named(people: &[Person], name: &str) -> Option<usize> {
+    people.iter().position(|p| p.name == name).or_else(|| {
+        people
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name))
+    })
+}
+
+/// The person a herd's `keeper` names, by ID or by name ignoring case.
+pub fn person_by_name_or_id<'a>(people: &'a [Person], named: &str) -> Option<&'a Person> {
+    people
+        .iter()
+        .find(|p| p.id == named)
+        .or_else(|| position_named(people, named).map(|at| &people[at]))
+}
+
+/// The event kinds an operator's own commands write besides requests (D418):
+/// the steps their `feed` leaves waiting, and a dead reservation `release` ends.
+const OPERATOR_KINDS: [&str; 3] = ["wait.set", "wait.cleared", "reservation.cleared"];
+
 /// The request verbs D277 gives a joined client, all of them operators' rights (D278 item 2),
 /// `reserve`, as feeding is (D369 item 8), and `herd_get`, which reads what the fold serves them (D411).
 const OPERATOR_VERBS: [&str; 7] = [
@@ -588,6 +623,12 @@ const OPERATOR_VERBS: [&str; 7] = [
 ];
 
 impl Role {
+    /// Whether a person with this role may write an event of `kind`, requests and
+    /// their answers aside; any kind an operator doesn't hold is an owner's.
+    fn may_write(self, kind: &str) -> bool {
+        self == Role::Owner || OPERATOR_KINDS.contains(&kind)
+    }
+
     /// Whether a person with this role may send a request with `verb`; any verb an operator
     /// doesn't hold is an owner's. A host verb is anyone's here, since the runner checks the
     /// sending device hosts the member it writes (D369 item 8).
