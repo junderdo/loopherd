@@ -242,15 +242,8 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
         Some(host) => joined_lead_name(&req.herd, host)?,
         None => lead_name(&req.herd)?,
     };
-    if let Some(host) = joined
-        && crate::herd::sets_credentials_guard(paths, &req.herd)?
-    {
-        let herd_host = crate::joined::herd_host(paths.config_dir());
-        bail!(
-            "a lead on {host} can't merge for a credentials-guarded herd (D114); \
-             its token stays on {}",
-            herd_host.as_deref().unwrap_or("the herd's host")
-        );
+    if let Some(host) = joined {
+        crate::herd::refuse_joined_credentials_guard(paths, &req.herd, host)?;
     }
     let entries = ledger.entries().context("ledger")?;
     let existing = entries.values().find(|e| {
