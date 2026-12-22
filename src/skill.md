@@ -454,9 +454,9 @@ What differs from the shepherd:
   and approve work. Then end your turn.
 - **Asking to merge.** With `merge` off, `loopherd land` asks for you once
   the checks and gate pass: its question carries the merge line pinned to
-  the sha you handed it. Ask yourself only where `land` can't (it refused,
-  or woke you saying it ran no gate): the question carries the PR link
-  and a ready-to-paste line pinned to the full head SHA your reviewer
+  the sha you handed it. Ask yourself only where `land` can't (on Windows,
+  or it woke you saying it ran no gate or couldn't ask): the question
+  carries the PR link and a line to paste, pinned to the full head SHA your reviewer
   verified, `! gh pr merge <n> --squash --match-head-commit <full sha>`, in
   the account form your prompt gives. Leave out `--delete-branch`. If
   another PR must merge first, name it in the question. Single-quote the

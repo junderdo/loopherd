@@ -1457,6 +1457,12 @@ pub fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
         .is_some_and(|lead| lead.merge_guard == MergeGuard::Credentials))
 }
 
+/// Whether `herd` keeps merge commits: init declines the squash upgrade for a
+/// repo that takes only those, or whose human picked them.
+pub fn declines_squash_merges(paths: &Paths, herd: &str) -> bool {
+    load(paths, herd).is_ok_and(|file| file.declined.iter().any(|id| id == SQUASH_MERGE))
+}
+
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
 /// whose `[lead]` has `merge` off and guards it by hook; else `None`.
 pub fn merge_alerts(paths: &Paths, herd: &str) -> Result<Option<PathBuf>> {
@@ -2319,6 +2325,12 @@ pub fn hosted_elsewhere(herds: &dyn crate::authority::Herds, herd: &str) -> Opti
     Some(format!(
         "{herd} is hosted on {device}; its members run there"
     ))
+}
+
+/// The gh account `herd`'s prompts act as on this machine.
+pub fn account_on_this_host(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    gh_account::on_this_host(paths, &local, herd)
 }
 
 /// `herds`' line for the gh account `herd`'s prompts act as on this machine,

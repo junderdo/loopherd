@@ -485,8 +485,9 @@ enum Command {
     /// The broker answers at once. A detached waiter waits for every check on the
     /// head, gates it, then merges with `--squash --match-head-commit <SHA>`
     /// when the herd's `[lead] merge` is on, else asks the human to. It wakes
-    /// the lead with a `land` report on a failed check, gate or merge, a
-    /// conflict, a moved head, or a merge no `merged` check will report.
+    /// the lead with a `land` report whenever it stops without merging or asking,
+    /// such as on a failed check, gate or merge, a conflict or a moved head, and
+    /// on a merge no `merged` check will report.
     Land {
         pr: u64,
         /// The PR's full head sha, the commit that is checked and merged.

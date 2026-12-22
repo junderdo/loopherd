@@ -10530,7 +10530,7 @@ fn with_grill_batch_another_tracker_leaves_routing_and_done_to_fill_in() {
 }
 
 #[test]
-fn the_lead_merges_a_grills_reported_pr_without_a_reviewer_or_asks_with_merge_off() {
+fn the_lead_hands_a_grills_reported_pr_to_land_without_a_reviewer() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&[]));
 
@@ -10540,10 +10540,32 @@ fn the_lead_merges_a_grills_reported_pr_without_a_reviewer_or_asks_with_merge_of
         &lead,
         &[
             "On a grill's `done`, start no reviewer",
-            "Send a failing check or a conflict back to the grill with\n`loopherd tell`",
+            "Hand its PR to\n`loopherd land <n> <full head sha>`",
+            "land waits for its checks, then merges it with merge on, or asks\nthe human with it off",
+            "send that to the grill with\n`loopherd tell`, but only after its `done`",
+        ],
+    );
+    assert!(!lead.contains("Its merge line takes the head"), "{lead}");
+}
+
+#[test]
+fn without_github_the_lead_merges_a_grills_branch_itself_as_land_takes_only_prs() {
+    let fixture = Fixture::new(&["acme"]);
+    let env = fixture.commit_local_issues_under_github_origin(LOCAL_ISSUES);
+    let mut args = vec!["init", "--tracker", "local", "--no-github"];
+    args.extend(Fixture::CHECKS);
+    assert_ok(&fixture.loopherd_with(&env, &args));
+
+    let lead = fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap();
+
+    assert_has(
+        &lead,
+        &[
+            "On a grill's `done`, start no reviewer",
             "With merge off, relay it as a merge question.",
         ],
     );
+    assert!(!lead.contains("loopherd land"), "{lead}");
 }
 
 #[test]
