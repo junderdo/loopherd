@@ -1107,7 +1107,13 @@ const UNSURE_RETRIES: u32 = 2;
 const RATE_LIMITED_RETRIES: u32 = 4;
 /// A missing `retry_after_ms` still waits the least; one over the most fails the command rather than hang it or resend early.
 pub(super) const RATE_LIMITED_MIN_WAIT: Duration = Duration::from_millis(100);
-const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// How long to wait before sending a `rate_limited` write again; `None` when it's too long to wait.
+pub(crate) fn rate_limited_wait(retry_after_ms: u64) -> Option<Duration> {
+    let wait = Duration::from_millis(retry_after_ms);
+    (wait <= RATE_LIMITED_MAX_WAIT).then(|| wait.max(RATE_LIMITED_MIN_WAIT))
+}
 
 /// Sends the write again under `write_id` while it may not have landed, and
 /// after each `rate_limited` once its `retry_after_ms` has passed, never sooner.
@@ -1118,11 +1124,10 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
             Ok(Appended::New(seq) | Appended::Duplicate(seq)) => return Ok(seq),
             Err(LogError::RateLimited { retry_after_ms, .. })
                 if rate_limited < RATE_LIMITED_RETRIES
-                    && Duration::from_millis(retry_after_ms) <= RATE_LIMITED_MAX_WAIT =>
+                    && let Some(wait) = rate_limited_wait(retry_after_ms) =>
             {
                 rate_limited += 1;
-                let wait = Duration::from_millis(retry_after_ms);
-                std::thread::sleep(wait.max(RATE_LIMITED_MIN_WAIT));
+                std::thread::sleep(wait);
             }
             Err(e) if unsure < UNSURE_RETRIES && may_not_have_landed(&e) => {
                 unsure += 1;
@@ -2858,6 +2863,17 @@ mod tests {
         );
         assert_eq!(log.tried_ids(), ["laptop-1"]);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_rate_limited_write_is_waited_for_up_to_exactly_30_seconds() {
+        let waits = [0, 100, 30_000, 30_001].map(rate_limited_wait);
+
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            waits,
+            [Some(ms(100)), Some(ms(100)), Some(ms(30_000)), None]
+        );
     }
 
     #[test]
