@@ -934,11 +934,7 @@ fn reap(
     let mut away = None;
     let members: Vec<AgentRecord> = ledger.entries().context("ledger")?.into_values().collect();
     let in_herd = |e: &&AgentRecord| !e.retired && e.herd.as_deref() == Some(&req.herd);
-    // A host with its own lead of the herd reaps its members there, after_merge included.
-    let leads_elsewhere: BTreeMap<&str, &str> = (members.iter().filter(in_herd))
-        .filter(|e| e.is_lead())
-        .filter_map(|e| Some((e.hosted_elsewhere(here.as_deref())?, e.name.as_str())))
-        .collect();
+    let leads_elsewhere = crate::ledger::leads_elsewhere(&members, &req.herd, here.as_deref());
     for member in members.iter().filter(in_herd).filter(|e| !e.is_lead()) {
         let name = &member.name;
         let host = member.hosted_elsewhere(here.as_deref()).map(str::to_string);

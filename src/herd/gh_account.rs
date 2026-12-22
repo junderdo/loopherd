@@ -103,7 +103,8 @@ pub struct Fault {
 }
 
 /// `herd`'s faults: prompts writing `{gh_account}` with no account here to
-/// fill it, and templates whose checks run gh as different logins.
+/// fill it, a `gh_account` that isn't a login, and checks that run gh as a
+/// login other than `gh_account` or, without one, than each other.
 pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
     let writing = templates_writing(paths, herd);
     let unfilled = !writing.is_empty() && on_this_host(paths, local, herd).is_none();
@@ -115,24 +116,73 @@ pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
         ),
         fix: RECORD_ONE.to_string(),
     });
+    let key = crate::init::account_key(paths, herd);
+    let checks: Vec<Fault> = match &key {
+        Some(key) if crate::init::is_github_name(key) => checks_naming_another(paths, herd, key),
+        Some(key) => [invalid_key(paths, herd, key)]
+            .into_iter()
+            .chain(mixed_checks(paths, herd))
+            .collect(),
+        None => mixed_checks(paths, herd).into_iter().collect(),
+    };
+    unfilled.into_iter().chain(checks).collect()
+}
+
+/// The fault of `herd`'s `gh_account` when `key` can't be a GitHub login.
+fn invalid_key(paths: &Paths, herd: &str, key: &str) -> Fault {
+    let recorded = match crate::init::recorded_account(paths, herd) {
+        Some(login) => format!("{login}, from its checks"),
+        None => "no gh account".into(),
+    };
+    Fault {
+        check: "gh_account key",
+        what: format!(
+            "gh_account = {key:?} isn't a GitHub login, so herd {herd} records {recorded}"
+        ),
+        fix: "set gh_account to a GitHub login in the herd file".into(),
+    }
+}
+
+/// The fault of `herd`'s checks that run gh as a literal login other than `account`, its key.
+fn checks_naming_another(paths: &Paths, herd: &str, account: &str) -> Vec<Fault> {
+    let mut others = crate::init::check_logins(paths, herd);
+    others.retain(|(_, login)| login != account);
+    if others.is_empty() {
+        return vec![];
+    }
+    vec![Fault {
+        check: "gh logins",
+        what: format!(
+            "herd {herd} records gh_account {account}, but templates' checks run gh as another \
+             login: {}",
+            each_login(&others)
+        ),
+        fix: format!("write {PLACEHOLDER} in those templates' done and merged, or fix gh_account"),
+    }]
+}
+
+/// The fault of `herd`'s checks that run gh as logins that differ from each other.
+fn mixed_checks(paths: &Paths, herd: &str) -> Option<Fault> {
     let logins = crate::init::check_logins(paths, herd);
-    let recorded = crate::init::recorded_account(paths, herd);
     let differ = logins.iter().any(|(_, login)| *login != logins[0].1);
-    let mixed = differ.then(|| {
-        let each: Vec<String> = (logins.iter())
-            .map(|(template, login)| format!("{template} as {login}"))
-            .collect();
-        Fault {
-            check: "gh logins",
-            what: format!(
-                "templates' checks run gh as different logins: {}, so herd {herd} records {}",
-                each.join(", "),
-                recorded.as_deref().unwrap_or("none")
-            ),
-            fix: "run every template's done and merged as one login".into(),
-        }
-    });
-    unfilled.into_iter().chain(mixed).collect()
+    differ.then(|| Fault {
+        check: "gh logins",
+        what: format!(
+            "templates' checks run gh as different logins: {}, so herd {herd} records {}",
+            each_login(&logins),
+            crate::init::recorded_account(paths, herd)
+                .as_deref()
+                .unwrap_or("none")
+        ),
+        fix: "run every template's done and merged as one login".into(),
+    })
+}
+
+fn each_login(logins: &[(String, String)]) -> String {
+    let each: Vec<String> = (logins.iter())
+        .map(|(template, login)| format!("{template} as {login}"))
+        .collect();
+    each.join(", ")
 }
 
 /// Whether any of `herd`'s template prompts writes `{gh_account}`.

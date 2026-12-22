@@ -3380,15 +3380,14 @@ fn run_land_wait(
         let herd = sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its land has no herd"))?
             .herd;
-        let repo = herd::repo(&paths, &herd)?;
-        let token = herd::land_token(&paths, &herd)?;
+        let github = land::GhCli::for_herd(&paths, &herd)?;
         let created = (authority.ledger().entries()?.remove(lead))
             .with_context(|| format!("{lead} has no record in the ledger"))?
             .created;
-        Ok((claim, paths, herd, repo, token, created))
+        Ok((claim, paths, herd, github, created))
     })();
     // Its output goes nowhere, and the lead was told it would hear of trouble.
-    let (_claim, paths, herd, repo, token, created) = started.inspect_err(|e| {
+    let (_claim, paths, herd, github, created) = started.inspect_err(|e| {
         let text = format!("PR {pr} at {sha}: land couldn't start: {e:#}; not merged");
         let entry = report::Entry::new(SystemTime::now(), report::Body::Land { text });
         let _ = authority.mailboxes().append(&land::mailbox(lead), &entry);
@@ -3404,7 +3403,7 @@ fn run_land_wait(
     land::land(
         pr,
         sha,
-        &land::GhCli::in_repo(repo).with_token(token),
+        &github,
         &mut lead_side,
         &mut watch::RealClock::start(),
     );
