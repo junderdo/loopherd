@@ -2346,13 +2346,20 @@ mod tests {
     }
 
     fn attended_by(host: &Host, person: &str, name: &str) {
+        attended(
+            host,
+            Some(crate::ledger::StartedBy {
+                person: person.into(),
+                name: name.into(),
+            }),
+        );
+    }
+
+    fn attended(host: &Host, started_by: Option<crate::ledger::StartedBy>) {
         let mut record = member("grill-1", "alpha");
         record.pane_id = GRILL_PANE.into();
         record.attended = Some(crate::ledger::Attended { return_pane: None });
-        record.started_by = Some(crate::ledger::StartedBy {
-            person: person.into(),
-            name: name.into(),
-        });
+        record.started_by = started_by;
         let mut authority = EmbeddedAuthority::at(host.state());
         authority.ledger_mut().record(record).unwrap();
     }
@@ -2404,6 +2411,70 @@ mod tests {
 
         assert_eq!(done_of(&host, "alpha").0, 2);
         assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn an_attended_member_with_no_recorded_starter_is_the_owners_to_tell() {
+        let host = Host::new();
+        with_people(&host);
+        attended(&host, None);
+        host.send("alpha", "phone-1", from("p-bob", tell_grill()));
+        host.send("alpha", "phone-2", from("p-olive", tell_grill()));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let answers = codes(&host, "alpha");
+        assert_eq!(
+            answers[0],
+            (
+                2,
+                "refused: grill-1 is attended by olive; only olive or an owner may tell it".into()
+            )
+        );
+        assert_eq!(answers[1].0, 0, "{answers:?}");
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_tell_with_no_actor_runs_as_the_owner() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-alice", "alice");
+        host.send("alpha", "host-1", tell_grill());
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let (code, message) = done_of(&host, "alpha");
+        assert_eq!(code, 0, "{message}");
+        assert_eq!(host.herdr.prompts().len(), 1);
+    }
+
+    #[test]
+    fn a_tell_from_a_person_the_host_doesnt_know_fails_and_prompts_no_one() {
+        let host = Host::new();
+        with_people(&host);
+        attended_by(&host, "p-alice", "alice");
+        host.send("alpha", "phone-1", from("p-nobody", tell_grill()));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            done_of(&host, "alpha"),
+            (
+                1,
+                "no person has ID p-nobody, which sent the request".into()
+            )
+        );
+        assert_eq!(host.herdr.prompts(), []);
+    }
+
+    #[test]
+    fn an_operator_tells_an_unattended_member() {
+        let host = Host::new();
+        with_people(&host);
+        host.send("alpha", "phone-1", from("p-bob", tell("rebase")));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let (code, message) = done_of(&host, "alpha");
+        assert_eq!(code, 0, "{message}");
+        assert_eq!(host.herdr.prompts().len(), 1);
     }
 
     #[test]
@@ -2825,15 +2896,7 @@ mod tests {
     fn a_stamped_operator_tells_no_attended_member_without_a_starter() {
         let host = Host::new();
         with_people(&host);
-        attended_by(&host, "p-olive", "olive");
-        let mut ledger = EmbeddedAuthority::at(host.state());
-        ledger
-            .ledger_mut()
-            .update("grill-1", &mut |r| {
-                r.started_by = None;
-                Ok(())
-            })
-            .unwrap();
+        attended(&host, None);
         let mut tell = tell_grill();
         tell["actor"] = json!({"person": "p-remote", "device": "phone", "role": "operator"});
         host.send("alpha", "phone-1", tell);
