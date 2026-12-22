@@ -2759,6 +2759,45 @@ mod watch_tests {
         assert_eq!(*starts.lock().unwrap(), [3]);
     }
 
+    #[test]
+    fn a_watch_whose_follow_restarts_marks_the_snapshots_cursor_read_and_wakes_on_what_follows() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        for pane in ["blocked", "working", "idle"] {
+            desktop.pane("alpha", "lh-1", pane);
+        }
+        desktop.log.compact("alpha", 3).unwrap();
+
+        let log = desktop.log.clone();
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            crate::test_fakes::restarting_follow(log.clone(), herd, cursor)
+        });
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            follows,
+            &[],
+            Some(QUIET),
+            &ON_THE_LAPTOP,
+            None,
+            None,
+        );
+
+        assert!(wake.unwrap().is_none());
+        assert_eq!(
+            joined.place().watch_cursors(None).load("alpha"),
+            Some(4),
+            "the snapshot's cursor"
+        );
+        desktop.pane("alpha", "lh-1", "blocked");
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            ["lh-1 blocked (herd alpha)"]
+        );
+    }
+
     /// Follows as `Polling` does until it has caught up, then fails.
     struct Dropping(Polling);
 

@@ -281,8 +281,9 @@ Only enough to read the table below.
 - **The trait.** 32 methods, `src/herdr.rs:154-252`; the CLI implementation is
   `CliHerdr`, `src/herdr.rs:488` and `:721-1308`, which shells out to
   `herdr <noun> <verb>` and reads JSON. The real events client
-  (`events.subscribe`, per pane) is `src/herdr/events.rs`, used only by the
-  TUI and view for refresh (`src/tui/watcher.rs:9`, `src/host_loop/mirror.rs:548`).
+  (`events.subscribe`, per pane) is `src/herdr/events.rs`, used for
+  refresh by the TUI and view, and by the host loops for pane states, all
+  through `tui::watcher::watch`.
 - **Version gate.** `MIN_HERDR = "0.9.5"` is at `src/doctor.rs:80` (the card
   says `:76`; the line moved). It is compared with the server's reported
   version at `src/doctor.rs:2525`. hc's "0.1.23" would fail that check on

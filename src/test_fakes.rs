@@ -176,6 +176,46 @@ pub(crate) fn desk<'a>(
     }
 }
 
+/// Follows an in-process log as the socket's follower does: one overtaken by
+/// compaction restarts from the herd's snapshot.
+pub(crate) fn restarting_follow(
+    log: std::sync::Arc<crate::herd_log::InProcessLog>,
+    herd: &str,
+    cursor: u64,
+) -> Box<dyn crate::herd_log::Follow> {
+    use crate::herd_log::{Follow, Followed, HerdLog, InProcessLog, LogError};
+    struct Restarting {
+        log: std::sync::Arc<InProcessLog>,
+        herd: String,
+        cursor: u64,
+    }
+    impl Follow for Restarting {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let events = match self.log.read_after(&self.herd, self.cursor) {
+                Err(LogError::CursorCompacted { .. }) => {
+                    let snapshot = self.log.snapshot(&self.herd)?;
+                    self.cursor = snapshot.cursor;
+                    return Ok(Followed::Restarted(snapshot));
+                }
+                read => read?,
+            };
+            match events.into_iter().next() {
+                Some(event) => {
+                    self.cursor = event.seq;
+                    Ok(Followed::Event(event))
+                }
+                None => Ok(Followed::CaughtUp(self.cursor)),
+            }
+        }
+    }
+    Box::new(Restarting {
+        log,
+        herd: herd.to_string(),
+        cursor,
+    })
+}
+
 /// Follows that hear nothing, for a host loop whose log can't say who follows it.
 pub(crate) fn quiet_follows() -> std::sync::Arc<crate::joined::Follows> {
     struct Quiet;

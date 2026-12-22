@@ -433,6 +433,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D424](decisions/D424.md) | From LH-1610, refines D279 item 4 and D414 items 6 and 8: deleting a cloud herd or account closes its sockets with `4404`; a deleted herd can't start a new log until its erasure is done; each deletion has an ID the herd confirms with its `Directory` before erasing, so a late erase can't wipe a newer log; a herd with no log stores nothing and asks the `Directory` whether a device is still paired. |
 | [D425](decisions/D425.md) | From LH-1300, refines D326: a sender whose follow is overtaken by compaction looks for its `request.done` in the events still in the log, then follows on; an answer compaction dropped isn't recovered, and the failure says the log was compacted. Snapshots hold no answers. |
 | [D426](decisions/D426.md) | From LH-1612, refines D415: a cloud compaction step's SQLite writes and peak memory grow with the herd's stored snapshot, since the fold holds the whole state, and that limit stays; only the events a step folds are capped; a compaction whose snapshot is too big for the isolate's 128 MB stalls without losing events. |
+| [D427](decisions/D427.md) | From LH-1400, extends D423 to `loopherd host`: a publisher panic stops the request runner too, after the running request is answered; a host loop that can't read its own process ID and start time doesn't start, so nothing is published without a runner. |
 
 ## Emerging model
 
