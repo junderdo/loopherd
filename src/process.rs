@@ -328,7 +328,7 @@ mod os {
     /// Where a 64-bit process's parameters, and its cwd's `UNICODE_STRING`
     /// in them, sit: undocumented, but unchanged since Windows XP x64.
     #[cfg(target_pointer_width = "64")]
-    const PEB_PROCESS_PARAMETERS: usize = 0x20;
+    pub(super) const PEB_PROCESS_PARAMETERS: usize = 0x20;
     #[cfg(target_pointer_width = "64")]
     const PARAMETERS_CURRENT_DIRECTORY: usize = 0x38;
 
@@ -1923,17 +1923,73 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn every_listed_process_reads_a_command_line_or_none_where_it_cannot_be_opened() {
+    fn every_listed_process_it_cannot_open_reads_no_command_line() {
         let listed = os::listed();
 
         assert!(!listed.is_empty());
         for (pid, _) in listed {
-            let refused = refused_opening(pid);
+            let before = refused_opening(pid).and_then(|e| e.raw_os_error());
             let read = ProcFs.cmdline(pid);
-            if let Some(refused) = refused {
-                assert_eq!(read, None, "pid {pid}, refused with {refused}");
+            let after = refused_opening(pid).and_then(|e| e.raw_os_error());
+            // A pid reused around the read may open only then, so both opens must be refused alike.
+            if let Some(refused) = before
+                && after == before
+            {
+                assert_eq!(read, None, "pid {pid}, refused with os error {refused}");
             }
         }
+    }
+
+    /// Points `child`'s process parameters, which hold its command line, at an
+    /// unmapped address, so it still opens but the kernel can't read the line.
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    fn unmap_parameters(child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Wdk::System::Threading::{
+            NtQueryInformationProcess, ProcessBasicInformation,
+        };
+        use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        use windows_sys::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
+
+        // SAFETY: PROCESS_BASIC_INFORMATION is plain data, valid all zeroes.
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `basic` is the size the call is told it is; the child's handle is open.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                child.as_raw_handle(),
+                ProcessBasicInformation,
+                (&raw mut basic).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(status >= 0, "{status:#x}");
+        let unmapped = 0usize;
+        // SAFETY: `unmapped` holds the bytes written, into the child's memory alone.
+        let ok = unsafe {
+            WriteProcessMemory(
+                child.as_raw_handle(),
+                (basic.PebBaseAddress as usize + os::PEB_PROCESS_PARAMETERS) as *const _,
+                (&raw const unmapped).cast(),
+                std::mem::size_of::<usize>(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    fn a_process_that_opens_but_cannot_be_queried_reads_no_command_line() {
+        let child = Killed(suspended_child(&["x"]));
+        assert!(ProcFs.cmdline(child.0.id()).is_some());
+
+        unmap_parameters(&child.0);
+
+        let refused = refused_opening(child.0.id());
+        assert!(refused.is_none(), "{refused:?}");
+        assert!(ProcFs.start(child.0.id()).is_some());
+        assert_eq!(ProcFs.cmdline(child.0.id()), None);
     }
 
     #[test]
