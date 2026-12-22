@@ -515,6 +515,17 @@ impl Writer {
         }
     }
 
+    /// Whether `write_id` is one this writer puts a herd's state under: its
+    /// mirror's `adopt-<n>` and `sync-<n>`, or its runner's `pane-<seq>` and
+    /// `handoff-<seq>` for a member on another machine.
+    pub fn writes_state_as(&self, write_id: &str) -> bool {
+        let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
+        numbered.len() < write_id.len()
+            && ["adopt-", "sync-", "pane-", "handoff-"]
+                .iter()
+                .any(|name| self.id(name) == numbered)
+    }
+
     /// The writer that published the event written as `write_id`, `None` for any other event.
     pub fn publishing(write_id: &str) -> Option<Writer> {
         let prefix = publisher(write_id)?;

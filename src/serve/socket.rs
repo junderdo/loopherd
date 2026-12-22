@@ -303,8 +303,7 @@ impl Session<'_> {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
         if herd_state::is_published(body["kind"].as_str().unwrap_or_default()) {
-            let own_id =
-                Writer::publishing(write_id) == Some(Writer::Device(holder.device.clone()));
+            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id);
             let refused = match own_id {
                 false => Some("only a herd's publisher writes its state"),
                 true => match self.published.by_authority(self.log, self.herd) {
