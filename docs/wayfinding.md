@@ -444,6 +444,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D436](decisions/D436.md) | From LH-1619, refines D414 item 7: a cloud herd still registers before its first event is stored, and the next herd list asks the herd's object whether it has a log, dropping the name if it has none and no newer registration arrived; a herd that doesn't answer stays listed and is asked again; one with no log erases what it still stores before it answers. |
 | [D437](decisions/D437.md) | Amends D315 (LH-1277): unmerged work is read before the lock ledger is locked; a failed unlock left in a herd with no open worker is asked about at once, and once; a merge within a day of a member retiring closed frees its kept locks, also with no `after_merge`; a due lock stays due when unmerged work can't be read; `reports --herd <h>` shows `locks+<h>`. |
 | [D438](decisions/D438.md) | Refines D269, amends D344 (LH-1279): a shepherd started fresh reads plain `loopherd --skill`, then its core, while a resume reads only the core; the Shepherd and Lead cores each open by pointing to `herdr --skill` and to the router's list of references. |
+| [D440](decisions/D440.md) | From LH-1296: `main` runs the program on a thread with an 8 MB stack on every platform and build, replacing the Windows linker flag; tests start the debug binary on a 1 MB main stack and parse the command line in half the 8 MB. |
 
 ## Emerging model
 
