@@ -386,9 +386,14 @@ fn start_in(
             )));
         }
         Sent::JudgedFromBlock(failed) => {
+            let handoff_used = if resume.is_some() {
+                ", so the handoff stays used"
+            } else {
+                ""
+            };
             return Ok(Some(format!(
-                "{failed}, and a dialog showed after it, taken as raised by the prompt, so the \
-                 handoff stays used; if it didn't take its prompt, tell it {}",
+                "{failed}, and a dialog showed after it, taken as raised by the \
+                 prompt{handoff_used}; if it didn't take its prompt, tell it {}",
                 tell_resume(resume.as_ref())
             )));
         }
@@ -1410,6 +1415,7 @@ mod tests {
         assert!(read.exists());
         assert!(why.contains("prompt timed out"), "{why}");
         assert!(why.contains("dialog"), "{why}");
+        assert!(why.contains("so the handoff stays used"), "{why}");
         let resume = format!(
             "`continue as the loopherd shepherd from {}`",
             read.display()
@@ -1438,6 +1444,7 @@ mod tests {
             panic!("{summoned:?}");
         };
         assert!(why.contains("dialog"), "{why}");
+        assert!(!why.contains("handoff"), "{why}");
         assert!(
             why.contains("to run `loopherd --skill` and follow it as the shepherd"),
             "{why}"
