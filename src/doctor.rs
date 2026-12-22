@@ -175,6 +175,7 @@ pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
     let mut checks = hook_checks(install);
     checks.extend(skill_check(install));
     checks.push(running_binary(install));
+    checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(herdr_checks(herdr, install).0);
     checks
 }
@@ -669,7 +670,7 @@ fn hidden_by_sandbox(file: &Path) -> bool {
 
 /// [`hidden_by_sandbox`], or `file` can't be opened, as under macOS
 /// Seatbelt, which denies even its metadata, so `exists()` says false.
-fn hidden_or_unopenable(file: &Path) -> bool {
+pub(crate) fn hidden_or_unopenable(file: &Path) -> bool {
     hidden_by_sandbox(file)
         || std::fs::File::open(file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
 }
@@ -5548,6 +5549,59 @@ mod tests {
             (found.status, found.detail.as_str()),
             (Status::Ok, r"C:\Program Files\Git\bin\bash.exe")
         );
+    }
+
+    #[test]
+    fn inits_checks_fail_without_git_bash_as_doctors_do() {
+        let mut m = machine(&ALL);
+        let missing = crate::shell::NoGitBash {
+            why: "Git Bash isn't installed".into(),
+            remedy: "install Git for Windows",
+        };
+        m.install.git_bash = Some(Err(missing));
+
+        assert_eq!(
+            crate::start::warnings(&install_checks(&m.install, &herdr())),
+            [
+                "warning: git bash: Git Bash isn't installed; fix: install Git for Windows \
+                 (`loopherd start` walks you through setup)"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_native_windows_start_names_each_setting_that_stops_a_lead_and_its_fix() {
+        let mut m = machine(&ALL);
+        m.install.native_windows = true;
+        m.setup.as_mut().unwrap().paths.native_windows = true;
+        let repo = m.herd("h");
+        for (setting, fix) in [
+            ("install = true", "lead.install false"),
+            ("sandbox = \"require\"", "lead.sandbox '\"prefer\"'"),
+            (
+                "merge_guard = \"credentials\"",
+                "lead.merge_guard '\"hook\"'",
+            ),
+        ] {
+            m.herd_file(
+                "h",
+                &format!(
+                    "repo = {:?}\n[lead]\nprompt = \"go\"\n{setting}\n[worker]\nsandbox = \"require\"\n",
+                    repo.to_str().unwrap()
+                ),
+            );
+            assert!(crate::sandbox::refuse_on_windows(m.paths(), "lead-h", "h").is_err());
+
+            let mut out = vec![];
+            let code = crate::start::failures(&m.checks(None, &herdr()).unwrap(), &mut out);
+
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(code.unwrap(), Some(1), "{setting}: {out}");
+            assert!(
+                out.contains(&format!("fix: loopherd herd set h {fix}")),
+                "{setting}: {out}"
+            );
+        }
     }
 
     #[test]

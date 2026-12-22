@@ -63,7 +63,7 @@ supported with migrations.
      plugin and mattpocock-skills offers take yes, the others no.
 
    Windows's piped run has a hidden console, with stdin from `NUL`; setup
-   counts that as no terminal (D444).
+   counts that as no terminal (D445).
 
    Each run checks the installer exits 0, `loopherd --version` names the
    tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
