@@ -677,6 +677,13 @@ pub fn holds_slot(record: &AgentRecord) -> bool {
     !record.retired && !record.is_lead() && !record.slotless()
 }
 
+/// Whether any of `entries` is an open worker of `herd`.
+pub fn has_open_worker(entries: &BTreeMap<String, AgentRecord>, herd: &str) -> bool {
+    entries
+        .values()
+        .any(|e| e.herd.as_deref() == Some(herd) && holds_slot(e))
+}
+
 /// What `add` would do, one `key value` line each, then the prompt.
 ///
 /// Makes only read-only herdr and git calls.

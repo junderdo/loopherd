@@ -439,6 +439,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D430](decisions/D430.md) | From LH-1624: an authority that accepts a connection but never answers the TLS handshake is reported as unreachable, not as the OS's raw read-timeout error, and isn't retried. |
 | [D433](decisions/D433.md) | From LH-1508, amends D369 item 1, D379 item 2 and D410 item 3: a ledger record holds its name until it is released, not just retired, and a reservation holds its name in every herd, `serve` up or down; a machine with an authority but no host label or state dir stops its feed with code 1 rather than feeding unreserved. |
 | [D434](decisions/D434.md) | Refines D311 (LH-1270): when `git lfs lock` errs or times out, the path is listed again and a lock now there for this git user is named by id in the error, never recorded, as another machine of that user may have taken it; a second taker still waits 60 seconds for the ledger, then fails saying another take or release is in progress, and feed says the card is retried next feed. |
+| [D435](decisions/D435.md) | Amends D315 (LH-1277): unmerged work is read before the lock ledger is locked; a failed unlock left in a herd with no open worker is asked about at once, and once; a merge within a day of a member retiring closed frees its kept locks, also with no `after_merge`; a due lock stays due when unmerged work can't be read; `reports --herd <h>` shows `locks+<h>`. |
 
 ## Emerging model
 

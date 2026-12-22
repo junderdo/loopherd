@@ -1659,6 +1659,14 @@ impl Desk<'_> {
             }
         };
         out.extend(freed);
+        out.extend(crate::lfs_lock::ask_if_drained(
+            self.lfs,
+            &self.paths.state,
+            a.mailboxes(),
+            &*ledger,
+            &record.repo,
+            record.herd.as_deref().unwrap_or_default(),
+        ));
         kept.0.push(out.join("; "));
         code
     }
