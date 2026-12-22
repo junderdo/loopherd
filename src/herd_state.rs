@@ -113,6 +113,9 @@ pub fn fold(state: &mut Value, event: &Event) {
         "ledger.member_set" => {
             state["ledger"][member] = body["record"].clone();
             remove(&mut state["reservations"], member);
+            if is_retired(state, member) {
+                remove(&mut state["waiting"], member);
+            }
         }
         "ledger.member_removed" => {
             for store in [
@@ -157,7 +160,7 @@ pub fn fold(state: &mut Value, event: &Event) {
             let host = body["host"].as_str().unwrap_or_default();
             state["hosts"][host] = json!({"connected": body["connected"], "since": body["since"]})
         }
-        "wait.set" => {
+        "wait.set" if !is_retired(state, member) => {
             state["waiting"][member] = json!({"step": body["step"], "host": body["host"]})
         }
         "wait.cleared" => remove(&mut state["waiting"], member),
@@ -174,6 +177,10 @@ pub fn fold(state: &mut Value, event: &Event) {
         kind if kind.starts_with(shepherd_mail::KIND_PREFIX) => shepherd_mail::fold(state, event),
         _ => {}
     }
+}
+
+fn is_retired(state: &Value, member: &str) -> bool {
+    state["ledger"][member]["retired"] == true
 }
 
 fn mark_of(body: &Value) -> &str {
@@ -636,6 +643,23 @@ mod tests {
         };
         fold(&mut state, &removed);
         assert_eq!(state["waiting"], json!({}));
+    }
+
+    #[test]
+    fn a_retired_member_holds_no_wait_set_before_or_after_it_retired() {
+        let wait = |step: &str| json!({"kind": "wait.set", "member": "ann", "step": step, "host": "laptop"});
+        let recorded = |retired: bool| {
+            let record = json!({"name": "ann", "retired": retired});
+            json!({"kind": "ledger.member_set", "member": "ann", "record": record})
+        };
+
+        let updated = folded(vec![recorded(false), wait("retire"), recorded(false)]);
+        let retired = folded(vec![recorded(false), wait("retire"), recorded(true)]);
+        let released = folded(vec![recorded(true), wait("release")]);
+
+        assert_eq!(updated["waiting"]["ann"]["step"], "retire");
+        assert_eq!(retired["waiting"], json!({}));
+        assert_eq!(released["waiting"], json!({}));
     }
 
     #[test]
