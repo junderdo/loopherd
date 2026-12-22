@@ -12439,22 +12439,76 @@ fn on_a_terminal_a_rerun_adding_a_lead_asks_the_unset_lead_defaults_and_writes_t
 
 #[cfg(unix)]
 #[test]
-fn on_a_terminal_a_merge_guard_with_merge_answered_on_is_refused() {
+fn on_a_terminal_a_merge_guard_given_leaves_the_merge_switch_unasked_and_off() {
     let fixture = Fixture::new(&["acme"]);
-    fs::remove_file(fixture.config().join("config.toml")).unwrap();
+    let config = fixture.config().join("config.toml");
+    fs::remove_file(&config).unwrap();
 
-    let out = fixture.init_on_terminal(&["--merge-guard", "hook"], "\n\n\n\ny\n");
+    // Tracker, GitHub repo, max and lead by default; then install yes, and Enter for the rest.
+    let out = fixture.init_on_terminal(&["--merge-guard", "hook"], "\n\n\n\ny\n\n\n\n\n\n");
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  merge: "), "{shown}");
+    assert!(shown.contains("  install: "), "{shown}");
+    let lead = herd_toml(&fixture)["lead"].clone();
+    assert_eq!(lead["merge"].as_bool(), Some(false), "{lead}");
+    assert_eq!(lead["merge_guard"].as_str(), Some("hook"), "{lead}");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "[lead_defaults]\ninstall = true\nrebase = false\nnew_tasks = false\n\
+         design_escalation = false\nblocked_dialogs = false\nfollow_ups_ready = false\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_rerun_adding_a_lead_with_a_merge_guard_never_asks_the_merge_switch() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::remove_file(&config).unwrap();
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fill_in_the_source(&fixture);
+    let typed = [
+        "",  // repo
+        "",  // checks
+        "",  // max
+        "y", // lead
+        "", "", "", "", "", "",  // the switches but merge
+        "y", // apply
+    ];
+    let input = typed.join("\n") + &"\n".repeat(12);
+
+    let out = fixture.on_terminal(&["--merge-guard", "hook"], &input);
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("  merge: "), "{shown}");
+    let lead = herd_toml(&fixture)["lead"].clone();
+    assert_eq!(lead["merge"].as_bool(), Some(false), "{lead}");
+    assert_eq!(lead["merge_guard"].as_str(), Some("hook"), "{lead}");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_rerun_refuses_a_merge_guard_under_merge_on_before_asking_a_switch() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    assert_ok(&fixture.init(&["--no-lead"]));
+    fill_in_the_source(&fixture);
+    fs::write(&config, "[lead_defaults]\nmerge = true\n").unwrap();
+
+    let out = fixture.on_terminal(&["--merge-guard", "hook"], "\n\n\ny\n");
 
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let shown = text(&out.stdout);
     assert!(
-        text(&out.stdout).contains(
+        shown.contains(
             "--merge-guard is for a lead with merge off, and [lead_defaults] turns merge on"
         ),
-        "{}",
-        text(&out.stdout)
+        "{shown}"
     );
-    assert!(!fixture.config().join("config.toml").exists());
-    assert!(!fixture.herds().exists());
+    assert!(!shown.contains("off means you do it"), "{shown}");
 }
 
 #[test]
