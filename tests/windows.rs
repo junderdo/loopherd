@@ -4,6 +4,8 @@
 #![cfg(windows)]
 
 mod fakes;
+#[path = "common/pseudoconsole.rs"]
+mod pseudoconsole;
 
 use std::io::BufRead;
 use std::path::Path;
@@ -150,6 +152,47 @@ fn setup_writes_its_config_under_appdata() {
             .join("AppData/Roaming/loopherd/config.toml")
             .is_file()
     );
+}
+
+fn config_of(profile: &Path) -> Option<String> {
+    std::fs::read_to_string(profile.join("AppData/Roaming/loopherd/config.toml")).ok()
+}
+
+#[test]
+fn setup_asks_nothing_when_stdin_isnt_a_console_though_a_hidden_one_is_attached() {
+    use std::os::windows::process::CommandExt;
+    let profile = tempfile::tempdir().unwrap();
+    let mut command = windows_command(profile.path());
+    command.creation_flags(CREATE_NO_WINDOW).arg("setup");
+
+    let out = output_within(command, Duration::from_secs(30));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(succeeded(&out), "{stdout}");
+    assert!(
+        stdout.contains("setup asked nothing (no terminal)"),
+        "{stdout}"
+    );
+    assert_eq!(config_of(profile.path()), None);
+}
+
+#[test]
+fn the_installers_setup_asks_its_questions_in_a_normal_console() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut command = windows_command(profile.path());
+    command.args(["setup", "--skip-lead-defaults"]);
+
+    let ran = pseudoconsole::run(&command, "\r\r\r", Duration::from_secs(30));
+
+    assert_eq!(ran.exit_code, Some(0), "{}", ran.shown);
+    assert!(
+        ran.shown.contains("Handoffs: past its handoff limit")
+            && !ran.shown.contains("setup asked nothing"),
+        "{}",
+        ran.shown
+    );
+    let config = config_of(profile.path()).unwrap();
+    assert!(config.contains("default_context_limit"), "{config}");
 }
 
 #[test]
@@ -353,9 +396,10 @@ fn release_of(exe: &Path, base: &Path, tag: &str, packaged_by: Option<&str>) {
 }
 
 /// `shell` on a console of its own that no window shows.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn hidden_powershell(shell: &str) -> Command {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new(shell);
     command.creation_flags(CREATE_NO_WINDOW);
     command
@@ -445,21 +489,6 @@ fn run_installer(
     key: &PathKey,
     envs: &[(&str, &str)],
 ) -> Output {
-    // PowerShell needs a console, on which setup would ask about anything unset
-    // but the lead defaults, which the installer's setup never asks.
-    let seeded = on_windows(
-        profile,
-        &[
-            "setup",
-            "--context=window=1000000",
-            "--revive-on-startup=false",
-        ],
-    );
-    assert!(
-        succeeded(&seeded),
-        "{}",
-        String::from_utf8_lossy(&seeded.stderr)
-    );
     // A command that removes the base downloads from GitHub's own URL.
     if !command
         .get_envs()
@@ -579,10 +608,10 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{stdout}"
     );
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
-    let config =
-        std::fs::read_to_string(profile.path().join("AppData/Roaming/loopherd/config.toml"))
-            .unwrap();
-    assert!(!config.contains("lead_defaults"), "{config}");
+    assert!(
+        stdout.contains("setup asked nothing (no terminal)") && !stdout.contains("--lead-defaults"),
+        "{stdout}"
+    );
 }
 
 /// An `exe` standing in for a release from before `--skip-lead-defaults`: it

@@ -150,6 +150,7 @@ check "the SessionStart hook is in $settings" hook_in_settings SessionStart sess
 check "the summary is printed" printed "install: summary"
 check "the summary ends naming loopherd start" printed "install: next: loopherd start"
 if [[ $mode == pty ]]; then
+  check "setup asked its questions" printed "Handoffs: past its handoff limit"
   for line in "agent types: no;" "mattpocock-skills plugin: yes;" "herdr plugin: yes;" \
     "herdr key bindings: no;" "allow rules: no;"; do
     check "the summary says  $line" printed "  $line"
@@ -159,6 +160,7 @@ if [[ $mode == pty ]]; then
   check "claude installed the skills plugin" \
     called "claude plugin install mattpocock-skills@claude-plugins-official"
 else
+  check "setup asked nothing" printed "setup asked nothing (no terminal)"
   for label in "agent types" "mattpocock-skills plugin" "herdr plugin" "herdr key bindings" "allow rules"; do
     check "the summary says  $label: skipped;" printed "  $label: skipped;"
   done

@@ -449,6 +449,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D441](decisions/D441.md) | From an interactive grill on LH-1623, refines D279 items 2, 7 and 8. The cloud is Loopherd Cloud, loopherd's hosted plan; the public site is on `loopherd.dev`, the signed-in pages and `/v1` on `cloud.loopherd.dev`, which `/v1` never leaves; the site is plain HTML and CSS in loopherd-cloud on an assets-only Worker of its own, aimed at solo developers, public before the beta with no waitlist; lists what it never claims. Filed LH-1650..LH-1653. |
 | [D442](decisions/D442.md) | Amends D264 and D310. `loopherd lead` refuses a linked worktree at the lead's path that an earlier retire kept, naming the command that removes it, instead of reusing it; doctor's fix names it too; `revive` and workers are unchanged (LH-1303). |
 | [D443](decisions/D443.md) | From LH-1640 and LH-1672, refines D418 item 2: before it links a cloud sign-up, the registry asks the `eu` registry whether the invite is still held for the account, and asks again if an unlink ran meanwhile, so a stalled sign-up can't bring back a deleted account; an existing link is returned without asking; an expired invite isn't held. |
+| [D444](decisions/D444.md) | Amends D39 on Windows: `loopherd setup` asks only when its stdin is a console, though `CONIN$` opens on a hidden one too, so a scripted install takes the no-terminal path instead of waiting forever (LH-1342). |
 
 ## Emerging model
 
