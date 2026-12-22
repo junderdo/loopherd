@@ -156,7 +156,7 @@ impl Drop for Following<'_> {
     }
 }
 
-/// `holder` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
+/// `holder` is asked every [`REVOKE_CHECK`] and before each write lands; an error closes the socket, never keeps it open.
 pub fn run(
     mut socket: Socket,
     herd: &str,
@@ -282,24 +282,22 @@ impl Session<'_> {
             return self.reply(&frame);
         }
         let mut body = body.clone();
+        let holder = match self.current_holder() {
+            Ok(holder) => holder,
+            Err(end) => return Some(end),
+        };
         if let Some(why) = crate::shepherd_mail::refused_on_socket(&body) {
             return self.reply(&error_frame("forbidden", why, Some(write_id)));
         }
-        if matches!(body["kind"].as_str(), Some("request" | "request.done")) {
-            let holder = match self.current_holder() {
-                Ok(holder) => holder,
-                Err(end) => return Some(end),
-            };
-            if let Err(message) = holder.stamp(&mut body) {
-                return self.reply(&error_frame("forbidden", &message, Some(write_id)));
-            }
-            if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
-                let message = format!(
-                    "{} is the authority's own name; only the authority answers as it",
-                    holder.device
-                );
-                return self.reply(&error_frame("forbidden", &message, Some(write_id)));
-            }
+        if let Err(message) = holder.stamp(&mut body) {
+            return self.reply(&error_frame("forbidden", &message, Some(write_id)));
+        }
+        if body["kind"] == "request.done" && self.hosts.is_own(&holder.device) {
+            let message = format!(
+                "{} is the authority's own name; only the authority answers as it",
+                holder.device
+            );
+            return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
         if body["kind"] == "request" {
             let unconnected = self.hosts.unconnected(self.log, self.herd, write_id, &body);

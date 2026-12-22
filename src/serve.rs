@@ -42,7 +42,7 @@ pub use phone::{lan_ip, phone_url, qr};
 use trust::Refused;
 #[cfg(test)]
 pub(crate) use trust::token_sha256;
-pub use trust::{Holder, Person, Role, Trust, default_person_name};
+pub use trust::{Holder, Person, Role, Trust, default_person_name, person_by_name_or_id};
 
 /// How long a connection may take to send its whole request, TLS handshake included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -271,11 +271,12 @@ impl Shared {
             ("POST", ["v1", "phone", "herds", raw, "requests"]) => {
                 let sent = http::read_body(stream, head, http::REQUEST_BODY)
                     .map_err(|e| http::Failure::new(400, "bad_message", e.to_string()))?;
+                let (_, now) = self.authorize(head)?;
                 let sent = phone::request(
                     self.log.as_ref(),
                     &self.hosts,
                     &herd_name(raw)?,
-                    &holder,
+                    &now,
                     &sent,
                 )?;
                 http::reply_json(stream, 200, &sent);
