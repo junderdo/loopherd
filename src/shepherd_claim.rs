@@ -269,7 +269,7 @@ pub fn holder(
     Ok(named.next().map(|a| a.pane_id).filter(others))
 }
 
-/// The shepherd a watch runs as, resolved as a claim resolves it but never
+/// The shepherd a watch or a reply runs as, resolved as a claim resolves it but never
 /// asking the human. With herdr unread it is the default's while no herd
 /// file names a shepherd.
 pub fn watching(ground: &Ground) -> Result<String> {
@@ -281,7 +281,7 @@ pub fn watching(ground: &Ground) -> Result<String> {
         Err(e) => format!("herdr can't be read: {e:#}"),
     };
     bail!(
-        "can't tell which shepherd this watch is: {why}; run loopherd shepherd claim in the \
+        "can't tell which shepherd this session is: {why}; run loopherd shepherd claim in the \
          shepherd's pane first"
     )
 }
@@ -1073,7 +1073,7 @@ mod tests {
 
         assert_eq!(
             format!("{refused:#}"),
-            "can't tell which shepherd this watch is: the herds whose repo holds \
+            "can't tell which shepherd this session is: the herds whose repo holds \
              /src/cards/sub name different shepherds; run loopherd shepherd claim in \
              the shepherd's pane first"
         );
@@ -1090,7 +1090,7 @@ mod tests {
         w.herd("caelum", "repo = \"/src/caelum\"\nshepherd = \"caelum\"\n");
         let refused = watching(&w.ground("/src/caelum")).err().unwrap();
         assert!(
-            format!("{refused:#}").starts_with("can't tell which shepherd this watch is: "),
+            format!("{refused:#}").starts_with("can't tell which shepherd this session is: "),
             "{refused:#}"
         );
     }

@@ -656,13 +656,24 @@ it once.
 - **Waiting** shows how long ago you sent it. While it waits, **Withdraw**
   takes it back. After 5 minutes the page adds `no shepherd has picked this
   up`: the shepherd is busy, or no watch of its is running. It keeps waiting.
-- **Read on `<host>`** names the machine whose shepherd took it. Replies
-  aren't on the page yet, so look at the shepherd's terminal for its answer.
+- **Read on `<host>`** names the machine whose shepherd took it, and
+  **Replied** says it has answered at least once.
+- Messages and replies show as one thread per shepherd, across its herds,
+  oldest first, the latest 50. New ones appear on their own, and what you're
+  typing stays as it is.
+- **`<n> unread`** counts the replies this phone hasn't had on screen yet, and
+  the browser tab's title shows it too. Each phone keeps its own count.
+- To be told of a reply with the page closed, add `"shepherd_reply"` to
+  `kinds` in the host's `[notify]` (`loopherd docs notifying`). It names the
+  shepherd and the herd the message is about, never the reply's text.
 - A message can start a herd's normal work. The shepherd leaves pairing and
   roles, guards and permission settings, secrets, and anything that discards
   work to you at the terminal.
 - Only an owner's phone sends one; an operator's page has no such section.
   A phone paired before loopherd marked phones is told to pair again.
+- The shepherd answers with `loopherd shepherd reply <herd>/<seq> "<text>"`,
+  which its watch prints with your message, on the host or on a joined
+  machine of the herd's keeper. A lead or a worker is refused.
 - `loopherd tell` refuses a shepherd on every machine. On a
   [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
 

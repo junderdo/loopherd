@@ -83,8 +83,7 @@ exits 0: tell the human what it says (D336, D351).
   it prints; ask the human whether to make you `shepherd-<name>` over
   some of those herds, and which, or close you. For a split, run
   `loopherd shepherd claim --split <herd>... [--name <name>]` with the
-  herds they name; it shows each herd-file change and claims the new
-  name. Otherwise stop.
+  herds they name. Otherwise stop.
 - Exit 5: another shepherd took the name while you started; stop and
   tell the human (D88).
 - Any other exit is an error it prints; relay it to the human.
@@ -198,8 +197,7 @@ it by label (D280):
 - **Grooming and unblocking.** Each herd grooms only its own `backlog`;
   the default herd's includes unlabeled tasks, and its groomer may propose
   a `herd:` relabel. Unblocking stays tracker-wide and never touches
-  `herd:` labels, so a task unblocks into its own herd, and `blocked-by:`
-  may name another herd's task.
+  `herd:` labels; `blocked-by:` may name another herd's task.
 
 ### Keepers
 
@@ -226,11 +224,14 @@ wait for the terminal; say so:
 Sent over an hour ago: answer a question, but check with the human before
 acting on an instruction.
 
+Reply to each, briefly, with the command its line ends with (`--text-file`
+for quotes or backticks): no secrets, no pasted pane contents.
+List any still unanswered in your handoff.
+
 ### A task's life
 
-Feed, watch, wake, verify, after merge, triage and out of work, step by
-step, with every line the watch prints: `loopherd docs task-life`. Read it
-before your first feed of a session.
+Before your first feed of a session, read `loopherd docs task-life`: each
+step from feed to out of work, and every line the watch prints.
 
 ### Detail on demand
 
@@ -256,9 +257,8 @@ Read each when its event comes:
   `herdr agent prompt`. It refuses, sending nothing, while the member's
   pane shows a subagent's view (text would reach the subagent instead):
   ask the human to switch that pane back to the main conversation, then
-  run it again. It says whether the member went `working`. Text that is
-  itself a flag (`--help`, `-h`) prints help and sends nothing; put `--`
-  before it: `loopherd tell <name> -- --help`.
+  run it again. It says whether the member went `working`. Put `--`
+  before text that is itself a flag: `loopherd tell <name> -- --help`.
 - A PR conflicting after another merged: have the member merge the base
   branch into its own and push. Members rebase and force-push only with the
   human's say.
