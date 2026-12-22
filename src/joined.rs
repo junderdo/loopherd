@@ -808,7 +808,13 @@ impl Ledger for FoldLedger {
 
 /// The fold's mailboxes as files on this machine, read with its own cursors.
 #[derive(Debug, Clone)]
-struct CopiedMailboxes(FileMailboxes);
+pub struct CopiedMailboxes(FileMailboxes);
+
+impl CopiedMailboxes {
+    pub fn dir(&self) -> &Path {
+        self.0.dir()
+    }
+}
 
 impl Mailboxes for CopiedMailboxes {
     fn has(&self, name: &str) -> bool {
@@ -1354,7 +1360,7 @@ fn herds_status(
         options,
         format,
         Some(&subagents),
-        &WatchLocks::beside(&authority.mailboxes.0),
+        &WatchLocks::beside(&authority.mailboxes),
         &away,
     )
 }
@@ -3010,6 +3016,7 @@ mod status_tests {
     use super::*;
     use crate::herd_log::InProcessLog;
     use crate::herd_view::Options;
+    use crate::report::{Background, Stop, Tally};
     use crate::status::Format;
 
     fn record(name: &str) -> Value {
@@ -3338,5 +3345,53 @@ mod status_tests {
             .map(|(n, s, g)| (n.to_string(), s.to_string(), *g))
             .collect();
         assert_eq!(shown, want);
+    }
+
+    #[test]
+    fn status_reads_a_leads_watch_from_the_lock_beside_the_copied_mailboxes() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let mut lead = record("lead-alpha");
+        lead["role"] = json!("lead");
+        let working = Background {
+            subagents: 1,
+            ..Default::default()
+        };
+        let stopped = Body::Stop(Stop {
+            background: Tally::Known(working),
+            crons: Tally::Known(0),
+            error: None,
+            session: Some("s-1".into()),
+            context: None,
+            limit: None,
+            window: None,
+        });
+        let long_ago = humantime::parse_rfc3339("2026-12-17T10:00:00Z").unwrap();
+        let stop = serde_json::to_value(Entry::new(long_ago, stopped)).unwrap();
+        let events = [
+            json!({"kind": "ledger.member_set", "member": "lead-alpha", "record": lead}),
+            json!({"kind": "pane.state", "member": "lead-alpha", "state": "idle"}),
+            json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": stop}),
+        ];
+        for (n, event) in events.into_iter().enumerate() {
+            log.append("alpha", &format!("authority:sync-{n}"), event)
+                .unwrap();
+        }
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let mut lead_row = || {
+            let format = Format::Text { color: false };
+            let out = status(&mut joined, Options::default(), format).unwrap();
+            let row = out.stdout.lines().find(|l| l.contains("lead-alpha"));
+            row.unwrap().to_string()
+        };
+        let unwatched = lead_row();
+        assert!(unwatched.contains("  stalled "), "{unwatched}");
+
+        let mailboxes = Place::new(state.path(), &[1; 32]).mailboxes;
+        let lock = fs::File::create(mailboxes.join("watch-lead-alpha.lock")).unwrap();
+        let _watching = crate::lock::Lock::try_take(lock).unwrap().unwrap();
+
+        let watched = lead_row();
+        assert!(watched.contains("  idle  "), "{watched}");
     }
 }
