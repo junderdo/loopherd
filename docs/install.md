@@ -277,8 +277,10 @@ herdr plugin install junderdo/loopherd/herdr-plugin
 ```
 
 On Windows the plugin is `herdr-plugin-windows`, whose commands run
-`loopherd.exe` from `PATH` with no `sh` wrapper; `install.ps1` offers it
-the same way, through Git Bash:
+`loopherd.exe` from herdr's server's `PATH` with no `sh` wrapper, so a
+server already running needs a restart after the install (see
+[Events and PR links](#events-and-pr-links)). `install.ps1` offers it the
+same way, through Git Bash:
 
 ```powershell
 herdr plugin install junderdo/loopherd/herdr-plugin-windows --ref vX.Y.Z
@@ -365,10 +367,12 @@ On Linux and macOS the plugin runs the `loopherd` on `PATH`, else
 the README's install section. On Windows it needs `loopherd` on herdr's
 server's `PATH`, with no fallback and no message: a missing `loopherd.exe`
 shows only as a spawn failure in herdr's plugin log (D281). A running server
-keeps the `PATH` it started with, so restart herdr after `install.ps1` adds
-loopherd's `bin`; `where loopherd` in a new shell finding it proves nothing
-about the server (D286). Either way the plugin never installs
-loopherd or its hooks. herdr shows no action output on screen: read it,
+keeps the `PATH` it started with, so once `install.ps1` adds loopherd's
+`bin`, restart herdr's server from a terminal opened after the install:
+reopening herdr's client leaves the old server running, and an older terminal
+hands the new server its old `PATH`. `where loopherd` in a new shell finding
+it proves nothing about the server (D286). Either way the plugin never
+installs loopherd or its hooks. herdr shows no action output on screen: read it,
 errors included, with `herdr plugin log list --plugin loopherd`.
 
 ### Startup revive
