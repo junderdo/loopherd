@@ -1450,11 +1450,25 @@ pub fn guards_by_credentials(paths: &Paths, herd: &str) -> Result<bool> {
 
 /// Whether `herd`'s own `[lead]` sets `merge_guard = "credentials"`, whatever
 /// any machine's `[lead_defaults]` says of `merge`.
-pub fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
+fn sets_credentials_guard(paths: &Paths, herd: &str) -> Result<bool> {
     let file = load(paths, herd).context("herd")?;
     Ok(file
         .lead
         .is_some_and(|lead| lead.merge_guard == MergeGuard::Credentials))
+}
+
+/// Refuses a lead of `herd` on `host`, a joined machine, when the herd's
+/// token stays on its own host.
+pub fn refuse_joined_credentials_guard(paths: &Paths, herd: &str, host: &str) -> Result<()> {
+    if !sets_credentials_guard(paths, herd)? {
+        return Ok(());
+    }
+    let herd_host = crate::joined::herd_host(paths.config_dir());
+    bail!(
+        "a lead on {host} can't merge for a credentials-guarded herd (D114); \
+         its token stays on {}",
+        herd_host.as_deref().unwrap_or("the herd's host")
+    );
 }
 
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
@@ -2347,6 +2361,7 @@ pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
     }
     let host =
         crate::serve::host_label(Some(paths.config_dir())).unwrap_or_else(|| "this machine".into());
+    refuse_joined_credentials_guard(paths, herd, &host)?;
     let Some(account) = gh_account::on_this_host(paths, &local, herd) else {
         bail!(
             "herd {herd} records no gh account for {host}'s lead to merge as; \
@@ -4026,6 +4041,57 @@ args = ["--model", "opus"]
         );
     }
 
+    #[test]
+    fn herds_warns_of_a_gh_account_that_isnt_a_login() {
+        for (checks, records) in [
+            ("", "no gh account"),
+            (ISSUE_AS_SNUEDEV, "snuedev, from its checks"),
+        ] {
+            let herd = format!("repo = \"/r\"\ngh_account = \"acme corp\"\n{checks}");
+            let config = Config::with(&[("h", &herd)]);
+
+            let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+            let warning = format!(
+                "\n  warning: gh_account = \"acme corp\" isn't a GitHub login, so herd h records \
+                 {records}; set gh_account to a GitHub login in the herd file"
+            );
+            assert!(report.ends_with(&warning), "{report}");
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
+    fn herds_warns_of_checks_that_run_gh_as_a_login_other_than_gh_account() {
+        let herd = format!(
+            "repo = \"/r\"\ngh_account = \"carol\"\n{ISSUE_AS_SNUEDEV}\
+             [template.groom]\nparams = []\nprompt = \"go\"\n\
+             done = \"GH_TOKEN=$(gh auth token --user carol) gh pr list\"\n"
+        );
+        let config = Config::with(&[("h", &herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.ends_with(
+                "\n  gh account: carol\n  warning: herd h records gh_account carol, but \
+                 templates' checks run gh as another login: issue as snuedev; write \
+                 {gh_account} in those templates' done and merged, or fix gh_account"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn herds_says_nothing_of_checks_that_run_gh_as_the_herds_gh_account() {
+        let herd = format!("repo = \"/r\"\ngh_account = \"snuedev\"\n{ISSUE_AS_SNUEDEV}");
+        let config = Config::with(&[("h", &herd)]);
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(!report.contains("warning"), "{report}");
+    }
+
     /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
     fn joined_laptop(config: &Config, rest: &str) {
         let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");
@@ -4165,6 +4231,32 @@ args = ["--model", "opus"]
             "herd h records no gh account for laptop's lead to merge as; set [gh_accounts] h \
              in config.toml, or record it as `gh_account = \"<login>\"` in the herd file"
         );
+    }
+
+    const CREDENTIALS_LEAD: &str =
+        "[lead]\nprompt = \"go\"\nmerge = true\nmerge_guard = \"credentials\"\n";
+
+    #[test]
+    fn a_joined_lead_cant_land_once_its_herd_is_guarded_by_credentials() {
+        let herd = format!("{}{CREDENTIALS_LEAD}", account_herd());
+        let config = Config::with(&[("h", &herd)]);
+        joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
+
+        let err = land_token(&config.paths(), "h").unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "a lead on laptop can't merge for a credentials-guarded herd (D114); \
+             its token stays on the herd's host"
+        );
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_lands_for_a_herd_guarded_by_credentials() {
+        let herd = format!("{}{CREDENTIALS_LEAD}", account_herd());
+        let config = Config::with(&[("h", &herd)]);
+
+        assert_eq!(land_token(&config.paths(), "h").unwrap(), None);
     }
 
     #[test]

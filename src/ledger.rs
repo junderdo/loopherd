@@ -242,6 +242,20 @@ impl AgentRecord {
     }
 }
 
+/// Each host other than `here` with an unretired lead of `herd`, and that
+/// lead: its feed reaps the herd's members there, after_merge included, and
+/// it alone lands their PRs.
+pub fn leads_elsewhere<'a>(
+    members: impl IntoIterator<Item = &'a AgentRecord>,
+    herd: &str,
+    here: Option<&str>,
+) -> BTreeMap<&'a str, &'a str> {
+    (members.into_iter())
+        .filter(|r| !r.retired && r.is_lead() && r.herd.as_deref() == Some(herd))
+        .filter_map(|r| Some((r.hosted_elsewhere(here)?, r.name.as_str())))
+        .collect()
+}
+
 /// `path` with its directory's symlinks resolved; a stopped herdr may have
 /// removed its socket file, so the file itself needn't exist.
 fn resolved(path: &Path) -> PathBuf {

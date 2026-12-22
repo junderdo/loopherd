@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::broker::{Client, Declined, Op};
 use crate::herd::Paths;
-use crate::ledger::Ledger;
+use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
 use crate::report::{Body, Entry, Kind, Mailboxes};
 use crate::watch::Clock;
@@ -181,6 +181,9 @@ pub trait Herd {
     /// its gate ran; 0 skips the tip check.
     fn regate_rounds(&self) -> u32;
     fn owner(&self, branch: &str) -> Option<Owner>;
+    /// Why another machine's lead lands `branch`, whose member that lead's
+    /// feed reaps; `None` when this one does.
+    fn landed_elsewhere(&self, branch: &str) -> Result<Option<String>>;
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated>;
     /// Files a question for the human, as the lead's own.
     fn ask(&mut self, text: &str) -> Result<()>;
@@ -217,6 +220,15 @@ pub fn land(
         Err(Waited::Stopped) => return Ending::Stopped,
         Err(Waited::Woken(why)) => return wake(herd, why),
     };
+    if !view.cross_repository {
+        match herd.landed_elsewhere(&view.head_branch) {
+            Ok(None) => {}
+            Ok(Some(why)) => return wake(herd, why),
+            Err(e) => {
+                return wake(herd, format!("which machine lands it can't be read: {e:#}"));
+            }
+        }
+    }
     let owner = match view.cross_repository {
         true => None,
         false => herd.owner(&view.head_branch),
@@ -503,7 +515,18 @@ pub struct GhCli {
 const VIEW_FIELDS: &str = "state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository";
 
 impl GhCli {
-    pub fn in_repo(repo: PathBuf) -> GhCli {
+    /// GitHub as `herd`'s lead on this machine lands on it: in the herd's
+    /// repo, as the account [`crate::herd::land_token`] gives.
+    pub fn for_herd(paths: &Paths, herd: &str) -> Result<GhCli> {
+        let repo = crate::herd::repo(paths, herd)?;
+        let token = crate::herd::land_token(paths, herd)?;
+        Ok(GhCli {
+            token,
+            ..GhCli::in_repo(repo)
+        })
+    }
+
+    fn in_repo(repo: PathBuf) -> GhCli {
         let slug = crate::github::github_com_origin(&repo).ok().map(|o| o.slug);
         GhCli {
             repo,
@@ -511,11 +534,6 @@ impl GhCli {
             program: "gh".into(),
             token: None,
         }
-    }
-
-    /// Runs gh as `token`'s account, when given, in place of the environment's.
-    pub fn with_token(self, token: Option<String>) -> GhCli {
-        GhCli { token, ..self }
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
@@ -842,6 +860,13 @@ pub struct BrokerHerd<'a> {
 }
 
 impl BrokerHerd<'_> {
+    /// Whether `record` is an unretired member of the herd on `branch`.
+    fn has_branch(&self, record: &AgentRecord, branch: &str) -> bool {
+        !record.retired
+            && record.herd.as_deref() == Some(self.herd)
+            && record.branch.as_deref() == Some(branch)
+    }
+
     /// `op`'s answer from the lead's broker, or why it refused or failed
     /// it; a busy or unreachable broker, or one that stopped before starting
     /// it, errs, to be asked again.
@@ -884,11 +909,7 @@ impl Herd for BrokerHerd<'_> {
 
     fn owner(&self, branch: &str) -> Option<Owner> {
         let entries = self.ledger.entries().ok()?;
-        let record = entries.into_values().find(|r| {
-            !r.retired
-                && r.herd.as_deref() == Some(self.herd)
-                && r.branch.as_deref() == Some(branch)
-        })?;
+        let record = (entries.into_values()).find(|r| self.has_branch(r, branch))?;
         let merged = crate::herd::member_checks(self.paths, self.herd)
             .ok()?
             .merged;
@@ -896,6 +917,29 @@ impl Herd for BrokerHerd<'_> {
             attended: record.attended.is_some(),
             merged_check: (record.template.as_ref()).is_some_and(|t| merged.contains_key(t)),
         })
+    }
+
+    fn landed_elsewhere(&self, branch: &str) -> Result<Option<String>> {
+        let entries = self.ledger.entries().context("ledger")?;
+        let here = self.ledger.host();
+        let on_branch = || entries.values().filter(|r| self.has_branch(r, branch));
+        if on_branch().any(|r| r.hosted_elsewhere(here).is_none()) {
+            return Ok(None);
+        }
+        let Some((name, host)) =
+            on_branch().find_map(|r| Some((r.name.as_str(), r.hosted_elsewhere(here)?)))
+        else {
+            return Ok(None);
+        };
+        let leads = crate::ledger::leads_elsewhere(entries.values(), self.herd, here);
+        let lander = match leads.get(host) {
+            Some(lead) => format!("{lead} lands"),
+            None if self.ledger.joined() => "the herd's host's lead lands".into(),
+            None => return Ok(None),
+        };
+        Ok(Some(format!(
+            "it is from {name} on {host}, whose PRs {lander}, so after_merge runs where it merged"
+        )))
     }
 
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
@@ -1024,6 +1068,7 @@ mod tests {
         gates: bool,
         regate_rounds: u32,
         owner: Option<Owner>,
+        landed_elsewhere: Option<String>,
         /// Each gate's answer in turn; `None` is no broker to take it.
         gate_answers: Vec<Option<Gated>>,
         gated: Vec<(String, String)>,
@@ -1043,6 +1088,7 @@ mod tests {
                     attended: false,
                     merged_check: true,
                 }),
+                landed_elsewhere: None,
                 gate_answers: vec![],
                 gated: vec![],
                 asked: vec![],
@@ -1076,6 +1122,10 @@ mod tests {
 
         fn owner(&self, _: &str) -> Option<Owner> {
             self.owner
+        }
+
+        fn landed_elsewhere(&self, _: &str) -> Result<Option<String>> {
+            Ok(self.landed_elsewhere.clone())
         }
 
         fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
@@ -1660,6 +1710,162 @@ mod tests {
                 ["PR 12 merged at 0123456789ab, after its checks and gate passed"]
             );
         }
+    }
+
+    #[test]
+    fn a_pr_another_machines_lead_lands_wakes_the_lead_without_a_gate_or_merge() {
+        let github = FakeGithub::answering(vec![green()]);
+        let mut herd = FakeHerd {
+            landed_elsewhere: Some("it is lead-h-laptop's".into()),
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(
+            run(&github, &mut herd),
+            Ending::Woke("PR 12 at 0123456789ab: it is lead-h-laptop's; not merged".into())
+        );
+        assert!(herd.gated.is_empty());
+        assert!(github.merges().is_empty());
+    }
+
+    #[test]
+    fn a_forks_pr_on_a_branch_named_like_another_machines_lands_here() {
+        let fork = View {
+            cross_repository: true,
+            ..green()
+        };
+        let github = FakeGithub::answering(vec![fork]);
+        let mut herd = FakeHerd {
+            landed_elsewhere: Some("it is lead-h-laptop's".into()),
+            ..FakeHerd::merging()
+        };
+
+        assert_eq!(run(&github, &mut herd), Ending::Merged);
+    }
+
+    fn on(host: Option<&str>, name: &str, role: Option<crate::ledger::Role>) -> AgentRecord {
+        AgentRecord {
+            herd: Some("h".into()),
+            branch: Some(match role {
+                Some(_) => String::new(),
+                None => format!("feat/{name}"),
+            }),
+            host: host.map(str::to_string),
+            role,
+            ..serde_json::from_value(serde_json::json!({
+                "name": name, "pane_id": "p1", "session_id": null, "repo": "/r",
+                "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": false,
+                "created": "2026-12-20T00:00:00Z",
+            }))
+            .unwrap()
+        }
+    }
+
+    fn why_landed_elsewhere(ledger: &dyn Ledger, branch: &str) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let herd = BrokerHerd {
+            paths: &Paths::under(dir.path()),
+            ledger,
+            mailboxes: &crate::report::FileMailboxes::in_state(dir.path()),
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        };
+        herd.landed_elsewhere(branch).unwrap()
+    }
+
+    fn records(records: Vec<AgentRecord>) -> BTreeMap<String, AgentRecord> {
+        (records.into_iter()).map(|r| (r.name.clone(), r)).collect()
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_leaves_a_members_pr_to_its_own_hosts_lead_until_that_retires() {
+        let lead = Some(crate::ledger::Role::Lead);
+        let laptop_lead = on(Some("laptop"), "lead-h-laptop", lead);
+        let members = vec![
+            laptop_lead.clone(),
+            on(None, "desk-1", None),
+            on(Some("laptop"), "lap-1", None),
+            on(Some("tower"), "tow-1", None),
+        ];
+        let mut ledger = crate::ledger::MemLedger(records(members), vec![]);
+
+        assert_eq!(
+            why_landed_elsewhere(&ledger, "feat/lap-1").as_deref(),
+            Some(
+                "it is from lap-1 on laptop, whose PRs lead-h-laptop lands, so after_merge \
+                 runs where it merged"
+            )
+        );
+        assert_eq!(why_landed_elsewhere(&ledger, "feat/desk-1"), None);
+        assert_eq!(why_landed_elsewhere(&ledger, "feat/tow-1"), None);
+        assert_eq!(why_landed_elsewhere(&ledger, "feat/nobodys"), None);
+
+        ledger.0.get_mut("lead-h-laptop").unwrap().retired = true;
+        assert_eq!(why_landed_elsewhere(&ledger, "feat/lap-1"), None);
+    }
+
+    #[test]
+    fn a_joined_lead_lands_only_its_own_machines_members_prs() {
+        let dir = tempfile::tempdir().unwrap();
+        let others = records(vec![
+            on(Some("desk"), "desk-1", None),
+            on(Some("tower"), "tow-1", None),
+            on(
+                Some("tower"),
+                "lead-h-tower",
+                Some(crate::ledger::Role::Lead),
+            ),
+        ]);
+        let mut ledger = crate::ledger::FileLedger::beside(
+            dir.path().join("ledger.json"),
+            "laptop".into(),
+            others,
+        );
+        ledger.record(on(None, "lap-1", None)).unwrap();
+
+        assert_eq!(why_landed_elsewhere(&ledger, "feat/lap-1"), None);
+        assert_eq!(
+            why_landed_elsewhere(&ledger, "feat/desk-1").as_deref(),
+            Some(
+                "it is from desk-1 on desk, whose PRs the herd's host's lead lands, so \
+                 after_merge runs where it merged"
+            )
+        );
+        assert_eq!(
+            why_landed_elsewhere(&ledger, "feat/tow-1").as_deref(),
+            Some(
+                "it is from tow-1 on tower, whose PRs lead-h-tower lands, so after_merge \
+                 runs where it merged"
+            )
+        );
+    }
+
+    #[test]
+    fn a_joined_leads_github_runs_gh_with_its_accounts_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(config.join("herds")).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            "authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n\
+             [gh_accounts]\nh = \"lapuser\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("herds/h.toml"),
+            format!("repo = {:?}\n", dir.path()),
+        )
+        .unwrap();
+        let paths = Paths {
+            gh_token: |account| Some(format!("token-of-{account}")),
+            ..Paths::configured(&config, dir.path())
+        };
+
+        let github = GhCli::for_herd(&paths, "h").unwrap();
+
+        assert_eq!(github.token.as_deref(), Some("token-of-lapuser"));
+        assert_eq!(github.repo, dir.path());
     }
 
     #[test]
