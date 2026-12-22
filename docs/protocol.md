@@ -247,7 +247,7 @@ each name's latest reservation until that name's `ledger.member_set` or a
 `reservation.cleared`; one whose `at` is 30 minutes or more from the
 reader's clock, either way, is no longer live, which each reader checks, as
 the fold never reads a clock (D379). It still holds its name against other
-machines (D416). The other per-member keys hold only members in `ledger`,
+machines (D417). The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
 described under [Host states](#host-states).
 
@@ -399,7 +399,7 @@ request's `actor.device`, so a device reserves only for itself.
   is refused too.
 - **Ending.** A reservation ends at its name's `ledger.member_set`, or at a
   `reservation.cleared`, which `loopherd release <member>` appends for one
-  no longer live, run by the shepherd or the human (D416).
+  no longer live, run by the shepherd or the human (D417).
 - **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
   and not `"embedded"`), feed reserves each name once its slot and lock
   checks pass and before it takes the card's Git LFS locks. The herd's

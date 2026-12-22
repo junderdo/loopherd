@@ -30,7 +30,7 @@ pub fn empty() -> Value {
 
 /// How long a machine may take to record the member it reserved a name for:
 /// until then its reservation can't be cleared, and after it no longer binds
-/// that machine itself (D416).
+/// that machine itself (D417).
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// A name reserved with no member recorded for it since.
