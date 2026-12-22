@@ -16,7 +16,8 @@ use crate::report::{Mailboxes, member_of_own_pane};
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
-    LiveAgent, ensure_detached_clone, ensure_worktree, is_clone, planned_worktree, worktree_path,
+    LiveAgent, ensure_detached_clone, ensure_worktree, is_clone, is_in_member_clone,
+    not_a_main_checkout, planned_worktree, worktree_path,
 };
 
 pub const BLOCKED_EXIT: i32 = 3;
@@ -289,6 +290,7 @@ pub fn spawn(
     trust: Option<&Trust>,
 ) -> Result<Spawned> {
     ensure_name_here(ledger, &req.name).context("name")?;
+    refuse_member_clone(ledger, req).context("worktree")?;
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {
         Some(checkout) => Some(checkout.ensure(&req.repo, herdr).context("worktree")?),
@@ -450,6 +452,28 @@ impl SpawnRequest {
             .map(|checkout| checkout.planned(&self.repo).context("worktree"))
             .transpose()
     }
+}
+
+/// Fails when `req` would make a worktree from a clone the ledger records a
+/// member in, retired or not, even one whose member removed its clone marker.
+pub fn refuse_member_clone(ledger: &dyn Ledger, req: &SpawnRequest) -> Result<()> {
+    if req.worktree.is_none() {
+        return Ok(());
+    }
+    let entries = ledger.entries().context("ledger")?;
+    let here = ledger.host();
+    let runs = entries
+        .values()
+        .flat_map(|record| std::iter::once(record).chain(&record.earlier))
+        .filter(|run| run.hosted_elsewhere(here).is_none());
+    for run in runs {
+        if let Some(worktree) = &run.worktree
+            && is_in_member_clone(&req.repo, worktree, &run.repo)?
+        {
+            bail!(not_a_main_checkout(&req.repo));
+        }
+    }
+    Ok(())
 }
 
 /// What spawn would do, found with read-only herdr and git calls.
@@ -711,7 +735,7 @@ mod tests {
     #[cfg(unix)]
     use crate::worktree::testing::current_branch;
     use crate::worktree::testing::repo_with_origin;
-    use crate::worktree::testing::{behind_origin, head};
+    use crate::worktree::testing::{behind_origin, git_in, git_processes, head, linked_worktree};
 
     /// Trust kept beside `repo`'s project dir, which a test's temp dir holds.
     fn trust_beside(repo: &Path) -> Trust {
@@ -1188,6 +1212,117 @@ mod tests {
         assert_eq!(ledger.0["a"].worktree, Some(wt));
         assert_eq!(ledger.0["a"].branch.as_deref(), Some("feature/existing"));
         assert_eq!(ledger.0["a"].repo, repo);
+    }
+
+    fn spawned_member(root: &Path) -> (MemLedger, PathBuf, PathBuf) {
+        let repo = repo_with_origin(root);
+        let mut ledger = MemLedger::default();
+        let req = SpawnRequest {
+            repo: repo.clone(),
+            worktree: Some("feat/x".into()),
+            ..request("a")
+        };
+        let clone = run(&herdr(), &mut ledger, &req).unwrap().worktree.unwrap();
+        (ledger, repo, clone)
+    }
+
+    fn unmark(clone: &Path) {
+        git_in(clone, &["config", "--unset", "loopherd.checkout"]);
+    }
+
+    fn assert_refused_as_repo(ledger: &mut MemLedger, repo: &Path) {
+        for worktree in [
+            Checkout::Branch("feat/y".into()),
+            Checkout::Detached("lead-y".into()),
+        ] {
+            let req = SpawnRequest {
+                repo: repo.to_path_buf(),
+                worktree: Some(worktree),
+                ..request("b")
+            };
+            let herdr = herdr();
+            let before = git_processes();
+
+            let err = run(&herdr, ledger, &req).unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "worktree: {} is a member's clone, not a main checkout",
+                    repo.display()
+                )
+            );
+            assert_eq!(git_processes(), before);
+            assert!(herdr.tabs().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_member_clone_whose_member_unset_its_marker_is_refused_as_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut ledger, _, clone) = spawned_member(root.path());
+        unmark(&clone);
+
+        assert_refused_as_repo(&mut ledger, &clone);
+
+        ledger.0.get_mut("a").unwrap().retired = true;
+        assert_refused_as_repo(&mut ledger, &clone);
+
+        let earlier = ledger.0.remove("a").unwrap();
+        let mut later = earlier.clone();
+        later.worktree = None;
+        later.earlier = vec![earlier];
+        ledger.0.insert("a".into(), later);
+        assert_refused_as_repo(&mut ledger, &clone);
+    }
+
+    #[test]
+    fn a_linked_worktree_of_an_unmarked_member_clone_is_refused_as_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut ledger, _, clone) = spawned_member(root.path());
+        unmark(&clone);
+        let linked = root.path().join("linked");
+        git_in(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        assert_refused_as_repo(&mut ledger, &linked);
+    }
+
+    #[test]
+    fn a_member_clone_whose_git_dir_was_moved_out_is_refused_as_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut ledger, _, clone) = spawned_member(root.path());
+        unmark(&clone);
+        let moved = root.path().join("moved-git");
+        std::fs::rename(clone.join(".git"), &moved).unwrap();
+        std::fs::write(clone.join(".git"), format!("gitdir: {}\n", moved.display())).unwrap();
+
+        assert_refused_as_repo(&mut ledger, &clone);
+    }
+
+    #[test]
+    fn a_recorded_worktree_sharing_the_main_checkouts_git_dir_still_serves_as_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut ledger, repo, _) = spawned_member(root.path());
+        let linked = linked_worktree(&repo, "feat/linked");
+        for (name, recorded) in [("b", &linked), ("c", &repo)] {
+            ledger.0.get_mut("a").unwrap().worktree = Some(recorded.clone());
+            let req = SpawnRequest {
+                repo: recorded.clone(),
+                worktree: Some(Checkout::Branch(format!("feat/{name}"))),
+                ..request(name)
+            };
+
+            run(&herdr(), &mut ledger, &req).unwrap();
+        }
     }
 
     #[test]
