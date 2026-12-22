@@ -2127,13 +2127,15 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
         })
         .map(|doc| doc.text);
     let section = sections(herd.tracker.kind, true, false, "", &Relay::default());
-    let batch = sections(
-        herd.tracker.kind,
-        false,
-        true,
-        &herd.tracker.labels.needs_info,
-        &relay(push_account(herd), "<branch>", ""),
-    );
+    let relay = relay(push_account(herd), "<branch>", "");
+    let relay_without_note = Relay {
+        https_only: String::new(),
+        ..relay.clone()
+    };
+    let batches = [relay, relay_without_note].map(|relay| {
+        let needs_info = &herd.tracker.labels.needs_info;
+        sections(herd.tracker.kind, false, true, needs_info, &relay)
+    });
     let mut undone = vec![(
         format!(
             "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
@@ -2154,9 +2156,15 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
     let run = Box::new(move || {
         let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
         let added = [
-            add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
+            add_wayfinding_section(
+                &repo,
+                tracker::TRACKER_DOC,
+                &tracker_doc,
+                &section,
+                &batches,
+            ),
             // Init records no checks, which loopherd.md names, so any body is taken as init's.
-            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batch),
+            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batches),
         ];
         let mut done: Vec<_> = added.into_iter().flatten().collect();
         if let Some(github) = &github {
@@ -2190,15 +2198,16 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
 }
 
 /// Adds `section` to the repo's `doc` where init writes it: before init's
-/// `batch` section ending the doc, else at its end, when `by_init` takes the
-/// doc's text above them. Says what it did, or shows the section when where
-/// it goes is the human's call; none when the doc already has it.
+/// batch section ending the doc, in any form `batches` holds, else at its end,
+/// when `by_init` takes the doc's text above them. Says what it did, or shows
+/// the section when where it goes is the human's call; none when the doc
+/// already has it.
 fn add_wayfinding_section(
     repo: &Path,
     doc: &str,
     by_init: &dyn Fn(&str) -> bool,
     section: &str,
-    batch: &str,
+    batches: &[String],
 ) -> Option<(String, String)> {
     let path = repo.join(doc);
     let not_changed = |why: &str| {
@@ -2222,9 +2231,12 @@ fn add_wayfinding_section(
         return None;
     }
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let (section, batch) = (section.replace('\n', nl), batch.replace('\n', nl));
-    let (body, tail) = match text.strip_suffix(batch.as_str()) {
-        Some(head) if has("## Batch grills") => (head, batch.as_str()),
+    let section = section.replace('\n', nl);
+    let ending = batches
+        .iter()
+        .find_map(|batch| text.strip_suffix(batch.replace('\n', nl).as_str()));
+    let (body, tail) = match ending {
+        Some(head) if has("## Batch grills") => (head, &text[head.len()..]),
         _ if has("## Batch grills") => {
             return not_changed("whose Batch grills section isn't the one init writes at its end");
         }
@@ -2373,7 +2385,7 @@ fn template_account(herd: &Herd) -> Option<(&str, String)> {
 }
 
 /// How whoever relays a local batch grill's answer pushes it to its branch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Relay {
     push: String,
     https_only: String,

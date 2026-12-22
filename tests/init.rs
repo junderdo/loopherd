@@ -9734,6 +9734,43 @@ fn herd_upgrade_adds_the_wayfinding_sections_init_writes_in_the_repos_docs() {
 }
 
 #[test]
+fn herd_upgrade_adds_the_wayfinding_sections_before_a_batch_section_without_the_https_only_note() {
+    let with = [
+        "--tracker",
+        "local",
+        "--with",
+        "groom",
+        "--with",
+        "grill-batch",
+    ];
+    let routed = Fixture::new(&["acme"]);
+    assert_ok(&routed.init(&[&with[..], &["--with", "wayfinding"]].concat()));
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&with));
+    for doc in WAYFINDING_DOCS {
+        let path = fixture.repo().join(doc);
+        let written = fs::read_to_string(&path).unwrap();
+        let before = without_https_only(&written);
+        assert_ne!(before, written, "{doc}");
+        fs::write(&path, before).unwrap();
+    }
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    for doc in WAYFINDING_DOCS {
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(doc)).unwrap(),
+            without_https_only(&repo_file(&routed, doc)),
+            "{doc}\n{shown}"
+        );
+    }
+}
+
+#[test]
 fn herd_upgrade_shows_the_wayfinding_section_for_a_doc_whose_end_was_edited_by_hand() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom"]));
