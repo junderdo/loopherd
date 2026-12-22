@@ -719,6 +719,10 @@ fn hosting_on(laptop: &Machine, desktop: &Machine, url: &str) -> Served {
         &format!("{}\n", code_in(&said)),
     );
     assert_eq!(code, Some(0), "{said}{err}");
+    start_hosting(laptop)
+}
+
+fn start_hosting(laptop: &Machine) -> Served {
     let hosting = laptop
         .loopherd(&["host"])
         .stdout(Stdio::null())
@@ -753,9 +757,78 @@ fn a_herd_a_laptop_hosts_on_the_desktops_serve_reads_as_on_the_laptop_and_starts
         );
     }
 
-    let (out, err, code) = other.run_loopherd(&["pause", "alpha"], "");
-    assert_eq!(code, Some(0), "{out}{err}");
+    once_connected(&other, &["pause", "alpha"]);
     assert!(laptop.state().join("paused").exists());
+}
+
+/// Runs `args` on `machine` until it isn't refused for a host that isn't
+/// connected, within ten seconds, and expects it to succeed.
+fn once_connected(machine: &Machine, args: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let (out, err, code) = machine.run_loopherd(args, "");
+        let refused = format!("{out}{err}").contains("is not connected");
+        if !refused || start.elapsed() > Duration::from_secs(10) {
+            assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `loopherd status` on `machine` once a line of it satisfies `shows`, within ten seconds.
+fn status_line(machine: &Machine, shows: impl Fn(&str) -> bool) -> String {
+    let start = Instant::now();
+    loop {
+        let (out, err, _) = machine.run_loopherd(&["status"], "");
+        if let Some(line) = out.lines().find(|line| shows(line)) {
+            return line.to_string();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn while_a_laptop_hosting_a_herd_is_away_its_requests_are_refused_and_each_status_says_so() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    status_showing(&other, "host", "alices");
+    let hosted = status_line(&desktop, |line| line.starts_with("alpha:"));
+    once_connected(&other, &["pause", "alpha"]);
+
+    drop(hosting);
+    let away = "on alices, unreachable since 20";
+    let on_other = status_line(&other, |line| line.contains(away));
+    let on_desktop = status_line(&desktop, |line| line.contains(away));
+    let (out, err, code) = other.run_loopherd(&["resume", "alpha"], "");
+    let (json, _, _) = other.run_loopherd(&["status", "--json"], "");
+    let json: Value = serde_json::from_str(&json).unwrap();
+    let paused_while_away = laptop.state().join("paused/alpha").exists();
+    let _hosting = start_hosting(&laptop);
+    once_connected(&other, &["resume", "alpha"]);
+    let back = status_line(&desktop, |line| line == "alpha: hosted on alices");
+
+    assert!(hosted.starts_with("alpha: hosted on alices"), "{hosted}");
+    assert!(on_other.trim_start().starts_with("lh-1"), "{on_other}");
+    assert!(
+        on_desktop.starts_with("alpha: hosted on alices, unreachable since 20"),
+        "{on_desktop}"
+    );
+    assert_eq!(code, Some(2), "{out}{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("refused: host alices is not connected"),
+        "{said}"
+    );
+    let since = &json["herds"][0]["members"][0]["unreachable_since"];
+    assert!(since.is_string(), "{json}");
+    assert!(paused_while_away);
+    assert_eq!(back, "alpha: hosted on alices");
 }
 
 /// A certificate authority that a test's machines can trust, standing in for the public roots.

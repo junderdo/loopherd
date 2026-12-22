@@ -273,6 +273,9 @@ pub struct View {
     pub herdr_reachable: bool,
     pub herds: Vec<Herd>,
     pub ungrouped: Vec<Member>,
+    /// The herds other devices publish to this machine's `serve`; filled by the caller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosted_elsewhere: Vec<crate::away::HostedHerd>,
     /// Only with [`Options::all`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired: Option<Vec<Member>>,
@@ -342,6 +345,7 @@ pub fn view(
             })
             .collect(),
         ungrouped: sorted(ungrouped),
+        hosted_elsewhere: vec![],
         retired: options.all.then(|| newest_retirement_first(retired)),
         strays: strays(entries, agents, here, options),
     }

@@ -111,6 +111,7 @@ mod tests {
             herdr_reachable: true,
             herds: vec![],
             ungrouped: members,
+            hosted_elsewhere: vec![],
             retired: None,
             strays: Strays {
                 count: Some(0),

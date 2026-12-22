@@ -718,6 +718,27 @@ Other machines `join` the same authority as in step 5.
   On a cloud authority they don't refuse: a joined machine runs its own
   members of the herd and feeds it.
 
+- While this host is disconnected from the `serve` it publishes to, its
+  herds keep running here, and what other machines ask of them is refused
+  at once with exit code 2, not run later
+  ([D420](decisions/D420.md)):
+
+  ```text
+  refused: host laptop is not connected
+  ```
+
+  `status` on a joined machine shows each member `on laptop, unreachable
+  since <T>`, and on the machine running `serve` it shows one line for each
+  herd another device hosts there:
+
+  ```text
+  alpha: hosted on laptop, unreachable since 2026-12-21T10:00:00Z
+  ```
+
+  Every machine hosting herds this way needs a `loopherd host` from this
+  version on: an older one never counts as connected, so `serve` refuses
+  its herds' requests.
+
 - A machine either hosts herds of its own or runs members of another
   host's, never both. `join --host` on a joined machine with unretired
   members refuses, naming them, and changes nothing:
@@ -732,7 +753,8 @@ Other machines `join` the same authority as in step 5.
   records no `started_by`. The authority also checks each sender's role
   against the verb.
 - Pair the host as an owner's device: an operator's device can't publish a
-  herd's state or answer requests, and the authority refuses each such write.
+  herd's state or answer requests, so it never counts as connected, and the
+  authority refuses each such write.
 - The host must stay up, as with `serve` ([Keep the host up](#keep-the-host-up)).
 
 ## Keep the host up

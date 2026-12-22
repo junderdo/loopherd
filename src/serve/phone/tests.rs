@@ -615,6 +615,21 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     }
 }
 
+#[test]
+fn a_request_to_a_herd_whose_publishing_laptop_is_away_is_refused_naming_it() {
+    let served = served();
+    let defined = json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    append(served.log.as_ref(), "alpha", "laptop-adopt-1", defined);
+
+    let reply = post_request(&served, "alpha", "phone-1", json!({"verb": "feed"}));
+
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(reply.json()["code"], "host_not_connected");
+    assert_eq!(reply.json()["message"], "host laptop is not connected");
+    let events = served.log.read_after("alpha", 0).unwrap();
+    assert!(events.iter().all(|e| e.body["kind"] != "request"));
+}
+
 fn phone_of(served: &Served, person: Option<&str>, device: &str, phone: bool) -> String {
     let trust = Trust::at(served.dir.path().join("authority"));
     let code = trust.issue(SystemTime::now(), person).unwrap().code;

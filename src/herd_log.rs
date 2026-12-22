@@ -192,6 +192,7 @@ pub trait HerdLog: Send + Sync {
         Ok(Listing {
             herds: self.herds()?,
             self_hosted: false,
+            published_by: BTreeMap::new(),
         })
     }
     /// Folds `herd`'s events up to `through` into its stored snapshot and
@@ -206,6 +207,8 @@ pub struct Listing {
     pub herds: Vec<String>,
     /// Whether a machine's own `serve` is the authority, rather than a cloud one.
     pub self_hosted: bool,
+    /// The device publishing each herd that the authority's own machine doesn't, where it says.
+    pub published_by: BTreeMap<String, String>,
 }
 
 /// What a [`Follow`] read next.

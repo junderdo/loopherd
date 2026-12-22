@@ -23,7 +23,7 @@ use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
 use crate::tui::watcher::{Signal, Watch};
-use mirror::{Mirror, PushedAgents};
+use mirror::{Mirror, Published, PushedAgents};
 use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
 
@@ -33,6 +33,10 @@ const MIRROR_POLL: Duration = Duration::from_secs(1);
 pub struct HostLoop<'a> {
     /// The authority whose herd logs this host answers and publishes to.
     pub log: &'a dyn HerdLog,
+    /// Follows a herd's log as this device, its host; while one is open, the
+    /// authority takes requests to the herds this device publishes. `None`
+    /// for `serve`, which is always connected to its own log.
+    pub hosting: Option<Arc<Follows>>,
     /// Who this host answers and publishes as.
     pub label: Writer,
     /// This machine's stores, herdr and credentials: requests run with them, and the publisher reads them.
@@ -53,6 +57,13 @@ impl HostLoop<'_> {
             Requests::new(self.label.clone(), self.places.clone()).stopping(stop.clone());
         let (log, desk, poll) = (self.log, &self.desk, self.request_poll);
         let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone());
+        let followed = Following::default();
+        let _stop_following = followed.stopping();
+        let follow = |published: Vec<Published>| {
+            if let Some(hosting) = &self.hosting {
+                followed.open(published, hosting, poll);
+            }
+        };
         std::thread::scope(|scope| {
             let runner = scope.spawn(|| {
                 while !stop.load(Ordering::SeqCst) {
@@ -63,7 +74,14 @@ impl HostLoop<'_> {
                 }
             });
             let published = catch_unwind(AssertUnwindSafe(|| {
-                mirror::run(&mirror, desk.herdr, &self.watch, MIRROR_POLL, &stop)
+                mirror::run(
+                    &mirror,
+                    desk.herdr,
+                    &self.watch,
+                    MIRROR_POLL,
+                    &stop,
+                    &follow,
+                )
             }));
             // A publisher that panicked stops the runner too, once its request is answered.
             stop.store(true, Ordering::SeqCst);
@@ -124,7 +142,12 @@ impl MembersHost<'_> {
             let (panes, failed) =
                 self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
-            followed.open(&*self.log, &self.hosting, &synced, self.poll);
+            let herds = self.log.herds().unwrap_or_default().into_iter();
+            let herds = herds.map(|herd| Published {
+                cursor: synced(&herd),
+                herd,
+            });
+            followed.open(herds, &self.hosting, self.poll);
             for failure in failed.iter().filter(|f| !said.contains(f)) {
                 eprintln!("loopherd: {failure}");
             }
@@ -194,8 +217,8 @@ impl MembersHost<'_> {
     }
 }
 
-/// The herds [`MembersHost`] follows as their members' host, one thread
-/// each; the threads stop once this is dropped.
+/// The herds a host loop follows as their host or their members', one
+/// thread each; the threads stop once [`Following::stopping`]'s guard drops.
 #[derive(Default)]
 struct Following {
     herds: std::cell::RefCell<std::collections::BTreeSet<String>>,
@@ -203,23 +226,19 @@ struct Following {
 }
 
 impl Following {
-    /// Follows each herd of `log` not followed yet, from its `synced`
-    /// cursor, reopening a follow that fails after `poll`.
+    /// Follows each of `herds` not followed yet, from its cursor, reopening
+    /// a follow that fails after `poll`.
     fn open(
         &self,
-        log: &dyn HerdLog,
+        herds: impl IntoIterator<Item = Published>,
         hosting: &Arc<Follows>,
-        synced: &dyn Fn(&str) -> u64,
         poll: Duration,
     ) {
-        let Ok(herds) = log.herds() else {
-            return;
-        };
-        for herd in herds {
+        for Published { herd, cursor } in herds {
             if !self.herds.borrow_mut().insert(herd.clone()) {
                 continue;
             }
-            let (hosting, stop, cursor) = (hosting.clone(), self.stop.clone(), synced(&herd));
+            let (hosting, stop) = (hosting.clone(), self.stop.clone());
             // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
             std::thread::spawn(move || {
                 let mut follow = hosting(&herd, cursor);
@@ -333,6 +352,7 @@ mod tests {
         log.append("alpha", "laptop-1", tell).unwrap();
         let host = HostLoop {
             log: &log,
+            hosting: None,
             label: Writer::Authority,
             desk: Desk {
                 authority,

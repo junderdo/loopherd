@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::broker::Elsewhere;
@@ -23,6 +24,27 @@ pub struct Away {
 pub struct HerdsAway {
     herds: BTreeMap<String, Away>,
     stale_since: Option<String>,
+    hosted_elsewhere: Vec<HostedHerd>,
+}
+
+/// A herd another device publishes to the authority this machine serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostedHerd {
+    pub herd: String,
+    pub host: String,
+    /// When its host disconnected, while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable_since: Option<String>,
+}
+
+impl HostedHerd {
+    pub fn text(&self) -> String {
+        let HostedHerd { herd, host, .. } = self;
+        match &self.unreachable_since {
+            Some(since) => format!("{herd}: hosted {}", unreachable(host, since)),
+            None => format!("{herd}: hosted on {host}"),
+        }
+    }
 }
 
 /// A step the herd's host left for a member until its host comes back.
@@ -83,6 +105,11 @@ impl HerdsAway {
         }
     }
 
+    /// The herds other devices publish to the authority this machine serves.
+    pub fn hosted_elsewhere(&self) -> &[HostedHerd] {
+        &self.hosted_elsewhere
+    }
+
     pub fn stale_since(&self) -> Option<&str> {
         self.stale_since.as_deref()
     }
@@ -108,8 +135,9 @@ pub fn wait_body(member: &str, wait: Option<&Wait>) -> Value {
 }
 
 /// What the logs of the herds with an unretired member on another host hold
-/// of their hosts, `only` herd's when given. A log that can't be read holds
-/// no host disconnected, so its members read as they did before.
+/// of their hosts, `only` herd's when given, and without `only` the herds
+/// other devices publish here. A log that can't be read holds no host
+/// disconnected, so its members read as they did before.
 pub fn read(
     elsewhere: Option<&dyn Elsewhere>,
     ledger: &dyn Ledger,
@@ -119,6 +147,9 @@ pub fn read(
     let (Some(elsewhere), Ok(entries)) = (elsewhere, ledger.entries()) else {
         return away;
     };
+    if only.is_none() {
+        away.hosted_elsewhere = elsewhere.hosted_elsewhere().unwrap_or_default();
+    }
     let here = ledger.host();
     let elsewhere_members = entries
         .values()

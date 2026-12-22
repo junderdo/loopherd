@@ -224,7 +224,11 @@ impl Outbox {
                     };
                     sent.await_answer(seq, awaited);
                 }
-                Err(e @ (LogError::Transport(_) | LogError::Internal(_))) => {
+                Err(
+                    e @ (LogError::Transport(_)
+                    | LogError::Internal(_)
+                    | LogError::HostNotConnected(_)),
+                ) => {
                     return Err(anyhow!(e).context(format!("write {write_id}")));
                 }
                 Err(refusal) => match Held::by(&write_id, &refusal, now) {
@@ -960,6 +964,23 @@ mod tests {
 
         assert!(outbox.held().is_empty(), "{:?}", outbox.held());
         assert_eq!(outbox.refused().len(), 1);
+    }
+
+    #[test]
+    fn writes_refused_while_the_herds_host_is_away_are_sent_once_it_is_back() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let away = LogError::HostNotConnected("alices".into());
+        let log = crate::test_fakes::RefusingLog::new([away]);
+
+        let while_away = outbox.send(&log, NOW);
+        let once_back = outbox.send(&log, NOW);
+
+        assert_eq!(while_away.len(), 1, "{while_away:?}");
+        assert!(while_away[0].contains("host alices is not connected"));
+        assert!(once_back.is_empty(), "{once_back:?}");
+        assert!(outbox.refused().is_empty(), "{:?}", outbox.refused());
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
     }
 
     #[test]
