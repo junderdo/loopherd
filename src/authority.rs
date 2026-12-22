@@ -2639,6 +2639,7 @@ fn c() {}
         ("broker.rs", "free_unmerged"),
         ("broker.rs", "release"),
         ("broker.rs", "unlocked_edits"),
+        ("broker.rs", "gated_member"),
         ("doctor.rs", "lfs_lock_checks"),
         ("watch.rs", "unrecorded_locks"),
         // The cards and members waiting on an LFS lock, polled on this host.

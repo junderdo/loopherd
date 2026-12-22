@@ -2,10 +2,11 @@
 //! recorded in one ledger per repo and git user, and released by recorded
 //! id once the member leaves (D299, D315).
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -142,29 +143,94 @@ pub fn lockable_paths(repo: &Path) -> Result<BTreeSet<String>> {
     marked_lockable(repo, listed)
 }
 
+/// Which repos track `lockable` files, scanned again only once a repo's
+/// `HEAD` moves: an uncommitted `.gitattributes` edit isn't seen till then.
+#[derive(Default)]
+pub struct LockableRepos {
+    at_head: RefCell<HashMap<PathBuf, (Vec<u8>, bool)>>,
+}
+
+impl LockableRepos {
+    pub fn has_lockable(&self, repo: &Path) -> Result<bool> {
+        let head = git_output(repo, &["rev-parse", "HEAD"], None)?;
+        if let Some((scanned, any)) = self.at_head.borrow().get(repo)
+            && *scanned == head
+        {
+            return Ok(*any);
+        }
+        let any = !lockable_paths(repo)?.is_empty();
+        self.at_head
+            .borrow_mut()
+            .insert(repo.to_path_buf(), (head, any));
+        Ok(any)
+    }
+}
+
+/// Whether `repo` tracks a `lockable` file, or a `.gitattributes` marking a
+/// pattern `lockable` that no tracked file matches yet.
+pub fn marks_lockable(repo: &Path) -> Result<bool> {
+    if !lockable_paths(repo)?.is_empty() {
+        return Ok(true);
+    }
+    let every_level = ":(glob)**/.gitattributes";
+    let files = git_output(repo, &["ls-files", "-z", "--", every_level], None)?;
+    Ok(files
+        .split(|&b| b == 0)
+        .filter(|file| !file.is_empty())
+        .filter_map(|file| std::fs::read(repo.join(&*String::from_utf8_lossy(file))).ok())
+        .any(|text| String::from_utf8_lossy(&text).lines().any(sets_lockable)))
+}
+
+/// Whether a `.gitattributes` line sets `lockable` on its pattern.
+fn sets_lockable(line: &str) -> bool {
+    let line = line.trim_start();
+    !line.starts_with('#') && line.split_whitespace().skip(1).any(|a| a == "lockable")
+}
+
 /// Those of the NUL-separated `listed` paths that `repo`'s `.gitattributes` mark
 /// `lockable`, whether or not the files exist.
 fn marked_lockable(repo: &Path, listed: Vec<u8>) -> Result<BTreeSet<String>> {
     if listed.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let attrs = git_output(
-        repo,
-        &["check-attr", "-z", "--stdin", "lockable"],
-        Some(listed),
-    )?;
+    let args = ["check-attr", "-z", "--stdin", "lockable"];
+    Ok(set_paths(&git_output(repo, &args, Some(listed))?))
+}
+
+/// [`marked_lockable`], by the `.gitattributes` of `repo`'s `commit`. Read
+/// through a throwaway index, as `check-attr --source` is new in git 2.40.
+fn marked_lockable_at(repo: &Path, commit: &str, listed: Vec<u8>) -> Result<BTreeSet<String>> {
+    if listed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let dir = tempfile::tempdir().context("make a folder for a git index")?;
+    let git = |args: &[&str], stdin| {
+        let mut command = crate::worktree::git_command(repo, repo)?;
+        command.env("GIT_INDEX_FILE", dir.path().join("index"));
+        output_of(command, args, stdin)
+    };
+    git(&["read-tree", commit], None)?;
+    let args = ["check-attr", "--cached", "-z", "--stdin", "lockable"];
+    Ok(set_paths(&git(&args, Some(listed))?))
+}
+
+/// The paths `git check-attr -z` printed as having the attribute set.
+fn set_paths(attrs: &[u8]) -> BTreeSet<String> {
     let fields: Vec<&[u8]> = attrs.split(|&b| b == 0).collect();
-    Ok(fields
+    fields
         .as_chunks::<3>()
         .0
         .iter()
         .filter(|[_, _, value]| *value == b"set")
         .map(|[path, _, _]| String::from_utf8_lossy(path).into_owned())
-        .collect())
+        .collect()
 }
 
 fn git_output(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>> {
-    let mut command = crate::worktree::git_command(repo, repo)?;
+    output_of(crate::worktree::git_command(repo, repo)?, args, stdin)
+}
+
+fn output_of(mut command: Command, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>> {
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -1003,8 +1069,16 @@ pub fn holds_any(servers: &dyn LockServers, state: &Path, record: &AgentRecord) 
         herd: record.herd.as_deref().unwrap_or_default(),
         member: &record.name,
     };
-    let server = servers.at(&record.repo);
-    LockLedger::of(state, &*server)
+    may_hold(&*servers.at(&record.repo), state, holder)
+}
+
+/// Whether `server`'s ledger records a lock for `holder`; when it can't be
+/// read, yes, so the check that needs the lock says why it can't.
+pub fn may_hold(server: &dyn LockServer, state: &Path, holder: Taker) -> bool {
+    if !any_recorded(state) {
+        return false;
+    }
+    LockLedger::of(state, server)
         .and_then(|ledger| {
             let _turn = ledger.turn()?;
             ledger.read()
@@ -1127,7 +1201,8 @@ pub fn lock_more(
 }
 
 /// The paths `sha` changes since it left `base` in `repo`, adds aside,
-/// that `tree`'s `.gitattributes` mark `lockable` and the ledger doesn't
+/// that the `.gitattributes` of `base` or of `tree`, the two merged, mark
+/// `lockable`, so `sha` can't unmark a path it edits, and the ledger doesn't
 /// record as held by `taker`: every one of them when no member is known.
 /// Asks the ledger nothing when no changed path is lockable.
 pub fn unheld(
@@ -1151,7 +1226,9 @@ pub fn unheld(
         ],
         None,
     )?;
-    let lockable = marked_lockable(tree, changed).context("lockable paths")?;
+    let mut lockable =
+        marked_lockable_at(repo, base, changed.clone()).context("the base's lockable paths")?;
+    lockable.extend(marked_lockable(tree, changed).context("lockable paths")?);
     if lockable.is_empty() {
         return Ok(vec![]);
     }
@@ -1170,18 +1247,14 @@ pub fn unheld(
 }
 
 /// The locks the server lists as this git user's that the ledger has no
-/// record of. loopherd never unlocks them (D299).
+/// record of. loopherd never unlocks them (D299). Listed while the ledger is
+/// locked, so no lock released meanwhile is taken for one.
 pub fn unrecorded(server: &dyn LockServer, state: &Path) -> Result<Vec<ServerLock>> {
-    let ours = server.ours()?;
-    if ours.is_empty() {
-        return Ok(vec![]);
-    }
     let ledger = LockLedger::of(state, server).context("the LFS lock ledger")?;
-    let held = {
-        let _turn = ledger.turn()?;
-        ledger.read()?
-    };
-    Ok(ours
+    let _turn = ledger.turn()?;
+    let held = ledger.read()?;
+    Ok(server
+        .ours()?
         .into_iter()
         .filter(|lock| !held.iter().any(|h| h.id == lock.id))
         .collect())
@@ -1463,7 +1536,7 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{FakeLfs, committed_repo};
+    use super::fake::{FakeLfs, FakeUser, committed_repo};
     use super::*;
     use crate::worktree::unmerged_paths;
 
@@ -2479,6 +2552,74 @@ mod tests {
         );
         assert_eq!(server.locks().len(), 3);
         assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
+    }
+
+    /// A user whose lock on `a.psd` another process releases right after the
+    /// server lists it, if the ledger is free then.
+    struct ReleasedOnceListed<'a> {
+        me: FakeUser,
+        state: &'a Path,
+    }
+
+    impl LockServer for ReleasedOnceListed<'_> {
+        fn origin(&self) -> Result<String> {
+            self.me.origin()
+        }
+        fn user(&self) -> Result<String> {
+            self.me.user()
+        }
+        fn lock(&self, path: &str) -> Result<Locked> {
+            self.me.lock(path)
+        }
+        fn unlock(&self, id: &str) -> Result<()> {
+            self.me.unlock(id)
+        }
+        fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
+            self.me.list(path)
+        }
+        fn installed(&self) -> Result<()> {
+            self.me.installed()
+        }
+        fn answers(&self) -> Result<()> {
+            self.me.answers()
+        }
+        fn verifies(&self) -> Result<Vec<(String, bool)>> {
+            self.me.verifies()
+        }
+        fn ours(&self) -> Result<Vec<ServerLock>> {
+            let listed = self.me.ours()?;
+            let ledger = LockLedger::of(self.state, &self.me)?;
+            if ledger.turn_within(Duration::ZERO).is_ok() {
+                free_merged(&self.me, self.state, "m");
+            }
+            Ok(listed)
+        }
+    }
+
+    #[test]
+    fn a_lock_released_as_the_locks_are_listed_is_not_unrecorded() {
+        let state = tempfile::tempdir().unwrap();
+        let me = FakeLfs::new("o").as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        let racing = ReleasedOnceListed {
+            me,
+            state: state.path(),
+        };
+
+        assert_eq!(unrecorded(&racing, state.path()).unwrap(), []);
+    }
+
+    #[test]
+    fn whether_a_repo_has_lockable_files_is_read_again_only_once_its_head_moves() {
+        let repo = committed_repo(&[(".gitattributes", "*.psd binary\n"), ("a.psd", "x")]);
+        let repos = LockableRepos::default();
+        assert!(!repos.has_lockable(repo.path()).unwrap());
+
+        std::fs::write(repo.path().join(".gitattributes"), "*.psd lockable\n").unwrap();
+        assert!(!repos.has_lockable(repo.path()).unwrap(), "rescanned");
+
+        commit_file(repo.path(), ".gitattributes", "*.psd lockable\n");
+        assert!(repos.has_lockable(repo.path()).unwrap());
     }
 
     #[test]
