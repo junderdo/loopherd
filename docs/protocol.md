@@ -426,9 +426,10 @@ request's `actor.device`, so a device reserves only for itself.
   that device and `at` now, as `authority:reservation-<seq>`. Reserving a
   name the same device holds is granted again, from a new `at`.
 - **Refused** with `code` 2, `refused: <member> is reserved by <host>`,
-  when an unretired ledger record of any herd has the name, naming its
+  when an unreleased ledger record of any herd (`released_at` unset, retired
+  or not) has the name, naming its
   `host` or the herd's host's label for a record naming none, or when
-  another device's reservation does, naming that device. For a reservation
+  another device's reservation in any herd does, naming that device (D432). For a reservation
   no longer live, `<host>` goes on ` since <at> with no member recorded; …`
   and names the command that clears it. A `reserve` with no `actor.device`
   is refused too.

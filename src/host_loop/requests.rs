@@ -1260,7 +1260,7 @@ impl Desk<'_> {
                 self.op(&op, Some(actor.requester), Some(&arbiter), &mut kept)
             }
             Request::Reserve { member, card } => self
-                .reserve(log, herd, &member, &card, &actor, &mut kept)
+                .reserve(log, &member, &card, &actor, &mut kept)
                 .map(|(code, event)| {
                     logged = event;
                     code
@@ -1720,7 +1720,6 @@ impl Desk<'_> {
     fn reserve(
         &self,
         log: &dyn HerdLog,
-        herd: &str,
         member: &str,
         card: &str,
         actor: &Actor,
@@ -1736,7 +1735,7 @@ impl Desk<'_> {
             return Ok((REFUSED, None));
         }
         let now = SystemTime::now();
-        if let Some(holder) = self.holder(log, herd, member, Some(device), now)? {
+        if let Some(holder) = self.holder(log, member, Some(device), now)? {
             kept.0.push(reserved_by(member, &holder));
             return Ok((REFUSED, None));
         }
@@ -1908,35 +1907,37 @@ impl Desk<'_> {
         (self.notify)(&[waiting], &config, self.authority.mailboxes());
     }
 
-    /// Who holds `member`'s name at `now`: its unretired record's host, else
-    /// a reservation's. `device`'s own never holds it, and with no `device`
-    /// this host's holds it only while live.
+    /// Who holds `member`'s name at `now`: its unreleased record's host, else
+    /// a reservation's in any herd. `device`'s own never holds it, and with no
+    /// `device` this host's holds it only while live.
     fn holder(
         &self,
         log: &dyn HerdLog,
-        herd: &str,
         member: &str,
         device: Option<&str>,
         now: SystemTime,
     ) -> Result<Option<String>> {
         let ledger = self.authority.ledger();
         let entries = ledger.entries()?;
-        if let Some(record) = entries.get(member).filter(|r| !r.retired) {
+        if let Some(record) = entries.get(member).filter(|r| r.released_at.is_none()) {
             let host = record.host.as_deref().or(ledger.host());
             return Ok(Some(host.unwrap_or("the herd's host").into()));
         }
-        let state = match log.snapshot(herd) {
-            Ok(snapshot) => snapshot.state,
-            Err(LogError::UnknownHerd(_)) => Value::Null,
-            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
-        };
         let holds = |reserved: &crate::herd_state::Reservation| match device {
             Some(device) => reserved.host != device,
             None => reserved.live || Some(reserved.host) != ledger.host(),
         };
-        Ok(crate::herd_state::reservation(&state, member, now)
-            .filter(holds)
-            .map(|reserved| reserved.holder()))
+        for herd in log.herds().map_err(|e| anyhow!(e).context("list herds"))? {
+            let state = log
+                .snapshot(&herd)
+                .map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?
+                .state;
+            let reserved = crate::herd_state::reservation(&state, member, now).filter(holds);
+            if let Some(reserved) = reserved {
+                return Ok(Some(reserved.holder()));
+            }
+        }
+        Ok(None)
     }
 
     fn op(
@@ -2003,10 +2004,10 @@ struct Arbiter<'a> {
 }
 
 impl crate::feed::Reserve for Arbiter<'_> {
-    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<(Reserved, CheckedBy)> {
+    fn reserve(&self, _herd: &str, member: &str, _card: &str) -> Result<(Reserved, CheckedBy)> {
         let held = self
             .desk
-            .holder(self.log, herd, member, None, SystemTime::now())?;
+            .holder(self.log, member, None, SystemTime::now())?;
         let reserved = match held {
             Some(host) => Reserved::HeldBy(host),
             None => Reserved::Granted,
@@ -4529,7 +4530,7 @@ mod tests {
     }
 
     #[test]
-    fn another_devices_reservation_holds_past_30_minutes_and_a_retired_record_holds_no_name() {
+    fn another_devices_reservation_holds_past_30_minutes_and_a_released_record_holds_no_name() {
         let host = desk();
         let lapsed =
             humantime::format_rfc3339_seconds(SystemTime::now() - Duration::from_secs(31 * 60));
@@ -4543,6 +4544,7 @@ mod tests {
         ledger
             .update("lh-1", &mut |r| {
                 r.retired = true;
+                r.released_at = Some("2026-12-19T10:00:00Z".into());
                 Ok(())
             })
             .unwrap();
@@ -4563,6 +4565,42 @@ mod tests {
                 (0, "reserved lh-1 for phone".into()),
                 (0, "reserved pr-7 for laptop".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_retired_record_holds_its_name_until_it_is_released() {
+        let host = desk();
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lh-1", &mut |r| {
+                r.retired = true;
+                Ok(())
+            })
+            .unwrap();
+        host.send("alpha", "phone-1", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(2, "refused: lh-1 is reserved by desk".into())]
+        );
+    }
+
+    #[test]
+    fn a_name_reserved_in_one_herd_is_refused_to_another_device_in_every_herd() {
+        let host = desk();
+        host.send("beta", "laptop-1", reserve("pr-7", "laptop"));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(2, "refused: pr-7 is reserved by laptop".into())]
         );
     }
 
