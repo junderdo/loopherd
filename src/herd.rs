@@ -3337,6 +3337,43 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn add_refuses_an_unmarked_member_clone_as_its_herds_repo_before_any_git_runs() {
+        use crate::worktree::testing::{git_in, git_processes};
+        let (config, _root) = worker_config("sandbox = \"require\"");
+        let mut ledger = MemLedger::default();
+        let mut add_to = |config: &Config, number: &str| {
+            add(
+                &herdr(),
+                &mut ledger,
+                &config.paths().locks(),
+                &crate::report::FileMailboxes::in_state(config.paths().state_dir()),
+                &config.paths(),
+                &request("prs", "pr", &[number]),
+                Some("w1"),
+            )
+        };
+        let clone = add_to(&config, "1050").unwrap().spawned.worktree.unwrap();
+        git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+        let from_clone = Config::with(&[(
+            "prs",
+            &format!(
+                "repo = {clone:?}\n[template.pr]\nparams = [\"number\"]\n\
+                 name = \"zpr-{{number}}\"\nbranch = \"feat/y\"\nprompt = \"go\"\n\
+                 [worker]\nsandbox = \"require\"\n"
+            ),
+        )]);
+        let before = git_processes();
+
+        let err = add_to(&from_clone, "1051").unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("is a member's clone, not a main checkout"),
+            "{err:#}"
+        );
+        assert_eq!(git_processes(), before);
+    }
+
+    #[test]
     fn add_starts_a_preferred_worker_unsandboxed_flagged_and_warned() {
         let (config, _repo) = worker_config("sandbox = \"prefer\"");
         let herdr = herdr();
