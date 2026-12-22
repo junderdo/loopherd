@@ -104,7 +104,7 @@ fn checkout_above(common: &Path) -> Result<PathBuf> {
 /// branch that origin's is ahead of is fast-forwarded to it, so the new member
 /// sees what was pushed meanwhile.
 ///
-/// `occupant` names a live agent that may work in the worktree at the spawn
+/// `occupant` finds a live agent that may work in the worktree at the spawn
 /// path, which is then never moved. It is asked before catch-up reaches origin
 /// and again just before the fast-forward.
 pub fn ensure_worktree(repo: &Path, branch: &str, occupant: Option<Occupant>) -> Result<PathBuf> {
@@ -237,44 +237,40 @@ fn windows_settings(_: &Path) -> Vec<String> {
     Vec::new()
 }
 
-/// Names a live agent that may work in a worktree, or fails when it can't tell.
-pub type Occupant<'a> = &'a dyn Fn() -> Result<Option<String>>;
+/// A live agent that keeps a worktree from being moved, by its description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveAgent {
+    /// Its directory is the worktree or inside it.
+    Inside(String),
+    /// herdr can't say its directory, so it may be in any worktree.
+    Unplaced(String),
+}
 
-/// Why a worktree `occupant` names an agent in is left as is.
-fn occupied(occupant: Option<Occupant>) -> Result<Option<String>> {
-    let Some(occupant) = occupant else {
-        return Ok(None);
-    };
-    Ok(occupant()
-        .context("herdr couldn't say who works in it")?
-        .map(|agent| format!("{agent} is working in it")))
+impl LiveAgent {
+    fn why_left(&self) -> String {
+        match self {
+            Self::Inside(agent) => format!("{agent} is working in it"),
+            Self::Unplaced(agent) => {
+                format!("{agent}, whose directory herdr can't say, may be working in it")
+            }
+        }
+    }
+}
+
+/// Finds a live agent that may work in a worktree, or fails when it can't tell.
+pub type Occupant<'a> = &'a dyn Fn() -> Result<Option<LiveAgent>>;
+
+fn live_agent(occupant: Option<Occupant>) -> Result<Option<LiveAgent>> {
+    occupant.map_or(Ok(None), |ask| {
+        ask().context("herdr couldn't say who works in it")
+    })
 }
 
 /// Fast-forwards the worktree at `path` to origin's `branch` when that is
-/// strictly ahead. Never fails: when `occupant` names an agent in it, before
-/// origin is asked or just before the fast-forward, it has changes or an
-/// operation in progress, origin can't be asked within [`CATCH_UP_TIMEOUT`],
-/// or any git call fails, it is left as is with a warning; a branch with
-/// commits origin lacks is left as is.
+/// strictly ahead. Never fails: what stops it leaves the worktree as is, with
+/// [`why_not_caught_up`] as a warning.
 fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str, occupant: Option<Occupant>) {
-    let left = match (occupied(occupant), remote_timeout()) {
-        (Err(e), _) | (Ok(None), Err(e)) => Some(format!("{e:#}")),
-        (Ok(Some(why)), _) => Some(why),
-        (Ok(None), Ok(timeout)) => {
-            let within = timeout.min(CATCH_UP_TIMEOUT);
-            catch_up(repo, path, branch, within, occupant).unwrap_or_else(|e| {
-                // The timeout's own hint offers a limit catch-up never waits past.
-                Some(match e.downcast_ref::<TimedOut>() {
-                    Some(_) => format!(
-                        "origin didn't answer within {}",
-                        humantime::format_duration(within)
-                    ),
-                    None => format!("{e:#}"),
-                })
-            })
-        }
-    };
-    if let Some(why) = left {
+    if let Some(why) = why_not_caught_up(repo, path, branch, occupant) {
         warn_once(format!(
             "{} left as is, not fast-forwarded to origin/{branch}: {why}",
             path.display()
@@ -282,7 +278,36 @@ fn catch_up_with_origin(repo: &Path, path: &Path, branch: &str, occupant: Option
     }
 }
 
-/// [`catch_up_with_origin`]'s work, with why it left the worktree as is, if it did.
+/// Tries the catch-up, and says why it left the worktree as is: `occupant`
+/// finds an agent inside it, before origin is asked or just before the
+/// fast-forward, or by then one that may be; it has changes or an operation in
+/// progress; origin can't be asked within [`CATCH_UP_TIMEOUT`]; or a git call
+/// fails. `None` when it moved, had nothing to catch up to, or has commits
+/// origin lacks.
+fn why_not_caught_up(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    occupant: Option<Occupant>,
+) -> Option<String> {
+    let within = match (live_agent(occupant), remote_timeout()) {
+        (Err(e), _) | (_, Err(e)) => return Some(format!("{e:#}")),
+        (Ok(Some(agent @ LiveAgent::Inside(_))), _) => return Some(agent.why_left()),
+        (Ok(_), Ok(timeout)) => timeout.min(CATCH_UP_TIMEOUT),
+    };
+    catch_up(repo, path, branch, within, occupant).unwrap_or_else(|e| {
+        // The timeout's own hint offers a limit catch-up never waits past.
+        Some(match e.downcast_ref::<TimedOut>() {
+            Some(_) => format!(
+                "origin didn't answer within {}",
+                humantime::format_duration(within)
+            ),
+            None => format!("{e:#}"),
+        })
+    })
+}
+
+/// [`why_not_caught_up`]'s work, with why it left the worktree as is, if it did.
 fn catch_up(
     repo: &Path,
     path: &Path,
@@ -320,8 +345,8 @@ fn catch_up(
     if ours == theirs || !is_ancestor(repo, &ours, &theirs)? {
         return Ok(None);
     }
-    if let Some(why) = occupied(occupant)? {
-        return Ok(Some(why));
+    if let Some(agent) = live_agent(occupant)? {
+        return Ok(Some(agent.why_left()));
     }
     let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
     git_at(repo, path, &merge)?;
@@ -363,8 +388,8 @@ fn catch_up_clone(
     if ours == &theirs || !has_commit(repo, ours) || !is_ancestor(repo, ours, &theirs)? {
         return Ok(None);
     }
-    if let Some(why) = occupied(occupant)? {
-        return Ok(Some(why));
+    if let Some(agent) = live_agent(occupant)? {
+        return Ok(Some(agent.why_left()));
     }
     // Into FETCH_HEAD only: the clone's own tracking refs are its member's,
     // and one in the way of origin/<branch> would fail the fetch.
@@ -4764,7 +4789,6 @@ mod tests {
 
     #[test]
     fn catching_up_a_kept_tree_holding_a_submodule_says_how_to_remove_it() {
-        type Kept = fn(&Path, &Path) -> (PathBuf, String);
         let cases: [(Kept, &str); 2] = [
             (kept_behind_origin, "delete it by hand"),
             (
@@ -4824,28 +4848,66 @@ mod tests {
         let (kept, _) = kept_behind_origin(root.path(), &repo);
         let ours = head(&kept);
 
-        let wt = ensure_worktree(&repo, "feat/x", Some(&|| Ok(Some("b-x".into())))).unwrap();
+        let wt = ensure_worktree(
+            &repo,
+            "feat/x",
+            Some(&|| Ok(Some(LiveAgent::Inside("b-x".into())))),
+        )
+        .unwrap();
 
         assert!(is_clone(&repo, &wt).unwrap());
         assert_eq!(head(&wt), ours);
     }
 
+    type Kept = fn(&Path, &Path) -> (PathBuf, String);
+    const KEPT_TREES: [(&str, Kept); 2] = [
+        ("clone", kept_behind_origin),
+        ("linked worktree", kept_linked_behind_origin),
+    ];
+
     #[test]
-    fn a_kept_clone_an_agent_starts_in_while_origin_is_asked_is_left_as_is() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let (kept, _) = kept_behind_origin(root.path(), &repo);
-        let ours = head(&kept);
-        let asked = std::cell::Cell::new(0);
-        let started_after_the_first_ask = || {
-            asked.set(asked.get() + 1);
-            Ok((asked.get() > 1).then(|| "b-x".to_string()))
-        };
+    fn a_kept_tree_an_agent_starts_in_while_origin_is_asked_is_left_as_is() {
+        for (kind, kept_behind) in KEPT_TREES {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let (kept, _) = kept_behind(root.path(), &repo);
+            let ours = head(&kept);
+            let asked = std::cell::Cell::new(0);
+            let started_after_the_first_ask = || {
+                asked.set(asked.get() + 1);
+                Ok((asked.get() > 1).then(|| LiveAgent::Inside("b-x".into())))
+            };
 
-        let wt = ensure_worktree(&repo, "feat/x", Some(&started_after_the_first_ask)).unwrap();
+            let wt = ensure_worktree(&repo, "feat/x", Some(&started_after_the_first_ask)).unwrap();
 
-        assert!(asked.get() > 1);
-        assert_eq!(head(&wt), ours);
+            assert_eq!(asked.get(), 2, "{kind}");
+            assert_eq!(head(&wt), ours, "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_agent_herdr_cant_place_stops_catch_up_only_when_origin_is_ahead() {
+        for (kind, kept_behind) in KEPT_TREES {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let (kept, _) = kept_behind(root.path(), &repo);
+            let ours = head(&kept);
+            let unplaced = || Ok(Some(LiveAgent::Unplaced("b-y in pane w2:p7".into())));
+
+            let behind = why_not_caught_up(&repo, &kept, "feat/x", Some(&unplaced));
+
+            assert_eq!(
+                behind.as_deref(),
+                Some("b-y in pane w2:p7, whose directory herdr can't say, may be working in it"),
+                "{kind}"
+            );
+            assert_eq!(head(&kept), ours, "{kind}");
+
+            catch_up(&repo, &kept, "feat/x", CATCH_UP_TIMEOUT, None).unwrap();
+            let level = why_not_caught_up(&repo, &kept, "feat/x", Some(&unplaced));
+
+            assert_eq!(level, None, "{kind}");
+        }
     }
 
     #[test]

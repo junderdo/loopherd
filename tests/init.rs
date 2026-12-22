@@ -11780,6 +11780,31 @@ fn a_second_herd_on_the_repo_is_not_its_default_and_feeds_only_on_its_own_label(
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_a_second_herd_is_noted_as_non_default_before_the_write_is_confirmed() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+
+    let out = fixture.on_terminal(
+        &["--herd", "gizmos", "--check", "cargo test"],
+        &"\n".repeat(20),
+    );
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    let at = |part: &str| {
+        shown
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {shown}"))
+    };
+    assert!(
+        at("only issues labelled herd:gizmos will feed it") < at("Write this herd?"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("(default = false)").count(), 1, "{shown}");
+}
+
 #[test]
 fn each_herds_backlog_keeps_to_its_own_label_and_lists_issues_with_two_herd_labels() {
     let fixture = Fixture::new(&["acme"]);
@@ -11834,7 +11859,19 @@ fn issue_json(state: &str, assignees: &[&str], labels: &[&str]) -> String {
     claimed_issue_json(state, assignees, labels, &[])
 }
 
+/// An issue whose comments are `claims`, each by the herd's account.
 fn claimed_issue_json(state: &str, assignees: &[&str], labels: &[&str], claims: &[&str]) -> String {
+    let comments: Vec<_> = claims.iter().map(|claim| ("Acme", *claim)).collect();
+    commented_issue_json(state, assignees, labels, &comments)
+}
+
+/// An issue whose comments are each an author's login and a body.
+fn commented_issue_json(
+    state: &str,
+    assignees: &[&str],
+    labels: &[&str],
+    comments: &[(&str, &str)],
+) -> String {
     let names = |key: &str, items: &[&str]| {
         items
             .iter()
@@ -11842,12 +11879,50 @@ fn claimed_issue_json(state: &str, assignees: &[&str], labels: &[&str], claims: 
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let comments: Vec<String> = comments
+        .iter()
+        .map(|(author, body)| format!(r#"{{"author": {{"login": "{author}"}}, "body": "{body}"}}"#))
+        .collect();
     format!(
         r#"{{"state": "{state}", "assignees": [{}], "labels": [{}], "comments": [{}]}}"#,
         names("login", assignees),
         names("name", labels),
-        names("body", claims)
+        comments.join(", ")
     )
+}
+
+#[test]
+fn the_claim_check_counts_only_claims_by_the_herds_own_account() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+    let cases = [
+        (
+            &[
+                ("acme", "claimed by gizmos-4"),
+                ("mallory", "claimed by widgets-4"),
+            ][..],
+            "false",
+        ),
+        (
+            &[
+                ("acme", "claimed by widgets-4"),
+                ("mallory", "claimed by gizmos-4"),
+            ],
+            "true",
+        ),
+        (&[("mallory", "claimed by widgets-4")], "false"),
+    ];
+
+    for (comments, expected) in cases {
+        let issue = commented_issue_json("OPEN", &["acme"], &["herd:widgets"], comments);
+        for template in ["issue", "wayfinding"] {
+            assert_eq!(
+                fixture.claim_check("widgets", template, &issue),
+                format!("{expected}\n"),
+                "{template} on {issue}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -12060,12 +12135,37 @@ fn a_second_herd_waits_for_a_herd_written_before_herd_labels_to_take_the_rule() 
     assert_eq!(fixture.config_listing(), before);
 
     assert_ok(&fixture.loopherd(&["herd", "set", "widgets", "default", "true"]));
+    let with_key_only = fixture.config_listing();
+
+    let out = fixture.init(&["--herd", "gizmos"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "loopherd init: herd widgets's [queue] source has no herd: label filter, so it feeds \
+             every issue on {} and a second herd would race it; the `default` key alone filters \
+             nothing, so take the herd-label filter and claim check `loopherd init --herd widgets \
+             --diff` shows into {}, and run this again\n",
+            fixture.shown_repo().display(),
+            file.display()
+        )
+    );
+    assert_eq!(fixture.config_listing(), with_key_only);
+
     let diff = fixture.init(&["--herd", "widgets", "--diff"]);
     assert!(
         text(&diff.stdout).contains(r#"+  | select($herds == ["herd:widgets"] or $herds == [])"#),
         "{}",
         text(&diff.stdout)
     );
+    let unfiltered = fs::read_to_string(&file).unwrap();
+    let ready = "  | [.labels[].name | ascii_downcase] as $labels\n";
+    assert!(unfiltered.contains(ready), "{unfiltered}");
+    let filter = "  | ([$labels[] | select(startswith(\"herd:\"))] | unique) as $herds\n  \
+                  | select($herds == [\"herd:widgets\"] or $herds == [])\n";
+    let filtered = unfiltered.replacen(ready, &format!("{ready}{filter}"), 1);
+    fs::write(&file, filtered).unwrap();
     assert_ok(&fixture.init(&["--herd", "gizmos"]));
 }
 

@@ -479,9 +479,6 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
     let herd = settle(paths, repo, req, &ask, Mode::Write)?;
     if ask.terminal {
         eprint!("{}", summary(&herd));
-        if !ask.yes("Write this herd?", "", None, true)? {
-            bail!("nothing written");
-        }
     } else if herd.github.is_none() {
         eprintln!("warning: {NO_MERGED}");
         if !no_github && has_origin(&herd.repo) {
@@ -492,23 +489,30 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
         }
     }
     if herd.default == Some(false) {
-        let others = herds_running(paths, &herd.repo)?;
-        let (herds, run) = match others.len() {
-            1 => ("herd", "runs"),
-            _ => ("herds", "run"),
-        };
-        let task = match herd.tracker.kind {
-            tracker::Kind::Other => "tasks",
-            _ => "issues",
-        };
-        eprintln!(
-            "note: {herds} {} already {run} this repo, so {name} isn't its default herd \
-             (default = false): only {task} labelled herd:{name} will feed it",
-            and_list(&others),
-            name = herd.name
-        );
+        eprintln!("{}", non_default_note(paths, &herd)?);
+    }
+    if ask.terminal && !ask.yes("Write this herd?", "", None, true)? {
+        bail!("nothing written");
     }
     write(paths, herd)
+}
+
+fn non_default_note(paths: &Paths, herd: &Herd) -> Result<String> {
+    let others = herds_running(paths, &herd.repo)?;
+    let (herds, run) = match others.len() {
+        1 => ("herd", "runs"),
+        _ => ("herds", "run"),
+    };
+    let task = match herd.tracker.kind {
+        tracker::Kind::Other => "tasks",
+        _ => "issues",
+    };
+    Ok(format!(
+        "note: {herds} {} already {run} this repo, so {name} isn't its default herd \
+         (default = false): only {task} labelled herd:{name} will feed it",
+        and_list(&others),
+        name = herd.name
+    ))
 }
 
 /// A unified diff from each file init wrote to what it would write now, `None`
@@ -994,6 +998,9 @@ fn settle(
                     repo.display(),
                     paths.definitions.location(old)?.display()
                 );
+            }
+            if tracker.kind == tracker::Kind::GitHub {
+                refuse_unfiltered_herd(paths, &others, &repo)?;
             }
             Some(others.is_empty())
         }
@@ -1595,7 +1602,11 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("HANDED_IN", github_text("PR link", "branch")),
         ("WORK", github_text("PR", "branch")),
     ];
-    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claimed(herd, account))
+    let claims = Claims {
+        account: claimed(herd, account),
+        bodies: claim_bodies(herd),
+    };
+    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claims)
         .into_iter()
         .map(|(key, text)| (key, fill(&text, &values)))
         .collect();
@@ -2290,6 +2301,14 @@ fn claimed(herd: &Herd, account: &str) -> String {
     }
 }
 
+/// The jq for the comment bodies the claim check reads claims from.
+fn claim_bodies(herd: &Herd) -> &'static str {
+    match herd.literal_account {
+        true => gh_account::EVERY_COMMENT,
+        false => gh_account::OWN_COMMENTS,
+    }
+}
+
 /// `text` for a template (checks, worker and lead prompts), which takes `{{` and
 /// `}}` for braces.
 fn template_text(text: &str) -> String {
@@ -2722,6 +2741,14 @@ fn herd_label(herd: &Herd) -> Option<String> {
     herd.default.map(|_| format!("herd:{}", herd.name))
 }
 
+/// The claim check's jq that depends on the herd's account.
+struct Claims {
+    /// The account, lowercased.
+    account: String,
+    /// The comment bodies that can hold a claim.
+    bodies: &'static str,
+}
+
 /// The herd-label rule's text and jq for each place init writes it (D280),
 /// keyed by placeholder: all but `DEFAULT` empty for a local tracker, and all
 /// empty for a herd from before the rule.
@@ -2729,9 +2756,9 @@ fn herd_rule(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    claimed: &str,
+    claims: &Claims,
 ) -> Vec<(&'static str, String)> {
-    let mut rule = herd_rule_parts(name, default, kind, claimed);
+    let mut rule = herd_rule_parts(name, default, kind, claims);
     for key in [
         "DEFAULT",
         "HERD_NOTE",
@@ -2756,7 +2783,7 @@ fn herd_rule_parts(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    claimed: &str,
+    claims: &Claims,
 ) -> Vec<(&'static str, String)> {
     let Some(default) = default else {
         return vec![];
@@ -2820,9 +2847,10 @@ fn herd_rule_parts(
         ("BACKLOG_TWICE", "($herds | length) > 1 or (".to_string()),
         ("BACKLOG_TWICE_END", ")".to_string()),
     ]);
+    let Claims { account, bodies } = claims;
     let check = format!(
         "first check it's yours:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {claimed}))) and ({mine})'`
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [{bodies} | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {account}))) and ({mine})'`
 must print `true`: open, {words}, and unassigned or held by your latest
 `claimed by`; else claim nothing:
 `loopherd report --kind question \"#{{number}} isn't herd {name}'s: <why>\"`
@@ -3088,6 +3116,27 @@ fn refuse_other_repo(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
             "herd {herd} already points at {}; pass --herd <name> to name this repo's herd",
             other.display()
         );
+    }
+    Ok(())
+}
+
+/// Refuses a new herd while one of `others`, the GitHub herds on `repo`, feeds
+/// issues whatever their `herd:` labels.
+fn refuse_unfiltered_herd(paths: &Paths, others: &[String], repo: &Path) -> Result<()> {
+    for other in others {
+        let source = rerun::queue_source(&paths.definitions.read(other)?).unwrap_or_default();
+        let feeds_every_issue =
+            !source.trim().is_empty() && !source.to_ascii_lowercase().contains("herd:");
+        if feeds_every_issue {
+            bail!(
+                "herd {other}'s [queue] source has no herd: label filter, so it feeds every \
+                 issue on {} and a second herd would race it; the `default` key alone filters \
+                 nothing, so take the herd-label filter and claim check `loopherd init --herd \
+                 {other} --diff` shows into {}, and run this again",
+                repo.display(),
+                paths.definitions.location(other)?.display()
+            );
+        }
     }
     Ok(())
 }
