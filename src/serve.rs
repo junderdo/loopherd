@@ -1,6 +1,7 @@
 //! `loopherd authority serve`: herd logs over TLS, on the wire `docs/protocol.md` describes.
 
 mod client;
+mod deadline;
 mod host_states;
 mod http;
 mod identity;
@@ -27,6 +28,7 @@ use serde_json::json;
 use crate::herd_log::HerdLog;
 #[cfg(test)]
 pub(crate) use client::{Certificate, RemoteLog};
+use deadline::DeadlineStream;
 use identity::Identity;
 pub use identity::hex;
 pub use join::{
@@ -40,8 +42,8 @@ pub(crate) use trust::token_sha256;
 use trust::{Holder, Refused};
 pub use trust::{Person, Role, Trust, default_person_name};
 
-/// How long a connection may take to send its request head.
-pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may take to send its whole request, TLS handshake included.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -55,7 +57,7 @@ pub struct Config {
     /// The config dir's `authority/`: the certificate, its key, and the trust files.
     pub dir: PathBuf,
     pub log: Arc<dyn HerdLog>,
-    pub head_timeout: Duration,
+    pub request_timeout: Duration,
 }
 
 pub struct Running {
@@ -77,7 +79,7 @@ pub fn start(config: Config) -> Result<Running> {
         hosts: socket::Hosts::new(label),
         trust,
         log: config.log,
-        head_timeout: config.head_timeout,
+        request_timeout: config.request_timeout,
     });
     let listeners = config
         .listen
@@ -189,18 +191,18 @@ struct Shared {
     hosts: socket::Hosts,
     trust: Trust,
     log: Arc<dyn HerdLog>,
-    head_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl Shared {
     fn connection(&self, tcp: TcpStream) {
-        let _ = tcp.set_read_timeout(Some(self.head_timeout));
+        let deadline = Instant::now() + self.request_timeout;
         let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
         let Ok(conn) = ServerConnection::new(self.tls.clone()) else {
             return;
         };
-        let mut stream = StreamOwned::new(conn, tcp);
-        let Ok(head) = http::read_head(&mut stream, Instant::now() + self.head_timeout) else {
+        let mut stream = StreamOwned::new(conn, DeadlineStream::new(tcp, deadline));
+        let Ok(head) = http::read_head(&mut stream) else {
             return;
         };
         match self.dispatch(&mut stream, &head) {
@@ -367,7 +369,7 @@ struct Upgrade {
     token: String,
 }
 
-type Conn = StreamOwned<ServerConnection, TcpStream>;
+type Conn = StreamOwned<ServerConnection, DeadlineStream>;
 
 /// A herd named by one percent-encoded path segment, under the journal's stricter rule whatever log is served.
 fn herd_name(raw: &str) -> Result<String, http::Failure> {
