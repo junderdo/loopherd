@@ -243,10 +243,11 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
 runs on, and only that machine sets its `panes` entry. `reservations` holds
-each name's latest reservation until that name's `ledger.member_set`; one
-whose `at` is 30 minutes or more from the reader's clock, either way, is no
-longer live, which each reader checks, as the fold never reads a clock
-(D379). The other per-member keys hold only members in `ledger`,
+each name's latest reservation until that name's `ledger.member_set` or a
+`reservation.cleared`; one whose `at` is 30 minutes or more from the
+reader's clock, either way, is no longer live, which each reader checks, as
+the fold never reads a clock (D379). It still holds its name against other
+machines (D417). The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
 described under [Host states](#host-states).
 
@@ -272,6 +273,7 @@ described under [Host states](#host-states).
 | `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
 | `wait.cleared` | `member` | `member` leaves `waiting` |
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
+| `reservation.cleared` | `member`; `host` and `at`, the reservation's | `member` leaves `reservations` if its entry has that `host` and `at` |
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -391,10 +393,13 @@ request's `actor.device`, so a device reserves only for itself.
 - **Refused** with `code` 2, `refused: <member> is reserved by <host>`,
   when an unretired ledger record of any herd has the name, naming its
   `host` or the herd's host's label for a record naming none, or when
-  another device's live reservation does, naming that device. A `reserve`
-  with no `actor.device` is refused too.
-- **Ending.** A reservation ends at its name's `ledger.member_set`, or 30
-  minutes after its `at` with none.
+  another device's reservation does, naming that device. For a reservation
+  no longer live, `<host>` goes on ` since <at> with no member recorded; …`
+  and names the command that clears it. A `reserve` with no `actor.device`
+  is refused too.
+- **Ending.** A reservation ends at its name's `ledger.member_set`, or at a
+  `reservation.cleared`, which `loopherd release <member>` appends for one
+  no longer live, run by the shepherd or the human (D417).
 - **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
   and not `"embedded"`), feed reserves each name once its slot and lock
   checks pass and before it takes the card's Git LFS locks. The herd's
@@ -404,8 +409,8 @@ request's `actor.device`, so a device reserves only for itself.
   fails stops the feed with code 1. While the herd's host's own `serve` is
   down, its feed checks and logs the reservation in the authority's log
   itself, as `<label>-<random>-<n>` (D410). A dry run reserves nothing. A feed the
-  runner runs from a `feed` request checks the live reservations itself,
-  its own label's included, since another feed on that machine may be
+  runner runs from a `feed` request checks the reservations itself, its own
+  label's included while live, since another feed on that machine may be
   starting the name, and logs none, as no reserve can run before that feed
   ends.
 

@@ -91,7 +91,8 @@ const AUTHORITY_DOWN: &str = "warning: the authority is down, so names were chec
 #[derive(Debug, PartialEq)]
 pub enum Reserved {
     Granted,
-    /// The host named holds the name: an unretired member, or its live reservation.
+    /// Who holds the name, by an unretired member or a reservation, and how to
+    /// free one that looks abandoned.
     HeldBy(String),
 }
 

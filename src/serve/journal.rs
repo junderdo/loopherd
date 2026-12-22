@@ -91,7 +91,7 @@ impl JournaledLog {
     /// it, after any other reserve or probe here; `None` while one does.
     pub fn open_unserved(dir: &Path, fold: Fold) -> Result<Option<Self>> {
         create(dir)?;
-        let turn = turn(dir)?;
+        let turn = wait_turn(dir, open_turn(dir))?;
         lock_dir(dir)?
             .map(|lock| Self::replayed(dir, fold, lock, Some(turn)))
             .transpose()
@@ -401,7 +401,11 @@ pub fn is_served(dir: &Path) -> Result<bool> {
     let Some(key) = found(dir_key(dir)).with_context(read)? else {
         return Ok(false);
     };
-    let _turn = turn(dir)?;
+    let _turn = match open_turn(dir) {
+        // A reserve here couldn't open it either, so none can be holding the log.
+        Err(e) if unwritable(&e) => None,
+        opened => Some(wait_turn(dir, opened)?),
+    };
     // Held past the probe: closing the lock file here would release a lock this process took meanwhile.
     let serving = SERVING.lock().unwrap_or_else(PoisonError::into_inner);
     if serving.contains(&key) {
@@ -418,11 +422,26 @@ fn create(dir: &Path) -> Result<()> {
     platform::create_private_dir_all(dir).with_context(|| format!("create {}", dir.display()))
 }
 
-fn turn(dir: &Path) -> Result<Lock> {
+fn open_turn(dir: &Path) -> std::io::Result<File> {
+    lock::open(&dir.join(TURN_FILE))
+}
+
+fn unwritable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem)
+}
+
+fn wait_turn(dir: &Path, opened: std::io::Result<File>) -> Result<Lock> {
     let path = dir.join(TURN_FILE);
-    lock::open(&path)
-        .and_then(|file| Lock::wait(file, TURN_WAIT))
-        .with_context(|| format!("wait for another loopherd reading {}", path.display()))
+    let file = opened.with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, TURN_WAIT).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => anyhow!(
+            "another loopherd on this machine, such as a feed, is still reading the authority's \
+             log; nothing changed, and the next feed or doctor retries ({}: {e})",
+            path.display()
+        ),
+        _ => anyhow!(e).context(format!("lock {}", path.display())),
+    })
 }
 
 fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
