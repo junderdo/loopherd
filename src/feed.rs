@@ -21,7 +21,7 @@ use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
 use crate::shell::{posix, posix_path, run_tree_within, snippet};
-use crate::spawn::{BLOCKED_EXIT, SpawnRequest};
+use crate::spawn::{BLOCKED_EXIT, SpawnRequest, validate_name};
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
 use crate::worktree::same_dir;
 
@@ -1824,7 +1824,7 @@ fn task_request(
     params: Vec<String>,
     requester: Option<crate::requester::Requester>,
 ) -> Result<crate::spawn::SpawnRequest> {
-    resolve(
+    let request = resolve(
         paths,
         &AddRequest {
             herd: herd.into(),
@@ -1837,7 +1837,9 @@ fn task_request(
             sandbox,
             requester,
         },
-    )
+    )?;
+    validate_name(&request.name).context("name")?;
+    Ok(request)
 }
 
 /// The source's stdout and stderr; fails if it exits non-zero or outruns
@@ -2425,6 +2427,50 @@ mod tests {
             ]
         );
         assert_eq!(fed.code, LINE_ERRORS_EXIT);
+    }
+
+    #[test]
+    fn a_task_whose_member_name_breaks_the_rule_is_an_error_and_the_run_continues() {
+        let long = "1".repeat(29);
+        let setup = Setup::new(&format!("printf 'LH-1\\n{long}\\n3\\n'"), 1);
+        let errors = [
+            "error: LH-1: name: \"zpr-LH-1\" must match [a-z][a-z0-9_-]{0,31}".to_string(),
+            format!("error: {long}: name: \"zpr-{long}\" must match [a-z][a-z0-9_-]{{0,31}}"),
+        ];
+
+        for (dry_run, added, summary) in [
+            (
+                true,
+                "would add zpr-3 (template pr)",
+                "prs: 0 would retire, 1 would add, 0 skipped, 2 errors",
+            ),
+            (
+                false,
+                "added zpr-3",
+                "prs: 0 retired, 1 added, 0 skipped, 2 errors",
+            ),
+        ] {
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+
+            let fed = setup.feed(&herdr, &mut ledger, dry_run).unwrap();
+
+            assert_eq!(fed.lines[..2], errors);
+            assert_eq!(fed.lines[2..], [added, summary]);
+            assert_eq!(fed.code, 1);
+            assert_eq!(herdr.started().len(), usize::from(!dry_run));
+        }
+    }
+
+    #[test]
+    fn a_task_whose_member_name_breaks_the_rule_is_not_claimable() {
+        let setup = Setup::new("true", 5);
+        let paths = setup.paths();
+        let queue = crate::herd::queue(&paths, "prs").unwrap();
+
+        let names = claimable(&MemLedger::default(), &paths, &queue, "prs", 0, "LH-1\n2\n");
+
+        assert_eq!(names.unwrap(), ["zpr-2"]);
     }
 
     #[test]
