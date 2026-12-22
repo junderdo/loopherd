@@ -52,7 +52,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted |
+| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
 | `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
@@ -696,7 +696,8 @@ and never opens the log socket (D332).
   ```
 
   `members` are the unretired ones; `state` is the fold's `panes` entry
-  and `host` the record's (`null`: the authority's own machine);
+  and `host` the record's, else the device that publishes the herd
+  (`null`: the authority's own machine);
   `question` is the text of a member's last question, until a later report,
   `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The

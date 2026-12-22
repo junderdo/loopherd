@@ -1671,9 +1671,8 @@ const REQUEST_WAIT: Duration = Duration::from_secs(600);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
     let (authority, pairing) = joined_authority()?;
-    let record = authority.ledger().entries()?.remove(name);
-    let (herd, host) = record
-        .and_then(|record| Some((record.herd?, record.host)))
+    let (herd, host) = authority
+        .addressee(name)
         .ok_or_else(|| anyhow!("{} has no herd member named {name}", pairing.url))?;
     let tell = Request::Tell {
         member: name.into(),
@@ -1688,6 +1687,13 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
     let herds = match herd {
         Some(herd) if !authority.states().contains_key(herd) => {
             bail!("{} has no herd {herd}", pairing.url)
+        }
+        Some(herd)
+            if matches!(request, Request::Feed { .. })
+                && let Some(refusal) = herd::hosted_elsewhere(authority.herds(), herd) =>
+        {
+            eprintln!("{refusal}");
+            return Ok(host_loop::requests::REFUSED);
         }
         Some(herd) => vec![herd.clone()],
         None => authority.herds().names()?,
@@ -5231,6 +5237,10 @@ fn run_lead(authority: &mut EmbeddedAuthority, args: LeadArgs) -> Result<i32> {
         bail!("--host {host}: a lead starts on the machine that runs `lead`; run it on {host}");
     }
     let paths = Paths::of(authority).context("herd")?;
+    if let Some(refusal) = herd::hosted_elsewhere(&*paths.definitions, &args.herd) {
+        eprintln!("{refusal}");
+        return Ok(host_loop::requests::REFUSED);
+    }
     let req = LeadRequest {
         herd: args.herd,
         claude_args: args.claude_args,

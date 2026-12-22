@@ -27,7 +27,7 @@ use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
 use crate::host_loop::outbox::Outbox;
-use crate::host_loop::requests::{self, Done, Request};
+use crate::host_loop::requests::{self, Done, Request, Writer};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
@@ -46,6 +46,12 @@ fn on_the_host(what: &str) -> anyhow::Error {
 pub struct Synced {
     pub cursor: u64,
     pub state: Value,
+    /// Who publishes the herd, and so hosts it (D399); `None` until its log was read for it.
+    #[serde(default)]
+    pub publisher: Option<Writer>,
+    /// Whether a machine's own `serve` is the authority, as it said at the last sync.
+    #[serde(default)]
+    pub self_hosted: bool,
 }
 
 impl From<Snapshot> for Synced {
@@ -53,6 +59,8 @@ impl From<Snapshot> for Synced {
         Synced {
             cursor: snapshot.cursor,
             state: snapshot.state,
+            publisher: None,
+            self_hosted: false,
         }
     }
 }
@@ -62,6 +70,24 @@ impl Synced {
     pub fn apply(&mut self, event: &Event) {
         herd_state::fold(&mut self.state, event);
         self.cursor = event.seq;
+        if let Some(publisher) = Writer::publishing(&event.write_id) {
+            self.publisher = Some(publisher);
+        }
+    }
+
+    /// The device that publishes the herd, unless the authority's own `serve` does.
+    fn publishing_device(&self) -> Option<&str> {
+        match &self.publisher {
+            Some(Writer::Device(device)) => Some(device),
+            Some(Writer::Authority) | None => None,
+        }
+    }
+
+    /// The device that runs all the herd's members, so none starts here: its
+    /// publisher, on another machine's `serve`. On a cloud authority, which
+    /// a device publishes every herd to, members run on any machine (D413).
+    fn only_host(&self) -> Option<&str> {
+        self.publishing_device().filter(|_| self.self_hosted)
     }
 }
 
@@ -290,12 +316,19 @@ impl JoinedAuthority {
     /// Catches every herd on the authority up from its stored cursor, saves
     /// the cursors, and brings the mailboxes' copy in step.
     pub fn sync(&mut self) -> Result<()> {
-        let names = self.log.herds().context("list the authority's herds")?;
+        let listing = self.log.listing().context("list the authority's herds")?;
         let mut herds = BTreeMap::new();
-        for herd in names {
+        for herd in listing.herds {
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
-            let synced = catch_up(&*self.log, &herd, stored)
-                .with_context(|| format!("read {herd} from the authority"))?;
+            let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
+            let read = || format!("read {herd} from the authority");
+            let mut synced = catch_up(&*self.log, &herd, stored).with_context(read)?;
+            if synced.publisher.is_none() {
+                let found = requests::last_publisher(&*self.log, &herd).with_context(read)?;
+                // A compaction may have dropped the events that named it.
+                synced.publisher = found.or(known);
+            }
+            synced.self_hosted = listing.self_hosted;
             self.place.save(&herd, &synced)?;
             herds.insert(herd, synced);
         }
@@ -318,6 +351,24 @@ impl JoinedAuthority {
     /// Each herd's state as last synced.
     pub fn states(&self) -> &BTreeMap<String, Synced> {
         &self.herds
+    }
+
+    /// The herd `member` is in, and the host a request for it is addressed
+    /// to: none when that is the herd's publisher, which answers the rest.
+    pub fn addressee(&self, member: &str) -> Option<(String, Option<String>)> {
+        let record = self.ledger.entries.get(member)?;
+        let herd = record.herd.clone()?;
+        let publisher = self.publishing_device(&herd);
+        let host = record
+            .host
+            .clone()
+            .filter(|h| Some(h.as_str()) != publisher);
+        Some((herd, host))
+    }
+
+    /// The device that publishes `herd`, unless the authority's own `serve` does.
+    fn publishing_device(&self, herd: &str) -> Option<&str> {
+        self.herds.get(herd)?.publishing_device()
     }
 
     /// What every herd's fold holds of its members' hosts.
@@ -355,8 +406,10 @@ struct Folded {
 }
 
 impl Folded {
-    /// `herds`' folds; with `home`, a prompt file is also found by its
-    /// `prompt_file` with `~` expanded to it, as an `add` here asks for it.
+    /// `herds`' folds. A record naming no host is on its herd's publisher's
+    /// device, and stays without one in a herd `serve` publishes. With
+    /// `home`, a prompt file is also found by its `prompt_file` with `~`
+    /// expanded to it, as an `add` here asks for it.
     fn of(herds: &BTreeMap<String, Synced>, home: Option<&Path>) -> Result<Folded> {
         let mut ledger = BTreeMap::new();
         let mut paused = BTreeMap::new();
@@ -364,11 +417,17 @@ impl Folded {
         let mut prompts = BTreeMap::new();
         let mut gates = BTreeMap::new();
         let mut panes = BTreeMap::new();
+        let mut only_hosts = BTreeMap::new();
         for (herd, synced) in herds {
+            let publisher = synced.publishing_device();
+            if let Some(device) = synced.only_host() {
+                only_hosts.insert(herd.clone(), device.to_string());
+            }
             let state = &synced.state;
             for (name, record) in state["ledger"].as_object().into_iter().flatten() {
-                let record: AgentRecord = serde_json::from_value(record.clone())
+                let mut record: AgentRecord = serde_json::from_value(record.clone())
                     .with_context(|| format!("{herd}'s ledger record for {name}"))?;
+                record.host = record.host.or_else(|| publisher.map(str::to_string));
                 ledger.insert(name.clone(), record);
             }
             if let Some(pause) = pause_in(state) {
@@ -397,6 +456,7 @@ impl Folded {
             definitions: FoldHerds {
                 definitions,
                 prompts,
+                only_hosts,
             },
             gates: FoldGates(gates),
         })
@@ -512,13 +572,16 @@ impl Place {
     }
 
     /// Each herd's fold as this machine last saved it, read without the
-    /// network. A record naming no host is the herd's host's, `herd_host`.
-    pub fn fold(&self, herd_host: &str, home: &Path) -> Result<Fold> {
+    /// network. A record naming no host is on its herd's publisher's device,
+    /// or on `authority_host` in a herd `serve` publishes.
+    pub fn fold(&self, authority_host: &str, home: &Path) -> Result<Fold> {
         let herds = self.saved()?;
         let folded = Folded::of(&herds, Some(home))?;
         let mut members = folded.ledger;
         for record in members.values_mut() {
-            record.host.get_or_insert_with(|| herd_host.to_string());
+            record
+                .host
+                .get_or_insert_with(|| authority_host.to_string());
         }
         Ok(Fold {
             herds: Arc::new(folded.definitions),
@@ -808,9 +871,15 @@ impl Paused for FoldPaused {
 struct FoldHerds {
     definitions: BTreeMap<String, String>,
     prompts: BTreeMap<PathBuf, String>,
+    /// The device that runs all of a herd's members, for each herd that has one.
+    only_hosts: BTreeMap<String, String>,
 }
 
 impl Herds for FoldHerds {
+    fn hosted_on(&self, herd: &str) -> Option<&str> {
+        self.only_hosts.get(herd).map(String::as_str)
+    }
+
     fn names(&self) -> Result<Vec<String>> {
         Ok(self.definitions.keys().cloned().collect())
     }
@@ -997,9 +1066,13 @@ pub struct PaneStates<'a> {
 }
 
 impl<'a> PaneStates<'a> {
+    /// The panes of the members read as on no named host; one that names its
+    /// host shows that instead, and its pane would only count as a stray.
     pub fn of(authority: &'a JoinedAuthority) -> Self {
+        let entries = authority.ledger.entries.iter();
+        let unplaced = entries.filter(|(_, record)| record.host.is_none());
         PaneStates {
-            entries: authority.ledger.entries.clone(),
+            entries: unplaced.map(|(n, r)| (n.clone(), r.clone())).collect(),
             panes: &authority.ledger.panes,
         }
     }
@@ -1283,7 +1356,7 @@ impl Wake {
 pub struct Hosts<'a> {
     /// This machine's label.
     pub here: Option<&'a str>,
-    /// The herd's host, where a record naming no host runs.
+    /// The host in the authority's URL, where a record naming no host runs in a herd `serve` publishes.
     pub herd_host: &'a str,
 }
 
@@ -1310,7 +1383,7 @@ pub fn watch(
     // Only another machine's shepherd can revive that machine's lead.
     let mut leads_elsewhere = BTreeMap::new();
     for record in authority.ledger().entries()?.into_values() {
-        note_lead(&mut leads_elsewhere, record, hosts);
+        note_lead(&mut leads_elsewhere, record, hosts.herd_host, hosts.here);
     }
     let place = authority.place().clone();
     let log = authority.log.clone();
@@ -1396,7 +1469,9 @@ pub fn watch(
                 if event.body["kind"] == "ledger.member_set"
                     && let Ok(record) = serde_json::from_value(event.body["record"].clone())
                 {
-                    note_lead(&mut leads_elsewhere, record, hosts);
+                    let herd_host = authority.publishing_device(&herd);
+                    let herd_host = herd_host.unwrap_or(hosts.herd_host);
+                    note_lead(&mut leads_elsewhere, record, herd_host, hosts.here);
                 }
                 if event.body["kind"] == "request" {
                     let host = event.body["host"].as_str().map(str::to_string);
@@ -1454,11 +1529,17 @@ fn answered(
     })
 }
 
-/// Keeps `leads` to the leads on other machines than this one, each with its host, as `record` says.
-fn note_lead(leads: &mut BTreeMap<String, String>, record: AgentRecord, hosts: &Hosts) {
+/// Keeps `leads` to the leads on other machines than `here`, each with its
+/// host, as `record` says; one naming no host is on `herd_host`.
+fn note_lead(
+    leads: &mut BTreeMap<String, String>,
+    record: AgentRecord,
+    herd_host: &str,
+    here: Option<&str>,
+) {
     let lead = record.is_lead();
-    let host = (record.host).unwrap_or_else(|| hosts.herd_host.to_string());
-    match lead && Some(host.as_str()) != hosts.here {
+    let host = (record.host).unwrap_or_else(|| herd_host.to_string());
+    match lead && Some(host.as_str()) != here {
         true => leads.insert(record.name, host),
         false => leads.remove(&record.name),
     };
@@ -1539,6 +1620,8 @@ mod tests {
                 &Synced {
                     cursor: 1,
                     state: unpaused,
+                    publisher: None,
+                    self_hosted: false,
                 },
             )
             .unwrap();
@@ -1557,6 +1640,8 @@ mod tests {
                 &Synced {
                     cursor: 2,
                     state: paused,
+                    publisher: None,
+                    self_hosted: false,
                 },
             )
             .unwrap();
@@ -1662,6 +1747,83 @@ mod tests {
         let lines = unread(&joined);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("which base?"), "{lines:?}");
+    }
+
+    pub(super) fn published_by_laptop(log: &InProcessLog, herd: &str, member: &str) {
+        let events = [
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}}),
+            json!({"kind": "ledger.member_set", "member": member, "record": record(member, herd)}),
+        ];
+        for (n, body) in (1..).zip(events) {
+            log.append(herd, &format!("laptop-adopt-{n}"), body)
+                .unwrap();
+        }
+    }
+
+    fn hosts_in_fold(state: &Path) -> BTreeMap<String, Option<String>> {
+        let fold = Place::new(state, &PIN).fold("desk.lan", state).unwrap();
+        let members = fold.members.into_iter();
+        members.map(|(name, r)| (name, r.host)).collect()
+    }
+
+    #[test]
+    fn a_record_with_no_host_reads_as_on_its_herds_publisher_else_the_authority_urls_host() {
+        let desktop = Desktop::new();
+        desktop.member("beta", "desk-1");
+        published_by_laptop(&desktop.log, "alpha", "lap-1");
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN);
+
+        joined.sync().unwrap();
+
+        let want = [
+            ("desk-1".to_string(), Some("desk.lan".to_string())),
+            ("lap-1".to_string(), Some("laptop".to_string())),
+        ];
+        assert_eq!(hosts_in_fold(state.path()), want.into());
+        let entries = joined.ledger().entries().unwrap();
+        assert_eq!(entries["lap-1"].host.as_deref(), Some("laptop"));
+        assert_eq!(entries["desk-1"].host, None);
+        let to_publisher = Some(("alpha".to_string(), None));
+        assert_eq!(joined.addressee("lap-1"), to_publisher);
+        assert_eq!(joined.addressee("nobody"), None);
+    }
+
+    #[test]
+    fn a_herd_synced_before_its_publisher_was_kept_or_compacted_since_still_names_it() {
+        let desktop = Desktop::new();
+        published_by_laptop(&desktop.log, "alpha", "lap-1");
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &PIN);
+        let Snapshot {
+            cursor,
+            state: fold,
+        } = desktop.log.snapshot("alpha").unwrap();
+        let old = json!({"cursor": cursor, "state": fold});
+        write_replacing(&place.cursor("alpha"), &old.to_string()).unwrap();
+        let sync = || {
+            JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN)
+                .sync()
+                .unwrap()
+        };
+
+        sync();
+        assert_eq!(
+            hosts_in_fold(state.path())["lap-1"].as_deref(),
+            Some("laptop")
+        );
+
+        for n in 1..=2 {
+            let resume = json!({"kind": "request", "verb": "resume"});
+            let id = format!("phone-{n}");
+            desktop.log.append("alpha", &id, resume).unwrap();
+        }
+        desktop.log.compact("alpha", cursor + 1).unwrap();
+        sync();
+        assert_eq!(
+            hosts_in_fold(state.path())["lap-1"].as_deref(),
+            Some("laptop")
+        );
     }
 
     /// A log that counts the snapshots it serves.
@@ -2190,6 +2352,50 @@ mod watch_tests {
         assert!(lines[0].ends_with("step 3 (on desktop)"), "{lines:#?}");
         assert!(lines[1].ends_with("step 3"), "{lines:#?}");
         assert!(lines[2].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_lead_recorded_with_no_host_while_the_watch_waits_is_tagged_with_its_herds_publisher() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        super::tests::published_by_laptop(&log, "alpha", "lap-1");
+        let desktop = Desktop {
+            log: log.clone(),
+            writes: 0.into(),
+        };
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let record = lead_record("lead-alpha", None);
+        let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+        let recording = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let events = [
+                json!({"kind": "ledger.member_set", "member": "lead-alpha", "record": record}),
+                json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": handoff}),
+            ];
+            for (n, body) in (3..).zip(events) {
+                log.append("alpha", &format!("laptop-sync-{n}"), body)
+                    .unwrap();
+            }
+        });
+        let on_the_phone = Hosts {
+            here: Some("phone"),
+            herd_host: "desktop",
+        };
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            desktop.follows(),
+            &[],
+            Some(Duration::from_secs(10)),
+            &on_the_phone,
+            None,
+        );
+        recording.join().unwrap();
+
+        let lines = wake.unwrap().unwrap().lines;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3 (on laptop)"), "{lines:#?}");
     }
 
     #[test]

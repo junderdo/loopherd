@@ -906,6 +906,8 @@ mod tests {
             Synced {
                 cursor: 0,
                 state: herd_state::empty(),
+                publisher: None,
+                self_hosted: false,
             },
         )]);
         let queued_lines = || queued_verbs(root.path()).len();

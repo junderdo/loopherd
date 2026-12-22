@@ -162,6 +162,16 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
 }
 
 #[test]
+fn state_shows_a_member_of_a_herd_another_device_publishes_on_that_device() {
+    let served = served();
+    let member = json!({"kind": "ledger.member_set", "member": "lh-1", "record": {"name": "lh-1", "pane_id": "w1:p2", "herd": "alpha"}});
+    append(served.log.as_ref(), "alpha", "laptop-adopt-1", member);
+    let reply = get(&served, "/v1/phone/state");
+    let shown = &reply.json()["herds"][0]["members"][0];
+    assert_eq!(shown["host"], "laptop", "{}", reply.body);
+}
+
+#[test]
 fn a_question_answered_or_followed_by_a_restart_is_no_longer_shown() {
     let served = served();
     herd_with_a_questioning_member(served.log.as_ref());

@@ -493,6 +493,12 @@ impl Op {
 
     /// Carries the operation out, returning its exit code.
     fn carry_out(&self, ctx: &mut Ctx, sink: &mut dyn Sink) -> Result<i32> {
+        if let Op::Add { herd, .. } | Op::Feed { herd, .. } = self
+            && let Some(refusal) = crate::herd::hosted_elsewhere(&*ctx.paths.definitions, herd)
+        {
+            sink.err(&refusal);
+            return Ok(requests::REFUSED);
+        }
         if let (
             Op::Add {
                 host: Some(host), ..
