@@ -14,7 +14,9 @@ use crate::sandbox::{self, Probe};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, spawn};
 use crate::template::Template;
 use crate::trust::Trust;
-use crate::worktree::{remove_worktree, worktree_path};
+use crate::worktree::{
+    is_linked_worktree, remove_linked_worktree_command, remove_worktree, worktree_path,
+};
 
 pub struct LeadRequest {
     pub herd: String,
@@ -29,7 +31,7 @@ pub struct LeadRequest {
 /// sandbox, returning its name and its start's warnings: a hook-only start, or
 /// what loosens its sandbox under `prefer`. Each is noted in its mailbox, and a
 /// hook-only start flagged in the ledger. Refuses while the herd has an
-/// unretired lead.
+/// unretired lead, or a linked worktree is where the clone would go.
 pub fn lead(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
@@ -268,6 +270,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
     if entries.get(&name).is_some_and(|e| !e.retired) {
         bail!("{name} is already in the ledger as another member; retire it first");
     }
+    refuse_kept_linked_worktree(&config.repo, &name, &req.herd)?;
     Ok(SpawnRequest {
         repo: config.repo,
         worktree: Some(Checkout::Detached(name.clone())),
@@ -297,6 +300,21 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             started_by: crate::requester::Requester::host(paths.config_dir()).started_by(),
         }),
     })
+}
+
+fn refuse_kept_linked_worktree(repo: &Path, name: &str, herd: &str) -> Result<()> {
+    let tree = worktree_path(repo, name);
+    if tree.join(".git").is_file() && is_linked_worktree(repo, &tree)? {
+        bail!(
+            "{} is a linked worktree of {} that an earlier retire kept, and a lead starts in \
+             its own clone; save any untracked files, changes or commits in it you want to \
+             keep, run {}, then loopherd lead {herd} again",
+            tree.display(),
+            repo.display(),
+            remove_linked_worktree_command(repo, &tree)
+        );
+    }
+    Ok(())
 }
 
 /// A lead's prompt as `lead` renders it, read from its herd file now.
@@ -391,7 +409,7 @@ mod tests {
     use crate::herdr::fake::{FakeHerdr, Startup};
     use crate::ledger::{AgentRecord, FileLedger, MemLedger, Role};
     use crate::sandbox::{Sockets, Unavailable};
-    use crate::worktree::{ensure_detached_worktree, testing};
+    use crate::worktree::{ensure_detached_clone, ensure_detached_worktree, testing};
 
     struct Setup {
         _root: tempfile::TempDir,
@@ -892,22 +910,57 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_already_in_a_linked_worktree_keeps_it() {
+    fn a_lead_is_refused_over_a_linked_worktree_a_retire_kept_until_it_is_removed() {
         let setup = Setup::with_lead("prompt = \"go\"");
         let wt = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+        fs::write(wt.join("notes.txt"), "keep me").unwrap();
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        let mut start = |dry_run| {
+            run(
+                &herdr,
+                &mut ledger,
+                &FileMailboxes::in_state(setup.paths().state_dir()),
+                &setup.paths(),
+                &request(&[]),
+                dry_run,
+                Some("w1"),
+            )
+        };
+        let remove = format!(
+            "git -C '{}' worktree remove --force '{}'",
+            setup.repo.display(),
+            wt.display()
+        );
 
-        lead(
-            &herdr(),
-            &mut MemLedger::default(),
-            &FileMailboxes::in_state(setup.paths().state_dir()),
-            &setup.paths(),
-            &request(&[]),
-            Some("w1"),
-        )
-        .unwrap();
+        for dry_run in [true, false] {
+            let err = format!("{:#}", start(dry_run).unwrap_err());
 
-        assert!(wt.join(".git").is_file(), "it's still a linked worktree");
-        assert!(testing::worktree_list(&setup.repo).contains("lead-h"));
+            assert_eq!(
+                err,
+                format!(
+                    "{} is a linked worktree of {} that an earlier retire kept, and a lead \
+                     starts in its own clone; save any untracked files, changes or commits in \
+                     it you want to keep, run {remove}, then loopherd lead h again",
+                    wt.display(),
+                    setup.repo.display()
+                )
+            );
+        }
+        assert!(herdr.tabs().is_empty(), "a tab was made");
+        assert!(herdr.started().is_empty(), "an agent was started");
+        assert!(!setup.root.join("config/sandbox/lead-h.lead.json").exists());
+        assert_eq!(fs::read_to_string(wt.join("notes.txt")).unwrap(), "keep me");
+
+        let removed = std::process::Command::new("sh")
+            .args(["-c", &remove])
+            .status()
+            .unwrap();
+        assert!(removed.success());
+        start(false).unwrap();
+
+        assert!(wt.join(".git").is_dir(), "{} isn't a clone", wt.display());
+        assert!(ledger.0.contains_key("lead-h"));
     }
 
     #[test]
@@ -918,7 +971,6 @@ mod tests {
         let herdr = herdr();
         let mut ledger = MemLedger::default();
         let mailboxes = FileMailboxes::in_state(paths.state_dir());
-        let old = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
         lead(
             &herdr,
             &mut ledger,
@@ -928,6 +980,8 @@ mod tests {
             Some("w1"),
         )
         .unwrap();
+        fs::remove_dir_all(setup.worktree()).unwrap();
+        let old = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
         let head = testing::head(&setup.repo);
         let gate = crate::worktree::worktree_path(&setup.repo, "loopherd-gate-lead-h");
         let add = [
@@ -986,7 +1040,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let repo = testing::repo_with_origin(root.path());
             let calls = testing::count_origin_calls(root.path(), &repo);
-            crate::worktree::ensure_detached_clone(&repo, "lead-x").unwrap();
+            ensure_detached_clone(&repo, "lead-x").unwrap();
             calls()
         };
         let calls = testing::count_origin_calls(&setup.root, &setup.repo);
@@ -3775,7 +3829,7 @@ mod tests {
     #[test]
     fn the_local_settings_in_a_kept_lead_worktree_count_for_their_permissions() {
         let setup = Setup::with_lead("prompt = \"go\"");
-        let worktree = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+        let worktree = ensure_detached_clone(&setup.repo, "lead-h").unwrap();
         fs::create_dir_all(worktree.join(".claude")).unwrap();
         let file = worktree.join(".claude/settings.local.json");
         fs::write(&file, r#"{"permissions": {"allow": ["Edit(//*)"]}}"#).unwrap();
@@ -3828,38 +3882,26 @@ mod tests {
     }
 
     #[test]
-    fn the_main_checkouts_local_settings_count_for_a_leads_permissions() {
+    fn the_main_checkouts_local_settings_count_for_a_lead_in_a_linked_worktree() {
         let setup = Setup::with_lead("prompt = \"go\"");
         ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
         let file = setup.repo.join(".claude/settings.local.json");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, r#"{"permissions": {"allow": ["Write"]}}"#).unwrap();
 
-        let err = lead(
-            &herdr(),
-            &mut MemLedger::default(),
-            &FileMailboxes::in_state(setup.paths().state_dir()),
-            &setup.paths(),
-            &request(&[]),
-            Some("w1"),
-        )
-        .unwrap_err();
-
         assert_eq!(
-            format!("{err:#}"),
-            format!(
-                "sandbox: lead-h can't run sandboxed: your Claude settings loosen its sandbox: \
-                 {}: permissions.allow opens Write to writes; remove those, or set [lead] \
-                 sandbox = \"prefer\" in herd h to start it with them as warnings",
+            sandbox::loosened(&setup.paths(), "lead-h", "h").unwrap(),
+            [format!(
+                "{}: permissions.allow opens Write to writes",
                 file.display()
-            )
+            )]
         );
     }
 
     #[test]
     fn empty_placeholder_settings_in_a_kept_lead_worktree_count_as_none() {
         let setup = Setup::with_lead("prompt = \"go\"");
-        let worktree = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+        let worktree = ensure_detached_clone(&setup.repo, "lead-h").unwrap();
         fs::create_dir_all(worktree.join(".claude")).unwrap();
         for name in ["settings.json", "settings.local.json"] {
             fs::write(worktree.join(".claude").join(name), "").unwrap();
@@ -3879,7 +3921,7 @@ mod tests {
     #[test]
     fn malformed_settings_in_a_kept_lead_worktree_still_refuse_under_require() {
         let setup = Setup::with_lead("prompt = \"go\"");
-        let worktree = ensure_detached_worktree(&setup.repo, "lead-h").unwrap();
+        let worktree = ensure_detached_clone(&setup.repo, "lead-h").unwrap();
         fs::create_dir_all(worktree.join(".claude")).unwrap();
         let file = worktree.join(".claude/settings.json");
         fs::write(&file, "{ not json").unwrap();
