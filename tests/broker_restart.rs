@@ -673,6 +673,20 @@ impl World {
         }
     }
 
+    /// Waits until the broker records it runs `file` or leaves the lead a note. The
+    /// minute only catches a hang, as under load each startup check may take the 10s it allows.
+    fn wait_until_runs_or_notes(&self, file: (u64, u64)) {
+        let given_up = Instant::now() + Duration::from_secs(60);
+        while self.recorded_file() != Some(file) && notes(self).is_empty() {
+            assert!(
+                Instant::now() < given_up,
+                "the broker still runs {:?}, not {file:?}, and left no note",
+                self.recorded_file()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn serving_pid(&self) -> u32 {
         fs::read_to_string(self.config().join("broker/lead-k.pid"))
             .unwrap()
@@ -1031,29 +1045,27 @@ fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let replacement = world.root.path().join("replacement");
+    copied(dev_build, &replacement);
+    let replaced = file_id(&replacement);
     let replacing = world.root.path().join("replacing");
-    let part = installed.with_extension("part");
     executable(
         &replacing,
         format!(
             "#!/bin/sh\n\
-             cp {dev_build} {part} && mv {part} {installed}\n\
+             mv {replacement} {installed}\n\
              exec {dev_build} \"$@\"\n",
             dev_build = dev_build.display(),
-            part = part.display(),
+            replacement = replacement.display(),
             installed = installed.display(),
         ),
     );
 
-    let script = file_id(&world.install_from(&replacing));
-    let given_up = Instant::now() + Duration::from_secs(10);
-    while file_id(&installed) == script {
-        assert!(Instant::now() < given_up, "the install was never checked");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    world.wait_until_runs(file_id(&installed));
+    world.install_from(&replacing);
+    world.wait_until_runs_or_notes(replaced);
 
     assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.recorded_file(), Some(replaced));
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
@@ -1065,29 +1077,26 @@ fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
+    let replacement = world.root.path().join("replacement");
+    copied(dev_build, &replacement);
+    let replaced = file_id(&replacement);
     let failing = world.root.path().join("failing");
-    let part = installed.with_extension("part");
     executable(
         &failing,
         format!(
             "#!/bin/sh\n\
-             cp {dev_build} {part} && mv {part} {installed}\n\
+             mv {replacement} {installed}\n\
              exit 1\n",
-            dev_build = dev_build.display(),
-            part = part.display(),
+            replacement = replacement.display(),
             installed = installed.display(),
         ),
     );
 
-    let script = file_id(&world.install_from(&failing));
-    let given_up = Instant::now() + Duration::from_secs(10);
-    while file_id(&installed) == script {
-        assert!(Instant::now() < given_up, "the install was never checked");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    world.wait_until_runs(file_id(&installed));
+    world.install_from(&failing);
+    world.wait_until_runs_or_notes(replaced);
 
     assert_eq!(notes(&world), Vec::<String>::new());
+    assert_eq!(world.recorded_file(), Some(replaced));
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
