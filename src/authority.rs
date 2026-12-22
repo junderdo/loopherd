@@ -473,6 +473,14 @@ impl EmbeddedAuthority {
         }
     }
 
+    /// This authority showing only this machine's own members.
+    pub fn with_own_members(&self) -> Self {
+        EmbeddedAuthority {
+            ledger: self.ledger.own(),
+            ..self.clone()
+        }
+    }
+
     /// [`Self::as_shepherd`] for each shepherd with a record, in
     /// [`crate::shepherd_resume::recorded`]'s order.
     pub fn recorded_shepherds(&self) -> Vec<Self> {
