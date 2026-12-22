@@ -83,6 +83,17 @@ jobs:
         run: cargo fmt --check
       - if: matrix.shard == 'init'
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Repeat the racing-retries test (temporary, LH-1314)
+        if: matrix.shard == 'rest'
+        run: |
+          cargo test --locked --no-run --bin loopherd
+          $exe = (Get-ChildItem target/debug/deps/loopherd-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          $results = 1..200 | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $out = & $using:exe --exact serve::tests::racing_retries_of_one_write_apply_once 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -and $out -match '1 passed') { 'pass' } else { Write-Host $out; 'fail' }
+          }
+          $results | Group-Object | ForEach-Object { Write-Host "LH-1314 repeats: $($_.Name) $($_.Count)" }
+          if ($results -contains 'fail') { exit 1 }
       - name: cargo nextest run (${{ matrix.shard }})
         env:
           SHARD: ${{ matrix.shard }}
