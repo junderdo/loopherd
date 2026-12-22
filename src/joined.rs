@@ -2189,11 +2189,13 @@ mod watch_tests {
         let wake = served.answering(|| {
             let wait = Some(Duration::from_secs(20));
             let follows = served.follows();
+            let mut asked = false;
             let mut claim = || {
                 let until = Instant::now() + Duration::from_secs(10);
-                while Instant::now() < until {
+                while !asked && Instant::now() < until {
                     let new = inbox.claim("shepherd", &["alpha".to_string()]).unwrap();
                     if new.is_some() {
+                        asked = true;
                         return new;
                     }
                     std::thread::sleep(Duration::from_millis(5));
