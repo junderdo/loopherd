@@ -376,7 +376,9 @@ machine hosts, and the authority doesn't publish the herd itself.
   synced, each herd marked `stale since <T>` (`stale_since` in JSON), the
   time of that sync, and exits 1. On the serving machine, host states that
   can't be read are a warning on stderr and members show as plain
-  `on <host>`; once the authority can't be reached, no other herd is tried.
+  `on <host>`; with `serve` stopped, only when a member is on another host
+  or another device publishes a herd there. Once the authority can't be
+  reached, no other herd is tried.
 
 ### Requests
 

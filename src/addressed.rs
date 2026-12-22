@@ -1,7 +1,7 @@
 //! The requests this machine addresses to another that hosts a member,
 //! through the authority it serves or joined (D367).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -114,11 +114,14 @@ impl Elsewhere for Addressed {
     }
 
     fn hosted_elsewhere(&self) -> Result<Vec<HostedHerd>> {
-        let has_served = self.own_log.as_ref().is_some_and(|dir| dir.exists());
-        if !has_served {
+        let Some(own_log) = self.own_log.as_ref().filter(|dir| dir.exists()) else {
             return Ok(vec![]);
-        }
-        let published_by = self.read("its herds", |log| log.listing())?.published_by;
+        };
+        let published_by = match self.read("its herds", |log| log.listing()) {
+            Ok(listing) => listing.published_by,
+            Err(_) if stopped_with_only_own_herds(own_log) => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
         let hosted = published_by.into_iter().map(|(herd, host)| {
             let away = self.away(&herd)?;
             Ok(HostedHerd {
@@ -152,6 +155,20 @@ impl Elsewhere for Addressed {
         clear_in(&pairing.log, &pairing.device, member)
             .with_context(|| format!("clear it in {}; {}", pairing.url, self.unreached))
     }
+}
+
+/// Whether no `serve` runs on the log in `dir`, and no other device
+/// publishes a herd there. False when the log can't be read to tell.
+fn stopped_with_only_own_herds(dir: &Path) -> bool {
+    let Ok(Some(log)) = serve::JournaledLog::open_unserved(dir, herd_state::fold) else {
+        return false;
+    };
+    let publishers = requests::LastPublishers::default();
+    log.herds().is_ok_and(|herds| {
+        herds
+            .iter()
+            .all(|herd| matches!(publishers.device(&log, herd), Ok(None)))
+    })
 }
 
 /// Ends each herd's reservation of `member` in `log` that is no longer live,
@@ -615,6 +632,28 @@ mod tests {
         );
         assert_eq!(warned.lines().count(), 1, "{warned}");
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn status_after_serve_was_stopped_for_good_warns_of_nothing() {
+        let own = json!({"kind": "paused.cleared"});
+        let desk = Desk::new().logged(&[("alpha", own), ("beta", recorded("desk", false))]);
+
+        assert_eq!(status_warnings(&desk, &[]), "");
+    }
+
+    #[test]
+    fn status_while_serve_is_down_warns_when_another_device_publishes_a_herd_here() {
+        let desk = Desk::new();
+        let log = desk.log();
+        let body = json!({"kind": "paused.cleared"});
+        log.append("alpha", "laptop-sync-1", body).unwrap();
+        drop(log);
+
+        let warned = status_warnings(&desk, &[]);
+
+        assert!(warned.contains("the authority is down"), "{warned}");
+        assert_eq!(warned.lines().count(), 1, "{warned}");
     }
 
     #[test]
