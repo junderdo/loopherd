@@ -676,7 +676,10 @@ and never opens the log socket (D332).
   and sends `POST /v1/pair` with `"phone": true`; the fragment never reaches the server. It
   keeps the token in the browser's local storage for the page, and drops
   it on any `401`. Text typed for a member stays there too, with the write
-  ID it was sent under, until a send of it answers with a `seq`.
+  ID it was sent under, until a send of it answers with a `seq` or the
+  member or herd is gone from the state. The write ID is dropped sooner,
+  once the question it answered is closed or replaced, so a later answer
+  is a new write.
 - **`GET /v1/phone/state`** answers `{"version": …, "herds": [herd, …]}`,
   one entry per herd with a log, built from its snapshot:
 
