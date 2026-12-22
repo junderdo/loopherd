@@ -1218,7 +1218,7 @@ mod tests {
         assert!(!out.stdout.contains("docs  paused"), "{}", out.stdout);
         assert_eq!(
             out.stderr,
-            "warning: no config dir (set HOME or XDG_CONFIG_HOME), \
+            "warning: no config dir (set HOME, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR), \
              so a paused herd with no members isn't shown\n"
         );
     }
