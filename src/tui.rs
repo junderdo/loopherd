@@ -1352,31 +1352,47 @@ fn catch_stop_signals() -> Result<()> {
     Ok(())
 }
 
+/// The terminal [`exit_on_hangup`] watches. Its fd stays open for the life of
+/// the process.
+#[cfg(unix)]
+struct WatchedTty(std::os::fd::RawFd);
+
+/// Windows hangs up no terminal, so there is nothing to watch.
 #[cfg(windows)]
-fn exit_on_hangup() -> Result<impl FnOnce()> {
-    Ok(|| {})
+struct WatchedTty;
+
+#[cfg(windows)]
+impl WatchedTty {
+    fn await_hangup(&self, _stop: &AtomicI32) {}
+}
+
+#[cfg(windows)]
+fn exit_on_hangup() -> Result<WatchedTty> {
+    Ok(WatchedTty)
 }
 
 /// How long an error waits for the hangup that may have caused it.
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
 
-/// Sets [`STOP_SIGNAL`] to SIGHUP if `tty` hangs up within [`HANGUP_GRACE`],
-/// returning early if a stop signal lands first.
 #[cfg(unix)]
-fn await_hangup(tty: std::os::fd::RawFd) {
-    let deadline = Instant::now() + HANGUP_GRACE;
-    while STOP_SIGNAL.load(Ordering::Relaxed) == 0 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return;
+impl WatchedTty {
+    /// Sets `stop` to SIGHUP if the terminal hangs up within [`HANGUP_GRACE`],
+    /// returning early if a stop signal lands first.
+    fn await_hangup(&self, stop: &AtomicI32) {
+        let deadline = Instant::now() + HANGUP_GRACE;
+        while stop.load(Ordering::Relaxed) == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if hung_up(self.0, left) {
+                stop.store(libc::SIGHUP, Ordering::Relaxed);
+                return;
+            }
+            // macOS can wake on unread input.
+            std::thread::sleep(left.min(Duration::from_millis(10)));
         }
-        if hung_up(tty, left) {
-            STOP_SIGNAL.store(libc::SIGHUP, Ordering::Relaxed);
-            return;
-        }
-        // macOS can wake on unread input.
-        std::thread::sleep(left.min(Duration::from_millis(10)));
     }
 }
 
@@ -1398,10 +1414,9 @@ fn hung_up(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
 
 /// Exits the process 128 + SIGHUP once the terminal hangs up. crossterm's
 /// reader spins on a hung-up tty and never returns to the loop, and a dead
-/// terminal has nothing to restore. Returns [`await_hangup`] on the watched
-/// tty, whose fd stays open for the life of the process.
+/// terminal has nothing to restore.
 #[cfg(unix)]
-fn exit_on_hangup() -> Result<impl FnOnce()> {
+fn exit_on_hangup() -> Result<WatchedTty> {
     use std::io::IsTerminal;
     use std::os::fd::AsRawFd;
 
@@ -1422,7 +1437,7 @@ fn exit_on_hangup() -> Result<impl FnOnce()> {
         // SAFETY: _exit takes no pointers.
         unsafe { libc::_exit(128 + libc::SIGHUP) };
     });
-    Ok(move || await_hangup(fd))
+    Ok(WatchedTty(fd))
 }
 
 /// Runs the TUI until `q`, Ctrl+C, SIGTERM or SIGHUP, reading again on each
@@ -1443,7 +1458,7 @@ where
     A: Authority + Send + 'static,
 {
     catch_stop_signals()?;
-    let await_hangup = exit_on_hangup()?;
+    let tty = exit_on_hangup()?;
     let config = dirs.config.clone();
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
@@ -1464,7 +1479,7 @@ where
         });
     let restored = execute!(std::io::stdout(), DisableMouseCapture).and(ratatui::try_restore());
     // A hung read keeps the reader thread blocked; exiting the process ends it.
-    settle(result, restored, &STOP_SIGNAL, await_hangup)
+    settle(result, restored, &STOP_SIGNAL, &tty)
 }
 
 /// Puts mouse capture's release ahead of the panic hook `ratatui::try_init`
@@ -1492,11 +1507,11 @@ fn settle(
     result: Result<i32>,
     restored: std::io::Result<()>,
     stop: &AtomicI32,
-    await_hangup: impl FnOnce(),
+    tty: &WatchedTty,
 ) -> Result<i32> {
     let failed = result.is_err() || restored.is_err();
     if failed && stop.load(Ordering::Relaxed) == 0 {
-        await_hangup();
+        tty.await_hangup(stop);
     }
     let signal = stop.load(Ordering::Relaxed);
     if signal != 0 {
@@ -4339,80 +4354,155 @@ max = 3
         );
     }
 
+    /// A pty whose other end hangs its tty up when dropped.
+    struct Pty {
+        master: std::os::fd::OwnedFd,
+        tty: std::fs::File,
+    }
+
+    impl Pty {
+        fn open() -> Pty {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::fs::OpenOptionsExt;
+            // SAFETY: posix_openpt returns a new fd or -1, checked before it is owned.
+            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+            assert!(master >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: master is a valid fd that nothing else owns.
+            let master = unsafe { OwnedFd::from_raw_fd(master) };
+            let name = pty_name(&master);
+            let tty = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(name.to_str().unwrap())
+                .unwrap();
+            Pty { master, tty }
+        }
+
+        fn hang_up(self) -> std::fs::File {
+            drop(self.master);
+            self.tty
+        }
+    }
+
+    /// Unlocks the pty and names its tty. ptsname answers from one shared
+    /// buffer, so only one test may be reading it at a time.
+    fn pty_name(master: &std::os::fd::OwnedFd) -> std::ffi::CString {
+        use std::os::fd::AsRawFd;
+        static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: grantpt, unlockpt and ptsname take the open master's fd;
+        // ptsname's buffer is copied while the lock keeps it from being reused.
+        unsafe {
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+            std::ffi::CStr::from_ptr(libc::ptsname(master.as_raw_fd())).to_owned()
+        }
+    }
+
+    fn watched(tty: &std::fs::File) -> WatchedTty {
+        WatchedTty(std::os::fd::AsRawFd::as_raw_fd(tty))
+    }
+
+    fn draw_failed() -> Result<i32> {
+        Err(anyhow!("draw: EIO"))
+    }
+
+    fn restore_failed() -> std::io::Result<()> {
+        Err(std::io::Error::other("restore failed"))
+    }
+
     #[test]
     fn a_stop_signal_wins_over_an_error_from_the_loop_or_the_restore() {
-        let restore_failed = || Err(std::io::Error::other("restore failed"));
+        let pty = Pty::open();
         for (result, restored) in [
-            (Err(anyhow!("draw: EIO")), Ok(())),
+            (draw_failed(), Ok(())),
             (Ok(0), restore_failed()),
-            (Err(anyhow!("draw: EIO")), restore_failed()),
+            (draw_failed(), restore_failed()),
         ] {
-            let stop = AtomicI32::new(libc::SIGHUP);
-            let code = settle(result, restored, &stop, || {});
-            assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
+            let stop = AtomicI32::new(libc::SIGTERM);
+            let code = settle(result, restored, &stop, &watched(&pty.tty));
+            assert_eq!(code.unwrap(), 128 + libc::SIGTERM);
         }
     }
 
     #[test]
     fn an_error_waits_for_a_hangup_that_lands_after_it() {
-        let restore_failed = || Err(std::io::Error::other("restore failed"));
-        for (result, restored) in [
-            (Err(anyhow!("draw: EIO")), Ok(())),
-            (Ok(0), restore_failed()),
-        ] {
-            let stop = AtomicI32::new(0);
-            let late_sighup = || stop.store(libc::SIGHUP, Ordering::Relaxed);
-            let code = settle(result, restored, &stop, late_sighup);
+        for (result, restored) in [(draw_failed(), Ok(())), (Ok(0), restore_failed())] {
+            let Pty { master, tty } = Pty::open();
+            let late_hangup = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(master);
+            });
+            let code = settle(result, restored, &AtomicI32::new(0), &watched(&tty));
+            late_hangup.join().unwrap();
             assert_eq!(code.unwrap(), 128 + libc::SIGHUP);
         }
     }
 
     #[test]
     fn an_error_with_no_hangup_is_the_exit() {
-        let stop = AtomicI32::new(0);
-        let code = settle(Err(anyhow!("draw: EIO")), Ok(()), &stop, || {});
-        assert_eq!(format!("{:#}", code.unwrap_err()), "draw: EIO");
-        let code = settle(
-            Ok(0),
-            Err(std::io::Error::other("restore failed")),
-            &stop,
-            || {},
-        );
-        assert_eq!(format!("{:#}", code.unwrap_err()), "restore failed");
+        let pty = Pty::open();
+        for (result, restored, error) in [
+            (draw_failed(), Ok(()), "draw: EIO"),
+            (Ok(0), restore_failed(), "restore failed"),
+        ] {
+            let code = settle(result, restored, &AtomicI32::new(0), &watched(&pty.tty));
+            assert_eq!(format!("{:#}", code.unwrap_err()), error);
+        }
     }
 
     #[test]
     fn a_clean_exit_does_not_wait_for_a_hangup() {
+        let tty = Pty::open().hang_up();
         let stop = AtomicI32::new(0);
-        let code = settle(Ok(0), Ok(()), &stop, || panic!("waited for a hangup"));
+        let code = settle(Ok(0), Ok(()), &stop, &watched(&tty));
         assert_eq!(code.unwrap(), 0);
+        assert_eq!(stop.load(Ordering::Relaxed), 0, "waited for a hangup");
+    }
+
+    #[test]
+    fn a_view_whose_draw_fails_as_its_terminal_hangs_up_keeps_its_record() {
+        let tty = Pty::open().hang_up();
+        for signal_landed in [libc::SIGHUP, 0] {
+            let stop = AtomicI32::new(signal_landed);
+            let mut forgot = false;
+            let code = crate::run_recorded(
+                || settle(draw_failed(), Ok(()), &stop, &watched(&tty)),
+                || forgot = true,
+            );
+            assert!(!forgot, "forgot the record on {code:?}");
+        }
+    }
+
+    #[test]
+    fn a_hung_up_terminal_stores_sighup_without_waiting_out_the_grace() {
+        let tty = Pty::open().hang_up();
+        let stop = AtomicI32::new(0);
+        let started = Instant::now();
+        watched(&tty).await_hangup(&stop);
+        assert!(started.elapsed() < HANGUP_GRACE);
+        assert_eq!(stop.load(Ordering::Relaxed), libc::SIGHUP);
+    }
+
+    #[test]
+    fn an_open_terminal_is_given_about_half_a_second_to_hang_up() {
+        let pty = Pty::open();
+        let stop = AtomicI32::new(0);
+        let started = Instant::now();
+        watched(&pty.tty).await_hangup(&stop);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        assert_eq!(stop.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn a_tty_reports_a_hangup_once_its_other_end_closes() {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::fs::OpenOptionsExt;
-        // SAFETY: posix_openpt returns a new fd or -1, checked before it is owned.
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-        assert!(master >= 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: master is a valid fd that nothing else owns.
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        // SAFETY: grantpt, unlockpt and ptsname take the open master's fd;
-        // ptsname's buffer is copied before any other call can reuse it.
-        let name = unsafe {
-            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
-            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
-            std::ffi::CStr::from_ptr(libc::ptsname(master.as_raw_fd())).to_owned()
-        };
-        let tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(name.to_str().unwrap())
-            .unwrap();
-
-        assert!(!hung_up(tty.as_raw_fd(), Duration::from_millis(20)));
-        drop(master);
+        use std::os::fd::AsRawFd;
+        let pty = Pty::open();
+        assert!(!hung_up(pty.tty.as_raw_fd(), Duration::from_millis(20)));
+        let tty = pty.hang_up();
         assert!(hung_up(tty.as_raw_fd(), Duration::from_secs(5)));
     }
 
