@@ -4678,7 +4678,7 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     let mut running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
-        head_timeout: serve::HEAD_TIMEOUT,
+        request_timeout: serve::REQUEST_TIMEOUT,
         log: log.clone(),
     })?;
     std::thread::spawn(move || {

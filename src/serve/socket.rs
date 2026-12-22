@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::TcpStream;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,10 +11,11 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
+use super::deadline::DeadlineStream;
 use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 
-pub type Socket = WebSocket<StreamOwned<ServerConnection, TcpStream>>;
+pub type Socket = WebSocket<StreamOwned<ServerConnection, DeadlineStream>>;
 
 /// How long a read waits before the session polls the log for new events.
 const POLL: Duration = Duration::from_millis(20);
@@ -137,8 +137,14 @@ impl Drop for Following<'_> {
 }
 
 /// `holder` is asked every [`REVOKE_CHECK`] and before each request is written; an error closes the socket, never keeps it open.
-pub fn run(socket: Socket, herd: &str, log: &dyn HerdLog, holder: CurrentHolder, hosts: &Hosts) {
-    let _ = socket.get_ref().get_ref().set_read_timeout(Some(POLL));
+pub fn run(
+    mut socket: Socket,
+    herd: &str,
+    log: &dyn HerdLog,
+    holder: CurrentHolder,
+    hosts: &Hosts,
+) {
+    let _ = socket.get_mut().get_mut().time_each_read(POLL);
     let mut session = Session {
         socket,
         herd,
