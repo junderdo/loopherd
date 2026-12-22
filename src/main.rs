@@ -296,7 +296,8 @@ enum Command {
     /// refusing while an open PR is on it unless told to drop it. Marks the
     /// name released only once origin's branch is gone, so feed skips it
     /// until a rerun finishes. Refuses a member not retired or whose tab
-    /// may be open.
+    /// may be open. For a name another machine reserved over 30 minutes ago
+    /// and never recorded a member for, clears that reservation instead.
     Release {
         name: String,
         /// Leave its branch and worktree; the new member starts from them.

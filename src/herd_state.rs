@@ -28,19 +28,68 @@ pub fn empty() -> Value {
     })
 }
 
-/// How long a reservation holds its name with no `member_set` for it.
+/// How long a machine may take to record the member it reserved a name for:
+/// until then its reservation can't be cleared, and after it no longer binds
+/// that machine itself (D417).
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
-/// The host whose reservation holds `member`'s name at `now`, if one does.
-pub fn live_reservation<'a>(state: &'a Value, member: &str, now: SystemTime) -> Option<&'a str> {
+/// A name reserved with no member recorded for it since.
+pub struct Reservation<'a> {
+    pub member: &'a str,
+    pub host: &'a str,
+    at: &'a str,
+    /// Whether `host` may still be starting the member.
+    pub live: bool,
+}
+
+/// `member`'s reservation in `state`, as it stands at `now`.
+pub fn reservation<'a>(
+    state: &'a Value,
+    member: &'a str,
+    now: SystemTime,
+) -> Option<Reservation<'a>> {
     let reservation = &state["reservations"][member];
-    let at = humantime::parse_rfc3339(reservation["at"].as_str()?).ok()?;
-    let apart = match now.duration_since(at) {
-        Ok(apart) => apart,
-        Err(ahead) => ahead.duration(),
-    };
-    let live = apart < RESERVATION_LIFETIME;
-    live.then(|| reservation["host"].as_str()).flatten()
+    let host = reservation["host"].as_str()?;
+    let at = reservation["at"].as_str().unwrap_or("an unknown time");
+    let live = humantime::parse_rfc3339(at).is_ok_and(|at| {
+        let apart = match now.duration_since(at) {
+            Ok(apart) => apart,
+            Err(ahead) => ahead.duration(),
+        };
+        apart < RESERVATION_LIFETIME
+    });
+    Some(Reservation {
+        member,
+        host,
+        at,
+        live,
+    })
+}
+
+impl Reservation<'_> {
+    /// Who holds the name, with how to free it once `host` looks to have
+    /// given up on it.
+    pub fn holder(&self) -> String {
+        let Reservation {
+            member, host, at, ..
+        } = self;
+        match self.live {
+            true => host.to_string(),
+            false => format!(
+                "{host} since {at} with no member recorded; if it isn't running there, the \
+                 shepherd or the human clears it with `loopherd release {member}`"
+            ),
+        }
+    }
+}
+
+/// The body that ends `member`'s reservation in `state`, and no later one.
+pub fn reservation_cleared(state: &Value, member: &str) -> Value {
+    let reservation = &state["reservations"][member];
+    json!({
+        "kind": "reservation.cleared", "member": member,
+        "host": reservation["host"], "at": reservation["at"],
+    })
 }
 
 /// Folds one event into a herd's state. A kind it doesn't know changes nothing.
@@ -109,6 +158,12 @@ pub fn fold(state: &mut Value, event: &Event) {
         "reservation" => {
             state["reservations"][member] =
                 json!({"card": body["card"], "host": body["host"], "at": body["at"]})
+        }
+        "reservation.cleared" => {
+            let reservation = &state["reservations"][member];
+            if reservation["host"] == body["host"] && reservation["at"] == body["at"] {
+                remove(&mut state["reservations"], member);
+            }
         }
         _ => {}
     }
@@ -355,7 +410,7 @@ mod tests {
         assert_eq!(state, after);
     }
 
-    fn reservation(member: &str, host: &str, at: &str) -> Value {
+    fn reserving(member: &str, host: &str, at: &str) -> Value {
         json!({"kind": "reservation", "member": member, "card": "1475", "host": host, "at": at})
     }
 
@@ -366,13 +421,13 @@ mod tests {
     #[test]
     fn a_reservation_folds_in_and_its_members_member_set_ends_it() {
         let reserved = folded(vec![
-            reservation("pr-7", "laptop", "2026-12-19T10:00:00Z"),
-            reservation("pr-8", "desk", "2026-12-19T10:00:00Z"),
+            reserving("pr-7", "laptop", "2026-12-19T10:00:00Z"),
+            reserving("pr-8", "desk", "2026-12-19T10:00:00Z"),
         ]);
         let set =
             json!({"kind": "ledger.member_set", "member": "pr-7", "record": {"name": "pr-7"}});
         let started = folded(vec![
-            reservation("pr-7", "laptop", "2026-12-19T10:00:00Z"),
+            reserving("pr-7", "laptop", "2026-12-19T10:00:00Z"),
             set,
         ]);
 
@@ -381,38 +436,53 @@ mod tests {
             json!({"card": "1475", "host": "laptop", "at": "2026-12-19T10:00:00Z"})
         );
         let now = at("2026-12-19T10:10:00Z");
-        assert_eq!(live_reservation(&reserved, "pr-7", now), Some("laptop"));
-        assert_eq!(live_reservation(&reserved, "pr-8", now), Some("desk"));
+        assert_eq!(reservation(&reserved, "pr-7", now).unwrap().host, "laptop");
+        assert_eq!(reservation(&reserved, "pr-8", now).unwrap().host, "desk");
         assert_eq!(started["reservations"], json!({}));
-        assert_eq!(live_reservation(&started, "pr-7", now), None);
+        assert!(reservation(&started, "pr-7", now).is_none());
     }
 
     #[test]
-    fn a_reservation_lapses_30_minutes_after_it_was_made() {
-        let state = folded(vec![reservation("pr-7", "laptop", "2026-12-19T10:00:00Z")]);
+    fn a_clearing_ends_the_reservation_it_names_and_not_a_later_one() {
+        let first = reserving("pr-7", "laptop", "2026-12-19T10:00:00Z");
+        let cleared = reservation_cleared(&folded(vec![first.clone()]), "pr-7");
+        let later = reserving("pr-7", "laptop", "2026-12-19T11:00:00Z");
 
+        let ended = folded(vec![first.clone(), cleared.clone()]);
+        let kept = folded(vec![first, later, cleared]);
+
+        assert_eq!(ended["reservations"], json!({}));
         assert_eq!(
-            live_reservation(&state, "pr-7", at("2026-12-19T10:29:59Z")),
-            Some("laptop")
-        );
-        assert_eq!(
-            live_reservation(&state, "pr-7", at("2026-12-19T10:30:00Z")),
-            None
+            kept["reservations"]["pr-7"]["at"],
+            json!("2026-12-19T11:00:00Z")
         );
     }
 
     #[test]
-    fn a_reservation_made_30_minutes_or_more_ahead_of_the_readers_clock_holds_nothing() {
-        let state = folded(vec![reservation("pr-7", "laptop", "2026-12-19T10:30:00Z")]);
+    fn a_reservation_is_live_for_30_minutes_either_side_of_the_readers_clock() {
+        let state = folded(vec![reserving("pr-7", "laptop", "2026-12-19T10:00:00Z")]);
 
-        assert_eq!(
-            live_reservation(&state, "pr-7", at("2026-12-19T10:00:01Z")),
-            Some("laptop")
-        );
-        assert_eq!(
-            live_reservation(&state, "pr-7", at("2026-12-19T10:00:00Z")),
-            None
-        );
+        for (now, live) in [
+            ("2026-12-19T09:30:00Z", false),
+            ("2026-12-19T09:30:01Z", true),
+            ("2026-12-19T10:29:59Z", true),
+            ("2026-12-19T10:30:00Z", false),
+        ] {
+            assert_eq!(
+                reservation(&state, "pr-7", at(now)).unwrap().live,
+                live,
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reservation_with_no_time_it_can_read_still_names_its_host() {
+        let state = folded(vec![reserving("pr-7", "laptop", "soon")]);
+
+        let reserved = reservation(&state, "pr-7", at("2026-12-19T10:00:00Z")).unwrap();
+
+        assert_eq!((reserved.host, reserved.live), ("laptop", false));
     }
 
     #[test]

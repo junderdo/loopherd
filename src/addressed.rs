@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
 use crate::away::{Away, HostedHerd, Wait, wait_body};
-use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
+use crate::broker::{ELSEWHERE_WAIT, Elsewhere, Unrecorded};
 use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog};
 use crate::herd_state;
@@ -123,6 +123,44 @@ impl Elsewhere for Addressed {
         }
         Ok(())
     }
+
+    fn clear_reservations(&self, member: &str) -> Result<Vec<Unrecorded>> {
+        if let Some(dir) = &self.own_log {
+            if !dir.exists() {
+                return Ok(vec![]);
+            }
+            if let Some(log) = serve::JournaledLog::open_unserved(dir, herd_state::fold)? {
+                return clear_in(&log, &self.label, member);
+            }
+        }
+        let pairing = (self.pairing)()?;
+        clear_in(&pairing.log, &pairing.device, member)
+            .with_context(|| format!("clear it in {}; {}", pairing.url, self.unreached))
+    }
+}
+
+/// Ends each herd's reservation of `member` in `log` that is no longer live,
+/// writing as `label`.
+fn clear_in(log: &dyn HerdLog, label: &str, member: &str) -> Result<Vec<Unrecorded>> {
+    let mut ids = WriteIds::new(label);
+    let mut found = vec![];
+    for herd in log.herds().map_err(|e| anyhow!(e))? {
+        let state = log.snapshot(&herd).map_err(|e| anyhow!(e))?.state;
+        let Some(reserved) = herd_state::reservation(&state, member, SystemTime::now()) else {
+            continue;
+        };
+        if !reserved.live {
+            let cleared = herd_state::reservation_cleared(&state, member);
+            log.append(&herd, &ids.next_id(), cleared)
+                .map_err(|e| anyhow!(e))?;
+        }
+        found.push(Unrecorded {
+            host: reserved.host.into(),
+            cleared: !reserved.live,
+            herd,
+        });
+    }
+    Ok(found)
 }
 
 impl Reserve for Addressed {
@@ -198,8 +236,9 @@ impl Addressed {
     }
 }
 
-/// The host other than `here` that `log` says holds `member`'s name at `now`:
-/// its unretired record's in any herd, else a live reservation's in `herd`.
+/// The machine other than `here` that `log` says holds `member`'s name at
+/// `now`: its unretired record's host in any herd, else its reservation's in
+/// `herd`, however old.
 fn held_by_another(
     log: &dyn HerdLog,
     herd: &str,
@@ -213,13 +252,15 @@ fn held_by_another(
         let record = &state["ledger"][member];
         let recorded = (record["retired"] != true)
             .then(|| record["host"].as_str())
-            .flatten();
+            .flatten()
+            .filter(another);
         let reserved = (logged == herd)
-            .then(|| herd_state::live_reservation(&state, member, now))
-            .flatten();
-        let holder = recorded.filter(another).or(reserved.filter(another));
-        if let Some(host) = holder {
-            return Ok(Some(host.to_string()));
+            .then(|| herd_state::reservation(&state, member, now))
+            .flatten()
+            .filter(|reserved| another(&reserved.host));
+        let holder = recorded.map(str::to_string);
+        if let Some(holder) = holder.or(reserved.map(|r| r.holder())) {
+            return Ok(Some(holder));
         }
     }
     Ok(None)
@@ -299,8 +340,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog));
         let state = desk.log().snapshot("alpha").unwrap().state;
-        let holder = herd_state::live_reservation(&state, "pr-7", SystemTime::now());
-        assert_eq!(holder, Some("desk"));
+        let reserved = herd_state::reservation(&state, "pr-7", SystemTime::now()).unwrap();
+        assert_eq!((reserved.host, reserved.live), ("desk", true));
         assert_eq!(state["reservations"]["pr-7"]["card"], "7");
     }
 
@@ -321,9 +362,53 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_reservation_a_retired_record_and_this_machines_own_hold_nothing() {
+    fn another_machines_reservation_with_no_member_recorded_holds_its_name_past_30_minutes() {
+        for age in [31 * MINUTE, 48 * 60 * MINUTE] {
+            let desk = Desk::new().logged(&[("alpha", reserved_by("laptop", age))]);
+
+            let (reserved, checked_by) = desk.reserve().unwrap();
+
+            assert_eq!(checked_by, CheckedBy::OwnLog);
+            let Reserved::HeldBy(holder) = reserved else {
+                panic!("granted a name the laptop reserved {age:?} ago");
+            };
+            assert!(holder.starts_with("laptop since "), "{holder}");
+            assert!(holder.contains("`loopherd release pr-7`"), "{holder}");
+        }
+    }
+
+    #[test]
+    fn clearing_an_old_reservation_frees_its_name_and_a_live_one_stays() {
+        for (age, cleared) in [(31 * MINUTE, true), (29 * MINUTE, false)] {
+            let desk = Desk::new().logged(&[("alpha", reserved_by("laptop", age))]);
+
+            let found = desk.desk.clear_reservations("pr-7").unwrap();
+
+            let expected = Unrecorded {
+                herd: "alpha".into(),
+                host: "laptop".into(),
+                cleared,
+            };
+            assert_eq!(found, [expected]);
+            let granted = desk.reserve().unwrap().0 == Reserved::Granted;
+            assert_eq!(granted, cleared, "{age:?}");
+        }
+    }
+
+    #[test]
+    fn a_machine_that_never_served_has_no_reservation_to_clear_and_gets_no_log() {
+        let desk = Desk::new();
+
+        let found = desk.desk.clear_reservations("pr-7").unwrap();
+
+        assert_eq!(found, []);
+        assert!(!serve::log_dir(desk.dir.path()).exists());
+    }
+
+    #[test]
+    fn a_retired_record_and_this_machines_own_hold_nothing() {
         for free in [
-            reserved_by("laptop", 31 * MINUTE),
+            reserved_by("desk", 31 * MINUTE),
             reserved_by("desk", MINUTE),
             recorded("laptop", true),
             recorded("desk", false),
@@ -377,6 +462,32 @@ mod tests {
 
         assert_eq!(answer, (Reserved::Granted, CheckedBy::OwnLog));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_log_another_feed_holds_too_long_errs_saying_so_and_that_running_again_retries() {
+        let desk = Desk::new();
+        let dir = serve::log_dir(desk.dir.path());
+        let _reserving = serve::JournaledLog::open_unserved(&dir, herd_state::fold)
+            .unwrap()
+            .unwrap();
+
+        let errors = std::thread::scope(|scope| {
+            let feed = scope.spawn(|| desk.reserve().unwrap_err());
+            let doctor = scope.spawn(|| serve::is_served(&dir).unwrap_err());
+            [feed.join().unwrap(), doctor.join().unwrap()]
+        });
+
+        for error in errors {
+            let said = format!("{error:#}");
+            assert!(
+                said.starts_with(
+                    "another loopherd on this machine, such as a feed, is still reading the \
+                     authority's log; nothing changed, and the next feed or doctor retries"
+                ),
+                "{said}"
+            );
+        }
     }
 
     #[test]
