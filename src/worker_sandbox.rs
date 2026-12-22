@@ -634,6 +634,7 @@ pub fn spawn(
         refuse_lead_name(&req.name, herd, template)?;
         refuse_unsandboxed_in_credentials_herd(paths, &req.name, herd)?;
     }
+    crate::spawn::refuse_member_clone(ledger, req).context("worktree")?;
     let sandbox_off =
         |herd: &str| herd::worker(paths, herd).is_ok_and(|w| w.sandbox == WorkerSandbox::Off);
     let member = match &req.member_of {
