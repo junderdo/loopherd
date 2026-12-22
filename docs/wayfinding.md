@@ -436,6 +436,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D427](decisions/D427.md) | From LH-1400, extends D423 to `loopherd host`: a publisher panic stops the request runner too, after the running request is answered; a host loop that can't read its own process ID and start time doesn't start, so nothing is published without a runner. |
 | [D428](decisions/D428.md) | From LH-1433, refines D363: a restart doesn't queue a write `<herd>.refused` lists again until that file is removed; a refusal stays awaited until it is listed; an awaited write whose request was compacted is taken as answered; the outbox is trimmed up to the first write unsent or unanswered |
 | [D429](decisions/D429.md) | From LH-1464, amends D67: `loopherd pr` matches a member hosted elsewhere only by its recorded branch, comparing the PR's head repo to the `origin` of this machine's checkout of the member's herd's repo, and runs no git on paths another machine recorded. |
+| [D430](decisions/D430.md) | From LH-1624: an authority that accepts a connection but never answers the TLS handshake is reported as unreachable, not as the OS's raw read-timeout error, and isn't retried. |
 
 ## Emerging model
 
