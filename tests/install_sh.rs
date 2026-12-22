@@ -1594,3 +1594,65 @@ fn a_herdr_plugin_install_that_fails_is_summarised_as_failed() {
         "{said}"
     );
 }
+
+/// Runs `scripts/install-test piped` on a release whose installer leaves
+/// everything the gate checks, so only what a test breaks can fail it.
+fn run_release_gate(release: &Release) -> Output {
+    let script = fs::read_to_string(INSTALL_SH).unwrap();
+    fs::write(
+        release.base().join("download/v0.2.0/install.sh"),
+        script.replace("\nrelease_tag=\n", "\nrelease_tag=v0.2.0\n"),
+    )
+    .unwrap();
+    let claude = release.home.join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        r#"{"hooks":{
+            "Stop":[{"hooks":[{"command":"loopherd stop-hook"}]}],
+            "SessionStart":[{"hooks":[{"command":"loopherd session-hook"}]}]}}"#,
+    )
+    .unwrap();
+    let gate = release.dir.path().join("gate");
+    let base = format!("file://{}", release.base().display());
+    fs::write(
+        &gate,
+        format!("exec bash '{REPO}/scripts/install-test' piped '{base}' v0.2.0\n"),
+    )
+    .unwrap();
+    release.run(gate.to_str().unwrap(), &release.path(), &[])
+}
+
+#[test]
+fn the_release_gate_passes_an_install_whose_setup_succeeds() {
+    let release = Release::new("Linux", "x86_64");
+    let out = run_release_gate(&release);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn the_release_gate_fails_an_install_whose_setup_fails() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("setup", 1);
+
+    let out = run_release_gate(&release);
+
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    let failures: Vec<&str> = said.lines().filter(|l| l.contains("FAILED:")).collect();
+    assert_eq!(
+        failures,
+        ["install-test: FAILED: loopherd setup succeeds"],
+        "{said}"
+    );
+}
+
+#[test]
+fn both_installers_print_the_setup_failure_the_release_gate_looks_for() {
+    let gate = fs::read_to_string(format!("{REPO}/scripts/install-test")).unwrap();
+    assert!(gate.contains(r#"not_printed "install: setup failed;""#));
+    let sh = fs::read_to_string(INSTALL_SH).unwrap();
+    assert!(sh.contains(r#"say "setup failed;"#));
+    let ps1 = fs::read_to_string(format!("{REPO}/scripts/install.ps1")).unwrap();
+    assert!(ps1.contains(r#"Say "setup failed;"#));
+}
