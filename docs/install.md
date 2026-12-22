@@ -146,7 +146,9 @@ removes it. An update adds rules new to the set and drops recorded ones
 taken out of it, asking nothing, and only where you took the offer; a
 recorded rule you deleted stays deleted. `loopherd install-allows
 --remove`, which `scripts/install --remove` runs, removes only the
-recorded rules still there.
+recorded rules still there. If `allows` is ever damaged, `install-allows`
+stops and changes nothing: fix the file, or move it aside and rerun. Without
+it, loopherd treats every allow rule already in your settings as yours.
 
 ## Agent types
 
