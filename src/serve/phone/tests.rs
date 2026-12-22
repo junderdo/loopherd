@@ -32,7 +32,7 @@ fn served() -> Served {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: authority,
         log: log.clone(),
-        head_timeout: super::super::HEAD_TIMEOUT,
+        request_timeout: super::super::REQUEST_TIMEOUT,
     })
     .unwrap();
     Served { log, running, dir }

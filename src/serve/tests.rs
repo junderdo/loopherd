@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -164,21 +164,21 @@ fn served(fold: Fold) -> Box<dyn HerdLog> {
 }
 
 fn serve_with_token(dir: &Path, log: Arc<dyn HerdLog>, token: &str) -> Running {
-    serve_with_head_timeout(dir, log, token, super::HEAD_TIMEOUT)
+    serve_with_request_timeout(dir, log, token, super::REQUEST_TIMEOUT)
 }
 
-fn serve_with_head_timeout(
+fn serve_with_request_timeout(
     dir: &Path,
     log: Arc<dyn HerdLog>,
     token: &str,
-    head_timeout: Duration,
+    request_timeout: Duration,
 ) -> Running {
     write_devices(dir, &[("laptop", token)]);
     start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: dir.join("authority"),
         log,
-        head_timeout,
+        request_timeout,
     })
     .unwrap()
 }
@@ -1510,7 +1510,7 @@ fn joining_another_authority_says_which_it_replaces() {
 fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
     let dir = TempDir::new().unwrap();
     let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
-    let running = serve_with_head_timeout(dir.path(), log, TOKEN, Duration::from_millis(200));
+    let running = serve_with_request_timeout(dir.path(), log, TOKEN, Duration::from_millis(200));
     let code = trust(dir.path())
         .issue(SystemTime::now(), None)
         .unwrap()
@@ -1519,6 +1519,87 @@ fn a_code_typed_after_the_servers_request_timeout_still_pairs() {
     std::thread::sleep(Duration::from_millis(600));
     let token = pairing.pair(&code, "phone").unwrap();
     assert!(client(&running, &token).herds().is_ok());
+}
+
+/// Starts a pairing `POST`, drips its body as `split` cuts it, and expects the authority to hang up partway with the code unspent.
+fn assert_slow_pairing_body_is_dropped(
+    split: fn(&mut rustls::ClientConnection, &str) -> Vec<Vec<u8>>,
+) {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    let timeout = Duration::from_millis(500);
+    let running = serve_with_request_timeout(dir.path(), log, TOKEN, timeout);
+    let code = trust(dir.path())
+        .issue(SystemTime::now(), None)
+        .unwrap()
+        .code;
+    let body = json!({ "code": code, "device": "a-slow-phone-with-a-long-name" }).to_string();
+    let mut stream = client(&running, TOKEN).tls_stream().unwrap();
+    let head = format!(
+        "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let chunks = split(&mut stream.conn, &body);
+    let (_last, unfinished) = chunks.split_last().unwrap();
+    assert!(
+        hung_up_during_drip(&mut stream.sock, unfinished, timeout / 10),
+        "still reading after {} chunks",
+        unfinished.len()
+    );
+    assert!(pair(&running, &code, "phone").is_ok());
+}
+
+/// Sends one chunk per `gap`; whether the other end closed the connection meanwhile.
+fn hung_up_during_drip(tcp: &mut TcpStream, chunks: &[Vec<u8>], gap: Duration) -> bool {
+    tcp.set_read_timeout(Some(gap)).unwrap();
+    chunks.iter().any(|chunk| {
+        if tcp.write_all(chunk).is_err() {
+            return true;
+        }
+        let mut heard = [0; 4096];
+        loop {
+            match tcp.read(&mut heard) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(e) => {
+                    return !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    );
+                }
+            }
+        }
+    })
+}
+
+fn tls_records(conn: &mut rustls::ClientConnection, plaintext: &[u8]) -> Vec<u8> {
+    conn.writer().write_all(plaintext).unwrap();
+    let mut wire = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut wire).unwrap();
+    }
+    wire
+}
+
+#[test]
+fn a_pairing_body_sent_a_byte_at_a_time_is_dropped_at_the_request_deadline() {
+    assert_slow_pairing_body_is_dropped(|conn, body| {
+        body.bytes()
+            .map(|byte| tls_records(conn, &[byte]))
+            .collect()
+    });
+}
+
+#[test]
+fn a_pairing_body_in_one_slow_tls_record_is_dropped_at_the_request_deadline() {
+    assert_slow_pairing_body_is_dropped(|conn, body| {
+        tls_records(conn, body.as_bytes())
+            .into_iter()
+            .map(|byte| vec![byte])
+            .collect()
+    });
 }
 
 #[test]
@@ -1638,7 +1719,7 @@ fn start_on(dir: &Path) -> Running {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: dir.join("authority"),
         log: Arc::new(InProcessLog::new(bodies)),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap()
 }
@@ -2422,7 +2503,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: remote_dir.path().join("authority"),
         log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let desktop = client(&running, "tok-desktop");
@@ -2655,7 +2736,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let desktop = HostLoop {
@@ -3038,7 +3119,7 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let definition = json!({"kind": "herd.defined", "definition": JOINED_HERD, "prompts": {}});
@@ -3412,7 +3493,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let desktop = HostLoop {
@@ -4121,7 +4202,7 @@ fn two_devices_after(
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let (address, key) = (running.addrs()[0], running.fingerprint());
