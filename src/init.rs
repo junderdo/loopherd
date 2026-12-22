@@ -807,12 +807,9 @@ fn settle(
         }
     };
     let (new_lead_defaults, defaults) = match lead {
-        true => asked_lead_defaults(paths, ask)?,
+        true => asked_lead_defaults(paths, ask, req.merge_guard)?,
         false => (vec![], lead_defaults(paths)?),
     };
-    if defaults.merge && req.merge_guard.is_some() {
-        bail!("{MERGE_ON_GUARDED}");
-    }
     let merge_guard = match lead && !defaults.merge {
         true => Some(merge_guard(
             ask,
@@ -1227,14 +1224,20 @@ const MERGE_ON_GUARDED: &str =
 
 /// On a terminal, the answers to each lead switch `[lead_defaults]` leaves
 /// unset, off by default, for the caller to write; and the switches with them.
+/// A merge guard `given` is for a lead with merge off, so merge isn't asked.
 fn asked_lead_defaults(
     paths: &Paths,
     ask: &ask::Asker,
+    given: Option<MergeGuard>,
 ) -> Result<(Vec<(&'static str, bool)>, herd::Switches)> {
     let mut layer = config_lead_defaults(paths)?;
+    if given.is_some() && layer.over(&Default::default()).merge {
+        bail!("{MERGE_ON_GUARDED}");
+    }
     let mut answers = vec![];
     if ask.terminal {
-        let unset = layer.unset();
+        let mut unset = layer.unset();
+        unset.retain(|&name| name != "merge" || given.is_none());
         let mut explanation = explain::LEAD_DEFAULTS;
         for (name, help) in crate::setup::SWITCH_HELP {
             if unset.contains(&name) {

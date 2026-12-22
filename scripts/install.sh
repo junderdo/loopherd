@@ -44,10 +44,12 @@ target() {
 }
 
 # Lead defaults are asked by init, once a herd gets a lead. A pinned release
-# from before --skip-lead-defaults refuses it as a usage error, exit 2.
+# from before --skip-lead-defaults refuses it as a usage error, exit 2; --help
+# finds that out without running setup.
 run_setup() {
-  "$bin_dir/loopherd" setup --skip-lead-defaults </dev/null && return 0
-  [ $? -eq 2 ] && "$bin_dir/loopherd" setup </dev/null
+  set -- --skip-lead-defaults
+  "$bin_dir/loopherd" setup "$@" --help </dev/null >/dev/null 2>&1 || [ $? -ne 2 ] || set --
+  "$bin_dir/loopherd" setup "$@" </dev/null
 }
 
 need_tools() {
