@@ -102,8 +102,8 @@ impl Release {
     }
 
     /// One tarball per target, each holding a `loopherd` that logs `<tag> <args>`,
-    /// whose `doctor` reports a failure and whose `install-summary` is the real
-    /// one, and with `extras` the files beside it.
+    /// whose `doctor` reports a failure, whose `setup` finds no terminal and whose
+    /// `install-summary` is the real one, and with `extras` the files beside it.
     fn publish(&self, path: &str, tag: &str, extras: bool) {
         let out = self.base().join(path);
         fs::create_dir_all(&out).unwrap();
@@ -118,7 +118,7 @@ impl Release {
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\n[ \"$1\" != install-summary ] || exec '{real}' \"$@\"\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\n[ \"$1\" != install-summary ] || exec '{real}' \"$@\"\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
