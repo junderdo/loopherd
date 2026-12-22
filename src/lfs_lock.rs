@@ -339,9 +339,10 @@ impl LockServer for GitLfsAt {
     }
 
     fn lock(&self, path: &str) -> Result<Locked> {
+        let user = self.user()?;
         let output = self.lfs(&["lock", "--json", path])?;
         if output.status.success() {
-            return Ok(Locked::Taken(taken_lock(&output.stdout, &self.user()?)?));
+            return Ok(Locked::Taken(taken_lock(&output.stdout, &user)?));
         }
         match self.list(path)?.into_iter().next() {
             Some(existing) => Ok(Locked::Held(existing)),
@@ -468,6 +469,22 @@ struct LedgerFile {
     locks: Vec<Held>,
 }
 
+/// Another process held the ledger for a whole [`LEDGER_WAIT`]. Each server
+/// call of a take has its own timeout, so a slow take can outlast that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "another take or release of this repo's LFS locks is in progress"
+        )
+    }
+}
+
+impl std::error::Error for Busy {}
+
 /// The machine-wide record of the locks loopherd holds on one origin as one
 /// git user, shared by every herd. It alone decides whose a lock is.
 pub struct LockLedger {
@@ -497,14 +514,22 @@ impl LockLedger {
     }
 
     fn turn(&self) -> Result<crate::lock::Lock> {
+        self.turn_within(LEDGER_WAIT)
+    }
+
+    /// The ledger's lock, or [`Busy`] when another holds it past `wait`.
+    fn turn_within(&self, wait: Duration) -> Result<crate::lock::Lock> {
         let mut name = self.file.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
         let path = self.file.with_file_name(name);
         let dir = path.parent().context("ledger has no folder")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        crate::lock::Lock::wait(file, LEDGER_WAIT)
-            .with_context(|| format!("lock {}", path.display()))
+        crate::lock::Lock::wait(file, wait).map_err(|e| {
+            let busy = e.kind() == std::io::ErrorKind::TimedOut;
+            let e = anyhow::Error::new(e).context(format!("lock {}", path.display()));
+            if busy { e.context(Busy) } else { e }
+        })
     }
 
     fn read(&self) -> Result<Vec<Held>> {
@@ -589,8 +614,19 @@ pub fn take_all(
     taker: Taker,
     now: SystemTime,
 ) -> Result<Taking> {
+    take_all_within(server, state, paths, taker, now, LEDGER_WAIT)
+}
+
+fn take_all_within(
+    server: &dyn LockServer,
+    state: &Path,
+    paths: &[String],
+    taker: Taker,
+    now: SystemTime,
+    ledger_wait: Duration,
+) -> Result<Taking> {
     let ledger = LockLedger::of(state, server)?;
-    let _turn = ledger.turn()?;
+    let _turn = ledger.turn_within(ledger_wait)?;
     let mut held = ledger.read()?;
     let mut taken = vec![];
     let sorted: BTreeSet<&String> = paths.iter().collect();
@@ -657,9 +693,10 @@ fn take_one(
     if let Some(listed) = listed.first() {
         return Ok(unrecorded(listed));
     }
-    let lock = match server.lock(path)? {
-        Locked::Taken(lock) => lock,
-        Locked::Held(existing) => return Ok(unrecorded(&existing)),
+    let lock = match server.lock(path) {
+        Ok(Locked::Taken(lock)) => lock,
+        Ok(Locked::Held(existing)) => return Ok(unrecorded(&existing)),
+        Err(e) => return Err(naming_any_grant(server, path, e)),
     };
     let entry = Held {
         id: lock.id.clone(),
@@ -680,6 +717,32 @@ fn take_one(
         });
     }
     Ok(Step::Took(entry))
+}
+
+/// `error`, from locking `path` when the server had listed no lock on it,
+/// naming any lock of this git user's there now. That lock is never recorded
+/// or unlocked, as another machine of this user may have taken it meanwhile.
+fn naming_any_grant(server: &dyn LockServer, path: &str, error: anyhow::Error) -> anyhow::Error {
+    let granted = match server.list(path) {
+        Ok(listed) => listed.into_iter().next(),
+        Err(e) => {
+            return error.context(format!(
+                "{path} may be locked with no ledger entry, as listing it failed ({e:#})"
+            ));
+        }
+    };
+    let Some(lock) = granted else {
+        return error;
+    };
+    let owner = match server.ours() {
+        Ok(ours) if ours.iter().any(|l| l.id == lock.id) => "this git user's".to_string(),
+        Ok(_) => return error,
+        Err(e) => format!("{}'s, perhaps this git user's ({e:#})", lock.owner),
+    };
+    error.context(format!(
+        "{path} now has lock {id}, {owner}, with no ledger entry: unless another machine          took it, free it with `git lfs unlock --id {id}`",
+        id = lock.id
+    ))
 }
 
 /// Unlocks each of `locks` by id and drops it from the ledger; one that
@@ -1153,6 +1216,10 @@ pub mod fake {
         calls: Vec<String>,
         on_lock: Option<Arc<dyn Fn() + Send + Sync>>,
         failing_unlocks: BTreeSet<String>,
+        failing_lists: BTreeSet<String>,
+        failing_locks: BTreeSet<String>,
+        unanswered_locks: BTreeSet<String>,
+        no_ours: bool,
         no_lfs: bool,
         unreachable: bool,
         verify: Vec<(String, bool)>,
@@ -1195,6 +1262,31 @@ pub mod fake {
         pub fn fail_unlock(&self, id: &str) {
             let mut state = self.state.lock().unwrap();
             state.failing_unlocks.insert(id.to_string());
+        }
+
+        pub fn fail_list(&self, path: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.failing_lists.insert(path.to_string());
+        }
+
+        /// Locking `path` fails, and grants nothing.
+        pub fn fail_lock(&self, path: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.failing_locks.insert(path.to_string());
+        }
+
+        pub fn unfail_lock(&self, path: &str) {
+            self.state.lock().unwrap().failing_locks.remove(path);
+        }
+
+        /// Locking `path` is granted, but its answer never arrives.
+        pub fn grant_unanswered(&self, path: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.unanswered_locks.insert(path.to_string());
+        }
+
+        pub fn fail_ours(&self) {
+            self.state.lock().unwrap().no_ours = true;
         }
 
         /// As if git-lfs weren't installed.
@@ -1242,6 +1334,9 @@ pub mod fake {
             let hook = {
                 let mut state = self.server.state.lock().unwrap();
                 state.calls.push(format!("lock {path}"));
+                if state.failing_locks.contains(path) {
+                    bail!("500: lock {path} failed");
+                }
                 if let Some(existing) = state.locks.iter().find(|l| l.path == path) {
                     return Ok(Locked::Held(existing.clone()));
                 }
@@ -1259,6 +1354,9 @@ pub mod fake {
                 hook();
             }
             let state = self.server.state.lock().unwrap();
+            if state.unanswered_locks.contains(path) {
+                bail!("git lfs lock {path} timed out");
+            }
             Ok(Locked::Taken(state.locks.last().unwrap().clone()))
         }
 
@@ -1281,6 +1379,9 @@ pub mod fake {
         fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
             let mut state = self.server.state.lock().unwrap();
             state.calls.push(format!("list {path}"));
+            if state.failing_lists.contains(path) {
+                bail!("500: list {path} failed");
+            }
             Ok(state
                 .locks
                 .iter()
@@ -1312,6 +1413,9 @@ pub mod fake {
         fn ours(&self) -> Result<Vec<ServerLock>> {
             let mut state = self.server.state.lock().unwrap();
             state.calls.push("ours".into());
+            if state.no_ours {
+                bail!("500: verify failed");
+            }
             Ok(state
                 .locks
                 .iter()
@@ -1630,6 +1734,174 @@ mod tests {
         let recorded = ledger(state.path(), &me);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].id, "L2");
+    }
+
+    fn take_error(server: &dyn LockServer, state: &Path, paths: &[&str]) -> String {
+        let taking = take_all(server, state, &strings(paths), taker("h", "m"), now());
+        format!("{:#}", taking.unwrap_err())
+    }
+
+    #[test]
+    fn a_lock_granted_without_an_answer_is_named_by_id_and_the_rest_released() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_unanswered("b.psd");
+        let me = server.as_user("me");
+
+        let error = take_error(&me, state.path(), &["a.psd", "b.psd"]);
+
+        assert!(error.contains("git lfs unlock --id L2"), "{error}");
+        assert!(error.contains("lock b.psd timed out"), "{error}");
+        assert_eq!(holders(&server), [("b.psd".into(), "me".into())]);
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_lock_another_user_got_as_ours_failed_is_not_named_as_ours() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_unanswered("a.psd");
+        let raced = server.clone();
+        server.on_lock(move || {
+            raced.lose("L1");
+            raced.on_lock(|| {});
+            let _ = raced.as_user("them").lock("a.psd");
+        });
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert_eq!(holders(&server), [("a.psd".into(), "them".into())]);
+        assert_eq!(error, "git lfs lock a.psd timed out");
+    }
+
+    #[test]
+    fn a_lock_whose_owner_cant_be_checked_after_a_failure_is_still_named() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_unanswered("a.psd");
+        server.fail_ours();
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert!(error.contains("L1"), "{error}");
+        assert!(error.contains("500: verify failed"), "{error}");
+        assert!(error.contains("lock a.psd timed out"), "{error}");
+    }
+
+    #[test]
+    fn a_path_that_cant_be_listed_after_its_lock_failed_may_be_locked() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_unanswered("a.psd");
+        let failing = server.clone();
+        server.on_lock(move || failing.fail_list("a.psd"));
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert!(error.contains("a.psd may be locked"), "{error}");
+        assert!(error.contains("500: list a.psd failed"), "{error}");
+        assert!(error.contains("lock a.psd timed out"), "{error}");
+    }
+
+    #[test]
+    fn a_list_or_lock_that_fails_releases_what_the_take_got() {
+        for fail in [FakeLfs::fail_list, FakeLfs::fail_lock] {
+            let state = tempfile::tempdir().unwrap();
+            let server = FakeLfs::new("o");
+            fail(&server, "b.psd");
+            let me = server.as_user("me");
+
+            let error = take_error(&me, state.path(), &["a.psd", "b.psd"]);
+
+            assert!(error.starts_with("500: "), "{error}");
+            assert_eq!(holders(&server), []);
+            assert!(server.calls().contains(&"unlock L1".to_string()));
+            assert_eq!(ledger(state.path(), &me), []);
+        }
+    }
+
+    #[test]
+    fn a_lock_that_wont_release_after_a_failure_keeps_its_entry_and_is_named() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.fail_lock("b.psd");
+        server.fail_unlock("L1");
+        let me = server.as_user("me");
+
+        let error = take_error(&me, state.path(), &["a.psd", "b.psd"]);
+
+        assert!(error.contains("kept a.psd (L1): "), "{error}");
+        assert!(error.contains("500: lock b.psd failed"), "{error}");
+        assert_eq!(ledger(state.path(), &me)[0].id, "L1");
+    }
+
+    #[test]
+    fn a_second_taker_is_told_a_take_is_in_progress_and_takes_its_locks_once_it_ends() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let (locking, locked) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let finished = std::sync::Mutex::new(finished);
+        server.on_lock(move || {
+            locking.send(()).unwrap();
+            let _ = finished.lock().unwrap().recv();
+        });
+        let second = || {
+            let wait = Duration::from_millis(20);
+            let paths = strings(&["b.psd"]);
+            take_all_within(&me, state.path(), &paths, taker("h2", "m"), now(), wait)
+        };
+
+        let (first, meanwhile) = std::thread::scope(|threads| {
+            let first = threads.spawn(|| take(&me, state.path(), &["a.psd"], "h1", "m"));
+            locked.recv().unwrap();
+            let meanwhile = second();
+            drop(finish);
+            (first.join().unwrap(), meanwhile)
+        });
+        server.on_lock(|| {});
+        let retried = second().unwrap();
+
+        let busy = meanwhile.unwrap_err();
+        assert!(busy.is::<Busy>(), "{busy:#}");
+        assert!(format!("{busy:#}").contains("in progress"), "{busy:#}");
+        assert!(matches!(first, Taking::Taken(_)), "{first:?}");
+        assert!(matches!(retried, Taking::Taken(_)), "{retried:?}");
+        let recorded = ledger(state.path(), &me);
+        let holders: Vec<String> = recorded.iter().map(Held::holder).collect();
+        assert_eq!(holders, ["h1/m", "h2/m"]);
+    }
+
+    fn break_ledger_writes_once_locked(server: &FakeLfs, state: &Path) {
+        let file = LockLedger::of(state, &server.as_user("me")).unwrap().file;
+        server.on_lock(move || std::fs::create_dir_all(&file).unwrap());
+    }
+
+    #[test]
+    fn a_lock_the_ledger_cant_record_is_unlocked() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        break_ledger_writes_once_locked(&server, state.path());
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert!(error.contains("record the lock on a.psd"), "{error}");
+        assert_eq!(holders(&server), []);
+    }
+
+    #[test]
+    fn a_lock_the_ledger_cant_record_that_wont_unlock_is_named() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        break_ledger_writes_once_locked(&server, state.path());
+        server.fail_unlock("L1");
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert!(error.contains("a.psd's lock L1 stays"), "{error}");
+        assert!(error.contains("record the lock on a.psd"), "{error}");
+        assert_eq!(holders(&server), [("a.psd".into(), "me".into())]);
     }
 
     #[test]

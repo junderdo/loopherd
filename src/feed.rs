@@ -377,7 +377,7 @@ pub fn feed(
                 continue;
             }
             Err(e) => {
-                lines.push(format!("error: {task}: locks: {e:#}"));
+                lines.push(take_failed(task, &e));
                 errors += 1;
                 free += 1;
                 continue;
@@ -647,6 +647,14 @@ fn take_locks(
     };
     let server = req.lfs.at(&queue.repo);
     crate::lfs_lock::take_all(&*server, &paths.state, wanted, taker, SystemTime::now())
+}
+
+fn take_failed(task: &str, error: &anyhow::Error) -> String {
+    let next = match error.is::<crate::lfs_lock::Busy>() {
+        true => "; the card is retried next feed",
+        false => "",
+    };
+    format!("error: {task}: locks: {error:#}{next}")
 }
 
 /// Whether the ledger records `name` unretired, as a spawn that failed after
@@ -2621,6 +2629,36 @@ mod tests {
         assert_eq!(locking.recorded(&me), []);
         assert!(herdr.tabs().is_empty());
         assert!(ledger.0.is_empty());
+    }
+
+    #[test]
+    fn a_card_whose_take_found_the_ledger_busy_is_said_to_be_retried_next_feed() {
+        let busy = anyhow!("timed out").context(crate::lfs_lock::Busy);
+
+        assert_eq!(
+            take_failed("1", &busy),
+            "error: 1: locks: another take or release of this repo's LFS locks is in progress: \
+             timed out; the card is retried next feed"
+        );
+        assert_eq!(take_failed("1", &anyhow!("500")), "error: 1: locks: 500");
+    }
+
+    #[test]
+    fn a_card_whose_lock_failed_is_taken_again_by_the_next_feed() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let (herdr, mut ledger) = (herdr(), MemLedger::default());
+        server.fail_lock("art/a.psd");
+
+        let failed = locking.feed(&herdr, &mut ledger, &me);
+        server.unfail_lock("art/a.psd");
+        locking.feed(&herdr, &mut ledger, &me);
+
+        let said = failed.lines.join("\n");
+        assert!(said.contains("error: 1: locks: 500: lock"), "{said}");
+        assert_eq!(server_holders(&server), [("art/a.psd".into(), "me".into())]);
     }
 
     #[test]
