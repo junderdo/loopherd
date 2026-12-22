@@ -43,13 +43,17 @@ With none on the issue:
    commit, and push the branch as {gh_account}:
    `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`,
    opening no pull request (if it fails, report that instead). That lets the herd reap you, so do it last, and end your
-   turn. The human answers wherever they read the batch. The
+   turn.
+   Your push runs as the account over HTTPS only;
+   over SSH, git uses the machine's SSH key. The human answers wherever they read the batch. The
    shepherd or lead who relays that answer checks out `origin/{branch}`
    detached in its own worktree, appends the answer under your batch in
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
    pushes as {gh_account} with `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}` and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
    {branch} to origin's and starts a fresh member on it.
+   The relay's push runs as the account over HTTPS only;
+   over SSH, git uses the machine's SSH key.
 
 ## Later runs: a batch is on the issue
 
@@ -78,6 +82,8 @@ the human's answer, leaving out your own.
   `resolved`, append a one-line summary under `## Comments` and commit, so
   the issue closes when your branch merges. Then push the branch as {gh_account}:
   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Your push runs as the account over HTTPS only;
+  over SSH, git uses the machine's SSH key.
   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`.
 - Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
 
