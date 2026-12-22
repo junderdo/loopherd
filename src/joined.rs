@@ -754,9 +754,19 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
 /// Writes `text` to `path` through a `.new` file of its own beside it, so a
 /// reader never sees half of it and writers at once don't take each other's.
 pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
+    staged(path, text)?
+        .persist(path)
+        .with_context(|| format!("replace {}", path.display()))
+}
+
+/// `text` whole in a file beside `path`, closed, since Windows can't replace
+/// a file with one still open. Its name starts with a dot, as no herd's does,
+/// so one a killed save leaves is never read as a herd.
+fn staged(path: &Path, text: &str) -> Result<tempfile::TempPath> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mut prefix = path.file_name().expect("a file has a name").to_owned();
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(path.file_name().expect("a file has a name"));
     prefix.push(".");
     let mut temp = tempfile::Builder::new()
         .prefix(&prefix)
@@ -765,10 +775,7 @@ pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
         .with_context(|| format!("create a file beside {}", path.display()))?;
     temp.write_all(text.as_bytes())
         .with_context(|| format!("write {}", temp.path().display()))?;
-    // Windows can't replace a file with one still open.
-    temp.into_temp_path()
-        .persist(path)
-        .with_context(|| format!("replace {}", path.display()))
+    Ok(temp.into_temp_path())
 }
 
 impl Authority for JoinedAuthority {
@@ -1811,6 +1818,31 @@ mod tests {
     use crate::report::{Body, Entry, Filter, Kind};
 
     const PIN: [u8; 32] = [0xab; 32];
+
+    #[test]
+    fn a_staging_file_left_by_a_killed_save_is_never_read_as_a_herd() {
+        let root = TempDir::new().unwrap();
+        let place = Place::new(root.path(), &PIN);
+        let synced = Synced {
+            cursor: 1,
+            state: json!({"ledger": {}, "paused": {"since": null, "reason": "lunch"}}),
+            publisher: None,
+            self_hosted: false,
+        };
+        place.save("alpha", &synced).unwrap();
+        let text = serde_json::to_string(&synced).unwrap();
+        let left = staged(&place.cursor("alpha"), &text)
+            .unwrap()
+            .keep()
+            .unwrap();
+
+        let herds: Vec<String> = place.saved().unwrap().into_keys().collect();
+        let paused = SyncedPaused(place).herds().unwrap();
+
+        assert!(left.exists());
+        assert_eq!(herds, ["alpha"]);
+        assert_eq!(paused, ["alpha"]);
+    }
 
     #[test]
     fn a_hosting_store_reads_each_pause_from_the_fold_as_last_synced_not_as_it_started() {
