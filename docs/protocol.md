@@ -109,7 +109,7 @@ write IDs. Clients act on the desktop through `request` events (below).
   the WebSocket upgrade, so tokens never appear in URLs.
 - Revoking a device (`loopherd authority revoke <device>`) invalidates its
   token at once. Each open socket rechecks its token every 100 ms, and
-  before each `request` write, so the device's sockets close with close
+  before each write, so the device's sockets close with close
   code `4401` within that, and its next request is refused. A socket that
   can't check its token, because the devices file can't be read, closes
   with `1011`.
@@ -147,10 +147,12 @@ beside the devices:
 ```
 
 - A person's `id` is stable and is the identity; `name` follows the
-  device-name rules and is unique; `github` is an optional linked login,
+  device-name rules and is unique ignoring case (D419), so `Alice` picks
+  `alice`; `github` is an optional linked login,
   never the identity; `removed_at` marks a removed person, who still names
   history. A device's `person` is that ID; `revoked_at` marks a revoked
-  device, whose token is refused. Times are RFC 3339, UTC, to the second.
+  device, whose token is refused, as is one whose `person` is no one on
+  record (D419). Times are RFC 3339, UTC, to the second.
 - `loopherd authority pair --person <name>` pairs the next device to that
   person, made an operator when no one has the name; its ID waits in
   `pairing.json` as `person`. Without `--person` the device goes to the
@@ -174,7 +176,10 @@ beside the devices:
   person's role before it is appended; one the role doesn't allow is
   refused with `forbidden` and never reaches the log, so nothing runs it.
   An operator's `request.done` is refused the same way: only an owner's
-  device answers a request (D334).
+  device answers a request (D334). Of the other event kinds an operator may
+  write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
+  own `feed` and `release` do; any other kind, or a body with none, is an
+  owner's and refused with `forbidden` (D419).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
@@ -464,7 +469,7 @@ wakes a `watch`.
   only the machine that claimed it. It is refused for a message the herd
   doesn't hold, one still waiting and one withdrawn. Once it is logged, the
   runner sends the `shepherd_reply` notification its host's `[notify]` asks
-  for, without the text (D419).
+  for, without the text (D420).
 
 ### Host verbs
 
@@ -782,9 +787,9 @@ and never opens the log socket (D332).
   `request.done` for that `seq` is in the log, holding the reply up to 25
   seconds for it, else `{"done": null}`.
 - **Every `/v1/phone/` endpoint above** needs a paired device's bearer
-  token, checked before a body is read and again before a held reply is
-  sent; without one it is `unauthorized` (401) and nothing is read or
-  written. Errors are the JSON objects below, with HTTP statuses:
+  token, checked before a body is read, again before what it asks is
+  written (D419), and again before a held reply is sent; without one it is
+  `unauthorized` (401) and nothing is written. Errors are the JSON objects below, with HTTP statuses:
   `bad_message`, `bad_write_id` and `bad_herd_name` 400, `forbidden` 403,
   `unknown_herd` 404, `write_id_reused` and `cursor_ahead` (an answer asked
   for a `seq` past the log's last) 409.
@@ -837,7 +842,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | 403 | frame, socket stays open | A `request` whose verb the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, or a socket write of a `shepherd.` event |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, or a socket write of a `shepherd.` event |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd; carries `host` |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
