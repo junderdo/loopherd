@@ -170,7 +170,7 @@ fn base(paths: &Paths, repo: &Path, name: &str, recorded: &Recorded) -> Option<(
     })
 }
 
-fn queue_source(herd_file: &str) -> Option<String> {
+pub(super) fn queue_source(herd_file: &str) -> Option<String> {
     let herd: toml::Table = herd_file.parse().ok()?;
     let source = herd.get("queue")?.get("source")?.as_str()?;
     // A CRLF herd file keeps its line endings inside multi-line strings.
