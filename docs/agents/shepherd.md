@@ -105,7 +105,8 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   notification. Tell the human, naming the holder: they ask the holder to
   unlock it, let it wait, or unlock it with `--force` themselves. Never run
   `--force` on your own. The round polls the path and resumes the wait
-  when it frees, so a waiting member never prints `stalled`. Past the
+  when it frees, so a waiting member never prints `stalled`. A card's wait
+  ends once the card leaves the queue (D435). Past the
   herd's `lock_wait_timeout` (default 24h) the wait comes back as a
   `question` for the human.
 
