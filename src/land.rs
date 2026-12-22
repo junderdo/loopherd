@@ -184,6 +184,9 @@ pub trait Herd {
     /// Why another machine's lead lands `branch`, whose member that lead's
     /// feed reaps; `None` when this one does.
     fn landed_elsewhere(&self, branch: &str) -> Result<Option<String>>;
+    /// Asks the human to merge `pr` at `sha`, with the merge line in the form
+    /// `init` writes into the lead's prompt.
+    fn merge_ask(&self, pr: u64, sha: &str) -> String;
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated>;
     /// Files a question for the human, as the lead's own.
     fn ask(&mut self, text: &str) -> Result<()>;
@@ -256,8 +259,8 @@ pub fn land(
     }
     if !herd.merges() {
         let text = format!(
-            "PR {pr} passed {gated} at {sha}; merge it with: \
-             gh pr merge {pr} --squash --match-head-commit {sha}"
+            "PR {pr} passed {gated} at {sha}; {}",
+            herd.merge_ask(pr, sha)
         );
         return match retried(herd, clock, |h| h.ask(&text)) {
             Retried::Done(()) => Ending::Asked,
@@ -577,7 +580,7 @@ impl Github for GhCli {
         let with_rollup = format!("{VIEW_FIELDS},statusCheckRollup");
         let unrolled = match self.gh(&["pr", "view", &pr, "--json", &with_rollup]) {
             Ok(json) => return parse_view(&json),
-            Err(e) if refused_the_token(&e) => e,
+            Err(e) if crate::github::refused_the_token(&format!("{e:#}")) => e,
             Err(e) => return Err(e),
         };
         let mut view = parse_view(&self.gh(&["pr", "view", &pr, "--json", VIEW_FIELDS])?)?;
@@ -625,12 +628,6 @@ impl GhCli {
         )?);
         Ok(checks)
     }
-}
-
-/// GitHub's refusal of a fine-grained token, as opposed to an outage or a
-/// rate limit, which must not drop the non-Actions checks the rollup holds.
-fn refused_the_token(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("Resource not accessible by personal access token")
 }
 
 /// Each workflow's newest run, and its newest uncancelled one when that differs:
@@ -942,6 +939,27 @@ impl Herd for BrokerHerd<'_> {
         )))
     }
 
+    fn merge_ask(&self, pr: u64, sha: &str) -> String {
+        let slug = crate::herd::repo(self.paths, self.herd)
+            .and_then(|repo| crate::github::github_com_origin(&repo))
+            .map(|origin| origin.slug);
+        let repo = slug.map_or(String::new(), |slug| format!(" --repo {slug}"));
+        let method = match crate::herd::declines_squash_merges(self.paths, self.herd) {
+            true => "--merge",
+            false => "--squash",
+        };
+        let merge = format!("gh pr merge {pr}{repo} {method}");
+        let pinned = format!("--match-head-commit {sha}");
+        if crate::herd::guards_by_credentials(self.paths, self.herd).unwrap_or(false) {
+            return format!("merge it from your own terminal with: {merge} --admin {pinned}");
+        }
+        let token = crate::herd::account_on_this_host(self.paths, self.herd)
+            .map_or(String::new(), |account| {
+                format!("GH_TOKEN=$(gh auth token --user {account}) ")
+            });
+        format!("merge it with: ! {token}{merge} {pinned}")
+    }
+
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
         let op = Op::Gate {
             rev: sha.into(),
@@ -1126,6 +1144,10 @@ mod tests {
 
         fn landed_elsewhere(&self, _: &str) -> Result<Option<String>> {
             Ok(self.landed_elsewhere.clone())
+        }
+
+        fn merge_ask(&self, pr: u64, sha: &str) -> String {
+            format!("merge {pr} at {sha} as the herd's account")
         }
 
         fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
@@ -1623,8 +1645,8 @@ mod tests {
         assert_eq!(
             herd.asked,
             [format!(
-                "PR 12 passed its checks and gate at {SHA}; merge it with: \
-                 gh pr merge 12 --squash --match-head-commit {SHA}"
+                "PR 12 passed its checks and gate at {SHA}; \
+                 merge 12 at {SHA} as the herd's account"
             )]
         );
         assert_eq!(github.merges(), Vec::<(u64, String)>::new());

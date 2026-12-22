@@ -105,7 +105,8 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   notification. Tell the human, naming the holder: they ask the holder to
   unlock it, let it wait, or unlock it with `--force` themselves. Never run
   `--force` on your own. The round polls the path and resumes the wait
-  when it frees, so a waiting member never prints `stalled`. Past the
+  when it frees, so a waiting member never prints `stalled`. A card's wait
+  ends once the card leaves the queue (D435). Past the
   herd's `lock_wait_timeout` (default 24h) the wait comes back as a
   `question` for the human.
 
@@ -221,6 +222,9 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
 - **A grill started on a `grill:batch` card**: it doesn't claim the card and
   tells the human in its pane to have you retire it. Run `loopherd retire
   --force --close grill-<n>`; the card stays in Backlog for feed's route.
+  Until you retire it, each feed prints `skipped: grill-batch-<n>'s worktree
+  <path> is in use by grill-<n>`: that's expected, not a fault to chase, and
+  the next feed after the retire starts `grill-batch-<n>`.
 - **Batch**, always unattended: a `grill:batch` card in Backlog is claimable, and
   the herd's routed queue
   ([examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))

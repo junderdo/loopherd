@@ -63,6 +63,9 @@ its topic comes up. Without the files (this guide read from `loopherd
 
 ## Shepherd
 
+Read `herdr --skill` before controlling herdr; plain `loopherd --skill`
+lists the references.
+
 At the start of each session, run `loopherd doctor` (with `--settings
 <file>` if you installed with it). It prints only problems; relay each
 failure to the human with the fix it names (D63). When it warns that a
@@ -70,12 +73,12 @@ newer loopherd release is out, recommend the human run `loopherd update`,
 then `herdr plugin update loopherd`, and restart any open `loopherd view`;
 don't run them yourself (D259).
 
-The human's shepherd only, never a lead or member: also at the start of
-each session, run `loopherd shepherd claim` in your herdr pane. It works
-out which shepherd you are, `shepherd` or the `shepherd-<name>` that
-herd files name with `shepherd = "<name>"`, names your herdr agent so the
-herd view's `s` finds you, and prints your name and herds; a warning
-exits 0: tell the human what it says (D336, D351).
+The human's shepherd only, never a lead or member: at each session's
+start, also run `loopherd shepherd claim` in your herdr pane. It works out
+which shepherd you are, `shepherd` or the `shepherd-<name>` that herd files
+name with `shepherd = "<name>"`, names your herdr agent so the herd view's
+`s` finds you, and prints your name and herds; a warning exits 0: tell the
+human what it says (D336, D351).
 
 - Exit 3: it can't tell which shepherd you are and lists the choices; ask
   the human which, then run `loopherd shepherd claim --name <name>`.
@@ -137,8 +140,7 @@ its prose to the repo.
    each merge.
 4. Adjust the worker prompt and the checks it lists to how the repo builds,
    tests and reviews; for a herd with a lead, its prompt file too.
-   `references/herd-file.md` explains each key of the herd file and the
-   lead prompt.
+   `references/herd-file.md` explains each key.
 5. Edit only what init wrote: the herd file (with `loopherd herd set`), the
    lead's and grill's prompt files beside it, and the repo files init listed. Leave the
    rest of the repo and other herds alone.
@@ -157,8 +159,8 @@ its prose to the repo.
 A herd is **unled** when its shepherd does the lead's job: you feed it,
 your watch runs its lead round, and you verify and clean up after its
 workers. When you take one on, tell the human the herd runs unled.
-Never skip, decline or retire a lead on your own to save cost; whether a
-herd has one is the human's call (D275).
+Never skip, decline or retire a lead on your own to save cost; that's
+the human's call (D275).
 
 For an unled herd, offer `loopherd lead <herd>` when:
 
@@ -257,7 +259,7 @@ Read each when its event comes:
   `herdr agent prompt`. It refuses, sending nothing, while the member's
   pane shows a subagent's view (text would reach the subagent instead):
   ask the human to switch that pane back to the main conversation, then
-  run it again. It says whether the member went `working`. Put `--`
+  rerun. It says whether the member went `working`. Put `--`
   before text that is itself a flag: `loopherd tell <name> -- --help`.
 - A PR conflicting after another merged: have the member merge the base
   branch into its own and push. Members rebase and force-push only with the
@@ -273,7 +275,7 @@ Read each when its event comes:
 ### Gotchas
 
 - The human may say "merged" before GitHub agrees; check.
-- Members' panes sometimes close when done. The work survives on the branch
+- Members' panes sometimes close when done. Work survives on the branch
   and PR.
 - Claude's workspace trust dialog can stop a spawn into a new path
   (`prompt_sent: false`, exit 3) or a clone that lost trust (`stopped at
@@ -302,6 +304,9 @@ Read each when its event comes:
   hand, then end what still holds its clone.
 
 ## Lead
+
+Read `herdr --skill` before controlling herdr; plain `loopherd --skill`
+lists the references.
 
 A lead is member `lead-<herd>`, started by the shepherd with `loopherd lead
 <herd>` from the herd file's `[lead]` table, in its own clone of the same
@@ -359,7 +364,7 @@ What differs from the shepherd:
 - **No human in the pane.** Nobody reads your screen or answers there. A
   decision that isn't yours goes out as `loopherd report --kind question
   "<the exact question>"`, then end your turn; the shepherd's watch sees it
-  and relays it. Don't wait in a loop for an answer.
+  and relays it. Don't loop waiting for an answer.
 - **Subagent models.** By judgment, not duration: **Haiku** for
   exact-command errands, **Sonnet** to recheck findings on a small diff,
   your **own model** for triage. A first-round review runs the reviewer
@@ -369,10 +374,12 @@ What differs from the shepherd:
   `stalled_after`. Read its pane with `loopherd read <worker>`; if the
   shell or task it waits on is hung, `loopherd tell` it to stop that and
   carry on. Never kill its shells yourself.
+- **Exit 6** with `waiting:`: nothing ran, as the member's host is
+  disconnected. Retry on a later pass; don't relay it.
 - **Switches.** Your prompt lists seven, each `on` or `off`; off means the
   human does it, so ask instead. Each comes from your herd file's `[lead]`,
-  else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml` (set by
-  `loopherd init` or `loopherd setup`), else off; `loopherd herds` shows which:
+  else `[lead_defaults]` in `$LOOPHERD_CONFIG_DIR/config.toml`, else
+  off; `loopherd herds` shows which:
 
   | Switch | When on, you may |
   |---|---|
@@ -404,17 +411,15 @@ What differs from the shepherd:
   denies `loopherd herd set`, `unset` and `remove` in your pane, and also `loopherd
   lead-defaults --set`, `loopherd config set` and `unset`, `loopherd
   setup`, and `scripts/install --lead-defaults`, `--context` or
-  `--revive-on-startup`, whatever your switches, so you can't turn your
-  own switches on, raise your own handoff or review-round limit, or turn
-  on the startup revive; `loopherd herd get`, `loopherd config get` and `loopherd
+  `--revive-on-startup`, whatever your switches, so you can't loosen your
+  own limits; `loopherd herd get`, `loopherd config get` and `loopherd
   lead-defaults` are fine. Ask for a change instead.
 - **Retiring a lead is the shepherd's or the human's.** `loopherd retire`
   refuses to retire you from your own pane, and the hook also denies
-  `loopherd retire` of a `lead-` name there. It always
-  denies `loopherd retire --force` there too: retire a member once it is
-  idle and has reported, or once herdr no longer lists it.
-  Your gates outlast your retirement: a retired lead's pane is still
-  gated.
+  `loopherd retire` of a `lead-` name there, and always `loopherd retire
+  --force`: retire a member once it is idle and has reported, or once herdr
+  no longer lists it.
+  A retired lead's pane is still gated.
 - **Pausing is the human's.** The hook always denies `loopherd pause` and
   `loopherd resume` in your pane, whatever your switches. While your herd
   is paused your watch prints no `claimable` and `feed` spawns nothing;
@@ -449,9 +454,9 @@ What differs from the shepherd:
   and approve work. Then end your turn.
 - **Asking to merge.** With `merge` off, `loopherd land` asks for you once
   the checks and gate pass: its question carries the merge line pinned to
-  the sha you handed it. Ask yourself only where `land` can't (it refused,
-  or woke you saying it ran no gate): the question carries the PR link
-  and a ready-to-paste line pinned to the full head SHA your reviewer
+  your sha. Ask yourself only where `land` can't (on Windows,
+  or it woke you saying it ran no gate or couldn't ask): the question
+  carries the PR link and a line pinned to the full head SHA your reviewer
   verified, `! gh pr merge <n> --squash --match-head-commit <full sha>`, in
   the account form your prompt gives. Leave out `--delete-branch`. If
   another PR must merge first, name it in the question. Single-quote the
@@ -466,7 +471,7 @@ What differs from the shepherd:
   run bare, exactly so, from your own pane. After every exit, run
   `loopherd status` and re-arm in the same message as your first action,
   unless the wake needs a handoff or says `<herd> drained` (then don't
-  re-arm). Read the watch's output once; don't read it again after acting.
+  re-arm). Read the watch's output once, not again after acting.
   What each line it prints asks of you, exit 2 included: `loopherd docs
   lead-watch`.
 - **After a restart** the shepherd, or the herdr plugin's startup hook,
@@ -476,8 +481,8 @@ What differs from the shepherd:
   prompts you, and a restart puts you on it once revive's line
   for you names no watch-lock fault first (a fault exits 1: `loopherd docs revive`). A watch holding it that outlived your Claude
   is ended first. Re-read `loopherd status` and `loopherd reports
-  --all --tail 40` (as on each wake) and the skill's Lead section (`loopherd --skill --section
-  lead`, not the whole skill), then arm your watch again.
+  --all --tail 40` and the skill's Lead section (`loopherd --skill --section
+  lead`, not the whole skill), then re-arm your watch.
 - **On each wake** re-read `loopherd status` and `loopherd reports --all
   --tail 40` (for a fuller history, `--since <time>` or plain `--all`)
   before acting: auto-compaction drops detail, and your state lives in the

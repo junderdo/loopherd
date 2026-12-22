@@ -350,6 +350,31 @@ impl Op {
         }
     }
 
+    /// Why no lead may run this operation as flagged, whichever member it names.
+    pub(crate) fn flag_refusal(&self) -> Option<&'static str> {
+        match self {
+            Op::Restart { force: true, .. } => Some(
+                "restart --force skips the checks that a member is finished since its handoff, \
+                 so the human forces a restart; restart it once its stop reads finished",
+            ),
+            Op::Retire { force: true, .. } => Some(
+                "retire --force skips the check that a member is finished, so the human forces \
+                 a retire; retire it once its stop reads finished",
+            ),
+            Op::Retire { tab: Some(_), .. } => Some(
+                "retire --tab closes a tab retire would keep, so the human confirms it is the \
+                 member's and closes it",
+            ),
+            Op::Release {
+                drop_branch: true, ..
+            } => Some(
+                "release --drop-branch deletes commits not on the base, so the human drops a \
+                 branch; release it plain or with --keep-branch",
+            ),
+            _ => None,
+        }
+    }
+
     /// The herd, host and request that carry this operation out on another
     /// machine, for a member that machine hosts or an add placed there;
     /// `None` runs it on this one, labelled `here`.
@@ -384,6 +409,7 @@ impl Op {
             };
             return Ok(Some((herd.clone(), host.clone(), request)));
         }
+        let lead = || ctx.caller.lead.as_ref().map(|lead| lead.name.clone());
         let (name, request) = match self {
             Op::Tell { name, text } => (
                 name,
@@ -400,6 +426,7 @@ impl Op {
                     member: name.clone(),
                     close: *close,
                     force: *force,
+                    lead: lead(),
                 },
             ),
             Op::Release {
@@ -412,6 +439,7 @@ impl Op {
                     member: name.clone(),
                     keep_branch: *keep_branch,
                     drop_branch: *drop_branch,
+                    lead: lead(),
                 },
             ),
             Op::Restart {
@@ -424,6 +452,7 @@ impl Op {
                     member: name.clone(),
                     force: *force,
                     resume_only: *resume_only,
+                    lead: lead(),
                 },
             ),
             _ => return Ok(None),
@@ -789,7 +818,7 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
         );
     };
     let started = SystemTime::now();
-    let member = gated_member(&*ctx.ledger, &repo, &lead.herd, &sha);
+    let member = gated_member(ctx, &repo, &lead.herd, &sha);
     let slug = format!("loopherd-gate-{}", lead.name);
     let merged = crate::worktree::merge_with_base(&repo, &slug, &sha, base)?;
     for left in &merged.left {
@@ -883,8 +912,8 @@ fn unlocked_edits(
              declare them in the card's locks: line, or take them with loopherd lock <path>"
         ),
         None => format!(
-            "no member's branch is at it, so nobody holds a lock on the lockable paths it \
-             changes:\n{unheld}\ngate it from the member's branch"
+            "no running member's branch is at it, nor that of a retired one still holding locks, \
+             so nobody holds a lock on the lockable paths it changes:\n{unheld}\ngate it from the member's branch"
         ),
     })
 }
@@ -914,30 +943,39 @@ fn land(ctx: &mut Ctx, pr: u64, sha: &str, sink: &mut dyn Sink) -> Result<i32> {
     Ok(0)
 }
 
-/// The unretired member of `herd` whose branch on origin points at `sha`,
-/// else the one whose branch has moved past it; two such name neither.
-fn gated_member(ledger: &dyn Ledger, repo: &Path, herd: &str, sha: &str) -> Option<String> {
+/// The member of `herd` whose branch on origin points at `sha`, else the one
+/// whose branch has moved past it; two such name neither. In each case an
+/// unretired member comes first, then a retired one whose locks were kept.
+fn gated_member(ctx: &Ctx, repo: &Path, herd: &str, sha: &str) -> Option<String> {
+    use crate::lfs_lock::LockServers;
     let branches = crate::worktree::origin_branches_containing(repo, sha).ok()?;
-    let entries = ledger.entries().ok()?;
-    let members: Vec<(&str, bool)> = entries
-        .values()
-        .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
-        .filter_map(|r| {
-            let branch = r.branch.as_deref()?;
-            let (tip, _) = branches.iter().find(|(_, name)| name == branch)?;
-            Some((r.name.as_str(), tip == sha))
-        })
-        .collect();
-    let only = |members: Vec<&str>| match members[..] {
-        [one] => Some(one.to_string()),
-        _ => None,
+    let entries = ctx.ledger.entries().ok()?;
+    let server = crate::lfs_lock::GitLfs.at(repo);
+    let keeps_locks = |member: &str| {
+        let holder = crate::lfs_lock::Taker { herd, member };
+        crate::lfs_lock::may_hold(&*server, &ctx.paths.state, holder)
     };
-    let at_tip = members
-        .iter()
-        .filter(|(_, at)| *at)
-        .map(|(n, _)| *n)
-        .collect();
-    only(at_tip).or_else(|| only(members.iter().map(|(n, _)| *n).collect()))
+    let only = |retired: bool, at_tip: bool| {
+        let members: Vec<&str> = entries
+            .values()
+            .filter(|r| r.retired == retired && r.herd.as_deref() == Some(herd))
+            .filter(|r| {
+                branches
+                    .iter()
+                    .any(|(tip, name)| r.branch.as_ref() == Some(name) && (!at_tip || tip == sha))
+            })
+            .map(|r| r.name.as_str())
+            .filter(|name| !retired || keeps_locks(name))
+            .collect();
+        match members[..] {
+            [one] => Some(one.to_string()),
+            _ => None,
+        }
+    };
+    only(false, true)
+        .or_else(|| only(true, true))
+        .or_else(|| only(false, false))
+        .or_else(|| only(true, false))
 }
 
 fn is_sha(rev: &str) -> bool {
@@ -1022,19 +1060,26 @@ fn feed(
     sink: &mut dyn Sink,
 ) -> Result<i32> {
     let req = feed_request(ctx, herd, dry_run, ready_timeout_secs)?;
+    let mut unsent = crate::feed::Unsent::default();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // A dry run changes nothing, so it must not block a real one.
         let lock = (!dry_run).then(|| ctx.locks.feed()).transpose()?;
         let inherited = ctx.inherited_workspace()?;
-        let mut fed =
-            crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
+        let mut fed = crate::feed::feed(
+            ctx.herdr,
+            ctx.ledger,
+            ctx.paths,
+            &req,
+            inherited.as_deref(),
+            &mut unsent,
+        )?;
         drop(lock);
-        crate::feed::send_elsewhere(&req, &mut fed);
+        crate::feed::send_elsewhere(&req, &mut fed, &mut unsent);
         for line in &fed.lines {
             sink.out(line);
         }
         let printed = fed.lines.len();
-        run_after_merge(ctx.ledger, &req, &mut fed)?;
+        run_after_merge(ctx.ledger, &req, &mut fed, &mut unsent)?;
         for line in &fed.lines[printed..] {
             sink.out(line);
         }
@@ -1056,7 +1101,7 @@ fn feed(
     };
     // A broker outlives its feeds, so no later feed would see these as interrupted.
     if let Some(why) = failed.filter(|_| !dry_run) {
-        for line in crate::feed::abandon(ctx.ledger, &req, &why) {
+        for line in crate::feed::abandon(ctx.ledger, &req, &why, &mut unsent) {
             sink.err(&line);
         }
     }
@@ -1107,6 +1152,7 @@ fn restart(
         }))
     };
     let caller = &ctx.caller;
+    let guard = ctx.guard();
     let req = RestartRequest {
         name,
         force,
@@ -1119,7 +1165,7 @@ fn restart(
         handoffs: ctx.handoffs,
         paths: ctx.paths,
         procs: ctx.procs,
-        caller: caller.lead.as_ref().map(|lead| lead.name.as_str()),
+        guard: &guard,
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
         live: &ctx.live,
@@ -1224,11 +1270,28 @@ fn retire(
 }
 
 /// Frees the LFS locks of `record`, retired without its change on the
-/// default branch, keeping those its unmerged commits touch.
+/// default branch, keeping those its unmerged commits touch, and asks about
+/// any failed unlock left if it was the herd's last open worker.
 fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
     let unmerged = || crate::lfs_lock::unmerged_of(record);
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
-    crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving)
+    let mut lines =
+        crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving);
+    lines.extend(ask_if_drained(ctx, record));
+    lines
+}
+
+/// Asks about the failed unlocks `record`'s leaving may have left in a herd
+/// with no open worker.
+fn ask_if_drained(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    crate::lfs_lock::ask_if_drained(
+        ctx.lfs,
+        &ctx.paths.state,
+        ctx.mailboxes,
+        &*ctx.ledger,
+        &record.repo,
+        record.herd.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Frees `name` where only a reservation holds it, before a request could go
@@ -1317,6 +1380,7 @@ fn release(
             &record,
             leaving,
         ));
+        lines.extend(ask_if_drained(ctx, &record));
     }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
@@ -1325,8 +1389,11 @@ fn release(
 impl Ctx<'_> {
     /// Refuses, for a broker, entries outside its lead's herd.
     fn guard(&self) -> Guard {
-        let lead = self.caller.lead.as_ref().map(|lead| lead.name.clone());
-        Guard::new(self.paths.clone(), lead)
+        let paths = self.paths.clone();
+        match self.caller.lead.clone() {
+            Some(lead) if lead.elsewhere => Guard::for_lead_elsewhere(paths, lead.name, lead.herd),
+            lead => Guard::new(paths, lead.map(|lead| lead.name)),
+        }
     }
 
     /// The workspace a new member joins when its herd names none: the caller's.
@@ -2224,6 +2291,7 @@ impl Broker<'_> {
             lead: Some(ForLead {
                 name: lead.into(),
                 herd: self.herd.into(),
+                elsewhere: false,
             }),
             requested: None,
             requester: None,
@@ -2256,36 +2324,8 @@ impl Broker<'_> {
             Reach::Member(target) | Reach::AnyMember(target) => target,
         };
         let retired_too = matches!(op.reach(), Reach::AnyMember(_));
-        if let Op::Restart { force: true, .. } = op {
-            return Ok(Some(
-                "restart --force skips the checks that a member is finished since its handoff, \
-                 so the human forces a restart; restart it once its stop reads finished"
-                    .into(),
-            ));
-        }
-        if let Op::Retire { force: true, .. } = op {
-            return Ok(Some(
-                "retire --force skips the check that a member is finished, so the human forces \
-                 a retire; retire it once its stop reads finished"
-                    .into(),
-            ));
-        }
-        if let Op::Retire { tab: Some(_), .. } = op {
-            return Ok(Some(
-                "retire --tab closes a tab retire would keep, so the human confirms it is the \
-                 member's and closes it"
-                    .into(),
-            ));
-        }
-        if let Op::Release {
-            drop_branch: true, ..
-        } = op
-        {
-            return Ok(Some(
-                "release --drop-branch deletes commits not on the base, so the human drops a \
-                 branch; release it plain or with --keep-branch"
-                    .into(),
-            ));
+        if let Some(why) = op.flag_refusal() {
+            return Ok(Some(why.into()));
         }
         let reach = format!("{lead} reaches only herd {herd}'s workers");
         if crate::context::is_shepherd(target) {
@@ -5124,11 +5164,28 @@ mod tests {
         lfs: &dyn crate::lfs_lock::LockServers,
         elsewhere: Option<&dyn Elsewhere>,
     ) -> Result<(i32, Kept)> {
-        let mut ledger = world.ledger();
+        let mut kept = Kept::default();
+        let ledger = &mut world.ledger();
+        let code = run_on(ledger, herdr, world, client, op, lfs, elsewhere, &mut kept)?;
+        Ok((code, kept))
+    }
+
+    /// Like `run_with_locks`, on `ledger`, leaving in `kept` what a failed run printed.
+    #[allow(clippy::too_many_arguments)]
+    fn run_on(
+        ledger: &mut dyn Ledger,
+        herdr: &FakeHerdr,
+        world: &World,
+        client: Option<&Client>,
+        op: &Op,
+        lfs: &dyn crate::lfs_lock::LockServers,
+        elsewhere: Option<&dyn Elsewhere>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
         let mut ctx = Ctx {
             shepherd: &crate::authority::MemShepherd::default(),
             herdr,
-            ledger: &mut ledger,
+            ledger,
             paths: &world.paths,
             mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
@@ -5155,9 +5212,7 @@ mod tests {
             elsewhere,
             reserve: None,
         };
-        let mut kept = Kept::default();
-        let code = run(&mut ctx, client, op, &mut kept)?;
-        Ok((code, kept))
+        run(&mut ctx, client, op, kept)
     }
 
     /// A machine labelled `desk` that answers each request it is handed to send with `done`.
@@ -5166,6 +5221,11 @@ mod tests {
         sent: Mutex<Vec<(String, String, requests::Request)>>,
         waits: Mutex<Vec<Duration>>,
         joined: bool,
+        /// Whether it hosts its herds on a remote authority rather than serving one.
+        remote: bool,
+        /// Where to look, at each send, for whether a feed holds its lock.
+        locks: Option<crate::brief_lock::FileLocks>,
+        feeding: Mutex<Vec<bool>>,
         /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
         fold: Mutex<serde_json::Value>,
         reserved: Vec<Unrecorded>,
@@ -5182,6 +5242,9 @@ mod tests {
                 sent: Mutex::default(),
                 waits: Mutex::default(),
                 joined: false,
+                remote: false,
+                locks: None,
+                feeding: Mutex::default(),
                 fold: Mutex::default(),
                 reserved: vec![],
             }
@@ -5236,7 +5299,7 @@ mod tests {
         }
 
         fn serves(&self) -> bool {
-            true
+            !self.remote
         }
 
         fn joined(&self) -> bool {
@@ -5250,6 +5313,9 @@ mod tests {
             request: &requests::Request,
             wait: Duration,
         ) -> Result<Done> {
+            if let Some(locks) = &self.locks {
+                self.feeding.lock().unwrap().push(locks.feeding().unwrap());
+            }
             self.waits.lock().unwrap().push(wait);
             let sent = (herd.into(), host.into(), request.clone());
             self.sent.lock().unwrap().push(sent);
@@ -5334,6 +5400,155 @@ mod tests {
         record
     }
 
+    /// A member of herd h on laptop whose done check passes at the next feed.
+    fn finished_on_laptop(world: &World) {
+        let file = world.paths.herds_dir().join("h.toml");
+        let herd = std::fs::read_to_string(&file).unwrap();
+        let checked = herd.replace("[queue]", "done = \"true\"\n[queue]");
+        std::fs::write(file, checked).unwrap();
+        let mut finished = on("laptop", "lh-1");
+        finished.template = Some("pr".into());
+        finished.params = Some([("number".to_string(), "1".to_string())].into());
+        world.add(finished);
+    }
+
+    fn feed_op() -> Op {
+        Op::Feed {
+            herd: "h".into(),
+            dry_run: false,
+            ready_timeout_secs: 60,
+        }
+    }
+
+    #[test]
+    fn a_feed_sends_to_another_host_only_once_its_lock_is_released() {
+        let world = World::new();
+        finished_on_laptop(&world);
+        let laptop = Sends {
+            locks: Some(world.paths.locks()),
+            ..Sends::answering(0, "retired lh-1; tab closed")
+        };
+
+        let (code, kept) = reaching(&world, &laptop, &feed_op()).unwrap();
+
+        assert_eq!(
+            (code, kept.out[0].as_str()),
+            (0, "retired lh-1; tab closed")
+        );
+        assert_eq!(*laptop.feeding.lock().unwrap(), [false]);
+    }
+
+    #[test]
+    fn a_feed_on_a_machine_that_serves_no_authority_leaves_remote_members_alone() {
+        let world = World::new();
+        finished_on_laptop(&world);
+        let laptop = Sends {
+            remote: true,
+            ..Sends::answering(0, "retired lh-1; tab closed")
+        };
+
+        let (code, kept) = reaching(&world, &laptop, &feed_op()).unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            kept.out[0],
+            "left lh-1: it runs on laptop, which this feed doesn't reach"
+        );
+        assert_eq!(laptop.sent(), []);
+    }
+
+    struct RefusesUpdateOf(FileLedger, &'static str);
+
+    impl Ledger for RefusesUpdateOf {
+        fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+            self.0.entries()
+        }
+
+        fn record(&mut self, record: AgentRecord) -> Result<()> {
+            self.0.record(record)
+        }
+
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            if name == self.1 {
+                bail!("disk full")
+            }
+            self.0.update(name, change)
+        }
+
+        fn remove_herd(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            unreachable!()
+        }
+
+        fn started(
+            &mut self,
+            mailboxes: &dyn Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_feed_that_fails_after_queueing_a_remote_note_still_sends_it_or_warns_naming_it() {
+        use crate::ledger::AfterMerge;
+        let unsent = "warning: note to lh-1's mailbox on laptop: refused: host laptop is not \
+                      connected";
+        for (done, warned) in [
+            (requests::Done::not_connected("laptop"), vec![unsent]),
+            (Sends::answering(0, "").done, vec![]),
+        ] {
+            let world = World::new();
+            let exited = Process { pid: 8, start: 80 };
+            for name in ["lh-1", "lh-2"] {
+                let mut interrupted = on("laptop", name);
+                interrupted.after_merge = Some(AfterMerge::Pending { owner: exited });
+                world.add(interrupted);
+            }
+            let laptop = Sends {
+                done,
+                ..Sends::answering(0, "")
+            };
+            let mut ledger = RefusesUpdateOf(world.ledger(), "lh-2");
+            let mut kept = Kept::default();
+
+            let failed = run_on(
+                &mut ledger,
+                &FakeHerdr::new(&[]),
+                &world,
+                None,
+                &feed_op(),
+                &crate::lfs_lock::GitLfs,
+                Some(&laptop),
+                &mut kept,
+            );
+
+            assert_eq!(format!("{:#}", failed.unwrap_err()), "ledger: disk full");
+            assert_eq!(
+                world.ledger().entries().unwrap()["lh-1"].after_merge,
+                Some(AfterMerge::Noted)
+            );
+            let note = requests::Request::Note {
+                member: "lh-1".into(),
+                created: Some(on("laptop", "lh-1").created),
+                text: "after_merge interrupted: the feed running it exited before noting an \
+                       outcome; check what ran and finish its commands by hand"
+                    .into(),
+            };
+            assert_eq!(laptop.sent(), [("h".into(), "laptop".into(), note)]);
+            assert_eq!(kept.err, warned);
+        }
+    }
+
     #[test]
     fn a_joined_machine_tells_a_member_elsewhere_but_retires_releases_and_restarts_only_its_own() {
         let world = World::new();
@@ -5402,16 +5617,19 @@ mod tests {
                     member: member(),
                     close: true,
                     force: false,
+                    lead: None,
                 }),
                 to_laptop(requests::Request::Release {
                     member: member(),
                     keep_branch: false,
                     drop_branch: false,
+                    lead: None,
                 }),
                 to_laptop(requests::Request::Restart {
                     member: member(),
                     force: true,
                     resume_only: false,
+                    lead: None,
                 }),
             ]
         );
@@ -5442,6 +5660,14 @@ mod tests {
         let told = world.client().call(&tell("lh-1", "rebase")).unwrap();
         let elsewhere = world.client().call(&tell("lh-9", "rebase")).unwrap_err();
         let added = world.client().call(&add).unwrap_err();
+        let restart = Op::Restart {
+            name: "lh-1".into(),
+            force: false,
+            resume_only: false,
+        };
+        for op in [release_op("lh-1", false), restart] {
+            world.client().call(&op).unwrap();
+        }
 
         assert_eq!(told.0, "told lh-1; it's working");
         assert_eq!(
@@ -5452,13 +5678,75 @@ mod tests {
             format!("{added:#}").contains("refused: a lead adds members on its herd's host alone"),
             "{added:#}"
         );
-        assert_eq!(laptop.sent().len(), 1);
+        let sent: Vec<requests::Request> = laptop.sent().into_iter().map(|(.., r)| r).collect();
+        let lead = Some("lead-h".to_string());
+        assert_eq!(
+            sent[1..],
+            [
+                requests::Request::Release {
+                    member: "lh-1".into(),
+                    keep_branch: false,
+                    drop_branch: false,
+                    lead: lead.clone(),
+                },
+                requests::Request::Restart {
+                    member: "lh-1".into(),
+                    force: false,
+                    resume_only: false,
+                    lead,
+                },
+            ]
+        );
         // Within the 120s the lead waits for a tell, whose lane the broker holds meanwhile.
         assert!(
             laptop.waits()[0] < Duration::from_secs(120),
             "{:?}",
             laptop.waits()
         );
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_leads_retire_release_and_restart_wait_for_a_disconnected_host_too() {
+        let world = World::new();
+        world.add(on("laptop", "lh-1"));
+        let laptop = Arc::new(Sends::answering(0, "ran on laptop"));
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+        let restart = Op::Restart {
+            name: "lh-1".into(),
+            force: false,
+            resume_only: false,
+        };
+
+        for (step, op) in [
+            ("retire", retire_op("lh-1", true, false)),
+            ("release", release_op("lh-1", false)),
+            ("restart", restart),
+        ] {
+            let sent_before = laptop.sent().len();
+            laptop.laptop(false);
+            let (out, err, code) = world.client().call(&op).unwrap();
+            let wait_while_away = laptop.waiting();
+            let sent_while_away = laptop.sent().len() - sent_before;
+            laptop.laptop(true);
+            let back = world.client().call(&op).unwrap();
+
+            let line = format!(
+                "waiting: {step} for lh-1, laptop disconnected since 2026-12-19T10:00:00Z; \
+                 try it again on a later pass"
+            );
+            assert_eq!((out, err, code), (String::new(), line, WAITING_EXIT));
+            assert_eq!(
+                wait_while_away,
+                serde_json::json!({"lh-1": {"step": step, "host": "laptop"}})
+            );
+            assert_eq!(sent_while_away, 0, "{step}");
+            assert_eq!((back.0.as_str(), back.2), ("ran on laptop", 0), "{step}");
+            assert_eq!(laptop.sent().len() - sent_before, 1, "{step}");
+            assert_eq!(laptop.waiting(), serde_json::json!({}), "{step}");
+        }
         world.retire("lead-h");
         let (served, _) = serving.join().unwrap();
         served.unwrap();
@@ -6081,6 +6369,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_unlock_as_the_last_worker_is_retired_or_released_is_asked_about() {
+        let release = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+        for (op, retired) in [
+            (retire_op("pr-1", false, true), false),
+            (retire_op("pr-1", true, true), false),
+            (release, true),
+        ] {
+            let locked = Locked::new("notes.txt", retired);
+            locked.server.fail_unlock("L1");
+
+            let kept = locked.run(&op);
+
+            assert_eq!(locked.locked(), ["art/a.psd"], "{:?}", kept.out);
+            let questions = locked.questions();
+            assert_eq!(questions.len(), 1, "{:?}", kept.out);
+            assert!(questions[0].contains("art/a.psd (L1)"), "{questions:?}");
+        }
+    }
+
+    #[test]
     fn retiring_a_member_with_no_unmerged_commits_on_its_locked_paths_unlocks_them() {
         let locked = Locked::new("notes.txt", false);
 
@@ -6357,6 +6669,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },
@@ -6534,6 +6847,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },
@@ -6597,6 +6911,7 @@ mod tests {
                 lead: Some(ForLead {
                     name: "lead-h".into(),
                     herd: "h".into(),
+                    elsewhere: false,
                 }),
                 requester: None,
             },
@@ -11453,6 +11768,26 @@ mod tests {
         (world, repo)
     }
 
+    fn edit_herd(world: &World, edit: impl FnOnce(&str) -> String) {
+        let file = world.paths.herds_dir().join("h.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(file, edit(&text)).unwrap();
+    }
+
+    fn record_account(world: &World, login: &str) {
+        edit_herd(world, |text| format!("gh_account = \"{login}\"\n{text}"));
+    }
+
+    /// Gives `repo` the origin `acme/widgets` on github.com, still fetched from the local one.
+    fn origin_on_github(world: &World, repo: &Path) {
+        use crate::worktree::testing::git_in;
+        let url = "https://github.com/acme/widgets.git";
+        let local = world.repos.path().join("origin.git");
+        let instead = format!("url.{}.insteadOf", local.display());
+        git_in(repo, &["config", &instead, url]);
+        git_in(repo, &["config", "remote.origin.url", url]);
+    }
+
     /// Commits `file` on `branch` of the seed beside origin and pushes it there.
     fn push_file(world: &World, branch: &str, file: &str) -> String {
         push_file_on(world, branch, "main", file)
@@ -11891,7 +12226,9 @@ mod tests {
     #[test]
     fn a_land_gates_through_the_broker_s_gate_lane_and_with_merge_off_asks_the_human() {
         use crate::authority::Gates;
-        let (world, _) = gating_world(&["true"]);
+        let (world, repo) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        origin_on_github(&world, &repo);
         let mut worker = member("lh-1", Some("h"));
         worker.branch = Some("feat/x".into());
         world.add(worker);
@@ -11940,13 +12277,69 @@ mod tests {
             Some(
                 format!(
                     "PR 12 passed its checks and gate at {head}; merge it with: \
-                     gh pr merge 12 --squash --match-head-commit {head}"
+                     ! GH_TOKEN=$(gh auth token --user acme) gh pr merge 12 \
+                     --repo acme/widgets --squash --match-head-commit {head}"
                 )
                 .as_str()
             )
         );
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    /// What a land of `world`'s herd says to ask for PR 12's merge at `abc`.
+    fn merge_ask(world: &World) -> String {
+        use crate::land::Herd;
+        crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &world.ledger(),
+            mailboxes: &crate::report::FileMailboxes::in_state(world.paths.state_dir()),
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        }
+        .merge_ask(12, "abc")
+    }
+
+    #[test]
+    fn a_credentials_herd_s_land_asks_for_an_admin_merge_from_the_human_s_own_terminal() {
+        let (world, repo) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        origin_on_github(&world, &repo);
+        edit_herd(&world, |text| {
+            format!("{text}merge_guard = \"credentials\"\n")
+        });
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it from your own terminal with: gh pr merge 12 --repo acme/widgets \
+             --squash --admin --match-head-commit abc"
+        );
+    }
+
+    #[test]
+    fn a_herd_that_declined_squash_merges_asks_for_a_merge_commit() {
+        let (world, _) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        edit_herd(&world, |text| {
+            format!("declined = [\"squash-merge\"]\n{text}")
+        });
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it with: ! GH_TOKEN=$(gh auth token --user acme) gh pr merge 12 \
+             --merge --match-head-commit abc"
+        );
+    }
+
+    #[test]
+    fn a_herd_with_no_account_or_github_origin_asks_with_a_merge_line_that_names_neither() {
+        let (world, _) = gating_world(&["true"]);
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it with: ! gh pr merge 12 --squash --match-head-commit abc"
+        );
     }
 
     #[test]
@@ -12261,11 +12654,85 @@ mod tests {
         assert_eq!(code, 1);
         assert!(
             out.contains(
-                ": failed: no member's branch is at it, so nobody holds a lock on \
-                 the lockable paths it changes:\nhero.psd\n"
+                ": failed: no running member's branch is at it, nor that of a retired one \
+                 still holding locks, so nobody holds a lock on the lockable paths it \
+                 changes:\nhero.psd\n"
             ),
             "{out}"
         );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_fails_a_pr_that_unmarks_a_lockable_path_and_edits_it_with_no_lock() {
+        let (world, _) = lockable_gating_world();
+        let unmarked = [(".gitattributes", "*.psd binary\n"), ("hero.psd", "new\n")];
+        let pr = push_files(&world, "feat/x", "main", &unmarked);
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("lh-1 changes lockable paths it holds no LFS lock on:\nhero.psd\n"),
+            "{out}"
+        );
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_fails_a_pr_that_marks_a_path_lockable_and_edits_it_with_no_lock() {
+        let (world, _) = lockable_gating_world();
+        let marked = [
+            (".gitattributes", "*.psd lockable\nfrom-main lockable\n"),
+            ("hero.psd", "old\n"),
+            ("from-main", "new\n"),
+        ];
+        push_files(&world, "main", "main", &[("from-main", "old\n")]);
+        let pr = push_files(&world, "feat/x", "main", &marked);
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("no LFS lock on:\nfrom-main\n"), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_finds_the_retired_member_whose_kept_lock_covers_the_branch() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-1");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        world.retire("lh-1");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_prefers_a_retired_lock_holder_at_the_head_to_a_member_stacked_past_it() {
+        let (world, repo) = lockable_gating_world();
+        hold_lock(&world, &repo, "hero.psd", "lh-1");
+        let pr = push_file(&world, "feat/x", "hero.psd");
+        world.retire("lh-1");
+        let mut stacked = member("lh-2", Some("h"));
+        stacked.branch = Some("feat/y".into());
+        world.add(stacked);
+        push_file_on(&world, "feat/y", "feat/x", "child");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!((code, out.ends_with(": pass")), (0, true), "{out}");
+        world.retire("lh-2");
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

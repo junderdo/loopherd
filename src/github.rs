@@ -231,6 +231,12 @@ impl crate::doctor::Rulesets for GhCli {
     }
 }
 
+/// `gh` said GitHub refused a fine-grained token a permission, as opposed to
+/// an outage, a rate limit or an SSO block, which granting one can't fix.
+pub fn refused_the_token(said: &str) -> bool {
+    said.contains("Resource not accessible by personal access token")
+}
+
 impl crate::doctor::TokenReads for GhCli {
     fn refused(&self, repo: &Path, token: &Path) -> Result<Vec<String>> {
         let slug = github_com_origin(repo)?.slug;
@@ -245,7 +251,7 @@ impl crate::doctor::TokenReads for GhCli {
                 true => Ok(Ok(String::from_utf8_lossy(&output.stdout)
                     .trim()
                     .to_string())),
-                false if said.contains("HTTP 403") => Ok(Err(said)),
+                false if refused_the_token(&said) => Ok(Err(said)),
                 false => bail!("{}: {said}", shown(args)),
             }
         };
@@ -819,6 +825,33 @@ mod tests {
              github_pat_1 api repos/o/r/actions/runs?per_page=1\n\
              github_pat_1 api repos/o/r/commits/trunk/status?per_page=1\n"
         );
+    }
+
+    #[test]
+    fn a_403_that_is_no_refusal_of_the_permission_is_an_error_in_ghs_words() {
+        let rate_limit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)";
+        let sso = "gh: Resource protected by organization SAML enforcement. You must grant \
+                   your Personal Access token access to this organization. (HTTP 403)";
+        for said in [rate_limit, sso] {
+            let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+            let script = format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                 *default_branch) echo trunk ;;\n\
+                 *) echo '{said}' >&2; exit 1 ;;\n\
+                 esac\n"
+            );
+            crate::test_fakes::executable(&gh.program, script);
+            let token = dir.path().join("h.token");
+            std::fs::write(&token, "github_pat_1").unwrap();
+
+            let answer = crate::doctor::TokenReads::refused(&gh, dir.path(), &token);
+
+            assert_eq!(
+                answer.map_err(|e| format!("{e:#}")),
+                Err(format!("gh api repos/o/r/actions/runs?per_page=1: {said}"))
+            );
+        }
     }
 
     #[test]

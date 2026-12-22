@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::broker::{self, LiveSession, SpawnWaiter};
-use crate::feed::{CheckedBy, Reserved};
+use crate::feed::{CheckedBy, ForLead, Reserved};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
@@ -119,23 +119,31 @@ pub enum Request {
         member: String,
         close: bool,
         force: bool,
+        /// The lead whose broker sent it, held here to the checks its own broker makes.
+        lead: Option<String>,
     },
     Release {
         member: String,
         keep_branch: bool,
         drop_branch: bool,
+        lead: Option<String>,
     },
     Restart {
         member: String,
         force: bool,
         resume_only: bool,
+        lead: Option<String>,
     },
     Note {
         member: String,
+        /// The `created` of the run it is for; `None` from a loopherd that sends none.
+        created: Option<String>,
         text: String,
     },
     Reap {
         member: String,
+        /// As a `Note`'s.
+        created: Option<String>,
         outcome: Outcome,
     },
     Reserve {
@@ -263,6 +271,11 @@ impl Request {
     }
 
     pub fn body(&self) -> Value {
+        fn set_lead(body: &mut Value, lead: &Option<String>) {
+            if let Some(lead) = lead {
+                body["lead"] = json!(lead);
+            }
+        }
         let mut body = json!({"kind": "request", "verb": self.verb()});
         match self {
             Request::Tell { member, text } => {
@@ -307,37 +320,57 @@ impl Request {
                 member,
                 close,
                 force,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["close"] = json!(close);
                 body["force"] = json!(force);
+                set_lead(&mut body, lead);
             }
             Request::Release {
                 member,
                 keep_branch,
                 drop_branch,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["keep_branch"] = json!(keep_branch);
                 body["drop_branch"] = json!(drop_branch);
+                set_lead(&mut body, lead);
             }
             Request::Restart {
                 member,
                 force,
                 resume_only,
+                lead,
             } => {
                 body["member"] = json!(member);
                 body["force"] = json!(force);
                 if *resume_only {
                     body["resume_only"] = json!(true);
                 }
+                set_lead(&mut body, lead);
             }
-            Request::Note { member, text } => {
+            Request::Note {
+                member,
+                created,
+                text,
+            } => {
                 body["member"] = json!(member);
+                if let Some(created) = created {
+                    body["created"] = json!(created);
+                }
                 body["text"] = json!(text);
             }
-            Request::Reap { member, outcome } => {
+            Request::Reap {
+                member,
+                created,
+                outcome,
+            } => {
                 body["member"] = json!(member);
+                if let Some(created) = created {
+                    body["created"] = json!(created);
+                }
                 body["outcome"] = json!(outcome);
             }
             Request::Reserve { member, card } => {
@@ -388,6 +421,7 @@ impl Request {
         let text = |key: &str| needed::<String>(body, key, "a string");
         let flag = |key: &str| needed::<bool>(body, key, "true or false");
         let number = |key: &str| needed::<u64>(body, key, "a whole number");
+        let lead = || needed::<Option<String>>(body, "lead", "a lead's name, when one sent it");
         let ready_timeout = || match number("ready_timeout")? {
             secs if secs <= broker::MAX_READY_TIMEOUT_SECS => Ok(secs),
             secs => Err(format!(
@@ -454,24 +488,29 @@ impl Request {
                 member: text("member")?,
                 close: flag("close")?,
                 force: flag("force")?,
+                lead: lead()?,
             }),
             Some("release") => Ok(Request::Release {
                 member: text("member")?,
                 keep_branch: flag("keep_branch")?,
                 drop_branch: flag("drop_branch")?,
+                lead: lead()?,
             }),
             Some("restart") => Ok(Request::Restart {
                 member: text("member")?,
                 force: flag("force")?,
                 resume_only: needed::<Option<bool>>(body, "resume_only", "true or false")?
                     .unwrap_or(false),
+                lead: lead()?,
             }),
             Some("note") => Ok(Request::Note {
                 member: text("member")?,
+                created: needed(body, "created", "a string")?,
                 text: text("text")?,
             }),
             Some("reap") => Ok(Request::Reap {
                 member: text("member")?,
+                created: needed(body, "created", "a string")?,
                 outcome: match body["outcome"].as_str() {
                     Some("merged") => Outcome::Merged,
                     Some("closed") => Outcome::Closed,
@@ -934,7 +973,7 @@ pub fn send(
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
-            Err(_) => return Err(unanswered(herd, seq, compacted)),
+            Err(_) => return Err(unanswered(herd, seq, compacted).into()),
         }
     }
 }
@@ -947,19 +986,31 @@ fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<E
     }
 }
 
-fn unanswered(herd: &str, seq: u64, compacted: bool) -> anyhow::Error {
-    match compacted {
-        true => anyhow!(
+fn unanswered(herd: &str, seq: u64, compacted: bool) -> Unanswered {
+    Unanswered(match compacted {
+        true => format!(
             "no answer to request {seq} in herd {herd} could be read: the herd's log was \
              compacted meanwhile, which may have dropped it; the host runs the request once, \
              and `loopherd status` shows the herd as it is now"
         ),
-        false => anyhow!(
+        false => format!(
             "the host hasn't answered request {seq} in herd {herd} yet; \
              it runs it once, and `loopherd watch` shows when it's done"
         ),
+    })
+}
+
+/// The error of a request its host left unanswered for as long as its sender waits.
+#[derive(Debug)]
+pub struct Unanswered(pub String);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for Unanswered {}
 
 /// Makes this run's write IDs: the device's name, a random part and a counter (`docs/protocol.md`, "Write IDs").
 pub struct WriteIds {
@@ -1260,7 +1311,7 @@ impl Desk<'_> {
                 self.op(&op, Some(actor.requester), Some(&arbiter), &mut kept)
             }
             Request::Reserve { member, card } => self
-                .reserve(log, herd, &member, &card, &actor, &mut kept)
+                .reserve(log, &member, &card, &actor, &mut kept)
                 .map(|(code, event)| {
                     logged = event;
                     code
@@ -1476,6 +1527,17 @@ impl Desk<'_> {
                 .push(format!("refused: only an owner may {}", request.verb()));
             return Ok(REFUSED);
         }
+        let lead = match &request {
+            Request::Retire { lead, .. }
+            | Request::Release { lead, .. }
+            | Request::Restart { lead, .. } => lead.clone(),
+            _ => None,
+        };
+        let lead = lead.map(|name| ForLead {
+            name,
+            herd: herd.into(),
+            elsewhere: true,
+        });
         let member = match &request {
             Request::Retire { member, .. }
             | Request::Release { member, .. }
@@ -1491,8 +1553,18 @@ impl Desk<'_> {
             },
             None => None,
         };
+        if let Request::Note { created, .. } | Request::Reap { created, .. } = &request
+            && let (Some(meant), Some(record)) = (created, &record)
+            && *meant != record.created
+        {
+            kept.0.push(format!(
+                "refused: {} is a newer run, created {}, than the one created {meant}",
+                record.name, record.created
+            ));
+            return Ok(REFUSED);
+        }
         let op = match (request, record) {
-            (Request::Note { member, text }, _) => {
+            (Request::Note { member, text, .. }, _) => {
                 let entry = Entry::new(SystemTime::now(), crate::report::Body::Note { text });
                 self.authority.mailboxes().append(&member, &entry)?;
                 return Ok(0);
@@ -1523,6 +1595,7 @@ impl Desk<'_> {
                 member,
                 close,
                 force,
+                ..
             } => broker::Op::Retire {
                 name: member,
                 close,
@@ -1533,6 +1606,7 @@ impl Desk<'_> {
                 member,
                 keep_branch,
                 drop_branch,
+                ..
             } => broker::Op::Release {
                 name: member,
                 keep_branch,
@@ -1542,6 +1616,7 @@ impl Desk<'_> {
                 member,
                 force,
                 resume_only,
+                ..
             } => broker::Op::Restart {
                 name: member,
                 force,
@@ -1549,7 +1624,11 @@ impl Desk<'_> {
             },
             other => bail!("{} isn't a member verb", other.verb()),
         };
-        self.op(&op, Some(actor.requester.clone()), None, kept)
+        if let Some(why) = lead.as_ref().and_then(|_| op.flag_refusal()) {
+            kept.0.push(format!("refused: {why}"));
+            return Ok(REFUSED);
+        }
+        self.op_for(lead, &op, Some(actor.requester.clone()), None, kept)
     }
 
     /// Retires `record`, which feed on the herd's host found finished as
@@ -1580,6 +1659,14 @@ impl Desk<'_> {
             }
         };
         out.extend(freed);
+        out.extend(crate::lfs_lock::ask_if_drained(
+            self.lfs,
+            &self.paths.state,
+            a.mailboxes(),
+            &*ledger,
+            &record.repo,
+            record.herd.as_deref().unwrap_or_default(),
+        ));
         kept.0.push(out.join("; "));
         code
     }
@@ -1720,7 +1807,6 @@ impl Desk<'_> {
     fn reserve(
         &self,
         log: &dyn HerdLog,
-        herd: &str,
         member: &str,
         card: &str,
         actor: &Actor,
@@ -1736,7 +1822,7 @@ impl Desk<'_> {
             return Ok((REFUSED, None));
         }
         let now = SystemTime::now();
-        if let Some(holder) = self.holder(log, herd, member, Some(device), now)? {
+        if let Some(holder) = self.holder(log, member, Some(device), now)? {
             kept.0.push(reserved_by(member, &holder));
             return Ok((REFUSED, None));
         }
@@ -1908,39 +1994,53 @@ impl Desk<'_> {
         (self.notify)(&[waiting], &config, self.authority.mailboxes());
     }
 
-    /// Who holds `member`'s name at `now`: its unretired record's host, else
-    /// a reservation's. `device`'s own never holds it, and with no `device`
-    /// this host's holds it only while live.
+    /// Who holds `member`'s name at `now`: its unreleased record's host, else
+    /// a reservation's in any herd. `device`'s own never holds it, and with no
+    /// `device` this host's holds it only while live.
     fn holder(
         &self,
         log: &dyn HerdLog,
-        herd: &str,
         member: &str,
         device: Option<&str>,
         now: SystemTime,
     ) -> Result<Option<String>> {
         let ledger = self.authority.ledger();
         let entries = ledger.entries()?;
-        if let Some(record) = entries.get(member).filter(|r| !r.retired) {
+        if let Some(record) = entries.get(member).filter(|r| r.released_at.is_none()) {
             let host = record.host.as_deref().or(ledger.host());
             return Ok(Some(host.unwrap_or("the herd's host").into()));
         }
-        let state = match log.snapshot(herd) {
-            Ok(snapshot) => snapshot.state,
-            Err(LogError::UnknownHerd(_)) => Value::Null,
-            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
-        };
         let holds = |reserved: &crate::herd_state::Reservation| match device {
             Some(device) => reserved.host != device,
             None => reserved.live || Some(reserved.host) != ledger.host(),
         };
-        Ok(crate::herd_state::reservation(&state, member, now)
-            .filter(holds)
-            .map(|reserved| reserved.holder()))
+        for herd in log.herds().map_err(|e| anyhow!(e).context("list herds"))? {
+            let state = log
+                .snapshot(&herd)
+                .map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?
+                .state;
+            let reserved = crate::herd_state::reservation(&state, member, now).filter(holds);
+            if let Some(reserved) = reserved {
+                return Ok(Some(reserved.holder()));
+            }
+        }
+        Ok(None)
     }
 
     fn op(
         &self,
+        op: &broker::Op,
+        requester: Option<Requester>,
+        reserve: Option<&dyn crate::feed::Reserve>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
+        self.op_for(None, op, requester, reserve, kept)
+    }
+
+    /// Runs `op` with the reach of `lead`, whose broker asked for it, or with an owner's.
+    fn op_for(
+        &self,
+        lead: Option<ForLead>,
         op: &broker::Op,
         requester: Option<Requester>,
         reserve: Option<&dyn crate::feed::Reserve>,
@@ -1966,7 +2066,7 @@ impl Desk<'_> {
                 lineage: vec![],
                 workspace: None,
                 process: self.process,
-                lead: None,
+                lead,
                 requested: None,
                 requester,
             },
@@ -2003,10 +2103,10 @@ struct Arbiter<'a> {
 }
 
 impl crate::feed::Reserve for Arbiter<'_> {
-    fn reserve(&self, herd: &str, member: &str, _card: &str) -> Result<(Reserved, CheckedBy)> {
+    fn reserve(&self, _herd: &str, member: &str, _card: &str) -> Result<(Reserved, CheckedBy)> {
         let held = self
             .desk
-            .holder(self.log, herd, member, None, SystemTime::now())?;
+            .holder(self.log, member, None, SystemTime::now())?;
         let reserved = match held {
             Some(host) => Reserved::HeldBy(host),
             None => Reserved::Granted,
@@ -2711,8 +2811,9 @@ mod tests {
             None,
             wait,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        assert!(error.is::<Unanswered>());
+        let error = error.to_string();
         assert!(error.contains("request 1"), "{error}");
     }
 
@@ -3162,6 +3263,127 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_release_sent_here_is_held_to_its_herds_worktrees_as_on_its_own_machine() {
+        let host = Host::new();
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        host.desk()
+            .authority
+            .herds()
+            .create(
+                "gamma",
+                &format!("repo = {:?}\n", repo.to_str().unwrap()),
+                &[],
+            )
+            .unwrap();
+        let mut away = member("pr-7", "gamma");
+        away.repo = repo;
+        away.worktree = Some(root.path().join("mine/feat-x"));
+        away.host = Some("laptop".into());
+        away.retired = true;
+        host.desk().authority.ledger_mut().record(away).unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let release = json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": false});
+        let mut by_lead = release.clone();
+        by_lead["lead"] = json!("lead-gamma");
+
+        host.send("gamma", "desk-1", to_laptop_as("owner", by_lead));
+        host.send("gamma", "desk-2", to_laptop_as("owner", release));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answers = codes(&host, "gamma");
+        let refusal = "which isn't beside herd gamma's worktrees";
+        assert!(answers[0].1.contains(refusal), "{answers:?}");
+        assert!(!answers[1].1.contains(refusal), "{answers:?}");
+    }
+
+    #[test]
+    fn a_leads_forced_restart_or_retire_or_branch_drop_sent_here_is_refused_and_changes_nothing() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        for (n, mut request) in [
+            json!({"verb": "restart", "force": true}),
+            json!({"verb": "retire", "close": true, "force": true}),
+            json!({"verb": "release", "keep_branch": false, "drop_branch": true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            request["kind"] = json!("request");
+            request["member"] = json!("lh-1");
+            request["lead"] = json!("lead-alpha");
+            host.send(
+                "alpha",
+                &format!("desk-{n}"),
+                to_laptop_as("owner", request),
+            );
+        }
+
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answers = codes(&host, "alpha");
+        for ((code, said), flag) in answers.iter().zip([
+            "refused: restart --force",
+            "refused: retire --force",
+            "refused: release --drop-branch",
+        ]) {
+            assert_eq!(*code, 2, "{answers:?}");
+            assert!(said.starts_with(flag), "{answers:?}");
+        }
+        assert_eq!(answers.len(), 3);
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        assert!(!entries["lh-1"].retired);
+        assert!(host.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_leads_restart_and_retire_sent_here_run_as_the_leads_and_never_offer_it_force() {
+        let host = Host::new();
+        let handoff = host.state().join("handoffs/lh-1/handoff.md");
+        std::fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        std::fs::write(handoff, "at step 3").unwrap();
+        let on_this_herdr = &mut |r: &mut AgentRecord| {
+            r.socket = host.herdr.socket();
+            Ok(())
+        };
+        let mut authority = host.desk().authority;
+        authority
+            .ledger_mut()
+            .update("lh-1", on_this_herdr)
+            .unwrap();
+        let mut requests = joined_as_laptop(&host);
+        let restart =
+            json!({"kind": "request", "verb": "restart", "member": "lh-1", "force": false});
+        let retire = json!({"kind": "request", "verb": "retire", "member": "lh-1", "close": true, "force": false});
+        for (n, request) in [restart, retire].into_iter().enumerate() {
+            let mut by_lead = request.clone();
+            by_lead["lead"] = json!("lead-alpha");
+            host.send(
+                "alpha",
+                &format!("lead-{n}"),
+                to_laptop_as("owner", by_lead),
+            );
+            host.send(
+                "alpha",
+                &format!("owner-{n}"),
+                to_laptop_as("owner", request),
+            );
+        }
+
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answers = codes(&host, "alpha");
+        for (pair, verb) in answers.chunks(2).zip(["restart", "retire"]) {
+            let owners = pair[1]
+                .1
+                .strip_suffix(&format!("; pass --force to {verb} it anyway"));
+            assert_eq!(owners, Some(pair[0].1.as_str()), "{answers:?}");
+        }
+        assert_eq!(answers.len(), 4);
+    }
+
+    #[test]
     fn a_joined_host_notes_and_reaps_its_own_member_for_an_owner_alone() {
         let host = Host::new();
         let mut desktops = member("lh-2", "alpha");
@@ -3227,6 +3449,108 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    fn note_to(member: &str) -> Value {
+        json!({"kind": "request", "verb": "note", "member": member, "text": "after_merge ok"})
+    }
+
+    fn reap_of(member: &str) -> Value {
+        json!({"kind": "request", "verb": "reap", "member": member, "outcome": "merged"})
+    }
+
+    fn untouched(host: &Host, member: &str) {
+        let desk = host.desk();
+        assert!(!desk.authority.ledger().entries().unwrap()[member].retired);
+        let (mailbox, _) = desk.authority.mailboxes().history(member).unwrap();
+        assert!(mailbox.is_empty(), "{mailbox:?}");
+    }
+
+    #[test]
+    fn a_note_or_reap_for_an_earlier_run_of_a_reused_name_is_refused_and_one_for_this_run_runs() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        let made = |mut request: Value, created: &str| {
+            request["created"] = json!(created);
+            to_laptop_as("owner", request)
+        };
+        let earlier = "2026-12-16T00:00:00Z";
+        host.send("alpha", "desk-1", made(note_to("lh-1"), earlier));
+        host.send("alpha", "desk-2", made(reap_of("lh-1"), earlier));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let newer = "refused: lh-1 is a newer run, created 2026-12-17T00:00:00Z, than the one \
+                     created 2026-12-16T00:00:00Z";
+        let refused = (2, newer.to_string());
+        assert_eq!(codes(&host, "alpha"), [refused.clone(), refused]);
+        untouched(&host, "lh-1");
+
+        let this = "2026-12-17T00:00:00Z";
+        host.send("alpha", "desk-3", made(note_to("lh-1"), this));
+        host.send("alpha", "desk-4", made(reap_of("lh-1"), this));
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let ran: Vec<i64> = codes(&host, "alpha")[2..].iter().map(|c| c.0).collect();
+        assert_eq!(ran, [0, 0]);
+        assert!(host.desk().authority.ledger().entries().unwrap()["lh-1"].retired);
+    }
+
+    #[test]
+    fn a_note_or_reap_naming_another_herds_member_or_none_is_refused() {
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        for (n, request) in [
+            note_to("lh-1"),
+            reap_of("lh-1"),
+            note_to("lh-9"),
+            reap_of("lh-9"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.send("beta", &format!("desk-{n}"), to_laptop_as("owner", request));
+        }
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let refused = |name: &str| (2, format!("refused: {name} isn't a member of herd beta"));
+        assert_eq!(
+            codes(&host, "beta"),
+            [
+                refused("lh-1"),
+                refused("lh-1"),
+                refused("lh-9"),
+                refused("lh-9")
+            ]
+        );
+        untouched(&host, "lh-1");
+        let desk = host.desk();
+        assert!(
+            desk.authority
+                .mailboxes()
+                .history("lh-9")
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn serve_refuses_an_operators_note_or_reap_by_the_people_it_reads_here() {
+        let host = Host::new();
+        with_people(&host);
+        host.send("alpha", "phone-1", from("p-bob", note_to("lh-1")));
+        host.send("alpha", "phone-2", from("p-bob", reap_of("lh-1")));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            codes(&host, "alpha"),
+            [
+                (2, "refused: only an owner may note".into()),
+                (2, "refused: only an owner may reap".into()),
+            ]
+        );
+        untouched(&host, "lh-1");
     }
 
     #[test]
@@ -4389,32 +4713,39 @@ mod tests {
                 member: "pr-7".into(),
                 close: true,
                 force: false,
+                lead: None,
             },
             Request::Release {
                 member: "pr-7".into(),
                 keep_branch: false,
                 drop_branch: true,
+                lead: Some("lead-h".into()),
             },
             Request::Restart {
                 member: "pr-7".into(),
                 force: false,
                 resume_only: false,
+                lead: None,
             },
             Request::Restart {
                 member: "pr-7".into(),
                 force: false,
                 resume_only: true,
+                lead: Some("lead-h".into()),
             },
             Request::Note {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 text: "after_merge ok".into(),
             },
             Request::Reap {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Merged,
             },
             Request::Reap {
                 member: "pr-7".into(),
+                created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Closed,
             },
         ]
@@ -4437,12 +4768,12 @@ mod tests {
                 json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
                 json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 60}),
                 json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
-                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true}),
+                json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true, "lead": "lead-h"}),
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false}),
-                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true}),
-                json!({"kind": "request", "verb": "note", "member": "pr-7", "text": "after_merge ok"}),
-                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "merged"}),
-                json!({"kind": "request", "verb": "reap", "member": "pr-7", "outcome": "closed"}),
+                json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true, "lead": "lead-h"}),
+                json!({"kind": "request", "verb": "note", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "text": "after_merge ok"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "merged"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "closed"}),
             ]
         );
     }
@@ -4529,7 +4860,7 @@ mod tests {
     }
 
     #[test]
-    fn another_devices_reservation_holds_past_30_minutes_and_a_retired_record_holds_no_name() {
+    fn another_devices_reservation_holds_past_30_minutes_and_a_released_record_holds_no_name() {
         let host = desk();
         let lapsed =
             humantime::format_rfc3339_seconds(SystemTime::now() - Duration::from_secs(31 * 60));
@@ -4543,6 +4874,7 @@ mod tests {
         ledger
             .update("lh-1", &mut |r| {
                 r.retired = true;
+                r.released_at = Some("2026-12-19T10:00:00Z".into());
                 Ok(())
             })
             .unwrap();
@@ -4563,6 +4895,42 @@ mod tests {
                 (0, "reserved lh-1 for phone".into()),
                 (0, "reserved pr-7 for laptop".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_retired_record_holds_its_name_until_it_is_released() {
+        let host = desk();
+        let mut authority = EmbeddedAuthority::at(host.state());
+        authority
+            .ledger_mut()
+            .update("lh-1", &mut |r| {
+                r.retired = true;
+                Ok(())
+            })
+            .unwrap();
+        host.send("alpha", "phone-1", reserve("lh-1", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(2, "refused: lh-1 is reserved by desk".into())]
+        );
+    }
+
+    #[test]
+    fn a_name_reserved_in_one_herd_is_refused_to_another_device_in_every_herd() {
+        let host = desk();
+        host.send("beta", "laptop-1", reserve("pr-7", "laptop"));
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        assert_eq!(
+            answers(&host, "alpha"),
+            [(2, "refused: pr-7 is reserved by laptop".into())]
         );
     }
 

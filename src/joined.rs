@@ -381,8 +381,9 @@ impl JoinedAuthority {
     }
 
     /// Catches every herd on the authority up from its stored cursor, saves
-    /// the cursors, and brings the mailboxes' copy in step.
-    pub fn sync(&mut self) -> Result<()> {
+    /// the cursors, and brings the mailboxes' copy in step. Returns a
+    /// warning when only the time of the sync couldn't be saved.
+    pub fn sync(&mut self) -> Result<Option<String>> {
         let listing = self.log.listing().context("list the authority's herds")?;
         let mut herds = BTreeMap::new();
         for herd in listing.herds {
@@ -400,8 +401,14 @@ impl JoinedAuthority {
             herds.insert(herd, synced);
         }
         self.herds = herds;
-        self.place.save_synced(SystemTime::now())?;
-        self.rebuild()
+        let unsaved = self.place.save_synced(SystemTime::now()).err().map(|e| {
+            format!(
+                "warning: the time of this sync isn't saved, so an offline `status` \
+                 shows an older one: {e:#}"
+            )
+        });
+        self.rebuild()?;
+        Ok(unsaved)
     }
 
     /// Reads every herd's fold as last saved, for when the authority can't
@@ -1357,7 +1364,14 @@ impl Herdr for PaneStates<'_> {
 /// cap that refused it may refuse the sync too.
 pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
     let mut out = match authority.sync() {
-        Ok(()) => herds_status(authority, options, format, authority.away())?,
+        Ok(warning) => {
+            let out = herds_status(authority, options, format, authority.away())?;
+            let warning = warning.map(|w| w + "\n").unwrap_or_default();
+            Output {
+                stderr: warning + &out.stderr,
+                ..out
+            }
+        }
         Err(e) => {
             let failed = format!("{e:#}\n");
             match authority.read_saved() {
@@ -1499,7 +1513,9 @@ pub fn watch(
     mut restarts: Option<&mut OwnRestarts>,
     mut claims: Option<&mut ClaimMessages>,
 ) -> Result<Option<Wake>> {
-    authority.sync()?;
+    if let Some(warning) = authority.sync()? {
+        eprintln!("loopherd watch: {warning}");
+    }
     // Only another machine's shepherd can revive that machine's lead.
     let mut leads_elsewhere = BTreeMap::new();
     let mut leads = Leads::default();
@@ -3469,6 +3485,71 @@ mod status_tests {
         assert!(sent.is_err());
         assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
         assert_eq!(refused_lines(&mut joined), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sync_whose_time_cannot_be_saved_still_shows_the_herds_with_a_warning() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let member =
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")});
+        log.append("alpha", "authority:sync-1", member).unwrap();
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        fs::create_dir_all(joined.place().synced.join("in-the-way")).unwrap();
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.lines().next().unwrap(), "alpha");
+        assert!(out.stdout.contains("lh-1"), "{}", out.stdout);
+        assert!(
+            out.stderr
+                .starts_with("warning: the time of this sync isn't saved"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+    }
+
+    #[test]
+    fn status_shows_a_synced_members_disconnected_host_and_the_step_waiting_for_it() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let mut member = record("lh-1");
+        member["host"] = json!("cloud");
+        for (n, body) in [
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": member}),
+            json!({"kind": "host.state", "host": "cloud", "connected": false, "since": "2026-12-19T10:00:00Z"}),
+            json!({"kind": "wait.set", "member": "lh-1", "step": "after_merge", "host": "cloud"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            log.append("alpha", &format!("authority:sync-{n}"), body)
+                .unwrap();
+        }
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+
+        let out = status(
+            &mut joined,
+            Options::default(),
+            Format::Text { color: false },
+        )
+        .unwrap();
+
+        let row = out.stdout.lines().find(|l| l.contains("lh-1")).unwrap();
+        assert!(
+            row.contains("on cloud, unreachable since 2026-12-19T10:00:00Z"),
+            "{row}"
+        );
+        let waiting =
+            "  waiting: after_merge for lh-1, cloud disconnected since 2026-12-19T10:00:00Z";
+        assert!(out.stdout.lines().any(|l| l == waiting), "{}", out.stdout);
     }
 
     #[test]

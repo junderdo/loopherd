@@ -362,7 +362,9 @@ machine hosts, and the authority doesn't publish the herd itself.
   device as it finds the host gone, and a `wait.cleared` once the host is
   back. The steps are feed's `after_merge` and `retire`, and a lead's
   `tell`, `retire`, `release` and `restart`. A wait whose host is connected
-  means nothing; readers show only those whose host is disconnected.
+  means nothing; readers show only those whose host is disconnected. A
+  retired member holds none: its retiring `ledger.member_set` drops its
+  wait, and a `wait.set` for one already retired changes nothing.
 - **Readers.** `status`, on the serving machine from its own `serve` and on
   a joined machine from its fold, reads each member against its own herd's
   `hosts`, since a herd left with no member on a host stops getting its
@@ -372,7 +374,11 @@ machine hosts, and the authority doesn't publish the herd itself.
   gives `unreachable_since` on the member and `waiting` on the herd. A
   joined machine that can't reach the authority shows the fold it last
   synced, each herd marked `stale since <T>` (`stale_since` in JSON), the
-  time of that sync, and exits 1.
+  time of that sync, and exits 1. On the serving machine, host states that
+  can't be read are a warning on stderr and members show as plain
+  `on <host>`; with `serve` stopped, only when a member is on another host
+  or another device publishes a herd there. Once the authority can't be
+  reached, no other herd is tried.
 
 ### Requests
 
@@ -389,11 +395,11 @@ stores and credentials, and appends a `request.done` answering it.
 | `mark_read` | | nothing: each device keeps its own read place, so the desktop's is untouched |
 | `herd_get` | `key`, a dotted key of the herd file | `loopherd herd get <herd> <key>`: `message` is the value as TOML; an unset key answers `code` 1 |
 | `add` | `template`; `params`, strings; `dry_run`, a boolean; `ready_timeout`, seconds | `loopherd add <herd> <template> <params>`, leaving focus where it is |
-| `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
-| `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
-| `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
-| `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
-| `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
+| `retire` | `member`; `close`, `force`, booleans; `lead`, optional | `loopherd retire <member>`, with `--close` and `--force` as given |
+| `release` | `member`; `keep_branch`, `drop_branch`, booleans; `lead`, optional | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
+| `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional; `lead`, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
+| `note` | `member`; `created`, optional; `text` | appends a note of `text` to `member`'s mailbox |
+| `reap` | `member`; `created`, optional; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
 | `shepherd_tell` | `text`, at most 4,000 characters; `about`, a herd, optional | logs a `shepherd.message` for the herd's shepherd |
 | `shepherd_withdraw` | `seq`, a message's | logs a `shepherd.withdrawn` while that message waits |
@@ -413,7 +419,13 @@ verbs** (D367), an owner's alone, which a member's host runs as its own CLI
 would. Feed on the herd's host sends `note` and `reap` for a member on
 another host: the note feed would append to its mailbox, and its retire
 once its `done` check passes. A `reap` answers its retire's lines, joined
-by `; `, and again for a member already retired answers `code` 0.
+by `; `, and again for a member already retired answers `code` 0. Their
+`created` is the one in the member's ledger record, which tells its run
+from a later one under the same name.
+`lead` on a `retire`, `release` or `restart` names the lead whose broker
+sent it. The host then refuses `force`, `drop_branch` and a worktree that
+isn't beside the herd's others, as it does for its own lead. A request
+without it runs as an owner's.
 
 `reserve` (D369 item 1, D379) is how a feed claims a name before it
 spawns, so two machines' feeds never start the same task. It is sent
@@ -426,9 +438,10 @@ request's `actor.device`, so a device reserves only for itself.
   that device and `at` now, as `authority:reservation-<seq>`. Reserving a
   name the same device holds is granted again, from a new `at`.
 - **Refused** with `code` 2, `refused: <member> is reserved by <host>`,
-  when an unretired ledger record of any herd has the name, naming its
+  when an unreleased ledger record of any herd (`released_at` unset, retired
+  or not) has the name, naming its
   `host` or the herd's host's label for a record naming none, or when
-  another device's reservation does, naming that device. For a reservation
+  another device's reservation in any herd does, naming that device (D433). For a reservation
   no longer live, `<host>` goes on ` since <at> with no member recorded; …`
   and names the command that clears it. A `reserve` with no `actor.device`
   is refused too.
@@ -516,7 +529,8 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   table doesn't call optional or holding one of the wrong type, a
   `ready_timeout` over 3600, a
   `tell` or member verb naming no member of the herd, a `reap` whose
-  `outcome` is neither `merged` nor `closed`,
+  `outcome` is neither `merged` nor `closed`, a `note` or `reap` whose
+  `created` isn't the one in its member's record,
   a `tell` to an attended member from an operator who didn't start it,
   or a member verb not stamped an owner's
   is answered with `code` 2 and a `message` starting `refused:`, and

@@ -3,7 +3,7 @@ live with the human in this pane, on branch {branch} in {worktree}.
 @GH_NOTE@
 Read AGENTS.md and @TRACKER_DOC@, then @GRILL_READ@
 
-Claim it first, so no worker starts on it beside you: @GRILL_CLAIM@
+@GRILL_CLAIM_FIRST@, so no worker starts on it beside you: @GRILL_CLAIM@
 
 You're an attended member of herd {herd}: loopherd tracks you only so your
 @WORK@'s merge reaches the herd. Run no `loopherd` command but
@@ -20,8 +20,7 @@ installed: ask one question at a time, each with your recommended answer;
 look up in the code and docs any fact you can instead of asking it; go on
 until every branch of the decision is settled.
 
-Mode: grill interactively, one question at a time, unless the human asks for
-batch. Either way, switch when the human asks:
+@GRILL_MODE@
 - **Batch** ("batch the rest"): answer every remaining question yourself,
   verifying facts in the code as you would live, then show them all in one
   message, numbered, each with your pick and why, plus the decision and

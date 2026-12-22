@@ -201,6 +201,22 @@ and switches back, then runs
 kept branch to origin's and starts a fresh member on it, which writes the
 decision.";
 
+pub(crate) const GRILL_CLAIM_FIRST: &str = "Claim it first";
+/// Tracker-neutral, so `herd upgrade` can reword any herd's grill prompt to it.
+pub(crate) const GRILL_BATCH_CHECK: &str =
+    "If it's marked `grill:batch` (a label, or a word on its `Status:` line),
+don't claim it: a batch grill runs unattended as `grill-batch`, never here.
+Tell the human in this pane that it's a batch grill and the shepherd should
+retire you, then end your turn.
+
+Otherwise claim it first";
+pub(crate) const GRILL_MODE: &str =
+    "Mode: grill interactively, one question at a time, unless the human asks for
+batch. Either way, switch when the human asks:";
+pub(crate) const GRILL_INTERACTIVE_MODE: &str =
+    "Mode: grill interactively, one question at a time. Switch when the human
+asks:";
+
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
@@ -286,6 +302,20 @@ const LEAD_ON_MERGED: &str = "On `<member> merged`, run `loopherd feed {herd}`,
 const LEAD_ON_BRANCH_MERGED: &str = "No `<member> merged` line comes, as the herd
    has no merged check: once a worker's branch merges, run `loopherd feed {herd}`,
    which retires it once its issue is closed.";
+const LEAD_PR_GRILL_LAND: &str = "Hand its PR to
+`loopherd land <n> <full head sha>` with the head its `done` was sent on, then
+end your turn. land waits for its checks, then merges it with merge on, or asks
+the human with it off; run the after-merge steps once it merges. If land wakes
+you with a failing check or a conflict, send that to the grill with
+`loopherd tell`, but only after its `done`: a tell replaces what the human may
+be typing there. Where land refuses because it runs on Windows, read the checks
+and merge, or ask, yourself.";
+const LEAD_BRANCH_GRILL_LAND: &str = "With merge on, merge it as you
+would a worker's once its checks pass and it merges cleanly, then run the
+after-merge steps. Send a failing check or a conflict back to the grill with
+`loopherd tell`, as for a worker, but only after its `done`: a tell replaces
+what the human may be typing there. With merge off, relay it as a merge question.
+Its merge line takes the head whose checks you read, as it had no reviewer.";
 const LEAD_PR_MERGE_ASK: &str = "With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
 `! GH_TOKEN=$(gh auth token --user @ACCOUNT@) gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --match-head-commit <full sha>`
@@ -479,9 +509,6 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
     let herd = settle(paths, repo, req, &ask, Mode::Write)?;
     if ask.terminal {
         eprint!("{}", summary(&herd));
-        if !ask.yes("Write this herd?", "", None, true)? {
-            bail!("nothing written");
-        }
     } else if herd.github.is_none() {
         eprintln!("warning: {NO_MERGED}");
         if !no_github && has_origin(&herd.repo) {
@@ -492,23 +519,30 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
         }
     }
     if herd.default == Some(false) {
-        let others = herds_running(paths, &herd.repo)?;
-        let (herds, run) = match others.len() {
-            1 => ("herd", "runs"),
-            _ => ("herds", "run"),
-        };
-        let task = match herd.tracker.kind {
-            tracker::Kind::Other => "tasks",
-            _ => "issues",
-        };
-        eprintln!(
-            "note: {herds} {} already {run} this repo, so {name} isn't its default herd \
-             (default = false): only {task} labelled herd:{name} will feed it",
-            and_list(&others),
-            name = herd.name
-        );
+        eprintln!("{}", non_default_note(paths, &herd)?);
+    }
+    if ask.terminal && !ask.yes("Write this herd?", "", None, true)? {
+        bail!("nothing written");
     }
     write(paths, herd)
+}
+
+fn non_default_note(paths: &Paths, herd: &Herd) -> Result<String> {
+    let others = herds_running(paths, &herd.repo)?;
+    let (herds, run) = match others.len() {
+        1 => ("herd", "runs"),
+        _ => ("herds", "run"),
+    };
+    let task = match herd.tracker.kind {
+        tracker::Kind::Other => "tasks",
+        _ => "issues",
+    };
+    Ok(format!(
+        "note: {herds} {} already {run} this repo, so {name} isn't its default herd \
+         (default = false): only {task} labelled herd:{name} will feed it",
+        and_list(&others),
+        name = herd.name
+    ))
 }
 
 /// A unified diff from each file init wrote to what it would write now, `None`
@@ -994,6 +1028,9 @@ fn settle(
                     repo.display(),
                     paths.definitions.location(old)?.display()
                 );
+            }
+            if tracker.kind == tracker::Kind::GitHub {
+                refuse_unfiltered_herd(paths, &others, &repo)?;
             }
             Some(others.is_empty())
         }
@@ -1595,7 +1632,11 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("HANDED_IN", github_text("PR link", "branch")),
         ("WORK", github_text("PR", "branch")),
     ];
-    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claimed(herd, account))
+    let claims = Claims {
+        account: claimed(herd, account),
+        bodies: claim_bodies(herd),
+    };
+    let rule: Vec<_> = herd_rule(name, herd.default, tracker.kind, &claims)
         .into_iter()
         .map(|(key, text)| (key, fill(&text, &values)))
         .collect();
@@ -1621,6 +1662,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         (
             "ON_MERGED",
             github_text(LEAD_ON_MERGED, LEAD_ON_BRANCH_MERGED),
+        ),
+        (
+            "GRILL_LAND",
+            github_text(LEAD_PR_GRILL_LAND, LEAD_BRANCH_GRILL_LAND),
         ),
         (
             "MERGE_ASK",
@@ -2292,6 +2337,14 @@ fn claimed(herd: &Herd, account: &str) -> String {
     }
 }
 
+/// The jq for the comment bodies the claim check reads claims from.
+fn claim_bodies(herd: &Herd) -> &'static str {
+    match herd.literal_account {
+        true => gh_account::EVERY_COMMENT,
+        false => gh_account::OWN_COMMENTS,
+    }
+}
+
 /// `text` for a template (checks, worker and lead prompts), which takes `{{` and
 /// `}}` for braces.
 fn template_text(text: &str) -> String {
@@ -2463,9 +2516,15 @@ fn grill(herd: &Herd, prompt_file: &str, values: &[(&str, &str)], done: &str) ->
     let checks = check_lines(&[&done, value(values, "MERGED")]);
     let prompt_file = toml_string(prompt_file);
     let steps = grill_steps(herd, values);
+    let (claim_first, mode) = match herd.grill_batch {
+        true => (GRILL_BATCH_CHECK, GRILL_INTERACTIVE_MODE),
+        false => (GRILL_CLAIM_FIRST, GRILL_MODE),
+    };
     let values = [
         values,
         &[
+            ("GRILL_CLAIM_FIRST", claim_first),
+            ("GRILL_MODE", mode),
             ("GRILL_KEY", key),
             ("GRILL_PARAMS", params),
             ("GRILL_USAGE", usage),
@@ -2724,6 +2783,14 @@ fn herd_label(herd: &Herd) -> Option<String> {
     herd.default.map(|_| format!("herd:{}", herd.name))
 }
 
+/// The claim check's jq that depends on the herd's account.
+struct Claims {
+    /// The account, lowercased.
+    account: String,
+    /// The comment bodies that can hold a claim.
+    bodies: &'static str,
+}
+
 /// The herd-label rule's text and jq for each place init writes it (D280),
 /// keyed by placeholder: all but `DEFAULT` empty for a local tracker, and all
 /// empty for a herd from before the rule.
@@ -2731,9 +2798,9 @@ fn herd_rule(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    claimed: &str,
+    claims: &Claims,
 ) -> Vec<(&'static str, String)> {
-    let mut rule = herd_rule_parts(name, default, kind, claimed);
+    let mut rule = herd_rule_parts(name, default, kind, claims);
     for key in [
         "DEFAULT",
         "HERD_NOTE",
@@ -2758,7 +2825,7 @@ fn herd_rule_parts(
     name: &str,
     default: Option<bool>,
     kind: tracker::Kind,
-    claimed: &str,
+    claims: &Claims,
 ) -> Vec<(&'static str, String)> {
     let Some(default) = default else {
         return vec![];
@@ -2822,9 +2889,10 @@ fn herd_rule_parts(
         ("BACKLOG_TWICE", "($herds | length) > 1 or (".to_string()),
         ("BACKLOG_TWICE_END", ")".to_string()),
     ]);
+    let Claims { account, bodies } = claims;
     let check = format!(
         "first check it's yours:
-`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [.comments[].body | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {claimed}))) and ({mine})'`
+`@GH_TOKEN@ gh issue view {{number}} --repo @OWNER_REPO@ --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith(\"herd:\"))] | unique) as $herds | [{bodies} | select(startswith(\"claimed by \"))][-1] as $claim | .state == \"OPEN\" and (.assignees == [] or ($claim == \"claimed by {{name}}\" and all(.assignees[].login | ascii_downcase; . == {account}))) and ({mine})'`
 must print `true`: open, {words}, and unassigned or held by your latest
 `claimed by`; else claim nothing:
 `loopherd report --kind question \"#{{number}} isn't herd {name}'s: <why>\"`
@@ -3090,6 +3158,27 @@ fn refuse_other_repo(paths: &Paths, herd: &str, repo: &Path) -> Result<()> {
             "herd {herd} already points at {}; pass --herd <name> to name this repo's herd",
             other.display()
         );
+    }
+    Ok(())
+}
+
+/// Refuses a new herd while one of `others`, the GitHub herds on `repo`, feeds
+/// issues whatever their `herd:` labels.
+fn refuse_unfiltered_herd(paths: &Paths, others: &[String], repo: &Path) -> Result<()> {
+    for other in others {
+        let source = rerun::queue_source(&paths.definitions.read(other)?).unwrap_or_default();
+        let feeds_every_issue =
+            !source.trim().is_empty() && !source.to_ascii_lowercase().contains("herd:");
+        if feeds_every_issue {
+            bail!(
+                "herd {other}'s [queue] source has no herd: label filter, so it feeds every \
+                 issue on {} and a second herd would race it; the `default` key alone filters \
+                 nothing, so take the herd-label filter and claim check `loopherd init --herd \
+                 {other} --diff` shows into {}, and run this again",
+                repo.display(),
+                paths.definitions.location(other)?.display()
+            );
+        }
     }
     Ok(())
 }

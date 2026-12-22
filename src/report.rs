@@ -1233,10 +1233,10 @@ fn reports_with(
     }
     if let (Some(herd), false) = (filter.herd, names.is_empty()) {
         let entries = ledger.entries()?;
+        let locks = crate::lfs_lock::mailbox(herd);
         names.retain(|n| {
-            entries
-                .get(n)
-                .is_some_and(|e| e.herd.as_deref() == Some(herd))
+            let of_herd = |e: &AgentRecord| e.herd.as_deref() == Some(herd);
+            *n == locks || entries.get(n).is_some_and(of_herd)
         });
     }
     let ((mut found, warnings), pending) = match filter.all {
@@ -2308,6 +2308,25 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[test]
+    fn a_herds_reports_include_its_lock_questions_and_no_other_herds() {
+        let dir = tempfile::tempdir().unwrap();
+        for herd in ["prs", "cards"] {
+            let text = format!("unlock for {herd}?");
+            let entry = Entry::new(SystemTime::now(), Body::Question { text });
+            super::append(dir.path(), &crate::lfs_lock::mailbox(herd), &entry).unwrap();
+        }
+        let filter = Filter {
+            herd: Some("prs"),
+            ..UNREAD
+        };
+
+        let read = reports(&ledger(vec![]), dir.path(), &filter).unwrap();
+
+        assert_eq!(read.lines.len(), 1, "{:?}", read.lines);
+        assert!(read.lines[0].starts_with("locks+prs question "));
     }
 
     #[test]

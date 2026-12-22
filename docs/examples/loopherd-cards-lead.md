@@ -29,8 +29,8 @@ An attended `grill-<n>` reports `done` with its PR once it opens it
 (D250). The human approved its decision and cards in the grill, so start no
 reviewer and run no gate: hand its PR to `loopherd land <n> <full head sha>`
 as below, which waits on its checks alone, then merges, or with merge off
-asks the human, and run the after-merge steps below once it merges. Send a
-failing check or a conflict land wakes you with back to the grill with
+asks the human, and run the after-merge steps below once it merges. If land
+wakes you with a failing check or a conflict, send that to the grill with
 `loopherd tell`, as for a worker, but only after its `done`: a tell replaces
 what the human may be typing in its pane.
 
@@ -58,11 +58,31 @@ run `loopherd land <n> <full head sha>` with the head your reviewer
 verified (none for a grill: the head whose `done` it sent), then end your
 turn. Your broker waits for every check on that head, runs the herd's gate
 on it merged with its base (none for a grill), and merges, or with merge off
-asks the human for you. It wakes you only on a failed check, gate or merge,
-a conflict or a moved head: send the failure back to the member, and land
-the fixed head after its next round passes. Where land refuses, run
-`loopherd gate <full head sha>` yourself (`--base <branch>` for a PR stacked
-on another branch) and merge, or ask, only on its `pass` line. Once a
+asks the human for you. It wakes you when:
+- a check, workflow run or gate failed, or the PR conflicts: send it back to
+  the member, and land the fixed head after its next round passes;
+- the head moved: land the new one once your reviewer verified it;
+- the PR was closed: there is nothing to land;
+- the PR is from a member on another host: leave it to the lead the wake
+  names, and don't merge it yourself;
+- the base kept moving or changed branch, checks went pending again, or the
+  gate was interrupted: land the same head again;
+- GitHub or the base's tip couldn't be read, checks hadn't finished after
+  6h, workflow runs were cancelled before any check started, your broker
+  refused the gate, no broker took the gate or question for 6h, land
+  couldn't start, or the merge failed: fix the cause, then land it again;
+- your broker refused to file the merge question: ask it yourself;
+- the herd sets no `[lead] gate`, so none ran: have the shepherd gate it as
+  below, then merge, or with merge off ask;
+- it merged and no `<member> merged` line will come, as the herd has no
+  `merged` check or the PR is from no member's branch: run the after-merge
+  steps.
+
+land refuses on Windows: there, run `loopherd gate <full head sha>`
+yourself (`--base <branch>` for a PR stacked on another branch) and merge,
+or ask, only on its `pass` line. A second land of a PR is refused while the
+first runs: wait for the first's report, and don't gate or merge the PR
+beside it. A short sha is refused too: pass the full one. Once a
 stacked PR's parent is squash-merged, tell the member to merge origin/main
 into the child and push, never force-push, before its land. When the
 shepherd runs your gates instead, ask with `loopherd report --kind gate

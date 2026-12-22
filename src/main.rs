@@ -485,8 +485,9 @@ enum Command {
     /// The broker answers at once. A detached waiter waits for every check on the
     /// head, gates it, then merges with `--squash --match-head-commit <SHA>`
     /// when the herd's `[lead] merge` is on, else asks the human to. It wakes
-    /// the lead with a `land` report on a failed check, gate or merge, a
-    /// conflict, a moved head, or a merge no `merged` check will report.
+    /// the lead with a `land` report whenever it stops without merging or asking,
+    /// such as on a failed check, gate or merge, a conflict or a moved head, and
+    /// on a merge no `merged` check will report.
     Land {
         pr: u64,
         /// The PR's full head sha, the commit that is checked and merged.
@@ -1729,7 +1730,9 @@ fn own_joined_lead(url: &str) -> Option<String> {
 /// This machine's view of the authority it joined, caught up.
 fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let (mut authority, pairing) = joined_unsynced()?;
-    authority.sync()?;
+    if let Some(warning) = authority.sync()? {
+        eprintln!("loopherd: {warning}");
+    }
     Ok((authority, pairing))
 }
 
@@ -3428,7 +3431,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         handoffs: handoffs.handoffs(),
         paths: &paths,
         procs: &process::ProcFs,
-        caller: None,
+        guard: &sandbox::Guard::new(paths.clone(), None),
         settle_timeout: Duration::from_secs(30),
         poll: Duration::from_millis(250),
         live: &live_session,
@@ -4946,6 +4949,15 @@ const SERVE_WAIT: Duration = Duration::from_secs(5);
 fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     let paths = Paths::from_env()?;
     let config = paths.config_dir().join("config.toml");
+    if config::paired(paths.config_dir()) {
+        bail!(
+            "refused: this machine is paired with another authority, so its members can read \
+             {}, where serve would keep an owner's token; to serve here, remove `authority` \
+             from {} and delete client.json there first",
+            paths.config_dir().join("authority").display(),
+            config.display()
+        );
+    }
     let listen = match listen.is_empty() {
         true => config::authority_listen(&config)?,
         false => listen,
@@ -5412,7 +5424,13 @@ fn member_on_this_host(host: Option<&str>) -> Result<()> {
 /// How this machine has another run a request for a member it hosts: through
 /// the authority this machine joined or hosts on, else the one it serves.
 fn elsewhere() -> Option<addressed::Addressed> {
-    let config = herd::config_dir_from_env()?;
+    elsewhere_in(
+        herd::config_dir_from_env()?,
+        authority::state_dir_from_env().ok(),
+    )
+}
+
+fn elsewhere_in(config: PathBuf, state: Option<PathBuf>) -> Option<addressed::Addressed> {
     let label = serve::host_label(Some(&config))?;
     let setting = config::read(&config.join("config.toml")).map(|f| f.authority);
     Some(match setting {
@@ -5421,25 +5439,31 @@ fn elsewhere() -> Option<addressed::Addressed> {
         }
         Ok(Some(config::AuthoritySetting::Hosts(_))) => addressed::Addressed::paired(config, label),
         _ => {
-            let log = serve::log_dir(&authority::state_dir_from_env().ok()?);
+            let log = serve::log_dir(&state?);
             addressed::Addressed::serving(config, log, label)
         }
     })
 }
 
 /// Where feed reserves names: the authority a herd has, which an embedded one isn't.
-/// A `config.toml` that can't be read is an error, since feeding unreserved
-/// there could start a task another machine's feed starts too.
+/// Not knowing where is an error, since feeding unreserved there could start a
+/// task another machine's feed starts too.
 fn reserver() -> Result<Option<addressed::Addressed>> {
-    let Some(config) = herd::config_dir_from_env() else {
-        return Ok(None);
-    };
+    match herd::config_dir_from_env() {
+        Some(config) => reserver_in(config, authority::state_dir_from_env().ok()),
+        None => Ok(None),
+    }
+}
+
+fn reserver_in(config: PathBuf, state: Option<PathBuf>) -> Result<Option<addressed::Addressed>> {
     let file = config::read(&config.join("config.toml"))
         .context("feed can't tell where to reserve names")?;
-    Ok(match file.authority {
-        None | Some(config::AuthoritySetting::Embedded) => None,
-        Some(_) => elsewhere(),
-    })
+    match file.authority {
+        None | Some(config::AuthoritySetting::Embedded) => Ok(None),
+        Some(_) => elsewhere_in(config, state).map(Some).context(
+            "feed can't tell where to reserve names: this machine has no host label or state dir",
+        ),
+    }
 }
 
 fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> {
@@ -5816,6 +5840,55 @@ mod tests {
         let named = of(None, None, None, s("shepherd-caelum"));
         assert_eq!(named, Some(Shepherd("shepherd-caelum".into())));
         assert_eq!(of(None, None, None, None), None);
+    }
+
+    /// Where feed reserves on a machine whose `config.toml` is `text`, as
+    /// whether it serves the authority and whether it joined it.
+    fn reserves_through(text: &str, state: Option<PathBuf>) -> Result<Option<(bool, bool)>> {
+        use crate::broker::Elsewhere;
+
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("config.toml"), text).unwrap();
+        let reserver = super::reserver_in(config.path().into(), state)?;
+        Ok(reserver.map(|r| (r.serves(), r.joined())))
+    }
+
+    #[test]
+    fn feed_reserves_through_the_loopback_a_pairing_or_nowhere_as_the_authority_setting_says() {
+        let label = "host = \"desk\"\n";
+        for (setting, expected) in [
+            ("", None),
+            ("authority = \"embedded\"\n", None),
+            (
+                "[authority]\nlisten = [\"127.0.0.1:7443\"]\n",
+                Some((true, false)),
+            ),
+            (
+                "[authority]\nurl = \"https://cloud.example\"\n",
+                Some((false, false)),
+            ),
+            (
+                "authority = \"https://desk.example:7443\"\n",
+                Some((false, true)),
+            ),
+        ] {
+            let through = reserves_through(&format!("{label}{setting}"), Some("/state".into()));
+
+            assert_eq!(through.unwrap(), expected, "{setting}");
+        }
+    }
+
+    #[test]
+    fn feed_fails_rather_than_reserving_nowhere_when_it_cant_tell_where() {
+        let serves = "host = \"desk\"\n[authority]\nlisten = [\"127.0.0.1:7443\"]\n";
+        for (text, state) in [("authority = 7\n", Some("/state".into())), (serves, None)] {
+            let error = reserves_through(text, state).unwrap_err();
+
+            assert!(
+                format!("{error:#}").starts_with("feed can't tell where to reserve names"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

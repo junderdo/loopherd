@@ -2622,9 +2622,11 @@ fn c() {}
         // The allow rules this host's install added to Claude's user settings (D274).
         ("main.rs", "run_install_allows"),
         ("install_allows.rs", "record_path"),
+        ("install_allows.rs", "lock_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
         ("main.rs", "elsewhere"),
+        ("main.rs", "reserver"),
         // A host loop's place in each remote herd log, kept under this host's state dir.
         ("main.rs", "host_places"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
@@ -2635,9 +2637,14 @@ fn c() {}
         ("feed.rs", "release_unstarted"),
         ("feed.rs", "reap"),
         ("feed.rs", "free_locks"),
+        ("feed.rs", "late_merge_candidates"),
+        ("feed.rs", "ask_if_drained"),
         ("broker.rs", "free_unmerged"),
+        ("broker.rs", "ask_if_drained"),
+        ("host_loop/requests.rs", "reap"),
         ("broker.rs", "release"),
         ("broker.rs", "unlocked_edits"),
+        ("broker.rs", "gated_member"),
         ("doctor.rs", "lfs_lock_checks"),
         ("watch.rs", "unrecorded_locks"),
         // The cards and members waiting on an LFS lock, polled on this host.

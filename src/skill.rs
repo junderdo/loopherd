@@ -682,6 +682,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_shepherd_and_lead_cores_point_to_herdrs_skill_and_the_references() {
+        let pointer = "Read `herdr --skill` before controlling herdr; plain `loopherd --skill` lists the references.";
+        for role in ["shepherd", "lead"] {
+            let core = super::section(role).unwrap();
+            let core = core.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(core.contains(pointer), "the {role} core misses {pointer:?}");
+        }
+        assert!(router().contains("\n## References\n"));
+    }
+
+    #[test]
     fn the_lead_core_leans_on_no_shepherd_section_but_the_handoff_outline() {
         let lead = super::section("lead").unwrap();
         for leaning in [
@@ -819,6 +830,31 @@ pub(crate) mod tests {
             review.contains("`loopherd land <n> <full head sha>`"),
             "{review}"
         );
+        for wake in [
+            "a failed check or workflow run, a failed gate, or a conflict",
+            "A moved head",
+            "A closed PR",
+            "Another machine's PR",
+            "a base that kept moving",
+            "a base changed to another branch",
+            "checks that went pending again",
+            "a gate interrupted",
+            "GitHub or the base's tip unreadable",
+            "checks unfinished after 6h",
+            "workflow runs cancelled before any check started",
+            "a gate your broker refused to run",
+            "no broker to take the gate or the merge question",
+            "a land that couldn't start",
+            "a failed merge",
+            "A question your broker refused to file",
+            "sets no `[lead] gate`",
+            "the herd has no `merged` check or the PR is from no member's branch. \
+             Run the after-merge steps",
+            "wait for the first's report",
+            "On Windows land always refuses",
+        ] {
+            assert!(review.contains(wake), "lead-review misses {wake:?}");
+        }
         for waiting in ["background task", "act on its completion"] {
             assert!(
                 !review.contains(waiting),

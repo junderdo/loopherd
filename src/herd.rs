@@ -677,6 +677,13 @@ pub fn holds_slot(record: &AgentRecord) -> bool {
     !record.retired && !record.is_lead() && !record.slotless()
 }
 
+/// Whether any of `entries` is an open worker of `herd`.
+pub fn has_open_worker(entries: &BTreeMap<String, AgentRecord>, herd: &str) -> bool {
+    entries
+        .values()
+        .any(|e| e.herd.as_deref() == Some(herd) && holds_slot(e))
+}
+
 /// What `add` would do, one `key value` line each, then the prompt.
 ///
 /// Makes only read-only herdr and git calls.
@@ -1469,6 +1476,12 @@ pub fn refuse_joined_credentials_guard(paths: &Paths, herd: &str, host: &str) ->
          its token stays on {}",
         herd_host.as_deref().unwrap_or("the herd's host")
     );
+}
+
+/// Whether `herd` keeps merge commits: init declines the squash upgrade for a
+/// repo that takes only those, or whose human picked them.
+pub fn declines_squash_merges(paths: &Paths, herd: &str) -> bool {
+    load(paths, herd).is_ok_and(|file| file.declined.iter().any(|id| id == SQUASH_MERGE))
 }
 
 /// The repo whose merges the human hears of while `herd`'s lead runs: one
@@ -2333,6 +2346,12 @@ pub fn hosted_elsewhere(herds: &dyn crate::authority::Herds, herd: &str) -> Opti
     Some(format!(
         "{herd} is hosted on {device}; its members run there"
     ))
+}
+
+/// The gh account `herd`'s prompts act as on this machine.
+pub fn account_on_this_host(paths: &Paths, herd: &str) -> Option<String> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    gh_account::on_this_host(paths, &local, herd)
 }
 
 /// `herds`' line for the gh account `herd`'s prompts act as on this machine,
@@ -3957,9 +3976,12 @@ args = ["--model", "opus"]
 
         let now = resolved_prompts("github-every-template.txt");
 
-        // The claim check now lowercases the filled account itself.
+        // The claim check now lowercases the filled account itself, and counts
+        // only that account's claims.
+        let own = r#".comments[] | select(.author.login | ascii_downcase == "acme") | .body"#;
         let now: Vec<String> = (now.iter())
             .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
+            .map(|p| p.replace(own, ".comments[].body"))
             .collect();
         assert_eq!(now, before);
         assert!(before.iter().all(|p| !p.contains("{gh_account}")));
