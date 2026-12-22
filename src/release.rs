@@ -263,7 +263,7 @@ mod tests {
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
         commit, commit_file, git_in, git_processes, has_branch, head, head_of, land_on_origin,
-        linked_worktree, push_head, repo_with_origin,
+        linked_worktree, push_head, repo_with_origin, tags_on_no_commit, unique_blob,
     };
 
     fn record(name: &str, repo: PathBuf, retired: bool) -> AgentRecord {
@@ -1010,7 +1010,7 @@ mod tests {
             format!("{err:#}"),
             format!(
                 "refused: {} also holds its detached HEAD, with commits nothing else on origin holds; \
-                 push or delete them, then rerun",
+                 check out a branch at it, or push it, then rerun",
                 wt.display()
             )
         );
@@ -1018,10 +1018,7 @@ mod tests {
 
     /// Tags a blob no commit holds in `wt`, as `blobtag`.
     fn tag_a_blob(wt: &Path) {
-        std::fs::write(wt.join("secret"), "unique\n").unwrap();
-        let blob = crate::worktree::git(wt, &["hash-object", "-w", "secret"]).unwrap();
-        std::fs::remove_file(wt.join("secret")).unwrap();
-        git_in(wt, &["tag", "blobtag", blob.trim()]);
+        git_in(wt, &["tag", "blobtag", &unique_blob(wt)]);
     }
 
     fn holds_blobtag(wt: &Path) -> String {
@@ -1032,16 +1029,18 @@ mod tests {
     }
 
     #[test]
-    fn drop_branch_refuses_a_clone_tagging_a_blob_while_its_branch_is_ahead() {
-        let mut s = Setup::new();
-        let wt = s.retired_on("zpr-1", "feat/zpr-1");
-        commit_file(&wt, "f", "the member's own");
-        tag_a_blob(&wt);
+    fn drop_and_clear_refuse_a_clone_tagging_a_blob_while_its_branch_is_ahead() {
+        for fate in [Fate::Drop, Fate::Clear] {
+            let mut s = Setup::new();
+            let wt = s.retired_on("zpr-1", "feat/zpr-1");
+            commit_file(&wt, "f", "the member's own");
+            tag_a_blob(&wt);
 
-        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+            let err = s.release("zpr-1", fate).unwrap_err();
 
-        assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
-        assert!(wt.exists());
+            assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
+            assert!(wt.exists());
+        }
     }
 
     #[test]
@@ -1066,6 +1065,70 @@ mod tests {
 
         assert_eq!(format!("{err:#}"), holds_blobtag(&wt));
         assert!(wt.exists());
+    }
+
+    #[test]
+    fn drop_and_clear_refuse_a_clone_tagging_a_tree_or_annotating_a_blob() {
+        for (tag, on_no_commit) in tags_on_no_commit() {
+            for fate in [Fate::Drop, Fate::Clear] {
+                let mut s = Setup::new();
+                let wt = s.retired_on("zpr-1", "feat/zpr-1");
+                on_no_commit(&wt);
+
+                let err = s.release("zpr-1", fate).unwrap_err();
+
+                assert_eq!(
+                    format!("{err:#}"),
+                    format!(
+                        "refused: {} also holds refs/tags/{tag}, on no commit; \
+                         delete them, then rerun",
+                        wt.display()
+                    )
+                );
+                assert!(wt.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn drop_and_clear_name_every_kind_of_ref_a_clone_would_lose_in_one_refusal() {
+        for fate in [Fate::Drop, Fate::Clear] {
+            let mut s = Setup::new();
+            let wt = s.retired_on("zpr-1", "feat/zpr-1");
+            git_in(&wt, &["checkout", "--quiet", "-b", "feat/x-experiment"]);
+            commit_file(&wt, "g", "an experiment");
+            git_in(&wt, &["checkout", "--quiet", "--detach", "origin/main"]);
+            commit_file(&wt, "h", "work no branch holds");
+            tag_a_blob(&wt);
+
+            let err = s.release("zpr-1", fate).unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "refused: {} also holds its detached HEAD, with commits nothing else on origin \
+                     holds; check out a branch at it, or push it. It also holds \
+                     feat/x-experiment, with commits nothing else on origin holds; push or delete \
+                     them. It also holds refs/tags/blobtag, on no commit; delete them, then rerun",
+                    wt.display()
+                )
+            );
+            assert!(wt.exists());
+        }
+    }
+
+    #[test]
+    fn clear_removes_a_clone_whose_tag_only_origins_other_branch_holds() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        commit_file(&wt, "g", "another branch's work");
+        push_head(&wt, "feat/other");
+        git_in(&wt, &["tag", "v1"]);
+        git_in(&wt, &["reset", "--quiet", "--hard", "origin/main"]);
+
+        s.release("zpr-1", Fate::Clear).unwrap();
+
+        assert!(!wt.exists());
     }
 
     #[test]
