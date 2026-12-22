@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{BESIDE, Layout, SHARE, VIEW, VIEW_TITLE, views_in_tab_of};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{ForegroundProcess, Herdr, Placement, wait_for_shell_prompt};
+use crate::replace;
 
 /// A view running in `pane`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,14 +60,15 @@ fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()
     // Written beside the views, not among them, so a reopen never reads half a record.
     let mut temp = tempfile::NamedTempFile::new_in(state).with_context(written)?;
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
+    let mut temp = temp.into_temp_path();
     let _ = fs::remove_file(gone_stamp(&dir));
     for attempt in 1.. {
         before_persist();
-        match temp.persist(&path) {
+        match replace::persist(temp, &path) {
             Ok(_) => break,
             // A sweep removed the emptied dir; make it again.
             Err(e) if e.error.kind() == io::ErrorKind::NotFound && attempt < 3 => {
-                temp = e.file;
+                temp = e.path;
                 fs::create_dir_all(&dir).with_context(written)?;
             }
             Err(e) => return Err(e.error).with_context(written),

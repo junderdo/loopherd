@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::identity::hex;
 use crate::lock::{self, Lock};
 use crate::platform;
+use crate::replace;
 
 /// How long a pairing code stays good.
 pub const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -733,8 +734,7 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     platform::set_mode(temp.path(), 0o600).with_context(written)?;
     temp.write_all(text.as_bytes()).with_context(written)?;
     temp.as_file().sync_all().with_context(written)?;
-    temp.persist(path).with_context(written)?;
-    Ok(())
+    replace::persist(temp.into_temp_path(), path).with_context(written)
 }
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
