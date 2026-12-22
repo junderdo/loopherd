@@ -1649,7 +1649,13 @@ fn hosts_member(url: &str, name: &str) -> bool {
 
 /// Whether this runs in the lead this machine hosts, joined to the authority at `url`.
 fn in_own_lead(url: &str) -> bool {
-    joined::hosting_from_env(url, joined::Members::Own).is_ok_and(|a| own_lead(&a).is_some())
+    own_joined_lead(url).is_some()
+}
+
+/// The lead this machine hosts that this runs in, joined to the authority at `url`.
+fn own_joined_lead(url: &str) -> Option<String> {
+    let authority = joined::hosting_from_env(url, joined::Members::Own).ok()?;
+    own_lead(&authority).map(|found| found.lead().to_string())
 }
 
 /// This machine's view of the authority it joined, caught up.
@@ -1790,12 +1796,14 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         }
     }
     let label = serve::host_label(herd::config_dir_from_env().as_deref());
-    let hosts = joined::Hosts {
+    let lead = own_joined_lead(&pairing.url);
+    let watcher = joined::Watcher {
+        lead: lead.as_deref(),
         here: label.as_deref(),
         herd_host: joined::url_host(&pairing.url),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
-    let shepherds = !in_own_lead(&pairing.url);
+    let shepherds = lead.is_none();
     let hosting = shepherds
         .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
         .transpose()
@@ -1886,7 +1894,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         follows,
         herds,
         timeout,
-        &hosts,
+        &watcher,
         restarts,
         claims,
     )?;
@@ -1899,7 +1907,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         .try_for_each(|line| writeln!(out, "{line}"))
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
-    wake.mark_read(authority.place())?;
+    wake.mark_read()?;
     Ok(0)
 }
 
