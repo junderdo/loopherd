@@ -66,12 +66,13 @@ supported with migrations.
    counts that as no terminal (D447).
 
    Each run checks the installer exits 0, `loopherd --version` names the
-   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, and
+   tag, the Stop and SessionStart hooks are in Claude's `settings.json`, the
+   installer didn't print `setup failed` (it still exits 0 then), and
    the summary is printed with the extras' answers. The pty run also checks
    that setup asked its questions, and the piped run that it asked none.
-   `herdr` and `claude` are stubs that log their calls, so the offers that need them run, and the pty
-   run checks they were asked to install the plugins. Doctor's herdr and
-   Claude failures are expected and fail nothing. A failure in any job stops
+   `herdr` and `claude` are stubs that log their calls, so the offers that
+   need them run, and the pty run checks they were asked to install the
+   plugins. Doctor's herdr and Claude failures are expected and fail nothing. A failure in any job stops
    the release: nothing is published. The containers get only what the
    installer and its offers need (`curl`, `jq`, `bash`, and `script` on
    alpine).

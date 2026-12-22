@@ -135,6 +135,7 @@ check() {
   fi
 }
 printed() { grep -qF -- "$1" <<<"$said"; }
+not_printed() { ! printed "$1"; }
 called() { grep -qxF -- "$1" "$calls"; }
 hook_in_settings() {
   jq -e --arg event "$1" --arg sub "$2" \
@@ -147,6 +148,8 @@ version=$("$bin" --version </dev/null 2>&1) || version="$bin --version failed: $
 check "loopherd --version names $tag (it said: $version)" test "$version" = "loopherd ${tag#v}"
 check "the Stop hook is in $settings" hook_in_settings Stop stop-hook
 check "the SessionStart hook is in $settings" hook_in_settings SessionStart session-hook
+# A failed setup leaves the installer exiting 0, so only its message tells.
+check "loopherd setup succeeds" not_printed "install: setup failed;"
 check "the summary is printed" printed "install: summary"
 check "the summary ends naming loopherd start" printed "install: next: loopherd start"
 if [[ $mode == pty ]]; then
