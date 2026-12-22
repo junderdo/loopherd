@@ -2,8 +2,12 @@
 
 mod common;
 mod fakes;
+#[allow(dead_code)]
+#[path = "../src/serve/tls.rs"]
+mod tls;
 
 use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -339,11 +343,16 @@ fn join_from(laptop: &Machine, desktop: &Machine, url: &str) {
 
 /// `status --json` on `laptop` once it shows `lh-1` with `status`, within ten seconds.
 fn status_once(laptop: &Machine, status: &str) -> Value {
+    status_showing(laptop, "status", status)
+}
+
+/// `status --json` on `laptop` once `lh-1`'s `key` reads `value`, within ten seconds.
+fn status_showing(laptop: &Machine, key: &str, value: &str) -> Value {
     let start = Instant::now();
     loop {
         let (out, err, code) = laptop.run_loopherd(&["status", "--json"], "");
         let json: Value = serde_json::from_str(&out).unwrap_or_default();
-        if json["herds"][0]["members"][0]["status"] == status {
+        if json["herds"][0]["members"][0][key] == value {
             assert_eq!(code, Some(0), "{err}");
             return json;
         }
@@ -700,6 +709,55 @@ fn a_laptop_retires_its_own_worker_and_the_desktop_shows_it_once_loopherd_host_s
     assert_eq!(record["host"], "laptop");
 }
 
+/// `laptop` hosting its herds on `desktop`'s `serve` as `alices`, its `loopherd host` running.
+fn hosting_on(laptop: &Machine, desktop: &Machine, url: &str) -> Served {
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let pin = pin_in(&said);
+    let (said, err, code) = laptop.run(
+        &["join", url, "--host", "--device", "alices", "--pin", &pin],
+        &format!("{}\n", code_in(&said)),
+    );
+    assert_eq!(code, Some(0), "{said}{err}");
+    let hosting = laptop
+        .loopherd(&["host"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    Served(hosting)
+}
+
+#[test]
+fn a_herd_a_laptop_hosts_on_the_desktops_serve_reads_as_on_the_laptop_and_starts_nothing_elsewhere()
+{
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    let json = status_showing(&other, "host", "alices");
+    assert_eq!(json["strays"]["count"], 0, "{json}");
+
+    for args in [
+        &["feed", "alpha"][..],
+        &["add", "alpha", "pr", "7"],
+        &["lead", "alpha"],
+    ] {
+        let (out, err, code) = other.run_loopherd(args, "");
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert_eq!(
+            err, "alpha is hosted on alices; its members run there\n",
+            "{args:?}"
+        );
+    }
+
+    let (out, err, code) = other.run_loopherd(&["pause", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(laptop.state().join("paused").exists());
+}
+
 /// A certificate authority that a test's machines can trust, standing in for the public roots.
 struct TestRoot(rcgen::CertifiedIssuer<'static, rcgen::KeyPair>);
 
@@ -740,6 +798,145 @@ fn paired_with(desktop: &Machine, laptop: &Machine, url: &str, pinned: bool) -> 
     let (said, err, code) = laptop.run(&args, &format!("{}\n", code_in(&said)));
     assert_eq!(code, Some(0), "{said}{err}");
     said
+}
+
+/// A cloud authority's URL: `desktop`'s `serve` at `url`, reached through a
+/// relay that hides that a machine serves it. Its certificate is `serve`'s,
+/// which `root` signed.
+fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+
+    let provider = tls::provider();
+    let authority = desktop.config().join("authority");
+    let cert = CertificateDer::from_pem_file(authority.join("cert.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(authority.join("key.pem")).unwrap();
+    let shown = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    let shown = std::sync::Arc::new(shown);
+    let mut roots = RootCertStore::empty();
+    let trusted = CertificateDer::from_pem_slice(root.0.pem().as_bytes()).unwrap();
+    roots.add(trusted).unwrap();
+    let trusting = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let trusting = std::sync::Arc::new(trusting);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cloud = format!("https://{}", listener.local_addr().unwrap());
+    let served = listen_address(url).to_string();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(&served) else {
+                continue;
+            };
+            let name = ServerName::try_from("localhost").unwrap();
+            let from_client = ServerConnection::new(shown.clone()).unwrap();
+            let to_server = ClientConnection::new(trusting.clone(), name).unwrap();
+            std::thread::spawn(move || {
+                relay(
+                    rustls::StreamOwned::new(from_client, client),
+                    rustls::StreamOwned::new(to_server, server),
+                )
+            });
+        }
+    });
+    cloud
+}
+
+/// Passes bytes both ways until either side closes, hiding `serve`'s `self_hosted`.
+fn relay(
+    mut client: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    mut server: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read, Write};
+
+    fn waiting(read: std::io::Result<usize>) -> std::io::Result<Option<usize>> {
+        match read {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            read => read.map(Some),
+        }
+    }
+
+    client.conn.complete_io(&mut client.sock)?;
+    server.conn.complete_io(&mut server.sock)?;
+    let poll = Some(Duration::from_millis(5));
+    client.sock.set_read_timeout(poll)?;
+    server.sock.set_read_timeout(poll)?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match waiting(client.read(&mut buffer))? {
+            Some(0) => return Ok(()),
+            Some(read) => server.write_all(&buffer[..read])?,
+            None => {}
+        }
+        match waiting(server.read(&mut buffer)) {
+            Ok(Some(read)) if read > 0 => client.write_all(&unmarked(&buffer[..read]))?,
+            Ok(None) => {}
+            _ => {
+                client.conn.send_close_notify();
+                return client.flush();
+            }
+        }
+    }
+}
+
+/// `bytes` with `serve`'s mark blanked to the same length, so `Content-Length` still holds.
+fn unmarked(bytes: &[u8]) -> Vec<u8> {
+    let mark = br#""self_hosted":true"#;
+    let mut bytes = bytes.to_vec();
+    if let Some(at) = bytes.windows(mark.len()).position(|w| w == mark) {
+        bytes[at..at + mark.len()].copy_from_slice(br#""self_hosted":null"#);
+    }
+    bytes
+}
+
+#[test]
+fn on_a_cloud_authority_a_joined_machine_adds_to_and_feeds_a_herd_a_device_publishes() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let cloud = cloud_in_front_of(&desktop, &root, &url);
+    let laptop = desktop_with_a_herd();
+    let repo = tempfile::tempdir().unwrap();
+    let repo = repo.path().display().to_string().replace('\\', "/");
+    std::fs::write(
+        laptop.config().join("herds/alpha.toml"),
+        format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"echo 7\"\nmax = 2\n\
+             [worker]\nsandbox = \"off\"\n"
+        ),
+    )
+    .unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    root.trusted_by(&other);
+    fakes::executable(
+        &other.bin().join("herdr"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"status server\") echo '{\"status\": \"running\"}' ;;\n  \"agent list\") echo '{\"result\": {\"agents\": []}}' ;;\n  \"workspace list\") echo '{\"result\": {\"workspaces\": [{\"workspace_id\": \"w1\", \"label\": \"ws\"}]}}' ;;\n  *) exit 1 ;;\nesac\n",
+    );
+    paired_with(&desktop, &other, &cloud, false);
+    status_showing(&other, "host", "alices");
+
+    for args in [
+        &["feed", "alpha", "--dry-run"][..],
+        &["add", "alpha", "pr", "7", "--dry-run"],
+    ] {
+        let (out, err, code) = other.run_loopherd(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        assert!(
+            format!("{out}{err}").contains("pr-7"),
+            "{args:?}: {out}{err}"
+        );
+    }
 }
 
 fn listen_address(url: &str) -> &str {

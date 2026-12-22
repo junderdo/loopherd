@@ -20,7 +20,7 @@ use tungstenite::handshake::client::ClientHandshake;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
-use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without it, a host that drops packets holds the connect for the OS's own limit, over two minutes on Linux.
@@ -296,6 +296,10 @@ impl HerdLog for RemoteLog {
     }
 
     fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.listing().map(|listing| listing.herds)
+    }
+
+    fn listing(&self) -> Result<Listing, LogError> {
         let request = format!(
             "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
             self.address.host_port, self.token
@@ -305,7 +309,10 @@ impl HerdLog for RemoteLog {
             return Err(error_of(&reply, "", None));
         }
         let herds = reply.get("herds").ok_or_else(|| unexpected(&reply))?;
-        serde_json::from_value(herds.clone()).map_err(transport)
+        Ok(Listing {
+            herds: serde_json::from_value(herds.clone()).map_err(transport)?,
+            self_hosted: reply["self_hosted"] == json!(true),
+        })
     }
 
     /// The socket doesn't carry compaction: a placement compacts its authority itself.

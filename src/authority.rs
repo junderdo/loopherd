@@ -87,6 +87,11 @@ pub trait Herds: Send + Sync {
     fn names(&self) -> Result<Vec<String>>;
     /// `herd`'s definition; fails, naming where it looked, when it can't be read.
     fn read(&self, herd: &str) -> Result<String>;
+    /// The device hosting `herd` when it runs all of the herd's members, so
+    /// none starts here; `None` where members may start on this machine.
+    fn hosted_on(&self, _herd: &str) -> Option<&str> {
+        None
+    }
     /// Whether `herd` has a definition; fails for a name that can't be a herd's.
     fn defines(&self, herd: &str) -> Result<bool>;
     /// Whether anything is where `herd`'s definition goes, without reading

@@ -81,6 +81,20 @@ impl Laptop {
         laptop
     }
 
+    /// Marks herd `alpha` as published by `device`, as a sync that read its
+    /// log does, on an authority another machine serves when `self_hosted`.
+    fn published_by(self, device: &str, self_hosted: bool) -> Laptop {
+        let key: [u8; 32] = Sha256::digest(URL).into();
+        let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = self.state().join("authority/cursors").join(prefix);
+        let path = path.join("alpha");
+        let mut synced: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        synced["publisher"] = json!({"device": device});
+        synced["self_hosted"] = json!(self_hosted);
+        fs::write(path, synced.to_string()).unwrap();
+        self
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("config")
     }
@@ -294,6 +308,46 @@ fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
         .map(|(_, member)| member.to_string())
         .collect();
     assert!(members.iter().all(|m| m == "pr-7"), "{members:?}");
+}
+
+#[test]
+fn add_and_lead_refuse_for_a_herd_another_device_publishes_to_a_serve() {
+    let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop", true);
+
+    for args in [
+        &["add", "alpha", "pr", "7"][..],
+        &["add", "alpha", "pr", "7", "--host", "alices-laptop"],
+        &["add", "alpha", "pr", "7", "--dry-run"],
+        &["lead", "alpha"],
+        &["lead", "alpha", "--dry-run"],
+    ] {
+        let out = laptop.run(args, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert_eq!(
+            err, "alpha is hosted on alices-laptop; its members run there\n",
+            "{args:?}"
+        );
+    }
+    assert!(!laptop.state().join("ledger.json").exists());
+    assert_eq!(laptop.outbox(), Vec::<Value>::new());
+}
+
+#[test]
+fn on_a_cloud_authority_add_and_lead_start_members_here_of_a_herd_another_device_publishes() {
+    let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop", false);
+
+    succeeded(&laptop.run(&["lead", "alpha", "--dry-run"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    assert_eq!(laptop.ledger()["pr-7"]["host"], "laptop");
+    let queued = laptop.outbox();
+    assert!(
+        verbs(&queued).contains(&("member_set", "pr-7")),
+        "{queued:?}"
+    );
 }
 
 #[test]
