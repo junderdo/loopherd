@@ -672,14 +672,18 @@ Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
 starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.
 
-- The herd's members run only on this host. On the other machines `status`
-  shows them `on <device>`, `tell`, `pause` and `resume` run here, and
-  `add`, `lead` and `feed` refuse and exit 2
-  ([D413](decisions/D413.md)):
+- On the other machines `status` shows this host's members `on <device>`,
+  and `tell`, `pause` and `resume` run here.
+- When the authority is another machine's `serve`, the herd's members run
+  only on this host, so `add`, `lead` and `feed` on the other machines
+  refuse and exit 2 ([D413](decisions/D413.md)):
 
   ```text
   alpha is hosted on laptop; its members run there
   ```
+
+  On a cloud authority they don't refuse: a joined machine runs its own
+  members of the herd and feeds it.
 
 - A machine either hosts herds of its own or runs members of another
   host's, never both. `join --host` on a joined machine with unretired

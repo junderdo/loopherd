@@ -49,6 +49,9 @@ pub struct Synced {
     /// Who publishes the herd, and so hosts it (D399); `None` until its log was read for it.
     #[serde(default)]
     pub publisher: Option<Writer>,
+    /// Whether a machine's own `serve` is the authority, as it said at the last sync.
+    #[serde(default)]
+    pub self_hosted: bool,
 }
 
 impl From<Snapshot> for Synced {
@@ -57,6 +60,7 @@ impl From<Snapshot> for Synced {
             cursor: snapshot.cursor,
             state: snapshot.state,
             publisher: None,
+            self_hosted: false,
         }
     }
 }
@@ -77,6 +81,13 @@ impl Synced {
             Some(Writer::Device(device)) => Some(device),
             Some(Writer::Authority) | None => None,
         }
+    }
+
+    /// The device that runs all the herd's members, so none starts here: its
+    /// publisher, on another machine's `serve`. On a cloud authority, which
+    /// a device publishes every herd to, members run on any machine (D413).
+    fn only_host(&self) -> Option<&str> {
+        self.publishing_device().filter(|_| self.self_hosted)
     }
 }
 
@@ -305,9 +316,9 @@ impl JoinedAuthority {
     /// Catches every herd on the authority up from its stored cursor, saves
     /// the cursors, and brings the mailboxes' copy in step.
     pub fn sync(&mut self) -> Result<()> {
-        let names = self.log.herds().context("list the authority's herds")?;
+        let listing = self.log.listing().context("list the authority's herds")?;
         let mut herds = BTreeMap::new();
-        for herd in names {
+        for herd in listing.herds {
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
             let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
             let read = || format!("read {herd} from the authority");
@@ -317,6 +328,7 @@ impl JoinedAuthority {
                 // A compaction may have dropped the events that named it.
                 synced.publisher = found.or(known);
             }
+            synced.self_hosted = listing.self_hosted;
             self.place.save(&herd, &synced)?;
             herds.insert(herd, synced);
         }
@@ -405,11 +417,11 @@ impl Folded {
         let mut prompts = BTreeMap::new();
         let mut gates = BTreeMap::new();
         let mut panes = BTreeMap::new();
-        let mut publishers = BTreeMap::new();
+        let mut only_hosts = BTreeMap::new();
         for (herd, synced) in herds {
             let publisher = synced.publishing_device();
-            if let Some(device) = publisher {
-                publishers.insert(herd.clone(), device.to_string());
+            if let Some(device) = synced.only_host() {
+                only_hosts.insert(herd.clone(), device.to_string());
             }
             let state = &synced.state;
             for (name, record) in state["ledger"].as_object().into_iter().flatten() {
@@ -444,7 +456,7 @@ impl Folded {
             definitions: FoldHerds {
                 definitions,
                 prompts,
-                publishers,
+                only_hosts,
             },
             gates: FoldGates(gates),
         })
@@ -859,13 +871,13 @@ impl Paused for FoldPaused {
 struct FoldHerds {
     definitions: BTreeMap<String, String>,
     prompts: BTreeMap<PathBuf, String>,
-    /// The device that publishes each herd `serve` doesn't.
-    publishers: BTreeMap<String, String>,
+    /// The device that runs all of a herd's members, for each herd that has one.
+    only_hosts: BTreeMap<String, String>,
 }
 
 impl Herds for FoldHerds {
     fn hosted_on(&self, herd: &str) -> Option<&str> {
-        self.publishers.get(herd).map(String::as_str)
+        self.only_hosts.get(herd).map(String::as_str)
     }
 
     fn names(&self) -> Result<Vec<String>> {
@@ -1609,6 +1621,7 @@ mod tests {
                     cursor: 1,
                     state: unpaused,
                     publisher: None,
+                    self_hosted: false,
                 },
             )
             .unwrap();
@@ -1628,6 +1641,7 @@ mod tests {
                     cursor: 2,
                     state: paused,
                     publisher: None,
+                    self_hosted: false,
                 },
             )
             .unwrap();

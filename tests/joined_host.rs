@@ -81,14 +81,16 @@ impl Laptop {
         laptop
     }
 
-    /// Marks herd `alpha` as published by `device`, as a sync that read its log does.
-    fn published_by(self, device: &str) -> Laptop {
+    /// Marks herd `alpha` as published by `device`, as a sync that read its
+    /// log does, on an authority another machine serves when `self_hosted`.
+    fn published_by(self, device: &str, self_hosted: bool) -> Laptop {
         let key: [u8; 32] = Sha256::digest(URL).into();
         let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
         let path = self.state().join("authority/cursors").join(prefix);
         let path = path.join("alpha");
         let mut synced: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         synced["publisher"] = json!({"device": device});
+        synced["self_hosted"] = json!(self_hosted);
         fs::write(path, synced.to_string()).unwrap();
         self
     }
@@ -309,9 +311,9 @@ fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
 }
 
 #[test]
-fn add_and_lead_refuse_for_a_herd_another_device_publishes() {
+fn add_and_lead_refuse_for_a_herd_another_device_publishes_to_a_serve() {
     let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
-    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop");
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop", true);
 
     for args in [
         &["add", "alpha", "pr", "7"][..],
@@ -330,6 +332,22 @@ fn add_and_lead_refuse_for_a_herd_another_device_publishes() {
     }
     assert!(!laptop.state().join("ledger.json").exists());
     assert_eq!(laptop.outbox(), Vec::<Value>::new());
+}
+
+#[test]
+fn on_a_cloud_authority_add_and_lead_start_members_here_of_a_herd_another_device_publishes() {
+    let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("alices-laptop", false);
+
+    succeeded(&laptop.run(&["lead", "alpha", "--dry-run"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    assert_eq!(laptop.ledger()["pr-7"]["host"], "laptop");
+    let queued = laptop.outbox();
+    assert!(
+        verbs(&queued).contains(&("member_set", "pr-7")),
+        "{queued:?}"
+    );
 }
 
 #[test]

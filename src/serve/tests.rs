@@ -2627,7 +2627,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: served_dir.path().join("authority"),
         log: log.clone(),
-        head_timeout: super::HEAD_TIMEOUT,
+        request_timeout: super::REQUEST_TIMEOUT,
     })
     .unwrap();
     let laptop = client(&running, "tok-laptop");
