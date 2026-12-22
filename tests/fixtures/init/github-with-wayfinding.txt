@@ -67,7 +67,7 @@ Run every gh command as {gh_account}, prefixed with
 1. Read the issue and every comment:
    `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`.
 2. Claim it: first check it's yours:
-   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[] | select(.author.login | ascii_downcase == ("{gh_account}" | ascii_downcase)) | .body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
    must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
    `claimed by`; else claim nothing:
    `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
@@ -109,7 +109,7 @@ Run every gh command as {gh_account}, prefixed with
 1. Read the issue and every comment:
    `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --comments`.
 2. Claim it: first check it's yours:
-   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[].body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
+   `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state,assignees,labels,comments --jq '([.labels[].name | ascii_downcase | select(startswith("herd:"))] | unique) as $herds | [.comments[] | select(.author.login | ascii_downcase == ("{gh_account}" | ascii_downcase)) | .body | select(startswith("claimed by "))][-1] as $claim | .state == "OPEN" and (.assignees == [] or ($claim == "claimed by {name}" and all(.assignees[].login | ascii_downcase; . == ("{gh_account}" | ascii_downcase)))) and ($herds == ["herd:widgets"] or $herds == [])'`
    must print `true`: open, its only herd: label, if any, is herd:widgets, and unassigned or held by your latest
    `claimed by`; else claim nothing:
    `loopherd report --kind question "#{number} isn't herd widgets's: <why>"`
