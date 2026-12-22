@@ -3438,6 +3438,24 @@ impl std::fmt::Display for LockHeld {
 
 impl std::error::Error for LockHeld {}
 
+/// A restart refused because another `broker-restart` of `lead` is running.
+#[derive(Debug)]
+pub struct RestartRunning {
+    lead: String,
+}
+
+impl std::fmt::Display for RestartRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another loopherd broker-restart {} is running",
+            self.lead
+        )
+    }
+}
+
+impl std::error::Error for RestartRunning {}
+
 /// The broker serving once a start returns.
 #[derive(Debug, Clone, Copy)]
 enum Started {
@@ -3802,6 +3820,9 @@ fn restart_broker_with(
     // Records this process, as a lead holding the lock can't, so a lead's hold hides no restart owed.
     let restart = restart_file(paths, lead);
     let Some(_restarting) = take_lock_at(&restart, Lock::try_take)? else {
+        if restart_under_way(paths, lead) {
+            return Err(RestartRunning { lead: lead.into() }.into());
+        }
         bail!(
             "another loopherd broker-restart {lead} is running, or a process (a sandboxed lead's \
              loopherd, say) holds {} locked",
@@ -4796,6 +4817,33 @@ pub mod testing {
         )
         .unwrap()
         .unwrap()
+    }
+
+    /// Locks `lead`'s restart file through a read-only fd, as a sandboxed lead's loopherd can.
+    pub fn hold_restart_read_only(paths: &crate::herd::Paths, lead: &str) -> crate::lock::Lock {
+        drop(hold_restart(paths, lead));
+        let file = std::fs::File::open(super::restart_file(paths, lead)).unwrap();
+        crate::lock::Lock::try_take_keeping_contents(file)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The real restart, whose start fails, so no broker is ever spawned.
+    pub fn restart_broker(
+        paths: &crate::herd::Paths,
+        lead: &str,
+        within: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        super::restart_broker_with(
+            paths,
+            lead,
+            &crate::process::ProcFs,
+            within,
+            std::path::Path::new("loopherd"),
+            None,
+            &mut super::Kept::default(),
+            &mut || anyhow::bail!("no broker starts in tests"),
+        )
     }
 }
 
@@ -11486,19 +11534,12 @@ mod tests {
         assert!(restart_owed(&world.paths, "lead-h"));
     }
 
-    /// Locks `lead`'s restart file through a read-only fd, as a sandboxed lead's loopherd can.
-    fn hold_restart_read_only(paths: &Paths, lead: &str) -> Lock {
-        drop(testing::hold_restart(paths, lead));
-        let file = std::fs::File::open(restart_file(paths, lead)).unwrap();
-        Lock::try_take_keeping_contents(file).unwrap().unwrap()
-    }
-
     #[test]
     fn a_lead_holding_the_restart_lock_does_not_hide_a_restart_owed() {
         let world = World::new();
         testing::owe_restart(&world.paths, "lead-h");
 
-        let _held = hold_restart_read_only(&world.paths, "lead-h");
+        let _held = testing::hold_restart_read_only(&world.paths, "lead-h");
 
         assert!(restart_owed(&world.paths, "lead-h"));
     }
@@ -11507,7 +11548,7 @@ mod tests {
     fn a_killed_restarts_record_does_not_make_a_leads_hold_a_restart() {
         let world = World::new();
         testing::owe_restart(&world.paths, "lead-h");
-        let _held = hold_restart_read_only(&world.paths, "lead-h");
+        let _held = testing::hold_restart_read_only(&world.paths, "lead-h");
         // This pid with another start: the killed restart's, since reused.
         let record = format!("{} 1\n", std::process::id());
         std::fs::write(restart_file(&world.paths, "lead-h"), record).unwrap();
