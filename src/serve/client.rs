@@ -115,7 +115,7 @@ impl RemoteLog {
     }
 
     /// Opens a socket to `herd`'s log; a refusal of the upgrade names `write_id`, the write it was opened for.
-    fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
+    pub(super) fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
         let mut request = format!("wss://{}{}", self.address.host_port, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
@@ -253,22 +253,7 @@ impl Follow for Follower {
 
 impl HerdLog for RemoteLog {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        let mut socket = self.open(herd, Some(write_id))?;
-        send(
-            &mut socket,
-            &json!({"type": "write", "write_id": write_id, "body": body}),
-        )?;
-        loop {
-            let frame = expect(next(&mut socket)?, herd, Some(write_id))?;
-            match frame["type"].as_str() {
-                Some("ack") if frame["duplicate"] == json!(true) => {
-                    return Ok(Appended::Duplicate(seq_of(&frame)?));
-                }
-                Some("ack") => return Ok(Appended::New(seq_of(&frame)?)),
-                Some("event") => continue,
-                _ => return Err(unexpected(&frame)),
-            }
-        }
+        write_on(&mut self.open(herd, Some(write_id))?, herd, write_id, body)
     }
 
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
@@ -518,6 +503,30 @@ fn log_path(herd: &str) -> String {
         )
         .collect();
     format!("/v1/herds/{encoded}/log")
+}
+
+/// Appends to `herd`'s log over `socket`, already open to it, and waits for the ack.
+pub(super) fn write_on(
+    socket: &mut Socket,
+    herd: &str,
+    write_id: &str,
+    body: Value,
+) -> Result<Appended, LogError> {
+    send(
+        socket,
+        &json!({"type": "write", "write_id": write_id, "body": body}),
+    )?;
+    loop {
+        let frame = expect(next(socket)?, herd, Some(write_id))?;
+        match frame["type"].as_str() {
+            Some("ack") if frame["duplicate"] == json!(true) => {
+                return Ok(Appended::Duplicate(seq_of(&frame)?));
+            }
+            Some("ack") => return Ok(Appended::New(seq_of(&frame)?)),
+            Some("event") => continue,
+            _ => return Err(unexpected(&frame)),
+        }
+    }
 }
 
 fn send(socket: &mut Socket, frame: &Value) -> Result<(), LogError> {
