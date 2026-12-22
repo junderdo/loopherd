@@ -2622,6 +2622,7 @@ fn c() {}
         // The allow rules this host's install added to Claude's user settings (D274).
         ("main.rs", "run_install_allows"),
         ("install_allows.rs", "record_path"),
+        ("install_allows.rs", "lock_path"),
         // The authority's herd logs, journaled under this host's state dir.
         ("main.rs", "run_authority_serve"),
         ("main.rs", "elsewhere"),

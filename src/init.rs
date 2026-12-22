@@ -201,6 +201,22 @@ and switches back, then runs
 kept branch to origin's and starts a fresh member on it, which writes the
 decision.";
 
+pub(crate) const GRILL_CLAIM_FIRST: &str = "Claim it first";
+/// Tracker-neutral, so `herd upgrade` can reword any herd's grill prompt to it.
+pub(crate) const GRILL_BATCH_CHECK: &str =
+    "If it's marked `grill:batch` (a label, or a word on its `Status:` line),
+don't claim it: a batch grill runs unattended as `grill-batch`, never here.
+Tell the human in this pane that it's a batch grill and the shepherd should
+retire you, then end your turn.
+
+Otherwise claim it first";
+pub(crate) const GRILL_MODE: &str =
+    "Mode: grill interactively, one question at a time, unless the human asks for
+batch. Either way, switch when the human asks:";
+pub(crate) const GRILL_INTERACTIVE_MODE: &str =
+    "Mode: grill interactively, one question at a time. Switch when the human
+asks:";
+
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
@@ -286,6 +302,20 @@ const LEAD_ON_MERGED: &str = "On `<member> merged`, run `loopherd feed {herd}`,
 const LEAD_ON_BRANCH_MERGED: &str = "No `<member> merged` line comes, as the herd
    has no merged check: once a worker's branch merges, run `loopherd feed {herd}`,
    which retires it once its issue is closed.";
+const LEAD_PR_GRILL_LAND: &str = "Hand its PR to
+`loopherd land <n> <full head sha>` with the head its `done` was sent on, then
+end your turn. land waits for its checks, then merges it with merge on, or asks
+the human with it off; run the after-merge steps once it merges. If land wakes
+you with a failing check or a conflict, send that to the grill with
+`loopherd tell`, but only after its `done`: a tell replaces what the human may
+be typing there. Where land refuses because it runs on Windows, read the checks
+and merge, or ask, yourself.";
+const LEAD_BRANCH_GRILL_LAND: &str = "With merge on, merge it as you
+would a worker's once its checks pass and it merges cleanly, then run the
+after-merge steps. Send a failing check or a conflict back to the grill with
+`loopherd tell`, as for a worker, but only after its `done`: a tell replaces
+what the human may be typing there. With merge off, relay it as a merge question.
+Its merge line takes the head whose checks you read, as it had no reviewer.";
 const LEAD_PR_MERGE_ASK: &str = "With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
 `! GH_TOKEN=$(gh auth token --user @ACCOUNT@) gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --match-head-commit <full sha>`
@@ -1634,6 +1664,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
             github_text(LEAD_ON_MERGED, LEAD_ON_BRANCH_MERGED),
         ),
         (
+            "GRILL_LAND",
+            github_text(LEAD_PR_GRILL_LAND, LEAD_BRANCH_GRILL_LAND),
+        ),
+        (
             "MERGE_ASK",
             match credentials {
                 true => LEAD_PR_MERGE_ASK_CREDENTIALS,
@@ -2480,9 +2514,15 @@ fn grill(herd: &Herd, prompt_file: &str, values: &[(&str, &str)], done: &str) ->
     let checks = check_lines(&[&done, value(values, "MERGED")]);
     let prompt_file = toml_string(prompt_file);
     let steps = grill_steps(herd, values);
+    let (claim_first, mode) = match herd.grill_batch {
+        true => (GRILL_BATCH_CHECK, GRILL_INTERACTIVE_MODE),
+        false => (GRILL_CLAIM_FIRST, GRILL_MODE),
+    };
     let values = [
         values,
         &[
+            ("GRILL_CLAIM_FIRST", claim_first),
+            ("GRILL_MODE", mode),
             ("GRILL_KEY", key),
             ("GRILL_PARAMS", params),
             ("GRILL_USAGE", usage),
