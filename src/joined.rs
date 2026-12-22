@@ -754,9 +754,35 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
 /// Writes `text` to `path` through a `.new` file of its own beside it, so a
 /// reader never sees half of it and writers at once don't take each other's.
 pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
-    staged(path, text)?
-        .persist(path)
+    let staged = staged(path, text)?;
+    retry_denied(REPLACE_DENIED_WAIT, || fs::rename(&staged, path))
         .with_context(|| format!("replace {}", path.display()))
+}
+
+/// How long a save outlasts "Access is denied", which Windows gives a rename
+/// over a file another writer is replacing. Elsewhere a denial is final.
+const REPLACE_DENIED_WAIT: Duration = match cfg!(windows) {
+    true => Duration::from_secs(5),
+    false => Duration::ZERO,
+};
+
+/// Runs `attempt` again while it is denied permission, for up to `bound`.
+fn retry_denied(
+    bound: Duration,
+    mut attempt: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match attempt() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && started.elapsed() < bound =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// `text` whole in a file beside `path`, closed, since Windows can't replace
@@ -1818,6 +1844,33 @@ mod tests {
     use crate::report::{Body, Entry, Filter, Kind};
 
     const PIN: [u8; 32] = [0xab; 32];
+
+    #[test]
+    fn a_denied_attempt_is_retried_until_it_succeeds_or_its_time_is_up_and_others_never() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let run = |bound: Duration, denials: usize, then: std::io::Result<()>| {
+            let (mut tries, mut then) = (0, Some(then));
+            let outcome = retry_denied(bound, || {
+                tries += 1;
+                match tries > denials {
+                    true => then.take().unwrap(),
+                    false => Err(PermissionDenied.into()),
+                }
+            });
+            (outcome.map_err(|e| e.kind()), tries)
+        };
+        let long = Duration::from_secs(60);
+
+        assert_eq!(run(long, 3, Ok(())), (Ok(()), 4));
+        assert_eq!(run(long, 0, Err(NotFound.into())), (Err(NotFound), 1));
+        assert_eq!(
+            run(Duration::ZERO, usize::MAX, Ok(())),
+            (Err(PermissionDenied), 1)
+        );
+        let (outcome, tries) = run(Duration::from_millis(50), usize::MAX, Ok(()));
+        assert_eq!(outcome, Err(PermissionDenied));
+        assert!(tries > 1, "{tries}");
+    }
 
     #[test]
     fn a_staging_file_left_by_a_killed_save_is_never_read_as_a_herd() {
