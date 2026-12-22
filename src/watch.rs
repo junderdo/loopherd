@@ -2924,7 +2924,8 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
 #[derive(Default)]
 struct Restarts {
     next: Duration,
-    /// Each `(lead, handoff time)` already warned unreadable.
+    /// Each `(lead, handoff time)` this watch warned unreadable, so a mark
+    /// that can't be written doesn't repeat it every check.
     warned: HashSet<(String, String)>,
 }
 
@@ -2962,11 +2963,17 @@ impl Restarts {
                 continue;
             };
             let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
-                if self.warned.insert((lead.to_string(), handoff.at.clone())) {
+                let marked = marks.read(lead, UNREADABLE_HANDOFF_MARK)?;
+                if marked.as_deref() != Some(handoff.at.as_str())
+                    && self.warned.insert((lead.to_string(), handoff.at.clone()))
+                {
                     warn(&format!(
                         "warning: {lead}'s handoff at {:?} isn't a time, so its restart goes unchecked",
                         handoff.at
                     ));
+                    if let Err(e) = marks.write(lead, UNREADABLE_HANDOFF_MARK, &handoff.at) {
+                        warn(&format!("warning: {e:#}"));
+                    }
                 }
                 continue;
             };
@@ -2985,6 +2992,7 @@ impl Restarts {
 }
 
 const NO_START_MARK: &str = "no-start";
+const UNREADABLE_HANDOFF_MARK: &str = "unreadable-handoff";
 
 /// The restart check of a joined machine's own leads, for its watch, which
 /// follows the authority's log rather than this machine's panes.
@@ -3782,45 +3790,58 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_with_an_unreadable_time_warns_once_and_asks_for_no_restart() {
+    fn each_handoff_with_an_unreadable_time_warns_once_across_watches_and_asks_for_no_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (ledger, herdr) = quiet_led_world();
-        FileMailboxes::at(dir.path())
-            .append(
-                "lead-cards",
-                &Entry {
-                    at: "not a time".into(),
-                    body: Body::Handoff {
-                        text: "step 3".into(),
-                    },
+        let mailboxes = FileMailboxes::at(dir.path());
+        let hand_off_at = |at: &str| {
+            let handoff = Entry {
+                at: at.into(),
+                body: Body::Handoff {
+                    text: "step 3".into(),
                 },
-            )
-            .unwrap();
-        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+            };
+            mailboxes.append("lead-cards", &handoff).unwrap();
+        };
         let every_check = Request {
             poll: CHECK_EVERY,
             timeout: Some(RESTART_GRACE * 2),
             ..ONCE
         };
-        let mut warnings = vec![];
-        let woke = watch(
-            &herdr,
-            &ledger,
-            &FileMailboxes::at(dir.path()),
-            &WatchLocks::in_dir(dir.path()),
-            &every_check,
-            &mut steps(|_| {}),
-            &mut |w| warnings.push(w.to_string()),
-        )
-        .unwrap();
-        assert!(woke.is_none());
-        assert_eq!(
-            warnings,
-            [
-                "warning: lead-cards's handoff at \"not a time\" isn't a time, \
+        let watch_again = || {
+            let mut warnings = vec![];
+            let woke = watch(
+                &herdr,
+                &ledger,
+                &mailboxes,
+                &WatchLocks::in_dir(dir.path()),
+                &every_check,
+                &mut steps(|_| {}),
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap();
+            let lines = woke.map(|wake| {
+                let lines = wake.lines.clone();
+                wake.mark_read(&MemShepherd::default(), &mut |w| panic!("{w}"))
+                    .unwrap();
+                lines
+            });
+            (lines, warnings)
+        };
+        let warning = |at: &str| {
+            format!(
+                "warning: lead-cards's handoff at {at:?} isn't a time, \
                  so its restart goes unchecked"
-            ]
-        );
+            )
+        };
+
+        for at in ["not a time", "nor this"] {
+            hand_off_at(at);
+            let (woke, warnings) = watch_again();
+            assert!(woke.is_some(), "the handoff itself wakes it");
+            assert_eq!(warnings, [warning(at)]);
+            assert_eq!(watch_again(), (None, vec![]), "already warned of {at:?}");
+        }
     }
 
     #[test]
