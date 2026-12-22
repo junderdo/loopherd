@@ -856,7 +856,8 @@ impl Requests {
 /// labelled `to` if given, again under the same ID when the write may not
 /// have landed, and waits up to `wait` for that machine's `request.done`, or
 /// the herd's host's. A request sent before under `write_id` isn't run
-/// again: its answer comes back.
+/// again: its answer comes back. When compaction overtakes the wait, the
+/// answer comes from the events the log kept, or the wait fails at once.
 pub fn send(
     log: &dyn HerdLog,
     follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
@@ -897,7 +898,7 @@ pub fn send(
     std::thread::spawn(move || {
         loop {
             let next = follow.next();
-            let last = next.is_err();
+            let last = matches!(&next, Err(_) | Ok(Followed::Restarted(_)));
             let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq, &answerer));
             if sent.send(next).is_err() || last || answered {
                 return;
@@ -908,16 +909,40 @@ pub fn send(
         let left = deadline.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
             Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
-                return Ok(Done {
-                    code: event.body["code"].as_i64().unwrap_or(1) as i32,
-                    message: event.body["message"].as_str().unwrap_or_default().into(),
-                    unreached: false,
+                return Ok(done_in(&event));
+            }
+            Ok(Ok(Followed::Restarted(_))) => {
+                let kept = kept_after(log, herd, seq)
+                    .map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
+                let answer = kept.iter().find(|e| answers(e, seq, &host));
+                return answer.map(done_in).ok_or_else(|| {
+                    anyhow!(
+                        "request {seq} in herd {herd} may have been answered, but the log \
+                         was compacted before the answer could be read; the host runs it once"
+                    )
                 });
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
             Err(_) => return Err(not_yet()),
         }
+    }
+}
+
+/// The result a `request.done` carries.
+fn done_in(event: &Event) -> Done {
+    Done {
+        code: event.body["code"].as_i64().unwrap_or(1) as i32,
+        message: event.body["message"].as_str().unwrap_or_default().into(),
+        unreached: false,
+    }
+}
+
+/// `herd`'s events after `cursor` that compaction hasn't dropped.
+fn kept_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+    match log.read_after(herd, cursor) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        read => read,
     }
 }
 
@@ -2640,6 +2665,47 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("request 1"), "{error}");
+    }
+
+    /// Sends a request that is answered, then has the log compacted through
+    /// `compacted`, before its follow reads anything.
+    fn sent_and_compacted_through(compacted: u64) -> Result<Done> {
+        let host = Host::new();
+        let follow = |herd: &str, cursor: u64| {
+            host.send(herd, "phone-1", json!({"kind": "note"}));
+            let done = json!({
+                "kind": "request.done", "request": cursor, "verb": "resume",
+                "code": 0, "message": "resumed",
+            });
+            host.send(herd, "authority:done-1", done);
+            host.log.compact(herd, compacted).unwrap();
+            crate::test_fakes::restarting_follow(host.log.clone(), herd, cursor)
+        };
+        let wait = std::time::Duration::from_secs(5);
+        send(
+            &*host.log,
+            &follow,
+            "alpha",
+            "laptop-1",
+            &Request::Resume,
+            None,
+            wait,
+        )
+    }
+
+    #[test]
+    fn a_request_whose_answer_was_compacted_away_fails_at_once_saying_so() {
+        let error = sent_and_compacted_through(3).unwrap_err().to_string();
+        assert!(
+            error.contains("request 1 in herd alpha may have been answered"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_answer_the_compaction_kept_is_returned_though_the_follow_restarted_past_it() {
+        let done = sent_and_compacted_through(2).unwrap();
+        assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
     }
 
     #[test]
