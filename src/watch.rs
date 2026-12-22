@@ -751,11 +751,8 @@ pub fn watch(
             {
                 warn(&format!("warning: label pane {pane}: {e:#}"));
             }
-            lines = shepherd_mail::guarded(lines);
-            let messages = claimed.map(|claimed| {
-                lines.splice(0..0, claimed.lines);
-                claimed.printed
-            });
+            let (told, messages) = claimed.map(|c| (c.lines, c.printed)).unzip();
+            let lines = shepherd_mail::wake(lines, told.unwrap_or_default());
             return Ok(Some(Wake {
                 lines,
                 messages,

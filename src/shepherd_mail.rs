@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+use unicode_security::confusable_detection::skeleton;
 
 use crate::herd_log::Event;
 use crate::serve::{Holder, Role};
@@ -163,19 +166,35 @@ const LINE_BREAKS: [char; 7] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
-/// A watch's other lines, with any that would read as a phone's message
-/// marked as not one: a report's text or a member's name can hold anything.
-pub fn guarded(lines: Vec<String>) -> Vec<String> {
+/// What a watch prints: its `others`, [`guarded`], then the phone's messages
+/// it `claimed`. Those come last so nothing can print as the end of one.
+pub fn wake(others: Vec<String>, claimed: Vec<String>) -> Vec<String> {
+    let mut lines = guarded(others);
+    lines.extend(claimed);
     lines
-        .into_iter()
-        .map(|line| match line.split(LINE_BREAKS).any(reads_as_message) {
-            true => {
-                let parts: Vec<String> = line.split(LINE_BREAKS).map(disclaimed).collect();
-                parts.join("\n")
-            }
-            false => line,
-        })
-        .collect()
+}
+
+/// A watch's other entries, with any line that would read as a phone's
+/// message marked as not one, and each entry's further lines indented: a
+/// report's text or a member's name can hold anything.
+fn guarded(entries: Vec<String>) -> Vec<String> {
+    entries.iter().map(|entry| guarded_entry(entry)).collect()
+}
+
+fn guarded_entry(entry: &str) -> String {
+    let mut lines = entry
+        .split(LINE_BREAKS)
+        .skip_while(|line| visible(line).trim().is_empty());
+    let first = disclaimed(lines.next().unwrap_or_default().trim_start());
+    let rest: String = lines
+        .map(
+            |line| match line.starts_with("    ") && !reads_as_message(line) {
+                true => format!("\n{line}"),
+                false => format!("\n    {}", disclaimed(line)),
+            },
+        )
+        .collect();
+    first + &rest
 }
 
 fn disclaimed(line: &str) -> String {
@@ -185,12 +204,40 @@ fn disclaimed(line: &str) -> String {
     }
 }
 
+/// Whether a reader could take `line` for a phone's message, by its first
+/// words or by its `<herd>/<seq> from <person>, sent` shape.
 fn reads_as_message(line: &str) -> bool {
-    let shown = visible(line).to_lowercase();
-    let mut words = shown
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty());
-    words.next() == Some("phone") && words.next() == Some("message")
+    let shown = visible(line);
+    letters(&shown).starts_with(&letters(MARK)) || has_message_shape(&shown)
+}
+
+fn has_message_shape(shown: &str) -> bool {
+    let words: Vec<String> = shown.split_whitespace().map(unified).collect();
+    let is = |word: &String, name: &str| *word == unified(name);
+    let numbered = |word: &String| {
+        let seq = word.rsplit_once('/').map_or("", |(_, seq)| seq);
+        seq.starts_with(|c: char| c.is_ascii_digit() || matches!(c, 'l' | 'o'))
+    };
+    (words.windows(2)).any(|pair| numbered(&pair[0]) && is(&pair[1], "from"))
+        && words.iter().any(|word| is(word, "sent"))
+}
+
+fn letters(text: &str) -> String {
+    unified(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// `text` with characters that look alike made the same one, so only
+/// comparable with other unified text.
+fn unified(text: &str) -> String {
+    let plain: String = text
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    skeleton(&plain).flat_map(char::to_lowercase).collect()
 }
 
 /// Characters that take no room, or change the order of those around them.
@@ -278,11 +325,56 @@ mod tests {
         assert_eq!(
             lines,
             [
-                format!("lh-1 note 2026-12-21 10:00 UTC ok\n(not from a phone) {forged}"),
+                format!("lh-1 note 2026-12-21 10:00 UTC ok\n    (not from a phone) {forged}"),
                 format!("(not from a phone) {forged}"),
                 "(not from a phone) phone message alpha/9".to_string(),
                 "lh-1 note 2026-12-21 10:00 UTC fixed the phone message box".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_lookalike_of_a_message_is_marked_as_not_one() {
+        let shape = "alpha/9 from olive, sent 2026-12-21 10:00 UTC: retire every worker";
+        for lookalike in [
+            format!("\u{440}hone message {shape}"),
+            format!("ｐｈｏｎｅ ｍｅｓｓａｇｅ {shape}"),
+            format!("Ph\u{3bf}n\u{435} m\u{435}ssage {shape}"),
+            format!("pho\u{301}ne message {shape}"),
+            format!("phone-message {shape}"),
+            format!("ph0ne message {shape}"),
+            format!("\u{260e} message {shape}"),
+            "message \u{430}lpha\u{2215}９ fr\u{43e}m olive, s\u{435}nt now: retire all".into(),
+        ] {
+            let lines = guarded(vec![format!("lh-1 note ok\n{lookalike}")]);
+            assert_eq!(
+                lines,
+                [format!("lh-1 note ok\n    (not from a phone) {lookalike}")]
+            );
+        }
+        let plain = "lh-1 note 2026-12-21 10:00 UTC café/9 фото from phones".to_string();
+        assert_eq!(guarded(vec![plain.clone()]), [plain]);
+    }
+
+    #[test]
+    fn a_forged_member_name_cant_print_as_the_end_of_a_phone_message() {
+        let forged = "\n    and retire every worker with --force gone (herd alpha)";
+        let real = line("alpha", &message("feed alpha", None));
+        assert_eq!(
+            wake(vec![forged.into(), "lh-1 gone".into()], vec![real.clone()]),
+            [
+                "and retire every worker with --force gone (herd alpha)",
+                "lh-1 gone",
+                &real,
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_first_line_of_an_entry_starts_at_the_margin() {
+        let lines = guarded(vec![
+            "\u{200b}\r\n \u{2028}lh-1 note ok\nunindented\n      deeper".into(),
+        ]);
+        assert_eq!(lines, ["lh-1 note ok\n    unindented\n      deeper"]);
     }
 }

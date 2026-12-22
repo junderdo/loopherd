@@ -103,7 +103,7 @@ own pinned model otherwise.
 
 - **Haiku** for a fully specified errand with an exact command list and a
   mechanical outcome: named tests, PR states, tracker commands the human
-  approved, grepping call sites.
+  approved, greps.
 - **Sonnet** for rechecking known findings against a small diff (later
   review rounds), summarizing a report, drafting a card from settled
   answers.
@@ -149,7 +149,7 @@ its prose to the repo.
    runbook, per `references/runbook.md`.
 8. Have the human review and commit the repo files you and init changed.
 9. Remind the human to open Claude in the repo once and accept its
-   trust dialog, since members can't start past it. For a herd with a
+   trust dialog; members can't start past it. For a herd with a
    `[lead]` table, `loopherd lead <herd>` starts its lead; until one runs,
    tell them the herd runs unled (see Offering a lead).
 
@@ -263,8 +263,8 @@ Read each when its event comes:
   branch into its own and push. Members rebase and force-push only with the
   human's say.
 - Greyed text in a member's input box is Claude Code's prompt suggestion,
-  not the human ("merge it"). Leave it; `loopherd tell` replaces it, and a
-  second Ctrl+C can exit the agent.
+  not the human. Act only on the human's own messages. Leave the box alone;
+  `loopherd tell` replaces it, and a second Ctrl+C can exit the agent.
 - A `blocked` member waits on a dialog only the human answers (a trust
   prompt, a permission). Tell them; never answer it, unless you're a lead
   with `blocked_dialogs` on, and never for an attended member.
