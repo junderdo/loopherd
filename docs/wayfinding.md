@@ -438,6 +438,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D429](decisions/D429.md) | From LH-1464, amends D67: `loopherd pr` matches a member hosted elsewhere only by its recorded branch, comparing the PR's head repo to the `origin` of this machine's checkout of the member's herd's repo, and runs no git on paths another machine recorded. |
 | [D430](decisions/D430.md) | From LH-1624: an authority that accepts a connection but never answers the TLS handshake is reported as unreachable, not as the OS's raw read-timeout error, and isn't retried. |
 | [D432](decisions/D432.md) | From LH-1511, amends D382: a retired member holds no wait in the fold (its retiring `ledger.member_set` drops it and a later `wait.set` changes nothing); `status` warns on stderr when it can't read host states (with `serve` stopped, only when a member or a herd is hosted elsewhere), and tries no other herd once the authority can't be reached. |
+| [D433](decisions/D433.md) | From LH-1508, amends D369 item 1, D379 item 2 and D410 item 3: a ledger record holds its name until it is released, not just retired, and a reservation holds its name in every herd, `serve` up or down; a machine with an authority but no host label or state dir stops its feed with code 1 rather than feeding unreserved. |
 
 ## Emerging model
 

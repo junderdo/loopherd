@@ -221,7 +221,7 @@ impl Addressed {
         card: &str,
     ) -> Result<Reserved> {
         let now = SystemTime::now();
-        if let Some(host) = held_by_another(log, herd, member, &self.label, now)? {
+        if let Some(host) = held_by_another(log, member, &self.label, now)? {
             return Ok(Reserved::HeldBy(host));
         }
         let at = humantime::format_rfc3339_seconds(now).to_string();
@@ -269,27 +269,25 @@ impl Addressed {
 }
 
 /// The machine other than `here` that `log` says holds `member`'s name at
-/// `now`: its unretired record's host in any herd, else its reservation's in
-/// `herd`, however old.
+/// `now`: in any herd, its unreleased record's host, else its reservation's,
+/// however old.
 fn held_by_another(
     log: &dyn HerdLog,
-    herd: &str,
     member: &str,
     here: &str,
     now: SystemTime,
 ) -> Result<Option<String>> {
     let another = |host: &&str| *host != here;
-    for logged in log.herds().map_err(|e| anyhow!(e))? {
-        let state = log.snapshot(&logged).map_err(|e| anyhow!(e))?.state;
+    for herd in log.herds().map_err(|e| anyhow!(e))? {
+        let state = log.snapshot(&herd).map_err(|e| anyhow!(e))?.state;
         let record = &state["ledger"][member];
-        let recorded = (record["retired"] != true)
+        let recorded = record["released_at"]
+            .is_null()
             .then(|| record["host"].as_str())
             .flatten()
             .filter(another);
-        let reserved = (logged == herd)
-            .then(|| herd_state::reservation(&state, member, now))
-            .flatten()
-            .filter(|reserved| another(&reserved.host));
+        let reserved =
+            herd_state::reservation(&state, member, now).filter(|reserved| another(&reserved.host));
         let holder = recorded.map(str::to_string);
         if let Some(holder) = holder.or(reserved.map(|r| r.holder())) {
             return Ok(Some(holder));
@@ -364,6 +362,12 @@ mod tests {
         json!({"kind": "ledger.member_set", "member": "pr-7", "record": record})
     }
 
+    fn released(host: &str) -> Value {
+        let mut event = recorded(host, true);
+        event["record"]["released_at"] = json!("2026-12-19T10:00:00Z");
+        event
+    }
+
     const MINUTE: Duration = Duration::from_secs(60);
 
     #[test]
@@ -387,6 +391,8 @@ mod tests {
             ("alpha", reserved_by("laptop", 29 * MINUTE)),
             ("alpha", recorded("laptop", false)),
             ("beta", recorded("laptop", false)),
+            ("beta", reserved_by("laptop", 29 * MINUTE)),
+            ("alpha", recorded("laptop", true)),
         ] {
             let desk = Desk::new().logged(std::slice::from_ref(&held));
 
@@ -442,11 +448,11 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_record_and_this_machines_own_hold_nothing() {
+    fn a_released_record_and_this_machines_own_hold_nothing() {
         for free in [
             reserved_by("desk", 31 * MINUTE),
             reserved_by("desk", MINUTE),
-            recorded("laptop", true),
+            released("laptop"),
             recorded("desk", false),
         ] {
             let desk = Desk::new().logged(&[("alpha", free.clone())]);
