@@ -110,7 +110,8 @@ pub fn input_box_holds(screen: &str, text: &str) -> bool {
 /// Whether the latest prompt Claude's transcript on `screen` echoes above
 /// its live box, the lowest `❯` line at column 0 with its indented and blank
 /// continuation lines up to the next line at column 0 or Claude's `⎿` result
-/// line, is `text` or its first words.
+/// line, is `text` or its first words. A `⎿` line where `text` has its own `⎿`
+/// is part of the prompt.
 pub fn prompt_echoed(screen: &str, text: &str) -> bool {
     let lines: Vec<&str> = screen.lines().map(unframed).collect();
     let Some(bottom) = lines.iter().rposition(|l| is_rule(&unboxed(l))) else {
@@ -125,15 +126,22 @@ pub fn prompt_echoed(screen: &str, text: &str) -> bool {
     let first = &lines[at]['❯'.len_utf8()..];
     let continued = lines[at + 1..top]
         .iter()
-        .take_while(|l| l.is_empty() || l.starts_with(char::is_whitespace))
-        .take_while(|l| !l.trim_start().starts_with('⎿'))
-        .copied();
-    let mut echoed = std::iter::once(first)
-        .chain(continued)
-        .flat_map(|l| l.split_whitespace())
-        .peekable();
-    let mut sent = text.split_whitespace();
-    echoed.peek().is_some() && echoed.all(|word| sent.next() == Some(word))
+        .take_while(|l| l.is_empty() || l.starts_with(char::is_whitespace));
+    let mut sent = text.split_whitespace().peekable();
+    let mut any_echoed = false;
+    for line in std::iter::once(&first).chain(continued) {
+        let sent_has_result_mark = sent.peek().is_some_and(|word| word.starts_with('⎿'));
+        if line.trim_start().starts_with('⎿') && !sent_has_result_mark {
+            break;
+        }
+        for word in line.split_whitespace() {
+            if sent.next() != Some(word) {
+                return false;
+            }
+            any_echoed = true;
+        }
+    }
+    any_echoed
 }
 
 /// `line` without the `│ ` border Claude draws around some screens, its
@@ -331,6 +339,23 @@ mod tests {
         assert!(prompt_echoed(&screen, "start work"));
         let after_a_blank = format!("❯ start work\n\n  ⎿  Interrupted\n\n{MAIN_VIEW}");
         assert!(prompt_echoed(&after_a_blank, "start work"));
+    }
+
+    #[test]
+    fn a_result_line_the_sent_text_holds_is_compared_as_part_of_the_prompt() {
+        let echo = |prompt: &str| format!("{prompt}\n\n● ok\n\n{MAIN_VIEW}");
+        let text = "see this:\n⎿  Error A\nand fix it";
+        assert!(!prompt_echoed(&echo("❯ see this:\n  ⎿  Error B"), text));
+        assert!(!prompt_echoed(
+            &echo("❯ see this:\n  ⎿  Error A\n  and leave it"),
+            text
+        ));
+        let taken = "❯ see this:\n  ⎿  Error A\n  and fix it";
+        assert!(prompt_echoed(&echo(taken), text));
+        assert!(prompt_echoed(
+            &echo(&format!("{taken}\n  ⎿  Interrupted")),
+            text
+        ));
     }
 
     #[test]
