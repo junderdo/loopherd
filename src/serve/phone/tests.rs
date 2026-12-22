@@ -583,8 +583,23 @@ fn a_render_keeps_the_form_being_typed_in_or_waits_for_the_focus_to_leave() {
     let served = served();
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
-        "if (twin) replaceAround(typing.form, twin.form, main, fresh);\n  else deferred = herds;",
+        "if (typing && !questions.has(typing.dataset.key)) {\n    deferred = herds;\n    return;",
+        "replaceAround(typing.form, twin.form, main, fresh);",
         "main.addEventListener(\"focusout\"",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+#[test]
+fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
+        "if (!members.has(key) && !shepherds.has(key)) delete drafts[key];",
+        "else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;",
+        "draft.question = shownQuestions.get(key);",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
@@ -745,6 +760,8 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
         "const UNREAD_AFTER_MS = 5 * 60 * 1000;",
         "no shepherd has picked this up",
         "`read on ${message.host}`",
+        "...shepherdDraftKeys(herds).map((key) => [key, null])",
+        "closest(\"main textarea, main select\")?.form.querySelector(\"textarea\")",
         "setInterval(() => main.querySelectorAll(\".waiting\").forEach(showAge)",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");

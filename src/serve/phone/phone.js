@@ -15,6 +15,7 @@ const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
 const sending = new Set();
+let shownQuestions = new Map();
 const RENDER_AFTER_BLUR_MS = 300;
 let deferred = null;
 let writes = 0;
@@ -169,6 +170,35 @@ function setDraft(key, draft) {
   save(DRAFTS, drafts);
 }
 
+function draftKey(herd, member) {
+  return `${member.question ? "answer" : "tell"}:${herd}:${member.name}`;
+}
+
+function shepherdDraftKey(shepherd) {
+  return `shepherd:${shepherd}`;
+}
+
+function shepherdDraftKeys(herds) {
+  return shepherdsOf(herds).map(([shepherd]) => shepherdDraftKey(shepherd));
+}
+
+// A shepherd's box answers no question, so its draft's is always null.
+function questionsByDraftKey(herds) {
+  const members = herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question || null]));
+  return new Map([...members, ...shepherdDraftKeys(herds).map((key) => [key, null])]);
+}
+
+// A send whose reply was lost may have landed, so its write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
+function settleDrafts(herds) {
+  const members = new Set(herds.flatMap((herd) => herd.members.flatMap(({ name }) => [`answer:${herd.name}:${name}`, `tell:${herd.name}:${name}`])));
+  const shepherds = new Set(shepherdDraftKeys(herds));
+  for (const [key, draft] of Object.entries(drafts)) {
+    if (!members.has(key) && !shepherds.has(key)) delete drafts[key];
+    else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;
+  }
+  save(DRAFTS, drafts);
+}
+
 function shownText(key) {
   return Array.from(main.querySelectorAll("textarea")).find((text) => text.dataset.key === key);
 }
@@ -183,6 +213,7 @@ async function sendDraft(key, submit) {
   const draft = drafts[key];
   if (!draft?.text.trim() || sending.has(key)) return;
   draft.write_id ||= newWriteId();
+  draft.question = shownQuestions.get(key);
   setDraft(key, draft);
   sending.add(key);
   showSending(key);
@@ -239,10 +270,10 @@ function memberView(herd, member) {
     member.question
       ? [
           el("div", { className: "question", textContent: member.question }),
-          textForm(`answer:${herd}:${member.name}`, "Your answer", "Answer", tell("answer")),
+          textForm(draftKey(herd, member), "Your answer", "Answer", tell("answer")),
         ]
       : el("details", { className: "tell" }, el("summary", { className: "muted", textContent: "Tell" }),
-          textForm(`tell:${herd}:${member.name}`, `Message for ${member.name}`, "Tell", tell("tell"))),
+          textForm(draftKey(herd, member), `Message for ${member.name}`, "Tell", tell("tell"))),
   );
 }
 
@@ -350,7 +381,7 @@ function messageView(herd, message) {
 }
 
 function shepherdView([shepherd, herds]) {
-  const key = `shepherd:${shepherd}`;
+  const key = shepherdDraftKey(shepherd);
   const picker = aboutPicker(shepherd, herds, key);
   const submit = (text, write_id) => {
     const about = picker.value;
@@ -386,18 +417,24 @@ function replaceAround(kept, twin, live, fresh) {
 }
 
 function render(herds) {
+  const typing = document.activeElement?.closest("main textarea, main select")?.form.querySelector("textarea");
+  const questions = questionsByDraftKey(herds);
+  if (typing && !questions.has(typing.dataset.key)) {
+    deferred = herds;
+    return;
+  }
   deferred = null;
+  shownQuestions = questions;
+  settleDrafts(herds);
   const fresh = el("main", {}, shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
   const texts = Array.from(fresh.querySelectorAll("textarea"));
   const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
   for (const text of texts) {
     if (open.has(text.dataset.key)) text.closest("details.tell").open = true;
   }
-  const typing = document.activeElement?.closest("main textarea, main select")?.form.querySelector("textarea");
   if (!typing) return main.replaceChildren(...fresh.childNodes);
   const twin = texts.find((text) => text.dataset.key === typing.dataset.key);
-  if (twin) replaceAround(typing.form, twin.form, main, fresh);
-  else deferred = herds;
+  replaceAround(typing.form, twin.form, main, fresh);
 }
 
 // The wait lets the tap that took the focus land before its button is rebuilt.
