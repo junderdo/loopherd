@@ -11768,6 +11768,26 @@ mod tests {
         (world, repo)
     }
 
+    fn edit_herd(world: &World, edit: impl FnOnce(&str) -> String) {
+        let file = world.paths.herds_dir().join("h.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(file, edit(&text)).unwrap();
+    }
+
+    fn record_account(world: &World, login: &str) {
+        edit_herd(world, |text| format!("gh_account = \"{login}\"\n{text}"));
+    }
+
+    /// Gives `repo` the origin `acme/widgets` on github.com, still fetched from the local one.
+    fn origin_on_github(world: &World, repo: &Path) {
+        use crate::worktree::testing::git_in;
+        let url = "https://github.com/acme/widgets.git";
+        let local = world.repos.path().join("origin.git");
+        let instead = format!("url.{}.insteadOf", local.display());
+        git_in(repo, &["config", &instead, url]);
+        git_in(repo, &["config", "remote.origin.url", url]);
+    }
+
     /// Commits `file` on `branch` of the seed beside origin and pushes it there.
     fn push_file(world: &World, branch: &str, file: &str) -> String {
         push_file_on(world, branch, "main", file)
@@ -12206,7 +12226,9 @@ mod tests {
     #[test]
     fn a_land_gates_through_the_broker_s_gate_lane_and_with_merge_off_asks_the_human() {
         use crate::authority::Gates;
-        let (world, _) = gating_world(&["true"]);
+        let (world, repo) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        origin_on_github(&world, &repo);
         let mut worker = member("lh-1", Some("h"));
         worker.branch = Some("feat/x".into());
         world.add(worker);
@@ -12255,13 +12277,69 @@ mod tests {
             Some(
                 format!(
                     "PR 12 passed its checks and gate at {head}; merge it with: \
-                     gh pr merge 12 --squash --match-head-commit {head}"
+                     ! GH_TOKEN=$(gh auth token --user acme) gh pr merge 12 \
+                     --repo acme/widgets --squash --match-head-commit {head}"
                 )
                 .as_str()
             )
         );
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    /// What a land of `world`'s herd says to ask for PR 12's merge at `abc`.
+    fn merge_ask(world: &World) -> String {
+        use crate::land::Herd;
+        crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &world.ledger(),
+            mailboxes: &crate::report::FileMailboxes::in_state(world.paths.state_dir()),
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        }
+        .merge_ask(12, "abc")
+    }
+
+    #[test]
+    fn a_credentials_herd_s_land_asks_for_an_admin_merge_from_the_human_s_own_terminal() {
+        let (world, repo) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        origin_on_github(&world, &repo);
+        edit_herd(&world, |text| {
+            format!("{text}merge_guard = \"credentials\"\n")
+        });
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it from your own terminal with: gh pr merge 12 --repo acme/widgets \
+             --squash --admin --match-head-commit abc"
+        );
+    }
+
+    #[test]
+    fn a_herd_that_declined_squash_merges_asks_for_a_merge_commit() {
+        let (world, _) = gating_world(&["true"]);
+        record_account(&world, "acme");
+        edit_herd(&world, |text| {
+            format!("declined = [\"squash-merge\"]\n{text}")
+        });
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it with: ! GH_TOKEN=$(gh auth token --user acme) gh pr merge 12 \
+             --merge --match-head-commit abc"
+        );
+    }
+
+    #[test]
+    fn a_herd_with_no_account_or_github_origin_asks_with_a_merge_line_that_names_neither() {
+        let (world, _) = gating_world(&["true"]);
+
+        assert_eq!(
+            merge_ask(&world),
+            "merge it with: ! gh pr merge 12 --squash --match-head-commit abc"
+        );
     }
 
     #[test]

@@ -286,6 +286,20 @@ const LEAD_ON_MERGED: &str = "On `<member> merged`, run `loopherd feed {herd}`,
 const LEAD_ON_BRANCH_MERGED: &str = "No `<member> merged` line comes, as the herd
    has no merged check: once a worker's branch merges, run `loopherd feed {herd}`,
    which retires it once its issue is closed.";
+const LEAD_PR_GRILL_LAND: &str = "Hand its PR to
+`loopherd land <n> <full head sha>` with the head its `done` was sent on, then
+end your turn. land waits for its checks, then merges it with merge on, or asks
+the human with it off; run the after-merge steps once it merges. If land wakes
+you with a failing check or a conflict, send that to the grill with
+`loopherd tell`, but only after its `done`: a tell replaces what the human may
+be typing there. Where land refuses because it runs on Windows, read the checks
+and merge, or ask, yourself.";
+const LEAD_BRANCH_GRILL_LAND: &str = "With merge on, merge it as you
+would a worker's once its checks pass and it merges cleanly, then run the
+after-merge steps. Send a failing check or a conflict back to the grill with
+`loopherd tell`, as for a worker, but only after its `done`: a tell replaces
+what the human may be typing there. With merge off, relay it as a merge question.
+Its merge line takes the head whose checks you read, as it had no reviewer.";
 const LEAD_PR_MERGE_ASK: &str = "With merge off, a merge question carries the PR
 link, any PR that must merge first, and the line
 `! GH_TOKEN=$(gh auth token --user @ACCOUNT@) gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --match-head-commit <full sha>`
@@ -1632,6 +1646,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         (
             "ON_MERGED",
             github_text(LEAD_ON_MERGED, LEAD_ON_BRANCH_MERGED),
+        ),
+        (
+            "GRILL_LAND",
+            github_text(LEAD_PR_GRILL_LAND, LEAD_BRANCH_GRILL_LAND),
         ),
         (
             "MERGE_ASK",

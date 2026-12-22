@@ -181,6 +181,9 @@ pub trait Herd {
     /// its gate ran; 0 skips the tip check.
     fn regate_rounds(&self) -> u32;
     fn owner(&self, branch: &str) -> Option<Owner>;
+    /// Asks the human to merge `pr` at `sha`, with the merge line in the form
+    /// `init` writes into the lead's prompt.
+    fn merge_ask(&self, pr: u64, sha: &str) -> String;
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated>;
     /// Files a question for the human, as the lead's own.
     fn ask(&mut self, text: &str) -> Result<()>;
@@ -244,8 +247,8 @@ pub fn land(
     }
     if !herd.merges() {
         let text = format!(
-            "PR {pr} passed {gated} at {sha}; merge it with: \
-             gh pr merge {pr} --squash --match-head-commit {sha}"
+            "PR {pr} passed {gated} at {sha}; {}",
+            herd.merge_ask(pr, sha)
         );
         return match retried(herd, clock, |h| h.ask(&text)) {
             Retried::Done(()) => Ending::Asked,
@@ -892,6 +895,27 @@ impl Herd for BrokerHerd<'_> {
         })
     }
 
+    fn merge_ask(&self, pr: u64, sha: &str) -> String {
+        let slug = crate::herd::repo(self.paths, self.herd)
+            .and_then(|repo| crate::github::github_com_origin(&repo))
+            .map(|origin| origin.slug);
+        let repo = slug.map_or(String::new(), |slug| format!(" --repo {slug}"));
+        let method = match crate::herd::declines_squash_merges(self.paths, self.herd) {
+            true => "--merge",
+            false => "--squash",
+        };
+        let merge = format!("gh pr merge {pr}{repo} {method}");
+        let pinned = format!("--match-head-commit {sha}");
+        if crate::herd::guards_by_credentials(self.paths, self.herd).unwrap_or(false) {
+            return format!("merge it from your own terminal with: {merge} --admin {pinned}");
+        }
+        let token = crate::herd::account_on_this_host(self.paths, self.herd)
+            .map_or(String::new(), |account| {
+                format!("GH_TOKEN=$(gh auth token --user {account}) ")
+            });
+        format!("merge it with: ! {token}{merge} {pinned}")
+    }
+
     fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
         let op = Op::Gate {
             rev: sha.into(),
@@ -1070,6 +1094,10 @@ mod tests {
 
         fn owner(&self, _: &str) -> Option<Owner> {
             self.owner
+        }
+
+        fn merge_ask(&self, pr: u64, sha: &str) -> String {
+            format!("merge {pr} at {sha} as the herd's account")
         }
 
         fn gate(&mut self, sha: &str, base: &str) -> Result<Gated> {
@@ -1567,8 +1595,8 @@ mod tests {
         assert_eq!(
             herd.asked,
             [format!(
-                "PR 12 passed its checks and gate at {SHA}; merge it with: \
-                 gh pr merge 12 --squash --match-head-commit {SHA}"
+                "PR 12 passed its checks and gate at {SHA}; \
+                 merge 12 at {SHA} as the herd's account"
             )]
         );
         assert_eq!(github.merges(), Vec::<(u64, String)>::new());
