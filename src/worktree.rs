@@ -394,7 +394,12 @@ pub(crate) fn origin_url(repo: &Path) -> Result<String> {
 fn git_process() -> Command {
     #[cfg(test)]
     testing::GIT_PROCESSES.with(|n| n.set(n.get() + 1));
-    Command::new("git")
+    #[allow(unused_mut)]
+    let mut command = Command::new("git");
+    // As in `testing::git`: a detached repack could race a test's copy of .git.
+    #[cfg(test)]
+    command.args(["-c", "maintenance.auto=false"]);
+    command
 }
 
 /// git with none of the caller's repo-selecting environment.
@@ -5174,25 +5179,48 @@ mod tests {
         assert!(!ran.exists());
     }
 
-    #[test]
-    fn a_tests_git_starts_no_maintenance_that_could_change_the_repo_under_a_copy() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
+    /// Makes any maintenance git starts in `repo` pack loose objects away
+    /// before the command that started it returns.
+    fn pack_loose_objects_in_foreground(repo: &Path) {
         for (key, value) in [
             ("maintenance.autoDetach", "false"),
             ("maintenance.loose-objects.enabled", "true"),
             ("maintenance.loose-objects.auto", "-1"),
         ] {
-            git_in(&repo, &["config", key, value]);
+            git_in(repo, &["config", key, value]);
         }
+    }
+
+    fn loose_head(repo: &Path) -> PathBuf {
+        let head = head(repo);
+        repo.join(".git/objects").join(&head[..2]).join(&head[2..])
+    }
+
+    #[test]
+    fn a_tests_git_starts_no_maintenance_that_could_change_the_repo_under_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        pack_loose_objects_in_foreground(&repo);
         commit_file(&repo, "first", "one");
-        let first = head(&repo);
-        let loose = repo
-            .join(".git/objects")
-            .join(&first[..2])
-            .join(&first[2..]);
+        let loose = loose_head(&repo);
 
         commit_file(&repo, "second", "two");
+
+        assert!(loose.exists(), "{} was packed away", loose.display());
+    }
+
+    #[test]
+    fn loopherds_own_git_starts_no_maintenance_in_a_test_that_copies_the_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        pack_loose_objects_in_foreground(&repo);
+        commit_file(&repo, "first", "one");
+        let loose = loose_head(&repo);
+        assert!(loose.exists());
+
+        // The first maintenance packs the object, the next deletes the loose copy.
+        fetch(&repo).unwrap();
+        fetch(&repo).unwrap();
 
         assert!(loose.exists(), "{} was packed away", loose.display());
     }
