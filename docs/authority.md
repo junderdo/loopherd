@@ -205,7 +205,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
   such table isn't caught, so don't run `join` there. Joining another URL
-  replaces the earlier join and says so.
+  replaces the earlier join and says so. `join --host` refuses on a joined
+  machine with unretired members, whichever authority it names.
 
 ## 6. List and revoke devices
 
@@ -662,8 +663,10 @@ Pausing a single member and feeding a named card aren't on the page yet.
 ## Host on a remote authority
 
 A host can publish its herds to an authority it doesn't run, such as a
-cloud one, instead of serving them itself
-([D279](decisions/D279.md), [D334](decisions/D334.md)). The herds, their
+cloud one or another machine's `serve`, instead of serving them itself
+([D279](decisions/D279.md), [D334](decisions/D334.md)). So a laptop can
+host a herd of its own on the desktop's `serve`, beside the desktop's herds
+([D399](decisions/D399.md)). The herds, their
 members and every command stay on the host; the authority only stores.
 
 On the host, pair with `--host`. It pairs even while herds are live, and
@@ -691,6 +694,27 @@ a request.
 Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
 starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.
+
+- On the other machines `status` shows this host's members `on <device>`,
+  and `tell`, `pause` and `resume` run here.
+- When the authority is another machine's `serve`, the herd's members run
+  only on this host, so `add`, `lead` and `feed` on the other machines
+  refuse and exit 2 ([D413](decisions/D413.md)):
+
+  ```text
+  alpha is hosted on laptop; its members run there
+  ```
+
+  On a cloud authority they don't refuse: a joined machine runs its own
+  members of the herd and feeds it.
+
+- A machine either hosts herds of its own or runs members of another
+  host's, never both. `join --host` on a joined machine with unretired
+  members refuses, naming them, and changes nothing:
+
+  ```text
+  loopherd authority: this machine runs members of https://192.168.1.20:7443's herds: pr-7; retire them before hosting its own herds
+  ```
 
 - The host can't read the authority's people, so each request runs under
   this host's name, in the role the authority stamped on it. An attended
@@ -816,7 +840,7 @@ loopherd authority join https://192.168.1.20:7443 --pin fd730deaâ€¦f631bd
 - **`Connection refused` at once:** the host answered, but nothing listens
   on that port. Check `serve` is running, the port matches, and its
   `listen` address isn't `127.0.0.1`, which only the host itself can reach.
-- **It waits about two minutes, then `Connection timed out`:** a firewall
+- **It waits about five seconds, then `connection timed out`:** a firewall
   is dropping the traffic, or the address is wrong. Check the Hyper-V rule
   above, that mirrored mode is on (`ip -4 addr` in WSL shows the LAN
   address), and that both machines are on the same network.

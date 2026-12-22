@@ -263,7 +263,7 @@ impl Shared {
             }
             ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
-                http::reply_json(stream, 200, &json!({ "herds": herds }));
+                http::reply_json(stream, 200, &json!({ "herds": herds, "self_hosted": true }));
                 Ok(None)
             }
             ("GET", ["v1", "herds", raw, "log"]) => {

@@ -172,11 +172,25 @@ pub trait HerdLog: Send + Sync {
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError>;
     /// The names of the herds that have a log, sorted.
     fn herds(&self) -> Result<Vec<String>, LogError>;
+    /// [`Self::herds`], with whether the authority says a machine serves it.
+    fn listing(&self) -> Result<Listing, LogError> {
+        Ok(Listing {
+            herds: self.herds()?,
+            self_hosted: false,
+        })
+    }
     /// Folds `herd`'s events up to `through` into its stored snapshot and
     /// drops them. Numbering, snapshots and write-ID dedupe are unchanged;
     /// only reads after a cursor below `through` are refused. A `through` at
     /// or below an earlier compaction changes nothing.
     fn compact(&self, herd: &str, through: u64) -> Result<(), LogError>;
+}
+
+/// The herds on an authority, as it lists them.
+pub struct Listing {
+    pub herds: Vec<String>,
+    /// Whether a machine's own `serve` is the authority, rather than a cloud one.
+    pub self_hosted: bool,
 }
 
 /// What a [`Follow`] read next.

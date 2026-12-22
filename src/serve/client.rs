@@ -20,9 +20,11 @@ use tungstenite::handshake::client::ClientHandshake;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
-use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Without it, a host that drops packets holds the connect for the OS's own limit, over two minutes on Linux.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TRIES: u32 = 20;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 /// How often a follower whose socket dropped tries to open another before giving up.
@@ -294,6 +296,10 @@ impl HerdLog for RemoteLog {
     }
 
     fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.listing().map(|listing| listing.herds)
+    }
+
+    fn listing(&self) -> Result<Listing, LogError> {
         let request = format!(
             "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
             self.address.host_port, self.token
@@ -303,7 +309,10 @@ impl HerdLog for RemoteLog {
             return Err(error_of(&reply, "", None));
         }
         let herds = reply.get("herds").ok_or_else(|| unexpected(&reply))?;
-        serde_json::from_value(herds.clone()).map_err(transport)
+        Ok(Listing {
+            herds: serde_json::from_value(herds.clone()).map_err(transport)?,
+            self_hosted: reply["self_hosted"] == json!(true),
+        })
     }
 
     /// The socket doesn't carry compaction: a placement compacts its authority itself.
@@ -444,8 +453,11 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
 }
 
 fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
-    let tcp = retry_port_clashes(|| TcpStream::connect(address.socket), CONNECT_BACKOFF)
-        .map_err(transport)?;
+    let tcp = retry_port_clashes(
+        || TcpStream::connect_timeout(&address.socket, CONNECT_TIMEOUT),
+        CONNECT_BACKOFF,
+    )
+    .map_err(transport)?;
     tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     let conn = ClientConnection::new(tls.clone(), address.name.clone()).map_err(transport)?;
@@ -674,7 +686,15 @@ impl ServerCertVerifier for Pinned {
 mod tests {
     use std::io::{Error, ErrorKind, Result};
     use std::time::Duration;
+    #[cfg(target_os = "linux")]
+    use std::{
+        net::{TcpListener, TcpStream},
+        os::fd::AsRawFd,
+        time::Instant,
+    };
 
+    #[cfg(target_os = "linux")]
+    use super::Pairing;
     use super::{CONNECT_TRIES, retry_port_clashes};
 
     /// Retries a connect that fails `failures` times with `kind`, then succeeds; returns the outcome and the tries made.
@@ -712,5 +732,32 @@ mod tests {
         let (outcome, tries) = retried(u32::MAX, ErrorKind::ConnectionRefused);
         assert_eq!(outcome.unwrap_err().kind(), ErrorKind::ConnectionRefused);
         assert_eq!(tries, 1);
+    }
+
+    /// A listener whose queue of unaccepted connections is full, so Linux
+    /// drops each new connect's packets as a firewall would. The stream
+    /// holds the queue's one place.
+    #[cfg(target_os = "linux")]
+    fn unanswering_listener() -> (TcpListener, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let queued = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener, queued)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_connect_that_is_never_answered_gives_up_within_the_bound() {
+        let (listener, _queued) = unanswering_listener();
+        let started = Instant::now();
+        let error = Pairing::connect(listener.local_addr().unwrap().into(), None)
+            .err()
+            .unwrap();
+        let waited = started.elapsed();
+        assert_eq!(
+            error.to_string(),
+            "the authority is unreachable: connection timed out"
+        );
+        assert!(waited < Duration::from_secs(10), "waited {waited:?}");
     }
 }

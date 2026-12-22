@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::http::Failure;
 use super::trust::{Holder, Role};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
-use crate::host_loop::requests::{Answerer, Request, answers, publisher_of};
+use crate::host_loop::requests::{Answerer, Request, Writer, answers, publisher_of};
 use crate::shepherd_mail;
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
@@ -55,7 +55,8 @@ pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value
         let Snapshot { cursor, state } = log.snapshot(&herd).map_err(log_failure)?;
         cursors.insert(herd.clone(), cursor);
         if state.is_object() {
-            let mut view = herd_view(&herd, &state);
+            let publisher = publisher_of(log, &herd).map_err(log_failure)?;
+            let mut view = herd_view(&herd, &state, &publisher);
             if role == Role::Owner {
                 view["shepherd"] = json!(shepherd_of(&state));
                 view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
@@ -102,8 +103,12 @@ fn shepherd_of(state: &Value) -> Option<String> {
 }
 
 /// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.
-/// A member's `host` is null when its record names none: it runs on the authority's own machine.
-fn herd_view(name: &str, state: &Value) -> Value {
+/// A member's `host`, when its record names none, is its herd's publisher's device, or null on the authority's own machine.
+fn herd_view(name: &str, state: &Value, publisher: &Writer) -> Value {
+    let herd_host = match publisher {
+        Writer::Device(device) => json!(device),
+        Writer::Authority => Value::Null,
+    };
     let definition: toml::Table = state["herd"]["definition"]
         .as_str()
         .and_then(|text| text.parse().ok())
@@ -151,7 +156,7 @@ fn herd_view(name: &str, state: &Value) -> Value {
         members.push(json!({
             "name": member,
             "state": state["panes"][member],
-            "host": record["host"],
+            "host": record["host"].as_str().map_or_else(|| herd_host.clone(), Value::from),
             "question": question,
         }));
     }

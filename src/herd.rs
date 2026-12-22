@@ -2313,6 +2313,14 @@ fn gh_account(
     Ok(Some((GH_ACCOUNT.to_string(), account)))
 }
 
+/// Why no member of `herd` starts on this machine: another device hosts it, and all its members (D399).
+pub fn hosted_elsewhere(herds: &dyn crate::authority::Herds, herd: &str) -> Option<String> {
+    let device = herds.hosted_on(herd)?;
+    Some(format!(
+        "{herd} is hosted on {device}; its members run there"
+    ))
+}
+
 /// `herds`' line for the gh account `herd`'s prompts act as on this machine,
 /// marked as this host's on a joined one, whose own account it may be.
 pub fn gh_account_line(paths: &Paths, herd: &str) -> Option<String> {
