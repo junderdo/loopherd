@@ -26,6 +26,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without it, a host that drops packets holds the connect for the OS's own limit, over two minutes on Linux.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TRIES: u32 = 20;
+/// How long a followed socket may stay silent before it is pinged, and then how long the ping may go unanswered before the socket counts as dead.
+const PING_AFTER: Duration = Duration::from_secs(15);
+/// The one spelling of a ping an authority answers, with a `pong` (D448).
+pub(super) const PING: &str = r#"{"type":"ping"}"#;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 /// How often a follower whose socket dropped tries to open another before giving up.
 const RECONNECT_TRIES: u32 = 5;
@@ -140,6 +144,7 @@ impl RemoteLog {
             herd: herd.to_string(),
             cursor,
             hosting: false,
+            ping_after: PING_AFTER,
             socket: None,
         }
     }
@@ -163,7 +168,14 @@ pub struct Follower {
     herd: String,
     cursor: u64,
     hosting: bool,
-    socket: Option<Socket>,
+    ping_after: Duration,
+    socket: Option<FollowedSocket>,
+}
+
+/// An open follow, and whether it was ever pinged.
+struct FollowedSocket {
+    socket: Socket,
+    pinged: bool,
 }
 
 impl Follower {
@@ -183,11 +195,17 @@ impl Follower {
                     follow["host"] = json!(true);
                 }
                 send(&mut socket, &follow)?;
-                self.socket.insert(socket)
+                let tcp = &socket.get_ref().sock;
+                tcp.set_read_timeout(Some(self.ping_after))
+                    .map_err(transport)?;
+                self.socket.insert(FollowedSocket {
+                    socket,
+                    pinged: false,
+                })
             }
         };
         loop {
-            let frame = expect(next(socket)?, &self.herd, None)?;
+            let frame = expect(next_pinging(socket)?, &self.herd, None)?;
             match frame["type"].as_str() {
                 Some("event") => {
                     let seq = seq_of(&frame)?;
@@ -220,11 +238,20 @@ impl Follower {
         }
     }
 
+    #[cfg(test)]
+    pub fn pinging_after(self, ping_after: Duration) -> Self {
+        Follower { ping_after, ..self }
+    }
+
     /// Cuts the socket under the follower, as a network drop would.
     #[cfg(test)]
     pub fn drop_connection(&mut self) {
-        if let Some(socket) = &self.socket {
-            let _ = socket.get_ref().sock.shutdown(std::net::Shutdown::Both);
+        if let Some(followed) = &self.socket {
+            let _ = followed
+                .socket
+                .get_ref()
+                .sock
+                .shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -555,15 +582,53 @@ fn send(socket: &mut Socket, frame: &Value) -> Result<(), LogError> {
 
 fn next(socket: &mut Socket) -> Result<Value, LogError> {
     loop {
-        match socket.read().map_err(transport)? {
-            Message::Text(text) => return serde_json::from_str(text.as_str()).map_err(transport),
-            Message::Close(_) => {
-                return Err(LogError::Transport(
-                    "the authority closed the socket".into(),
-                ));
-            }
-            _ => continue,
+        if let Some(frame) = frame_of(socket.read().map_err(transport)?)? {
+            return Ok(frame);
         }
+    }
+}
+
+/// The next frame that answers no ping. A socket silent for its read timeout
+/// is pinged; one that stays silent for another fails, as a dead one does.
+fn next_pinging(followed: &mut FollowedSocket) -> Result<Value, LogError> {
+    let mut awaiting_answer = false;
+    loop {
+        match followed.socket.read() {
+            Err(tungstenite::Error::Io(e)) if is_read_timeout(&e) && !awaiting_answer => {
+                followed
+                    .socket
+                    .send(Message::text(PING))
+                    .map_err(transport)?;
+                followed.pinged = true;
+                awaiting_answer = true;
+            }
+            Err(e) => return Err(transport(e)),
+            Ok(message) => {
+                awaiting_answer = false;
+                match frame_of(message)? {
+                    Some(frame) if !(followed.pinged && answers_ping(&frame)) => return Ok(frame),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Whether `frame` answers a text ping: a `pong`, or the `bad_message` of a `serve` from before text pings.
+fn answers_ping(frame: &Value) -> bool {
+    frame["type"] == "pong" || (frame["type"] == "error" && frame["code"] == "bad_message")
+}
+
+/// The JSON frame `message` carries, or `None` for a WebSocket ping or pong.
+fn frame_of(message: Message) -> Result<Option<Value>, LogError> {
+    match message {
+        Message::Text(text) => serde_json::from_str(text.as_str())
+            .map(Some)
+            .map_err(transport),
+        Message::Close(_) => Err(LogError::Transport(
+            "the authority closed the socket".into(),
+        )),
+        _ => Ok(None),
     }
 }
 

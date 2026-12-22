@@ -454,6 +454,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D445](decisions/D445.md) | Refines D331 for LH-1335. A member's clone is refused as `repo` before any git runs in it, wherever a worktree is planned or made; a spawn, `add` or `lead` also refuses one by the ledger's recorded worktree paths, so a member that removes its clone's marker doesn't get past. |
 | [D446](decisions/D446.md) | From an interactive grill on LH-1127, amends D278, D279, D334, D414 and D418. The cloud's two flat plans, Solo (one person) and Team (up to 10), have the same features and a 14-day trial; a GitHub user may belong to several accounts, each membership its own person; owners invite with a single-use link, and a pending invite holds a place under the people cap; a plan that doesn't fit is refused; anyone may leave, and removal works even while the person keeps a herd; hosts read people from `GET /v1/people`; Enterprise waits. Filed LH-1698..LH-1705. |
 | [D447](decisions/D447.md) | Amends D39 on Windows: `loopherd setup` asks only when its stdin is a console, though `CONIN$` opens on a hidden one too, so a scripted install takes the no-terminal path instead of waiting forever (LH-1342). |
+| [D448](decisions/D448.md) | Extends D341 item 2 to `serve`: a following client sends the text ping `{"type":"ping"}` after 15 s of silence and reconnects after 15 s more, every authority answers `{"type":"pong"}`, and `serve` keeps its WebSocket pings for v0.3.0 clients (LH-1367). |
 
 ## Emerging model
 
