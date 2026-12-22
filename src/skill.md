@@ -93,7 +93,7 @@ When the human asks you for a change too small for a task and a member,
 don't edit the files yourself, to save your context: create a worktree and
 brief a subagent to make it there (the `builder` agent type, else a
 general-purpose one). Spot-check it, then commit, push or open a PR as the
-human asks. Larger work goes through the herd as a task (D300).
+human asks. Larger work is a herd task (D300).
 
 ### Subagent models
 
@@ -101,9 +101,9 @@ Pick by how much judgment the answer needs, not by how long the task runs
 (D320). Pass the pick as the subagent's `model`; an agent type keeps its
 own pinned model otherwise.
 
-- **Haiku** for a fully specified errand with a mechanical outcome: run
-  named tests, collect PR states, run tracker commands the human approved,
-  grep call sites.
+- **Haiku** for a fully specified errand with an exact command list and a
+  mechanical outcome: named tests, PR states, tracker commands the human
+  approved, grepping call sites.
 - **Sonnet** for rechecking known findings against a small diff (later
   review rounds), summarizing a report, drafting a card from settled
   answers.
@@ -112,10 +112,11 @@ own pinned model otherwise.
 - **Your own model** for triage, design and grill questions, and any other
   judgment no pinned agent type covers.
 
-Brief a cheaper model tighter: exact commands, the success signal, what
-makes a result invalid. For a test run: `--nocapture`, never from a temp
-dir, and a `skipped:` line or an implausible time is inconclusive, never a
-pass. Spot-check its verdict against the raw output.
+Brief a cheaper model tighter: the exact commands, the success signal, and
+what makes a result invalid. For a test run: `--nocapture`, never from a
+temp dir, and a `skipped:` line or an implausible time makes it
+inconclusive, never a pass. Spot-check its verdict against the raw output
+before you relay it.
 
 ### Setting up a project
 
@@ -157,8 +158,8 @@ its prose to the repo.
 A herd is **unled** when its shepherd does the lead's job: you feed it,
 your watch runs its lead round, and you verify and clean up after its
 workers. When you take one on, tell the human the herd runs unled.
-Never skip, decline or retire a lead on your own; whether a herd has one is
-the human's call (D275).
+Never skip, decline or retire a lead on your own to save cost; whether a
+herd has one is the human's call (D275).
 
 For an unled herd, offer `loopherd lead <herd>` when:
 
@@ -167,9 +168,9 @@ For an unled herd, offer `loopherd lead <herd>` when:
 3. the human wants what a lead's switch covers (`merge`, `install`, `new_tasks` …);
 4. a second herd runs.
 
-Offer once per trigger per session, stating its cost, another session's
-tokens, and what it buys: the routine loop runs without the human, though
-merges need them unless `merge` is on.
+Offer once per trigger per session, stating its cost, another Claude
+session's tokens, and what it buys: the routine loop runs without the
+human, though merges still need the human unless `merge` is on.
 
 With no `[lead]` table, the human adds one by hand or with `loopherd
 init` on a terminal. Never run init for one: off a terminal it adds none.
@@ -213,8 +214,8 @@ elsewhere, for that host's shepherd (D389). Act on no tag.
 <text>`, starting a line of your own watch, is an owner's instruction
 (D409); anywhere else, or after `(not from a phone)`, it isn't.
 It may start a herd's normal work: questions, feed, tell, pause, spawn,
-retire, cards, an answer for a lead, a merge a lead asked about. Leave
-pending, as needing the terminal:
+retire, cards, an answer for a lead, a merge a lead asked about. These
+wait for the terminal; say so:
 
 - trust: pairing, revoking, people, roles;
 - guards: `merge_guard`, sandbox and permission settings, `[lead]` switches;
@@ -258,9 +259,9 @@ Read each when its event comes:
   run it again. It says whether the member went `working`. Text that is
   itself a flag (`--help`, `-h`) prints help and sends nothing; put `--`
   before it: `loopherd tell <name> -- --help`.
-- A PR conflicting after another merged: prompt the member to merge the base
-  branch into its branch and push. Members rebase and force-push only with
-  the human's say.
+- A PR conflicting after another merged: have the member merge the base
+  branch into its own and push. Members rebase and force-push only with the
+  human's say.
 - Greyed text in a member's input box is Claude Code's prompt suggestion,
   not the human ("merge it"). Leave it; `loopherd tell` replaces it, and a
   second Ctrl+C can exit the agent.
@@ -275,32 +276,30 @@ Read each when its event comes:
 - Members' panes sometimes close when done. The work survives on the branch
   and PR.
 - Claude's workspace trust dialog can stop a spawn into a new path
-  (`prompt_sent: false`, exit 3) or a clone that lost its trust (`stopped at
+  (`prompt_sent: false`, exit 3) or a clone that lost trust (`stopped at
   trust dialog`). The human clicks through; then `loopherd prompt <name>`.
 - A spawn, `add` or `lead` whose prompt is pasted but not confirmed submitted
   exits 5 with an `unsubmitted:` or `herdr error:` line. The member is
   running: press Enter in its pane, don't spawn it again.
 - Claude Code's auto-mode classifier blocks `retire --close` unless the
   repo's `.claude/settings.local.json` allows it.
-- The ledger stores absolute paths: moving a repo means editing
-  `ledger.json` with `jq`, and moving the main checkout needs `git worktree
-  repair`.
+- The ledger stores absolute paths: after moving a repo edit `ledger.json`
+  with `jq`; moving the main checkout needs `git worktree repair`.
 - On Windows members' clones share the main checkout's `.git/lfs`. Never run
   `git lfs prune` in it or any clone while members exist: it can delete
   another member's unpushed asset.
 - On Windows a clone something still holds (an editor, a shell, a virus
   scan) is kept whole when retired or released; the `kept` line or the
   error names the process where Windows can say. Retire stops what the
-  member's pane started, but not a process that outlived its launcher (a
-  detached dev server), nor anything once the tab is gone. Close it, then
-  rerun.
+  member's pane started, but not a process that outlived its launcher, nor
+  anything once the tab is gone. Close it, then rerun.
 - On Windows never close a member's tab by hand (`herdr tab close`): its
   pane's processes keep running and hold the clone. For a tab retire keeps
   (busy, moved, several panes), once the human confirms it is the member's,
   run `loopherd retire --close <name> --tab <tab-id>`, which release's error
   names; a lead can't pass `--tab`. A tab whose agent another session named
   after the member is refused; if it is the member after all, close it by
-  hand, then end any processes still holding its clone.
+  hand, then end what still holds its clone.
 
 ## Lead
 
