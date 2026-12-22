@@ -1022,19 +1022,26 @@ fn feed(
     sink: &mut dyn Sink,
 ) -> Result<i32> {
     let req = feed_request(ctx, herd, dry_run, ready_timeout_secs)?;
+    let mut unsent = crate::feed::Unsent::default();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // A dry run changes nothing, so it must not block a real one.
         let lock = (!dry_run).then(|| ctx.locks.feed()).transpose()?;
         let inherited = ctx.inherited_workspace()?;
-        let mut fed =
-            crate::feed::feed(ctx.herdr, ctx.ledger, ctx.paths, &req, inherited.as_deref())?;
+        let mut fed = crate::feed::feed(
+            ctx.herdr,
+            ctx.ledger,
+            ctx.paths,
+            &req,
+            inherited.as_deref(),
+            &mut unsent,
+        )?;
         drop(lock);
-        crate::feed::send_elsewhere(&req, &mut fed);
+        crate::feed::send_elsewhere(&req, &mut fed, &mut unsent);
         for line in &fed.lines {
             sink.out(line);
         }
         let printed = fed.lines.len();
-        run_after_merge(ctx.ledger, &req, &mut fed)?;
+        run_after_merge(ctx.ledger, &req, &mut fed, &mut unsent)?;
         for line in &fed.lines[printed..] {
             sink.out(line);
         }
@@ -1056,7 +1063,7 @@ fn feed(
     };
     // A broker outlives its feeds, so no later feed would see these as interrupted.
     if let Some(why) = failed.filter(|_| !dry_run) {
-        for line in crate::feed::abandon(ctx.ledger, &req, &why) {
+        for line in crate::feed::abandon(ctx.ledger, &req, &why, &mut unsent) {
             sink.err(&line);
         }
     }
@@ -5124,11 +5131,28 @@ mod tests {
         lfs: &dyn crate::lfs_lock::LockServers,
         elsewhere: Option<&dyn Elsewhere>,
     ) -> Result<(i32, Kept)> {
-        let mut ledger = world.ledger();
+        let mut kept = Kept::default();
+        let ledger = &mut world.ledger();
+        let code = run_on(ledger, herdr, world, client, op, lfs, elsewhere, &mut kept)?;
+        Ok((code, kept))
+    }
+
+    /// Like `run_with_locks`, on `ledger`, leaving in `kept` what a failed run printed.
+    #[allow(clippy::too_many_arguments)]
+    fn run_on(
+        ledger: &mut dyn Ledger,
+        herdr: &FakeHerdr,
+        world: &World,
+        client: Option<&Client>,
+        op: &Op,
+        lfs: &dyn crate::lfs_lock::LockServers,
+        elsewhere: Option<&dyn Elsewhere>,
+        kept: &mut Kept,
+    ) -> Result<i32> {
         let mut ctx = Ctx {
             shepherd: &crate::authority::MemShepherd::default(),
             herdr,
-            ledger: &mut ledger,
+            ledger,
             paths: &world.paths,
             mailboxes: &FileMailboxes::in_state(world.paths.state_dir()),
             handoffs: &crate::handoff::FileHandoffs::new(world.paths.state_dir()),
@@ -5155,9 +5179,7 @@ mod tests {
             elsewhere,
             reserve: None,
         };
-        let mut kept = Kept::default();
-        let code = run(&mut ctx, client, op, &mut kept)?;
-        Ok((code, kept))
+        run(&mut ctx, client, op, kept)
     }
 
     /// A machine labelled `desk` that answers each request it is handed to send with `done`.
@@ -5166,6 +5188,11 @@ mod tests {
         sent: Mutex<Vec<(String, String, requests::Request)>>,
         waits: Mutex<Vec<Duration>>,
         joined: bool,
+        /// Whether it hosts its herds on a remote authority rather than serving one.
+        remote: bool,
+        /// Where to look, at each send, for whether a feed holds its lock.
+        locks: Option<crate::brief_lock::FileLocks>,
+        feeding: Mutex<Vec<bool>>,
         /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
         fold: Mutex<serde_json::Value>,
         reserved: Vec<Unrecorded>,
@@ -5182,6 +5209,9 @@ mod tests {
                 sent: Mutex::default(),
                 waits: Mutex::default(),
                 joined: false,
+                remote: false,
+                locks: None,
+                feeding: Mutex::default(),
                 fold: Mutex::default(),
                 reserved: vec![],
             }
@@ -5236,7 +5266,7 @@ mod tests {
         }
 
         fn serves(&self) -> bool {
-            true
+            !self.remote
         }
 
         fn joined(&self) -> bool {
@@ -5250,6 +5280,9 @@ mod tests {
             request: &requests::Request,
             wait: Duration,
         ) -> Result<Done> {
+            if let Some(locks) = &self.locks {
+                self.feeding.lock().unwrap().push(locks.feeding().unwrap());
+            }
             self.waits.lock().unwrap().push(wait);
             let sent = (herd.into(), host.into(), request.clone());
             self.sent.lock().unwrap().push(sent);
@@ -5332,6 +5365,155 @@ mod tests {
         let mut record = member(name, Some("h"));
         record.host = Some(host.into());
         record
+    }
+
+    /// A member of herd h on laptop whose done check passes at the next feed.
+    fn finished_on_laptop(world: &World) {
+        let file = world.paths.herds_dir().join("h.toml");
+        let herd = std::fs::read_to_string(&file).unwrap();
+        let checked = herd.replace("[queue]", "done = \"true\"\n[queue]");
+        std::fs::write(file, checked).unwrap();
+        let mut finished = on("laptop", "lh-1");
+        finished.template = Some("pr".into());
+        finished.params = Some([("number".to_string(), "1".to_string())].into());
+        world.add(finished);
+    }
+
+    fn feed_op() -> Op {
+        Op::Feed {
+            herd: "h".into(),
+            dry_run: false,
+            ready_timeout_secs: 60,
+        }
+    }
+
+    #[test]
+    fn a_feed_sends_to_another_host_only_once_its_lock_is_released() {
+        let world = World::new();
+        finished_on_laptop(&world);
+        let laptop = Sends {
+            locks: Some(world.paths.locks()),
+            ..Sends::answering(0, "retired lh-1; tab closed")
+        };
+
+        let (code, kept) = reaching(&world, &laptop, &feed_op()).unwrap();
+
+        assert_eq!(
+            (code, kept.out[0].as_str()),
+            (0, "retired lh-1; tab closed")
+        );
+        assert_eq!(*laptop.feeding.lock().unwrap(), [false]);
+    }
+
+    #[test]
+    fn a_feed_on_a_machine_that_serves_no_authority_leaves_remote_members_alone() {
+        let world = World::new();
+        finished_on_laptop(&world);
+        let laptop = Sends {
+            remote: true,
+            ..Sends::answering(0, "retired lh-1; tab closed")
+        };
+
+        let (code, kept) = reaching(&world, &laptop, &feed_op()).unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            kept.out[0],
+            "left lh-1: it runs on laptop, which this feed doesn't reach"
+        );
+        assert_eq!(laptop.sent(), []);
+    }
+
+    struct RefusesUpdateOf(FileLedger, &'static str);
+
+    impl Ledger for RefusesUpdateOf {
+        fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+            self.0.entries()
+        }
+
+        fn record(&mut self, record: AgentRecord) -> Result<()> {
+            self.0.record(record)
+        }
+
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            if name == self.1 {
+                bail!("disk full")
+            }
+            self.0.update(name, change)
+        }
+
+        fn remove_herd(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            unreachable!()
+        }
+
+        fn started(
+            &mut self,
+            mailboxes: &dyn Mailboxes,
+            name: &str,
+            at: SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_feed_that_fails_after_queueing_a_remote_note_still_sends_it_or_warns_naming_it() {
+        use crate::ledger::AfterMerge;
+        let unsent = "warning: note to lh-1's mailbox on laptop: refused: host laptop is not \
+                      connected";
+        for (done, warned) in [
+            (requests::Done::not_connected("laptop"), vec![unsent]),
+            (Sends::answering(0, "").done, vec![]),
+        ] {
+            let world = World::new();
+            let exited = Process { pid: 8, start: 80 };
+            for name in ["lh-1", "lh-2"] {
+                let mut interrupted = on("laptop", name);
+                interrupted.after_merge = Some(AfterMerge::Pending { owner: exited });
+                world.add(interrupted);
+            }
+            let laptop = Sends {
+                done,
+                ..Sends::answering(0, "")
+            };
+            let mut ledger = RefusesUpdateOf(world.ledger(), "lh-2");
+            let mut kept = Kept::default();
+
+            let failed = run_on(
+                &mut ledger,
+                &FakeHerdr::new(&[]),
+                &world,
+                None,
+                &feed_op(),
+                &crate::lfs_lock::GitLfs,
+                Some(&laptop),
+                &mut kept,
+            );
+
+            assert_eq!(format!("{:#}", failed.unwrap_err()), "ledger: disk full");
+            assert_eq!(
+                world.ledger().entries().unwrap()["lh-1"].after_merge,
+                Some(AfterMerge::Noted)
+            );
+            let note = requests::Request::Note {
+                member: "lh-1".into(),
+                created: Some(on("laptop", "lh-1").created),
+                text: "after_merge interrupted: the feed running it exited before noting an \
+                       outcome; check what ran and finish its commands by hand"
+                    .into(),
+            };
+            assert_eq!(laptop.sent(), [("h".into(), "laptop".into(), note)]);
+            assert_eq!(kept.err, warned);
+        }
     }
 
     #[test]

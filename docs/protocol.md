@@ -392,8 +392,8 @@ stores and credentials, and appends a `request.done` answering it.
 | `retire` | `member`; `close`, `force`, booleans | `loopherd retire <member>`, with `--close` and `--force` as given |
 | `release` | `member`; `keep_branch`, `drop_branch`, booleans | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
 | `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
-| `note` | `member`; `text` | appends a note of `text` to `member`'s mailbox |
-| `reap` | `member`; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
+| `note` | `member`; `created`, optional; `text` | appends a note of `text` to `member`'s mailbox |
+| `reap` | `member`; `created`, optional; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
 | `shepherd_tell` | `text`, at most 4,000 characters; `about`, a herd, optional | logs a `shepherd.message` for the herd's shepherd |
 | `shepherd_withdraw` | `seq`, a message's | logs a `shepherd.withdrawn` while that message waits |
@@ -413,7 +413,9 @@ verbs** (D367), an owner's alone, which a member's host runs as its own CLI
 would. Feed on the herd's host sends `note` and `reap` for a member on
 another host: the note feed would append to its mailbox, and its retire
 once its `done` check passes. A `reap` answers its retire's lines, joined
-by `; `, and again for a member already retired answers `code` 0.
+by `; `, and again for a member already retired answers `code` 0. Their
+`created` is the one in the member's ledger record, which tells its run
+from a later one under the same name.
 
 `reserve` (D369 item 1, D379) is how a feed claims a name before it
 spawns, so two machines' feeds never start the same task. It is sent
@@ -516,7 +518,8 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   table doesn't call optional or holding one of the wrong type, a
   `ready_timeout` over 3600, a
   `tell` or member verb naming no member of the herd, a `reap` whose
-  `outcome` is neither `merged` nor `closed`,
+  `outcome` is neither `merged` nor `closed`, a `note` or `reap` whose
+  `created` isn't the one in its member's record,
   a `tell` to an attended member from an operator who didn't start it,
   or a member verb not stamped an owner's
   is answered with `code` 2 and a `message` starting `refused:`, and
