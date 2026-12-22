@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::authority::{
     Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
@@ -29,6 +29,7 @@ use crate::herdr::{self, Agent, AgentStatus, Herdr};
 use crate::host_loop::outbox::Outbox;
 use crate::host_loop::requests::{self, Done, Request, Writer};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
+use crate::lock::Lock;
 use crate::pause::{Pause, Reading};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{MailboxVersion, SinceHandoff, Skipped};
@@ -112,13 +113,14 @@ pub struct Place {
     pub message_claims: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Refused {
     herd: String,
     at: String,
     write_id: String,
     code: String,
-    /// What the authority said of the cap, or that the retries ran out.
+    /// What the authority said of the cap, or why the write wasn't retried
+    /// further, led by the punctuation that joins it to the code.
     detail: String,
 }
 
@@ -135,6 +137,17 @@ impl Refused {
             "herd {herd}, {at}: the authority refused write {write_id:?} with {code}{detail}; \
              it isn't kept or sent again\n"
         )
+    }
+
+    /// The refusal as `status --json` gives it.
+    fn json(&self) -> Value {
+        json!({
+            "herd": self.herd,
+            "at": self.at,
+            "write_id": self.write_id,
+            "code": self.code,
+            "detail": self.detail.trim_start_matches([':', ',', ' ']),
+        })
     }
 }
 
@@ -169,6 +182,14 @@ impl Place {
     fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
         let detail = match refusal {
             LogError::QuotaExceeded { message, .. } => format!(": {message}"),
+            LogError::RateLimited { retry_after_ms, .. }
+                if requests::rate_limited_wait(*retry_after_ms).is_none() =>
+            {
+                format!(
+                    ", told to wait {retry_after_ms} ms, over the {} s a command waits to retry",
+                    requests::RATE_LIMITED_MAX_WAIT.as_secs()
+                )
+            }
             _ => ", retries used up".to_string(),
         };
         let refused = Refused {
@@ -178,10 +199,24 @@ impl Place {
             code: refusal.code().to_string(),
             detail,
         };
+        let _held = self.lock_refused()?;
         write_replacing(&self.refused, &serde_json::to_string(&refused)?)
     }
 
-    fn clear_refused(&self) -> Result<()> {
+    fn lock_refused(&self) -> Result<Lock> {
+        let path = self.refused.with_extension("lock");
+        let dir = path.parent().expect("a file is in a folder");
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    }
+
+    /// Removes the saved refusal if it is still `seen`, not one another command saved since.
+    fn clear_refused(&self, seen: &Refused) -> Result<()> {
+        let _held = self.lock_refused()?;
+        if self.load_refused().as_ref() != Some(seen) {
+            return Ok(());
+        }
         match fs::remove_file(&self.refused) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(e).with_context(|| format!("remove {}", self.refused.display()))
@@ -304,7 +339,7 @@ impl JoinedAuthority {
 
     /// Has the host run `request` in `herd`, as [`requests::send`] does. A
     /// write the authority refuses over a cap is kept for `status` until a
-    /// later request is answered; it isn't kept to send again.
+    /// request sent after it is answered; it isn't kept to send again.
     pub fn send(
         &self,
         follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
@@ -314,6 +349,7 @@ impl JoinedAuthority {
         to: Option<&str>,
         wait: Duration,
     ) -> Result<Done> {
+        let refused_before = self.place.load_refused();
         let sent = requests::send(&*self.log, follow, herd, write_id, request, to, wait);
         let refusal = sent
             .as_ref()
@@ -333,7 +369,11 @@ impl JoinedAuthority {
                 }
             }
             // A stale line in `status` beats failing a request the host already ran.
-            _ if sent.is_ok() => drop(self.place.clear_refused()),
+            _ if sent.is_ok() => {
+                if let Some(seen) = refused_before {
+                    drop(self.place.clear_refused(&seen));
+                }
+            }
             _ => {}
         }
         sent
@@ -711,15 +751,24 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Writes `text` to `path` through a `.new` file beside it, so a reader never sees half of it.
+/// Writes `text` to `path` through a `.new` file of its own beside it, so a
+/// reader never sees half of it and writers at once don't take each other's.
 pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".new");
-    let temp = PathBuf::from(temp);
-    fs::write(&temp, text).with_context(|| format!("write {}", temp.display()))?;
-    fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
+    let mut prefix = path.file_name().expect("a file has a name").to_owned();
+    prefix.push(".");
+    let mut temp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".new")
+        .make_in(dir, |temp| fs::File::create_new(temp))
+        .with_context(|| format!("create a file beside {}", path.display()))?;
+    temp.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", temp.path().display()))?;
+    // Windows can't replace a file with one still open.
+    temp.into_temp_path()
+        .persist(path)
+        .with_context(|| format!("replace {}", path.display()))
 }
 
 impl Authority for JoinedAuthority {
@@ -1320,13 +1369,31 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
             }
         }
     };
-    if let Some(line) = authority.place.load_refused().map(|refused| refused.line()) {
-        out.stderr.push_str(&line);
+    let refused = authority.place.load_refused();
+    if format == Format::Json {
+        out.stdout = with_refused(&out.stdout, refused.as_ref())?;
+    }
+    if let Some(refused) = refused {
+        out.stderr.push_str(&refused.line());
     }
     for held in Outbox::in_state(&authority.state).held() {
         out.stderr.push_str(&format!("{held}\n"));
     }
     Ok(out)
+}
+
+/// `status`'s JSON with the last refused write as `refused_write`, null when
+/// there is none. With no herds to show, it holds the refusal alone, if any.
+fn with_refused(stdout: &str, refused: Option<&Refused>) -> Result<String> {
+    if stdout.is_empty() && refused.is_none() {
+        return Ok(String::new());
+    }
+    let mut shown = match stdout {
+        "" => json!({}),
+        herds => serde_json::from_str(herds)?,
+    };
+    shown["refused_write"] = refused.map_or(Value::Null, Refused::json);
+    Ok(serde_json::to_string_pretty(&shown)? + "\n")
 }
 
 /// `loopherd status` from the fold: members as the desktop's herdr last
@@ -3137,11 +3204,165 @@ mod status_tests {
         );
         assert!(
             saved.ends_with(
-                "Z: the authority refused write \"laptop-1\" with rate_limited, retries used up; \
+                "Z: the authority refused write \"laptop-1\" with rate_limited, \
+                 told to wait 60000 ms, over the 30 s a command waits to retry; \
                  it isn't kept or sent again"
             ),
             "{saved}"
         );
+    }
+
+    fn over_quota(write_id: &str) -> LogError {
+        LogError::QuotaExceeded {
+            write_id: write_id.into(),
+            message: "20 herds per account".into(),
+        }
+    }
+
+    fn resume(joined: &JoinedAuthority, write_id: &str) -> Result<Done> {
+        joined.send(
+            &crate::test_fakes::answered,
+            "alpha",
+            write_id,
+            &Request::Resume,
+            None,
+            Duration::from_secs(10),
+        )
+    }
+
+    #[test]
+    fn a_request_answered_after_another_command_was_refused_leaves_that_refusal_shown() {
+        let state = TempDir::new().unwrap();
+        let log = crate::test_fakes::RefusingLog::new([over_quota("laptop-1")]);
+        let mut joined = JoinedAuthority::new(Arc::new(log), state.path(), &[1; 32]);
+        assert!(resume(&joined, "laptop-1").is_err());
+        let refused_meanwhile = |herd: &str, seq: u64| {
+            let log = crate::test_fakes::RefusingLog::new([over_quota("laptop-3")]);
+            let other = JoinedAuthority::new(Arc::new(log), state.path(), &[1; 32]);
+            assert!(resume(&other, "laptop-3").is_err());
+            crate::test_fakes::answered(herd, seq)
+        };
+
+        let answered = joined.send(
+            &refused_meanwhile,
+            "alpha",
+            "laptop-2",
+            &Request::Resume,
+            None,
+            Duration::from_secs(10),
+        );
+
+        assert_eq!(answered.unwrap().code, 0);
+        let shown = refused_lines(&mut joined);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].contains("\"laptop-3\""), "{shown:?}");
+    }
+
+    #[test]
+    fn writers_replacing_one_file_at_once_all_succeed_and_leave_one_whole_text() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("refused");
+        let texts: Vec<String> = (1..=8).map(|n| n.to_string().repeat(n * 1000)).collect();
+
+        thread::scope(|scope| {
+            for text in &texts {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        write_replacing(&path, text).unwrap();
+                    }
+                });
+            }
+        });
+
+        assert!(texts.contains(&fs::read_to_string(&path).unwrap()));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_refusal_saved_after_the_retries_run_out_says_they_were_used_up() {
+        let too_fast = || LogError::RateLimited {
+            write_id: "laptop-1".into(),
+            retry_after_ms: 0,
+        };
+        let log = Arc::new(crate::test_fakes::RefusingLog::new(
+            std::iter::repeat_with(too_fast).take(5),
+        ));
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+
+        assert!(resume(&joined, "laptop-1").is_err());
+
+        assert_eq!(log.tried_ids().len(), 5);
+        let shown = refused_lines(&mut joined);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].contains("with rate_limited, retries used up; "),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_cant_be_saved_fails_the_command_with_both_reasons() {
+        let state = TempDir::new().unwrap();
+        fs::create_dir_all(state.path().join("authority")).unwrap();
+        fs::write(state.path().join("authority/refused"), "not a directory").unwrap();
+        let log = crate::test_fakes::RefusingLog::new([over_quota("laptop-1")]);
+        let joined = JoinedAuthority::new(Arc::new(log), state.path(), &[1; 32]);
+
+        let error = format!("{:#}", resume(&joined, "laptop-1").unwrap_err());
+
+        assert!(
+            error.starts_with("keep the refusal for status: "),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("with quota_exceeded: 20 herds per account"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn status_json_carries_the_saved_refusal_and_null_when_there_is_none() {
+        let state = TempDir::new().unwrap();
+        let log = crate::test_fakes::RefusingLog::new([over_quota("laptop-1")]);
+        let mut joined = JoinedAuthority::new(Arc::new(log), state.path(), &[1; 32]);
+        let mut json = || {
+            let out = status(&mut joined, Options::default(), Format::Json).unwrap();
+            serde_json::from_str::<Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(json().get("refused_write"), Some(&Value::Null));
+        let log = crate::test_fakes::RefusingLog::new([over_quota("laptop-1")]);
+        let other = JoinedAuthority::new(Arc::new(log), state.path(), &[1; 32]);
+        assert!(resume(&other, "laptop-1").is_err());
+
+        let shown = json();
+
+        assert!(shown["herds"].is_array(), "{shown}");
+        let refused = &shown["refused_write"];
+        humantime::parse_rfc3339(refused["at"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            refused,
+            &json!({
+                "herd": "alpha", "at": refused["at"], "write_id": "laptop-1",
+                "code": "quota_exceeded", "detail": "20 herds per account",
+            })
+        );
+    }
+
+    #[test]
+    fn status_json_carries_the_saved_refusal_alone_when_no_herd_was_ever_synced() {
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(Arc::new(ReadsRefused), state.path(), &[1; 32]);
+        let before = status(&mut joined, Options::default(), Format::Json).unwrap();
+        assert!(resume(&joined, "laptop-1").is_err());
+
+        let out = status(&mut joined, Options::default(), Format::Json).unwrap();
+
+        assert_eq!(before.stdout, "");
+        assert_eq!(out.code, 1);
+        let shown: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(shown.as_object().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["refused_write"]["code"], "rate_limited");
     }
 
     #[test]
