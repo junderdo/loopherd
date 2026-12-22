@@ -3210,7 +3210,7 @@ mod tests {
             listen: vec!["127.0.0.1:0".parse().unwrap()],
             dir: authority,
             log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
-            head_timeout: crate::serve::HEAD_TIMEOUT,
+            request_timeout: crate::serve::REQUEST_TIMEOUT,
         })
         .unwrap();
         let device = |token: &str| {
