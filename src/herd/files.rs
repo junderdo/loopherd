@@ -630,7 +630,7 @@ mod tests {
     fn herds_with_a_prompt(dir: &Path) -> (FileHerds, PathBuf) {
         let herds = FileHerds::new(dir);
         fs::create_dir(dir.join("herds")).unwrap();
-        let prompt = dir.join("herds/h-lead.md");
+        let prompt = dir.join("herds").join("h-lead.md");
         fs::write(&prompt, "on main\n").unwrap();
         (herds, prompt)
     }
