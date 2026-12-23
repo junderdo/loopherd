@@ -1205,6 +1205,10 @@ fn kept_lead(
         },
         Ok(None) if !record.is_lead() => return Ok(None),
         // Only a lead's own ledger entry may stand in for its kept record.
+        Err(e) if record.may_be_lead() && !record.is_lead() => bail!(
+            "the ledger records {name} with a role this loopherd doesn't know, and its kept \
+             {name}.lead.json can't be read; loopherd doctor says how to fix it: {e:#}"
+        ),
         Err(e) if !record.is_lead() => bail!(
             "{name} is a worker under a lead's name whose kept {name}.lead.json can't be \
              read; loopherd doctor says how to fix it: {e:#}"
@@ -5448,6 +5452,56 @@ mod tests {
     }
 
     #[test]
+    fn a_role_from_another_version_with_an_unreadable_lead_record_is_not_called_a_worker() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([AgentRecord {
+            role: Some(crate::ledger::Role::Unknown("overseer".into())),
+            ..unkept_lead("lead-h", cwd.path())
+        }]);
+        let file = own_paths().config_dir().join("sandbox/lead-h.lead.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"herd\": \"h\", \"ar").unwrap();
+        let named = ReviveRequest {
+            name: Some("lead-h".into()),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &named);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.starts_with(&format!(
+                "failed lead-h: sandbox: the ledger records lead-h with a role this loopherd \
+                 doesn't know, and its kept lead-h.lead.json can't be read; loopherd doctor says \
+                 how to fix it: parse {}",
+                file.display()
+            )),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+        assert!(sandbox::Lead::kept(&own_paths(), "lead-h").is_err());
+    }
+
+    #[test]
+    fn a_running_lead_loopherd_kept_no_record_of_is_told_to_quit_before_revive_names_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([unkept_lead("lead-h", cwd.path())]);
+        let running = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+
+        let (out, code) = run(&running, &mut ledger, &request());
+
+        assert_eq!(code, 1);
+        assert_eq!(
+            out,
+            "failed lead-h: sandbox: lead-h is a lead loopherd kept no record of, so its \
+             ledger entry alone says how to start it; if that entry is yours, quit its Claude, \
+             then run loopherd revive --name lead-h"
+        );
+        assert!(running.started().is_empty());
+    }
+
+    #[test]
     fn a_running_lead_whose_kept_record_is_corrupt_is_told_to_quit_before_revive_names_it() {
         let cwd = tempfile::tempdir().unwrap();
         let mut ledger = ledger([unkept_lead("lead-h", cwd.path())]);
@@ -5468,6 +5522,7 @@ mod tests {
             )),
             "{out}"
         );
+        assert!(running.started().is_empty());
 
         let quit = herdr();
         let named = ReviveRequest {
