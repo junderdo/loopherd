@@ -469,7 +469,17 @@ impl Drop for PathKey {
 }
 
 fn install_ps1(profile: &Path, releases: &Path, key: &PathKey, envs: &[(&str, &str)]) -> Output {
-    let mut command = hidden_powershell("powershell.exe");
+    install_ps1_in("powershell.exe", profile, releases, key, envs)
+}
+
+fn install_ps1_in(
+    shell: &str,
+    profile: &Path,
+    releases: &Path,
+    key: &PathKey,
+    envs: &[(&str, &str)],
+) -> Output {
+    let mut command = hidden_powershell(shell);
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(install_ps1_path());
@@ -674,28 +684,9 @@ fn install_ps1_runs_plain_setup_once_for_a_release_that_refuses_skip_lead_defaul
     );
 }
 
-#[test]
-fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
-    let dir = tempfile::tempdir().unwrap();
-    // Spelled in 8.3 short names, as a runner's %TEMP% is, while Windows names a process's image in full.
-    let profile = std::path::PathBuf::from(powershell(&format!(
-        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
-        dir.path().display()
-    )));
-    assert_ne!(profile, dir.path());
-    let releases = profile.join("releases");
-    release(&releases, "v0.0.7", None);
-    release(&releases, "v0.0.8", None);
-    let key = PathKey::new();
-    let first = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.7")]);
-    assert!(
-        succeeded(&first),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let root = programs(&profile);
-    // The Stop hook inside a pane reads its input to the end, so it runs until stdin closes.
-    // Through bin, as the hooks run it.
+/// A `loopherd.exe` started through `root`'s bin, as an update's own loopherd and a herd's
+/// hooks are. The Stop hook inside a pane reads its input to the end, so it runs until stdin closes.
+fn running_loopherd(root: &Path) -> std::process::Child {
     let mut running = Command::new(root.join("bin/loopherd.exe"))
         .arg("stop-hook")
         .env("HERDR_PANE_ID", "w1:p1")
@@ -709,9 +700,57 @@ fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
         running.try_wait().unwrap().is_none(),
         "stop-hook exited early"
     );
+    running
+}
 
-    let again = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.7")]);
-    let next = install_ps1(&profile, &releases, &key, &[("LOOPHERD_VERSION", "v0.0.8")]);
+#[test]
+fn install_ps1_never_touches_a_release_whose_loopherd_exe_is_running() {
+    for shell in powershells() {
+        never_touches_a_running_release(shell);
+    }
+}
+
+fn never_touches_a_running_release(shell: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    // Spelled in 8.3 short names, as a runner's %TEMP% is, while Windows names a process's image in full.
+    let profile = std::path::PathBuf::from(powershell(&format!(
+        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
+        dir.path().display()
+    )));
+    assert_ne!(profile, dir.path());
+    let releases = profile.join("releases");
+    release(&releases, "v0.0.7", None);
+    release(&releases, "v0.0.8", None);
+    let key = PathKey::new();
+    let first = install_ps1_in(
+        shell,
+        &profile,
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    assert!(
+        succeeded(&first),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let root = programs(&profile);
+    let mut running = running_loopherd(&root);
+
+    let again = install_ps1_in(
+        shell,
+        &profile,
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+    let next = install_ps1_in(
+        shell,
+        &profile,
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.8")],
+    );
 
     drop(running.stdin.take());
     running.wait().unwrap();
@@ -1258,6 +1297,12 @@ fn install_ps1_finishes_then_fails_naming_an_older_release_it_cant_move() {
 
 #[test]
 fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuck_not_running() {
+    for shell in powershells() {
+        counts_a_release_held_from_outside_as_stuck(shell);
+    }
+}
+
+fn counts_a_release_held_from_outside_as_stuck(shell: &str) {
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", None);
@@ -1298,22 +1343,11 @@ fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuc
         .read_line(&mut said)
         .unwrap();
     assert_eq!(said.trim(), "held");
-    // Through bin, as an update's own loopherd and a herd's hooks run while it installs.
-    let mut running = Command::new(root.join("bin/loopherd.exe"))
-        .arg("stop-hook")
-        .env("HERDR_PANE_ID", "w1:p1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(
-        running.try_wait().unwrap().is_none(),
-        "stop-hook exited early"
-    );
+    let mut running = running_loopherd(&root);
 
-    let out = install_ps1(
+    // Through iex, as PowerShell 7 wraps the error a -File run ends in.
+    let out = run_installer(
+        install_ps1_piped_into_iex(shell, "", false),
         profile.path(),
         &releases,
         &key,
@@ -1326,17 +1360,96 @@ fn install_ps1_counts_an_older_release_held_open_by_a_process_outside_it_as_stuc
     running.wait().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!succeeded(&out), "{stdout}\n{stderr}");
+    let said = format!("{shell}: {stdout}\n{stderr}");
+    let failure = stdout
+        .split_once("caught:")
+        .and_then(|(_, after)| after.split_once("session still here"))
+        .unwrap_or_else(|| panic!("{said}"))
+        .0;
     assert!(
-        stderr.contains("could not move") && stderr.contains("v0.0.6"),
-        "{stderr}"
+        failure.contains("could not move") && failure.contains("v0.0.6"),
+        "{said}"
     );
-    assert!(!stderr.contains("v0.0.7"), "{stderr}");
+    assert!(!failure.contains("v0.0.7"), "{said}");
     assert!(root.join("v0.0.7/loopherd.exe").is_file());
     assert_eq!(
         std::fs::canonicalize(root.join("bin")).unwrap(),
         std::fs::canonicalize(root.join("v0.0.8")).unwrap()
     );
+}
+
+#[test]
+fn install_ps1_keeps_a_release_it_cant_scan_for_and_still_installs() {
+    // What breaks the scan, and nothing else in install.ps1, and what the failure then says.
+    let broken = [
+        (
+            "function Add-Type { if ($args -contains 'Native') { throw 'no compiler here' }; \
+             Microsoft.PowerShell.Utility\\Add-Type @args }",
+            "no compiler here",
+        ),
+        (
+            "Add-Type -Namespace Loopherd -Name Native -MemberDefinition \
+             'public static uint GetLongPathName(string a, System.Text.StringBuilder b, uint c) { return 0; }'",
+            "OpenProcess",
+        ),
+    ];
+    for shell in powershells() {
+        let profile = tempfile::tempdir().unwrap();
+        let releases = profile.path().join("releases");
+        release(&releases, "v0.0.7", None);
+        release(&releases, "v0.0.8", None);
+        let key = PathKey::new();
+        let first = install_ps1(
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.7")],
+        );
+        assert!(
+            succeeded(&first),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let root = programs(profile.path());
+        std::fs::write(root.join("v0.0.7/stray"), "").unwrap();
+        let mut running = running_loopherd(&root);
+
+        for (before, why) in broken {
+            // The running release itself, then the one after it, which would remove it.
+            for tag in ["v0.0.7", "v0.0.8"] {
+                let out = run_installer(
+                    install_ps1_piped_into_iex(shell, before, false),
+                    profile.path(),
+                    &releases,
+                    &key,
+                    &[("LOOPHERD_VERSION", tag)],
+                );
+
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let said = format!(
+                    "{shell}, {why}, {tag}: {stdout}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(!stdout.contains("caught:"), "{said}");
+                assert!(!stdout.contains("could not move"), "{said}");
+                let kept = stdout
+                    .lines()
+                    .find(|line| line.contains("couldn't tell whether"))
+                    .unwrap_or_else(|| panic!("{said}"));
+                assert!(kept.contains("v0.0.7") && kept.contains(why), "{said}");
+                assert!(stdout.contains("next: loopherd start"), "{said}");
+                assert!(root.join("v0.0.7/stray").exists(), "{said}");
+                assert_eq!(
+                    std::fs::canonicalize(root.join("bin")).unwrap(),
+                    std::fs::canonicalize(root.join(tag)).unwrap(),
+                    "{said}"
+                );
+            }
+        }
+
+        drop(running.stdin.take());
+        running.wait().unwrap();
+    }
 }
 
 #[test]
@@ -1374,7 +1487,7 @@ fn install_ps1_installs_a_release_packaged_under_each_powershell() {
     }
 }
 
-/// Windows PowerShell, and PowerShell 7 where it is installed.
+/// Windows PowerShell, and PowerShell 7 where it is installed. Only CI must have it, which its runners come with.
 fn powershells() -> Vec<&'static str> {
     let pwsh = hidden_powershell("pwsh.exe")
         .args(["-NoProfile", "-Command", "exit 0"])
@@ -1382,6 +1495,10 @@ fn powershells() -> Vec<&'static str> {
         .output()
         .is_ok_and(|out| out.status.success());
     if !pwsh {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "pwsh.exe doesn't run, and CI must test under PowerShell 7"
+        );
         eprintln!("pwsh.exe isn't installed; running under Windows PowerShell alone");
     }
     std::iter::once("powershell.exe")
@@ -1391,9 +1508,10 @@ fn powershells() -> Vec<&'static str> {
 
 /// `shell` running install.ps1 as `irm … | iex` does, from a script read
 /// whole, in a strict caller's session, then saying the session is still
-/// there and unchanged. In a script block's `.Invoke()`, `iex` sees a null
+/// there and unchanged. `before` runs first in that session.
+/// In a script block's `.Invoke()`, `iex` sees a null
 /// `$MyInvocation.MyCommand`.
-fn install_ps1_piped_into_iex(shell: &str, in_script_block: bool) -> Command {
+fn install_ps1_piped_into_iex(shell: &str, before: &str, in_script_block: bool) -> Command {
     let pipe = format!(
         "Get-Content -Raw -LiteralPath '{}' | iex",
         install_ps1_path().display()
@@ -1407,7 +1525,7 @@ fn install_ps1_piped_into_iex(shell: &str, in_script_block: bool) -> Command {
     command
         .args(["-NoProfile", "-Command"])
         .arg(format!(
-            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; \
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; {before}; \
              try {{ {pipe} }} catch {{ Write-Output \"caught: $_\" }}; \
              Write-Output \"session still here, ErrorActionPreference=$ErrorActionPreference\""
         ))
@@ -1425,7 +1543,7 @@ fn install_ps1_piped_into_iex_installs_under_each_powershell() {
         let key = PathKey::new();
 
         let out = run_installer(
-            install_ps1_piped_into_iex(shell, false),
+            install_ps1_piped_into_iex(shell, "", false),
             profile.path(),
             &releases,
             &key,
@@ -1466,7 +1584,7 @@ fn install_ps1_piped_into_iex_throws_its_failure_to_the_caller_under_each_powers
         let key = PathKey::new();
 
         let out = run_installer(
-            install_ps1_piped_into_iex(shell, false),
+            install_ps1_piped_into_iex(shell, "", false),
             profile.path(),
             &releases,
             &key,
@@ -1501,7 +1619,7 @@ fn install_ps1_reads_no_property_of_a_null_command_under_a_strict_caller() {
         let key = PathKey::new();
 
         let out = run_installer(
-            install_ps1_piped_into_iex(shell, true),
+            install_ps1_piped_into_iex(shell, "", true),
             profile.path(),
             &releases,
             &key,
