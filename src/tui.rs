@@ -4362,20 +4362,8 @@ max = 3
 
     impl Pty {
         fn open() -> Pty {
-            use std::os::fd::{FromRawFd, OwnedFd};
-            use std::os::unix::fs::OpenOptionsExt;
-            // SAFETY: posix_openpt returns a new fd or -1, checked before it is owned.
-            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-            assert!(master >= 0, "{}", std::io::Error::last_os_error());
-            // SAFETY: master is a valid fd that nothing else owns.
-            let master = unsafe { OwnedFd::from_raw_fd(master) };
-            let name = pty_name(&master);
-            let tty = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOCTTY)
-                .open(name.to_str().unwrap())
-                .unwrap();
+            let master = open_terminal("/dev/ptmx").into();
+            let tty = open_terminal(pty_name(&master).to_str().unwrap());
             Pty { master, tty }
         }
 
@@ -4383,6 +4371,18 @@ max = 3
             drop(self.master);
             self.tty
         }
+    }
+
+    /// Opened through std, which sets O_CLOEXEC, so no child another test
+    /// spawns inherits the fd and holds off a hangup.
+    fn open_terminal(path: &str) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .unwrap()
     }
 
     /// Unlocks the pty and names its tty. ptsname answers from one shared
@@ -4504,6 +4504,21 @@ max = 3
         assert!(!hung_up(pty.tty.as_raw_fd(), Duration::from_millis(20)));
         let tty = pty.hang_up();
         assert!(hung_up(tty.as_raw_fd(), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_child_started_while_a_pty_is_open_does_not_hold_off_its_hangup() {
+        use std::os::fd::AsRawFd;
+        let pty = Pty::open();
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tty = pty.hang_up();
+        let hangup_seen = hung_up(tty.as_raw_fd(), Duration::from_secs(5));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(hangup_seen, "the child kept the pty open");
     }
 
     #[test]
