@@ -133,22 +133,56 @@ name another herd's card.
    Stopping like this beats guessing at a decision.
 
 Any card that settles a decision, impl cards included, adds it as a new
-`docs/decisions/D<n>.md` (one past the highest D file) with `## Decision`
-and `## Why` sections, plus a one-line index row in `docs/wayfinding.md`.
+`docs/decisions/D<n>.md` with `## Decision` and `## Why` sections, plus a
+one-line index row in `docs/wayfinding.md`. Pick its number as below.
 
-Two open PRs can take the same number (D18). When merging or rebasing onto
+### Picking a decision number
+
+Before choosing a number, list the D files on main and in open PRs (D480). Run
+`gh` as your herd's gh account, or as your own outside a herd:
+
+```bash
+git fetch origin
+git ls-tree --full-tree --name-only origin/main docs/decisions/ | sort -V | tail -1
+gh pr list --state open --limit 200 --json number,headRefName,files --jq '.[] | "\(.files[].path | select(test("^docs/decisions/D[0-9]+[.]md$"))) PR \(.number) \(.headRefName)"' | sort -V
+```
+
+- Take one past the highest number in either output. Leave a gap on main alone:
+  an open PR may hold that number. The second list includes D files a PR only
+  edits, which is harmless.
+- Run it again right after opening your PR, or after pushing a new D file to an
+  open one. If main or another open PR has your number too, whichever PR pushed
+  it later renumbers at once, without waiting for a merge conflict. If you can't
+  tell which did, the higher PR number renumbers.
+- Branch from main as usual. Stack your PR on another only when your decision
+  builds on one that is still in that open PR: PRs here are squash-merged, so a
+  stacked PR conflicts again when its parent merges, and it waits for the
+  parent's review.
+
+A collision can still reach a merge (D18). When merging or rebasing onto
 `origin/main` gives an add/add conflict on a D file, your PR merged second, so
-renumber yours:
+renumber yours. The steps are the same for an early renumber, except where
+noted:
 
-- Take the next free number, D<new>: one past the highest D file on
-  `origin/main`. Move your text to `D<new>.md` with heading `# D<new>`, then
-  resolve `D<old>.md` to main's version: `git checkout --theirs` in a merge,
-  `--ours` in a rebase. Keeping your side overwrites main's decision.
-- Fix the index row in `docs/wayfinding.md`, keeping both rows.
-- Run `grep -rn '\bD<old>\b' src/ docs/ tests/ AGENTS.md` and fix every
-  citation of your renumbered decision, leaving citations of main's D<old>.
+- Take the next free number, D<new>, with the check above, main and open PRs
+  both. Move your text to `D<new>.md` with heading `# D<new>`.
+- Only in a merge conflict, resolve `D<old>.md` to main's version:
+  `git checkout --theirs` in a merge, `--ours` in a rebase. Keeping your side
+  overwrites main's decision.
+- Fix your index row in `docs/wayfinding.md`, keeping main's row for D<old> if
+  there is one.
+- Run `git grep -nw 'D<old>'` from the repo root and fix every
+  citation of your renumbered decision, leaving citations of the other PR's
+  D<old>. Update the PR's title and body too.
 - Comment on the PR that the decision was renumbered from D<old> to D<new>, so
   the verifier rechecks the citations.
+- After an early renumber, bring main in by merging, never by rebasing: a rebase
+  replays your old D<old> commit onto main's file and can lose either text.
+
+PRs with different numbers can still conflict on neighbouring index rows in
+`docs/wayfinding.md`. Keep both rows, in number order; nothing is renumbered.
+
+### Follow-up work
 
 Work you discover along the way becomes a new card in Backlog. Mention its
 key in a comment on the card you're working; your own branch stays scoped to

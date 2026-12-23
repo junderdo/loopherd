@@ -11,7 +11,9 @@ working together across sessions and machines, by layering on top of herdr.
 ## Decisions
 
 Each decision lives in its own file under [decisions/](decisions/). A new
-decision is a new `decisions/D<n>.md` plus a row here.
+decision is a new `decisions/D<n>.md` plus a row here. Pick its number as
+[agents/issue-tracker.md](agents/issue-tracker.md#picking-a-decision-number)
+says; it checks open PRs.
 
 | # | Decision |
 |---|---|
@@ -32,7 +34,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D15](decisions/D15.md) | Slice 6: the shepherd's tools first: a mailbox (`report`/`reports`) and `watch`. |
 | [D16](decisions/D16.md) | Stops land in the mailbox through user-level Claude hooks, matched to members by socket, pane and process. A Claude is a native install's `claude/versions/` binary, npm's `bin/claude.exe` or its platform package's `claude`, or `node` running the package's `cli.js`; `node` running `cli-wrapper.cjs` is only its launcher (LH-986, LH-1112). |
 | [D17](decisions/D17.md) | A lead is a loopherd-run member that runs one herd's loop unattended, within switches the human sets. |
-| [D18](decisions/D18.md) | A D-number collision between two PRs is fixed by the PR that merges second, renumbering on the add/add conflict. |
+| [D18](decisions/D18.md) | A D-number collision between two PRs is fixed by the PR that merges second, renumbering on the add/add conflict; amended by D480. |
 | [D19](decisions/D19.md) | The shepherd's and lead's guide ships with the binary as `loopherd --skill`, installed as a Claude skill; repos keep only their runbook. |
 | [D20](decisions/D20.md) | A member past its context limit writes a handoff when its Stop hook asks; `loopherd restart` clears its session and has it resume from the handoff; the shepherd's own watch tells it when to hand off. |
 | [D21](decisions/D21.md) | A ledger entry matches a caller only on pane and the same herdr socket; a socketless entry matches only a caller without one. |
@@ -485,6 +487,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D476](decisions/D476.md) | From LH-1625, amends D419 item 2: the authority refuses an operator's `reservation.cleared` for a reservation under 30 minutes old by its own clock, whichever device made it; an older one, any device's, may be cleared, and an owner's write isn't checked. |
 | [D477](decisions/D477.md) | From LH-1646, amends D322 and D152: a lead's own `watch` on a joined machine holds `reports/watch-<lead>.lock` there and a second is refused; `status` there shows this machine's own members by state, `on <host>, unreachable` while its `loopherd host` is disconnected, and never calls another machine's lead `stalled`. |
 | [D479](decisions/D479.md) | From LH-1833, refines D468 item 1: every open list of herds fetches `/herds/` again when the list changes, a cost that is accepted; the herd screens' script holds the reader's place itself in every browser, with `overflow-anchor` off, and opens 5 connections at a time. |
+| [D480](decisions/D480.md) | Amends D18: a new decision's number is one past the highest on main and in open PRs, checked again right after opening the PR; on a collision the PR that pushed the number later renumbers at once; a PR is stacked on another only when its decision builds on that one's; D18's renumber at merge stays as the fallback. |
 
 ## Emerging model
 
