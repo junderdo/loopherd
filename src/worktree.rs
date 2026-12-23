@@ -8665,22 +8665,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_clone_whose_fsmonitor_daemon_runs_is_removed_reading_none_of_its_config() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
-        git_in(&wt, &["fsmonitor--daemon", "start"]);
-        git_in(&wt, &["config", "extensions.worktreeConfig", "true"]);
-        std::fs::write(wt.join(".git/config.worktree"), "[unclosed\n").unwrap();
-
-        let removal = remove_if_merged(&repo, &wt).unwrap();
-
-        assert_eq!(removal, Removal::Removed);
-        assert!(!wt.exists());
-    }
-
     #[test]
     fn a_checkout_whose_git_dir_lies_outside_the_common_dir_has_its_own_config_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -9635,6 +9619,21 @@ mod windows_tests {
         assert_eq!(removal, Removal::Removed);
         assert!(!wt.exists());
         assert_eq!(std::fs::read_dir(wt.parent().unwrap()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_clone_whose_fsmonitor_daemon_runs_is_removed_reading_none_of_its_config() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = ensure_detached_clone(&repo, "groom-h").unwrap();
+        git_in(&wt, &["fsmonitor--daemon", "start"]);
+        git_in(&wt, &["config", "extensions.worktreeConfig", "true"]);
+        std::fs::write(wt.join(".git/config.worktree"), "[unclosed\n").unwrap();
+
+        let removal = remove_if_merged(&repo, &wt).unwrap();
+
+        assert_eq!(removal, Removal::Removed);
+        assert!(!wt.exists());
     }
 
     /// sha256 of the asset the LFS test stores, `a large asset\n`.

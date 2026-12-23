@@ -121,6 +121,19 @@ fn plugin(enabled: bool, version: &str, kind: &str) -> serde_json::Value {
     })
 }
 
+/// A plugin herdr installed from GitHub, at `requested_ref` when pinned; herdr
+/// leaves the key out otherwise.
+fn github_plugin(owner: &str, requested_ref: Option<&str>) -> serde_json::Value {
+    let mut entry = plugin(true, "0.0.1", "github");
+    entry["source"]["owner"] = owner.into();
+    entry["source"]["repo"] = "loopherd".into();
+    entry["source"]["subdir"] = "herdr-plugin".into();
+    if let Some(at) = requested_ref {
+        entry["source"]["requested_ref"] = at.into();
+    }
+    entry
+}
+
 impl Sandbox {
     fn list_plugins(&self, plugins: &[serde_json::Value]) {
         let reply = serde_json::json!({
@@ -529,6 +542,32 @@ fn the_herdr_plugin_only_ever_warns() {
                  fix: bring the linked plugin at /src/loopherd/herdr-plugin to loopherd {VERSION}\n"
             ),
         ),
+        (
+            vec![github_plugin("junderdo", Some("v0.0.1"))],
+            format!(
+                "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
+                 fix: herdr plugin install junderdo/loopherd/{} --ref v{VERSION}\n",
+                if cfg!(windows) {
+                    "herdr-plugin-windows"
+                } else {
+                    "herdr-plugin"
+                }
+            ),
+        ),
+        (
+            vec![github_plugin("junderdo", None)],
+            format!(
+                "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
+                 fix: herdr plugin update loopherd\n"
+            ),
+        ),
+        (
+            vec![github_plugin("someone", Some("v0.0.1"))],
+            format!(
+                "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
+                 fix: herdr plugin update loopherd\n"
+            ),
+        ),
     ] {
         s.list_plugins(&plugins);
         let out = s.doctor(&[]);
@@ -873,7 +912,7 @@ fn a_newer_release_warns_and_names_the_update() {
         stdout(&out),
         format!(
             "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
-             fix: loopherd update, then herdr plugin update loopherd\n\
+             fix: loopherd update, then any herdr plugin command it prints\n\
              doctor: 21 ok, 1 warnings, 0 failures\n"
         )
     );
