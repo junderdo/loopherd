@@ -737,13 +737,12 @@ fn the_same_question_asked_again_has_an_id_of_its_own() {
     assert_ne!(again["question_id"], first["question_id"]);
 }
 
-/// Runs `drafts_test.js` against the page's script. Only CI must have Node.js, which its runners come with.
-#[test]
-fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+/// Runs `test`, a script beside `phone.js`, against the page's script. Only CI must have Node.js, which its runners come with.
+fn run_under_node(test: &str) {
     let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve/phone");
     let run = std::process::Command::new("node")
         .arg("--test")
-        .arg(page.join("drafts_test.js"))
+        .arg(page.join(test))
         .env("PHONE_JS", page.join("phone.js"))
         .output();
     let out = match run {
@@ -759,6 +758,11 @@ fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
         "{said}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+    run_under_node("drafts_test.js");
 }
 
 #[test]
@@ -984,18 +988,7 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
     }
 }
 
-/// Skipped without Node.js, except on CI, whose runners have it.
 #[test]
-fn the_page_run_under_node_keeps_its_thread_unread_count_and_drafts() {
-    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/src/serve/phone/page_test.js");
-    let run = match std::process::Command::new("node").arg(test).output() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
-            eprintln!("skipped: the phone page's tests need node on PATH");
-            return;
-        }
-        run => run.expect("run node"),
-    };
-    let out = String::from_utf8_lossy(&run.stdout);
-    let err = String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "{out}{err}");
+fn a_shepherds_thread_unread_count_and_drafts_hold_across_polls_and_page_loads() {
+    run_under_node("page_test.js");
 }

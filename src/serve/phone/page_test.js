@@ -4,11 +4,10 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const SCRIPT = fs.readFileSync(path.join(__dirname, "phone.js"), "utf8");
+const SCRIPT = fs.readFileSync(process.env.PHONE_JS, "utf8");
 
 function matchesPart(node, part) {
   const [, tag, classes, open] = part.match(/^([a-z0-9]*)((?:\.[a-z]+)*)(\[open\])?$/);
