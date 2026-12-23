@@ -235,6 +235,8 @@ enum Command {
     /// an unset handoff limit's default. Without
     /// one it asks nothing and names the flags for whatever is unset. Naming
     /// a group's flag handles just that group: set with a value, asked without.
+    /// Refuses, changing nothing, lead defaults that would make a valid herd
+    /// invalid, naming each.
     Setup(SetupArgs),
     /// Set up the split credentials of a herd whose lead has merge off and
     /// `merge_guard = "credentials"` (D83, D95), as your own gh login: makes
@@ -2301,12 +2303,12 @@ fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
 }
 
 fn run_setup(args: SetupArgs) -> Result<i32> {
-    let config = config_path()?;
+    let paths = Paths::from_env()?;
     let mut terminal =
         platform::terminal().map(|(input, output)| (std::io::BufReader::new(input), output));
     let lines = setup::setup(
         setup::Request {
-            config: &config,
+            paths: &paths,
             again: args.again,
             skip_lead_defaults: args.skip_lead_defaults,
             lead_defaults: args.lead_defaults,

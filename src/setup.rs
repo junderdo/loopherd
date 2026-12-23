@@ -9,12 +9,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{self, ConfigFile};
 use crate::context::{self, DEFAULT_LIMIT, LARGEST_WINDOW, Limit, MIN_TOKENS};
-use crate::herd::SwitchValues;
+use crate::herd::{self, Paths, SwitchValues};
 
 /// One group of settings: `None` to ask it only while unset (all of them
 /// under `again`), `Some(None)` to ask it, `Some(Some(value))` to set it.
 pub struct Request<'a> {
-    pub config: &'a Path,
+    pub paths: &'a Paths,
     pub again: bool,
     /// Ask nothing about the lead defaults and name no flag for them, as the
     /// installers run setup: lead defaults are asked when `init` gives a herd a lead.
@@ -63,9 +63,12 @@ struct Limits {
 }
 
 /// Sets what the flags give, then asks the groups `req` wants on `tty`, or
-/// without one names the flags for those still unset. Returns lines to print.
+/// without one names the flags for those still unset. Refuses, changing
+/// nothing, lead defaults that would make a valid herd invalid. Returns lines
+/// to print.
 pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
-    let file = config::read(req.config)?;
+    let config = &herd::config_file(req.paths);
+    let file = config::read(config)?;
     let given =
         req.lead_defaults.is_some() || req.context.is_some() || req.revive_on_startup.is_some();
     let wants = |group: &Option<Option<String>>, unset: bool| match group {
@@ -92,29 +95,36 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         Some(Some(on)) => Some(config::switch(REVIVE_KEY, on)?),
         _ => None,
     };
-    if let Some(Some(list)) = &req.lead_defaults {
-        config::switch_list(list)?;
+    let mut term = tty.map(|tty| Terminal { tty, ended: false });
+    let lead_list = match (&req.lead_defaults, &mut term) {
+        (Some(Some(list)), _) => Some(list.trim().to_string()),
+        (_, Some(term)) if ask_lead => Some(ask_lead_defaults(term, file.lead_defaults.as_ref())?),
+        _ => None,
+    };
+    if let Some(list) = &lead_list {
+        let defaults = config::lead_defaults_after_set(config, list)?;
+        herd::refuse_breaking_lead_defaults(req.paths, &defaults)?;
     }
     let mut lines = vec![];
-    if config::rename_new_cards(req.config)? {
+    if config::rename_new_cards(config)? {
         lines.push(format!(
             "renamed [lead_defaults] new_cards to new_tasks in {}",
-            req.config.display()
+            config.display()
         ));
     }
-    if let Some(Some(list)) = &req.lead_defaults {
-        config::set_lead_defaults(req.config, list)?;
-        lines.push(format!("set the lead defaults: {}", list.trim()));
+    if let Some(list) = &lead_list {
+        config::set_lead_defaults(config, list)?;
+        lines.push(format!("set the lead defaults: {list}"));
     }
     if let Some(context) = context {
-        lines.extend(write_context(req.config, &context)?);
+        lines.extend(write_context(config, &context)?);
     }
     if let Some(on) = revive_given {
-        config::set(req.config, REVIVE_KEY, &on.to_string())?;
+        config::set(config, REVIVE_KEY, &on.to_string())?;
         lines.push(format!("set revive_on_startup: {on}"));
     }
 
-    let Some(tty) = tty else {
+    let Some(term) = &mut term else {
         let mut flags = vec![];
         if switches_unset && !req.skip_lead_defaults && !matches!(req.lead_defaults, Some(Some(_)))
         {
@@ -134,24 +144,13 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         }
         return Ok(lines);
     };
-    let term = &mut Terminal { tty, ended: false };
-    if ask_lead {
-        let on = ask_lead_defaults(term, file.lead_defaults.as_ref())?;
-        let list = if on.is_empty() {
-            "none".to_string()
-        } else {
-            on.join(",")
-        };
-        config::set_lead_defaults(req.config, &list)?;
-        lines.push(format!("set the lead defaults: {list}"));
-    }
     if ask_context {
         let context = ask_context_values(term, &file)?;
-        lines.extend(write_context(req.config, &context)?);
+        lines.extend(write_context(config, &context)?);
     }
     if ask_revive {
         let on = ask_revive_on_startup(term, revive.unwrap_or(false))?;
-        config::set(req.config, REVIVE_KEY, &on.to_string())?;
+        config::set(config, REVIVE_KEY, &on.to_string())?;
         lines.push(format!("set revive_on_startup: {on}"));
     }
     Ok(lines)
@@ -281,10 +280,7 @@ impl Terminal<'_> {
     }
 }
 
-fn ask_lead_defaults(
-    term: &mut Terminal,
-    current: Option<&SwitchValues>,
-) -> Result<Vec<&'static str>> {
+fn ask_lead_defaults(term: &mut Terminal, current: Option<&SwitchValues>) -> Result<String> {
     let current = current.map(|c| c.over(&Default::default()));
     term.say("Lead defaults: what a herd's lead may do on its own wherever its herd file's [lead] doesn't say. Off means the human does it.")?;
     let mut on = vec![];
@@ -306,7 +302,11 @@ fn ask_lead_defaults(
             on.push(name);
         }
     }
-    Ok(on)
+    Ok(if on.is_empty() {
+        "none".to_string()
+    } else {
+        on.join(",")
+    })
 }
 
 fn ask_revive_on_startup(term: &mut Terminal, default: bool) -> Result<bool> {

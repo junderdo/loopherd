@@ -772,8 +772,7 @@ fn link_target(path: &Path) -> Result<PathBuf> {
     bail!("{}: too many levels of symlinks", path.display())
 }
 
-/// The switches `list` (comma-separated, or `none`) names; an unknown one is refused.
-pub fn switch_list(list: &str) -> Result<Vec<&str>> {
+fn switch_list(list: &str) -> Result<Vec<&str>> {
     if list.trim() == "none" {
         return Ok(vec![]);
     }
