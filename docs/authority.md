@@ -919,10 +919,11 @@ loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
 - **`Connection refused` at once:** the host answered, but nothing listens
   on that port. Check `serve` is running, the port matches, and its
   `listen` address isn't `127.0.0.1`, which only the host itself can reach.
-- **It waits about five seconds, then `connection timed out`:** a firewall
-  is dropping the traffic, or the address is wrong. Check the Hyper-V rule
-  above, that mirrored mode is on (`ip -4 addr` in WSL shows the LAN
-  address), and that both machines are on the same network.
+- **It waits about five seconds for each address the host name has, then
+  `connection timed out`:** a firewall is dropping the traffic, or the
+  address is wrong. Check the Hyper-V rule above, that mirrored mode is on
+  (`ip -4 addr` in WSL shows the LAN address), and that both machines are on
+  the same network.
 - **It waits about 30 seconds, then `it accepted the connection but never
   answered`:** something listens at that address, but `serve` is stuck or
   overloaded, or another program holds the port. Check `serve` on the host
