@@ -44,10 +44,9 @@ when the human asks:
 Outcome:
 - Work and commit only in {worktree}.
 - Write the decision as `docs/decisions/D<n>.md` (`## Decision` and `## Why`)
-  plus its one-line row in `docs/wayfinding.md`. Take the next D number free
-  on origin/main *and* in open PRs: check the highest D file after
-  `git fetch`, and the D files each open PR adds
-  (`gh pr list --state open --json number,files`).
+  plus its one-line row in `docs/wayfinding.md`. Pick its number, and check
+  it again after opening the PR, as "Picking a decision number" in
+  `docs/agents/issue-tracker.md` says.
 - Show the human each impl card you'd file, in full, before filing it. Add
   `ready-for-agent` only to the cards the human says.
 - Comment a three-line summary of the outcome on LH-{card}.
