@@ -585,10 +585,18 @@ fn a_collapse_is_saved_on_the_tap_itself_and_a_failed_save_is_ignored() {
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
-    assert!(
-        !script.contains("ontoggle"),
-        "creating an open <details> fires toggle too, so a render could overwrite a tap"
-    );
+}
+
+#[test]
+fn a_section_opened_without_a_tap_is_saved_unless_a_render_built_or_replaced_it() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "open: isOpen(herd, part) }",
+        "if (node.isConnected && node.open !== isOpen(herd, part)) saveOpen(herd, part, node.open);",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
 }
 
 #[test]
