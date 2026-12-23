@@ -12,6 +12,7 @@ use serde::Serialize;
 use anyhow::{Context, Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority, Paused};
+use crate::broker::FileId;
 use crate::herd::Paths;
 use crate::herd::{MergeGuard, Switches};
 use crate::herdr::{Agent, Herdr, Server};
@@ -2125,7 +2126,7 @@ impl BrokersOwn {
     }
 
     fn runs(&self, recorded: &crate::broker::Binary) -> bool {
-        match crate::broker::FileId::of(&self.path) {
+        match FileId::of(&self.path) {
             Some(file) => recorded.file == file,
             None => self.is_at(&recorded.path),
         }
@@ -2213,8 +2214,8 @@ fn broker_check_reading(
             format!("the shepherd runs loopherd broker-restart {lead}"),
         ));
     }
-    let failed = crate::broker::failed_install(read)
-        .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
+    let failed =
+        crate::broker::failed_install(read).is_some_and(|file| FileId::of(&own.path) == Some(file));
     let moving = || {
         !failed
             && matches!(
@@ -3023,9 +3024,10 @@ pub(crate) fn numbers(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
+/// Whether both paths lead to one file, through symlinks or hard links.
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
+    match (FileId::of(a), FileId::of(b)) {
+        (Some(a), Some(b)) => a == b,
         _ => a == b,
     }
 }
@@ -3447,6 +3449,20 @@ mod lookalike_tests {
         std::os::unix::fs::symlink(&core, a.join("hc")).unwrap();
         let path = std::env::join_paths([&a, &b]).unwrap();
         assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+    }
+
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_hard_link() {
+        for (windows, suffix) in [(true, ".exe"), (false, "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let core = touch(&dir.path().join(format!("herdr-core{suffix}")));
+            std::fs::hard_link(&core, dir.path().join(format!("hc{suffix}"))).unwrap();
+            let path = std::env::join_paths([dir.path()]).unwrap();
+            assert_eq!(
+                herdr_lookalikes(Some(&path), None, None, windows),
+                vec![core]
+            );
+        }
     }
 }
 
