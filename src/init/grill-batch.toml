@@ -3,7 +3,7 @@
 @BATCH_TABLE_RELEASE@
 [template.grill-batch]
 params = @BATCH_PARAMS@
-name = "{herd}-grill-batch-{@GRILL_KEY@}"
+name = "@GRILL_BATCH_NAME@"
 branch = "docs/{@GRILL_KEY@}-{slug}"
 @CONTEXT_LIMIT@@BATCH_CHECKS@
 prompt_file = @BATCH_PROMPT@
