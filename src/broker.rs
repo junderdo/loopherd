@@ -11560,13 +11560,42 @@ mod tests {
     #[test]
     fn a_broker_restart_that_stops_the_old_broker_and_starts_none_says_the_lead_has_none() {
         let world = World::new();
-        let serving = world.serve(FakeHerdr::new(&[]));
+        // No wait a loaded machine can outlast decides this: the broker is handed its lock,
+        // records its pid before the restart begins, and probes the restart's lock only once
+        // the restart has it, as its first round waits for the stop.
+        let lock = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let stop = stop_file(&world.paths, "lead-h");
+        let ledger = Scripted::new(
+            &world,
+            vec![Box::new(move |file| {
+                while !stop.exists() {
+                    std::thread::sleep(POLL);
+                }
+                file.entries()
+            })],
+        );
+        let paths = world.paths.clone();
+        let serving = std::thread::spawn(move || {
+            serve(
+                &host(&FakeHerdr::new(&[])),
+                &MemAuthority::new(ledger),
+                &paths,
+                "lead-h",
+                POLL,
+                Some(lock.into_file()),
+            )
+        });
+        let recorded = pid_file(&world.paths, "lead-h");
+        while !recorded.exists() {
+            assert!(!serving.is_finished(), "the broker never recorded its pid");
+            std::thread::sleep(POLL);
+        }
 
         let err = restart_broker_with(
             &world.paths,
             "lead-h",
             &lead_h_broker(),
-            Duration::from_secs(10),
+            Duration::from_secs(60 * 60),
             &std::env::current_exe().unwrap(),
             None,
             &mut Kept::default(),
@@ -11584,8 +11613,48 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("run loopherd broker-restart lead-h"), "{why}");
-        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Stopped);
+        assert_eq!(serving.join().unwrap().unwrap(), Served::Stopped);
         assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_starting_broker_clears_the_restart_owed_before_it_records_its_pid() {
+        let world = World::new();
+        let owed = owed_file(&world.paths, "lead-h");
+        std::fs::create_dir_all(owed.parent().unwrap()).unwrap();
+        // A FIFO, so the broker reading the mark it took aside waits on this test.
+        let fifo = std::ffi::CString::new(owed.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo on a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let mut taken = None;
+        wait_for("the broker to take the restart owed aside", || {
+            taken = std::fs::read_dir(dir(&world.paths))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with("lead-h.restart-owed.")
+                });
+            taken.is_some()
+        });
+        let recorded = pid_file(&world.paths, "lead-h").exists();
+        // Opening it waits for the broker's read, and closing it ends that read.
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .open(taken.unwrap().path())
+                .unwrap(),
+        );
+        assert!(
+            !recorded,
+            "the pid was recorded with the restart still owed"
+        );
+        world.retire("lead-h");
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+        assert!(!restart_owed(&world.paths, "lead-h"));
     }
 
     #[test]
