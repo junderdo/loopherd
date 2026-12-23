@@ -110,7 +110,9 @@ pub fn update(
         eprintln!("loopherd update: {e:#}");
         2
     });
-    match crate::herd::pending(&places.paths, &crate::init::tracker_is_local) {
+    match crate::herd::pending(&places.paths, &crate::init::tracker_is_local, &|herd| {
+        crate::init::lacks_wayfinding_docs(&places.paths, herd)
+    }) {
         Ok(pending) if pending.is_empty() => {}
         Ok(pending) => {
             let features = pending.iter().map(|(_, ids)| ids.len()).sum();

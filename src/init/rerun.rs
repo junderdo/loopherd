@@ -74,6 +74,13 @@ pub(super) fn rerun(
         terminal: ask.terminal.then_some(&mut input as &mut dyn BufRead),
         render: &|herd, template| super::template(paths, herd, template, branch.as_deref()),
         local_tracker: &super::tracker_is_local,
+        members: req.members,
+        // Without a terminal a re-run asks GitHub nothing.
+        lacks_wayfinding_setup: &|herd| match ask.terminal {
+            true => super::lacks_wayfinding_setup(paths, herd),
+            false => super::lacks_wayfinding_docs(paths, herd),
+        },
+        wayfinding_setup: &|herd| super::wayfinding_setup(paths, herd),
     };
     let mut out: Box<dyn Write> = match ask.terminal {
         true => Box::new(std::io::stderr()),
