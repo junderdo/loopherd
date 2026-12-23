@@ -460,6 +460,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D451](decisions/D451.md) | From LH-1709, refines D448 item 1: picking a cloud account withdraws the list's secret from the person's other accounts before the picked one spends it; one that can't be told still takes it until it expires; an account that fails during sign-in is left out of the list rather than blocking the others. |
 | [D452](decisions/D452.md) | From LH-1690, amends D367 items 11 and 14: a paired machine's authority token moves out of `client.json` into a file every lead's and worker's sandbox denies; members keep the URL, device and pin their local commands read; a machine paired earlier replaces its token; unsandboxed members can still read it. Filed LH-1736 and LH-1737. |
 | [D453](decisions/D453.md) | Amends D346: a lead's client reads the broker's git timeout and `marks` line, both ASCII, from a corrupt lock record as soon as two reads agree, without waiting out `RECORD_GIVEN_UP`; reads that want the build still wait (LH-1388). |
+| [D454](decisions/D454.md) | From LH-1399, amends D351: `shepherd claim` exits 6, claiming nothing, when herdr can't be read before the rename; a split that ends in exit 5 or fails partway prints the `herd unset`/`herd set` lines that undo it; `herds` shows an invalid herd file's shepherd while it can be read; doctor warns of a member named `shepherd-*`. |
 
 ## Emerging model
 

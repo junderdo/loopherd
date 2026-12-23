@@ -39,6 +39,7 @@ pub struct Request<'a> {
 pub const UNTOLD: i32 = 3;
 pub const HELD: i32 = 4;
 pub const TAKEN: i32 = 5;
+pub const UNTESTED: i32 = 6;
 
 /// The text to print and the exit code.
 pub fn claim(ground: &Ground, request: &Request) -> Result<(String, i32)> {
@@ -67,7 +68,7 @@ fn claim_over(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Resul
         Some(name) => Ok(given(name)?),
         None => match resolve(ground, herds) {
             Ok(resolved) => resolved,
-            Err(e) => return Ok((unread(&e), 0)),
+            Err(e) => return Ok(untested(&e)),
         },
     };
     let name = match resolved {
@@ -80,19 +81,21 @@ fn claim_over(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Resul
             let held = format!("{name} is live in {place}, {}", over(herds, &name));
             Ok((format!("{held}\n{SPLIT_OFFER}"), HELD))
         }
-        Err(e) => Ok((unread(&e), 0)),
+        Err(e) => Ok(untested(&e)),
     }
 }
 
-/// The warning for a herdr that can't be read, which leaves the session
-/// unnamed but running, as a failed rename does (D88).
-fn unread(e: &anyhow::Error) -> String {
+/// The answer when herdr can't be read, so a live shepherd can't be ruled out
+/// and nothing is claimed (D94).
+fn untested(e: &anyhow::Error) -> (String, i32) {
     let why = format!("{e:#}");
-    format!(
-        "warning: this pane isn't named: herdr can't be read: {}; tell the human the view's s \
-         can't find you",
+    let text = format!(
+        "can't tell whether a live shepherd already runs: herdr can't be read: {}; nothing was \
+         claimed, so ask the human before acting as the shepherd, and run this again once herdr \
+         answers",
         why.lines().next().unwrap_or_default()
-    )
+    );
+    (text, UNTESTED)
 }
 
 const SPLIT_OFFER: &str = "ask the human: make me shepherd-<name> over some of them (say \
@@ -120,17 +123,29 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
     };
     check_shepherd_key(key).context("pass another with --name")?;
     let name = shepherd_named(Some(key));
-    if let Some(place) = held(ground, &name)? {
-        let text = format!("{name} is live in {place}; split to another name with --name <name>");
-        return Ok((text, HELD));
+    match held(ground, &name) {
+        Ok(None) => {}
+        Ok(Some(place)) => {
+            let text =
+                format!("{name} is live in {place}; split to another name with --name <name>");
+            return Ok((text, HELD));
+        }
+        Err(e) => return Ok(untested(&e)),
     }
     let mut lines = Vec::new();
-    for herd in moving {
-        crate::herd::set(ground.paths, &herd.herd, "shepherd", &format!("\"{key}\""))
-            .with_context(|| match lines.is_empty() {
-                true => "wrote no herd file".to_string(),
-                false => format!("wrote only {}", lines.join("; ")),
-            })?;
+    for (written, herd) in moving.iter().enumerate() {
+        let value = format!("\"{key}\"");
+        if let Err(e) = crate::herd::set(ground.paths, &herd.herd, "shepherd", &value) {
+            if written == 0 {
+                return Err(e.context("wrote no herd file"));
+            }
+            bail!(
+                "wrote only {}: {}\n{}",
+                lines.join("; "),
+                format!("{e:#}").trim_end(),
+                undo(&moving[..written])
+            );
+        }
         lines.push(format!(
             "{}: shepherd = \"{key}\" (was {})",
             herd.herd, herd.shepherd
@@ -139,7 +154,24 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
     let (herds, _) = crate::herd::shepherds(ground.paths)?;
     let (text, code) = take(ground, &herds, &name);
     lines.push(text);
+    if code == TAKEN {
+        lines.push(undo(&moving));
+    }
     Ok((lines.join("\n"), code))
+}
+
+/// The commands that give `moved`'s herds back the shepherds they had.
+fn undo(moved: &[&Shepherded]) -> String {
+    let commands: String = moved
+        .iter()
+        .map(
+            |Shepherded { herd, shepherd, .. }| match shepherd.strip_prefix(SHEPHERD_PREFIX) {
+                Some(key) => format!("\n  loopherd herd set {herd} shepherd {key}"),
+                None => format!("\n  loopherd herd unset {herd} shepherd"),
+            },
+        )
+        .collect();
+    format!("to undo the split, run:{commands}")
 }
 
 /// Where a live shepherd other than this session holds `name`.
@@ -415,7 +447,8 @@ mod tests {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herdr::fake::FakeHerdr;
-    use crate::process::FakeProcs;
+    use crate::ledger::Process;
+    use crate::process::{FakeProcs, PANE_SHELL};
     use std::fs;
 
     struct World {
@@ -775,19 +808,96 @@ mod tests {
         );
     }
 
+    fn untested(why: &str) -> String {
+        format!(
+            "can't tell whether a live shepherd already runs: herdr can't be read: {why}; \
+             nothing was claimed, so ask the human before acting as the shepherd, and run this \
+             again once herdr answers"
+        )
+    }
+
     #[test]
-    fn an_unreadable_herdr_warns_claims_nothing_and_exits_0() {
+    fn an_unreadable_herdr_claims_nothing_and_exits_6() {
         let w = World::new();
         w.herd("cards", "repo = \"/src/cards\"\n");
         w.herdr.set_unreachable(true);
+        let named = Request {
+            name: Some("shepherd"),
+            ..Request::default()
+        };
+
+        for request in [Request::default(), named, split(&["cards".into()], None)] {
+            let (text, code) = w.claim_in("/src/cards", &request);
+
+            assert_eq!(text, untested("herdr server not running"));
+            assert_eq!(code, 6);
+        }
+        assert_eq!(file(&w, "cards"), "repo = \"/src/cards\"\n");
+    }
+
+    #[test]
+    fn a_failed_read_of_the_recorded_shell_claims_nothing_and_exits_6() {
+        for recorded in ["w1:p1", "w1:p2"] {
+            let mut w = World::new();
+            w.herd("cards", "repo = \"/src/cards\"\n");
+            restarted_in_its_shell(&mut w, recorded);
+            w.herdr.fail_shell_pid = true;
+
+            let (text, code) = w.claim_in("/src/cards", &Request::default());
+
+            assert_eq!(text, untested("herdr pane process-info failed"));
+            assert_eq!(code, 6, "{recorded}");
+            assert!(w.herdr.renames().is_empty(), "{recorded}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_shell_still_in_this_pane_names_the_session_after_a_claude_restart() {
+        let mut w = two_shepherds();
+        restarted_in_its_shell(&mut w, "w1:p1");
+
+        let (text, code) = w.claim_in("/src/caelum", &Request::default());
+
+        assert_eq!(text, "you are shepherd, over herd cards");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_recorded_shell_still_in_another_pane_holds_the_default_name() {
+        let mut w = World::new();
+        w.herd("cards", "repo = \"/src/cards\"\n");
+        restarted_in_its_shell(&mut w, "w1:p2");
 
         let (text, code) = w.claim_in("/src/cards", &Request::default());
 
         assert_eq!(
             text,
-            "warning: this pane isn't named: herdr can't be read: herdr server not running; \
-             tell the human the view's s can't find you"
+            format!("shepherd is live in w1:p2, over herd cards\n{SPLIT_OFFER}")
         );
+        assert_eq!(code, 4);
+    }
+
+    #[test]
+    fn a_pid_reused_since_the_record_names_and_holds_nothing() {
+        let reused = PANE_SHELL.start + 1;
+        let mut w = two_shepherds();
+        restarted_in_its_shell(&mut w, "w1:p1");
+        w.procs.add(PANE_SHELL.pid, "/bin/bash", 1, reused);
+        w.procs.add(4242, "/usr/bin/claude", 1, 8);
+
+        let (text, _) = w.claim_in("/src/caelum", &Request::default());
+
+        assert_eq!(text, "you are shepherd-caelum, over herds caelum, wise");
+
+        let mut w = World::new();
+        w.herd("cards", "repo = \"/src/cards\"\n");
+        restarted_in_its_shell(&mut w, "w1:p2");
+        w.procs.add(PANE_SHELL.pid, "/bin/bash", 1, reused);
+        w.procs.add(4242, "/usr/bin/claude", 1, 8);
+
+        let (text, code) = w.claim_in("/src/cards", &Request::default());
+
+        assert_eq!(text, "you are shepherd, over herd cards");
         assert_eq!(code, 0);
     }
 
@@ -983,6 +1093,63 @@ mod tests {
     }
 
     #[test]
+    fn a_split_whose_name_is_taken_at_the_rename_prints_how_to_undo_its_keys() {
+        let mut w = two_shepherds();
+        w.herdr = FakeHerdr::new(&[("w1", "main")]).with_starting_agent("lh-1", "w1:p1");
+        w.herdr.resume_settles_after = None;
+        let sleep = |_| {
+            w.herdr.resume_agent("shepherd-both", "s2", "w8:p5");
+            w.herdr.settle();
+        };
+        let mut ground = w.ground("/src/cards");
+        ground.sleep = &sleep;
+        let herds = ["cards".to_string(), "wise".to_string()];
+
+        let (text, code) = claim(&ground, &split(&herds, Some("both"))).unwrap();
+
+        assert_eq!(
+            text,
+            "cards: shepherd = \"both\" (was shepherd)\n\
+             wise: shepherd = \"both\" (was shepherd-caelum)\n\
+             herdr refused the name shepherd-both: agent name shepherd-both is already used by \
+             pane w8:p5; another shepherd already runs there, so stop and tell the human\n\
+             to undo the split, run:\n  \
+             loopherd herd unset cards shepherd\n  \
+             loopherd herd set wise shepherd caelum"
+        );
+        assert_eq!(code, 5);
+    }
+
+    #[test]
+    fn a_split_that_fails_partway_names_what_it_wrote_and_how_to_undo_it() {
+        let w = a_live_default();
+        fs::create_dir(w.paths.herds_dir().join(".docs.toml.lock")).unwrap();
+        let herds = ["cards".to_string(), "docs".to_string()];
+        let ground = w.ground("/src/docs");
+
+        let err = format!(
+            "{:#}",
+            claim(&ground, &split(&herds, Some("both"))).unwrap_err()
+        );
+
+        assert!(
+            err.starts_with("wrote only cards: shepherd = \"both\" (was shepherd): "),
+            "{err}"
+        );
+        assert!(err.contains(".docs.toml.lock"), "{err}");
+        assert!(
+            err.ends_with("\nto undo the split, run:\n  loopherd herd unset cards shepherd"),
+            "{err}"
+        );
+        assert_eq!(
+            file(&w, "cards"),
+            "repo = \"/src/cards\"\nshepherd = \"both\"\n"
+        );
+        assert_eq!(file(&w, "docs"), "repo = \"/src/docs\"\n");
+        assert!(w.herdr.renames().is_empty());
+    }
+
+    #[test]
     fn a_herd_file_that_isnt_toml_is_warned_of_and_left_out() {
         let w = World::new();
         w.herd("cards", "repo = \"/src/cards\"\n");
@@ -1035,8 +1202,27 @@ mod tests {
         record_as(w, SHEPHERD, pane);
     }
 
+    /// The default shepherd's record in `pane`, whose Claude is gone but whose
+    /// shell runs on under a new, unnamed Claude.
+    fn restarted_in_its_shell(w: &mut World, pane: &str) {
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_live_agent(None, None, "w1:p1");
+        w.herdr = match pane {
+            "w1:p1" => herdr,
+            _ => herdr.with_live_agent(None, None, pane),
+        };
+        while w.herdr.add_tab("w1", "main", Path::new("/src"), true) != pane {}
+        w.herdr.set_shell_pid(pane, Some(PANE_SHELL.pid));
+        w.procs
+            .add(PANE_SHELL.pid, "/bin/bash", 1, PANE_SHELL.start);
+        record_with_shell(w, SHEPHERD, pane, Some(PANE_SHELL));
+    }
+
     /// `name`'s record: its Claude, pid 4242 started at 7, in `pane`.
     fn record_as(w: &World, name: &str, pane: &str) {
+        record_with_shell(w, name, pane, None);
+    }
+
+    fn record_with_shell(w: &World, name: &str, pane: &str, shell: Option<Process>) {
         let place = crate::shepherd_resume::Place {
             pane: pane.into(),
             socket: crate::herdr::fake::FAKE_SOCKET.into(),
@@ -1047,7 +1233,7 @@ mod tests {
         };
         let at = humantime::parse_rfc3339("2026-12-18T09:00:00Z").unwrap();
         let state = w.state.as_shepherd(name);
-        state.shepherd().record(&place, None, "s1", at).unwrap();
+        state.shepherd().record(&place, shell, "s1", at).unwrap();
     }
 
     #[test]

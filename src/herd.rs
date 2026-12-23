@@ -1772,6 +1772,11 @@ pub fn herds(
             }
             Err(invalid) => {
                 lines.push(invalid);
+                lines.extend(
+                    lenient_shepherd(paths, &herd).map(|(_, key)| {
+                        shepherd_line(crate::context::shepherd_named(key.as_deref()))
+                    }),
+                );
                 code = 1;
             }
         }
@@ -5292,7 +5297,9 @@ args = ["--model", "opus"]
                 "a  repo /r  workspace (current)  paused no  stalled after 45m",
                 "  shepherd shepherd, not live",
                 "invalid b.toml: stalled_after must be at least 1 minute, got 0",
+                "  shepherd shepherd, not live",
                 "invalid c.toml: stalled_after must be at least 1 minute, got -5",
+                "  shepherd shepherd, not live",
             ]
         );
         assert_eq!(code, 1);
@@ -5441,14 +5448,40 @@ args = ["--model", "opus"]
         );
         assert!(!lines[0].contains(&config.path().display().to_string()));
         assert_eq!(
-            lines[lines.len() - 4..],
+            lines[lines.len() - 5..],
             [
                 "prs  repo /src/repo  workspace (current)  paused no  stalled after 30m",
                 "  shepherd shepherd, not live",
                 "  loopherd add prs pr <number>",
                 "invalid z-bad.toml: template t: set one of prompt and prompt_file",
+                "  shepherd shepherd, not live",
             ]
         );
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn herds_shows_an_invalid_files_shepherd_while_it_can_be_read() {
+        let config = Config::with(&[
+            (
+                "a",
+                "repo = \"/r\"\nshepherd = \"caelum\"\nstalled_after = 0\n",
+            ),
+            ("b", "repo = \"/r\"\nshepherd = 3\n"),
+        ]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        let shepherds: Vec<&str> = report
+            .lines()
+            .filter(|l| l.starts_with("  shepherd "))
+            .collect();
+        assert_eq!(
+            shepherds,
+            ["  shepherd shepherd-caelum, not live"],
+            "{report}"
+        );
+        assert!(report.starts_with("invalid a.toml: "), "{report}");
         assert_eq!(code, 1);
     }
 
@@ -5607,7 +5640,10 @@ args = ["--model", "opus"]
             ),
         ] {
             let (report, code) = herds_line(template, files);
-            assert_eq!(report, format!("invalid h.toml: template t: {message}"));
+            assert_eq!(
+                report,
+                format!("invalid h.toml: template t: {message}\n  shepherd shepherd, not live")
+            );
             assert_eq!(code, 1);
         }
     }
@@ -6796,7 +6832,8 @@ args = ["--model", "opus"]
              \x20 mcp_servers: none\n\
              \x20 unix_sockets: none\n\
              \x20 gate: none\n\
-             invalid b.toml: lead: prompt: unknown placeholder {pane}"
+             invalid b.toml: lead: prompt: unknown placeholder {pane}\n\
+             \x20 shepherd shepherd, not live"
         );
         assert_eq!(code, 1);
     }
