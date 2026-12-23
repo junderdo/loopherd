@@ -69,6 +69,8 @@ the human's answer, leaving out your own.
   docs/agents/issue-tracker.md says, marking ready only the ones it says, each labelled `herd:widgets`.
 - Push the branch as {gh_account}:
   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Your push runs as the account over HTTPS only;
+  over SSH, git uses the machine's SSH key.
   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
   the body ending with the line `Closes #{number}`.
 - Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
@@ -138,6 +140,8 @@ Outcome:
   filing it, and file only the ones they approve, each labelled `herd:widgets`.
 - When the human agrees the outcome, push the branch as {gh_account}:
   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Your push runs as the account over HTTPS only;
+  over SSH, git uses the machine's SSH key.
   Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
   the body ending with the line `Closes #{number}`.
 - Once it's handed in, report it once, so the herd's lead or the shepherd
@@ -291,6 +295,8 @@ Run every gh command as {gh_account}, prefixed with
    - `cargo fmt --check`
 5. Push the branch as {gh_account}:
    `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Your push runs as the account over HTTPS only;
+   over SSH, git uses the machine's SSH key.
    Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
    the body ending with the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
@@ -331,6 +337,8 @@ Run every gh command as {gh_account}, prefixed with
 4. Commit its output (a research note, a decision record or a prototype) on {branch}.
 5. Push the branch as {gh_account}:
    `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Your push runs as the account over HTTPS only;
+   over SSH, git uses the machine's SSH key.
    Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
    the body a three-line summary of the outcome, then the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.

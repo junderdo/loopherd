@@ -29,7 +29,7 @@ With none on the @TASK_WORD@:
 3. Post it: @BATCH_POST@
 4. Stop: `loopherd report --kind question "@BATCH_REPORT@"`,
    then @BATCH_WAIT@ That lets the herd reap you, so do it last, and end your
-   turn. @BATCH_RELEASE@
+   turn.@BATCH_HTTPS_ONLY@ @BATCH_RELEASE@
 
 ## Later runs: a batch is on the @TASK_WORD@
 
