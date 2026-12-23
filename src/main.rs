@@ -53,6 +53,7 @@ mod process;
 mod prompt;
 mod read;
 mod references;
+mod reftable;
 mod release;
 mod replace;
 mod report;

@@ -323,7 +323,7 @@ impl PrHeads for GhCli {
     }
 
     fn repo_at(&self, dir: &Path) -> Option<String> {
-        let (host, repo) = github_repo(&origin_url(dir).ok()?)?;
+        let (host, repo) = github_repo(&crate::worktree::configured_origin(dir).ok()?)?;
         is_github_com(&host).then_some(repo)
     }
 }
@@ -1090,6 +1090,40 @@ mod tests {
 
         assert_eq!(gh.repo_at(dir.path()), None);
         assert_eq!(gh.repo_at(bare.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_with_a_fifo_for_its_head_or_config_never_blocks_reading_its_repo() {
+        for (fifo, repo) in [("HEAD", Some("o/r")), ("config", None)] {
+            let (dir, gh) = fake_gh("https://github.com/o/r", "");
+            let file = dir.path().join(".git").join(fifo);
+            std::fs::remove_file(&file).unwrap();
+            let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            // SAFETY: mkfifo on a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let (sent, answer) = std::sync::mpsc::channel();
+            let checkout = dir.path().to_path_buf();
+            std::thread::spawn(move || sent.send(gh.repo_at(&checkout)));
+
+            let read = answer
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("blocked on a FIFO {fifo}"));
+
+            assert_eq!(read.as_deref(), repo, "{fifo}");
+        }
+    }
+
+    #[test]
+    fn a_linked_worktrees_repo_is_its_main_checkouts_origin() {
+        use crate::worktree::testing::{commit, git_in};
+        let (dir, gh) = fake_gh("https://github.com/o/r", "");
+        commit(dir.path(), "one");
+        let linked = dir.path().join("linked");
+        let at = linked.to_str().unwrap();
+        git_in(dir.path(), &["worktree", "add", "--quiet", "--detach", at]);
+
+        assert_eq!(gh.repo_at(&linked), Some("o/r".into()));
     }
 
     #[test]
