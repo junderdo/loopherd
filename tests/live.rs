@@ -663,7 +663,8 @@ fn lead_clone(repo: &Path, worktree: &Path) {
 
 /// Removes a member's clone, then retires and closes it, which drops the trust
 /// loopherd gave the clone in the human's Claude config. Fails the test when
-/// either is left.
+/// the clone is left or retire couldn't drop its trust; an exiting Claude can
+/// still write the entry back afterwards.
 struct RetireMember {
     state: PathBuf,
     config: PathBuf,
