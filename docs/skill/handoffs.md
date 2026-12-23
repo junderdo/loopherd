@@ -248,7 +248,7 @@ shepherd.context_limit <tokens>`. When the line comes:
    those minutes. When it refuses, its reason shows on your pane's label, and
    the lines above still apply. A self-restart that gives up labels your pane and sends a
    `self_restart` notification; the handoff stays for the manual resume. On every OS
-   `restart --self` succeeds once its waiter has started, so a give-up after
+   `restart --self` succeeds once its waiter holds the claim, so a give-up after
    that never shows in its exit code; if your handoff record is gone, the
    notification is the only sign. A
    prompt from the human while it waits cancels it: once you've answered,
