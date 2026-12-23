@@ -1433,8 +1433,10 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          (`loopherd docs revive`).",
         "A `handoff` without that label, followed by `paused` stops and no `finished` or \
          `start`, is a lead that ran `restart --self` with its watch up (or forgot the label): \
-         `loopherd tell` it to stop its watch and background shells and end its turn, so the \
-         waiter restarts it, or run `loopherd restart <name>` once its stop reads `finished`.",
+         `loopherd tell` it to stop its watch and background shells and end its turn. The waiter \
+         then restarts it only if one is still running (a `restart --self` within its 30 \
+         minutes); otherwise run `loopherd restart <name>` yourself once its stop reads \
+         `finished`.",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
          forcing it is the human's, only as `loopherd docs revive` says.",
