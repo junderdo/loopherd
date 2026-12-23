@@ -34,6 +34,10 @@ const LOCAL_ISSUE: &str = include_str!("init/local-issue.toml");
 const OTHER_ISSUE: &str = include_str!("init/other-issue.toml");
 const PLACEHOLDER_SOURCE: &str = include_str!("init/placeholder-source.toml");
 const MERGED_GITHUB: &str = include_str!("init/merged-github.toml");
+/// How [`MERGED_GITHUB`]'s command ends, printing each merged PR's number (D471).
+const NAMED_MERGES: &str = "--jq '.[].number' | grep .";
+/// How it ended before, printing none.
+const UNNAMED_MERGES: &str = "--jq 'length > 0' | grep -qx true";
 const LEAD: &str = include_str!("init/lead.md");
 const GROOM: &str = include_str!("init/groom.toml");
 const GITHUB_WAYFINDING: &str = include_str!("init/github-wayfinding.toml");
@@ -294,10 +298,11 @@ const LOCAL_GROOM_READ: &str = "issue file at the path it prints";
 const LOCAL_GROOM_FORMS: &str = "\
 Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- '<path>' || (echo 'not run: check out @BRANCH@ with no unpushed commits or edits to <path>' >&2; false)) && `
 and end it, before any `# <reason>`, with ` && git push -q origin HEAD:@BRANCH@`, so it commits only
-its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `<path>` inside its single quotes,
-writing any `'` in the path as `'\\''`:
+its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `<path>`
+and `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,
+whatever the Groom section says of double quotes:
 - mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' @READY_FOR_AGENT@' @STATUS_AWK@) && git commit -qm 'Mark <path> ready' -- '<path>'`
-- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`
+- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`
 - close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 @STATUS_AWK@) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`";
 /// Sets the first Status line above `## Comments` (appending one when there is
 /// none) to `value`, or appends `value` to it; POSIX awk, CRLF kept. `BINMODE=3`
@@ -525,6 +530,9 @@ struct Herd {
     /// Whether its prompts name the gh account itself, as init wrote them
     /// before `{gh_account}` (D350), which it renders as it was.
     literal_account: bool,
+    /// Whether its merged checks print no PR numbers, as init wrote them
+    /// before D471, which it renders as they were.
+    unnamed_merges: bool,
 }
 
 /// Writes the herd file, its lead and grill prompts and creates missing labels,
@@ -1153,6 +1161,7 @@ fn settle(
         dropped,
         default,
         literal_account: recorded.as_ref().is_some_and(|r| r.literal_account),
+        unnamed_merges: recorded.as_ref().is_some_and(|r| r.unnamed_merges),
     })
 }
 
@@ -1852,6 +1861,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     let source = fill(source, &values);
     let source = source.trim_end();
     let merged = match github {
+        Some(_) if herd.unnamed_merges => fill(
+            &MERGED_GITHUB.replace(NAMED_MERGES, UNNAMED_MERGES),
+            &values,
+        ),
         Some(_) => fill(MERGED_GITHUB, &values),
         None => String::new(),
     };
@@ -3651,6 +3664,8 @@ struct Recorded {
     default: Option<bool>,
     /// Whether the worker prompt runs gh as the login itself, not `{gh_account}`.
     literal_account: bool,
+    /// Whether the `merged` check ends as [`UNNAMED_MERGES`] does.
+    unnamed_merges: bool,
 }
 
 impl Recorded {
@@ -3732,6 +3747,10 @@ impl Recorded {
                 .is_some_and(|t| t.get("grill-batch").is_some()),
             default: herd.get("default").and_then(toml::Value::as_bool),
             literal_account: !gh_account::literal_logins(prompt).is_empty(),
+            unnamed_merges: issue
+                .and_then(|t| t.get("merged"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|merged| merged.ends_with(UNNAMED_MERGES)),
         })
     }
 }

@@ -220,6 +220,7 @@ fn settled(
         dropped: vec![],
         default: recorded.default,
         literal_account: recorded.literal_account,
+        unnamed_merges: recorded.unnamed_merges,
         tracker,
     })
 }

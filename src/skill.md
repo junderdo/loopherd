@@ -544,6 +544,7 @@ backlog`) so the human can approve them in one go.
      command as a shell comment, `# <reason>`. Double-quote each text
      argument and escape any `"`, `$`, `` ` `` or `\` inside it with a
      backslash, so an apostrophe or quote in the text can't end it early.
+     Where your prompt's form single-quotes it, follow the prompt instead.
 
   Send the report as one `loopherd report --kind done "$(cat <<'EOF'`, the
   report, then `EOF` and `)"` on their own lines. The quoted heredoc keeps
