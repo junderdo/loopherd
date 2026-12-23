@@ -1501,7 +1501,9 @@ impl Checks<'_> {
         if !lead_wait_known(members) {
             return Ok(vec![]);
         }
-        let max_waiting = max_waiting_or_unset(self.paths, &self.herd);
+        let Some(max_waiting) = readable_max_waiting(self.paths, &self.herd) else {
+            return Ok(vec![]);
+        };
         let mut marked = members.to_vec();
         status::mark_reviews_in(&mut marked, &ledger.entries()?, mailboxes);
         let wait = lead_wait(&marked, max_waiting, now);
@@ -1509,10 +1511,11 @@ impl Checks<'_> {
     }
 }
 
-/// `herd`'s `max_waiting`, unset when unreadable: that fails the round's load
-/// too, which already warns.
-fn max_waiting_or_unset(paths: &Paths, herd: &str) -> Option<usize> {
-    herd::max_waiting(paths, herd).0
+/// `herd`'s `max_waiting`, itself `None` when unset; `None` when unreadable,
+/// which holds the streak: that fails the round's load too, which already warns.
+fn readable_max_waiting(paths: &Paths, herd: &str) -> Option<Option<usize>> {
+    let (max_waiting, problem) = herd::max_waiting(paths, herd);
+    problem.is_none().then_some(max_waiting)
 }
 
 /// The `lead saturated` line when `wait` saturates `herd`, and its ` ended`
@@ -1620,7 +1623,9 @@ impl Unled<'_> {
             if !lead_wait_known(&own) {
                 continue;
             }
-            let max_waiting = max_waiting_or_unset(self.paths, &herd);
+            let Some(max_waiting) = readable_max_waiting(self.paths, &herd) else {
+                continue;
+            };
             let wait = lead_wait(&own, max_waiting, now);
             events.extend(saturation_event(&self.fired, &herd, wait));
         }
@@ -8525,45 +8530,59 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_max_waiting_saturates_as_if_unset_under_the_rounds_one_warning() {
+    fn an_unreadable_max_waiting_holds_a_saturation_streak_under_the_rounds_one_warning() {
         for led in [true, false] {
-            let mut world = Checked::new();
-            world.edit_herd(|h| h.replace("max = 2", "max = 2\nmax_waiting = 0"));
-            world.report_done("lh-1");
-            world.herdr.set_status("lh-1", AgentStatus::Done);
+            let mut world = Checked::waiting_one_of_two();
             if !led {
                 world.retire("lead-cards");
                 world.shepherd();
             }
-            let req = if led {
-                world.request("w9:p0")
-            } else {
-                world.shepherd_request()
+            let round = |world: &Checked| {
+                let req = if led {
+                    world.request("w9:p0")
+                } else {
+                    world.shepherd_request()
+                };
+                let mut warnings = vec![];
+                let woke = watch(
+                    &world.herdr,
+                    &world.ledger,
+                    &FileMailboxes::at(&world.reports()),
+                    &WatchLocks::in_dir(&world.reports()),
+                    &req,
+                    &mut steps(|_| {}),
+                    &mut |w| warnings.push(w.to_string()),
+                )
+                .unwrap();
+                (saturation_lines(woke.map(printed)), warnings)
             };
-            let mut warnings = vec![];
-
-            let woke = watch(
-                &world.herdr,
-                &world.ledger,
-                &FileMailboxes::at(&world.reports()),
-                &WatchLocks::in_dir(&world.reports()),
-                &req,
-                &mut steps(|_| {}),
-                &mut |w| warnings.push(w.to_string()),
-            )
-            .unwrap();
-
-            let lines = woke.map(printed).unwrap_or_default();
+            let (started, _) = round(&world);
             assert!(
-                lines.iter().any(|l| l.starts_with("cards lead saturated")),
-                "led {led}: {lines:?}"
+                started
+                    .first()
+                    .is_some_and(|l| l.starts_with("cards lead saturated")),
+                "led {led}: {started:?}"
             );
+
+            world.edit_herd(|h| h.replace("max_waiting = 1", "max_waiting = 0"));
+            let (held, warnings) = round(&world);
+            assert_eq!(held, Vec::<String>::new(), "led {led}");
             assert_eq!(
                 warnings,
                 [format!(
                     "warning: cards's checks: herd: {}: queue: max_waiting must be at least 1, got 0",
                     world.paths.herds_dir().join("cards.toml").display()
                 )],
+                "led {led}"
+            );
+
+            world.edit_herd(|h| h.replace("max_waiting = 0", "max_waiting = 1"));
+            assert_eq!(round(&world).0, Vec::<String>::new(), "led {led}");
+
+            world.herdr.set_status("lh-1", AgentStatus::Working);
+            assert_eq!(
+                round(&world).0,
+                ["cards lead no longer saturated"],
                 "led {led}"
             );
         }
