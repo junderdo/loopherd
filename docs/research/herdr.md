@@ -495,8 +495,13 @@ socket event subscriptions, `pane report-metadata`, and `status server
 
 ## Known gaps (our opportunity)
 
-- After reboot / server stop, panes return as shells; **agents are not
-  restarted and work is not resumed**.
+- After a reboot or server stop, panes return as fresh shells. herdr resumes
+  only agents that reported a session or a resume command. Claude comes back
+  with a bare `claude --resume <id>`, its launch args dropped. Don't count on
+  its name: one probe saw an `agent start` name restored
+  ([herdr-restart-ids.md](herdr-restart-ids.md)), a later one saw
+  `name: null` ([above](#when-an-agents-name-or-session-is-missing)). Match
+  on the session ID.
 - No project templates (tmuxinator-style) or resurrect equivalent.
 - Grouping is only by workspace (≈ repo); nothing cross-cutting.
 - Coordination exists as primitives (prompt/wait/read), no task model.

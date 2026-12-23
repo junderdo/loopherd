@@ -12,7 +12,9 @@ together across sessions, built as a layer over herdr's CLI/socket API.
   then `docs/agents/shepherd.md`, this repo's runbook.
 - **Direction**: decisions, the herd model, and open questions →
   `docs/wayfinding.md`, which indexes one `docs/decisions/D<n>.md` per
-  decision. herdr's capabilities → `docs/research/herdr.md`.
+  decision. Before adding one, pick its number as
+  `docs/agents/issue-tracker.md` says (it checks open PRs). herdr's
+  capabilities → `docs/research/herdr.md`.
 - **herdr in tests** goes through the fake behind the herdr trait, and manual
   runs use `herdr --session loopherd-dev`, keeping the human's live session
   untouched. Wrap manual commands in `scripts/herdr-dev` (`--start` boots the

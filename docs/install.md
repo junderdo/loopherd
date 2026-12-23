@@ -1,30 +1,34 @@
 # Installing loopherd
 
 The [README](../README.md#install) has the one-line install. This page has
-the rest: both install paths, their extras, updating, `loopherd setup`,
-a second machine, uninstalling, and loopherd's herdr plugin.
+the rest: the install paths, [Windows](#windows), the extras, updating,
+`loopherd setup`, a second machine, uninstalling, and loopherd's herdr
+plugin.
 
 ## Requirements
 
-- Linux or macOS, x86_64 or aarch64.
+- Linux or macOS, x86_64 or aarch64; or Windows, x86_64, with
+  [Git for Windows](https://git-scm.com/downloads/win), whose Git Bash
+  runs herd commands. WSL2 counts as Linux.
 - [herdr](https://herdr.dev/) 0.9.5 or later, running.
 - [Claude Code](https://code.claude.com/docs/en/overview) (`claude`).
 - On Linux and WSL2, leads also need [bubblewrap and
   socat](https://code.claude.com/docs/en/sandboxing#set-up-linux-and-wsl2)
   for the sandbox they run in.
 
-Both install paths put `~/.local/bin/loopherd` in place (put `~/.local/bin`
-on `PATH`), add loopherd's Claude hooks and skill, run `loopherd setup`,
-print a [summary](#the-summary) of what they chose, and finish with
-`loopherd doctor`, whose failures (say, herdr not started yet) are printed
-but don't fail the install.
+Every install path puts `loopherd` in place, adds loopherd's Claude hooks
+and skill, runs `loopherd setup`, prints a [summary](#the-summary) of what
+it chose, and finishes with `loopherd doctor`, whose failures (say, herdr
+not started yet) are printed but don't fail the install. On Linux and macOS
+the binary is `~/.local/bin/loopherd`; put `~/.local/bin` on `PATH`. The
+Windows installer has [its own folder](#windows) and sets `Path` itself.
 
 ## From a release
 
-The latest release, with no clone and no Rust. Also needs `curl` (or
-`wget`), `tar`, and `sha256sum` or `shasum`; the offers below also need
-`bash`, and all but the agent types need
-[`jq`](https://jqlang.github.io/jq/download/).
+The latest release, with no clone and no Rust; on Windows, see
+[Windows](#windows). Also needs `curl` (or `wget`), `tar`, and `sha256sum`
+or `shasum`; the offers below also need `bash`, and the skills and herdr
+ones need [`jq`](https://jqlang.github.io/jq/download/).
 
 ```bash
 curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
@@ -71,9 +75,70 @@ installs, or finds nothing new, it runs the installed binary's
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
 
+## Windows
+
+In PowerShell, with [Git for Windows](https://git-scm.com/downloads/win)
+installed:
+
+```powershell
+irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+```
+
+It checks the release against its `SHA256SUMS` and unpacks it into its own
+folder, `%LOCALAPPDATA%\Programs\loopherd\vX.Y.Z`. The `bin` junction
+beside that folder points at the current release, and the installer puts
+`bin` on your user `Path`. It removes every other release's folder, newer
+ones included, except one whose `loopherd.exe` is still running. Then it
+does what `install.sh` does, running the extras' offers through Git Bash;
+without Git Bash it skips them.
+
+After a first install, open a new terminal and restart herdr's server from
+it. A terminal or server already running keeps its old `Path`, so herdr's
+panes may not find `loopherd`; reopening herdr's client leaves the old
+server running.
+
+It takes no options. To pin a release:
+
+```powershell
+$env:LOOPHERD_VERSION = 'vX.Y.Z'; irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+```
+
+The variable stays set in that PowerShell window; `$env:LOOPHERD_NO_SPLASH = '1'`
+skips the splash. **Update:** `loopherd update`, as [above](#from-a-release).
+
+Windows herds are trusted herds with no sandbox
+([D248](decisions/D248.md)). A lead won't start there under the default,
+`[lead] sandbox = "require"`, and `loopherd doctor` fails on its herd until
+you set `prefer`, which runs the lead guarded by its tool hook alone
+([D276](decisions/D276.md)):
+
+```powershell
+loopherd herd set <herd> lead.sandbox "'prefer'"
+```
+
+### When Group Policy blocks `loopherd update`
+
+A Group Policy execution policy that blocks unsigned scripts blocks
+`loopherd update`, which runs `install.ps1` as a file, but not the
+one-line install, which execution policy doesn't cover. `loopherd update`
+says so and prints both ways to install the release:
+
+- The one-line install, pinned:
+  `$env:LOOPHERD_VERSION = 'vX.Y.Z'; irm https://github.com/junderdo/loopherd/releases/download/vX.Y.Z/install.ps1 | iex`
+- By hand: download `loopherd-x86_64-pc-windows-msvc.zip` and `SHA256SUMS`
+  from the release, check that `Get-FileHash -Algorithm SHA256` of the zip
+  matches its line in `SHA256SUMS`, unpack it into
+  `$env:LOCALAPPDATA\Programs\loopherd\vX.Y.Z`, run `cmd /c rmdir bin` then
+  `cmd /c mklink /J bin vX.Y.Z` in `$env:LOCALAPPDATA\Programs\loopherd`,
+  then `loopherd install-hook`. This leaves the install record on the
+  earlier release, so `loopherd update` offers the release again, and
+  skips the refresh of agent types and skills and `loopherd setup`. The
+  one-line install is the route that keeps `loopherd update` working.
+
 ## From source
 
-For contributors, or for the latest `main`. Also needs `git`, a
+For contributors, or for the latest `main`, on Linux, macOS or WSL2;
+Windows has no source install. Also needs `git`, a
 [Rust toolchain](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/).
 
@@ -85,11 +150,11 @@ scripts/install
 
 On a terminal it also offers loopherd's [agent types](#agent-types)
 (`builder`, `reviewer`, `researcher`, `scout`), the `mattpocock-skills`
-plugin, loopherd's herdr plugin (below) and the allow rules, with the same
-defaults as the release installer.
+plugin, loopherd's [herdr plugin](#herdr-plugin) and its key bindings, and
+the allow rules, with the same defaults as the release installer.
 Unlike the release installer, `scripts/install` takes flags for working
-on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin` and
-`--with-allows` install one
+on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin`,
+`--with-herdr-keys` and `--with-allows` install one
 without asking (naming an extra skips the other offers and setup), and
 `scripts/install --help` lists the rest.
 
@@ -208,12 +273,28 @@ input from a pipe or `NUL`, or in a Git Bash window without `winpty`.
 
 ## What the hooks do
 
-The hooks act only in a member's pane: they record each stop, each
-subagent it starts or finishes in its mailbox, note each permission dialog
-it is about to block on (`PermissionRequest`, so `view` and `watch` say why
-once herdr's plugin or a watch records the block), keep its session current
-across `/clear` and resume, and deny a lead the commands its switches leave
-to you. `install-hook` backs up `settings.json` before changing it.
+The hooks act only in the herdr panes below; in any other Claude session
+they do nothing:
+
+- **A member's**: they record each stop, and each subagent it starts or
+  finishes, in its mailbox, note each permission dialog it is about to
+  block on (`PermissionRequest`, so `view` and `watch` say why once herdr's
+  plugin or a watch records the block), keep its session current across
+  `/clear` and resume, and ask an unattended member past its context limit
+  for a handoff.
+- **A lead's**, besides: they deny the commands its switches leave to you,
+  and record that you answered its question.
+- **A shepherd's**, once its `loopherd watch` has printed a `shepherd
+  handoff` line, which records its pane and session: they record its stops,
+  follow its session across `/clear`, giving the new session the handoff it
+  wrote, and, once it stops after a handoff, start the wait that restarts it
+  in its pane, which your next prompt there cancels.
+  `loopherd config set shepherd.self_restart false` turns the restart off
+  (`loopherd docs handoffs`).
+- **One loopherd labelled**, with a member's question, say: your next
+  prompt there clears the label.
+
+`install-hook` backs up `settings.json` before changing it.
 
 The guide a shepherd or lead follows is the loopherd skill: `loopherd
 --skill` prints its router, and `--section shepherd`, `--section lead` or
@@ -254,26 +335,37 @@ loopherd install-allows --remove    # the same
 rm ~/.local/bin/loopherd
 ```
 
-Agent types from `scripts/install` are yours to remove: the files listed in
+On Windows, with every `loopherd` stopped (views, watches, leads' brokers),
+in PowerShell:
+
+```powershell
+loopherd install-hook --remove
+loopherd install-allows --remove
+cmd /c rmdir "$env:LOCALAPPDATA\Programs\loopherd\bin"
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\loopherd"
+```
+
+Remove `bin` first, as here: it is a junction, and a recursive delete can
+follow it into the release it points at. Then delete the
+`Programs\loopherd\bin` entry from your user `Path`, under "Edit environment
+variables for your account" in Windows' settings.
+
+Agent types an installer copied are yours to remove: the files listed in
 `$XDG_STATE_HOME/loopherd/agents.sha256`, then that file.
 
 ## herdr plugin
 
-Optional, once loopherd is installed. Needs herdr 0.7.5 or later. The
-installer asks "Install loopherd's herdr plugin?" when herdr is on `PATH`
-and the plugin is missing or older than the one it ships, and from source
-`scripts/install --with-herdr-plugin` installs or updates it without
-asking. Updating needs herdr 0.9.4; on an older herdr, or when an update
-leaves the version where it was, the installer prints the reinstall to run
-by hand, which installs over the plugin with no uninstall first. A
-release install, when `herdr plugin install --help` names `--ref`, pins
-the plugin to the release's tag, and moves an older plugin to the new tag
-by installing over it; a failed or declined install leaves the old one.
-herdr 0.9.4 and later keep a disabled plugin disabled across the
-install-over; an older herdr enables it again. When herdr doesn't take
-`--ref`, a release install comes from GitHub's default branch and says so.
-A plugin herdr installed from another GitHub source, such as a fork, is
-left as is. Or by hand, from a release or from `main`:
+Optional, once loopherd is installed; it needs the herdr loopherd does,
+0.9.5 or later. The installer asks "Install loopherd's herdr plugin?" when
+herdr is on `PATH` and the plugin is missing or older than the one it
+ships, and from source `scripts/install --with-herdr-plugin` installs or
+updates it without asking. When an update leaves the version where it was,
+the installer prints the reinstall to run by hand, which installs over the
+plugin with no uninstall first. A release install pins the plugin to the
+release's tag, and moves an older plugin to the new tag by installing over
+it; a failed or declined install leaves the old one, and a disabled plugin
+stays disabled. A plugin herdr installed from another GitHub source, such
+as a fork, is left as is. Or by hand, from a release or from `main`:
 
 ```bash
 herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
@@ -301,6 +393,21 @@ neither, gives the same warning.
 The plugin adds a `loopherd: herd status` action and a `loopherd: open herd view`
 action, which opens `loopherd view` in a popup over most of the screen;
 `q` or Escape quits the view and closes the popup.
+
+### Updating the plugin
+
+`loopherd update` doesn't move the plugin. After a release install, run the
+installer again and say yes to its offer, or install over the plugin at the
+new tag, with `herdr-plugin-windows` on Windows:
+
+```bash
+herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
+```
+
+`herdr plugin update loopherd` refetches the ref the plugin was installed
+at, so one pinned to a tag never reaches a newer release with it, though
+`loopherd doctor` may name it as the fix. It is the update for a plugin
+installed without `--ref`, as a source install's is.
 
 ### Key bindings
 
