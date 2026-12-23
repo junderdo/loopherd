@@ -3315,7 +3315,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         paused: authority.paused(),
         locks: authority.locks(),
         gates: authority.gates(),
-        follow: cfg!(unix).then_some(follow),
+        follow: Some(follow),
         leash: broker::leash(),
         path,
         elsewhere: elsewhere
