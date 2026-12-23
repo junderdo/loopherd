@@ -182,7 +182,9 @@ beside the devices:
   An operator's `request.done` is refused the same way: only an owner's
   device answers a request (D334). Of the other event kinds an operator may
   write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
-  own `feed` and `release` do; any other kind, or a body with none, is an
+  own `feed` and `release` do, though a `reservation.cleared` whose `at` is
+  under 30 minutes from the authority's clock is refused with `forbidden`,
+  as that reservation is still live (D476); any other kind, or a body with none, is an
   owner's and refused with `forbidden` (D419). An owner's device writes a
   herd's state only as its publisher ([Herd state](#herd-state)).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to

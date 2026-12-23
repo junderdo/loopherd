@@ -479,6 +479,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D472](decisions/D472.md) | From LH-1521, amends D386: creating or deleting a herd file takes `.herds.lock` too, and a create refuses a second default herd on its repo under it, so two `init` runs at once can't both write one; an edit is refused when it adds a default conflict the herd didn't have, even if it had another. |
 | [D473](decisions/D473.md) | From LH-1588, amends D404: `land` groups a head's workflow runs by workflow and event, with or without a readable rollup, so a passing `push` run never hides a failed `pull_request` run of the same workflow on the same commit. |
 | [D475](decisions/D475.md) | From LH-1598, amends D408: plain `doctor` and `start` probe the sandbox once per distinct herd repo, each with the `claude` that repo pins, and report `sandbox <repo>` for each when herds live in several; a missing repo is left out while another is there. |
+| [D476](decisions/D476.md) | From LH-1625, amends D419 item 2: the authority refuses an operator's `reservation.cleared` for a reservation under 30 minutes old by its own clock, whichever device made it; an older one, any device's, may be cleared, and an owner's write isn't checked. |
 
 ## Emerging model
 
