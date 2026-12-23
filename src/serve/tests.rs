@@ -1015,6 +1015,30 @@ fn a_revoked_devices_name_pairs_again_only_for_its_own_person_so_no_one_inherits
 }
 
 #[test]
+fn a_second_owners_revoked_name_is_refused_to_a_code_for_no_one_named_saying_whose_it_is() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let trust = trust(dir.path());
+    let code_for = |person| trust.issue(SystemTime::now(), person).unwrap().code;
+    assert!(pair(&running, &code_for(Some("olive")), "olives-laptop").is_ok());
+    trust
+        .set_person("olive", Some(Role::Owner), None)
+        .unwrap()
+        .unwrap();
+    assert!(trust.revoke("olives-laptop").unwrap());
+
+    let refused = pair(&running, &code_for(None), "olives-laptop").unwrap_err();
+
+    assert_eq!(refused.code, "device_name_taken");
+    assert_eq!(
+        refused.message,
+        "olives-laptop was olive's device; pick another name, or if it is still olive's, \
+         pair it with a code from `loopherd authority pair --person olive`"
+    );
+    assert!(pair(&running, &code_for(Some("olive")), "olives-laptop").is_ok());
+}
+
+#[test]
 fn a_device_name_outside_the_rules_is_refused() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());

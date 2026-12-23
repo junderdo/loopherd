@@ -196,7 +196,7 @@ pub struct Herd {
     /// Filled by the caller, since reading it is I/O.
     pub paused: Option<Pause>,
     pub members: Vec<Member>,
-    /// Members counted against the queue's `max`, by [`crate::herd::holds_slot`].
+    /// This host's members counted against its `max`, as [`crate::herd::members`] does.
     #[serde(skip)]
     pub slots: usize,
     /// Filled by the caller, since it needs the herd's file and the clock.
@@ -367,7 +367,9 @@ pub fn view(
     for record in entries.values() {
         let group = match &record.herd {
             Some(herd) => {
-                *slots.entry(herd).or_default() += usize::from(crate::herd::holds_slot(record));
+                let holds_slot_here =
+                    crate::herd::holds_slot(record) && record.hosted_elsewhere(here).is_none();
+                *slots.entry(herd).or_default() += usize::from(holds_slot_here);
                 herds.entry(herd).or_default()
             }
             None => &mut ungrouped,
@@ -974,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_hosted_elsewhere_holds_its_slot_but_reads_no_pane_here() {
+    fn a_member_hosted_elsewhere_holds_no_slot_here_and_reads_no_pane_here() {
         let laptops = AgentRecord {
             host: Some("laptop".into()),
             ..entry("away", Some("prs"))
@@ -996,7 +998,7 @@ mod tests {
             no_branch,
         );
         let herd = &view.herds[0];
-        assert_eq!(herd.slots, 2);
+        assert_eq!(herd.slots, 1);
         let away = herd.members.iter().find(|m| m.name == "away").unwrap();
         assert_eq!(
             (away.status, away.gone, away.host.as_deref()),

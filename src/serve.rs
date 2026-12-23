@@ -370,10 +370,16 @@ impl Shared {
                 "device_exists",
                 format!("{device} is the authority's own name; pair under another"),
             )),
-            Ok(Err(Refused::NameOfAnother)) => Err(http::Failure::new(
+            Ok(Err(Refused::NameOfAnother(whose))) => Err(http::Failure::new(
                 409,
                 "device_name_taken",
-                format!("{device} was another person's device; pick another name"),
+                match whose {
+                    Some(name) => format!(
+                        "{device} was {name}'s device; pick another name, or if it is still {name}'s, \
+                         pair it with a code from `loopherd authority pair --person {name}`"
+                    ),
+                    None => format!("{device} was an earlier device's name; pick another name"),
+                },
             )),
             Err(e) => Err(internal(format!("{e:#}"))),
         }
