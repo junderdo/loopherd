@@ -10225,7 +10225,7 @@ fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     assert_eq!(template["context_limit"].as_integer(), Some(150000));
     let issue = herd_toml(&fixture)["template"]["issue"].clone();
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-grill-batch-{id}"));
+    assert_eq!(template["name"].as_str(), Some("{herd}-{id}-grill-batch"));
     assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
     assert_eq!(
         template["prompt_file"].as_str(),
@@ -10234,6 +10234,35 @@ fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     assert_eq!(
         herd_toml(&fixture)["queue"]["templates"],
         toml::Value::Array(vec!["issue".into(), "grill-batch".into()])
+    );
+}
+
+#[test]
+fn a_local_grill_batch_member_never_takes_a_plain_issues_name() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.push_local_issues_to_plain_origin(&[
+        (
+            ".scratch/q/issues/01-pick.md",
+            "Status: grilling grill:batch\n",
+        ),
+        (
+            ".scratch/grill-batch-q/issues/01-build.md",
+            "Status: ready-for-agent\n",
+        ),
+    ]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch", "--max", "4"]));
+
+    let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+
+    assert_ok(&feed);
+    let fed = text(&feed.stdout);
+    assert!(
+        fed.contains("would add widgets-grill-batch-q-01 (template issue)"),
+        "{fed}"
+    );
+    assert!(
+        fed.contains("would add widgets-q-01-grill-batch (template grill-batch)"),
+        "{fed}"
     );
 }
 
@@ -10571,6 +10600,10 @@ fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_
             lines,
         )
     };
+    assert_eq!(
+        grill_batch(&fixture)["name"].as_str(),
+        Some("{herd}-{id}-grill-batch")
+    );
     assert_eq!(herd_file(&fixture), herd_file(&routed), "{shown}");
     assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
     assert_ok(&fixture.loopherd(&["herds"]));

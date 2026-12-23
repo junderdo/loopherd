@@ -467,6 +467,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D458](decisions/D458.md) | From LH-1124, builds D279 item 5 with D446 item 5's figures and replaces D341 item 3: the cloud takes 100 writes at once per herd, then 20 a second; a body is at most 65,536 bytes; a socket or an 11th device over its cap gets HTTP 403 `quota_exceeded`, and the pairing code stays good; a write refused for a full history starts a compaction. |
 | [D459](decisions/D459.md) | From LH-1752, adds to D279 item 5: each cloud sign-in step and `POST /v1/pair` takes 10 attempts a minute per IPv4 address or IPv6 /64, counted apart by Cloudflare's rate limiting binding, then answers 429 `rate_limited` with `retry_after_ms: 60000`; the spend notification is a Cloudflare budget alert the service admin makes. |
 | [D460](decisions/D460.md) | From LH-1700, builds D446 items 6 and 7 and extends D418 item 2 and D443 to joining: a person joins a cloud account from an owner's `lhj_` link; the `Directory` spends the invite and adds them before the registry link, which the alarm retries; the registry links them only if the `Directory` still has them; someone already in the account is signed in whatever the invite's state; cancelling an invite takes one click. |
+| [D461](decisions/D461.md) | From LH-1419, amends D183: a local batch-grill member is `<herd>-<id>-grill-batch`, which no plain issue's name can be; other trackers keep `<herd>-grill-batch-<number>`, and herds that already have the template keep the old name. |
 
 ## Emerging model
 
