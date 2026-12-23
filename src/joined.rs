@@ -1534,7 +1534,7 @@ pub struct Watcher<'a> {
 }
 
 /// The overdue handoffs of this machine's own leads, asked whenever the watch has nothing else.
-pub type OwnRestarts<'a> = dyn FnMut() -> Result<Option<NoStarts>> + 'a;
+pub type OwnRestarts<'a> = dyn FnMut() -> Option<NoStarts> + 'a;
 
 /// Claims the messages an owner's phone sent this machine's shepherd (D409), asked as `OwnRestarts` is.
 pub type ClaimMessages<'a> = dyn FnMut() -> Option<Claimed> + 'a;
@@ -1623,7 +1623,7 @@ pub fn watch(
         if no_starts.is_none()
             && let Some(restarts) = restarts.as_mut()
         {
-            no_starts = restarts()?;
+            no_starts = restarts();
             lines.extend(no_starts.iter().flat_map(NoStarts::lines));
         }
         let woken = !lines.is_empty() || !told.is_empty();
@@ -1677,6 +1677,11 @@ pub fn watch(
                     let herd_host = authority.publishing_device(&herd);
                     let herd_host = herd_host.unwrap_or(watcher.herd_host);
                     note_lead(&mut leads_elsewhere, record, herd_host, watcher.here);
+                }
+                if event.body["kind"] == "ledger.member_removed"
+                    && let Some(member) = event.body["member"].as_str()
+                {
+                    leads_elsewhere.remove(member);
                 }
                 if event.body["kind"] == "request" {
                     let host = event.body["host"].as_str().map(str::to_string);
@@ -2779,6 +2784,27 @@ mod watch_tests {
         assert!(lines[0].ends_with("step 3 (on desktop)"), "{lines:#?}");
         assert!(lines[1].ends_with("step 3"), "{lines:#?}");
         assert!(lines[2].ends_with("step 3 (on phone)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_removed_leads_host_no_longer_tags_a_handoff_under_its_name() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let name = "lead-alpha-phone";
+        set_member(&desktop, "alpha", lead_record(name, Some("phone")));
+        desktop.append(
+            "alpha",
+            json!({"kind": "ledger.member_removed", "member": name}),
+        );
+        let handoff = entry(Body::report(Kind::Handoff, "step 3"));
+        desktop.mailbox("alpha", name, 0, handoff);
+
+        let lines = watched(&desktop, state.path(), &[]).unwrap();
+
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].ends_with("step 3"), "{lines:#?}");
     }
 
     #[test]

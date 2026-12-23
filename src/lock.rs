@@ -16,6 +16,9 @@ pub const BRIEF: Duration = Duration::from_secs(30);
 /// The longest pause between tries in [`Lock::wait`].
 const MAX_POLL: Duration = Duration::from_millis(50);
 
+/// How long [`Lock::try_take_past_probes`] retries: a probe holds a lock for an instant.
+const PROBE_GRACE: Duration = Duration::from_secs(1);
+
 /// The most of a lock file read for its holder's record.
 const RECORD_MAX: usize = 64;
 
@@ -97,6 +100,19 @@ impl Lock {
             lock.record = Record::InLock;
         }
         Ok(taken)
+    }
+
+    /// [`Lock::try_take`], waiting out a [`held_by_another`] probe that would
+    /// otherwise refuse it, so `None` means a holder has it.
+    pub fn try_take_past_probes(file: File) -> io::Result<Option<Lock>> {
+        let given_up = Instant::now() + PROBE_GRACE;
+        loop {
+            let taken = Lock::try_take(file.try_clone()?)?;
+            if taken.is_some() || held_by_another(&file)? || Instant::now() >= given_up {
+                return Ok(taken);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// [`Lock::wait`] on `file`, open at `path`, whose data stays as it is:
@@ -293,7 +309,7 @@ impl Drop for Lock {
 
 /// Whether another holder has `file` locked. Probed shared, so probes
 /// running at once never mistake each other for a holder.
-pub fn held_by_another(file: &File) -> bool {
+pub fn held_by_another(file: &File) -> io::Result<bool> {
     os::probe_shared(file)
 }
 
@@ -395,9 +411,15 @@ mod os {
         }
     }
 
-    pub fn probe_shared(file: &File) -> bool {
-        // Closing `file` drops a shared lock taken here.
-        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+    pub fn probe_shared(file: &File) -> io::Result<bool> {
+        match file.try_lock_shared() {
+            Ok(()) => {
+                unlock(file);
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// Locks again through a description another process locked and passed
@@ -462,18 +484,24 @@ mod os {
         unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut at) };
     }
 
-    pub fn probe_shared(file: &File) -> bool {
-        [LOCKED_BYTE, HANDOVER_BYTE].into_iter().any(|byte| {
+    pub fn probe_shared(file: &File) -> io::Result<bool> {
+        for byte in [LOCKED_BYTE, HANDOVER_BYTE] {
             let mut at = at(byte);
             let flags = LOCKFILE_FAIL_IMMEDIATELY;
             // SAFETY: as in `try_lock_byte`.
             if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
                 unlock_byte(file, byte);
-                return false;
+                continue;
             }
-            io::Error::last_os_error().raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
-        })
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Ok(true),
+                _ => Err(e),
+            };
+        }
+        Ok(false)
     }
+
     /// Whether another process holds `byte`, testing it by taking it.
     fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
         let free = try_lock_byte(file, byte)?;
