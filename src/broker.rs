@@ -4096,8 +4096,12 @@ impl Binary {
     /// The binary this process runs.
     fn running() -> Option<Binary> {
         let path = std::env::current_exe().ok()?;
-        // /proc's is the running file even once a reinstall replaced its path; macOS has no /proc.
-        let file = FileId::of(Path::new("/proc/self/exe")).or_else(|| FileId::of(&path))?;
+        // /proc's is the running file even once a reinstall replaced its path. Only Linux has it:
+        // Windows would look for a \proc folder on the current drive.
+        let file = cfg!(target_os = "linux")
+            .then(|| FileId::of(Path::new("/proc/self/exe")))
+            .flatten()
+            .or_else(|| FileId::of(&path))?;
         Some(Binary {
             path,
             version: env!("LOOPHERD_VERSION").into(),
