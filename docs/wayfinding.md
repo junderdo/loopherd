@@ -476,7 +476,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D469](decisions/D469.md) | From LH-1510, refines D381: a reftable checkout's branch is read by git from a copy of its ref files in a scratch repo, each opened only when plain, so it shows without git running in the checkout; `loopherd pr` reads a checkout's origin from a copy of its config the same way, so a FIFO `HEAD` can't hang it. |
 | [D470](decisions/D470.md) | From LH-1514, amends D383 item 1: a clone member's recorded session dir that matches revive's own only after resolving symlinks or `..` passes only when the session's transcript is there; otherwise revive refuses, untouched, since the link may have been repointed after spawn. |
 | [D471](decisions/D471.md) | From LH-1506, amends D28 and D315: a `merged` check that prints each merged PR's number on its own line gets `after_merge` run again when a new number appears, before the member is reaped; feed records the numbers in the ledger; a check that prints none keeps one run per member. |
-| [D472](decisions/D472.md) | From LH-1588, amends D404: `land` groups a head's workflow runs by workflow and event, with or without a readable rollup, so a passing `push` run never hides a failed `pull_request` run of the same workflow on the same commit. |
+| [D473](decisions/D473.md) | From LH-1588, amends D404: `land` groups a head's workflow runs by workflow and event, with or without a readable rollup, so a passing `push` run never hides a failed `pull_request` run of the same workflow on the same commit. |
 
 ## Emerging model
 
