@@ -1,30 +1,34 @@
 # Installing loopherd
 
 The [README](../README.md#install) has the one-line install. This page has
-the rest: both install paths, their extras, updating, `loopherd setup`,
-a second machine, uninstalling, and loopherd's herdr plugin.
+the rest: the install paths, [Windows](#windows), the extras, updating,
+`loopherd setup`, a second machine, uninstalling, and loopherd's herdr
+plugin.
 
 ## Requirements
 
-- Linux or macOS, x86_64 or aarch64.
+- Linux or macOS, x86_64 or aarch64; or Windows, x86_64, with
+  [Git for Windows](https://git-scm.com/downloads/win), whose Git Bash
+  runs herd commands. WSL2 counts as Linux.
 - [herdr](https://herdr.dev/) 0.9.5 or later, running.
 - [Claude Code](https://code.claude.com/docs/en/overview) (`claude`).
 - On Linux and WSL2, leads also need [bubblewrap and
   socat](https://code.claude.com/docs/en/sandboxing#set-up-linux-and-wsl2)
   for the sandbox they run in.
 
-Both install paths put `~/.local/bin/loopherd` in place (put `~/.local/bin`
-on `PATH`), add loopherd's Claude hooks and skill, run `loopherd setup`,
-print a [summary](#the-summary) of what they chose, and finish with
-`loopherd doctor`, whose failures (say, herdr not started yet) are printed
-but don't fail the install.
+Every install path puts `loopherd` in place, adds loopherd's Claude hooks
+and skill, runs `loopherd setup`, prints a [summary](#the-summary) of what
+it chose, and finishes with `loopherd doctor`, whose failures (say, herdr
+not started yet) are printed but don't fail the install. On Linux and macOS
+the binary is `~/.local/bin/loopherd`; put `~/.local/bin` on `PATH`. The
+Windows installer has [its own folder](#windows) and sets `Path` itself.
 
 ## From a release
 
-The latest release, with no clone and no Rust. Also needs `curl` (or
-`wget`), `tar`, and `sha256sum` or `shasum`; the offers below also need
-`bash`, and all but the agent types need
-[`jq`](https://jqlang.github.io/jq/download/).
+The latest release, with no clone and no Rust; on Windows, see
+[Windows](#windows). Also needs `curl` (or `wget`), `tar`, and `sha256sum`
+or `shasum`; the offers below also need `bash`, and the skills and herdr
+ones need [`jq`](https://jqlang.github.io/jq/download/).
 
 ```bash
 curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
@@ -70,6 +74,56 @@ installs, or finds nothing new, it runs the installed binary's
 `--check` counts those instead. v0.2.1 is the first release with
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
+
+## Windows
+
+In PowerShell, with [Git for Windows](https://git-scm.com/downloads/win)
+installed:
+
+```powershell
+irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+```
+
+It checks the release against its `SHA256SUMS` and unpacks it into its own
+folder, `%LOCALAPPDATA%\Programs\loopherd\vX.Y.Z`. The `bin` junction
+beside that folder points at the current release, and the installer puts
+`bin` on your user `Path`, so open a new terminal to run `loopherd` by name.
+It removes older releases' folders, except one whose `loopherd.exe` is
+still running. Then it does what `install.sh` does, running the extras'
+offers through Git Bash; without Git Bash it skips them.
+
+It takes no options. To pin a release:
+
+```powershell
+$env:LOOPHERD_VERSION = 'vX.Y.Z'; irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | iex
+```
+
+The variable stays set in that PowerShell window; `$env:LOOPHERD_NO_SPLASH = '1'`
+skips the splash. **Update:** `loopherd update`, as [above](#from-a-release).
+
+Windows herds are trusted herds with no sandbox
+([D248](decisions/D248.md)); a lead runs there under
+`[lead] sandbox = "prefer"`, guarded by its tool hook alone
+([D276](decisions/D276.md)).
+
+### When Group Policy blocks `loopherd update`
+
+A Group Policy execution policy that blocks unsigned scripts blocks
+`loopherd update`, which runs `install.ps1` as a file, but not the
+one-line install, which execution policy doesn't cover. `loopherd update`
+says so and prints both ways to install the release:
+
+- The one-line install, pinned:
+  `$env:LOOPHERD_VERSION = 'vX.Y.Z'; irm https://github.com/junderdo/loopherd/releases/download/vX.Y.Z/install.ps1 | iex`
+- By hand: download `loopherd-x86_64-pc-windows-msvc.zip` and `SHA256SUMS`
+  from the release, check that `Get-FileHash -Algorithm SHA256` of the zip
+  matches its line in `SHA256SUMS`, unpack it into
+  `$env:LOCALAPPDATA\Programs\loopherd\vX.Y.Z`, run `cmd /c rmdir bin` then
+  `cmd /c mklink /J bin vX.Y.Z` in `$env:LOCALAPPDATA\Programs\loopherd`,
+  then `loopherd install-hook`. This leaves the install record on the
+  earlier release, so `loopherd update` offers the release again, and
+  skips the refresh of agent types and skills and `loopherd setup`. The
+  one-line install is the route that keeps `loopherd update` working.
 
 ## From source
 
