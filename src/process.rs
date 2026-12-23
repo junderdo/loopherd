@@ -61,7 +61,7 @@ mod os {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        UNICODE_STRING, WAIT_TIMEOUT,
+        NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -180,38 +180,56 @@ mod os {
 
     /// Whether `pid` runs; one this process may not open runs too while it holds
     /// handles, as EPERM says on Unix, though a pid another user reused still counts.
+    /// Where its handles can't be read it counts too, as a caller may stop on a false "ended".
     pub fn alive(pid: u32) -> bool {
+        alive_by(pid, query_processes)
+    }
+
+    /// `alive`, listing processes with `query` where `pid` refuses access.
+    pub(super) fn alive_by(pid: u32, query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS) -> bool {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
-            Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && open_handles(pid) > 0,
+            Err(e) => {
+                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && open_handles(pid, query).is_none_or(|handles| handles > 0)
+            }
         }
     }
 
-    /// How many handles `pid` holds, read without opening it. An exiting process
+    /// Fills `buf` with a `SYSTEM_PROCESS_INFORMATION` chain, and `needed` with its size in bytes.
+    fn query_processes(buf: &mut [u64], needed: &mut u32) -> NTSTATUS {
+        // SAFETY: `buf` holds the bytes the call is told it may fill.
+        unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr().cast(),
+                size_of_val(buf) as u32,
+                needed,
+            )
+        }
+    }
+
+    /// How many handles `pid` holds, read without opening it: 0 once it is no
+    /// longer listed, `None` where the listing fails. An exiting process
     /// closes them all before its exit is signalled, but stays listed with its
     /// last thread for a while after, so a thread count can't say it has ended.
-    fn open_handles(pid: u32) -> u32 {
+    fn open_handles(
+        pid: u32,
+        mut query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS,
+    ) -> Option<u32> {
         // u64s, so each entry in the buffer is aligned.
         let mut buf = vec![0u64; 64 * 1024];
         loop {
             let size = (buf.len() * 8) as u32;
             let mut needed = 0;
-            // SAFETY: `buf` holds `size` bytes for the call to fill.
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessInformation,
-                    buf.as_mut_ptr().cast(),
-                    size,
-                    &mut needed,
-                )
-            };
+            let status = query(&mut buf, &mut needed);
             if status < 0 && needed > size {
                 // Twice what was needed, as processes may start before the next call.
                 buf.resize((needed as usize).div_ceil(8) * 2, 0);
                 continue;
             }
             if status < 0 {
-                return 0;
+                return None;
             }
             break;
         }
@@ -220,10 +238,10 @@ mod os {
             // SAFETY: the call wrote a chain of entries, each inside `buf`.
             let listed = unsafe { &*entry };
             if listed.UniqueProcessId as usize == pid as usize {
-                return listed.HandleCount;
+                return Some(listed.HandleCount);
             }
             if listed.NextEntryOffset == 0 {
-                return 0;
+                return Some(0);
             }
             // SAFETY: a nonzero offset leads to the next entry in the chain.
             entry = unsafe { entry.byte_add(listed.NextEntryOffset as usize) };
@@ -2163,6 +2181,46 @@ mod tests {
         drop(impersonating);
 
         assert!(refused_alive);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_counts_as_alive_when_its_handles_cannot_be_queried() {
+        use windows_sys::Win32::Foundation::STATUS_INSUFFICIENT_RESOURCES;
+        let (child, impersonating) = refusing_child();
+
+        let unqueried_alive = os::alive_by(child.0.id(), |_, _| STATUS_INSUFFICIENT_RESOURCES);
+        drop(impersonating);
+
+        assert!(unqueried_alive);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_is_dead_without_handles_though_a_thread_is_still_listed() {
+        use windows_sys::Win32::Foundation::STATUS_SUCCESS;
+        use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+        let (child, impersonating) = refusing_child();
+        let pid = child.0.id();
+
+        let exiting_alive = os::alive_by(pid, |buf, _| {
+            // SAFETY: SYSTEM_PROCESS_INFORMATION is plain data, valid all zeroes.
+            let mut exiting: SYSTEM_PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            exiting.UniqueProcessId = pid as usize as _;
+            exiting.NumberOfThreads = 1;
+            exiting.HandleCount = 0;
+            assert!(size_of_val(buf) >= size_of_val(&exiting));
+            // SAFETY: `buf` is aligned for the entry and, as just checked, holds it.
+            unsafe {
+                buf.as_mut_ptr()
+                    .cast::<SYSTEM_PROCESS_INFORMATION>()
+                    .write(exiting)
+            };
+            STATUS_SUCCESS
+        });
+        drop(impersonating);
+
+        assert!(!exiting_alive);
     }
 
     #[test]
