@@ -305,6 +305,9 @@ pub fn watch(
     let here = unled.as_ref().and_then(|u| u.here.clone());
     // Each member's last known status; an unreadable poll keeps it.
     let mut last: HashMap<String, AgentStatus> = HashMap::new();
+    // Members of led herds last read as blocked. Once their lead retires, such
+    // a block is new to this watch, as one at its first poll is.
+    let mut blocked_while_led: HashSet<String> = HashSet::new();
     let mut gone = Gone::default();
     // Unlike `gone`, kept while herdr is unreadable: a member seen live and
     // now gone counts as in flight, though a restart may keep `gone` quiet.
@@ -406,7 +409,10 @@ pub fn watch(
             if agents_read {
                 seen_live.insert(member.name.clone());
             }
-            let was = last.get(&member.name).copied();
+            let was = last
+                .get(&member.name)
+                .copied()
+                .filter(|_| !blocked_while_led.contains(&member.name));
             // On change, at the trust dialog, or with a dialog noted at any age:
             // any other block at start would re-wake every re-armed watch.
             let now = SystemTime::now();
@@ -436,6 +442,7 @@ pub fn watch(
             }
             if member.status != AgentStatus::Unknown {
                 last.insert(member.name.clone(), member.status);
+                blocked_while_led.remove(&member.name);
             }
             if matches!(member.status, AgentStatus::Working | AgentStatus::Blocked) {
                 busy_at.insert(member.name.clone(), clock.now());
@@ -453,6 +460,11 @@ pub fn watch(
             }
             if member.status != AgentStatus::Unknown {
                 last.insert(member.name.clone(), member.status);
+                if member.status == AgentStatus::Blocked {
+                    blocked_while_led.insert(member.name.clone());
+                } else {
+                    blocked_while_led.remove(&member.name);
+                }
             }
         }
         // An empty filter means every mailbox.
@@ -6050,6 +6062,72 @@ mod tests {
             .display()
             .to_string();
         assert!(err.to_string().contains(&lock), "{err}");
+    }
+
+    /// What the shepherd's watch prints of groom-cards, which reads `led` while
+    /// lead-cards is open and `unled` from the poll that finds it retired.
+    fn once_its_lead_retires(
+        led: AgentStatus,
+        unled: AgentStatus,
+        reason: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::new(path.clone());
+        let groom = AgentRecord {
+            no_slot: true,
+            ..member("groom-cards", "w9:p4", Some("cards"))
+        };
+        ledger.record(lead("lead-cards", "w9:p0", "cards")).unwrap();
+        ledger.record(groom).unwrap();
+        let herdr = FakeHerdr::new(&[])
+            .with_live_agent(Some("lead-cards"), None, "w9:p0")
+            .with_live_agent(Some("groom-cards"), None, "w9:p4");
+        herdr.set_status("groom-cards", led);
+        if let Some(reason) = reason {
+            let mailboxes = FileMailboxes::at(dir.path());
+            crate::pane_event::note_block_reason(
+                &mailboxes,
+                "groom-cards",
+                reason,
+                SystemTime::now(),
+            )
+            .unwrap();
+        }
+        let req = Request {
+            timeout: Some(Duration::from_secs(10)),
+            ..EVERY
+        };
+        let mut clock = steps(|poll| {
+            if poll == 1 {
+                FileLedger::new(path.clone())
+                    .update("lead-cards", &mut |lead| {
+                        lead.retired = true;
+                        Ok(())
+                    })
+                    .unwrap();
+                herdr.set_status("groom-cards", unled);
+            }
+        });
+        run(&herdr, &ledger, dir.path(), &req, &mut clock)
+    }
+
+    #[test]
+    fn a_member_blocked_since_its_herd_was_led_wakes_the_shepherd_once_the_lead_retires() {
+        let reason = Some("permission: Bash rm x");
+        let blocked = AgentStatus::Blocked;
+        assert_eq!(
+            once_its_lead_retires(blocked, blocked, reason).unwrap(),
+            ["groom-cards blocked  permission: Bash rm x"]
+        );
+    }
+
+    #[test]
+    fn a_member_going_blocked_as_its_lead_retires_wakes_the_shepherd() {
+        assert_eq!(
+            once_its_lead_retires(AgentStatus::Working, AgentStatus::Blocked, None).unwrap(),
+            ["groom-cards blocked"]
+        );
     }
 
     #[test]
