@@ -14,9 +14,10 @@ supported with migrations.
 
 ## Cutting a release
 
-1. Check that `README.md` and `docs/install.md`, `docs/setup.md` and
-   `docs/tour.md` cover the release's user-facing changes; fix any gap in
-   its own PR first.
+1. Check that `README.md` and the user docs (`docs/install.md`,
+   `docs/setup.md`, `docs/tour.md`, `docs/authority.md`,
+   `docs/getting-started.md` and `docs/herd-file.md`) cover the release's
+   user-facing changes; fix any gap in its own PR first.
 2. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
    it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
    and `herdr-plugin-windows/herdr-plugin.toml`. Write the release's notes
@@ -32,9 +33,11 @@ supported with migrations.
    ```
 
 4. `.github/workflows/release.yml` checks the tag matches `Cargo.toml`, runs
-   its checks (`cargo fmt --check`, `cargo clippy`, `cargo test`, `shellcheck
-   scripts/install.sh`) while it builds `loopherd` for x86_64 and aarch64 Linux
-   (static musl) and macOS, and publishes a GitHub Release with:
+   its checks (`cargo fmt --check`, `cargo clippy`, `cargo test`,
+   `shellcheck` on `scripts/install.sh`, `scripts/stamp-release` and
+   `scripts/install-test`, and a parse of `scripts/install.ps1`) while it
+   builds `loopherd` for x86_64 and aarch64 Linux (static musl) and macOS,
+   and publishes a GitHub Release with:
    - `loopherd-<target>.tar.gz` per target: the binary, plus
      `scripts/install-extras` and what it runs (the splash, the offers,
      `agents/`, `herdr-plugin/herdr-plugin.toml`), so `install.sh` offers
