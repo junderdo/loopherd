@@ -292,8 +292,8 @@ fn name_pane(ground: &Ground, name: &str) -> Naming {
 }
 
 /// Where a live shepherd named `name` runs, unless in pane `own`: a herdr
-/// agent of that name, or for the default shepherd, its record's Claude or
-/// recorded shell still running (D94).
+/// agent of that name, or its record's Claude or recorded shell still running
+/// (D94, D356). `record` is any shepherd's, beside which `name`'s is kept.
 pub fn holder(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -302,17 +302,12 @@ pub fn holder(
     own: Option<&str>,
 ) -> Result<Option<String>> {
     let others = |pane: &String| Some(pane.as_str()) != own;
-    if name == SHEPHERD {
-        return Ok(match live_shepherd(herdr, procs, record)? {
-            Live::Here(pane) if named_other_than(&herdr.agents()?, &pane, SHEPHERD) => None,
-            Live::Here(pane) => Some(pane).filter(others),
-            Live::Elsewhere(place) => Some(format!("{} on {}", place.pane, place.socket.display())),
-            Live::Gone => None,
-        });
-    }
-    let agents = herdr.agents()?.into_iter();
-    let mut named = agents.filter(|a| a.name.as_deref() == Some(name));
-    Ok(named.next().map(|a| a.pane_id).filter(others))
+    Ok(match live_shepherd(herdr, procs, &*record.of(name))? {
+        Live::Here(pane) if named_other_than(&herdr.agents()?, &pane, name) => None,
+        Live::Here(pane) => Some(pane).filter(others),
+        Live::Elsewhere(place) => Some(format!("{} on {}", place.pane, place.socket.display())),
+        Live::Gone => None,
+    })
 }
 
 /// The shepherd a watch or a reply runs as, resolved as a claim resolves it but never
@@ -757,6 +752,61 @@ mod tests {
             )
         );
         assert_eq!(code, 4);
+    }
+
+    fn caelum() -> Request<'static> {
+        Request {
+            name: Some("shepherd-caelum"),
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn a_named_shepherds_record_of_a_claude_running_in_another_unnamed_pane_holds_its_name() {
+        let mut w = two_shepherds();
+        record_as(&w, "shepherd-caelum", "w1:p7");
+        w.procs.add(4242, "/usr/bin/claude", 1, 7);
+        w.herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(None, None, "w1:p1")
+            .with_live_agent(None, None, "w1:p7");
+
+        let (text, code) = w.claim_in("/tmp", &caelum());
+
+        assert_eq!(
+            text,
+            format!("shepherd-caelum is live in w1:p7, over herds caelum, wise\n{SPLIT_OFFER}")
+        );
+        assert_eq!(code, HELD);
+        assert_eq!(w.own_name(), None);
+    }
+
+    #[test]
+    fn a_named_shepherds_record_whose_claude_is_gone_holds_nothing() {
+        let mut w = two_shepherds();
+        record_as(&w, "shepherd-caelum", "w1:p7");
+        w.herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(None, None, "w1:p1")
+            .with_live_agent(None, None, "w1:p7");
+
+        let (_, code) = w.claim_in("/tmp", &caelum());
+
+        assert_eq!(code, 0);
+        assert_eq!(w.own_name().as_deref(), Some("shepherd-caelum"));
+    }
+
+    #[test]
+    fn a_named_shepherds_record_of_a_pane_since_named_another_shepherd_holds_nothing() {
+        let mut w = two_shepherds();
+        record_as(&w, "shepherd-caelum", "w1:p7");
+        w.procs.add(4242, "/usr/bin/claude", 1, 7);
+        w.herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_live_agent(None, None, "w1:p1")
+            .with_live_agent(Some("shepherd"), None, "w1:p7");
+
+        let (_, code) = w.claim_in("/tmp", &caelum());
+
+        assert_eq!(code, 0);
+        assert_eq!(w.own_name().as_deref(), Some("shepherd-caelum"));
     }
 
     #[test]

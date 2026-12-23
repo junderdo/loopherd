@@ -447,8 +447,12 @@ fn resume_from_moved_handoff(
     let warning = aside
         .warning
         .map_or(String::new(), |w| format!(" loopherd warning: {w}"));
+    let who = match s.name.as_str() {
+        context::SHEPHERD => "the loopherd shepherd".to_string(),
+        named => format!("the loopherd shepherd {named}"),
+    };
     let prompt = format!(
-        "You are the loopherd shepherd {}, resuming after your handoff. Run `loopherd --skill --section shepherd`, \
+        "You are {who}, resuming after your handoff. Run `loopherd --skill --section shepherd`, \
          read your handoff at {} (written {}), run `loopherd status` and \
          `loopherd reports --all --tail 40` (for a fuller history, `--since <time>` or plain \
          `--all`), re-arm your watch, read the shepherd runbook of the repo you run in and of \
@@ -458,7 +462,6 @@ fn resume_from_moved_handoff(
          the procedure in the runbook of the step's repo (the repo its work is in), \
          else in the runbook of the repo you run in, else the handoff's method; where the \
          runbook it falls to and the handoff disagree, that runbook wins.{warning}",
-        s.name,
         read.display(),
         humantime::format_rfc3339_seconds(written),
     );
@@ -912,7 +915,7 @@ mod tests {
 
         assert_eq!(recorded(state.path()), ["shepherd"]);
         let prev = state.path().join("handoffs/shepherd/prev.md");
-        assert!(told.starts_with("You are the loopherd shepherd shepherd, resuming"));
+        assert!(told.starts_with("You are the loopherd shepherd, resuming"));
         assert!(told.contains(&format!("read your handoff at {}", prev.display())));
     }
 
