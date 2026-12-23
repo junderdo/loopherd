@@ -2823,14 +2823,8 @@ impl WatchLocks {
         WatchLocks(crate::report::local::dir(state))
     }
 
-    /// The locks beside a joined machine's copied mailboxes, a store only its
-    /// authority can build, so no caller can pass a bare dir.
-    pub fn beside(mailboxes: &crate::joined::CopiedMailboxes) -> WatchLocks {
-        WatchLocks(mailboxes.dir().to_path_buf())
-    }
-
     /// Test-only: production code passing a state dir here would probe a
-    /// lock no watch takes, so it goes through [`Self::in_state`] or [`Self::beside`].
+    /// lock no watch takes, so it goes through [`Self::in_state`].
     #[cfg(test)]
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
@@ -2855,6 +2849,12 @@ impl WatchLocks {
 
     fn take(&self, reader: &Reader) -> Result<Lock> {
         only_watch(&self.0, reader)
+    }
+
+    /// Held by `lead`'s own watch for its life; fails naming the holder while
+    /// another watch of that lead has it.
+    pub fn hold_lead(&self, lead: &str) -> Result<Lock> {
+        sole_hold(&self.0, &lead_lock_path(&self.0, lead), "")
     }
 
     /// Held by a joined machine's shepherd watch over `herd`; `None` while
@@ -2896,6 +2896,18 @@ impl WatchLocks {
     }
 }
 
+/// What is asked before a parked lead is called stalled.
+pub trait LeadWatches {
+    /// Whether `lead`'s own watch runs, or might where this machine can't tell.
+    fn may_run(&self, lead: &str) -> bool;
+}
+
+impl LeadWatches for WatchLocks {
+    fn may_run(&self, lead: &str) -> bool {
+        self.running(lead).unwrap_or(false)
+    }
+}
+
 pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
     dir.join(format!("watch-{lead}.lock"))
 }
@@ -2921,30 +2933,33 @@ fn held(path: &Path) -> Result<bool> {
     crate::lock::held_by_another(&file).with_context(|| format!("lock {}", path.display()))
 }
 
-/// Holds the reader's lock in `dir`, which records this process, or fails
-/// naming the lock and its holder while another watch has it.
+/// Holds the reader's lock in `dir`, or fails naming the lock and its holder
+/// while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
+    match reader {
+        Reader::Shepherd(scope) => sole_hold(
+            dir,
+            &shepherd_lock_path(dir, &scope.name),
+            "; to run a second shepherd, give its herds one with loopherd herd set \
+             <herd> shepherd <name>",
+        ),
+        Reader::Lead { name, .. } => sole_hold(dir, &lead_lock_path(dir, name), ""),
+    }
+}
+
+/// Holds the watch lock at `path` in `dir`, which records this process, or
+/// fails naming it and its holder, then `hint`, while another watch has it.
+fn sole_hold(dir: &Path, path: &Path, hint: &str) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = match reader {
-        Reader::Shepherd(scope) => shepherd_lock_path(dir, &scope.name),
-        Reader::Lead { name, .. } => lead_lock_path(dir, name),
-    };
-    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let taken = Lock::try_take_past_probes(file);
-    let Some(lock) = taken.with_context(|| format!("lock {}", path.display()))? else {
+    let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
+    let lock =
+        Lock::try_take_past_probes(file).with_context(|| format!("lock {}", path.display()))?;
+    lock.ok_or_else(|| {
         let holder =
-            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
-        let held = format!("another watch{holder} holds {}", path.display());
-        match reader {
-            Reader::Shepherd(_) => bail!(
-                "{held}; to run a second shepherd, give its herds one with loopherd herd set \
-                 <herd> shepherd <name>"
-            ),
-            Reader::Lead { .. } => bail!("{held}"),
-        }
-    };
-    Ok(lock)
+            crate::lock::live_holder(path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        anyhow!("another watch{holder} holds {}{hint}", path.display())
+    })
 }
 
 /// The wake lines of each unread stop in `wakes`, but an attended member's. A
@@ -10056,23 +10071,39 @@ mod tests {
     fn a_watch_starting_during_a_probe_of_its_lock_still_takes_it() {
         let dir = tempfile::tempdir().unwrap();
         let locks = WatchLocks::in_dir(dir.path());
+        let shepherd =
+            Reader::Shepherd(Scope::start(SHEPHERD.into(), &[], None, &mut |_| {}).unwrap());
         let lead = Reader::Lead {
             name: "lead-cards".into(),
             herd: "cards".into(),
             created: String::new(),
         };
-        for path in [locks.herd_lock("cards"), locks.lead("lead-cards")] {
+        type Take<'a> = &'a dyn Fn() -> Result<Option<Lock>>;
+        let watches: [(&str, PathBuf, Take); 4] = [
+            ("a joined shepherd's", locks.herd_lock("cards"), &|| {
+                locks.hold_herd("cards")
+            }),
+            ("a joined lead's", locks.lead("lead-cards"), &|| {
+                locks.hold_lead("lead-cards").map(Some)
+            }),
+            ("a lead's", locks.lead("lead-cards"), &|| {
+                locks.take(&lead).map(Some)
+            }),
+            (
+                "a shepherd's",
+                shepherd_lock_path(dir.path(), SHEPHERD),
+                &|| locks.take(&shepherd).map(Some),
+            ),
+        ];
+        for (whose, path, take) in watches {
             let probe = probing(&path);
             let probed = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(probe);
             });
-            let taken = match path == locks.lead("lead-cards") {
-                true => locks.take(&lead).map(Some),
-                false => locks.hold_herd("cards"),
-            };
+            let taken = take();
             probed.join().unwrap();
-            assert!(taken.unwrap().is_some(), "{}", path.display());
+            assert!(matches!(taken, Ok(Some(_))), "{whose}: {taken:?}");
         }
     }
 
