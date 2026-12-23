@@ -192,9 +192,9 @@ its outcome in the grill, and run no gate. Hand its PR to
 end your turn. land waits for its checks, then merges it with merge on, or asks
 the human with it off; run the after-merge steps once it merges. If land wakes
 you with a failing check or a conflict, send that to the grill with
-`loopherd tell`, but only after its `done`: a tell replaces what the human may
-be typing there. Where land refuses because it runs on Windows, read the checks
-and merge, or ask, yourself.
+`loopherd tell`, but only after its `done`: your broker refuses it before then,
+as a tell replaces what the human may be typing there. Where land refuses
+because it runs on Windows, read the checks and merge, or ask, yourself.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
