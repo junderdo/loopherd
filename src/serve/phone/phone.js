@@ -74,7 +74,16 @@ function unpaired(why) {
   );
 }
 
-function pairing(code) {
+function uncheckedPairing() {
+  return el(
+    "div",
+    { className: "question" },
+    el("p", { textContent: `This phone's pairing as ${deviceName()} couldn't be checked: the authority didn't answer as expected. It may still be good, so check again before pairing under a new name.` }),
+    el("button", { type: "button", textContent: "Check again", onclick: start }),
+  );
+}
+
+function pairing(code, unchecked) {
   const device = el("input", { value: "phone", autocapitalize: "off", spellcheck: false });
   const form = el("form", {}, el("label", { textContent: "Name this phone" }), device, el("button", { className: "primary", textContent: "Pair" }));
   form.onsubmit = async (event) => {
@@ -91,10 +100,8 @@ function pairing(code) {
     history.replaceState(null, "", "/phone");
     follow();
   };
-  main.replaceChildren(
-    el("p", { textContent: "Check that the certificate your browser warned about has the fingerprint `pair` printed." }),
-    form,
-  );
+  const certificate = el("p", { textContent: "Check that the certificate your browser warned about has the fingerprint `pair` printed." });
+  main.replaceChildren(...[unchecked ? uncheckedPairing() : null, certificate, form].filter(Boolean));
 }
 
 class Refused extends Error {}
@@ -128,8 +135,12 @@ async function write(path, body) {
   }
 }
 
+function deviceName() {
+  return localStorage.getItem(DEVICE) || "phone";
+}
+
 function newWriteId() {
-  return `${localStorage.getItem(DEVICE) || "phone"}-${writer}-${++writes}`;
+  return `${deviceName()}-${writer}-${++writes}`;
 }
 
 function requestsPath(herd) {
@@ -559,22 +570,24 @@ async function follow() {
   unpaired();
 }
 
-async function alreadyPaired() {
-  if (!localStorage.getItem(TOKEN)) return false;
+async function checkPairing() {
+  if (!localStorage.getItem(TOKEN)) return "unpaired";
   try {
     await api("GET", "/v1/phone/state");
-    return true;
-  } catch {
-    return false;
+    return "paired";
+  } catch (error) {
+    return error instanceof Unauthorized ? "unpaired" : "unchecked";
   }
 }
 
 async function start() {
   const code = new URLSearchParams(location.hash.slice(1)).get("code");
-  if (code && !(await alreadyPaired())) return pairing(code);
   if (code) {
+    main.replaceChildren(el("p", { className: "muted", textContent: "Checking this phone's pairing…" }));
+    const check = await checkPairing();
+    if (check !== "paired") return pairing(code, check === "unchecked");
     history.replaceState(null, "", "/phone");
-    toast(`This phone is already paired as ${localStorage.getItem(DEVICE) || "phone"}`);
+    toast(`This phone is already paired as ${deviceName()}`);
   }
   if (localStorage.getItem(TOKEN)) follow();
   else unpaired();
