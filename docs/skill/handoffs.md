@@ -31,7 +31,9 @@ of Opus 5.6, Sonnet 5.6 and any other 5.x or later version it didn't list
 before, a `65%` limit there went from 130000 to 650000, and `250000` only
 lost its 160000 cap. A member whose percentage limit grew that way leaves a
 `note` once per session, and `doctor` warns, each naming both limits and the
-command that pins the old one in tokens. `loopherd setup --context` sets
+command that pins the old one in tokens. Pinning `default_context_limit` also
+lowers members on models that already had 1000000; `loopherd config set
+context_windows.<model> 200000` puts only that model back. `loopherd setup --context` sets
 `context_window`, `default_context_limit` and `shepherd.context_limit` in
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
@@ -46,15 +48,15 @@ per session naming the file; fix it (`loopherd herds` validates both).
 Before handing off, a member that verifies PRs removes the `<scratch>/pr<n>/`
 directories of PRs that already merged or closed (see After merge in `loopherd docs task-life`): first
 gather a merged PR's minors and nits if not yet gathered, once any
-post-merge verification finishes (if one is still running, skip that
-PR's cleanup and list its directory under State as needing that
-verification rerun), then stop (TaskStop) every background
-shell or Monitor still running for that PR's
-review, then remove its worktrees and the directory. It also lists
+post-merge verification finishes, then stop (TaskStop) every background
+shell or Monitor still running for that PR's review, then remove its
+worktrees and the directory. If a post-merge verification is still
+running, still stop (TaskStop) its verifier and every background shell or
+Monitor for that PR, but skip the gathering and the removal, and list the
+directory under State as needing that verification rerun. It also lists
 each one still in use by absolute path under State, naming each PR's
 current review file and whether its minors and nits are gathered. A
-restart gets a new
-`<scratch>`, so the successor removes those listed directories the same way
+restart gets a new `<scratch>`, so the successor removes those listed directories the same way
 once their PRs merge or close.
 
 The handoff file has a fixed outline, and leaves out what's already in the
@@ -99,9 +101,10 @@ re-arm, since only a lead that handed off on `<herd> drained` is forced
 (`loopherd docs revive`). A `handoff` without that label, followed by
 `paused` stops and no `finished` or `start`, is a lead that ran `restart
 --self` with its watch up (or forgot the label): `loopherd tell` it to
-stop its watch and background shells and end its turn, so the waiter
-restarts it, or run `loopherd restart <name>` once its stop reads
-`finished`.
+stop its watch and background shells and end its turn. The waiter then
+restarts it only if one is still running (a `restart --self` within its 30
+minutes); otherwise run `loopherd restart <name>` yourself once its stop
+reads `finished`.
 
 For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
@@ -182,9 +185,9 @@ and, once per session past your limit, adds `shepherd handoff <n>k over
 context window. That window is found in the same order as a member's (see
 Handoffs), except that an unknown model gets 200000 with no `note`: if loopherd doesn't
 know your model, have the human set its `context_windows.<model>`. A
-percentage limit that grew with a newly known model isn't noted for you
-either: to pin yours, the human runs `loopherd config set
-shepherd.context_limit <tokens>`. When the line comes:
+percentage limit that grew with a newly known model adds `shepherd context
+limit …` to a watch once per session: tell the human, who runs the command it
+names to pin or keep it. When the handoff line comes:
 
 1. Handle the other lines it came with, but feed nothing new and don't
    re-arm the watch. Members and leads keep working; what they report
@@ -246,7 +249,10 @@ shepherd.context_limit <tokens>`. When the line comes:
    pane idle, its input box is empty and the human sent nothing here for
    those minutes. When it refuses, its reason shows on your pane's label, and
    the lines above still apply. A self-restart that gives up labels your pane and sends a
-   `self_restart` notification; the handoff stays for the manual resume. A
+   `self_restart` notification; the handoff stays for the manual resume. On every OS
+   `restart --self` succeeds once its waiter holds the claim, so a give-up after
+   that never shows in its exit code; if your handoff record is gone, the
+   notification is the only sign. A
    prompt from the human while it waits cancels it: once you've answered,
    tell them to `/clear` and send `go`, or ask whether to re-arm, and on a
    yes run `restart --self` again. After a self-restart the resume says

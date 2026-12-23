@@ -126,6 +126,7 @@ impl Elsewhere for Addressed {
             let away = self.away(&herd)?;
             Ok(HostedHerd {
                 unreachable_since: away.disconnected_since(&host).map(str::to_string),
+                out_of_date: away.out_of_date(&host),
                 herd,
                 host,
             })

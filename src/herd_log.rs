@@ -93,6 +93,10 @@ pub enum LogError {
     /// A request addressed to this host label was refused: no socket of that
     /// device follows the herd as its host, so nothing would run it.
     HostNotConnected(String),
+    /// Refused as [`LogError::HostNotConnected`] is, and sent under its code,
+    /// but this host still publishes the herd, so its loopherd looks too old
+    /// to take requests.
+    HostOutOfDate(String),
     /// The authority failed to store the write; the client retries with the same write ID.
     Internal(String),
     /// The authority couldn't be reached, or refused the client. Never sent on the wire.
@@ -111,7 +115,7 @@ impl LogError {
             LogError::WriteIdReused(_) => "write_id_reused",
             LogError::QuotaExceeded { .. } => "quota_exceeded",
             LogError::RateLimited { .. } => "rate_limited",
-            LogError::HostNotConnected(_) => "host_not_connected",
+            LogError::HostNotConnected(_) | LogError::HostOutOfDate(_) => "host_not_connected",
             LogError::Internal(_) => "internal",
             LogError::Transport(_) => "transport",
         }
@@ -158,6 +162,10 @@ impl std::fmt::Display for LogError {
                 refused(write_id)
             ),
             LogError::HostNotConnected(host) => write!(f, "host {host} is not connected"),
+            LogError::HostOutOfDate(host) => write!(
+                f,
+                "host {host} looks out of date: it publishes this herd but takes no requests; update loopherd there and restart its `loopherd host`"
+            ),
             LogError::Internal(message) => write!(f, "the authority failed: {message}"),
             LogError::Transport(message) => write!(f, "the authority is unreachable: {message}"),
         }

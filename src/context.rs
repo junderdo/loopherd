@@ -190,8 +190,8 @@ pub struct Grown {
     model: String,
     before: u64,
     now: u64,
-    /// The command that sets this limit, less its value.
-    pub set: String,
+    /// The command that sets a limit narrower than `default_context_limit`, less its value.
+    pub own_set: Option<String>,
 }
 
 impl Grown {
@@ -211,12 +211,21 @@ impl Grown {
 
     pub fn fix(&self) -> String {
         let Grown {
-            set, before, model, ..
+            own_set,
+            before,
+            model,
+            ..
         } = self;
-        format!(
-            "pin it in tokens with `{set} {before}`, or keep the new one with `loopherd config set \
-             context_windows.{model} {LARGEST_WINDOW}`"
-        )
+        let window = format!("loopherd config set context_windows.{model}");
+        let pin = match own_set {
+            Some(set) => format!("`{set} {before}`"),
+            None => format!(
+                "`loopherd config set default_context_limit {before}`, which also lowers the \
+                 limit on models that already had a {LARGEST_WINDOW}-token window, or put only \
+                 {model} back on its old window with `{window} {DEFAULT_WINDOW}`"
+            ),
+        };
+        format!("pin it in tokens with {pin}, or keep the new one with `{window} {LARGEST_WINDOW}`")
     }
 }
 
@@ -239,11 +248,21 @@ pub fn effective_limit(
 }
 
 /// The shepherd's limit: `config`'s `[shepherd] context_limit` in place of a
-/// member's own, resolved as [`effective_limit`].
-pub fn shepherd_limit(config: &Path, model: Option<&str>) -> Result<u64> {
+/// member's own, resolved as [`effective_limit`]. A [`Grown`] one's pin is the
+/// shepherd's own key even when inherited, so it leaves the members' alone.
+pub fn shepherd_limit(config: &Path, model: Option<&str>) -> Result<SessionLimit> {
     let file = config::read(config)?;
     let own = file.shepherd.as_ref().and_then(|s| s.context_limit);
-    Ok(file.limit(own, file.window(model).tokens))
+    let window = file.window(model);
+    let grown = file.grown(own, &window).map(|grown| Grown {
+        own_set: Some("loopherd config set shepherd.context_limit".into()),
+        ..grown
+    });
+    Ok(SessionLimit {
+        tokens: file.limit(own, window.tokens),
+        grown,
+        window,
+    })
 }
 
 /// The highest limit a member may take: 80% of `config`'s `context_window`,
@@ -283,7 +302,7 @@ impl ConfigFile {
             model: model.clone(),
             before,
             now,
-            set: "loopherd config set default_context_limit".into(),
+            own_set: None,
         })
     }
 
@@ -809,7 +828,7 @@ pub struct ShepherdCheck<'a> {
     pub claude_dir: &'a Path,
     pub state: &'a Path,
     /// The limit for the session's model; `None` skips the check.
-    pub limit: &'a dyn Fn(Option<&str>) -> Option<u64>,
+    pub limit: &'a dyn Fn(Option<&str>) -> Option<SessionLimit>,
     /// `$HERDR_PANE_ID` and `$HERDR_SOCKET_PATH`, recorded with the handoff
     /// so a `/clear` there resumes the shepherd.
     pub pane: Option<&'a str>,
@@ -818,8 +837,8 @@ pub struct ShepherdCheck<'a> {
     pub shell_pid: &'a dyn Fn() -> Result<Option<u32>>,
 }
 
-/// The line telling the shepherd to hand off, due until [`Self::mark`].
-pub struct ShepherdHandoff {
+/// A line telling the shepherd of its own context, due until [`Self::mark`].
+pub struct ShepherdLine {
     pub line: String,
     /// The Claude session measured.
     pub session: String,
@@ -828,10 +847,10 @@ pub struct ShepherdHandoff {
     resume: Option<(shepherd_resume::Place, Result<Process, String>)>,
 }
 
-impl ShepherdHandoff {
+impl ShepherdLine {
     #[cfg(test)]
-    pub fn new(line: &str, session: &str, marker: PathBuf) -> ShepherdHandoff {
-        ShepherdHandoff {
+    pub fn new(line: &str, session: &str, marker: PathBuf) -> ShepherdLine {
+        ShepherdLine {
             line: line.into(),
             session: session.into(),
             marker,
@@ -839,7 +858,7 @@ impl ShepherdHandoff {
         }
     }
 
-    /// [`ShepherdHandoff::new`] that records `place` for the resume.
+    /// [`ShepherdLine::new`] that records `place` for the resume.
     #[cfg(test)]
     pub fn resuming(
         line: &str,
@@ -847,9 +866,9 @@ impl ShepherdHandoff {
         marker: PathBuf,
         place: shepherd_resume::Place,
     ) -> Self {
-        ShepherdHandoff {
+        ShepherdLine {
             resume: Some((place, Ok(Process { pid: 1, start: 1 }))),
-            ..ShepherdHandoff::new(line, session, marker)
+            ..ShepherdLine::new(line, session, marker)
         }
     }
 
@@ -870,25 +889,26 @@ impl ShepherdHandoff {
                 ));
             }
         }
-        let dir = self.marker.parent().expect("a marker is in handoff-asked");
+        let dir = self
+            .marker
+            .parent()
+            .expect("a marker is in a dir of the state dir");
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         fs::write(&self.marker, "").with_context(|| format!("create {}", self.marker.display()))
     }
 }
 
-/// `shepherd handoff <n>k over <limit>k` when the caller's Claude session is
-/// past `limit` and hasn't been told yet; nothing when the session or its
-/// transcript can't be found.
-pub fn shepherd_handoff(check: &ShepherdCheck) -> Option<ShepherdHandoff> {
-    let pid = process::claude_pid(check.procs, check.claude_pid, check.me)?;
-    let session = session_of(check.procs, pid, check.claude_dir)?;
-    let marker = check.state.join("handoff-asked").join(&session);
-    if marker.exists() {
-        return None;
-    }
-    let turn = last_turn(&transcript_of(check.claude_dir, &session)?)?;
-    let limit = (check.limit)(turn.model.as_deref())?;
-    let tokens = turn.tokens;
+/// The lines the caller's Claude session is due and hasn't been told yet:
+/// `shepherd context limit …` when `limit` is [`Grown`], then `shepherd
+/// handoff <n>k over <limit>k` when it is past `limit`; none when the session
+/// or its transcript can't be found.
+pub fn shepherd_lines(check: &ShepherdCheck) -> Vec<ShepherdLine> {
+    let Some((pid, session, turn)) = shepherd_turn(check) else {
+        return vec![];
+    };
+    let Some(limit) = (check.limit)(turn.model.as_deref()) else {
+        return vec![];
+    };
     let place = || {
         Some(shepherd_resume::Place {
             pane: check.pane?.to_string(),
@@ -899,15 +919,39 @@ pub fn shepherd_handoff(check: &ShepherdCheck) -> Option<ShepherdHandoff> {
             },
         })
     };
-    (tokens > limit).then(|| ShepherdHandoff {
-        line: format!("shepherd handoff {}k over {}k", tokens / 1000, limit / 1000),
+    let grown_marker = check.state.join("grown-noted").join(&session);
+    let grown = limit
+        .grown
+        .filter(|_| !grown_marker.exists())
+        .map(|grown| ShepherdLine {
+            line: format!("shepherd {}; {}", grown.detail(), grown.fix()),
+            session: session.clone(),
+            marker: grown_marker,
+            resume: None,
+        });
+    let marker = check.state.join("handoff-asked").join(&session);
+    let handoff = (turn.tokens > limit.tokens && !marker.exists()).then(|| ShepherdLine {
+        line: format!(
+            "shepherd handoff {}k over {}k",
+            turn.tokens / 1000,
+            limit.tokens / 1000
+        ),
         session,
         marker,
         resume: place().map(|place| {
             let shell = pane_shell(check, pid);
             (place, shell)
         }),
-    })
+    });
+    grown.into_iter().chain(handoff).collect()
+}
+
+/// The caller's Claude, its session and that session's last turn.
+fn shepherd_turn(check: &ShepherdCheck) -> Option<(u32, String, Turn)> {
+    let pid = process::claude_pid(check.procs, check.claude_pid, check.me)?;
+    let session = session_of(check.procs, pid, check.claude_dir)?;
+    let turn = last_turn(&transcript_of(check.claude_dir, &session)?)?;
+    Some((pid, session, turn))
 }
 
 /// The pane's shell, when it is `claude` or an ancestor of it; a live
@@ -1064,7 +1108,11 @@ mod tests {
                 lead,
                 "{window}"
             );
-            assert_eq!(shepherd_limit(&path, None).unwrap(), shepherd, "{window}");
+            assert_eq!(
+                shepherd_limit(&path, None).unwrap().tokens,
+                shepherd,
+                "{window}"
+            );
         }
     }
 
@@ -1079,7 +1127,11 @@ mod tests {
                 limit,
                 "{window}"
             );
-            assert_eq!(shepherd_limit(&path, None).unwrap(), limit, "{window}");
+            assert_eq!(
+                shepherd_limit(&path, None).unwrap().tokens,
+                limit,
+                "{window}"
+            );
         }
         let (_dir, path) = config(Some("context_window = 2000000\n"));
         assert_eq!(
@@ -1120,17 +1172,17 @@ mod tests {
     #[test]
     fn the_shepherds_limit_is_its_own_else_the_default_capped_at_80_percent() {
         let (_dir, path) = config(None);
-        assert_eq!(shepherd_limit(&path, None).unwrap(), 160_000);
+        assert_eq!(shepherd_limit(&path, None).unwrap().tokens, 160_000);
         let (_dir, path) = config(Some("[shepherd]\ncontext_limit = 120000\n"));
-        assert_eq!(shepherd_limit(&path, None).unwrap(), 120_000);
+        assert_eq!(shepherd_limit(&path, None).unwrap().tokens, 120_000);
         let (_dir, path) = config(Some(
             "default_context_limit = 90000\ncontext_window = 1000000\n",
         ));
-        assert_eq!(shepherd_limit(&path, None).unwrap(), 90_000);
+        assert_eq!(shepherd_limit(&path, None).unwrap().tokens, 90_000);
         let (_dir, path) = config(Some(
             "default_context_limit = 90000\ncontext_window = 1000000\n[shepherd]\ncontext_limit = 900000\n",
         ));
-        assert_eq!(shepherd_limit(&path, None).unwrap(), 800_000);
+        assert_eq!(shepherd_limit(&path, None).unwrap().tokens, 800_000);
     }
 
     #[test]
@@ -1212,6 +1264,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -2185,7 +2238,10 @@ mod tests {
             [
                 "my context limit 65% is 650000 tokens, up from 130000, now that loopherd knows \
               claude-opus-5-6's 1000000-token window; pin it in tokens with `loopherd config set \
-              default_context_limit 130000`, or keep the new one with `loopherd config set \
+              default_context_limit 130000`, which also lowers the limit on models that already \
+              had a 1000000-token window, or put only claude-opus-5-6 back on its old window with \
+              `loopherd config set context_windows.claude-opus-5-6 200000`, or keep the new one \
+              with `loopherd config set \
               context_windows.claude-opus-5-6 1000000`"
             ]
         );
@@ -2259,14 +2315,45 @@ mod tests {
     }
 
     #[test]
+    fn a_default_limits_pin_says_what_else_it_lowers_and_offers_one_for_the_model_alone() {
+        let model = "claude-opus-5-6";
+        let (_dir, path) = config(Some("default_context_limit = \"65%\"\n"));
+        let grown = effective_limit(None, &path, Some(model)).unwrap().grown;
+        let fix = grown.unwrap().fix();
+        assert!(
+            fix.contains(
+                "`loopherd config set default_context_limit 130000`, which also lowers the limit \
+                 on models that already had a 1000000-token window"
+            ),
+            "{fix}"
+        );
+        assert!(
+            fix.contains("`loopherd config set context_windows.claude-opus-5-6 200000`"),
+            "{fix}"
+        );
+
+        let narrowed =
+            "default_context_limit = \"65%\"\n[context_windows]\nclaude-opus-5-6 = 200000\n";
+        fs::write(&path, narrowed).unwrap();
+        let limit = |model| effective_limit(None, &path, Some(model)).unwrap();
+        assert_eq!(limit(model).tokens, 130_000);
+        assert_eq!(limit(model).grown, None);
+        assert_eq!(limit("claude-opus-5-5").tokens, 650_000);
+    }
+
+    #[test]
     fn the_shepherds_limit_follows_its_sessions_model() {
         let (_dir, path) = config(None);
         assert_eq!(
-            shepherd_limit(&path, Some("claude-opus-5-5")).unwrap(),
+            shepherd_limit(&path, Some("claude-opus-5-5"))
+                .unwrap()
+                .tokens,
             250_000
         );
         assert_eq!(
-            shepherd_limit(&path, Some("claude-haiku-4-5")).unwrap(),
+            shepherd_limit(&path, Some("claude-haiku-4-5"))
+                .unwrap()
+                .tokens,
             160_000
         );
     }
@@ -2314,6 +2401,12 @@ mod shepherd_tests {
     use crate::process::FakeProcs;
 
     const SESSION: &str = "d7acc609-7ff5-45ff-84c9-c4b088fb954e";
+
+    fn only_line(check: &ShepherdCheck) -> Option<ShepherdLine> {
+        let mut lines = shepherd_lines(check);
+        assert!(lines.len() <= 1);
+        lines.pop()
+    }
 
     /// The shepherd's Claude (30, started at 300) in a herdr pane, running
     /// `sh` (35) running the watch (36), with its session file and transcript.
@@ -2369,13 +2462,13 @@ mod shepherd_tests {
         }
 
         fn check_from(&self, env: Option<&str>, limit: u64) -> Option<String> {
-            let handoff = shepherd_handoff(&ShepherdCheck {
+            let handoff = only_line(&ShepherdCheck {
                 procs: &self.procs,
                 claude_pid: env,
                 me: 36,
                 claude_dir: &self.claude(),
                 state: &self.state(),
-                limit: &|_| Some(limit),
+                limit: &|_| fixed_limit(limit)(None).ok(),
                 pane: Some("w1:p1"),
                 socket: Some(Path::new("/run/herdr.sock")),
                 shell_pid: &|| Ok(self.shell_pid),
@@ -2481,13 +2574,13 @@ mod shepherd_tests {
                 me: 36,
                 claude_dir: &claude,
                 state: &state,
-                limit: &|_| Some(160_000),
+                limit: &|_| fixed_limit(160_000)(None).ok(),
                 pane: Some("w1:p1"),
                 socket: Some(Path::new("/run/herdr.sock")),
                 shell_pid: &shell_pid,
             };
             let mut warned = vec![];
-            shepherd_handoff(&check)
+            only_line(&check)
                 .unwrap()
                 .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
                     warned.push(w)
@@ -2520,12 +2613,12 @@ mod shepherd_tests {
                 me: 36,
                 claude_dir: &claude,
                 state: &state,
-                limit: &|_| Some(100_000),
+                limit: &|_| fixed_limit(100_000)(None).ok(),
                 pane,
                 socket,
                 shell_pid: &|| Ok(Some(20)),
             };
-            shepherd_handoff(&check)
+            only_line(&check)
                 .unwrap()
                 .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
                     panic!("{w}")
@@ -2547,13 +2640,13 @@ mod shepherd_tests {
             me: 36,
             claude_dir: &claude,
             state: &state,
-            limit: &|_| Some(160_000),
+            limit: &|_| fixed_limit(160_000)(None).ok(),
             pane: Some("w1:p1"),
             socket: Some(Path::new("/run/herdr.sock")),
             shell_pid: &|| Ok(Some(20)),
         };
         let mut warned = vec![];
-        shepherd_handoff(&check)
+        only_line(&check)
             .unwrap()
             .mark(EmbeddedAuthority::at(&state).shepherd(), &mut |w| {
                 warned.push(w)
@@ -2561,7 +2654,80 @@ mod shepherd_tests {
             .unwrap();
         assert_eq!(warned.len(), 1, "{warned:?}");
         assert!(warned[0].contains("shepherd.json"), "{warned:?}");
-        assert!(shepherd_handoff(&check).is_none());
+        assert!(only_line(&check).is_none());
+    }
+
+    fn shepherd_told(s: &Shepherd, config: &str) -> Vec<String> {
+        let path = s.dir.path().join("config.toml");
+        fs::write(&path, config).unwrap();
+        let lines = shepherd_lines(&ShepherdCheck {
+            procs: &s.procs,
+            claude_pid: Some("30"),
+            me: 36,
+            claude_dir: &s.claude(),
+            state: &s.state(),
+            limit: &|_| shepherd_limit(&path, Some("claude-opus-5-6")).ok(),
+            pane: None,
+            socket: None,
+            shell_pid: &|| Ok(None),
+        });
+        lines
+            .into_iter()
+            .map(|line| {
+                let said = line.line.clone();
+                let authority = EmbeddedAuthority::at(&s.state());
+                line.mark(authority.shepherd(), &mut |w| panic!("{w}"))
+                    .unwrap();
+                said
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_grown_percentage_limit_is_told_to_the_shepherd_once_per_session_naming_its_own_pin() {
+        for config in [
+            "default_context_limit = \"65%\"\n",
+            "default_context_limit = 90000\n[shepherd]\ncontext_limit = \"65%\"\n",
+        ] {
+            let s = Shepherd::new(20_000);
+            let told = shepherd_told(&s, config);
+            let [line] = told.as_slice() else {
+                panic!("{told:?}");
+            };
+            assert!(
+                line.starts_with("shepherd context limit 65% is 650000 tokens, up from 130000"),
+                "{line}"
+            );
+            assert!(
+                line.contains("`loopherd config set shepherd.context_limit 130000`"),
+                "{line}"
+            );
+            assert_eq!(shepherd_told(&s, config), Vec::<String>::new());
+            s.session_file(30, "after-clear", "300");
+            s.transcript("after-clear", 20_000);
+            assert_eq!(shepherd_told(&s, config).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_shepherds_limit_pinned_in_tokens_or_by_its_models_window_is_not_told_as_grown() {
+        for config in [
+            "default_context_limit = \"65%\"\n[shepherd]\ncontext_limit = 130000\n",
+            "default_context_limit = \"65%\"\n[context_windows]\nclaude-opus-5-6 = 1000000\n",
+        ] {
+            assert_eq!(
+                shepherd_told(&Shepherd::new(20_000), config),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn a_shepherd_past_its_grown_limit_is_told_of_it_before_its_handoff_line() {
+        let told = shepherd_told(&Shepherd::new(700_000), "default_context_limit = \"65%\"\n");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].starts_with("shepherd context limit"), "{told:?}");
+        assert_eq!(told[1], "shepherd handoff 700k over 650k");
     }
 
     #[test]
@@ -2581,13 +2747,13 @@ mod shepherd_tests {
             me: 36,
             claude_dir: &claude,
             state: &state,
-            limit: &|_| Some(100_000),
+            limit: &|_| fixed_limit(100_000)(None).ok(),
             pane: None,
             socket: None,
             shell_pid: &|| Ok(Some(20)),
         };
-        assert!(shepherd_handoff(&check).is_some());
-        assert!(shepherd_handoff(&check).is_some());
+        assert!(only_line(&check).is_some());
+        assert!(only_line(&check).is_some());
     }
 
     #[test]

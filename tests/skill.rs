@@ -500,7 +500,7 @@ const GATHER_MINORS_ONCE: [&str; 7] = [
     "Gather minors and nits once, at the first of: the PR passes, you write its merge question, the human answers its round-limit question with merge as-is, or it merges",
     "when the human merges while a review is still running, wait for that post-merge verification to finish, so its minors are gathered too",
     "Gather from every round's review file, not only the last one, into one follow-up and one nit comment",
-    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
+    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment on the card (on PR <n> where the tracker has no comments) routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -620,7 +620,7 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "A round whose blocking findings are all downgraded or dropped passes",
     "There is no fix-now bucket",
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
-    "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
+    "The one gathered nit comment lists each minor's follow-up key, or the PR it went into, each nit and each drop with its reason; there is no separate triage comment",
     "The human reverses a triage call by telling the shepherd",
     "A finding ruled in a review file's `## Pushback` is never re-sorted or dropped on any ground: a rejected one is forwarded as blocking with its ruling, and one accepted on (b) stays a minor through the gathering and is never raised back as an unfixed earlier blocker",
     "Only the human reverses a ruling, by telling the shepherd",
@@ -779,6 +779,18 @@ fn a_pr_closed_unmerged_closes_the_follow_up_gathered_for_it() {
 }
 
 #[test]
+fn the_lead_cores_after_merge_points_to_the_closed_pr_rule() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let brief = flat_section(&printed, "**Task life:**", "6. **Handoff:**");
+    let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
+    assert!(
+        lead.contains("For a PR closed unmerged, follow Verify in `loopherd docs lead-review`"),
+        "{lead}"
+    );
+}
+
+#[test]
 fn the_lead_section_says_what_a_post_merge_verification_is() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
@@ -820,10 +832,11 @@ fn a_handoff_lists_a_still_running_post_merge_verification_under_state() {
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert!(
         handoffs.contains(
-            "once any post-merge verification finishes (if one is still running, skip that PR's cleanup and list its directory under State as needing that verification rerun), then stop"
+            "If a post-merge verification is still running, still stop (TaskStop) its verifier and every background shell or Monitor for that PR, but skip the gathering and the removal, and list the directory under State as needing that verification rerun"
         ),
         "{handoffs}"
     );
+    assert!(!handoffs.contains("skip that PR's cleanup"), "{handoffs}");
 }
 
 #[test]
@@ -1433,8 +1446,10 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          (`loopherd docs revive`).",
         "A `handoff` without that label, followed by `paused` stops and no `finished` or \
          `start`, is a lead that ran `restart --self` with its watch up (or forgot the label): \
-         `loopherd tell` it to stop its watch and background shells and end its turn, so the \
-         waiter restarts it, or run `loopherd restart <name>` once its stop reads `finished`.",
+         `loopherd tell` it to stop its watch and background shells and end its turn. The waiter \
+         then restarts it only if one is still running (a `restart --self` within its 30 \
+         minutes); otherwise run `loopherd restart <name>` yourself once its stop reads \
+         `finished`.",
         "or a `self-restart` note arrives, restart the lead yourself; the locks make that safe \
          beside a waiter. A note naming a revive's start is the exception: after a revive, \
          forcing it is the human's, only as `loopherd docs revive` says.",

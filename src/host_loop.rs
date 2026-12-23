@@ -145,8 +145,11 @@ impl MembersHost<'_> {
         let mut pushed = PushedAgents::default();
         while !stop.load(Ordering::SeqCst) {
             let agents = pushed.read(self.desk.herdr);
-            let (panes, failed) =
-                self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
+            let Passed {
+                panes,
+                applied,
+                failed,
+            } = self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
             let herds = self.log.herds().unwrap_or_default().into_iter();
             let herds = herds.map(|herd| Published {
@@ -158,7 +161,7 @@ impl MembersHost<'_> {
                 eprintln!("loopherd: {failure}");
             }
             said = failed;
-            self.watch.show(pushed.still_open(panes));
+            self.watch.show(pushed.passed(panes, applied));
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -169,16 +172,15 @@ impl MembersHost<'_> {
     }
 
     /// Syncs the fold, runs the requests addressed here, queues what
-    /// changed, and sends; returns the panes of this machine's unretired
-    /// members and what failed. Until `rebased`, the first fold synced is
-    /// what's taken as last queued.
+    /// changed, and sends. Until `rebased`, the first fold synced is what's
+    /// taken as last queued.
     fn pass(
         &self,
         fold: &mut JoinedAuthority,
         requests: &mut Requests,
         agents: Option<&[Agent]>,
         rebased: &mut bool,
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> Passed {
         let mut failed = vec![];
         let synced = fold.sync();
         match &synced {
@@ -216,12 +218,26 @@ impl MembersHost<'_> {
                 outbox.queue(&hosting, self.dirs.home, agents)
             },
         );
+        let applied = queued.is_ok();
         if let Err(e) = queued {
             failed.push(format!("queue this machine's members' writes: {e:#}"));
         }
         failed.extend(outbox.send(&*self.log, SystemTime::now()));
-        (panes, failed)
+        Passed {
+            panes,
+            applied,
+            failed,
+        }
     }
+}
+
+/// What one [`MembersHost::pass`] did.
+struct Passed {
+    /// The panes of this machine's unretired members.
+    panes: Vec<String>,
+    /// Whether what changed was queued, herdr's answer included.
+    applied: bool,
+    failed: Vec<String>,
 }
 
 /// The herds a host loop follows as their host or their members', one
@@ -342,7 +358,7 @@ mod tests {
         let mut authority = EmbeddedAuthority::at(dir.path());
         authority
             .herds()
-            .create("alpha", "repo = \"/src/app\"\n", &[])
+            .create("alpha", "repo = \"/src/app\"\n", &[], &|| Ok(()))
             .unwrap();
         let record = serde_json::from_value(json!({
             "name": "lh-1", "pane_id": PANE, "session_id": null, "repo": "/r",
@@ -670,5 +686,115 @@ mod tests {
         assert_eq!(again[..2], first);
         assert_eq!(again[2].1, "mailbox_append");
         assert_eq!(again.len(), 3);
+    }
+
+    /// Whether a joined machine sends its member's `blocked` when herdr
+    /// pushes it after `breaks`, with `mends` run once herdr was asked for it.
+    fn a_joined_host_sends_a_push(
+        breaks: impl FnOnce(&FakeHerdr, &Path) + Send,
+        mends: impl FnOnce(&Path) + Send,
+    ) -> bool {
+        use crate::herdr::AgentStatus;
+        use crate::herdr::fake::Which;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "authority:sync-1", defined).unwrap();
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        let record = serde_json::from_value(json!({
+            "name": "pr-7", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "laptop",
+        }))
+        .unwrap();
+        stores.ledger_mut().record(record).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut herdr = FakeHerdr::new(&[("w9", "desk")]).with_live_agent(Some("pr-7"), None, PANE);
+        let counted = asked.clone();
+        herdr.on_agents = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        herdr.set_status("pr-7", AgentStatus::Working);
+        let subscriber = FakeSubscriber::default();
+        let paths = Paths::under(root.path());
+        let host = MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(subscriber.clone()),
+            poll: Duration::from_millis(10),
+        };
+        let within = |limit: Duration, what: &dyn Fn() -> bool| {
+            let given_up = Instant::now() + limit;
+            while !what() && Instant::now() < given_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            what()
+        };
+        let sent = |pane: &str| {
+            let events = log.read_after("alpha", 0).unwrap();
+            events
+                .iter()
+                .any(|e| e.body["verb"] == "pane_state" && e.body["state"] == pane)
+        };
+
+        let stop = AtomicBool::new(false);
+        let stopping = &stop;
+        std::thread::scope(|scope| {
+            let running = scope.spawn(move || host.run(stopping));
+            let started = within(Duration::from_secs(10), &|| {
+                sent("working") && subscriber.open().len() == 2
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            breaks(&herdr, &state);
+            herdr.set_status("pr-7", AgentStatus::Blocked);
+            let before = asked.load(Ordering::SeqCst);
+            subscriber.push(Which::Lifecycle);
+            let read = within(Duration::from_secs(10), &|| {
+                asked.load(Ordering::SeqCst) > before
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            mends(&state);
+            let blocked = within(Duration::from_secs(5), &|| sent("blocked"));
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap().unwrap();
+            assert!(started && read, "started: {started}, read: {read}");
+            blocked
+        })
+    }
+
+    #[test]
+    fn a_joined_host_asks_again_after_a_push_whose_herdr_read_failed() {
+        assert!(a_joined_host_sends_a_push(
+            |herdr, _| herdr.fail_next_agents(1),
+            |_| {}
+        ));
+    }
+
+    #[test]
+    fn a_joined_host_keeps_a_push_its_outbox_couldnt_take() {
+        let ids = |state: &Path| state.join("authority/outbox/ids.json");
+        let kept = std::sync::Mutex::new(vec![]);
+        assert!(a_joined_host_sends_a_push(
+            |_, state| {
+                *kept.lock().unwrap() = std::fs::read(ids(state)).unwrap();
+                std::fs::write(ids(state), "not json").unwrap();
+            },
+            |state| std::fs::write(ids(state), &*kept.lock().unwrap()).unwrap(),
+        ));
     }
 }

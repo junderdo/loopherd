@@ -53,6 +53,9 @@ pub struct Member {
     /// When its host disconnected, while it is; filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreachable_since: Option<String>,
+    /// Whether its host is disconnected only because its loopherd looks out of date.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_out_of_date: bool,
     /// Why this lead runs without its sandbox, guarded by its tool hook alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<String>,
@@ -520,6 +523,7 @@ pub(crate) fn member(
         started_by: record.started_by.clone(),
         host: host.map(str::to_string),
         unreachable_since: None,
+        host_out_of_date: false,
         unsandboxed: record.unsandboxed.clone(),
         sockets_unblocked: record.sockets_unblocked.clone(),
         template: record.template.clone(),
@@ -579,6 +583,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,

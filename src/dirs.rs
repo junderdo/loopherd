@@ -65,10 +65,15 @@ pub fn lasting(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
 /// version manager's per-directory `claude`: `repo`, else a [`lasting`] dir
 /// while it's missing.
 pub fn repo_or_lasting(repo: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-    match repo.is_absolute() && repo.is_dir() {
+    match runs_commands(repo) {
         true => repo.to_path_buf(),
         false => lasting(var),
     }
+}
+
+/// Whether a command can run in `repo`: it's there, and named from the root.
+pub fn runs_commands(repo: &Path) -> bool {
+    repo.is_absolute() && repo.is_dir()
 }
 
 /// A dir that can't be found because the variable it comes from is unset.

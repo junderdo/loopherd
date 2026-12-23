@@ -272,7 +272,8 @@ impl Outbox {
                 Err(
                     e @ (LogError::Transport(_)
                     | LogError::Internal(_)
-                    | LogError::HostNotConnected(_)),
+                    | LogError::HostNotConnected(_)
+                    | LogError::HostOutOfDate(_)),
                 ) => {
                     return Err(anyhow!(e).context(format!("write {write_id}")));
                 }

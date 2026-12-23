@@ -152,3 +152,75 @@ fn a_broker_whose_bin_junction_moved_to_a_new_release_warns_even_inside_it() {
         "the shepherd runs loopherd broker-restart lead-k"
     );
 }
+
+/// A drive letter `subst` maps to a folder until this drops.
+#[cfg(windows)]
+struct MappedDrive(String);
+
+#[cfg(windows)]
+impl MappedDrive {
+    fn of(dir: &Path) -> MappedDrive {
+        ('G'..='Z')
+            .rev()
+            .map(|letter| format!("{letter}:"))
+            .filter(|drive| !Path::new(&format!("{drive}\\")).exists())
+            .find(|drive| {
+                let mapped = Command::new("subst").arg(drive).arg(dir).status();
+                mapped.unwrap().success()
+            })
+            .map(MappedDrive)
+            .expect("a free drive letter")
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MappedDrive {
+    fn drop(&mut self) {
+        let _ = Command::new("subst").args([&self.0, "/D"]).status();
+    }
+}
+
+/// Windows resolves `/proc/self/exe` against the current drive, which for a
+/// broker is its home's.
+#[cfg(windows)]
+#[test]
+fn a_file_at_proc_self_exe_on_the_brokers_drive_is_not_taken_for_its_binary() {
+    let world = World::new();
+    let planted = world.root.path().join("proc/self");
+    fs::create_dir_all(&planted).unwrap();
+    fs::write(planted.join("exe"), "not loopherd").unwrap();
+    fs::create_dir(world.root.path().join("home")).unwrap();
+    let drive = MappedDrive::of(world.root.path());
+    let mut broker = world.command(Path::new(LOOPHERD));
+    broker.env("USERPROFILE", format!("{}\\home", drive.0));
+    let _broker = Broker::start(broker, &world.root.path().join("config"), "lead-k", "k");
+
+    let check = world.broker_check();
+
+    assert_eq!(check, None);
+}
+
+/// The broker looks for an install named `loopherd`, without `.exe`, so only
+/// one of that name shows whether it follows.
+#[cfg(windows)]
+#[test]
+fn a_windows_broker_does_not_try_to_move_onto_a_reinstall() {
+    let mut world = World::new();
+    world.on_path = world.root.path().join("bin");
+    fs::create_dir(&world.on_path).unwrap();
+    let installed = world.on_path.join("loopherd");
+    copied(LOOPHERD, &installed);
+    let _broker = world.start_broker(&installed);
+
+    fs::rename(&installed, world.root.path().join("replaced")).unwrap();
+    copied(LOOPHERD, &installed);
+    let several_idle_looks = std::time::Duration::from_secs(4);
+    std::thread::sleep(several_idle_looks);
+
+    let lock = fs::read_to_string(world.root.path().join("config/broker/lead-k.lock")).unwrap();
+    assert!(lock.lines().any(|l| l.starts_with("file ")), "{lock}");
+    assert!(!lock.lines().any(|l| l.starts_with("failed ")), "{lock}");
+    let mailbox = (world.root.path()).join("state/loopherd/reports/lead-k/mailbox.jsonl");
+    let notes = fs::read_to_string(mailbox).unwrap_or_default();
+    assert_eq!(notes, "");
+}

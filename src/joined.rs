@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{
     Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
-    HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
+    HerdPrompt, Herds, Locks, NewHerdCheck, Paused, ShepherdRecord, Stored,
 };
 use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
@@ -38,7 +38,7 @@ use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output};
-use crate::watch::{NoStarts, WatchLocks};
+use crate::watch::{LeadWatches, NoStarts, WatchLocks};
 
 /// The herd's host keeps this; a joined machine only reads it.
 fn on_the_host(what: &str) -> anyhow::Error {
@@ -205,11 +205,7 @@ impl Place {
     }
 
     fn lock_refused(&self) -> Result<Lock> {
-        let path = self.refused.with_extension("lock");
-        let dir = path.parent().expect("a file is in a folder");
-        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+        lock_briefly(&self.refused.with_extension("lock"))
     }
 
     /// Removes the saved refusal if it is still `seen`, not one another command saved since.
@@ -263,14 +259,52 @@ impl WatchCursors {
         text.trim().parse().ok()
     }
 
-    fn save(&self, herd: &str, seq: u64) -> Result<()> {
+    fn write(&self, herd: &str, seq: u64) -> Result<()> {
         write_replacing(&self.0.join(herd), &format!("{seq}\n"))
     }
 
-    fn save_all(&self, read: &BTreeMap<String, u64>) -> Result<()> {
-        read.iter()
-            .try_for_each(|(herd, seq)| self.save(herd, *seq))
+    fn lock(&self) -> Result<Lock> {
+        lock_briefly(&self.0.join(".lock"))
     }
+
+    /// Moves each herd's cursor up to what was `read`, never back from where
+    /// another watch of this watcher's has moved it.
+    fn save_all(&self, read: &BTreeMap<String, u64>) -> Result<()> {
+        let _held = self.lock()?;
+        for (herd, seq) in read {
+            if self.load(herd).is_none_or(|saved| saved < *seq) {
+                self.write(herd, *seq)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `herd`'s cursor, made at `seq` when there is none.
+    fn load_or_start(&self, herd: &str, seq: u64) -> Result<u64> {
+        let _held = self.lock()?;
+        if let Some(saved) = self.load(herd) {
+            return Ok(saved);
+        }
+        self.write(herd, seq)?;
+        Ok(seq)
+    }
+
+    /// Moves `herd`'s cursor back to `head` if it is still `refused`, one the
+    /// log calls ahead of it, so it is from a log since started afresh.
+    fn move_back(&self, herd: &str, refused: u64, head: u64) -> Result<()> {
+        let _held = self.lock()?;
+        match self.load(herd) == Some(refused) && head < refused {
+            true => self.write(herd, head),
+            false => Ok(()),
+        }
+    }
+}
+
+fn lock_briefly(path: &Path) -> Result<Lock> {
+    let dir = path.parent().expect("a file is in a folder");
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
 /// A herd's state caught up from `synced`, or from a snapshot when there is
@@ -297,6 +331,8 @@ pub struct JoinedAuthority {
     log: Arc<dyn HerdLog>,
     /// This machine's state dir, which holds its outbox.
     state: PathBuf,
+    /// This machine's host label, which its own members' records name.
+    label: Option<String>,
     place: Place,
     herds: BTreeMap<String, Synced>,
     ledger: FoldLedger,
@@ -315,6 +351,7 @@ impl JoinedAuthority {
         JoinedAuthority {
             log,
             state: state.to_path_buf(),
+            label: None,
             mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
             definitions: FoldHerds::default(),
             place,
@@ -334,8 +371,40 @@ impl JoinedAuthority {
         Ok(Self::new(log, &state, key))
     }
 
+    /// This, read on the machine labelled `label`.
+    pub fn labelled(self, label: Option<String>) -> Self {
+        JoinedAuthority { label, ..self }
+    }
+
     pub fn place(&self) -> &Place {
         &self.place
+    }
+
+    fn hosted_here(&self, record: &AgentRecord) -> bool {
+        record.host.is_some() && record.host == self.label
+    }
+
+    /// The ledger as `status` shows it: a member of this machine's names no
+    /// host, so its state shows, unless its herd's log says this machine is
+    /// disconnected, which leaves the last state sent too old to show.
+    fn shown_ledger(&self) -> FoldLedger {
+        let away = self.away();
+        let disconnected = |record: &AgentRecord| {
+            let herd = record.herd.as_deref().and_then(|herd| away.herd(herd));
+            let host = record.host.as_deref();
+            herd.zip(host)
+                .is_some_and(|(herd, host)| herd.disconnected_since(host).is_some())
+        };
+        let mut entries = self.ledger.entries.clone();
+        for record in entries.values_mut() {
+            if self.hosted_here(record) && !disconnected(record) {
+                record.host = None;
+            }
+        }
+        FoldLedger {
+            entries,
+            panes: self.ledger.panes.clone(),
+        }
     }
 
     /// Has the host run `request` in `herd`, as [`requests::send`] does. A
@@ -874,12 +943,6 @@ impl Ledger for FoldLedger {
 #[derive(Debug, Clone)]
 pub struct CopiedMailboxes(FileMailboxes);
 
-impl CopiedMailboxes {
-    pub fn dir(&self) -> &Path {
-        self.0.dir()
-    }
-}
-
 impl Mailboxes for CopiedMailboxes {
     fn has(&self, name: &str) -> bool {
         self.0.has(name)
@@ -1029,7 +1092,13 @@ impl Herds for FoldHerds {
         Err(on_the_host("its herd files"))
     }
 
-    fn create(&self, _: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+    fn create(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[(&Path, &str)],
+        _: NewHerdCheck<'_>,
+    ) -> Result<Created> {
         Err(on_the_host("its herd files"))
     }
 
@@ -1168,12 +1237,12 @@ pub struct PaneStates<'a> {
 impl<'a> PaneStates<'a> {
     /// The panes of the members read as on no named host; one that names its
     /// host shows that instead, and its pane would only count as a stray.
-    pub fn of(authority: &'a JoinedAuthority) -> Self {
-        let entries = authority.ledger.entries.iter();
+    fn of(ledger: &'a FoldLedger) -> Self {
+        let entries = ledger.entries.iter();
         let unplaced = entries.filter(|(_, record)| record.host.is_none());
         PaneStates {
             entries: unplaced.map(|(n, r)| (n.clone(), r.clone())).collect(),
-            panes: &authority.ledger.panes,
+            panes: &ledger.panes,
         }
     }
 }
@@ -1441,21 +1510,40 @@ fn herds_status(
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
+    let ledger = authority.shown_ledger();
     crate::status::status(
-        &PaneStates::of(authority),
-        authority.ledger(),
+        &PaneStates::of(&ledger),
+        &ledger,
         &pauses,
         None,
         options,
         format,
         Some(&subagents),
-        &WatchLocks::beside(&authority.mailboxes),
+        &OwnLeadWatches {
+            authority,
+            locks: WatchLocks::in_state(&authority.state),
+        },
         &away,
         Some(&crate::shepherds::Shepherds {
             herds: authority.herds(),
             checks: None,
         }),
     )
+}
+
+/// The watches of this machine's own leads. Their locks are host-local
+/// (D221), so another machine's lead may be watching for all this one knows.
+struct OwnLeadWatches<'a> {
+    authority: &'a JoinedAuthority,
+    locks: WatchLocks,
+}
+
+impl LeadWatches for OwnLeadWatches<'_> {
+    fn may_run(&self, lead: &str) -> bool {
+        let record = self.authority.ledger.entries.get(lead);
+        let own = record.is_some_and(|record| self.authority.hosted_here(record));
+        !own || self.locks.may_run(lead)
+    }
 }
 
 /// Opens a follow of a herd's log after a cursor.
@@ -1506,8 +1594,8 @@ const RESTART_POLL: Duration = Duration::from_secs(2);
 /// watcher's cursor, until a member's report, stop, block or gone,
 /// a pane herdr shows blocked or gone, or a finished request wakes it, or
 /// `timeout` passes (`None`). A herd it watches for the first time starts
-/// from now. A watch that ends with nothing to print moves the cursor past
-/// what it read.
+/// from now, or for a lead from this machine's shepherd's cursor. A watch
+/// that ends with nothing to print moves the cursor past what it read.
 pub fn watch(
     authority: &mut JoinedAuthority,
     follows: Arc<Follows>,
@@ -1535,6 +1623,7 @@ pub fn watch(
         );
     }
     let cursors = authority.place().watch_cursors(watcher.lead);
+    let shepherds_cursors = authority.place().watch_cursors(None);
     let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
         .states()
@@ -1557,14 +1646,11 @@ pub fn watch(
         });
     };
     let mut read = BTreeMap::new();
+    let mut started = BTreeMap::new();
     for (herd, head) in &heads {
-        let cursor = match cursors.load(herd) {
-            Some(cursor) => cursor,
-            None => {
-                cursors.save(herd, *head)?;
-                *head
-            }
-        };
+        let first = shepherds_cursors.load(herd).unwrap_or(*head);
+        let cursor = cursors.load_or_start(herd, first)?;
+        started.insert(herd.clone(), cursor);
         read.insert(herd.clone(), cursor);
         start(herd, cursor);
     }
@@ -1644,10 +1730,18 @@ pub fn watch(
                     let host = event.body["host"].as_str().map(str::to_string);
                     followed.insert((herd.clone(), event.seq), host);
                 }
-                let mut woken = match watcher.lead.is_none() && leads.handle(&herd, &event.body) {
-                    true => vec![],
-                    false => wake_lines(&herd, &event.body),
-                };
+                let mut woken = wake_lines(&herd, &event.body);
+                let left_to_lead = watcher.lead.is_none() && leads.handle(&herd, &event.body);
+                if left_to_lead && !woken.is_empty() {
+                    woken.clear();
+                    // A lead with no cursor yet would start past this news and never see it.
+                    for lead in leads.of(&herd) {
+                        if !leads_elsewhere.contains_key(lead) {
+                            let cursors = authority.place().watch_cursors(Some(lead));
+                            cursors.load_or_start(&herd, event.seq - 1)?;
+                        }
+                    }
+                }
                 if let (Some(first), Some(host)) = (
                     woken.first_mut(),
                     handed_off_elsewhere(&event.body, &leads_elsewhere),
@@ -1669,8 +1763,11 @@ pub fn watch(
                 leads.restart(&herd, &snapshot.state["ledger"]);
                 read.insert(herd, snapshot.cursor);
             }
-            Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
+            Err(e @ (LogError::CursorAhead { .. } | LogError::CursorCompacted { .. })) => {
                 let head = heads[&herd];
+                if matches!(e, LogError::CursorAhead { .. }) {
+                    cursors.move_back(&herd, started[&herd], head)?;
+                }
                 read.insert(herd.clone(), head);
                 start(&herd, head);
             }
@@ -1723,6 +1820,10 @@ impl Leads {
                 self.note(herd, &record);
             }
         }
+    }
+
+    fn of(&self, herd: &str) -> impl Iterator<Item = &str> {
+        self.0.get(herd).into_iter().flatten().map(String::as_str)
     }
 
     /// Whether `body` is news of a member that `herd`'s lead handles, not the shepherd.
@@ -3054,18 +3155,14 @@ mod watch_tests {
         set_member(&desktop, "alpha", lead_record("lead-alpha", None));
         set_member(&desktop, "alpha", worker_record("lh-1"));
         let state = TempDir::new().unwrap();
-        let the_lead = Watcher {
-            lead: Some("lead-alpha"),
-            ..ON_THE_LAPTOP
-        };
         assert_eq!(watched(&desktop, state.path(), &[]), None);
-        assert_eq!(watched_by(&the_lead, &desktop, state.path(), &[]), None);
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
 
         desktop.pane("alpha", "lh-1", "blocked");
         assert_eq!(watched(&desktop, state.path(), &[]), None);
 
         assert_eq!(
-            watched_by(&the_lead, &desktop, state.path(), &[]).unwrap(),
+            watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap(),
             ["lh-1 blocked (herd alpha)"]
         );
     }
@@ -3110,6 +3207,99 @@ mod watch_tests {
 
             assert_eq!(wake.unwrap().unwrap().lines[0], expected);
         }
+    }
+
+    const THE_LEAD: Watcher = Watcher {
+        lead: Some("lead-alpha"),
+        ..ON_THE_LAPTOP
+    };
+
+    #[test]
+    fn a_leads_first_watch_starts_from_the_shepherds_cursor() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        desktop.pane("alpha", "lh-1", "blocked");
+
+        assert_eq!(
+            watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap(),
+            ["lh-1 blocked (herd alpha)"]
+        );
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_report_from_before_its_herd_was_led_wakes_the_new_leads_watch_after_the_shepherds_passed_it()
+     {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let done = entry(Body::report(Kind::Done, "PR #7 is up"));
+        desktop.mailbox("alpha", "lh-1", 0, done);
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let lines = watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap();
+        assert!(lines[0].starts_with("lh-1 done"), "{lines:?}");
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn the_shepherds_watch_never_moves_a_cursor_a_lead_already_has() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop.pane("alpha", "lh-1", "blocked");
+        assert!(watched_by(&THE_LEAD, &desktop, state.path(), &[]).is_some());
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn watches_saving_one_cursor_at_once_all_succeed_and_leave_the_newest() {
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &PIN);
+
+        thread::scope(|scope| {
+            for watch in 0..8 {
+                let cursors = place.watch_cursors(None);
+                scope.spawn(move || {
+                    for seq in (1..=20).rev() {
+                        let read = BTreeMap::from([("alpha".to_string(), seq * 8 + watch)]);
+                        cursors.save_all(&read).unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(place.watch_cursors(None).load("alpha"), Some(20 * 8 + 7));
+    }
+
+    #[test]
+    fn a_cursor_from_a_log_since_started_afresh_moves_back_to_its_head() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &PIN);
+        let read = BTreeMap::from([("alpha".to_string(), 40)]);
+        place.watch_cursors(None).save_all(&read).unwrap();
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        assert_eq!(place.watch_cursors(None).load("alpha"), Some(1));
+        desktop.pane("alpha", "lh-1", "blocked");
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            ["lh-1 blocked (herd alpha)"]
+        );
     }
 
     #[test]
@@ -3711,11 +3901,13 @@ mod status_tests {
         );
     }
 
-    #[test]
-    fn status_reads_a_leads_watch_from_the_lock_beside_the_copied_mailboxes() {
+    /// `lead-alpha`'s row in `status` on the laptop, whose state dir is `state`:
+    /// idle since a paused stop long ago, and hosted on `host`.
+    fn parked_lead_row(state: &Path, host: Option<&str>, more: &[Value]) -> String {
         let log = Arc::new(InProcessLog::new(herd_state::fold));
         let mut lead = record("lead-alpha");
         lead["role"] = json!("lead");
+        lead["host"] = json!(host);
         let working = Background {
             subagents: 1,
             ..Default::default()
@@ -3736,26 +3928,58 @@ mod status_tests {
             json!({"kind": "pane.state", "member": "lead-alpha", "state": "idle"}),
             json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": stop}),
         ];
-        for (n, event) in events.into_iter().enumerate() {
-            log.append("alpha", &format!("authority:sync-{n}"), event)
+        for (n, event) in events.iter().chain(more).enumerate() {
+            log.append("alpha", &format!("authority:sync-{n}"), event.clone())
                 .unwrap();
         }
+        let mut joined =
+            JoinedAuthority::new(log, state, &[1; 32]).labelled(Some("laptop".to_string()));
+        let format = Format::Text { color: false };
+        let out = status(&mut joined, Options::default(), format).unwrap();
+        let row = out.stdout.lines().find(|l| l.contains("lead-alpha"));
+        row.unwrap().to_string()
+    }
+
+    #[test]
+    fn status_shows_this_machines_lead_stalled_only_while_no_watch_holds_its_lock() {
         let state = TempDir::new().unwrap();
-        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
-        let mut lead_row = || {
-            let format = Format::Text { color: false };
-            let out = status(&mut joined, Options::default(), format).unwrap();
-            let row = out.stdout.lines().find(|l| l.contains("lead-alpha"));
-            row.unwrap().to_string()
-        };
-        let unwatched = lead_row();
-        assert!(unwatched.contains("  stalled "), "{unwatched}");
+        let row = || parked_lead_row(state.path(), Some("laptop"), &[]);
+        assert!(row().contains("  stalled "), "{}", row());
 
-        let mailboxes = Place::new(state.path(), &[1; 32]).mailboxes;
-        let lock = fs::File::create(mailboxes.join("watch-lead-alpha.lock")).unwrap();
-        let _watching = crate::lock::Lock::try_take(lock).unwrap().unwrap();
+        let watching = WatchLocks::in_state(state.path())
+            .hold_lead("lead-alpha")
+            .unwrap();
+        assert!(row().contains("  idle  "), "{}", row());
 
-        let watched = lead_row();
-        assert!(watched.contains("  idle  "), "{watched}");
+        drop(watching);
+        assert!(row().contains("  stalled "), "{}", row());
+    }
+
+    #[test]
+    fn status_never_shows_a_lead_on_another_machine_stalled_since_its_lock_cant_be_read_here() {
+        let row = |host| parked_lead_row(TempDir::new().unwrap().path(), host, &[]);
+
+        let on_the_herds_host = row(None);
+        let on_a_tablet = row(Some("tablet"));
+
+        assert!(
+            on_the_herds_host.contains("  idle  "),
+            "{on_the_herds_host}"
+        );
+        assert!(on_a_tablet.contains("  on tablet  "), "{on_a_tablet}");
+    }
+
+    #[test]
+    fn status_shows_this_machines_members_unreachable_while_their_states_arent_sent() {
+        let state = TempDir::new().unwrap();
+        let disconnected = json!({"kind": "host.state", "host": "laptop", "connected": false,
+            "since": "2026-12-19T10:00:00Z"});
+
+        let row = parked_lead_row(state.path(), Some("laptop"), &[disconnected]);
+
+        assert!(
+            row.contains("on laptop, unreachable since 2026-12-19T10:00:00Z"),
+            "{row}"
+        );
     }
 }

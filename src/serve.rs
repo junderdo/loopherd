@@ -60,7 +60,11 @@ pub struct Config {
     pub dir: PathBuf,
     pub log: Arc<dyn HerdLog>,
     pub request_timeout: Duration,
+    /// Whether this machine defines a herd itself, so its own publisher alone writes the herd's state.
+    pub defines: Defines,
 }
+
+pub type Defines = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
 
 pub struct Running {
     addrs: Vec<SocketAddr>,
@@ -77,7 +81,7 @@ pub fn start(config: Config) -> Result<Running> {
     trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
-        hosts: socket::Hosts::new(label),
+        hosts: socket::Hosts::new(label, config.defines),
         trust,
         log: config.log,
         request_timeout: config.request_timeout,
@@ -288,10 +292,16 @@ impl Shared {
             }
             ("GET", ["v1", "phone", "state"]) => {
                 let since = http::query_value(query, "since");
-                let mut state = phone::state(self.log.as_ref(), holder.role, since.as_deref())?;
+                let mut state = phone::state(
+                    self.log.as_ref(),
+                    &self.hosts.publishers,
+                    holder.role,
+                    since.as_deref(),
+                )?;
                 let (_, now) = self.authorize(head)?;
                 if now.role != holder.role {
-                    state = phone::state(self.log.as_ref(), now.role, None)?;
+                    state =
+                        phone::state(self.log.as_ref(), &self.hosts.publishers, now.role, None)?;
                 }
                 http::reply_json(stream, 200, &state);
                 Ok(None)
@@ -300,7 +310,12 @@ impl Shared {
                 let seq = seq
                     .parse()
                     .map_err(|_| http::Failure::new(404, "not_found", "no such path"))?;
-                let answer = phone::answer(self.log.as_ref(), &herd_name(raw)?, seq)?;
+                let answer = phone::answer(
+                    self.log.as_ref(),
+                    &self.hosts.publishers,
+                    &herd_name(raw)?,
+                    seq,
+                )?;
                 self.authorize(head)?;
                 http::reply_json(stream, 200, &answer);
                 Ok(None)

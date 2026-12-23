@@ -1,6 +1,6 @@
 //! Turns a request to stop (SIGINT or SIGTERM, or Ctrl+C or Ctrl+Break on a
 //! Windows console) into a flag a loop checks, so it can stop between steps;
-//! or, for a broker on a console of its own, into nothing.
+//! or, for a broker or a restart waiter on a console of its own, into nothing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -68,8 +68,9 @@ fn install() -> Result<()> {
 }
 
 /// Keeps Ctrl+C and Ctrl+Break from ending this process when it starts alone
-/// on its console, as a detached broker does: only a console program it runs
-/// could send them. On a console it shares, as a terminal's, they still end it.
+/// on its console, as a detached broker or restart waiter does: only a console
+/// program it runs could send them. On a console it shares, as a terminal's,
+/// they still end it.
 #[cfg(windows)]
 pub fn ignore_on_a_console_of_its_own() -> Result<()> {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;

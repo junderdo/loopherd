@@ -981,3 +981,30 @@ fn the_sandbox_is_probed_with_the_claude_the_herds_repo_pins() {
     let out = stdout(&s.doctor(&["--verbose", "gone"]));
     assert!(out.contains("\"2.0.0\" is older"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn herds_on_several_repos_each_get_a_sandbox_check_with_the_claude_their_repo_resolves() {
+    let s = sandbox(Some("0.9.5"));
+    pin_claude_per_directory(&s);
+    let pinned = s.dir.path().join("pinned");
+    let old = s.dir.path().join("old");
+    fs::create_dir_all(&pinned).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::write(pinned.join(".tool-versions"), "claude 2.1.319\n").unwrap();
+    herd_in(&s, "pins", &pinned);
+    herd_in(&s, "pins-too", &pinned);
+    herd_in(&s, "lags", &old);
+
+    let out = stdout(&s.doctor(&["--verbose"]));
+    let lines: Vec<&str> = out.lines().filter(|l| l.contains(" sandbox")).collect();
+
+    assert_eq!(lines.len(), 2, "{out}");
+    let failure = format!("failure sandbox {}: can't start: ", old.display());
+    assert!(lines[0].starts_with(&failure), "{out}");
+    assert!(lines[0].contains("\"2.0.0\" is older"), "{out}");
+    assert_eq!(
+        lines[1],
+        format!("ok sandbox {}: can start", pinned.display())
+    );
+}

@@ -8,7 +8,7 @@ use toml_edit::{DocumentMut, Item, Key, Table, TableLike, Value};
 
 use super::{
     CredentialsRefusal, Fix, HerdFile, NEW_CARDS, Paths, check, lead_defaults_or_off, one_default,
-    one_new_tasks, rename_new_cards,
+    one_new_tasks, other_defaults, rename_new_cards,
 };
 use crate::authority::{Backed, Backups};
 use crate::line_ending;
@@ -152,20 +152,22 @@ fn checked(paths: &Paths, herd: &str, file: &Path, original: &str, text: &str) -
     Ok(text)
 }
 
-/// Refuses an edit that leaves `herd` a second default on its repo, unless
-/// `original` was one already: that conflict isn't the edit's to block.
+/// Refuses an edit that makes `herd` conflict with a default herd `original`
+/// didn't: a conflict already there isn't the edit's to block.
 fn introduces_no_second_default(
     paths: &Paths,
     herd: &str,
     original: &str,
     edited: &HerdFile,
 ) -> Result<()> {
-    let refused = one_default(paths, herd, edited);
-    let already = toml::from_str::<HerdFile>(original)
-        .is_ok_and(|was| one_default(paths, herd, &was).is_err());
-    match already {
+    let before = match toml::from_str::<HerdFile>(original) {
+        Ok(was) => other_defaults(paths, herd, &was)?,
+        Err(_) => vec![],
+    };
+    let after = other_defaults(paths, herd, edited)?;
+    match after.iter().all(|other| before.contains(other)) {
         true => Ok(()),
-        false => refused,
+        false => one_default(paths, herd, edited),
     }
 }
 
@@ -447,6 +449,28 @@ merge = false
         set(&paths, "h", "queue.max", "3").unwrap();
 
         assert!(text(&paths).contains("max = 3"), "{}", text(&paths));
+    }
+
+    #[test]
+    fn set_refuses_moving_a_herd_already_a_second_default_onto_another_repos_default() {
+        let conflicting = format!("default = true\n{HERD}");
+        let (_dir, paths) = herds(&conflicting);
+        for (name, repo) in [("a", "/src/repo"), ("c", "/src/other")] {
+            let other = format!("default = true\nrepo = {repo:?}\n");
+            fs::write(paths.herds_dir().join(format!("{name}.toml")), other).unwrap();
+        }
+
+        let err = format!(
+            "{:#}",
+            set(&paths, "h", "repo", "\"/src/other\"").unwrap_err()
+        );
+
+        assert!(
+            err.contains("default: herd c also sets default = true for repo /src/other"),
+            "{err}"
+        );
+        assert_eq!(text(&paths), conflicting);
+        set(&paths, "h", "repo", "\"/src/free\"").unwrap();
     }
 
     #[test]
