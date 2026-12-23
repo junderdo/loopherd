@@ -3583,7 +3583,8 @@ const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
 /// Fails, with `refusal`, when `git_dir`'s `config.worktree` sets anything
 /// but sparse checkout, isn't a plain file, or is past [`CONFIG_WORKTREE_MAX`].
 /// The check's git reads a copy, so a FIFO swapped in can't block the check;
-/// the git run after it reads the real file and still blocks (LH-1257).
+/// the git run after it reads the real file, so one swapped in between the
+/// two still blocks it.
 fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
     let file = git_dir.join("config.worktree");
     let mut text = Vec::new();
