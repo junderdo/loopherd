@@ -906,8 +906,8 @@ mod tests {
         assert!(waited < Duration::from_secs(10), "waited {waited:?}");
     }
 
-    /// Nothing can listen on port 0, so a connect to it fails at once. A freed or client port can, rarely, connect to itself.
-    const REFUSING: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    /// Nothing can listen on port 0. WSL2's mirrored networking drops connects to closed ports of 127.0.0.1, but refuses 127.0.0.2's.
+    const REFUSING: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
 
     fn resolving_to(sockets: &[SocketAddr]) -> Address {
         Address::at("localhost:443", sockets.to_vec()).unwrap()
