@@ -2848,6 +2848,7 @@ fn c() {}
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),
         ("restart.rs", "revive_mark"),
+        ("restart.rs", "clears"),
         // The view panes open on this host, for revive to reopen.
         ("view_pane/restore.rs", "views_dir"),
         // Those views' panes, which revive must not resume a member in.
