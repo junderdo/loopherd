@@ -340,8 +340,8 @@ end your turn. land waits for its checks, then merges it with merge on, or asks
 the human with it off; run the after-merge steps once it merges. If land wakes
 you with a failing check or a conflict, send that to the grill with
 `loopherd tell`, but only after its `done`: your broker refuses it before then,
-as a tell replaces what the human may be typing there. Where land refuses because it runs on Windows, read the checks
-and merge, or ask, yourself.";
+as a tell replaces what the human may be typing there. Where land refuses
+because it runs on Windows, read the checks and merge, or ask, yourself.";
 const LEAD_BRANCH_GRILL_LAND: &str = "With merge on, merge it as you
 would a worker's once its checks pass and it merges cleanly, then run the
 after-merge steps. Send a failing check or a conflict back to the grill with
