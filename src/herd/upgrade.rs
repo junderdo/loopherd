@@ -87,16 +87,32 @@ struct Herd<'a> {
 enum State {
     /// Already there, or not for this herd.
     Current,
-    /// Made together on one yes.
-    Pending(Vec<Change>),
+    /// Made together on one yes, beside any part of it left for a hand edit.
+    Pending(Vec<Change>, Option<HandEdit>),
     /// The change can't be placed without guessing, so it's shown, not made.
-    Tailored {
-        reason: String,
-        place: String,
-        snippet: String,
-    },
+    Tailored(HandEdit),
     /// A template init writes, rendered when offered.
     Template(&'static str),
+}
+
+struct HandEdit {
+    reason: String,
+    place: String,
+    snippet: String,
+}
+
+impl HandEdit {
+    fn show(&self, out: &mut dyn Write, outcome: &str) -> Result<()> {
+        writeln!(
+            out,
+            "{outcome}: {}. It belongs in {}:",
+            self.reason, self.place
+        )?;
+        for line in self.snippet.lines() {
+            writeln!(out, "  {line}")?;
+        }
+        Ok(())
+    }
 }
 
 enum Change {
@@ -268,21 +284,22 @@ fn gh_account_prompts(herd: &Herd) -> State {
             _ => {}
         }
     }
-    match (changes.is_empty(), unplaced.is_empty()) {
-        (false, _) => State::Pending(changes),
-        (true, true) => State::Current,
-        (true, false) => State::Tailored {
-            reason: format!(
-                "it names a gh account other than {}, or more than one, \
-                 or its quoting can't hold the change",
-                edit.account
-            ),
-            place: unplaced.join(", "),
-            snippet: format!(
-                "{{gh_account}}, in place of {} where a command runs gh as it",
-                edit.account
-            ),
-        },
+    let by_hand = (!unplaced.is_empty()).then(|| HandEdit {
+        reason: format!(
+            "it names a gh account other than {}, or more than one, \
+             or its quoting can't hold the change",
+            edit.account
+        ),
+        place: unplaced.join(", "),
+        snippet: format!(
+            "{{gh_account}}, in place of {} where a command runs gh as it",
+            edit.account
+        ),
+    });
+    match by_hand {
+        Some(by_hand) if changes.is_empty() => State::Tailored(by_hand),
+        None if changes.is_empty() => State::Current,
+        by_hand => State::Pending(changes, by_hand),
     }
 }
 
@@ -438,21 +455,24 @@ fn wayfinding_order(herd: &Herd) -> State {
         return State::Current;
     }
     let Some(ordered) = ordered_wayfinding(source) else {
-        return State::Tailored {
+        return State::Tailored(HandEdit {
             reason: "its quoting can't hold the change".into(),
             place: "[queue]'s source".into(),
             snippet: format!(
                 "{} in place of {API_ORDER_WAYFINDING_SKILL}",
                 crate::init::GITHUB_WAYFINDING_SKILL
             ),
-        };
+        });
     };
-    State::Pending(vec![Change::Herd(Box::new(move |doc| {
-        // In place: insert would clear the comment above the key.
-        if let Some(source) = doc.get_mut("queue").and_then(|q| q.get_mut("source")) {
-            *source = Item::Value(ordered.clone());
-        }
-    }))])
+    State::Pending(
+        vec![Change::Herd(Box::new(move |doc| {
+            // In place: insert would clear the comment above the key.
+            if let Some(source) = doc.get_mut("queue").and_then(|q| q.get_mut("source")) {
+                *source = Item::Value(ordered.clone());
+            }
+        }))],
+        None,
+    )
 }
 
 /// `source` with init's ordered wayfinding pick in place of the API-order
@@ -700,9 +720,12 @@ fn table_prompt(herd: &Herd, at: &'static [&'static str], edit: &'static dyn Pro
             match inline.as_value().and_then(|v| edit.place_in_toml(v)) {
                 None | Some(Placed::Has) => return State::Current,
                 Some(Placed::Edited(_)) => {
-                    return State::Pending(vec![Change::Herd(Box::new(move |doc| {
-                        place_inline(doc, at, edit)
-                    }))]);
+                    return State::Pending(
+                        vec![Change::Herd(Box::new(move |doc| {
+                            place_inline(doc, at, edit)
+                        }))],
+                        None,
+                    );
                 }
                 Some(Placed::Unplaced { matches }) => (Some(matches), source, prompt),
                 Some(Placed::Unquotable) => (None, source, prompt),
@@ -723,7 +746,7 @@ fn table_prompt(herd: &Herd, at: &'static [&'static str], edit: &'static dyn Pro
                 Placed::Has => return State::Current,
                 Placed::Edited(_) => {
                     let edit = Box::new(edit);
-                    return State::Pending(vec![Change::Prompt { file, edit }]);
+                    return State::Pending(vec![Change::Prompt { file, edit }], None);
                 }
                 Placed::Unplaced { matches } => (Some(matches), source, text),
                 Placed::Unquotable => (None, source, text),
@@ -735,11 +758,11 @@ fn table_prompt(herd: &Herd, at: &'static [&'static str], edit: &'static dyn Pro
         Some(n) => format!("{} in {source}", edit.unplaced(n)),
         None => format!("{source}'s quoting can't hold it as written"),
     };
-    State::Tailored {
+    State::Tailored(HandEdit {
         reason,
         place: format!("{source}, {}", edit.place_name()),
         snippet: edit.snippet(&prompt),
-    }
+    })
 }
 
 /// The table at the path of keys `at`, such as `["template", "grill"]`.
@@ -796,26 +819,28 @@ fn follow_ups_ready(herd: &Herd) -> State {
     // As init writes it, so a lead inheriting the switch keeps it.
     let on = herd.defaults.follow_ups_ready.unwrap_or(false);
     match herd.doc.get("lead").and_then(Item::as_table_like) {
-        Some(lead) if !lead.contains_key("follow_ups_ready") => {
-            State::Pending(vec![Change::Herd(Box::new(move |doc| {
+        Some(lead) if !lead.contains_key("follow_ups_ready") => State::Pending(
+            vec![Change::Herd(Box::new(move |doc| {
                 if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
                     lead.insert("follow_ups_ready", value(on));
                 }
-            }))])
-        }
+            }))],
+            None,
+        ),
         _ => State::Current,
     }
 }
 
 fn new_tasks(herd: &Herd) -> State {
     match herd.doc.get("lead").and_then(Item::as_table_like) {
-        Some(lead) if lead.contains_key(NEW_CARDS) => {
-            State::Pending(vec![Change::Herd(Box::new(|doc| {
+        Some(lead) if lead.contains_key(NEW_CARDS) => State::Pending(
+            vec![Change::Herd(Box::new(|doc| {
                 if let Some(lead) = doc.get_mut("lead").and_then(Item::as_table_like_mut) {
                     rename_new_cards(lead);
                 }
-            }))])
-        }
+            }))],
+            None,
+        ),
         _ => State::Current,
     }
 }
@@ -845,11 +870,11 @@ fn merged_repo(herd: &Herd) -> State {
         "{token}gh pr list --repo <owner>/<name> --head {{branch}} --state merged \
          --json number --jq 'length > 0' | grep -qx true"
     );
-    State::Tailored {
+    State::Tailored(HandEdit {
         reason: "this herd's own value is kept".into(),
         place: "[template.issue]".into(),
         snippet: format!("merged = {}", Value::from(command)),
-    }
+    })
 }
 
 /// Offers `herd`, or every herd, its pending migrations, writing to `out`.
@@ -982,7 +1007,7 @@ fn upgrade_herd(
         let header = format!("{} — {}", migration.id, migration.explanation);
         let decline = match state(migration, &doc) {
             State::Current => continue,
-            State::Pending(changes) => {
+            State::Pending(changes, by_hand) => {
                 writeln!(out, "{header}")?;
                 if migration.lead_reads_at_start && how.running_leads.contains(herd) {
                     writeln!(
@@ -1011,6 +1036,9 @@ fn upgrade_herd(
                     let diff = similar::TextDiff::from_lines(&was, &now);
                     write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
                     offered.push(change);
+                }
+                if let Some(by_hand) = by_hand {
+                    by_hand.show(out, "Left for a hand edit")?;
                 }
                 if offered.is_empty() {
                     continue;
@@ -1191,16 +1219,9 @@ fn upgrade_herd(
                     }
                 }
             }
-            State::Tailored {
-                reason,
-                place,
-                snippet,
-            } => {
+            State::Tailored(by_hand) => {
                 writeln!(out, "{header}")?;
-                writeln!(out, "Not applied: {reason}. It belongs in {place}:")?;
-                for line in snippet.lines() {
-                    writeln!(out, "  {line}")?;
-                }
+                by_hand.show(out, "Not applied")?;
                 ask(input, out, "Stop offering this?", false)?
             }
         };
@@ -1230,7 +1251,7 @@ fn apply(
             let mut why = NO_LONGER_TAKES;
             let applied = edit(paths, herd, Some(backups), |doc| {
                 let change = match pending(doc) {
-                    State::Pending(changes) => changes.into_iter().find_map(|c| match c {
+                    State::Pending(changes, _) => changes.into_iter().find_map(|c| match c {
                         Change::Herd(change) => Some(change),
                         Change::Prompt { .. } => None,
                     }),
@@ -3203,6 +3224,34 @@ merge = false # the human merges
         );
         let after: toml::Table = text(&paths).parse().unwrap();
         assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
+    }
+
+    #[test]
+    fn a_prompt_gh_account_cannot_place_is_shown_with_the_offer_for_those_it_can() {
+        let two_logins = "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
+        for answer in ["y\n", "n\n"] {
+            let (_dir, paths) = herds(&format!(
+                "{BY_INIT}{ACME_RECORDED}{}\n[lead]\nprompt_file = \"h-lead.md\"\n\
+                 follow_ups_ready = false\n",
+                issue_herd(PUSH_AS_ACME, MERGED_AS_PLACEHOLDER)
+            ));
+            let lead_prompt = format!("{LEAD_OPENING}{two_logins}");
+            fs::write(paths.herds_dir().join("h-lead.md"), &lead_prompt).unwrap();
+
+            let shown = answered(&paths, Some("h"), &answer.repeat(10), &[]);
+
+            let (_, offer) = shown.split_once("gh-account — ").expect(&shown);
+            let (offer, _) = offer.split_once("Apply?").expect(&shown);
+            assert!(offer.contains("+Push as {gh_account} with"), "{shown}");
+            let by_hand = format!(
+                "Left for a hand edit: it names a gh account other than acme, or more than one, \
+                 or its quoting can't hold the change. It belongs in {}:\n  \
+                 {{gh_account}}, in place of acme where a command runs gh as it\n",
+                paths.herds_dir().join("h-lead.md").display()
+            );
+            assert!(offer.contains(&by_hand), "{shown}");
+            assert_eq!(lead_prompt_text(&paths), lead_prompt);
+        }
     }
 
     #[test]
