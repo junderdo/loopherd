@@ -7418,6 +7418,26 @@ mod tests {
     }
 
     #[test]
+    fn max_waiting_counts_an_unknown_member_as_not_waiting() {
+        let setup = Setup::new("printf '7\\n'", 3);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let text = fs::read_to_string(&herd).unwrap() + "max_waiting = 1\n";
+        fs::write(&herd, text).unwrap();
+        let (herdr, mut ledger) = waiting_on_lead(&setup, &["zpr-1"]);
+        herdr.set_status("zpr-1", crate::herdr::AgentStatus::Unknown);
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines,
+            [
+                "added zpr-7",
+                "prs: 0 retired, 1 added, 0 skipped, 0 errors"
+            ],
+        );
+    }
+
+    #[test]
     fn a_dry_run_says_it_holds_spawns_and_how_many_wait() {
         let setup = Setup::new("printf '7\\n'", 3);
         let herd = setup.config.path().join("herds/prs.toml");
