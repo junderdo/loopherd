@@ -61,6 +61,9 @@ const TIME_WIDTH: usize = 7;
 const TICKER_MIN_HEIGHT: u16 = 16;
 /// Body rows below which the quiet herd drops its sheep for just the line.
 const QUIET_SHEEP_MIN_HEIGHT: u16 = 10;
+/// The shortest body that gives its last row to the line under the sheep:
+/// the line and a one-row herd's box.
+const AT_REST_LINE_MIN_HEIGHT: u16 = 5;
 /// The install splash's largest sheep, grazing.
 const SHEEP: [&str; 4] = [
     " ▄█▄█▄█▄█▄",
@@ -765,17 +768,23 @@ impl App {
             }
             top = top.saturating_add(item.height());
         }
+        let at_rest = self.at_rest();
+        let line_row = at_rest.is_some() && body.height >= AT_REST_LINE_MIN_HEIGHT;
+        let view = Rect {
+            height: body.height - u16::from(line_row),
+            ..body
+        };
         // A detail whose first text line no scroll could show mustn't push the herd's title off.
         let detail_bottom =
-            match detail_top.saturating_add(1) < selected_line.saturating_add(body.height) {
+            match detail_top.saturating_add(1) < selected_line.saturating_add(view.height) {
                 true => detail_bottom,
                 false => 0,
             };
         let scroll = (selected_line + 1)
             .max(detail_bottom)
-            .saturating_sub(body.height)
+            .saturating_sub(view.height)
             .min(selected_line);
-        let bottom = scroll.saturating_add(body.height);
+        let bottom = scroll.saturating_add(view.height);
         let shown: Vec<Stacked> = stack
             .into_iter()
             .scan(0u16, |top, item| {
@@ -816,15 +825,16 @@ impl App {
                 );
             }
         }
-        for y in 0..height.saturating_sub(scroll).min(body.height) {
+        for y in 0..height.saturating_sub(scroll).min(view.height) {
             for x in 0..body.width {
                 out[(body.x + x, body.y + y)] = page[(x, scroll + y)].clone();
             }
         }
-        if let Some(line) = self.at_rest() {
+        if let Some(line) = at_rest {
+            let used = height.min(view.height);
             let below = Rect {
-                y: body.y + height.min(body.height),
-                height: body.height.saturating_sub(height),
+                y: body.y + used,
+                height: body.height - used,
                 ..body
             };
             // The sheep, a blank and the line, else the line alone.
@@ -835,7 +845,7 @@ impl App {
     }
 
     /// The line under the sheep when nothing is at work: the view shows no
-    /// agent, or only idle leads of herds that are all paused.
+    /// agent, or only idle leads of herds that are all paused and retired members.
     fn at_rest(&self) -> Option<&'static str> {
         let read = self.read.as_ref()?;
         let mut targets = self.targets();
@@ -843,13 +853,15 @@ impl App {
         if targets.is_empty() {
             return Some("the herd is quiet");
         }
+        targets.retain(|t| !matches!(t, Target::Member(m) if m.retired.is_some()));
         let idle_lead = |t: &Target| {
             matches!(t, Target::Member(m)
                 if m.lead && matches!(m.status, AgentStatus::Idle | AgentStatus::Done))
         };
-        let herds = &read.view.herds;
-        let paused = !herds.is_empty() && herds.iter().all(|h| h.paused.is_some());
-        (paused && targets.iter().all(idle_lead)).then_some("the herd is paused")
+        let mut open_herds = read.view.herds.iter().filter(|h| !h.members.is_empty());
+        let paused = open_herds.all(|h| h.paused.is_some());
+        let only_idle_leads = !targets.is_empty() && targets.iter().all(idle_lead);
+        (paused && only_idle_leads).then_some("the herd is paused")
     }
 
     /// A grazing sheep from the install splash over `line`, centered in `area`.
@@ -3505,6 +3517,62 @@ max = 3
 
         let terminal = render_at(&app, now, 72, 36);
         assert!(text(&terminal).iter().any(|l| l.contains("w2:p7")));
+        assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn on_short_terminals_the_paused_line_keeps_a_row_under_the_leads_detail() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+        let app = app_in(root.path(), &herdr, &ledger, now);
+        for (width, height) in [(80, 20), (80, 18), (80, 16), (80, 12), (120, 11), (120, 10)] {
+            let shown = text(&render_at(&app, now, width, height));
+            for wanted in ["the herd is paused", "prs-lead (lead)"] {
+                assert!(
+                    shown.iter().any(|l| l.contains(wanted)),
+                    "{wanted} at {width}x{height}: {shown:#?}"
+                );
+            }
+        }
+    }
+
+    /// The view of a paused herd's idle lead and `other`, retired rows listed.
+    fn paused_with_all_shown(other: AgentRecord) -> Terminal<TestBackend> {
+        let (root, herdr, mut ledger) = led_herds(&[("prs", true)]);
+        let name = other.name.clone();
+        ledger.0.insert(name.clone(), other);
+        let now = Instant::now();
+        let mut app = app_in(root.path(), &herdr, &ledger, now);
+        let mail = quiet_mail(&ledger);
+        let request = app.press(KeyCode::Char('a'), now).expect("a rereads");
+        app.apply(
+            serve_under(root.path(), mail.path(), request, &herdr, &ledger),
+            now,
+        )
+        .unwrap();
+        let terminal = render_at(&app, now, 72, 40);
+        assert!(text(&terminal).iter().any(|l| l.contains(&name)));
+        terminal
+    }
+
+    #[test]
+    fn retired_rows_leave_the_paused_herds_sheep_grazing() {
+        for herd in ["prs", "old-herd"] {
+            let mut retired = entry("done-1", Some(herd));
+            retired.retired = true;
+
+            let terminal = paused_with_all_shown(retired);
+
+            pos(&terminal, SHEEP[0]);
+            pos(&terminal, "the herd is paused");
+        }
+    }
+
+    #[test]
+    fn a_gone_worker_sends_the_paused_herds_sheep_away() {
+        let terminal = paused_with_all_shown(entry("prs-1", Some("prs")));
+
+        assert!(text(&terminal).iter().any(|l| l.contains("gone")));
         assert!(!shows_paused(&terminal), "{:#?}", lines(&terminal));
     }
 
