@@ -253,7 +253,10 @@ always runs unattended as `grill-batch`, never through `add`
 ([D298](decisions/D298.md)). The attended grill `init` writes for such a herd
 starts interactive, though "batch the rest" still works partway, and leaves a
 `grill:batch` task unclaimed, asking to be retired. `loopherd herd upgrade`
-offers `grill-leaves-batch` to reword a prompt written before that.
+offers `grill-leaves-batch` to reword a prompt written before that, and
+`grill-batch-non-answers` to reword a `grill-batch` prompt written before it
+asked again when the comments on its batch held no `accept all`, override or
+`discuss`.
 
 ### Slotless templates
 

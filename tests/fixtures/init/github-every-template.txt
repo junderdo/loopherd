@@ -37,7 +37,8 @@ With none on the issue:
    decision you'd write in a short paragraph, and each implementation issue
    you'd file in full, saying which you'd mark ready for agents. End with:
    "Reply here: `accept all`, or override by number (`3: <your answer>`), or
-   `discuss <n>` to take a question back out."
+   `discuss <n>` to take a question back out. Then tell the
+   shepherd you replied: nothing watches for it here."
 3. Post it: `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue comment {number} --repo acme/widgets --body-file <file>`.
 4. Stop: `loopherd report --kind question "#{number}: batch posted, waiting on your answer there"`,
    then `GH_TOKEN=$(gh auth token --user {gh_account}) gh issue edit {number} --repo acme/widgets --add-label needs-info`. That lets the herd reap you, so do it last, and end your
@@ -47,10 +48,17 @@ With none on the issue:
 ## Later runs: a batch is on the issue
 
 Take the comments after the latest `Batch grill #{number}, round <k>` as
-the human's answer, leaving out your own.
+the human's answer, leaving out your own: those starting
+`claimed by`, `No answer found` or `No accept all`.
 
 - **No answer after it:** comment "No answer found after round <k>" as you
-  post a batch, and stop as in step 4.
+  post a batch, and stop as in step 4, but with this report instead, as
+  step 4's reads like round 1 again:
+  `loopherd report --kind question "#{number}: no recognized answer to round <k>; reply there with accept all, an override by number (3: <your answer>) or discuss <n>, then tell the shepherd"`.
+- **Comments, but none is `accept all`, an override or `discuss`** (a triage
+  note, a PR link): don't read them as an answer. Comment "No accept all,
+  override or discuss found after round <k>" as you post a batch, and stop
+  with that same report.
 - **`discuss <n>`:** answer the human's points on those questions, re-check
   any pick they change, post round <k+1> with every question (the settled
   ones marked as such), and stop as in step 4.

@@ -58,10 +58,17 @@ With none on the issue:
 ## Later runs: a batch is on the issue
 
 Take the comments after the latest `Batch grill {id}, round <k>` as
-the human's answer, leaving out your own.
+the human's answer, leaving out your own: those starting
+`claimed by`, `No answer found` or `No accept all`.
 
 - **No answer after it:** comment "No answer found after round <k>" as you
-  post a batch, and stop as in step 4.
+  post a batch, and stop as in step 4, but with this report instead, as
+  step 4's reads like round 1 again:
+  `loopherd report --kind question "{id}: no recognized answer to round <k> in {path} on {branch}; answer with accept all, an override by number (3: <your answer>) or discuss <n>"`.
+- **Comments, but none is `accept all`, an override or `discuss`** (a triage
+  note, a PR link): don't read them as an answer. Comment "No accept all,
+  override or discuss found after round <k>" as you post a batch, and stop
+  with that same report.
 - **`discuss <n>`:** answer the human's points on those questions, re-check
   any pick they change, post round <k+1> with every question (the settled
   ones marked as such), and stop as in step 4.
