@@ -3897,6 +3897,7 @@ fn restart_broker_with(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    wait_out_an_exiting_broker(paths, lead);
     let started = start();
     let _ = std::fs::remove_file(&stop);
     let new = started.with_context(|| {
@@ -3912,6 +3913,16 @@ fn restart_broker_with(
     ));
     warn_of_another_binary(paths, lead, new, exe, path, sink);
     Ok(())
+}
+
+/// Waits while `lead`'s lock is held but names no broker. An exiting broker removes its pid
+/// file before it lets go of its lock, and a busy disk can hold that removal up for longer
+/// than the [`LOCK_GRACE`] a new broker waits. Bounded, as a lead's loopherd may hold the lock.
+fn wait_out_an_exiting_broker(paths: &Paths, lead: &str) {
+    let given_up = Instant::now() + START_TIMEOUT;
+    while running(paths, lead) && serving_pid(paths, lead).is_none() && Instant::now() < given_up {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 impl Started {
@@ -11531,6 +11542,43 @@ mod tests {
         assert!(why.contains("run loopherd broker-restart lead-h"), "{why}");
         assert_eq!(serving.join().unwrap().0.unwrap(), Served::Stopped);
         assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    #[test]
+    fn a_restart_starts_no_broker_while_the_old_one_still_holds_its_lock_after_removing_its_pid() {
+        let world = World::new();
+        let exiting = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let pid = pid_file(&world.paths, "lead-h");
+        std::fs::write(&pid, std::process::id().to_string()).unwrap();
+        let mut held_at_start = None;
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let given_up = Instant::now() + Duration::from_secs(10);
+                while !stop_file(&world.paths, "lead-h").exists() && Instant::now() < given_up {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::remove_file(&pid).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                drop(exiting);
+            });
+            restart_broker_with(
+                &world.paths,
+                "lead-h",
+                &lead_h_broker(),
+                Duration::from_secs(10),
+                &std::env::current_exe().unwrap(),
+                None,
+                &mut Kept::default(),
+                &mut || {
+                    held_at_start = Some(running(&world.paths, "lead-h"));
+                    Ok(Started::Own(7))
+                },
+            )
+            .unwrap();
+        });
+
+        assert_eq!(held_at_start, Some(false));
     }
 
     #[test]
