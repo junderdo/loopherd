@@ -76,6 +76,7 @@ function New-Aside([string]$Dir, [string]$Kind) {
 
 # A running exe can't be opened for writing, though its folder can still be moved.
 # A scanner refuses too, so a refusal counts only while a process's image is in $Dir.
+# Throws when it can't look for one, which leaves open whether it runs.
 function Test-Running([string]$Dir) {
     $exe = Join-Path $Dir "loopherd.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
@@ -139,36 +140,54 @@ function Format-Stuck([string]$Dir, $Why) {
     return "could not move $Dir aside, so it stays: $Why; close what holds it open, such as a shell whose working folder is in it, and run this installer again"
 }
 
-# $null, leaving $Dir as it is, while its loopherd.exe runs.
+function Format-Unscanned([string]$Dir, $Why) {
+    return "kept $Dir as it is: couldn't tell whether a loopherd.exe in it is running: $Why"
+}
+
 function Move-Aside([string]$Dir) {
-    if (Test-Running $Dir) { return $null }
     $aside = New-Aside $Dir "old"
     Move-Item -LiteralPath $Dir -Destination $aside
     return $aside
 }
 
-# Why $Dir stays, or nothing once it is gone or runs.
+# Why $Dir could not be moved, or nothing once it is gone, runs or may run.
 function Remove-Unused([string]$Dir) {
+    # Apart from the move, so a scan that fails isn't taken for a folder that won't move.
+    try {
+        if (Test-Running $Dir) { return }
+    } catch {
+        Say (Format-Unscanned $Dir $_)
+        return
+    }
     try {
         $aside = Move-Aside $Dir
     } catch {
         return Format-Stuck $Dir $_
     }
-    if ($aside) { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Puts $Fresh in place as $Release; false, leaving $Release as it was, when one in it runs.
+# Puts $Fresh in place as $Release, or says why it leaves $Release as it was.
 function Set-Release([string]$Fresh, [string]$Release) {
     if (-not (Test-Path -LiteralPath $Release)) {
         Move-Item -LiteralPath $Fresh -Destination $Release
-        return $true
+        return
+    }
+    try {
+        $running = Test-Running $Release
+    } catch {
+        Say (Format-Unscanned $Release $_)
+        return
+    }
+    if ($running) {
+        Say "kept $Release as it is: a loopherd.exe in it is running"
+        return
     }
     try {
         $aside = Move-Aside $Release
     } catch {
         Fail (Format-Stuck $Release $_)
     }
-    if (-not $aside) { return $false }
     try {
         Move-Item -LiteralPath $Fresh -Destination $Release
     } catch {
@@ -176,7 +195,6 @@ function Set-Release([string]$Fresh, [string]$Release) {
         Fail "could not put the new release in place at ${Release}, so it keeps the one before: $_"
     }
     Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
-    return $true
 }
 
 # Listed, not Test-Path, which follows a junction and misses one whose target is gone.
@@ -377,9 +395,7 @@ function Install-Loopherd {
         $release = [IO.Path]::GetFullPath((Join-Path $root $tag))
         if ((Split-Path -Parent $release) -ne $root) { Fail "release folder $release isn't directly under $root; installed nothing" }
         $bin = Join-Path $root "bin"
-        if (-not (Set-Release $fresh $release)) {
-            Say "kept $release as it is: a loopherd.exe in it is running"
-        }
+        Set-Release $fresh $release
         $before = Get-Junction $bin
         $before = if ($before) { @($before.Target)[0] } else { $null }
         if ($before -and -not (Test-Path -LiteralPath $before)) { $before = $null }
