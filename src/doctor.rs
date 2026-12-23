@@ -2295,13 +2295,21 @@ fn broker_check_reading(
         ));
     }
     if crate::broker::restart_owed(paths, lead) {
+        let fix = match crate::sandbox::Lead::kept(paths, lead) {
+            Ok(Some(_)) => format!("the shepherd runs loopherd broker-restart {lead}"),
+            // A broker can't start without its launch record, which only a relaunch rewrites.
+            Ok(None) | Err(_) => format!(
+                "its launch record is missing or unreadable, so quit its Claude and run \
+                 loopherd revive --name {lead}"
+            ),
+        };
         return Some(warning(
             &name,
             format!(
                 "a restart of {lead}'s broker is owed, as one failed or never began, so it may \
                  serve an older PATH or loopherd than its lead's"
             ),
-            format!("the shepherd runs loopherd broker-restart {lead}"),
+            fix,
         ));
     }
     let failed =
@@ -6508,6 +6516,27 @@ mod tests {
                  never began, so it may serve an older PATH or loopherd than its lead's; fix: \
                  the shepherd runs loopherd broker-restart lead-h"
             ]
+        );
+    }
+
+    #[test]
+    fn a_broker_owed_a_restart_whose_leads_record_is_unreadable_is_fixed_by_a_revive() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        crate::broker::testing::owe_restart(m.paths(), "lead-h");
+        std::fs::write(crate::sandbox::lead_file(m.paths(), "lead-h"), "{\"herd\"").unwrap();
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(brokers.len(), 1, "{brokers:?}");
+        assert!(
+            brokers[0].ends_with(
+                "fix: its launch record is missing or unreadable, so quit its Claude and run \
+                 loopherd revive --name lead-h"
+            ),
+            "{}",
+            brokers[0]
         );
     }
 

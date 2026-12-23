@@ -3862,6 +3862,7 @@ fn restart_broker_with(
         );
     };
     owe_any_restart(paths, lead)?;
+    owe_restart_for_record(paths, lead)?;
     let stop = stop_file(paths, lead);
     // A killed restart's leftover, which a broker given its pid would obey.
     let _ = std::fs::remove_file(&stop);
@@ -4085,7 +4086,7 @@ fn zombie(pid: libc::pid_t) -> bool {
     })
 }
 
-fn write_replacing(path: &Path, text: &str) -> Result<()> {
+pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
     let partial = PathBuf::from(format!("{}.part", path.display()));
     std::fs::write(&partial, text).with_context(|| format!("write {}", partial.display()))?;
     std::fs::rename(&partial, path).with_context(|| format!("write {}", path.display()))
@@ -4814,6 +4815,19 @@ pub fn owe_restart(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> 
     write_replacing(&owed, &serde_json::to_string(&path)?)
 }
 
+/// Held while `lead`'s launch record is kept, from owing its `PATH` to writing it, so no other
+/// keep or `broker-restart` acts on a `PATH` owed but not yet kept. Two `loopherd lead`s, or
+/// one beside a revive, share no other lock. In the locks dir, which a sandboxed lead can't
+/// read, so it can't hold a keep up.
+pub fn hold_keep(paths: &Paths, lead: &str) -> Result<Lock> {
+    validate_name(lead)?;
+    let dir = paths.locks_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join(format!("keep-{lead}.lock"));
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+}
+
 /// Moves a restart owed for another `PATH` onto `path`, the one a launch
 /// record keeps now: the other was never kept, or was replaced since.
 pub fn owe_restart_for_kept(paths: &Paths, lead: &str, path: Option<&str>) -> Result<()> {
@@ -4822,6 +4836,20 @@ pub fn owe_restart_for_kept(paths: &Paths, lead: &str, path: Option<&str>) -> Re
     match serde_json::from_str::<Option<String>>(&text) {
         Ok(owed) if owed.as_deref() != path => owe_restart(paths, lead, path),
         _ => Ok(()),
+    }
+}
+
+/// [`owe_restart_for_kept`] for the `PATH` in `lead`'s launch record, so the broker a restart
+/// starts pays off one owed by a keep that failed or was killed before writing its record.
+fn owe_restart_for_record(paths: &Paths, lead: &str) -> Result<()> {
+    let _keeping = hold_keep(paths, lead)?;
+    match sandbox::Lead::kept(paths, lead) {
+        Ok(Some(kept)) => {
+            let path = kept.path.filter(|path| !path.is_empty());
+            owe_restart_for_kept(paths, lead, path.as_deref())
+        }
+        // No broker starts without its record, and the start's own error says so.
+        Ok(None) | Err(_) => Ok(()),
     }
 }
 
@@ -11902,6 +11930,123 @@ mod tests {
         .unwrap();
 
         assert!(restart_owed(&world.paths, "lead-h"));
+    }
+
+    /// A launch record for lead-h on herd h whose `PATH` is `path`.
+    fn record_path(world: &World, path: &str) {
+        let record = json!({"herd": "h", "args": [], "path": path});
+        std::fs::write(
+            sandbox::lead_file(&world.paths, "lead-h"),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The `PATH` lead-h's restart is owed for, or `None` when none names one.
+    fn owed_path(world: &World) -> Option<String> {
+        let text = std::fs::read_to_string(owed_file(&world.paths, "lead-h")).ok()?;
+        serde_json::from_str(&text).ok()?
+    }
+
+    #[test]
+    fn a_broker_restart_pays_off_one_owed_by_a_keep_that_failed_before_its_record() {
+        let world = World::new();
+        record_path(&world, "/old/bin");
+        // A dir where the new record is staged fails the keep once it has owed its PATH.
+        let staged = sandbox::lead_file(&world.paths, "lead-h").with_extension("json.part");
+        std::fs::create_dir(&staged).unwrap();
+        let lead = sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        let failed = sandbox::prepare(&world.paths, "lead-h", &lead, || {
+            Err(Unavailable {
+                why: "none here".into(),
+                fix: "none".into(),
+            })
+        });
+        assert!(failed.is_err(), "the keep wrote its record");
+        assert_eq!(kept_path(&world.paths).as_deref(), Some("/old/bin"));
+        let owed = owed_path(&world);
+        assert!(
+            owed.is_some() && owed.as_deref() != Some("/old/bin"),
+            "{owed:?}"
+        );
+
+        let mut serving = None;
+        restart_broker_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::from_secs(10),
+            &std::env::current_exe().unwrap(),
+            None,
+            &mut Kept::default(),
+            &mut || {
+                serving = Some(world.serve(FakeHerdr::new(&[])));
+                let pid = pid_file(&world.paths, "lead-h");
+                wait_for("the broker to record its pid", || pid.exists());
+                Ok(Started::Own(std::process::id()))
+            },
+        )
+        .unwrap();
+
+        assert!(!restart_owed(&world.paths, "lead-h"));
+        world.retire("lead-h");
+        assert_eq!(serving.unwrap().join().unwrap().0.unwrap(), Served::Retired);
+    }
+
+    #[test]
+    fn an_unchanged_keep_waits_for_a_changed_one_rather_than_move_its_owed_path() {
+        let world = World::new();
+        // A changed keep that has owed its PATH and not yet written its record.
+        let keeping = hold_keep(&world.paths, "lead-h").unwrap();
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        std::thread::scope(|scope| {
+            let unchanged = scope.spawn(|| world.launch("lead-h", "h"));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!unchanged.is_finished(), "it kept during another keep");
+            assert_eq!(owed_path(&world).as_deref(), Some("/new/bin"));
+            record_path(&world, "/new/bin");
+            drop(keeping);
+        });
+
+        // The keep that waited is the last, so its PATH is both kept and owed.
+        let kept = kept_path(&world.paths);
+        assert_ne!(kept.as_deref(), Some("/new/bin"));
+        assert_eq!(owed_path(&world), kept);
+    }
+
+    #[test]
+    fn a_broker_restart_during_a_keep_leaves_the_path_it_owes() {
+        let world = World::new();
+        record_path(&world, "/old/bin");
+        let keeping = hold_keep(&world.paths, "lead-h").unwrap();
+        owe_restart(&world.paths, "lead-h", Some("/new/bin")).unwrap();
+
+        std::thread::scope(|scope| {
+            let restart = scope.spawn(|| {
+                restart_broker_with(
+                    &world.paths,
+                    "lead-h",
+                    &lead_h_broker(),
+                    Duration::from_secs(10),
+                    &std::env::current_exe().unwrap(),
+                    None,
+                    &mut Kept::default(),
+                    &mut || Ok(Started::Another(4242)),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!restart.is_finished(), "it restarted during a keep");
+            record_path(&world, "/new/bin");
+            drop(keeping);
+            restart.join().unwrap().unwrap();
+        });
+
+        assert_eq!(owed_path(&world).as_deref(), Some("/new/bin"));
     }
 
     #[test]
