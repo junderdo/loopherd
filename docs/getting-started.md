@@ -13,9 +13,8 @@ release, on Linux, macOS or WSL2:
 curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
 ```
 
-On Windows, use the PowerShell install in
-[Installing loopherd](install.md#windows). Or from source, on Linux, macOS
-or WSL2, with a Rust toolchain:
+Windows has [its own install](install.md#windows). Or from source, on Linux,
+macOS or WSL2, with a Rust toolchain:
 
 ```bash
 git clone https://github.com/junderdo/loopherd.git
@@ -24,8 +23,8 @@ scripts/install
 ```
 
 Each adds loopherd's Claude hooks and skill; on Linux and macOS the binary
-is `~/.local/bin/loopherd`. [Installing loopherd](install.md) has the requirements, the
-extras each installer offers, and updating.
+is `~/.local/bin/loopherd`. [Installing loopherd](install.md) has the
+requirements, the extras each installer offers, and updating.
 
 ## Four terms
 
