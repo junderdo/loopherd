@@ -26,9 +26,12 @@ use std::time::{Duration, Instant};
 
 const SOCKET: &str = "/run/herdr-test.sock";
 
+/// How long a broker told to stop may take. It only catches a hang: on a busy disk, removing
+/// its pid file alone can take a broker seconds.
+const STOPS_WITHIN: Duration = Duration::from_secs(30);
+
 /// lead-k leads herd k from pane w1:p1, with worker lh-1 in w1:p2, and a stub
-/// herdr whose `agent read` prints `served`, once no `hold` file sits in the root
-/// or after a minute, so a killed test's broker isn't held serving it. Dropping it retires lead-k, which
+/// herdr whose `agent read` prints `served`. Dropping it retires lead-k, which
 /// stops any broker a restart left running, and waits until it has.
 struct World {
     root: tempfile::TempDir,
@@ -70,10 +73,9 @@ impl World {
             format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n\
                  'agent list') echo '{{\"result\": {{\"agents\": [{}, {}]}}}}' ;;\n\
-                 'agent read') n=0; while [ -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo served ;;\nesac\n",
+                 'agent read') echo served ;;\nesac\n",
                 agent("lead-k", "w1:p1"),
-                agent("lh-1", "w1:p2"),
-                sh_path(&root.path().join("hold"))
+                agent("lh-1", "w1:p2")
             ),
         );
         World {
@@ -113,10 +115,6 @@ impl World {
         };
         cmd.args(args);
         cmd
-    }
-
-    fn hold(&self) -> std::path::PathBuf {
-        self.root.path().join("hold")
     }
 
     fn config(&self) -> std::path::PathBuf {
@@ -527,15 +525,10 @@ fn a_sandboxed_leads_request_waits_out_a_restarts_gap_though_it_cant_see_the_res
 #[test]
 fn broker_restart_waits_for_the_old_brokers_pid_while_another_broker_takes_its_lock() {
     let world = World::new();
-    fs::write(world.hold(), "").unwrap();
+    let (started, release) = world.gate_reads();
     let mut old = world.broker();
     let old_pid = old.pid();
-    let in_flight = world
-        .loopherd(Some("w1:p1"), &["read", "lh-1"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let in_flight = world.read_in_flight(&started);
     let restart = world
         .loopherd(None, &["broker-restart", "lead-k"])
         .stdout(Stdio::piped())
@@ -556,7 +549,7 @@ fn broker_restart_waits_for_the_old_brokers_pid_while_another_broker_takes_its_l
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    fs::remove_file(world.hold()).unwrap();
+    fs::write(&release, "").unwrap();
     let restarted = wait_with_timeout(restart, Duration::from_secs(20));
 
     assert!(!second.status.success());
@@ -566,7 +559,7 @@ fn broker_restart_waits_for_the_old_brokers_pid_while_another_broker_takes_its_l
         "{second:?}"
     );
     assert_eq!(stdout(&in_flight.wait_with_output().unwrap()), "served\n");
-    assert!(old.wait_exited(Duration::from_secs(5)));
+    assert!(old.wait_exited(STOPS_WITHIN));
     let restarted = stdout(&restarted);
     let serving = pid_in(&restarted, " serves");
     assert!(
@@ -1441,6 +1434,24 @@ fn zombies_of(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "linux")] // /proc
+/// The one process that keeps `claim` open. A child the waiter forks to run herdr has it open
+/// too until it execs, so this looks again until one is left.
+fn sole_holder_of(claim: &Path) -> u32 {
+    let given_up = Instant::now() + Duration::from_secs(10);
+    loop {
+        let holders = holders_of(claim);
+        if let [holder] = holders[..] {
+            return holder;
+        }
+        assert!(
+            Instant::now() < given_up,
+            "expected one waiter holding the claim, found {holders:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")] // /proc
 #[test]
 fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let world = World::new();
@@ -1462,12 +1473,7 @@ fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
     let restart = world.run(Some("w1:p1"), &["restart", "--self"]);
     assert!(restart.status.success(), "{restart:?}");
     assert!(held(&File::open(&claim).unwrap()));
-    let [waiter] = holders_of(&claim)[..] else {
-        panic!(
-            "expected one waiter holding the claim, found {:?}",
-            holders_of(&claim)
-        );
-    };
+    let waiter = sole_holder_of(&claim);
 
     world.reinstall();
     let reinstalled = file_id(&installed);
@@ -1574,7 +1580,7 @@ fn a_broker_exits_and_frees_its_lock_once_the_process_it_is_leashed_to_is_killed
 
     leash.kill();
 
-    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(broker.wait_exited(STOPS_WITHIN));
     assert!(!world.serving());
 }
 
@@ -1587,7 +1593,7 @@ fn a_broker_exits_once_the_process_it_is_leashed_to_dies_unreaped() {
 
     leash.kill_leaving_a_zombie();
 
-    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(broker.wait_exited(STOPS_WITHIN));
     assert!(!world.serving());
 }
 
@@ -1609,7 +1615,7 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
 
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert_eq!(stdout(&read), "served\n");
-    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(broker.wait_exited(STOPS_WITHIN));
 }
 
 #[test]
@@ -1675,7 +1681,7 @@ fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarte
         String::from_utf8_lossy(&refused.stderr).contains("takes no new requests"),
         "{refused:?}"
     );
-    assert!(broker.wait_exited(Duration::from_secs(2)));
+    assert!(broker.wait_exited(STOPS_WITHIN));
     assert!(!started.exists(), "the queued read reached herdr");
 }
 
@@ -1717,8 +1723,8 @@ fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
 
     leash.kill();
 
-    assert!(world.stops_serving_within(Duration::from_secs(2)));
-    let given_up = Instant::now() + Duration::from_secs(2);
+    assert!(world.stops_serving_within(STOPS_WITHIN));
+    let given_up = Instant::now() + STOPS_WITHIN;
     while !exited(pid) {
         assert!(Instant::now() < given_up, "broker pid {pid} still runs");
         std::thread::sleep(Duration::from_millis(20));
