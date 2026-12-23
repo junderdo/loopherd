@@ -63,6 +63,7 @@ mod os {
         CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
         UNICODE_STRING, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -409,7 +410,7 @@ mod os {
     pub fn working_in(dir: &Path) -> WorkingIn {
         let given = dir;
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let roots = super::CloneRoots::of(given, &dir);
+        let roots = super::CloneRoots::of(given, &dir, drive_target);
         let mine = session(std::process::id());
         let mut working = WorkingIn::default();
         for Listed { pid, image, .. } in snapshot() {
@@ -430,6 +431,19 @@ mod os {
             working.unread = working.unread.max(1);
         }
         working
+    }
+
+    /// The device `letter` stands for in this logon session, read from
+    /// Windows' own table, so a disconnected drive answers at once.
+    fn drive_target(letter: u8) -> Option<String> {
+        let drive = [u16::from(letter), u16::from(b':'), 0];
+        let mut target = [0u16; 1024];
+        // SAFETY: `drive` is NUL-terminated and `target` is as long as the call is told.
+        let len =
+            unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        let filled = &target[..len as usize];
+        let first = filled.split(|unit| *unit == 0).next()?;
+        (!first.is_empty()).then(|| String::from_utf16_lossy(first))
     }
 
     fn session(pid: u32) -> Option<u32> {
@@ -878,17 +892,39 @@ impl Root {
             _ => Self::Other,
         }
     }
+
+    /// What a drive letter's device `target` stands for: a `subst` letter's
+    /// folder (`\??\C:\wt`, `\??\UNC\server\share`) or a mapped letter's
+    /// share (`\Device\LanmanRedirector\;Z:<logon>\server\share`).
+    fn of_target(target: &str) -> Self {
+        if let Some(path) = target.strip_prefix("\\??\\") {
+            return Self::of(Path::new(&format!("\\\\?\\{path}")));
+        }
+        target
+            .rsplit_once("\\;")
+            .and_then(|(_, mapped)| mapped.split_once('\\'))
+            .map_or(Self::Other, |(_, share)| Self::share(share, &['\\']))
+    }
 }
 
-/// The drives or shares a clone is reached by: as given and as canonicalized,
-/// which differ for a mapped or `subst` drive.
+/// The drives or shares a clone is reached by: as given, as canonicalized,
+/// and every drive letter `subst` or mapped onto either.
 #[cfg(any(windows, test))]
-struct CloneRoots([Root; 2]);
+struct CloneRoots(Vec<Root>);
 
 #[cfg(any(windows, test))]
 impl CloneRoots {
-    fn of(given: &Path, canonical: &Path) -> Self {
-        Self([Root::of(given), Root::of(canonical)])
+    /// `target` gives the device a drive letter stands for, without touching the drive.
+    fn of(given: &Path, canonical: &Path, target: impl Fn(u8) -> Option<String>) -> Self {
+        let mut roots = vec![Root::of(given), Root::of(canonical)];
+        let mut letters: Vec<(Root, Root)> = (b'A'..=b'Z')
+            .filter_map(|letter| Some((Root::Disk(letter), Root::of_target(&target(letter)?))))
+            .filter(|(_, onto)| *onto != Root::Other)
+            .collect();
+        while let Some(at) = letters.iter().position(|(_, onto)| roots.contains(onto)) {
+            roots.push(letters.swap_remove(at).0);
+        }
+        Self(roots)
     }
 
     /// Whether `cwd` may be inside the clone, judged from its spelling alone:
@@ -1510,7 +1546,15 @@ mod tests {
     }
 
     fn may_hold(clone: &str, canonical: &str, cwd: &str) -> bool {
-        CloneRoots::of(Path::new(clone), Path::new(canonical)).may_hold(Path::new(cwd))
+        may_hold_with(&[], clone, canonical, cwd)
+    }
+
+    fn may_hold_with(drives: &[(u8, &str)], clone: &str, canonical: &str, cwd: &str) -> bool {
+        let target = |letter| {
+            let drive = drives.iter().find(|(drive, _)| *drive == letter)?;
+            Some(drive.1.to_string())
+        };
+        CloneRoots::of(Path::new(clone), Path::new(canonical), target).may_hold(Path::new(cwd))
     }
 
     #[test]
@@ -1557,6 +1601,53 @@ mod tests {
         assert!(may_hold(clone, canonical, r"Z:\wt\m\src"));
         assert!(may_hold(clone, canonical, r"\\server\share\wt\m"));
         assert!(!may_hold(clone, canonical, r"C:\x"));
+    }
+
+    #[test]
+    fn a_cwd_on_a_subst_letter_of_the_clones_drive_is_a_candidate() {
+        let drives = [
+            (b'C', r"\Device\HarddiskVolume3"),
+            (b'V', r"\??\W:\deeper"),
+            (b'W', r"\??\C:\wt"),
+            (b'X', r"\??\D:\wt"),
+        ];
+        let held = |cwd| may_hold_with(&drives, r"C:\wt\m", r"\\?\C:\wt\m", cwd);
+        assert!(held(r"W:\m"));
+        assert!(held(r"w:\m"));
+        assert!(held(r"V:\m"));
+        assert!(!held(r"X:\m"));
+        assert!(!held(r"Y:\m"));
+    }
+
+    #[test]
+    fn a_cwd_on_another_letter_of_the_clones_share_is_a_candidate() {
+        let drives = [
+            (
+                b'S',
+                r"\Device\LanmanRedirector\;S:000000000001a2b3\other\share",
+            ),
+            (b'T', r"\??\UNC\Server\Share\wt"),
+            (
+                b'Y',
+                r"\Device\LanmanRedirector\;Y:000000000001a2b3\Server\Share",
+            ),
+            (
+                b'Z',
+                r"\Device\Mup\;LanmanRedirector\;Z:000000000001a2b3\server\share",
+            ),
+        ];
+        let held =
+            |cwd| may_hold_with(&drives, r"\\server\share\m", r"\\?\UNC\server\share\m", cwd);
+        assert!(held(r"T:\m"));
+        assert!(held(r"Y:\m"));
+        assert!(held(r"Z:\m"));
+        assert!(!held(r"S:\m"));
+    }
+
+    #[test]
+    fn subst_letters_that_name_each_other_end_the_lookup() {
+        let drives = [(b'V', r"\??\W:\"), (b'W', r"\??\V:\")];
+        assert!(!may_hold_with(&drives, r"C:\m", r"\\?\C:\m", r"V:\m"));
     }
 
     #[test]
@@ -1652,6 +1743,60 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(resolved, Some(inside.canonicalize().unwrap()));
+        let named = format!("cmd.exe (pid {})", child.id());
+        assert!(working.named.contains(&named), "{:?}", working.named);
+    }
+
+    #[cfg(windows)]
+    struct Subst(String);
+
+    #[cfg(windows)]
+    impl Subst {
+        fn of(dir: &Path) -> Self {
+            ('E'..='Z')
+                .rev()
+                .map(|letter| format!("{letter}:"))
+                .filter(|drive| !Path::new(&format!("{drive}\\")).exists())
+                .find(|drive| {
+                    std::process::Command::new("subst")
+                        .arg(drive)
+                        .arg(dir)
+                        .status()
+                        .unwrap()
+                        .success()
+                })
+                .map(Self)
+                .expect("a free drive letter")
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Subst {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("subst")
+                .args([&self.0, "/D"])
+                .status();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_child_working_in_a_folder_through_a_subst_drive_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("inside")).unwrap();
+        let drive = Subst::of(dir.path());
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .current_dir(format!("{}\\inside", drive.0))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let working = working_in(dir.path());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
         let named = format!("cmd.exe (pid {})", child.id());
         assert!(working.named.contains(&named), "{:?}", working.named);
     }
