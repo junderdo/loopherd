@@ -27,7 +27,8 @@ pub fn run(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime, stop: &AtomicB
 
 /// Appends a `host.state` to each herd whose fold differs from a link's
 /// state now. A host with no link since `started` is disconnected since then,
-/// unless the fold already holds it disconnected since earlier.
+/// unless the fold already holds it disconnected since earlier. One that
+/// still publishes the herd is marked as out of date.
 fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String> {
     let herds = match log.herds() {
         Ok(herds) => herds,
@@ -54,14 +55,27 @@ fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String>
         for host in away(state, publisher, hosts.label.as_deref()) {
             let link = hosts.link(&host, &herd);
             let (connected, since) = link.unwrap_or((false, started));
-            let since = humantime::format_rfc3339_seconds(since).to_string();
+            let mut since = humantime::format_rfc3339_seconds(since).to_string();
             let folded = &state["hosts"][&host];
-            if folded["connected"] == connected && (link.is_none() || folded["since"] == since) {
+            if link.is_none()
+                && folded["connected"] == false
+                && let Some(earlier) = folded["since"].as_str()
+            {
+                since = earlier.to_string();
+            }
+            let out_of_date = hosts.out_of_date(&host, &herd, SystemTime::now());
+            if folded["connected"] == connected
+                && folded["since"] == since
+                && (folded["out_of_date"] == true) == out_of_date
+            {
                 continue;
             }
             seq += 1;
-            let body =
+            let mut body =
                 json!({"kind": "host.state", "host": host, "connected": connected, "since": since});
+            if out_of_date {
+                body["out_of_date"] = json!(true);
+            }
             if let Err(e) = log.append(&herd, &format!("authority:host-{seq}"), body) {
                 failed.push(format!("{herd}: {e}"));
                 break;

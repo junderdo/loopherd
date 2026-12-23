@@ -576,13 +576,18 @@ impl Done {
         }
     }
 
-    /// The answer to a request the authority refused because `host` isn't connected.
-    pub fn not_connected(host: &str) -> Done {
+    /// The answer to a request the authority refused with `refusal`, as its host isn't connected.
+    fn unreached(refusal: &LogError) -> Done {
         Done {
             code: REFUSED,
-            message: format!("refused: {}", LogError::HostNotConnected(host.into())),
+            message: format!("refused: {refusal}"),
             unreached: true,
         }
+    }
+
+    #[cfg(test)]
+    pub fn not_connected(host: &str) -> Done {
+        Done::unreached(&LogError::HostNotConnected(host.into()))
     }
 }
 
@@ -930,7 +935,9 @@ pub fn send(
     }
     let seq = match append_retrying(log, herd, write_id, body) {
         Err(e) => match e.downcast_ref() {
-            Some(LogError::HostNotConnected(host)) => return Ok(Done::not_connected(host)),
+            Some(refusal @ (LogError::HostNotConnected(_) | LogError::HostOutOfDate(_))) => {
+                return Ok(Done::unreached(refusal));
+            }
             _ => return Err(e),
         },
         Ok(seq) => seq,

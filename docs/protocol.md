@@ -290,7 +290,7 @@ described under [Host states](#host-states).
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
-| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time | `hosts[host]` becomes `{connected, since}` |
+| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time; `out_of_date`, `true` or absent | `hosts[host]` becomes `{connected, since}`, with `out_of_date` when it is `true` |
 | `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
 | `wait.cleared` | `member` | `member` leaves `waiting` |
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
@@ -361,6 +361,12 @@ machine hosts, and the authority doesn't publish the herd itself.
   `serve` started is disconnected since then, unless the fold already says
   it is disconnected, whose `since` is kept. `serve` appends them under
   `authority:host-<n>`, numbered from the last `seq` its snapshot held.
+- **Out of date.** A disconnected host that has published the herd within 5
+  minutes, and for at least 30 seconds, without following it once since
+  `serve` started has `"out_of_date": true` ([D420](decisions/D420.md) item
+  6): its `loopherd host` predates hosting follows. `status` shows it as `on
+  <host>, which looks out of date; update loopherd there`, and `--json` adds
+  `host_out_of_date` on the member and `out_of_date` in `hosted_elsewhere`.
 - **Waits.** A step the herd's host leaves for a member until its host
   comes back is a `wait.set`, which the herd's host writes through its own
   device as it finds the host gone, and a `wait.cleared` once the host is
@@ -916,7 +922,7 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event, or one of a herd's state from a device that isn't its publisher |
-| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host` |
+| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host`, and `out_of_date: true` when that host looks out of date ([Host states](#host-states)) |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes, or a client's pairing attempts, come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |

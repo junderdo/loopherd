@@ -777,9 +777,20 @@ Other machines `join` the same authority as in step 5.
   alpha: hosted on laptop, unreachable since 2026-12-21T10:00:00Z
   ```
 
-  Every machine hosting herds this way needs a `loopherd host` from this
-  version on: an older one never counts as connected, so `serve` refuses
-  its herds' requests.
+  **Update every hosting laptop together with the desktop,** then restart
+  its `loopherd host`. One from v0.3.0 or before never counts as connected,
+  so until it is updated the updated `serve` refuses its herds' requests,
+  though the laptop is on and its herds keep running:
+
+  ```text
+  refused: host laptop looks out of date: it publishes this herd but takes no requests; update loopherd there and restart its `loopherd host`
+  ```
+
+  `status` then shows `on laptop, which looks out of date; update loopherd
+  there` for its members and its herds. Both say so from 30 seconds after
+  the old host first publishes a change to the herd, and until 5 minutes
+  after its last one. Outside that time `serve` can't tell it from a laptop
+  that is off, and they say `is not connected` and `unreachable since <T>`.
 
 - A machine either hosts herds of its own or runs members of another
   host's, never both. `join --host` on a joined machine with unretired

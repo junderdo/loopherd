@@ -547,6 +547,7 @@ fn mark_away(view: &mut View, away: &HerdsAway) {
                 continue;
             };
             member.unreachable_since = Some(since.to_string());
+            member.host_out_of_date = away.out_of_date(host);
             if let Some(wait) = away.waiting(&member.name).filter(|w| w.host == *host) {
                 herd.waiting.push(HostWait {
                     member: member.name.clone(),
@@ -764,7 +765,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
         (None, false) if let Some(host) = &member.host => match &member.unreachable_since {
-            Some(since) => crate::away::unreachable(host, since),
+            Some(since) => crate::away::unreachable(host, since, member.host_out_of_date),
             None => format!("on {host}"),
         },
         (None, false) => {
@@ -1658,9 +1659,9 @@ prs
     fn a_member_on_a_disconnected_host_reads_unreachable_and_its_waiting_step_is_shown() {
         let herdr = herdr();
         let mut ledger = ledger();
-        for name in ["lap-1", "lap-2"] {
+        for (name, host) in [("lap-1", "laptop"), ("lap-2", "laptop"), ("old-1", "tower")] {
             let mut away = entry(name, Some("prs"), name);
-            away.host = Some("laptop".into());
+            away.host = Some(host.into());
             ledger.0.insert(away.name.clone(), away);
         }
         let mut gone_home = entry("cloud-1", Some("prs"), "cloud-1");
@@ -1671,6 +1672,7 @@ prs
             "hosts": {
                 "laptop": {"connected": false, "since": "2026-12-19T10:00:00Z"},
                 "cloud": {"connected": true, "since": "2026-12-19T09:00:00Z"},
+                "tower": {"connected": false, "since": "2026-12-19T08:00:00Z", "out_of_date": true},
             },
             "waiting": {
                 "lap-1": {"step": "after_merge", "host": "laptop"},
@@ -1711,6 +1713,10 @@ prs
             "on laptop, unreachable since 2026-12-19T10:00:00Z"
         );
         assert_eq!(status_of("cloud-1"), "on cloud");
+        assert_eq!(
+            status_of("old-1"),
+            "on tower, which looks out of date; update loopherd there"
+        );
         let waiting: Vec<&str> = text.lines().filter(|l| l.contains("waiting:")).collect();
         assert_eq!(
             waiting,
@@ -1752,9 +1758,14 @@ prs
                     herd: herd.into(),
                     host: "laptop".into(),
                     unreachable_since: since.map(str::to_string),
+                    out_of_date: herd == "gamma",
                 };
                 let since = Some("2026-12-20T10:00:00Z");
-                Ok(vec![hosted("alpha", since), hosted("beta", None)])
+                Ok(vec![
+                    hosted("alpha", since),
+                    hosted("beta", None),
+                    hosted("gamma", since),
+                ])
             }
         }
         let ledger = ledger();
@@ -1785,6 +1796,7 @@ prs
             [
                 "alpha: hosted on laptop, unreachable since 2026-12-20T10:00:00Z",
                 "beta: hosted on laptop",
+                "gamma: hosted on laptop, which looks out of date; update loopherd there",
             ]
         );
         assert_eq!(
@@ -1792,6 +1804,7 @@ prs
             serde_json::json!([
                 {"herd": "alpha", "host": "laptop", "unreachable_since": "2026-12-20T10:00:00Z"},
                 {"herd": "beta", "host": "laptop"},
+                {"herd": "gamma", "host": "laptop", "unreachable_since": "2026-12-20T10:00:00Z", "out_of_date": true},
             ])
         );
         assert!(!one_herd.contains("hosted"), "{one_herd}");
