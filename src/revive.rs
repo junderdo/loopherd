@@ -1021,10 +1021,20 @@ fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Opti
     let session = record.session_id.as_deref()?;
     let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let kept_in = |dir: &Path| crate::continuation::transcript_of(dir, session).is_some();
-    if resolved(started) == resolved(&here) || kept_in(&here) {
+    if *started == here || kept_in(&here) {
         return None;
     }
     let name = &record.name;
+    if resolved(started) == resolved(&here) {
+        return Some(anyhow!(
+            "{name}'s session {session} isn't in {}, which this loopherd would start it \
+             with; {}, recorded at spawn, leads there now but may have led elsewhere then, \
+             so revive it with CLAUDE_CONFIG_DIR set to the dir whose projects/ holds that \
+             session",
+            here.display(),
+            started.display()
+        ));
+    }
     if kept_in(started) {
         return Some(anyhow!(
             "{name} keeps its sessions in {}, but this loopherd would start it with {}, \
@@ -1903,6 +1913,117 @@ mod tests {
         assert!(!req.paths.claude_json.exists());
     }
 
+    struct CloneRevive {
+        out: String,
+        code: i32,
+        touched: bool,
+    }
+
+    /// Revives clone worker w1, session sess-w1, recorded under `recorded`,
+    /// from a loopherd whose own config dir is `own`.
+    fn revive_clone_worker(root: &Path, recorded: &Path, own: &Path) -> CloneRevive {
+        let repo = crate::worktree::testing::repo_with_origin(root);
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herdr = herdr();
+        let mut req = request();
+        req.paths.claude_json = own.join(".claude.json");
+        req.paths.claude_config_dir = Some(own.to_path_buf());
+        let worker = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            claude_config_dir: Some(recorded.to_path_buf()),
+            ..record("w1", &clone)
+        };
+        let mut ledger = ledger([worker]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        CloneRevive {
+            out,
+            code,
+            touched: !herdr.tabs().is_empty() || req.paths.claude_json.exists(),
+        }
+    }
+
+    fn config_dir_with_sessions(dir: &Path, sessions: &[&str]) {
+        let project = dir.join("projects/-clone");
+        std::fs::create_dir_all(&project).unwrap();
+        for session in sessions {
+            std::fs::write(project.join(format!("{session}.jsonl")), "").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_clone_worker_whose_recorded_symlink_now_leads_to_loopherds_config_dir_is_refused_untouched()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let account_a = root.path().join("account-a");
+        let account_b = root.path().join("account-b");
+        config_dir_with_sessions(&account_a, &["sess-w1"]);
+        config_dir_with_sessions(&account_b, &[]);
+        let active = root.path().join("claude-active");
+        std::os::unix::fs::symlink(&account_b, &active).unwrap();
+
+        let revived = revive_clone_worker(root.path(), &active, &account_b);
+
+        let out = &revived.out;
+        assert_ne!(revived.code, 0, "{out}");
+        assert!(out.contains(active.to_str().unwrap()), "{out}");
+        assert!(out.contains(account_b.to_str().unwrap()), "{out}");
+        assert!(out.contains("led elsewhere"), "{out}");
+        assert!(!revived.touched, "{out}");
+    }
+
+    #[test]
+    fn another_sessions_transcript_in_loopherds_config_dir_does_not_clear_the_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let recorded = root.path().join("recorded");
+        let own = root.path().join("own");
+        config_dir_with_sessions(&recorded, &["sess-w1"]);
+        config_dir_with_sessions(&own, &["sess-other"]);
+
+        let revived = revive_clone_worker(root.path(), &recorded, &own);
+
+        assert_ne!(revived.code, 0, "{}", revived.out);
+        assert!(!revived.touched, "{}", revived.out);
+    }
+
+    #[test]
+    fn a_clone_worker_whose_dirs_resolve_apart_with_no_transcript_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let account_a = root.path().join("account-a");
+        let own = root.path().join("own");
+        config_dir_with_sessions(&account_a, &[]);
+        config_dir_with_sessions(&own, &[]);
+        let recorded = root.path().join("claude-active");
+        std::os::unix::fs::symlink(&account_a, &recorded).unwrap();
+
+        let revived = revive_clone_worker(root.path(), &recorded, &own);
+
+        let out = &revived.out;
+        assert_ne!(revived.code, 0, "{out}");
+        assert!(out.contains("neither in"), "{out}");
+        assert!(out.contains("herdr server's environment"), "{out}");
+        assert!(!revived.touched, "{out}");
+    }
+
+    #[test]
+    fn a_transcript_only_in_the_recorded_config_dir_is_refused_advising_that_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let recorded = root.path().join("recorded");
+        let own = root.path().join("own");
+        config_dir_with_sessions(&recorded, &["sess-w1"]);
+        config_dir_with_sessions(&own, &[]);
+
+        let revived = revive_clone_worker(root.path(), &recorded, &own);
+
+        let out = &revived.out;
+        let advice = format!("CLAUDE_CONFIG_DIR={}", recorded.display());
+        assert_ne!(revived.code, 0, "{out}");
+        assert!(out.contains(&advice), "{out}");
+        assert!(!revived.touched, "{out}");
+    }
+
     #[test]
     fn a_clone_worker_started_under_loopherds_config_dir_resumes() {
         let root = tempfile::tempdir().unwrap();
@@ -1960,7 +2081,7 @@ mod tests {
         let repo = crate::worktree::testing::repo_with_origin(root.path());
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let config_dir = root.path().join("claude-config");
-        std::fs::create_dir_all(&config_dir).unwrap();
+        config_dir_with_sessions(&config_dir, &["sess-w1"]);
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&config_dir, &link).unwrap();
         let dotted = root.path().join("claude-config/../claude-config");
