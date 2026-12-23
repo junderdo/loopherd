@@ -4874,11 +4874,12 @@ fn feed_on(
     (code, printed.0)
 }
 
-/// A desk serving herd `alpha` and a laptop paired with it, each with its
-/// own herdr and copy of the herd file, reserving through the desk's runner.
+/// A desk serving herd `alpha` and a laptop joined to it, each with its own
+/// herdr, reserving through the desk's runner. The laptop's stores and
+/// reserver are the ones its `config.toml` and synced fold give its CLI.
 struct TwoDevices {
     desk: crate::authority::EmbeddedAuthority,
-    laptop: crate::authority::EmbeddedAuthority,
+    laptop_dir: TempDir,
     desk_herdr: crate::herdr::fake::FakeHerdr,
     laptop_herdr: crate::herdr::fake::FakeHerdr,
     through_loopback: crate::addressed::Addressed,
@@ -4893,11 +4894,43 @@ impl TwoDevices {
 
     fn feed_laptop(&self, lead: Option<&str>) -> (i32, Vec<String>) {
         feed_on(
-            &self.laptop,
+            &self.laptop(),
             &self.laptop_herdr,
             &self.through_pairing,
             lead,
         )
+    }
+
+    /// The laptop's stores over the fold of `alpha`, synced once the desk's
+    /// runner has published the herd and what `desk` records of its members.
+    fn laptop(&self) -> crate::authority::EmbeddedAuthority {
+        use crate::authority::Authority;
+        use crate::joined::{Dirs, JoinedAuthority, Members};
+
+        let root = self.laptop_dir.path();
+        let pairing = super::joined(root).unwrap();
+        let on_desk = self.desk.ledger().entries().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut fold = JoinedAuthority::new(Arc::new(pairing.log), root, &pairing.key);
+        loop {
+            fold.sync().unwrap();
+            let synced = fold.states().get("alpha").is_some_and(|alpha| {
+                let members = &alpha.state["ledger"];
+                alpha.state["herd"]["definition"].is_string()
+                    && on_desk.keys().all(|name| !members[name].is_null())
+            });
+            if synced {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the desk never published alpha");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dirs = Dirs {
+            state: root,
+            config: root,
+            home: root,
+        };
+        crate::joined::hosting(dirs, &pairing.key, &pairing.url, Members::Every).unwrap()
     }
 
     /// Records `lead` of herd `alpha` on the machine whose stores are
@@ -4950,7 +4983,7 @@ fn queue_herd(repo: &Path, source: &str, max: u32) -> String {
 }
 
 /// Runs `drive` on a desk serving herd `alpha`, defined by `definition`, and
-/// a laptop paired with it whose `config.toml` is `laptop_config`, while the
+/// a laptop joined to it whose `config.toml` ends with `laptop_config`, while the
 /// desk's runner answers; with the host each reservation logged names.
 fn two_devices(
     definition: &str,
@@ -4981,13 +5014,6 @@ fn two_devices_after(
     desk.herds()
         .create("alpha", definition, &[], &|| Ok(()))
         .unwrap();
-    let laptop_dir = TempDir::new().unwrap();
-    std::fs::write(laptop_dir.path().join("config.toml"), laptop_config).unwrap();
-    let laptop = EmbeddedAuthority::at(laptop_dir.path());
-    laptop
-        .herds()
-        .create("alpha", definition, &[], &|| Ok(()))
-        .unwrap();
     let through_loopback = Addressed::serving(
         desk_dir.path().to_path_buf(),
         super::log_dir(desk_dir.path()),
@@ -5006,22 +5032,32 @@ fn two_devices_after(
         defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
-    let (address, key) = (running.addrs()[0], running.fingerprint());
-    let pairing = Box::new(move || {
-        Ok(super::Joined {
-            url: format!("https://{address}"),
-            device: "laptop".into(),
-            key,
-            log: RemoteLog::new(address.into(), Certificate::Pinned(key), "tok-laptop")?,
-        })
-    });
+    let laptop_dir = TempDir::new().unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    let pin = super::hex(&running.fingerprint());
+    let pairing = json!({"url": url, "device": "laptop", "token": "tok-laptop", "pin": pin});
+    std::fs::create_dir(laptop_dir.path().join("authority")).unwrap();
+    std::fs::write(
+        laptop_dir.path().join("authority/client.json"),
+        pairing.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        laptop_dir.path().join("config.toml"),
+        format!("authority = {url:?}\nhost = \"laptop\"\n{laptop_config}"),
+    )
+    .unwrap();
+    let state = Some(laptop_dir.path().to_path_buf());
+    let through_pairing = crate::reserver_in(laptop_dir.path().to_path_buf(), state)
+        .unwrap()
+        .expect("a joined machine reserves");
     let devices = TwoDevices {
         desk: desk.clone(),
-        laptop,
+        laptop_dir,
         desk_herdr: FakeHerdr::new(&[("w1", "app")]),
         laptop_herdr: FakeHerdr::new(&[("w1", "app")]),
         through_loopback,
-        through_pairing: Addressed::new("laptop".into(), pairing, "check the authority"),
+        through_pairing,
         log: served.clone(),
     };
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
@@ -5099,15 +5135,28 @@ fn a_desk_lead_and_a_laptop_lead_feeding_one_queue_of_three_cards_start_each_onc
     let repo = TempDir::new().unwrap();
     let definition = queue_herd(repo.path(), "printf '1\\n2\\n3\\n'", 2)
         + "[lead]\nprompt = \"lead\"\nsandbox = \"prefer\"\n";
-    let laptop_config = "host = \"laptop\"\n[max]\nalpha = 1\n";
+    let laptop_config = "[max]\nalpha = 1\n";
     let mut fed = vec![];
 
     let reservations = two_devices(&definition, laptop_config, |devices| {
-        TwoDevices::launch(&devices.laptop, "lead-alpha-laptop");
+        TwoDevices::launch(&devices.laptop(), "lead-alpha-laptop");
         TwoDevices::launch(&devices.desk, "lead-alpha");
         fed.push(devices.feed_laptop(Some("lead-alpha-laptop")));
         fed.push(devices.feed_desk(Some("lead-alpha")));
+        fed.push(devices.feed_laptop(Some("lead-alpha-laptop")));
         assert_eq!(devices.started(), ["pr-1", "pr-2", "pr-3"], "{fed:?}");
+        let own = devices.laptop().ledger().entries().unwrap();
+        let hosts: Vec<_> = (own.values())
+            .map(|r| (&*r.name, r.host.as_deref()))
+            .filter(|(_, host)| *host == Some("laptop"))
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("lead-alpha-laptop", Some("laptop")),
+                ("pr-1", Some("laptop"))
+            ]
+        );
     });
 
     assert_eq!(
@@ -5131,6 +5180,19 @@ fn a_desk_lead_and_a_laptop_lead_feeding_one_queue_of_three_cards_start_each_onc
                 "added pr-2".into(),
                 "added pr-3".into(),
                 "alpha: 0 retired, 2 added, 1 skipped, 0 errors".into(),
+            ]
+        )
+    );
+    // Each host reaps its own members, so the desk's get no "left" line here.
+    assert_eq!(
+        fed[2],
+        (
+            0,
+            vec![
+                "skipped: exists pr-1".to_string(),
+                "skipped: exists pr-2".into(),
+                "skipped: exists pr-3".into(),
+                "alpha: 0 retired, 0 added, 3 skipped, 0 errors".into(),
             ]
         )
     );
