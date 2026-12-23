@@ -1538,9 +1538,9 @@ mod tests {
     }
 
     /// `text`'s production statements, each without comments. One ends at a
-    /// line whose code closes in `;` or `{`, or in `,` or `}` once its
-    /// brackets close, so fields and match arms stay apart; an attribute
-    /// ends at its closing `]`.
+    /// line whose code closes in `;`, or in `{`, `,` or `}` once its brackets
+    /// close, so fields and match arms stay apart; at a block's `{` when a
+    /// binding opens the block; and for an attribute, at its closing `]`.
     fn statements(text: &str) -> Vec<Statement> {
         let mut comments = Comments::default();
         let mut within = None;
@@ -1548,12 +1548,17 @@ mod tests {
         let mut open: Option<(Statement, isize)> = None;
         for line in production_lines(text) {
             let depth_before = comments.depth;
+            let in_string = comments.string.is_some();
             let (code, defined) = comments.strip_naming(line);
             if defined.is_some() {
                 within = defined;
             }
             if open.is_none() && code.trim().is_empty() {
                 continue;
+            }
+            let opens_block = |s: &Statement| !in_string && s.code.trim_end().ends_with('{');
+            if binding_keyword(code.trim_start()).is_some() {
+                done.extend(open.take_if(|(s, _)| opens_block(s)).map(|(s, _)| s));
             }
             let (statement, opened_at) = open.get_or_insert_with(|| {
                 let statement = Statement {
@@ -1578,7 +1583,7 @@ mod tests {
             let closed = comments.depth <= *opened_at;
             let attribute = statement.code.trim_start().starts_with('#') && end.ends_with(']');
             let ends =
-                end.ends_with([';', '{']) || (closed && (attribute || end.ends_with([',', '}'])));
+                end.ends_with(';') || (closed && (attribute || end.ends_with(['{', ',', '}'])));
             if comments.string.is_none() && ends {
                 done.extend(open.take().map(|(statement, _)| statement));
             }
@@ -1610,14 +1615,12 @@ mod tests {
         if !statement.literals.iter().any(|l| is_mark_kind(l)) {
             return None;
         }
-        let code = statement.code.trim_start();
+        let code = after_attributes(&statement.code);
         let code = code
             .strip_prefix("pub ")
             .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
             .unwrap_or(code);
-        let (keyword, rest) = ["let mut ", "let ", "const ", "static "]
-            .iter()
-            .find_map(|keyword| Some((*keyword, code.strip_prefix(keyword)?)))?;
+        let (keyword, rest) = binding_keyword(code)?;
         let name: String = rest
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -1627,6 +1630,30 @@ mod tests {
             .then_some(statement.within.as_deref())
             .flatten();
         (!name.is_empty()).then_some((within, name))
+    }
+
+    /// The keyword `code` opens a binding with, and the code after it.
+    fn binding_keyword(code: &str) -> Option<(&'static str, &str)> {
+        ["let mut ", "let ", "const ", "static "]
+            .into_iter()
+            .find_map(|keyword| Some((keyword, code.strip_prefix(keyword)?)))
+    }
+
+    /// `code` past any `#[...]` attributes it starts with.
+    fn after_attributes(code: &str) -> &str {
+        let mut rest = code.trim_start();
+        while rest.starts_with("#[") {
+            let closes = |end: &usize| {
+                let mut read = Comments::default();
+                read.strip(&rest[..=*end]);
+                read.depth == 0 && read.string.is_none()
+            };
+            let Some(end) = rest.match_indices(']').map(|(at, _)| at).find(closes) else {
+                break;
+            };
+            rest = rest[end + 1..].trim_start();
+        }
+        rest
     }
 
     fn holds_word(code: &str, word: &str) -> bool {
@@ -1766,6 +1793,72 @@ mod tests {
                 "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
                 "retire.rs: let b = dir.join(format!(\"{name}.{unix}\"));",
                 "retire.rs: let c = dir.join(format!(\"{name}.{noted}\"));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_reads_a_block_argument_with_its_call() {
+        let text = r#"fn retire(dir: &Path, name: &str, k: u8) {
+    let a = dir.join(format!(
+        "{name}.{}",
+        match k {
+            0 => "blocked",
+            _ => "other",
+        }
+    ));
+    let b = dir.join(format!(
+        "{name}.{}",
+        if k == 0 {
+            "other"
+        } else {
+            "merges"
+        }
+    ));
+    let status = "blocked";
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!( \"{name}.{}\", match k { 0 => \"blocked\", _ => \"other\", } ));",
+                "retire.rs: let b = dir.join(format!( \"{name}.{}\", if k == 0 { \"other\" } else { \"merges\" } ));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_that_opens_a_closure_s_body() {
+        let text = r#"fn retire(dir: &Path, names: &[&str]) {
+    names.iter().for_each(|name| {
+        let kind = "blocked";
+        remove(dir.join(format!("{name}.{kind}")));
+    });
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_on_its_attribute_s_line() {
+        let text = r#"#[doc = "a ] in text"] #[allow(dead_code)] pub(crate) const KIND: &str = "blocked";
+fn retire(dir: &Path, name: &str) {
+    #[cfg(any(unix, windows))] let g = "merges";
+    let a = dir.join(format!("{name}.{KIND}"));
+    let b = dir.join(format!("{name}.{g}"));
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
+                "retire.rs: let b = dir.join(format!(\"{name}.{g}\"));",
             ]
         );
     }
