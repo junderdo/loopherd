@@ -159,3 +159,281 @@ fn outcome<'a>(extras: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, said)| said.trim())
         .next_back()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v1.2.3 with its hooks in and no extra offered.
+    fn release() -> Install<'static> {
+        Install {
+            binary: Path::new("/bin/loopherd"),
+            settings: None,
+            hooks_file: Path::new("/home/.claude/settings.json"),
+            hooks: true,
+            release: Some("v1.2.3"),
+            extras: "",
+            allows: false,
+        }
+    }
+
+    /// `lines` over a config file holding `config`, or none.
+    fn lines_with(install: &Install, config: Option<&str>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        if let Some(config) = config {
+            std::fs::write(&path, config).unwrap();
+        }
+        lines(install, &path)
+    }
+
+    /// The one line that starts with `label`, without it.
+    fn line(lines: &[String], label: &str) -> String {
+        let start = format!("  {label}: ");
+        let found: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix(&start))
+            .collect();
+        assert_eq!(found.len(), 1, "{label}: {lines:#?}");
+        found[0].to_string()
+    }
+
+    #[test]
+    fn the_block_has_one_line_per_choice_in_order() {
+        let lines = lines_with(&release(), None);
+        let labels: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split(": ").next().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "install",
+                "  binary",
+                "  hooks",
+                "  agent types",
+                "  mattpocock-skills plugin",
+                "  herdr plugin",
+                "  herdr key bindings",
+                "  allow rules",
+                "  handoff limits",
+                "  startup revive",
+            ]
+        );
+        assert_eq!(lines[0], "install: summary");
+        assert_eq!(
+            line(&lines, "binary"),
+            "/bin/loopherd; to update: loopherd update"
+        );
+    }
+
+    #[test]
+    fn hooks_say_how_to_remove_or_add_them() {
+        assert_eq!(
+            line(&lines_with(&release(), None), "hooks"),
+            "yes, in /home/.claude/settings.json; to remove: loopherd install-hook --remove"
+        );
+        let without = Install {
+            hooks: false,
+            ..release()
+        };
+        assert_eq!(
+            line(&lines_with(&without, None), "hooks"),
+            "no, in /home/.claude/settings.json; to add: loopherd install-hook"
+        );
+    }
+
+    #[test]
+    fn a_yes_says_how_to_remove_the_extra() {
+        let lines = lines_with(
+            &Install {
+                extras: "agents=yes\nskills=yes\nherdr-plugin=yes\nherdr-keys=yes\nallows=yes\n",
+                ..release()
+            },
+            None,
+        );
+        for (label, remove) in [
+            ("agent types", "see loopherd docs install"),
+            (
+                "mattpocock-skills plugin",
+                "claude plugin uninstall mattpocock-skills@claude-plugins-official",
+            ),
+            ("herdr plugin", "herdr plugin uninstall loopherd"),
+            ("herdr key bindings", "loopherd install-herdr-keys --remove"),
+            ("allow rules", "loopherd install-allows --remove"),
+        ] {
+            assert_eq!(line(&lines, label), format!("yes; to remove: {remove}"));
+        }
+    }
+
+    #[test]
+    fn any_other_outcome_is_named_with_how_to_add_the_extra() {
+        let lines = lines_with(
+            &Install {
+                extras: "agents=no\nskills=skipped\nherdr-plugin=failed\nherdr-keys=partly\n",
+                ..release()
+            },
+            None,
+        );
+        assert_eq!(
+            line(&lines, "agent types"),
+            "no; to add: run the installer again on a terminal"
+        );
+        assert_eq!(
+            line(&lines, "mattpocock-skills plugin"),
+            "skipped; to add: claude plugin install mattpocock-skills@claude-plugins-official"
+        );
+        let plugin_dir = if cfg!(windows) {
+            "herdr-plugin-windows"
+        } else {
+            "herdr-plugin"
+        };
+        assert_eq!(
+            line(&lines, "herdr plugin"),
+            format!(
+                "failed; to add: herdr plugin install junderdo/loopherd/{plugin_dir} --ref v1.2.3"
+            )
+        );
+        assert_eq!(
+            line(&lines, "herdr key bindings"),
+            "partly; to add: loopherd install-herdr-keys"
+        );
+        assert_eq!(
+            line(&lines, "allow rules"),
+            "not offered; to add: loopherd install-allows"
+        );
+    }
+
+    #[test]
+    fn the_last_outcome_an_extra_wrote_wins() {
+        let lines = lines_with(
+            &Install {
+                extras: "skills=skipped\nagents=skipped\nskills=yes\n",
+                ..release()
+            },
+            None,
+        );
+        assert!(line(&lines, "mattpocock-skills plugin").starts_with("yes; "));
+        assert!(line(&lines, "agent types").starts_with("skipped; "));
+    }
+
+    #[test]
+    fn allow_rules_already_in_the_hooks_file_are_a_yes_whatever_was_answered() {
+        for extras in ["", "allows=no\n"] {
+            let lines = lines_with(
+                &Install {
+                    extras,
+                    allows: true,
+                    ..release()
+                },
+                None,
+            );
+            assert_eq!(
+                line(&lines, "allow rules"),
+                "yes; to remove: loopherd install-allows --remove"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkout_names_scripts_install_and_the_settings_file_it_was_given() {
+        let lines = lines_with(
+            &Install {
+                settings: Some(Path::new("/cfg/settings.json")),
+                hooks: false,
+                release: None,
+                extras: "allows=yes\n",
+                ..release()
+            },
+            None,
+        );
+        for (label, end) in [
+            (
+                "hooks",
+                "loopherd install-hook --settings /cfg/settings.json",
+            ),
+            (
+                "agent types",
+                "scripts/install --with-agents --settings /cfg/settings.json",
+            ),
+            (
+                "mattpocock-skills plugin",
+                "scripts/install --with-skills --settings /cfg/settings.json",
+            ),
+            ("herdr plugin", "scripts/install --with-herdr-plugin"),
+            (
+                "allow rules",
+                "loopherd install-allows --remove --settings /cfg/settings.json",
+            ),
+        ] {
+            let said = line(&lines, label);
+            assert!(said.ends_with(&format!(": {end}")), "{label}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_settings_file_puts_its_dir_in_the_claude_commands() {
+        let settings = Some(Path::new("/cfg/settings.json"));
+        for (extras, verb) in [("skills=no\n", "install"), ("skills=yes\n", "uninstall")] {
+            let lines = lines_with(
+                &Install {
+                    settings,
+                    extras,
+                    ..release()
+                },
+                None,
+            );
+            let said = line(&lines, "mattpocock-skills plugin");
+            assert!(
+                said.ends_with(&format!(
+                    ": CLAUDE_CONFIG_DIR=/cfg claude plugin {verb} mattpocock-skills@claude-plugins-official"
+                )),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn setups_lines_give_the_configs_values_or_the_defaults() {
+        let lines = lines_with(&release(), None);
+        assert_eq!(
+            line(&lines, "handoff limits"),
+            "limit default, shepherd default, window from each model; to change: loopherd setup --context"
+        );
+        assert_eq!(
+            line(&lines, "startup revive"),
+            "off; to change: loopherd setup --revive-on-startup"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        for (key, value) in [
+            ("default_context_limit", "150000"),
+            ("shepherd.context_limit", "250000"),
+            ("context_window", "1000000"),
+            ("herdr_plugin.revive_on_startup", "true"),
+        ] {
+            config::set(&config, key, value).unwrap();
+        }
+        let lines = super::lines(&release(), &config);
+        assert_eq!(
+            line(&lines, "handoff limits"),
+            "limit 150000, shepherd 250000, window 1000000; to change: loopherd setup --context"
+        );
+        assert_eq!(
+            line(&lines, "startup revive"),
+            "on; to change: loopherd setup --revive-on-startup"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_config_is_said_on_setups_lines_alone() {
+        let lines = lines_with(&release(), Some("not toml ["));
+        assert_eq!(lines.len(), 10);
+        for label in ["handoff limits", "startup revive"] {
+            let said = line(&lines, label);
+            assert!(said.starts_with("unreadable ("), "{said}");
+        }
+        assert!(line(&lines, "hooks").starts_with("yes, "));
+    }
+}

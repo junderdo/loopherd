@@ -172,7 +172,9 @@ before), `no` (declined, or not named beside another `--with-*` flag),
 above), `partly` (agent types where you kept a file of yours), `failed` or
 `not offered` (an update, or `install.ps1` without Git Bash). Key bindings
 you added on an earlier run and declined this time read `no`. If
-`config.toml` doesn't load, the limits lines say so. A release install, piped:
+`config.toml` doesn't load, the limits lines say so. At any question, Enter
+takes the default and Ctrl-D is a no. A release pinned with `LOOPHERD_VERSION`
+from before the summary prints none. A release install, piped:
 
 ```text
 install: summary
