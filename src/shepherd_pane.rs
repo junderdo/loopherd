@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 
 use crate::authority::ShepherdRecord;
-use crate::context::SHEPHERD;
+use crate::context::{SHEPHERD, is_shepherd};
 use crate::herdr::{
-    AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock, wait_for_shell_prompt,
+    Agent, AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock,
+    wait_for_shell_prompt,
 };
 use crate::process::{self, Procs};
 use crate::prompt::{self, Delivery, Unsubmitted};
@@ -80,14 +81,15 @@ pub enum Live {
 }
 
 /// The agent named as `shepherd`'s record is, else the place that record
-/// holds, while its Claude, or the shell it ran in, is alive (D82, D88).
+/// holds, while its Claude, or the shell it ran in, is alive (D82, D88) and
+/// herdr doesn't name the agent there another shepherd.
 pub fn live_shepherd(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     shepherd: &dyn ShepherdRecord,
 ) -> Result<Live> {
     let agents = herdr.agents()?;
-    let named = |a: &&crate::herdr::Agent| a.name.as_deref() == Some(shepherd.name());
+    let named = |a: &&Agent| a.name.as_deref() == Some(shepherd.name());
     if let Some(agent) = agents.iter().find(named) {
         return Ok(Live::Here(agent.pane_id.clone()));
     }
@@ -103,10 +105,20 @@ pub fn live_shepherd(
         _ => false,
     };
     Ok(match (here && (claude_runs || in_its_shell), claude_runs) {
+        (true, _) if named_other_than(&agents, &place.pane, shepherd.name()) => Live::Gone,
         (true, _) => Live::Here(place.pane),
         (false, true) => Live::Elsewhere(place),
         (false, false) => Live::Gone,
     })
+}
+
+/// Whether herdr names the agent in `pane` a shepherd other than `name`,
+/// whose record may still place it there from before a claim.
+pub fn named_other_than(agents: &[Agent], pane: &str, name: &str) -> bool {
+    let named = agents.iter().find(|a| a.pane_id == pane);
+    named
+        .and_then(|a| a.name.as_deref())
+        .is_some_and(|other| other != name && is_shepherd(other))
 }
 
 /// Why no live shepherd can be focused in this herdr.
@@ -700,6 +712,37 @@ mod tests {
 
         assert_eq!(summoned, Summoned::Focused("w1:p7".into()));
         assert_eq!(herdr.mutations(), 0);
+    }
+
+    #[test]
+    fn a_recorded_pane_herdr_names_another_shepherds_is_left_alone_and_one_starts() {
+        for (name, other) in [
+            (SHEPHERD, "shepherd-caelum"),
+            ("shepherd-caelum", SHEPHERD),
+            ("shepherd-caelum", "shepherd-wise"),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let at = "2026-11-19T09:00:00Z";
+            recorded_as(name, state.path(), "w1:p7", FAKE_SOCKET, at);
+            let herdr =
+                FakeHerdr::new(&[("w1", "main")]).with_live_agent(Some(other), None, "w1:p7");
+            let view = herdr.add_tab("w1", "view", Path::new("/repo"), true);
+
+            let summoned = summon(
+                &herdr,
+                &shepherd_alive(),
+                &*EmbeddedAuthority::at(state.path()).shepherd().of(name),
+                Some(&view_pane(&view)),
+                Layout::Stacked,
+            )
+            .unwrap();
+
+            let [split] = herdr.splits().try_into().unwrap();
+            assert_eq!(summoned, Summoned::Started(split.pane.clone()));
+            assert_eq!(herdr.focused(), vec![split.pane]);
+            let [started] = herdr.started().try_into().unwrap();
+            assert_eq!(started.name, name);
+        }
     }
 
     #[test]
@@ -1956,6 +1999,34 @@ mod tests {
 
         assert_eq!(switched, Switch::Switched(Layout::Stacked));
         assert_eq!(herdr.docks()[0].pane, "w1:p1");
+    }
+
+    #[test]
+    fn a_recorded_pane_herdr_names_another_shepherds_isnt_switched() {
+        let state = tempfile::tempdir().unwrap();
+        recorded(state.path(), "w1:p1", FAKE_SOCKET);
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_live_agent(
+            Some("shepherd-caelum"),
+            None,
+            "w1:p1",
+        );
+        herdr.add_tab("w1", "shepherd", Path::new("/repo"), true);
+        let view = herdr.split("w1:t1", Path::new("/repo"));
+
+        let switched = switch_layout(
+            &herdr,
+            &shepherd_alive(),
+            EmbeddedAuthority::at(state.path()).shepherd(),
+            Some(&view_pane(&view)),
+            Layout::SideBySide,
+        )
+        .unwrap();
+
+        assert_eq!(
+            switched,
+            Switch::Unswitched("no live shepherd to switch the layout with".into())
+        );
+        assert!(herdr.docks().is_empty());
     }
 
     #[test]

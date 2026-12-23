@@ -8,11 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::authority::ShepherdRecord;
-use crate::context::{self, SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, shepherd_named};
+use crate::context::{SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, shepherd_named};
 use crate::herd::{Paths, Shepherded};
 use crate::herdr::{Agent, Herdr, Renamed};
 use crate::process::{self, Procs};
-use crate::shepherd_pane::{Live, live_shepherd};
+use crate::shepherd_pane::{Live, live_shepherd, named_other_than};
 
 /// What the step reads and acts on.
 pub struct Ground<'a> {
@@ -303,7 +303,6 @@ pub fn holder(
 ) -> Result<Option<String>> {
     let others = |pane: &String| Some(pane.as_str()) != own;
     Ok(match live_shepherd(herdr, procs, &*record.of(name))? {
-        Live::Here(pane) if named_other_than(&herdr.agents()?, &pane, name) => None,
         Live::Here(pane) => Some(pane).filter(others),
         Live::Elsewhere(place) => Some(format!("{} on {}", place.pane, place.socket.display())),
         Live::Gone => None,
@@ -342,15 +341,6 @@ fn given(name: &str) -> Result<String> {
     let key = name.strip_prefix(SHEPHERD_PREFIX).unwrap_or(name);
     check_shepherd_key(key)?;
     Ok(shepherd_named(Some(key)))
-}
-
-/// Whether herdr names the agent in `pane` a shepherd other than `name`,
-/// whose record may still place it there from before a claim.
-fn named_other_than(agents: &[Agent], pane: &str, name: &str) -> bool {
-    let named = agents.iter().find(|a| a.pane_id == pane);
-    named
-        .and_then(|a| a.name.as_deref())
-        .is_some_and(|other| other != name && context::is_shepherd(other))
 }
 
 /// The session's name, first match wins; else why none can be told.
