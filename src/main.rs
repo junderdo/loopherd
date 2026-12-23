@@ -4528,8 +4528,8 @@ fn run_doctor(
             authority: authority?,
         })
     });
-    let repo = probed_repo(&setup, herd.as_deref());
-    let checks = doctor_install(settings, skills_dir, repo).and_then(|install| {
+    let probes = doctor::probe_sandboxes(&setup, herd.as_deref(), sandbox::probe);
+    let checks = doctor_install(settings, skills_dir, probes).and_then(|install| {
         let mut checks = doctor_checks(&install, &setup, herd.as_deref())?;
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
@@ -4686,26 +4686,10 @@ fn run_update(
     update::update(&places, want, &on_path, &mut std::io::stdout())
 }
 
-/// The repo doctor probes the sandbox from: `herd`'s, else the one all herds
-/// share; `None` when they have several, since the check covers them all.
-fn probed_repo(setup: &Result<doctor::Setup>, herd: Option<&str>) -> Option<PathBuf> {
-    let paths = &setup.as_ref().ok()?.paths;
-    let herds = match herd {
-        Some(herd) => vec![herd.to_string()],
-        None => paths.definitions.names().ok()?,
-    };
-    let mut repos: std::collections::BTreeSet<PathBuf> = herds
-        .iter()
-        .filter_map(|herd| herd::repo(paths, herd).ok())
-        .collect();
-    let repo = repos.pop_first();
-    repo.filter(|_| repos.is_empty())
-}
-
 fn doctor_install(
     settings: Option<PathBuf>,
     skills_dir: Option<PathBuf>,
-    repo: Option<PathBuf>,
+    sandboxes: Vec<doctor::SandboxProbe>,
 ) -> Result<doctor::Install> {
     let settings_given = settings.is_some();
     let skill = skill_layout(skills_dir, settings.as_deref())?;
@@ -4723,7 +4707,7 @@ fn doctor_install(
         pane_label,
         on_path: on_path("loopherd"),
         running: std::env::current_exe().context("find this binary")?,
-        sandbox: sandbox::probe(&repo.unwrap_or_else(|| dirs::lasting(dirs::env))),
+        sandboxes,
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
         #[cfg(windows)]
@@ -5653,7 +5637,11 @@ fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             authority: authority?,
         })
     });
-    let install = doctor_install(None, None, probed_repo(&setup, None))?;
+    let install = doctor_install(
+        None,
+        None,
+        doctor::probe_sandboxes(&setup, None, sandbox::probe),
+    )?;
     let mut checks = doctor_checks(&install, &setup, None)?;
     // Doctor only warns without config and state; start can't go on without them.
     if setup.is_err() {
@@ -5738,7 +5726,7 @@ impl start::Act for CliAct {
 fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
     if !diff {
-        match doctor_install(None, None, None) {
+        match doctor_install(None, None, vec![]) {
             Ok(install) => {
                 for warning in start::warnings(&doctor::install_checks(&install, &CliHerdr)) {
                     eprintln!("loopherd init: {warning}");
