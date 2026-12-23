@@ -5271,7 +5271,7 @@ fn a_laptop_that_publishes_its_herd_but_never_follows_it_reads_as_out_of_date_un
 
 #[test]
 fn a_host_reads_as_out_of_date_only_while_it_publishes_a_herd_it_never_followed() {
-    let hosts = super::socket::Hosts::new(Some("desk".into()));
+    let hosts = super::socket::Hosts::new(Some("desk".into()), Box::new(|_| Ok(false)));
     let start = SystemTime::now();
     let after = |secs| start + Duration::from_secs(secs);
     let reads = |secs| hosts.out_of_date("laptop", "alpha", after(secs));
