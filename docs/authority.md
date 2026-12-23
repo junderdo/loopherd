@@ -192,7 +192,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   machine's label is its own `config.toml` `host`, defaulting to its
   hostname; a record without `host` runs on its herd's host. Each machine
   acts on the panes, worktrees and herdr of its own members only:
-  `status` shows another host's member as `on <host>`, and `retire` or
+  `status` shows another host's member as `on <host>` and this machine's
+  own by their state ([D477](decisions/D477.md)), and `retire` or
   `release` of one refuses with `<name> runs on <host>; run it there`.
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
@@ -360,8 +361,12 @@ live ([D322](decisions/D322.md)):
 
 - **`loopherd herds`** lists the host's herd files.
 - **`loopherd status`** shows each member as the host's herdr last showed
-  it: working, idle, blocked or gone. It shows no queue task counts, which
-  the host works out.
+  it: working, idle, blocked or gone. This machine's own members show the
+  state its `loopherd host` last sent, or `on <this machine>, unreachable
+  since <T>` while that isn't connected. Its own lead shows `stalled` once
+  idle too long with no `loopherd watch` of its running; a lead on another
+  machine never does here, since only its machine can tell. It shows no
+  queue task counts, which the host works out.
 - **`loopherd reports`** shows the members' unread reports, and marks them
   read on this machine only: the host's own `reports` and `watch` still
   see them unread.
@@ -372,7 +377,8 @@ live ([D322](decisions/D322.md)):
   from now. For a herd with a lead, on any machine, it wakes on the lead's
   news and on finished requests, and leaves the other members to the lead,
   as the host's own watch does. Run in this machine's lead, it wakes on
-  every member, and its first run starts from where this machine's
+  every member, one such watch at a time: a second is refused, naming the
+  first. Its first run starts from where this machine's
   shepherd's `watch` left off, so a report from before the lead started
   still wakes it. If the new lead is on another machine, such a report wakes
   no `watch` here; `loopherd reports` still shows it.
@@ -698,7 +704,9 @@ it once.
   A phone paired before loopherd marked phones is told to pair again.
 - The shepherd answers with `loopherd shepherd reply <herd>/<seq> "<text>"`,
   which its watch prints with your message, on the host or on a joined
-  machine of the herd's keeper. A lead or a worker is refused.
+  machine of the herd's keeper. A lead or a worker is refused. With no answer
+  from the host in 60 seconds it says the reply may still be sent, and not to
+  send it again.
 - `loopherd tell` refuses a shepherd on every machine. On a
   [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
 

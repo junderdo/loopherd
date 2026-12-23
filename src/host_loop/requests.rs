@@ -991,6 +991,39 @@ pub fn send(
     }
 }
 
+/// Sends `reply` as [`send`] does, but gives up after `wait` in all, even
+/// while the authority itself is slow to answer. An error that leaves the
+/// reply possibly sent says so, since running the command again would log it twice.
+pub fn send_reply(
+    log: Arc<dyn HerdLog>,
+    follow: impl Fn(&str, u64) -> Box<dyn Follow> + Send + 'static,
+    herd: &str,
+    write_id: &str,
+    reply: Request,
+    wait: Duration,
+) -> Result<Done> {
+    let (sender, answer) = mpsc::channel();
+    let (to, id) = (herd.to_string(), write_id.to_string());
+    std::thread::spawn(move || {
+        let _ = sender.send(send(&*log, &follow, &to, &id, &reply, None, wait));
+    });
+    let why = match answer.recv_timeout(wait) {
+        Ok(Err(e)) if !refused_for_good(&e) => format!("{e:#}"),
+        Ok(answered) => return answered,
+        Err(_) => format!("no answer from herd {herd}'s host in {}s", wait.as_secs()),
+    };
+    Err(Unanswered(format!(
+        "the reply may still be sent, so don't send it again; the phone page shows it once it is: {why}"
+    ))
+    .into())
+}
+
+fn refused_for_good(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<LogError>()
+        .is_some_and(|e| !may_not_have_landed(e))
+}
+
 /// `herd`'s events after `cursor`, less any that compaction dropped.
 fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
     match log.read_after(herd, cursor) {
@@ -2292,7 +2325,7 @@ mod tests {
                 .collect()
         }
 
-        fn follows(&self) -> impl Fn(&str, u64) -> Box<dyn Follow> {
+        fn follows(&self) -> impl Fn(&str, u64) -> Box<dyn Follow> + use<> {
             let log = self.log.clone();
             move |herd, cursor| {
                 Box::new(Polling {
@@ -2842,6 +2875,82 @@ mod tests {
         assert!(error.is::<Unanswered>());
         let error = error.to_string();
         assert!(error.contains("request 1"), "{error}");
+    }
+
+    /// A log whose every append takes `takes`, then ends as `ends` says.
+    struct SlowAppends {
+        log: Arc<InProcessLog>,
+        takes: Duration,
+        ends: Option<LogError>,
+    }
+
+    impl HerdLog for SlowAppends {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            std::thread::sleep(self.takes);
+            match &self.ends {
+                Some(error) => Err(error.clone()),
+                None => self.log.append(herd, write_id, body),
+            }
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn reply_through(takes: Duration, ends: Option<LogError>, wait: Duration) -> String {
+        let host = Host::new();
+        let log = Arc::new(SlowAppends {
+            log: host.log.clone(),
+            takes,
+            ends,
+        });
+        let reply = Request::ShepherdReply {
+            message: 1,
+            shepherd: "shepherd".into(),
+            text: "fed".into(),
+        };
+        let sent = send_reply(log, host.follows(), "alpha", "desk-1", reply, wait);
+        format!("{:#}", sent.unwrap_err())
+    }
+
+    const MAY_BE_SENT: &str = "the reply may still be sent, so don't send it again";
+
+    #[test]
+    fn a_reply_gives_up_on_a_silent_host_or_a_stuck_authority_saying_not_to_resend_it() {
+        let wait = Duration::from_millis(50);
+        for append_takes in [Duration::ZERO, Duration::from_secs(20)] {
+            let started = Instant::now();
+            let error = reply_through(append_takes, None, wait);
+            assert!(error.contains(MAY_BE_SENT), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn a_reply_says_not_to_resend_it_after_a_lost_connection_but_not_after_a_refusal() {
+        let wait = Duration::from_secs(30);
+        let failed = |error| reply_through(Duration::ZERO, Some(error), wait);
+
+        let lost = failed(LogError::Transport("connection reset".into()));
+        assert!(lost.contains(MAY_BE_SENT), "{lost}");
+        assert!(lost.contains("connection reset"), "{lost}");
+
+        let refused = failed(LogError::Transport("forbidden: not yours".into()));
+        assert!(!refused.contains(MAY_BE_SENT), "{refused}");
+        assert!(refused.contains("not yours"), "{refused}");
     }
 
     /// Follows as `follow` does, with the host answering request 1 only once compaction has overtaken it.

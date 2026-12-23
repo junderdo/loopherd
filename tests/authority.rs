@@ -1645,3 +1645,92 @@ fn a_joined_machines_lead_wakes_on_its_worker_and_its_shepherd_only_on_the_leads
     );
     assert!(!out.contains("lh-1"), "{out}");
 }
+
+/// A `loopherd watch` in `machine`'s lead pane, once it holds the lead's lock, within ten seconds.
+#[cfg(unix)]
+fn watching_in_the_lead(machine: &Machine, lead: &str) -> Served {
+    let watch = machine
+        .loopherd(&["watch"])
+        .env("HERDR_PANE_ID", "w1:p-lead")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let watch = Served(watch);
+    let lock = machine.state().join(format!("reports/watch-{lead}.lock"));
+    let start = Instant::now();
+    while !std::fs::File::open(&lock).is_ok_and(|file| !fakes::try_lock(&file)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no watch holds {}",
+            lock.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    watch
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    let name = "lead-alpha-laptop";
+    let repo = laptop.0.path().join("r");
+    std::fs::create_dir_all(laptop.0.path().join("r-worktrees").join(name)).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    let repos = format!("{joined}\n[repos]\nalpha = {repo:?}\n");
+    std::fs::write(&config, repos).unwrap();
+    let agents = r#"{"result": {"agents": [{"name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s-lead"}}]}}"#;
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{agents}' ;;\n  \"pane read\") echo idle ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let lead = serde_json::json!({name: {
+        "name": name, "pane_id": "w1:p-lead", "session_id": "s-lead", "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
+        "socket": laptop.0.path().join("no-herdr.sock"),
+        "process": {"pid": std::process::id(), "start": start},
+    }});
+    let mailbox = laptop.state().join("reports").join(name);
+    std::fs::create_dir_all(&mailbox).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let stop = serde_json::json!({"at": "2026-12-19T10:00:00Z", "kind": "stop", "background": {"shells": 1, "subagents": 0, "other": 0}, "crons": 0});
+    std::fs::write(mailbox.join("mailbox.jsonl"), format!("{stop}\n")).unwrap();
+    let _hosting = start_hosting(&laptop);
+    let revive = || {
+        let args = ["revive", "--name", name, "--dry-run"];
+        let (out, err, _) = laptop.run_loopherd(&args, "");
+        format!("{out}{err}")
+    };
+    status_line(&laptop, |l| l.contains(name) && l.contains(" stalled "));
+    let shown = revive();
+    assert!(shown.contains("re-arm"), "{shown}");
+
+    let watch = watching_in_the_lead(&laptop, name);
+
+    status_line(&laptop, |l| l.contains(name) && l.contains(" idle "));
+    let shown = revive();
+    let running = format!("alive {name} w1:p-lead (watch running)");
+    assert!(shown.contains(&running), "{shown}");
+    let second = laptop
+        .loopherd(&["watch", "--timeout", "1"])
+        .env("HERDR_PANE_ID", "w1:p-lead")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(1), "{err}");
+    let holder = format!("another watch (pid {}) holds ", watch.0.id());
+    assert!(err.contains(&holder), "{err}");
+
+    drop(watch);
+    status_line(&laptop, |l| l.contains(name) && l.contains(" stalled "));
+}

@@ -1760,12 +1760,15 @@ fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?
+        .labelled(serve::host_label(Some(&config)));
     Ok((authority, pairing))
 }
 
 /// How long a joined machine waits for the host to answer a request.
 const REQUEST_WAIT: Duration = Duration::from_secs(600);
+/// How long a shepherd's reply waits: Claude Code's Bash tool kills a command after 2 minutes.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
     tell::refuse_shepherd(name)?;
@@ -1860,19 +1863,13 @@ fn run_shepherd_reply(
         shepherd,
         text,
     };
-    let follow = |herd: &str, cursor: u64| {
-        Box::new(pairing.log.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    let remote = pairing.log.clone();
+    let follow = move |herd: &str, cursor: u64| {
+        Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
     };
     let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
-    let done = host_loop::requests::send(
-        &pairing.log,
-        &follow,
-        herd,
-        &id,
-        &request,
-        None,
-        REQUEST_WAIT,
-    )?;
+    let log = std::sync::Arc::new(pairing.log.clone());
+    let done = host_loop::requests::send_reply(log, follow, herd, &id, request, REPLY_WAIT)?;
     Ok(print_answer(&done))
 }
 
@@ -1940,24 +1937,29 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         }
     }
     let label = serve::host_label(herd::config_dir_from_env().as_deref());
-    let lead = own_joined_lead(&pairing.url);
+    let hosting = joined::hosting_from_env(&pairing.url, joined::Members::Own)
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
+            )
+        })
+        .ok();
+    let lead = hosting
+        .as_ref()
+        .and_then(own_lead)
+        .map(|found| found.lead().to_string());
+    let _only_watch_of_the_lead = hosting
+        .as_ref()
+        .zip(lead.as_deref())
+        .map(|(hosting, lead)| hosting.watch_locks().hold_lead(lead))
+        .transpose()?;
     let watcher = joined::Watcher {
         lead: lead.as_deref(),
         here: label.as_deref(),
         herd_host: joined::url_host(&pairing.url),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
-    let shepherds = lead.is_none();
-    let hosting = shepherds
-        .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
-        .transpose()
-        .inspect_err(|e| {
-            eprintln!(
-                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
-            )
-        })
-        .ok()
-        .flatten();
+    let hosting = hosting.filter(|_| lead.is_none());
     // Only the watch holding a herd's lock asks of its leads, so two watches never both ask.
     let mut held = vec![];
     let mut held_herds = vec![];

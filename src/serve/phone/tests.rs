@@ -738,13 +738,12 @@ fn the_same_question_asked_again_has_an_id_of_its_own() {
     assert_ne!(again["question_id"], first["question_id"]);
 }
 
-/// Runs `drafts_test.js` against the page's script. Only CI must have Node.js, which its runners come with.
-#[test]
-fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+/// Runs `test`, a script beside `phone.js`, against the page's script. Only CI must have Node.js, which its runners come with.
+fn run_under_node(test: &str) {
     let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve/phone");
     let run = std::process::Command::new("node")
         .arg("--test")
-        .arg(page.join("drafts_test.js"))
+        .arg(page.join(test))
         .env("PHONE_JS", page.join("phone.js"))
         .output();
     let out = match run {
@@ -760,6 +759,11 @@ fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
         "{said}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+    run_under_node("drafts_test.js");
 }
 
 #[test]
@@ -986,17 +990,6 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
 }
 
 #[test]
-fn a_shepherds_thread_merges_replies_in_time_order_and_counts_the_unread_ones_per_phone() {
-    let served = served();
-    let script = http(&served, "GET", "/phone.js", None, "").body;
-    for wiring in [
-        "const SHOWN_ENTRIES = 50;",
-        "order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES)",
-        "entry.seq > (seen[entry.herd] ?? 0)",
-        "if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));",
-        "save(SEEN, seen);",
-        "scrollBy(0, typing.getBoundingClientRect().top - top);",
-    ] {
-        assert!(script.contains(wiring), "phone.js lacks {wiring}");
-    }
+fn a_shepherds_thread_unread_count_and_drafts_hold_across_polls_and_page_loads() {
+    run_under_node("page_test.js");
 }

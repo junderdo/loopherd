@@ -626,7 +626,8 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   overtakes that follow, it looks for the answer in the events still in the
   log and follows on ([Compaction](#compaction)). With no
   answer in 10 minutes it stops waiting and fails, saying so; the request
-  still runs once, and a `watch` wakes on its answer.
+  still runs once, and a `watch` wakes on its answer. A `shepherd_reply`
+  waits 60 seconds in all, and then says the reply may still be sent.
 - **Sent for a member elsewhere.** `tell`, `retire`, `release` and
   `restart` on a member whose record names another host, and `add --host
   <label>` for another machine, are sent as requests addressed to that
