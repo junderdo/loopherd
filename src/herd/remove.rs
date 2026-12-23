@@ -115,6 +115,7 @@ pub fn remove(
         |n: &String| format!("{verb} {herd}'s runs from ledger entry {n}; its other runs stay");
     if how.dry_run || (names.is_empty() && trimmed.is_empty()) {
         delete_members(records, &names, mailboxes, verb, how, out)?;
+        delete_gates_and_pause(records, herd, verb, how, out)?;
         if mailboxes {
             out.extend(names.iter().map(|n| format!("{verb} ledger entry {n}")));
             out.extend(trimmed.iter().map(trim_line));
@@ -133,10 +134,12 @@ pub fn remove(
                 })
                 .context("ledger")?;
         }
+        delete_gates_and_pause(records, herd, verb, how, out)?;
     } else {
         let removed = ledger
             .remove_herd(herd, &mut |names| {
-                delete_members(records, names, true, verb, how, out)
+                delete_members(records, names, true, verb, how, out)?;
+                delete_gates_and_pause(records, herd, verb, how, out)
             })
             .context("ledger")?;
         out.extend(
@@ -151,19 +154,6 @@ pub fn remove(
         let kept = |n: &String| format!("kept {herd}'s runs in ledger entry {n}");
         out.extend(trimmed.iter().map(kept));
     }
-    let pause = records.paused.stored(herd)?.map(Doomed::Pause);
-    // Again, as a record or rotation since the check may have changed them.
-    let gates = match mailboxes {
-        true => records.gates.stored(herd)?,
-        false => vec![],
-    };
-    // The herd file goes last, so a run that fails partway still knows the herd.
-    let own: Vec<Doomed> = gates
-        .into_iter()
-        .map(Doomed::Gate)
-        .chain(pause)
-        .chain(own)
-        .collect();
     delete_all(&own, records, verb, how, out)
 }
 
@@ -319,6 +309,28 @@ fn delete_members(
         out.push(format!("{verb} {}", dir.display()));
     }
     Ok(())
+}
+
+/// Deletes `herd`'s gate runs, unless keeping history, and its pause, read afresh.
+/// Call before dropping its ledger entries, all a rerun may know the herd by.
+fn delete_gates_and_pause(
+    records: &Records,
+    herd: &str,
+    verb: &str,
+    how: Removal,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let gates = match how.keep_history {
+        true => vec![],
+        false => records.gates.stored(herd)?,
+    };
+    let pause = records.paused.stored(herd)?;
+    let doomed: Vec<Doomed> = gates
+        .into_iter()
+        .map(Doomed::Gate)
+        .chain(pause.map(Doomed::Pause))
+        .collect();
+    delete_all(&doomed, records, verb, how, out)
 }
 
 /// Stats every path before deleting any; the stores' files were found there.
@@ -544,9 +556,9 @@ mod tests {
                  removed {root}/state/handoffs/lead-old.prev.md\n\
                  removed {root}/state/handoffs/a\n\
                  removed {root}/state/reports/a\n\
+                 removed {root}/paused/old\n\
                  removed ledger entry a\n\
                  removed ledger entry lead-old\n\
-                 removed {root}/paused/old\n\
                  removed {root}/herds/old-lead.md\n\
                  removed {root}/herds/old.toml\n"
             )
@@ -699,6 +711,59 @@ mod tests {
             "state/reports/a.jsonl",
         ];
         assert_eq!(exists(&s, &rels), [false; 5], "{out:?}");
+        assert_eq!(s.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_gate_file_that_fails_to_go_keeps_a_file_less_herds_entries_for_a_rerun() {
+        let mut s = Setup::new();
+        s.write("gates/old.jsonl", "{}\n");
+        s.member("a", "old", true, false);
+        let gates = FailsOnce {
+            inner: crate::gate_runs::FileGates::new(s.dir.path()),
+            failed: Default::default(),
+        };
+        let records = Records {
+            gates: &gates,
+            ..s.records()
+        };
+        let mut remove_old = || {
+            let how = Removal::default();
+            let home = Path::new("/home/me");
+            let mut out = vec![];
+            remove(
+                home,
+                &s.herdr,
+                &mut s.ledger,
+                &records,
+                "old",
+                how,
+                &mut out,
+            )
+        };
+
+        let first = remove_old();
+        assert!(format!("{:#}", first.unwrap_err()).contains("device busy"));
+        remove_old().unwrap();
+
+        assert!(!s.path("gates/old.jsonl").exists());
+        assert_eq!(s.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pause_that_fails_to_go_keeps_a_file_less_herds_entries_for_a_rerun() {
+        let mut s = Setup::new();
+        fs::create_dir_all(s.path("paused/old")).unwrap();
+        s.member("a", "old", true, false);
+
+        let (out, first) = s.remove_partly("old", Removal::default());
+        assert!(first.is_err(), "{out}");
+        assert_eq!(s.names(), ["a"], "{out}");
+        fs::remove_dir(s.path("paused/old")).unwrap();
+        s.write("paused/old", "{}");
+        s.remove("old", Removal::default()).unwrap();
+
+        assert!(!s.path("paused/old").exists());
         assert_eq!(s.names(), Vec::<String>::new());
     }
 
@@ -1205,13 +1270,10 @@ mod tests {
         let (out, result) = s.remove_partly("old", Removal::default());
 
         let root = s.dir.path().display();
-        assert_eq!(
-            out,
-            format!("removed {root}/state/handoffs/a.md\nremoved ledger entry a\n")
-        );
+        assert_eq!(out, format!("removed {root}/state/handoffs/a.md\n"));
         let msg = format!("{:#}", result.unwrap_err());
         assert!(
-            msg.starts_with(&format!("remove {root}/paused/old")),
+            msg.starts_with(&format!("ledger: remove {root}/paused/old")),
             "{msg}"
         );
     }
