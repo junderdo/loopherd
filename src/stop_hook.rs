@@ -87,7 +87,7 @@ pub fn stop_hook(
         .session
         .map(|s| live_for(&entries, member, &s, live, backgrounded));
     if let Some(pid) = pane.claude_pid {
-        let exact = pane.socket.is_some() && member.socket.as_deref() == pane.socket;
+        let exact = member.socket.is_some() && member.on_herdr(pane.socket);
         match process::live(procs, member.process) {
             Some(ours) if ours.pid == pid => {
                 if let Err(e) = follow_session(ledger, &entries, member, &stop) {
@@ -175,7 +175,7 @@ fn settle(
     warn: &mut dyn FnMut(String),
 ) -> Result<Option<Stopped>> {
     let name = member.name.clone();
-    let ours = pane.socket.is_some() && member.socket.as_deref() == pane.socket;
+    let ours = member.socket.is_some() && member.on_herdr(pane.socket);
     let check = if ours {
         handoff(member)
     } else {
@@ -1294,6 +1294,44 @@ mod tests {
             ),
             Some(Stopped::Blocked { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_on_another_spelling_of_this_herdrs_socket_is_claimed_and_asked_for_a_handoff() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run.path(), run.path().join("link")).unwrap();
+        let mut l = in_session(Some("sess-a"));
+        l.0.get_mut("lh-1").unwrap().socket = Some(run.path().join("link/herdr.sock"));
+        let pane = Pane {
+            id: "w1:p1",
+            socket: Some(&socket),
+            claude_pid: Some(30),
+            lineage: &[],
+        };
+        let asked = std::cell::Cell::new(false);
+
+        stop_hook(
+            &mut l,
+            &two_claudes(),
+            &FileMailboxes::at(run.path()),
+            &pane,
+            stop_from("sess-a").as_bytes(),
+            at(),
+            &|s| s.to_string(),
+            &|_, _| None,
+            &|_| {
+                asked.set(true);
+                Check::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let claimed = l.0["lh-1"].process.map(|p| p.pid);
+        assert_eq!((claimed, asked.get()), (Some(30), true));
     }
 
     #[test]
