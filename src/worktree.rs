@@ -9494,46 +9494,6 @@ mod windows_tests {
         );
     }
 
-    #[test]
-    #[ignore]
-    fn lh_1309_probe_share_test_before() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = dunce::canonicalize(repo_with_origin(root.path())).unwrap();
-        let on_drive = repo.to_str().unwrap();
-        let (drive, rest) = on_drive.split_once(":").unwrap();
-        let shared = PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
-        let verbatim = shared.canonicalize().unwrap();
-        assert!(
-            verbatim.to_string_lossy().starts_with(r"\\?\UNC\"),
-            "{}",
-            verbatim.display()
-        );
-
-        let url = super::git(&verbatim, &["remote", "get-url", "origin"]);
-
-        assert!(url.is_ok(), "{:#}", url.unwrap_err());
-        let root = repo_root(&shared).unwrap();
-        assert!(
-            root.to_string_lossy().starts_with(r"\\localhost\"),
-            "{}",
-            root.display()
-        );
-    }
-
-    #[test]
-    fn lh_1309_probe() {
-        let out = std::process::Command::new("pwsh")
-            .args(["-NoProfile", "-File", "scripts/lh-1309-probe.ps1", "-Exe"])
-            .arg(std::env::current_exe().unwrap())
-            .output()
-            .unwrap();
-        panic!(
-            "PROBE\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
     fn s(p: &Path) -> &str {
         p.to_str().unwrap()
     }
