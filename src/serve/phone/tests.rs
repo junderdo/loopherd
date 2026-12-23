@@ -204,8 +204,8 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
             "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
             "queue": {"templates": ["card"], "max": 3},
             "members": [
-                {"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"},
-                {"name": "lh-2", "state": "working", "host": "laptop", "question": null},
+                {"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?", "question_id": "2026-12-18T10:05:00Z"},
+                {"name": "lh-2", "state": "working", "host": "laptop", "question": null, "question_id": null},
             ],
             "mailbox": [
                 {"member": "lh-1", "at": "2026-12-18T10:05:00Z", "kind": "question", "text": "merge or rebase?"},
@@ -681,7 +681,7 @@ fn the_page_pairs_as_a_phone_and_drops_a_draft_only_once_its_send_is_taken() {
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "device: device.value.trim(), phone: true }",
-        "if (!sent || drafts[key] !== draft) return;\n  setDraft(key, null);",
+        "if (!sent || drafts[key] !== draft) return;\n  reviseDraft(key, () => delete drafts[key]);",
         "draft.write_id ||= newWriteId();",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
@@ -707,12 +707,58 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
-        "if (!members.has(key) && !shepherds.has(key)) delete drafts[key];",
-        "else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;",
-        "draft.question = shownQuestions.get(key);",
+        "if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);",
+        "answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);",
+        "draft.question_id = shownQuestions.get(key);",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
+}
+
+#[test]
+fn the_same_question_asked_again_has_an_id_of_its_own() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let member =
+        |served: &Served| get(served, "/v1/phone/state").json()["herds"][0]["members"][0].clone();
+    let first = member(&served);
+    let entries = [
+        json!({"at": "2026-12-18T10:07:00Z", "kind": "answered"}),
+        json!({"at": "2026-12-18T10:08:00Z", "kind": "question", "text": "merge or rebase?"}),
+    ];
+    for (n, entry) in entries.into_iter().enumerate() {
+        let body =
+            json!({"kind": "mailbox.appended", "member": "lh-1", "index": 3 + n, "entry": entry});
+        let write_id = format!("authority:sync-{n}");
+        append(served.log.as_ref(), "alpha", &write_id, body);
+    }
+    let again = member(&served);
+    assert_eq!(again["question"], first["question"]);
+    assert_ne!(again["question_id"], first["question_id"]);
+}
+
+/// Runs `drafts_test.js` against the page's script. Only CI must have Node.js, which its runners come with.
+#[test]
+fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve/phone");
+    let run = std::process::Command::new("node")
+        .arg("--test")
+        .arg(page.join("drafts_test.js"))
+        .env("PHONE_JS", page.join("phone.js"))
+        .output();
+    let out = match run {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("skipped: node isn't on PATH");
+            return;
+        }
+        run => run.expect("node runs"),
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

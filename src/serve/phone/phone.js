@@ -180,10 +180,27 @@ async function send(herd, request, what, write_id = newWriteId()) {
   }
 }
 
+function putDraft(all, key, draft) {
+  if (draft) all[key] = draft;
+  else delete all[key];
+}
+
+function storeDraft(key) {
+  const stored = saved(DRAFTS);
+  putDraft(stored, key, drafts[key]);
+  save(DRAFTS, stored);
+}
+
 function setDraft(key, draft) {
-  if (draft) drafts[key] = draft;
-  else delete drafts[key];
-  save(DRAFTS, drafts);
+  putDraft(drafts, key, draft);
+  storeDraft(key);
+}
+
+// Another tab may have saved its own draft under `key` since this one did; that one is left in storage.
+function reviseDraft(key, revise) {
+  const before = JSON.stringify(drafts[key]);
+  revise();
+  if (JSON.stringify(saved(DRAFTS)[key]) === before) storeDraft(key);
 }
 
 function draftKey(herd, member) {
@@ -198,21 +215,24 @@ function shepherdDraftKeys(herds) {
   return shepherdsOf(herds).map(([shepherd]) => shepherdDraftKey(shepherd));
 }
 
-// A shepherd's box answers no question, so its draft's is always null.
+// Only a member's answer box has a question; any other box's is null.
 function questionsByDraftKey(herds) {
-  const members = herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question || null]));
+  const members = herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question_id]));
   return new Map([...members, ...shepherdDraftKeys(herds).map((key) => [key, null])]);
 }
 
-// A send whose reply was lost may have landed, so its write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
+function answersAnotherQuestion(key, draft) {
+  return key.startsWith("answer:") && shownQuestions.get(key) !== draft.question_id;
+}
+
+// A send whose reply was lost may have landed, so an answer's write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
 function settleDrafts(herds) {
   const members = new Set(herds.flatMap((herd) => herd.members.flatMap(({ name }) => [`answer:${herd.name}:${name}`, `tell:${herd.name}:${name}`])));
   const shepherds = new Set(shepherdDraftKeys(herds));
   for (const [key, draft] of Object.entries(drafts)) {
-    if (!members.has(key) && !shepherds.has(key)) delete drafts[key];
-    else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;
+    if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);
+    else if (draft.write_id && answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);
   }
-  save(DRAFTS, drafts);
 }
 
 function shownText(key) {
@@ -229,7 +249,7 @@ async function sendDraft(key, submit) {
   const draft = drafts[key];
   if (!draft?.text.trim() || sending.has(key)) return;
   draft.write_id ||= newWriteId();
-  draft.question = shownQuestions.get(key);
+  draft.question_id = shownQuestions.get(key);
   setDraft(key, draft);
   sending.add(key);
   showSending(key);
@@ -237,7 +257,7 @@ async function sendDraft(key, submit) {
   sending.delete(key);
   showSending(key);
   if (!sent || drafts[key] !== draft) return;
-  setDraft(key, null);
+  reviseDraft(key, () => delete drafts[key]);
   const text = shownText(key);
   if (!text) return;
   text.value = "";
@@ -366,7 +386,7 @@ function aboutPicker(shepherd, herds, key) {
   picker.onchange = () => {
     save(ABOUT, { ...saved(ABOUT), [shepherd]: picker.value });
     // The write ID a lost reply was sent under names the message as it was then.
-    if (drafts[key]) setDraft(key, { text: drafts[key].text });
+    if (drafts[key]) reviseDraft(key, () => (drafts[key] = { text: drafts[key].text }));
   };
   return picker;
 }
