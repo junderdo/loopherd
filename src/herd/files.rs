@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -15,6 +16,7 @@ use crate::lock::Lock;
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
 pub struct FileHerds {
     dir: Option<PathBuf>,
+    lock_wait: Duration,
 }
 
 impl FileHerds {
@@ -22,6 +24,7 @@ impl FileHerds {
     pub fn new(config: &Path) -> Self {
         FileHerds {
             dir: Some(config.join("herds")),
+            lock_wait: crate::lock::BRIEF,
         }
     }
 
@@ -31,7 +34,10 @@ impl FileHerds {
     }
 
     pub fn unplaced() -> Self {
-        FileHerds { dir: None }
+        FileHerds {
+            dir: None,
+            lock_wait: crate::lock::BRIEF,
+        }
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -42,13 +48,13 @@ impl FileHerds {
     /// folder rather than beside each prompt, so a removed prompt leaves no
     /// lock named for it and a symlinked prompt's target folder gets none.
     fn prompts_lock(&self) -> Result<Lock> {
-        wait_for(&self.dir()?.join(".prompts.lock"))
+        wait_for(&self.dir()?.join(".prompts.lock"), self.lock_wait)
     }
 
     /// Waits for the one lock every definition write takes, so a check
     /// across herd files, such as one default per repo, sees no write half done.
     fn definitions_lock(&self) -> Result<Lock> {
-        wait_for(&self.dir()?.join(".herds.lock"))
+        wait_for(&self.dir()?.join(".herds.lock"), self.lock_wait)
     }
 }
 
@@ -104,7 +110,7 @@ impl Herds for FileHerds {
         let file = fs::canonicalize(&file).with_context(|| format!("read {}", file.display()))?;
         let _all = self.definitions_lock()?;
         // A target symlinked from another config dir is outside that dir's folder lock.
-        let _file = lock_beside(&file)?;
+        let _file = lock_beside(&file, self.lock_wait)?;
         let original =
             fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
         match change(&original, &file)? {
@@ -116,7 +122,9 @@ impl Herds for FileHerds {
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool> {
         let path = self.prompt_location(file);
         let target = fs::canonicalize(&path).with_context(|| format!("read {}", path.display()))?;
-        let _lock = self.prompts_lock()?;
+        let _lock = self
+            .prompts_lock()
+            .with_context(|| format!("write {}", path.display()))?;
         let original =
             fs::read_to_string(&target).with_context(|| format!("read {}", path.display()))?;
         match change(&original, &path)? {
@@ -148,11 +156,12 @@ impl Herds for FileHerds {
     fn remove_prompt(&self, file: &Path, written: &str) -> Result<()> {
         let path = self.prompt_location(file);
         let read = || format!("read {}", path.display());
-        let _lock = self.prompts_lock()?;
+        let remove = || format!("remove {}", path.display());
+        let _lock = self.prompts_lock().with_context(remove)?;
         if fs::read_to_string(&path).with_context(read)? != written {
             bail!("{}: changed since written", path.display());
         }
-        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
+        fs::remove_file(&path).with_context(remove)
     }
 
     fn has_prompt(&self, file: &Path) -> bool {
@@ -375,14 +384,15 @@ fn replace(file: &Path, text: &str) -> Result<()> {
 }
 
 /// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
-fn lock_beside(file: &Path) -> Result<Lock> {
+fn lock_beside(file: &Path, bound: Duration) -> Result<Lock> {
     let name = file.file_name().context("file has no name")?;
-    wait_for(&file.with_file_name(format!(".{}.lock", name.to_string_lossy())))
+    let lock = file.with_file_name(format!(".{}.lock", name.to_string_lossy()));
+    wait_for(&lock, bound)
 }
 
-fn wait_for(path: &Path) -> Result<Lock> {
+fn wait_for(path: &Path, bound: Duration) -> Result<Lock> {
     let opened = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
-    Lock::wait(opened, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    Lock::wait(opened, bound).with_context(|| format!("lock {}", path.display()))
 }
 
 /// `herd`'s file in `dir`; fails for a name that can't be a herd's.
@@ -615,5 +625,65 @@ mod tests {
         assert!(updated.unwrap());
         assert_eq!(fs::read_to_string(&prompt).unwrap(), "on trunk\n");
         assert_eq!(names_in(&dotfiles), ["lead.md"]);
+    }
+
+    fn herds_with_a_prompt(dir: &Path) -> (FileHerds, PathBuf) {
+        let herds = FileHerds::new(dir);
+        fs::create_dir(dir.join("herds")).unwrap();
+        let prompt = dir.join("herds").join("h-lead.md");
+        fs::write(&prompt, "on main\n").unwrap();
+        (herds, prompt)
+    }
+
+    fn update_and_remove_errors(herds: &FileHerds) -> (String, String) {
+        let file = Path::new("h-lead.md");
+        let updated = herds.update_prompt(file, Box::new(|_, _| Ok(Some("on trunk\n".into()))));
+        let removed = herds.remove_prompt(file, "on main\n");
+        (
+            format!("{:#}", updated.unwrap_err()),
+            format!("{:#}", removed.unwrap_err()),
+        )
+    }
+
+    #[test]
+    fn a_prompt_lock_that_cannot_open_names_the_prompt_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (herds, prompt) = herds_with_a_prompt(dir.path());
+        let lock = prompt.with_file_name(".prompts.lock");
+        fs::create_dir(&lock).unwrap();
+
+        let (updated, removed) = update_and_remove_errors(&herds);
+
+        let (prompt, open) = (prompt.display(), format!("open {}: ", lock.display()));
+        assert!(
+            updated.starts_with(&format!("write {prompt}: {open}")),
+            "{updated}"
+        );
+        assert!(
+            removed.starts_with(&format!("remove {prompt}: {open}")),
+            "{removed}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_lock_held_too_long_names_the_prompt_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut herds, prompt) = herds_with_a_prompt(dir.path());
+        herds.lock_wait = std::time::Duration::from_millis(20);
+        let _held = herds.prompts_lock().unwrap();
+
+        let (updated, removed) = update_and_remove_errors(&herds);
+
+        let lock = prompt.with_file_name(".prompts.lock");
+        let held = format!("lock {}: held past 20ms", lock.display());
+        let prompt = prompt.display();
+        assert!(
+            updated.starts_with(&format!("write {prompt}: {held}")),
+            "{updated}"
+        );
+        assert!(
+            removed.starts_with(&format!("remove {prompt}: {held}")),
+            "{removed}"
+        );
     }
 }
