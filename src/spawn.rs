@@ -577,12 +577,16 @@ fn render_prompt(
     Ok(text)
 }
 
-pub fn validate_name(name: &str) -> Result<()> {
+/// Whether `name` matches `[a-z][a-z0-9_-]{0,31}`, as every member's must.
+pub fn is_member_name(name: &str) -> bool {
     let mut chars = name.chars();
-    let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && name.len() <= 32
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !valid {
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    if !is_member_name(name) {
         bail!("{name:?} must match [a-z][a-z0-9_-]{{0,31}}");
     }
     if name == SHEPHERD {
