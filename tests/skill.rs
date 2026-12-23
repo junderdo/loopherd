@@ -1650,18 +1650,27 @@ fn shepherd_and_lead_pick_a_subagents_model_by_judgment_and_spot_check_cheaper_o
             "{role} core gives a first-round review the caller's model"
         );
     }
-    let printed = loopherd(home.path(), &["--skill", "--section", "shepherd"]).stdout;
-    let models = flat_section(
-        &String::from_utf8(printed).unwrap(),
-        "### Subagent models\n",
-        "\n### ",
-    );
-    for caveat in [
-        "the exact commands, the success signal, and what makes a result invalid",
-        "`--nocapture`",
-        "never from a temp dir",
-        "a `skipped:` line or an implausible time makes it inconclusive, never a pass",
+}
+
+#[test]
+fn shepherd_and_lead_brief_a_cheaper_model_on_what_makes_a_test_run_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    for (role, start, end) in [
+        ("shepherd", "### Subagent models\n", "\n### "),
+        ("lead", "- **Subagent models.**", "\n- **"),
     ] {
-        assert!(models.contains(caveat), "Subagent models misses {caveat:?}");
+        let printed = loopherd(home.path(), &["--skill", "--section", role]).stdout;
+        let models = flat_section(&String::from_utf8(printed).unwrap(), start, end);
+        for caveat in [
+            "the exact commands, the success signal, and what makes a result invalid",
+            "`--nocapture`",
+            "never from a temp dir",
+            "a `skipped:` line or an implausible time makes it inconclusive, never a pass",
+        ] {
+            assert!(
+                models.contains(caveat),
+                "the {role} core's subagent models miss {caveat:?}: {models}"
+            );
+        }
     }
 }
