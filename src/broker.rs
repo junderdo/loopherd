@@ -9330,6 +9330,10 @@ mod tests {
             "lead-h"
         ));
         assert!(!is_broker(
+            &argv(&["foo", "", "broker", "lead-h"]),
+            "lead-h"
+        ));
+        assert!(!is_broker(
             &argv(&["loopherd", "broker", "lead-x"]),
             "lead-h"
         ));

@@ -478,9 +478,10 @@ mod os {
 
     pub fn cmdline(pid: u32) -> Option<Vec<String>> {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        let args = raw.split(|b| *b == 0).filter(|a| !a.is_empty());
+        let args = raw.split_inclusive(|b| *b == 0);
         Some(
-            args.map(|a| String::from_utf8_lossy(a).into_owned())
+            args.map(|a| a.strip_suffix(&[0]).unwrap_or(a))
+                .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect(),
         )
     }
@@ -614,7 +615,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
         .take(argc)
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
-    (args.len() == argc).then(|| args.into_iter().filter(|a| !a.is_empty()).collect())
+    (args.len() == argc).then_some(args)
 }
 
 /// The Claude that fired this hook, by [`claude_pid`].
@@ -1225,7 +1226,10 @@ fn is_claude(procs: &dyn Procs, pid: u32, exe: &Path) -> bool {
     let Some(args) = procs.cmdline(pid) else {
         return false;
     };
-    let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
+    let script = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.is_empty() && !a.starts_with('-'));
     // A shebang launch puts the invoked path, not the symlink's target, in argv.
     let resolved = script.and_then(|s| procs.resolve(pid, s));
     let names_wrapper = |path: &str| in_claude_code(path).as_deref() == Some("cli-wrapper.cjs");
@@ -2119,9 +2123,43 @@ mod tests {
     }
 
     #[test]
-    fn procargs2_drops_empty_args_as_proc_cmdline_does() {
-        let buf = procargs2(3, NODE, &["claude", "", ""]);
-        assert_eq!(parse_procargs2(&buf), Some(vec!["claude".into()]));
+    fn procargs2_keeps_empty_args() {
+        let args = ["foo", "", "broker", "lead-h", ""];
+        assert_eq!(
+            parse_procargs2(&procargs2(5, "/bin/foo", &args)),
+            Some(args.map(String::from).to_vec())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_childs_empty_args_are_read_as_it_was_given_them() {
+        let args = ["-c", "echo up; read line", "", "broker", "lead-h", ""];
+        let mut child = std::process::Command::new("sh")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // spawn() can return before the kernel has recorded the child's argv.
+        let mut up = [0; 3];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut up).unwrap();
+
+        let read = ProcFs.cmdline(child.id());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read.unwrap()[1..], args);
+    }
+
+    #[test]
+    fn a_node_whose_empty_arg_resolves_into_claude_code_is_not_claude() {
+        let mut p = FakeProcs::pane();
+        p.add(25, NODE, 20, 250);
+        p.set_cmdline(25, &[NODE, "", ""]);
+        p.link("", NPM_CLI);
+        p.add(30, CLAUDE, 25, 300);
+        assert!(is_top_level(&p, 30));
     }
 
     #[test]
