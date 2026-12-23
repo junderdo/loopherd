@@ -140,10 +140,10 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
                 return Err(e.context("wrote no herd file"));
             }
             bail!(
-                "wrote only {}: {}\n{}",
+                "wrote only {}: {}{}",
                 lines.join("; "),
                 format!("{e:#}").trim_end(),
-                undo(&moving[..written])
+                undo(ground, &name, &moving[..written])
             );
         }
         lines.push(format!(
@@ -154,16 +154,20 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
     let (herds, _) = crate::herd::shepherds(ground.paths)?;
     let (text, code) = take(ground, &herds, &name);
     lines.push(text);
-    if code == TAKEN {
-        lines.push(undo(&moving));
-    }
-    Ok((lines.join("\n"), code))
+    let undo = match code {
+        TAKEN => undo(ground, &name, &moving),
+        _ => String::new(),
+    };
+    Ok((lines.join("\n") + &undo, code))
 }
 
-/// The commands that give `moved`'s herds back the shepherds they had.
-fn undo(moved: &[&Shepherded]) -> String {
+/// How to give `moved`'s herds back the shepherds they had, on a line of its
+/// own, or nothing when all were `name`'s already. A session that raced this
+/// one to `name` may hold them now, so only the human can say to run it.
+fn undo(ground: &Ground, name: &str, moved: &[&Shepherded]) -> String {
     let commands: String = moved
         .iter()
+        .filter(|moved| moved.shepherd != name)
         .map(
             |Shepherded { herd, shepherd, .. }| match shepherd.strip_prefix(SHEPHERD_PREFIX) {
                 Some(key) => format!("\n  loopherd herd set {herd} shepherd {key}"),
@@ -171,7 +175,17 @@ fn undo(moved: &[&Shepherded]) -> String {
             },
         )
         .collect();
-    format!("to undo the split, run:{commands}")
+    if commands.is_empty() {
+        return commands;
+    }
+    let condition = match held(ground, name) {
+        Ok(Some(place)) => format!(
+            "{name}, live in {place}, is now over these herds; only if the human confirms it \
+             shouldn't keep them"
+        ),
+        _ => format!("only if the human confirms no live {name} should keep these herds"),
+    };
+    format!("\n{condition}, undo the split with:{commands}")
 }
 
 /// Where a live shepherd other than this session holds `name`.
@@ -1113,11 +1127,83 @@ mod tests {
              wise: shepherd = \"both\" (was shepherd-caelum)\n\
              herdr refused the name shepherd-both: agent name shepherd-both is already used by \
              pane w8:p5; another shepherd already runs there, so stop and tell the human\n\
-             to undo the split, run:\n  \
+             shepherd-both, live in w8:p5, is now over these herds; only if the human confirms it \
+             shouldn't keep them, undo the split with:\n  \
              loopherd herd unset cards shepherd\n  \
              loopherd herd set wise shepherd caelum"
         );
         assert_eq!(code, 5);
+    }
+
+    #[test]
+    fn a_split_that_loses_to_the_same_split_leaves_its_herds_to_the_winner_unless_the_human_says() {
+        let mut w = two_shepherds();
+        w.herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_starting_agent("lh-1", "w1:p1")
+            .with_live_agent(None, None, "w8:p5");
+        w.herdr.resume_settles_after = None;
+        let herds = ["cards".to_string()];
+        let rival = Ground {
+            pane: Some("w8:p5"),
+            ..w.ground("/src/cards")
+        };
+        let sleep = |_| {
+            let (text, code) = claim(&rival, &split(&herds, Some("both"))).unwrap();
+            assert_eq!(code, 0, "{text}");
+            w.herdr.settle();
+        };
+        let mut ground = w.ground("/src/cards");
+        ground.sleep = &sleep;
+
+        let (text, code) = claim(&ground, &split(&herds, Some("both"))).unwrap();
+
+        assert!(
+            text.ends_with(
+                "\nshepherd-both, live in w8:p5, is now over these herds; only if the human \
+                 confirms it shouldn't keep them, undo the split with:\n  \
+                 loopherd herd unset cards shepherd"
+            ),
+            "{text}"
+        );
+        assert_eq!(code, 5);
+        assert_eq!(
+            file(&w, "cards"),
+            "repo = \"/src/cards\"\nshepherd = \"both\"\n"
+        );
+    }
+
+    #[test]
+    fn undoing_a_split_leaves_out_a_herd_that_already_named_the_new_shepherd() {
+        for (herds, undone) in [
+            (vec!["cards".to_string(), "caelum".into()], &["cards"][..]),
+            (vec!["caelum".to_string()], &[]),
+        ] {
+            let mut w = two_shepherds();
+            w.herdr = FakeHerdr::new(&[("w1", "main")]).with_starting_agent("lh-1", "w1:p1");
+            w.herdr.resume_settles_after = None;
+            let sleep = |_| {
+                w.herdr.resume_agent("shepherd-caelum", "s2", "w8:p5");
+                w.herdr.settle();
+            };
+            let mut ground = w.ground("/src/cards");
+            ground.sleep = &sleep;
+
+            let (text, code) = claim(&ground, &split(&herds, Some("caelum"))).unwrap();
+
+            let commands: Vec<&str> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("  loopherd herd unset "))
+                .filter_map(|l| l.strip_suffix(" shepherd"))
+                .collect();
+            assert_eq!(commands, undone, "{text}");
+            assert_eq!(
+                text.contains("undo the split"),
+                !undone.is_empty(),
+                "{text}"
+            );
+            assert!(!text.contains("loopherd herd set"), "{text}");
+            assert_eq!(code, 5);
+        }
     }
 
     #[test]
@@ -1138,7 +1224,10 @@ mod tests {
         );
         assert!(err.contains(".docs.toml.lock"), "{err}");
         assert!(
-            err.ends_with("\nto undo the split, run:\n  loopherd herd unset cards shepherd"),
+            err.ends_with(
+                "\nonly if the human confirms no live shepherd-both should keep these herds, \
+                 undo the split with:\n  loopherd herd unset cards shepherd"
+            ),
             "{err}"
         );
         assert_eq!(
