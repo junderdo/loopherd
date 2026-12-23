@@ -71,6 +71,7 @@ pub fn remove(
     }
     records.handoffs.refuse_links(&[])?;
 
+    let known_by_entries_alone = definition.is_none() && !how.keep_history;
     let mut own = vec![];
     if let Some(definition) = definition {
         for prompt in records.herds.own_prompts(herd, home) {
@@ -113,8 +114,18 @@ pub fn remove(
     };
     let trim_line =
         |n: &String| format!("{verb} {herd}'s runs from ledger entry {n}; its other runs stay");
+    let before_entries = |out: &mut Vec<String>| {
+        if !how.keep_history {
+            delete_gates(records, herd, verb, how, out)?;
+        }
+        if known_by_entries_alone {
+            delete_pause(records, herd, verb, how, out)?;
+        }
+        Ok(())
+    };
     if how.dry_run || (names.is_empty() && trimmed.is_empty()) {
         delete_members(records, &names, mailboxes, verb, how, out)?;
+        before_entries(out)?;
         if mailboxes {
             out.extend(names.iter().map(|n| format!("{verb} ledger entry {n}")));
             out.extend(trimmed.iter().map(trim_line));
@@ -136,7 +147,8 @@ pub fn remove(
     } else {
         let removed = ledger
             .remove_herd(herd, &mut |names| {
-                delete_members(records, names, true, verb, how, out)
+                delete_members(records, names, true, verb, how, out)?;
+                before_entries(out)
             })
             .context("ledger")?;
         out.extend(
@@ -151,19 +163,9 @@ pub fn remove(
         let kept = |n: &String| format!("kept {herd}'s runs in ledger entry {n}");
         out.extend(trimmed.iter().map(kept));
     }
-    let pause = records.paused.stored(herd)?.map(Doomed::Pause);
-    // Again, as a record or rotation since the check may have changed them.
-    let gates = match mailboxes {
-        true => records.gates.stored(herd)?,
-        false => vec![],
-    };
-    // The herd file goes last, so a run that fails partway still knows the herd.
-    let own: Vec<Doomed> = gates
-        .into_iter()
-        .map(Doomed::Gate)
-        .chain(pause)
-        .chain(own)
-        .collect();
+    if !known_by_entries_alone {
+        delete_pause(records, herd, verb, how, out)?;
+    }
     delete_all(&own, records, verb, how, out)
 }
 
@@ -319,6 +321,33 @@ fn delete_members(
         out.push(format!("{verb} {}", dir.display()));
     }
     Ok(())
+}
+
+/// Deletes `herd`'s gate runs, read afresh. Call before dropping its ledger
+/// entries, all a rerun may know the herd by.
+fn delete_gates(
+    records: &Records,
+    herd: &str,
+    verb: &str,
+    how: Removal,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let gates = records.gates.stored(herd)?;
+    let gates: Vec<Doomed> = gates.into_iter().map(Doomed::Gate).collect();
+    delete_all(&gates, records, verb, how, out)
+}
+
+/// Lifts `herd`'s pause, read afresh. While the herd file is there, call only
+/// once the ledger entries are dropped, so a failure can't let `feed` start members.
+fn delete_pause(
+    records: &Records,
+    herd: &str,
+    verb: &str,
+    how: Removal,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let pause = records.paused.stored(herd)?.map(Doomed::Pause);
+    delete_all(pause.as_slice(), records, verb, how, out)
 }
 
 /// Stats every path before deleting any; the stores' files were found there.
@@ -699,6 +728,59 @@ mod tests {
             "state/reports/a.jsonl",
         ];
         assert_eq!(exists(&s, &rels), [false; 5], "{out:?}");
+        assert_eq!(s.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_gate_file_that_fails_to_go_keeps_a_file_less_herds_entries_for_a_rerun() {
+        let mut s = Setup::new();
+        s.write("gates/old.jsonl", "{}\n");
+        s.member("a", "old", true, false);
+        let gates = FailsOnce {
+            inner: crate::gate_runs::FileGates::new(s.dir.path()),
+            failed: Default::default(),
+        };
+        let records = Records {
+            gates: &gates,
+            ..s.records()
+        };
+        let mut remove_old = || {
+            let how = Removal::default();
+            let home = Path::new("/home/me");
+            let mut out = vec![];
+            remove(
+                home,
+                &s.herdr,
+                &mut s.ledger,
+                &records,
+                "old",
+                how,
+                &mut out,
+            )
+        };
+
+        let first = remove_old();
+        assert!(format!("{:#}", first.unwrap_err()).contains("device busy"));
+        remove_old().unwrap();
+
+        assert!(!s.path("gates/old.jsonl").exists());
+        assert_eq!(s.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pause_that_fails_to_go_keeps_a_file_less_herds_entries_for_a_rerun() {
+        let mut s = Setup::new();
+        fs::create_dir_all(s.path("paused/old")).unwrap();
+        s.member("a", "old", true, false);
+
+        let (out, first) = s.remove_partly("old", Removal::default());
+        assert!(first.is_err(), "{out}");
+        assert_eq!(s.names(), ["a"], "{out}");
+        fs::remove_dir(s.path("paused/old")).unwrap();
+        s.write("paused/old", "{}");
+        s.remove("old", Removal::default()).unwrap();
+
+        assert!(!s.path("paused/old").exists());
         assert_eq!(s.names(), Vec::<String>::new());
     }
 
@@ -1727,6 +1809,66 @@ mod tests {
         assert_eq!(out, "");
         assert!(s.path("state/reports/a.jsonl").exists());
         assert_eq!(s.names(), ["a"]);
+    }
+
+    /// A ledger whose removals run in full but are never saved.
+    struct FailsToSave(MemLedger);
+
+    impl Ledger for FailsToSave {
+        fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+            self.0.entries()
+        }
+        fn record(&mut self, r: AgentRecord) -> Result<()> {
+            self.0.record(r)
+        }
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            self.0.update(name, change)
+        }
+        fn remove_herd(
+            &mut self,
+            herd: &str,
+            before: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            self.0.clone().remove_herd(herd, before)?;
+            bail!("disk full")
+        }
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.0.started(mailboxes, name, at, resumed)
+        }
+    }
+
+    #[test]
+    fn a_failed_ledger_save_leaves_a_herd_with_its_file_paused() {
+        let mut s = Setup::new();
+        s.write("herds/old.toml", "repo = \"/r\"\n");
+        s.write("paused/old", "{}");
+        s.member("a", "old", true, false);
+        let mut ledger = FailsToSave(std::mem::take(&mut s.ledger));
+        let mut out = vec![];
+
+        let result = remove(
+            Path::new("/home/me"),
+            &s.herdr,
+            &mut ledger,
+            &s.records(),
+            "old",
+            Removal::default(),
+            &mut out,
+        );
+
+        assert!(format!("{:#}", result.unwrap_err()).contains("disk full"));
+        let left = exists(&s, &["paused/old", "herds/old.toml"]);
+        assert_eq!(left, [true; 2], "{out:?}");
     }
 
     /// Runs `race` on the ledger as each locked change starts, standing in

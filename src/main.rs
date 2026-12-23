@@ -3602,20 +3602,23 @@ fn run_handoff(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let state = authority.local_paths().state;
     let own_pane = own_pane();
     let ledger = authority.ledger();
-    let entries = ledger.entries()?;
     let socket = socket_from_env();
-    let member = own_pane.as_deref().and_then(|pane| {
-        let lineage = own_lineage();
-        let found =
-            report::member_of_own_pane(&entries, pane, &lineage, socket.as_deref(), ledger.host());
-        found.map(|e| e.name.clone())
-    });
+    let member = || -> Result<Option<String>> {
+        let entries = ledger.entries()?;
+        Ok(own_pane.as_deref().and_then(|pane| {
+            let lineage = own_lineage();
+            let host = ledger.host();
+            let found =
+                report::member_of_own_pane(&entries, pane, &lineage, socket.as_deref(), host);
+            found.map(|e| e.name.clone())
+        }))
+    };
     let of = handoff_of(
         own_broker(&authority).map(|b| b.lead().to_string()),
         own_shepherd(&authority, own_pane.as_deref()).map(|(s, _)| s.shepherd().name().to_string()),
         member,
         || pane_shepherd(&authority).map(|s| s.shepherd().name().to_string()),
-    );
+    )?;
     let Some(of) = of else {
         let pane = own_pane.context("no HERDR_PANE_ID; run it in your herdr pane")?;
         match socket {
@@ -3641,22 +3644,24 @@ enum HandoffOf {
 /// shepherd whose record places this pane, since a shepherd's pane may
 /// carry a dead member's old id after a herdr restart; else the pane's
 /// member's; else the shepherd herdr names the pane. `None` for a stray pane.
+/// `member` reads the ledger, so an unreadable one fails any caller not already
+/// placed, an unsandboxed lead included: only its ledger entry names it.
 fn handoff_of(
     lead: Option<String>,
     recorded: Option<String>,
-    member: Option<String>,
+    member: impl FnOnce() -> Result<Option<String>>,
     named: impl FnOnce() -> Option<String>,
-) -> Option<HandoffOf> {
+) -> Result<Option<HandoffOf>> {
     if let Some(lead) = lead {
-        return Some(HandoffOf::Member(lead));
+        return Ok(Some(HandoffOf::Member(lead)));
     }
     if let Some(shepherd) = recorded {
-        return Some(HandoffOf::Shepherd(shepherd));
+        return Ok(Some(HandoffOf::Shepherd(shepherd)));
     }
-    if let Some(member) = member {
-        return Some(HandoffOf::Member(member));
+    if let Some(member) = member()? {
+        return Ok(Some(HandoffOf::Member(member)));
     }
-    named().map(HandoffOf::Shepherd)
+    Ok(named().map(HandoffOf::Shepherd))
 }
 
 fn run_lock(authority: &EmbeddedAuthority, path: &str) -> Result<i32> {
@@ -5884,7 +5889,7 @@ mod tests {
         use super::HandoffOf::{Member, Shepherd};
         let s = |t: &str| Some(t.to_string());
         let of = |lead, recorded, member, named: Option<String>| {
-            super::handoff_of(lead, recorded, member, || named)
+            super::handoff_of(lead, recorded, || Ok(member), || named).unwrap()
         };
 
         assert_eq!(
@@ -5898,6 +5903,26 @@ mod tests {
         let named = of(None, None, None, s("shepherd-caelum"));
         assert_eq!(named, Some(Shepherd("shepherd-caelum".into())));
         assert_eq!(of(None, None, None, None), None);
+    }
+
+    #[test]
+    fn an_unreadable_ledger_fails_only_a_handoff_that_may_be_a_members() {
+        use super::HandoffOf::{Member, Shepherd};
+        let of = |lead: Option<&str>, recorded: Option<&str>| {
+            let unread = || anyhow::bail!("ledger unread");
+            super::handoff_of(
+                lead.map(Into::into),
+                recorded.map(Into::into),
+                unread,
+                || Some("shepherd-wise".into()),
+            )
+        };
+
+        let lead = of(Some("lead-h"), None).unwrap();
+        assert_eq!(lead, Some(Member("lead-h".into())));
+        let recorded = of(None, Some("shepherd-caelum")).unwrap();
+        assert_eq!(recorded, Some(Shepherd("shepherd-caelum".into())));
+        assert_eq!(of(None, None).unwrap_err().to_string(), "ledger unread");
     }
 
     /// Where feed reserves on a machine whose `config.toml` is `text`, as
