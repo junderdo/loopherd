@@ -1,6 +1,7 @@
 //! `loopherd report` and `loopherd reports` through the binary.
 
 mod common;
+mod fakes;
 
 use common::feed_stdin;
 use std::fs;
@@ -928,6 +929,37 @@ fn a_handoff_skips_a_member_hosted_elsewhere_in_the_same_pane_and_socket() {
         "at step 3\n"
     );
     assert!(!state.path().join("loopherd/handoffs/aaa-away").exists());
+}
+
+#[test]
+fn a_recorded_shepherd_writes_its_handoff_while_the_ledger_cant_be_read() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("loopherd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ledger.json"), "not json").unwrap();
+    let me = std::process::id();
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let record = serde_json::json!({
+        "pane": "w1:p7", "socket": SOCKET, "process": {"pid": me, "start": start},
+        "session": "s1", "at": "2026-12-18T09:00:00Z", "used": false,
+    });
+    fs::write(dir.join("shepherd-caelum.json"), record.to_string()).unwrap();
+
+    let mut child = loopherd(state.path(), Some("w1:p7"), &["handoff"])
+        .env("CLAUDE_PID", me.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    feed_stdin(child.stdin.take().unwrap(), b"at step 3\n");
+    let out = child.wait_with_output().unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(dir.join("handoffs/shepherd-caelum/handoff.md")).unwrap(),
+        "loopherd shepherd: shepherd-caelum\n\nat step 3\n"
+    );
 }
 
 #[test]
