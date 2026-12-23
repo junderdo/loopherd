@@ -342,6 +342,15 @@ impl Fixture {
         self.loopherd(&args)
     }
 
+    fn herd_file_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.herds())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Everything under the config dir, so a refusal can be shown to change nothing.
     /// Claude's own dir, where the fixture installed loopherd's hooks, is left out.
     fn config_listing(&self) -> Vec<(PathBuf, String)> {
@@ -839,7 +848,7 @@ fn a_rerun_switches_a_leads_merge_guard_to_credentials_as_a_fresh_init_writes_it
         "--with",
         "grill-batch",
     ]));
-    let guarded = fixture.config_listing();
+    let guarded = without_locks(fixture.config_listing());
     fs::remove_dir_all(fixture.herds()).unwrap();
     assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
 
@@ -1459,7 +1468,7 @@ fn a_failed_herd_file_write_leaves_neither_file_and_a_rerun_succeeds() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
     assert_ok(&fixture.init(&[]));
 }
 
@@ -1479,7 +1488,7 @@ fn a_failed_lead_prompt_write_leaves_no_file() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[cfg(unix)]
@@ -1498,7 +1507,7 @@ fn a_failed_grill_prompt_write_leaves_no_file() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[test]
@@ -3181,7 +3190,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
         "--with",
         "grill-batch",
     ]));
-    let guarded = fixture.config_listing();
+    let guarded = without_locks(fixture.config_listing());
     fs::remove_dir_all(fixture.herds()).unwrap();
     assert_ok(&fixture.init(&["--no-lead", "--with", "wayfinding", "--with", "grill-batch"]));
     let typed = [
@@ -3453,7 +3462,7 @@ fn on_a_terminal_a_rerun_skips_tailored_checks_naming_where_to_edit_them() {
 fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
     for tracker in TRACKERS {
         let fixture = Fixture::with_herd(tracker);
-        let led = fixture.config_listing();
+        let led = without_locks(fixture.config_listing());
         fs::remove_dir_all(fixture.herds()).unwrap();
         // The repo's tracker doc, written by the first init, now names the tracker.
         assert_ok(&fixture.init(&["--no-lead", "--with", "wayfinding", "--with", "grill-batch"]));
@@ -3708,7 +3717,7 @@ fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_
     ]));
     fill_in_the_source(&fixture);
     fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
-    let unled = fixture.config_listing();
+    let unled = without_locks(fixture.config_listing());
 
     let out = fixture.on_terminal(&[], &"\n".repeat(12));
 
@@ -4462,7 +4471,7 @@ fn a_failed_append_truncates_agents_md_back_and_removes_the_files_and_dirs_init_
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
     assert_eq!(repo_file(&fixture, "AGENTS.md"), agents);
     assert!(!fixture.repo().join("docs").exists());
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[cfg(unix)]
@@ -13231,14 +13240,11 @@ impl Fixture {
         }
     }
 
-    /// Every file in the herds directory, each under a `== <name>` line, with
-    /// the temp dir shown as `<root>`.
+    /// Every herd and prompt file in the herds directory, each under a
+    /// `== <name>` line, with the temp dir shown as `<root>`.
     fn herd_files(&self) -> String {
-        let mut names: Vec<String> = fs::read_dir(self.herds())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
+        let mut names = self.herd_file_names();
+        names.retain(|name| name != ".herds.lock");
         let repo = toml::Value::from(self.shown_repo().display().to_string());
         names
             .iter()
