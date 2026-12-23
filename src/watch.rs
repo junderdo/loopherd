@@ -2821,14 +2821,8 @@ impl WatchLocks {
         WatchLocks(crate::report::local::dir(state))
     }
 
-    /// The locks beside a joined machine's copied mailboxes, a store only its
-    /// authority can build, so no caller can pass a bare dir.
-    pub fn beside(mailboxes: &crate::joined::CopiedMailboxes) -> WatchLocks {
-        WatchLocks(mailboxes.dir().to_path_buf())
-    }
-
     /// Test-only: production code passing a state dir here would probe a
-    /// lock no watch takes, so it goes through [`Self::in_state`] or [`Self::beside`].
+    /// lock no watch takes, so it goes through [`Self::in_state`].
     #[cfg(test)]
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
@@ -2854,6 +2848,12 @@ impl WatchLocks {
 
     fn take(&self, reader: &Reader) -> Result<Lock> {
         only_watch(&self.0, reader)
+    }
+
+    /// Held by `lead`'s own watch for its life; fails naming the holder while
+    /// another watch of that lead has it.
+    pub fn hold_lead(&self, lead: &str) -> Result<Lock> {
+        sole_hold(&self.0, &lead_lock_path(&self.0, lead), "")
     }
 
     /// Held by a joined machine's shepherd watch over `herd`; `None` while
@@ -2895,6 +2895,18 @@ impl WatchLocks {
     }
 }
 
+/// What is asked before a parked lead is called stalled.
+pub trait LeadWatches {
+    /// Whether `lead`'s own watch runs, or might where this machine can't tell.
+    fn may_run(&self, lead: &str) -> bool;
+}
+
+impl LeadWatches for WatchLocks {
+    fn may_run(&self, lead: &str) -> bool {
+        self.running(lead).unwrap_or(false)
+    }
+}
+
 pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
     dir.join(format!("watch-{lead}.lock"))
 }
@@ -2922,30 +2934,32 @@ fn held(path: &Path) -> Result<bool> {
     Ok(free.is_none())
 }
 
-/// Holds the reader's lock in `dir`, which records this process, or fails
-/// naming the lock and its holder while another watch has it.
+/// Holds the reader's lock in `dir`, or fails naming the lock and its holder
+/// while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
+    match reader {
+        Reader::Shepherd(scope) => sole_hold(
+            dir,
+            &shepherd_lock_path(dir, &scope.name),
+            "; to run a second shepherd, give its herds one with loopherd herd set \
+             <herd> shepherd <name>",
+        ),
+        Reader::Lead { name, .. } => sole_hold(dir, &lead_lock_path(dir, name), ""),
+    }
+}
+
+/// Holds the watch lock at `path` in `dir`, which records this process, or
+/// fails naming it and its holder, then `hint`, while another watch has it.
+fn sole_hold(dir: &Path, path: &Path, hint: &str) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = match reader {
-        Reader::Shepherd(scope) => shepherd_lock_path(dir, &scope.name),
-        Reader::Lead { name, .. } => lead_lock_path(dir, name),
-    };
-    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
-    else {
+    let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
+    let lock = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
+    lock.ok_or_else(|| {
         let holder =
-            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
-        let held = format!("another watch{holder} holds {}", path.display());
-        match reader {
-            Reader::Shepherd(_) => bail!(
-                "{held}; to run a second shepherd, give its herds one with loopherd herd set \
-                 <herd> shepherd <name>"
-            ),
-            Reader::Lead { .. } => bail!("{held}"),
-        }
-    };
-    Ok(lock)
+            crate::lock::live_holder(path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        anyhow!("another watch{holder} holds {}{hint}", path.display())
+    })
 }
 
 /// The wake lines of each unread stop in `wakes`, but an attended member's. A
