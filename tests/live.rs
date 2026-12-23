@@ -3656,7 +3656,7 @@ fn stacked_the_beside_shepherd_action_splits_the_view_above_the_shepherd_leaving
     view_opens_beside_the_recorded_shepherd(true, Some("stacked"));
 }
 
-/// Records `w1:p2` as the shepherd's, its Claude a `sleep` herdr detects as
+/// Records `w1:p2` as the shepherd's, its Claude a stand-in herdr detects as
 /// one by its name, with the pane's shell when `with_shell`, then checks the
 /// action splits the view off it as `layout` places it, leaving focus on
 /// `w1:p1`, and the view's pane closes with it.
@@ -3738,16 +3738,44 @@ fn view_opens_beside_the_recorded_shepherd(with_shell: bool, layout: Option<&str
     );
 }
 
-/// Records `w1:p2` as the shepherd's, its Claude a `sleep` herdr detects as
+/// Puts a `claude` in `bin` that only waits, and returns the command running it.
+/// It is bash under that name, not `sleep`: where `sleep` is a multi-call
+/// binary (uutils, busybox), it exits at once under any name but its own.
+fn stand_in_claude(bin: &Path) -> String {
+    let (claude, script) = (bin.join("claude"), bin.join("stand-in-claude.sh"));
+    std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+    // A builtin, so the wait stays in the process named `claude`.
+    std::fs::write(&script, "read -r -t 300\n").unwrap();
+    format!("{} {}", claude.display(), script.display())
+}
+
+#[test]
+fn the_stand_in_claude_keeps_running_under_that_name() {
+    let bin = tempfile::tempdir().unwrap();
+    let command = stand_in_claude(bin.path());
+    let mut words = command.split_whitespace();
+    let mut claude = Command::new(words.next().unwrap())
+        .args(words)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let exited = claude.try_wait().unwrap();
+    let _ = claude.kill();
+    let _ = claude.wait();
+    assert_eq!(exited, None, "`{command}` exited");
+}
+
+/// Records `w1:p2` as the shepherd's, its Claude a stand-in herdr detects as
 /// one by its name, with the pane's shell when `with_shell`.
 fn record_shepherd_in_p2(server: &IsolatedServer, with_shell: bool) {
     let state = server.home.path().join(".local/state/loopherd");
     std::fs::create_dir_all(&state).unwrap();
     let bin = server.home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink("/bin/sleep", bin.join("claude")).unwrap();
-    let claude = format!("{} 300", bin.join("claude").display());
-    let (pid, start) = server.run_in("w1:p2", &claude);
+    let (pid, start) = server.run_in("w1:p2", &stand_in_claude(&bin));
     server.wait_for_agent_in("w1:p2");
     let mut record = serde_json::json!({
         "pane": "w1:p2", "socket": server.socket, "process": {"pid": pid, "start": start},
