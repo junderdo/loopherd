@@ -153,7 +153,8 @@ echo "herdr $*" >> '{stub_dir}/log'
 case "$*" in
   "--version")
     [ ! -e '{stub_dir}/version-fails' ] || exit 1
-    cat '{stub_dir}/version' 2>/dev/null || echo 'herdr 0.9.5' ;;
+    cat '{stub_dir}/version' 2>/dev/null || echo 'herdr 0.9.5'
+    [ ! -e '{stub_dir}/says-more' ] || {{ sleep 0.3; echo 'more about herdr'; }} ;;
   "plugin list --plugin loopherd --json")
     [ ! -t 0 ] || echo "listed reading the terminal" >> '{stub_dir}/list-stdin'
     ! (: </dev/tty) 2>/dev/null || echo "listed with a terminal" >> '{stub_dir}/list-tty'
@@ -235,6 +236,12 @@ exec "$@"
 
     fn herdr_version(&self, version: &str) {
         fs::write(self.stub.join("version"), format!("herdr {version}\n")).unwrap();
+    }
+
+    /// Makes the stub's `--version` print a second line a moment after its
+    /// first, so a reader that leaves after one line breaks its pipe.
+    fn herdr_version_says_more(&self) {
+        fs::write(self.stub.join("says-more"), "").unwrap();
     }
 
     fn timed_out_runs(&self) -> Vec<String> {
@@ -1359,8 +1366,12 @@ fn a_herdr_at_or_above_loopherds_minimum_gets_the_offers_as_before() {
 
         let out = sandbox.install(&["--with-herdr-plugin", "--with-herdr-keys"]);
 
-        assert!(!out.contains("warning: herdr"), "{version}: {out}");
-        assert_eq!(sandbox.changes(), [format!("{INSTALL} --yes")], "{version}");
+        assert!(!out.contains("warning: "), "{version}: {out}");
+        assert_eq!(
+            sandbox.changes(),
+            [format!("{INSTALL} --yes")],
+            "{version}: {out}"
+        );
         assert_eq!(
             sandbox.key_installs(),
             ["loopherd install-herdr-keys"],
@@ -1375,7 +1386,10 @@ fn a_herdr_version_that_cant_be_read_is_warned_about_and_neither_offer_runs() {
     fs::write(failing.stub.join("version-fails"), "").unwrap();
     let garbled = Sandbox::new();
     fs::write(garbled.stub.join("version"), "herdr nightly\n").unwrap();
-    for (sandbox, said) in [(&failing, ""), (&garbled, " (\"herdr nightly\")")] {
+    for (sandbox, said) in [
+        (&failing, " (exit status 1)"),
+        (&garbled, " (\"herdr nightly\")"),
+    ] {
         sandbox.supports_herdr_from("0.9.5");
         sandbox.installed("0.2.9", "github");
 
@@ -1447,6 +1461,33 @@ fn no_extras_checks_no_herdr_version() {
         !sandbox
             .herdr_calls()
             .contains(&"herdr --version".to_string())
+    );
+}
+
+#[test]
+fn a_herdr_that_says_more_after_its_version_still_has_it_read() {
+    let sandbox = Sandbox::new();
+    sandbox.supports_herdr_from("0.9.5");
+    sandbox.herdr_version("0.8.2");
+    sandbox.herdr_version_says_more();
+
+    let out = sandbox.install(&["--with-herdr-plugin"]);
+
+    assert!(out.contains(HERDR_TOO_OLD), "{out}");
+}
+
+#[test]
+fn a_herdr_without_plugin_update_that_says_more_is_named_by_its_version_line() {
+    let sandbox = Sandbox::new();
+    sandbox.installed("0.2.9", "github");
+    sandbox.herdr_version("0.9.3");
+    sandbox.herdr_version_says_more();
+
+    let out = sandbox.install(&["--with-herdr-plugin"]);
+
+    assert!(
+        out.contains("and herdr 0.9.3 has no plugin update"),
+        "{out}"
     );
 }
 
