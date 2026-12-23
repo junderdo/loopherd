@@ -2214,7 +2214,10 @@ mod tests {
                 repo.to_str().unwrap()
             );
             for herd in ["alpha", "beta"] {
-                authority.herds().create(herd, &definition, &[]).unwrap();
+                authority
+                    .herds()
+                    .create(herd, &definition, &[], &|| Ok(()))
+                    .unwrap();
             }
             authority
                 .ledger_mut()
@@ -2497,7 +2500,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap()
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
         host.send("gamma", "phone-1", from("p-alice", feed));
         host.pass(&mut Requests::new(Writer::Authority, None));
@@ -2653,7 +2659,10 @@ mod tests {
         let host = Host::new();
         let definition = "repo = \"/r\"\n[lead]\nprompt = \"go\"\nmerge = false\n";
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", definition, &[], &|| Ok(()))
+            .unwrap();
         for (n, key) in [json!("lead.merge"), json!("lead.install"), Value::Null]
             .into_iter()
             .enumerate()
@@ -3204,7 +3213,7 @@ mod tests {
         host.desk()
             .authority
             .herds()
-            .create("gamma", &definition, &[])
+            .create("gamma", &definition, &[], &|| Ok(()))
             .unwrap();
         let mut requests = joined_as_laptop(&host);
         let mut pass = |id: &str, request: Value| {
@@ -3275,6 +3284,7 @@ mod tests {
                 "gamma",
                 &format!("repo = {:?}\n", repo.to_str().unwrap()),
                 &[],
+                &|| Ok(()),
             )
             .unwrap();
         let mut away = member("pr-7", "gamma");
@@ -3762,7 +3772,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap(),
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
     }
 
     #[test]
@@ -3955,7 +3968,7 @@ mod tests {
         );
         EmbeddedAuthority::at(host.state())
             .herds()
-            .create("gamma", &definition, &[])
+            .create("gamma", &definition, &[], &|| Ok(()))
             .unwrap();
         let remote = Remote::over(&host);
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
@@ -4995,7 +5008,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap()
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
         host.send("gamma", "laptop-1", reserve("pr-7", "laptop"));
         host.send("gamma", "desk-1", reserve("pr-8", "desk"));
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});

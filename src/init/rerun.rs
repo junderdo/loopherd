@@ -1171,8 +1171,9 @@ prompt = "work {key}"
             herd: &str,
             definition: &str,
             prompts: &[(&Path, &str)],
+            check: crate::authority::NewHerdCheck<'_>,
         ) -> Result<crate::authority::Created> {
-            self.0.create(herd, definition, prompts)
+            self.0.create(herd, definition, prompts, check)
         }
         fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
             self.0.create_prompt(file, text)?;

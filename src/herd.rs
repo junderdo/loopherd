@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use toml_edit::{Item, Key, TableLike};
 
-use crate::authority::Herds;
+use crate::authority::{Created, Herds};
 use crate::config::ConfigFile;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
@@ -2409,37 +2409,58 @@ fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
     parse(&herds.read(herd)?).with_context(|| shown(herds, herd))
 }
 
+/// Writes a new herd as [`Herds::create`] does, refusing a second default on
+/// its repo (D280).
+pub fn create(
+    paths: &Paths,
+    herd: &str,
+    definition: &str,
+    prompts: &[(&Path, &str)],
+) -> Result<Created> {
+    let file: HerdFile =
+        toml::from_str(definition).with_context(|| shown(&*paths.definitions, herd))?;
+    paths.definitions.create(herd, definition, prompts, &|| {
+        one_default(paths, herd, &file)
+    })
+}
+
 /// Fails when another herd file on `file`'s repo also sets `default` (D280).
 fn one_default(paths: &Paths, herd: &str, file: &HerdFile) -> Result<()> {
+    match other_defaults(paths, herd, file)?.as_slice() {
+        [] => Ok(()),
+        [other] => bail!(
+            "default: herd {other} also sets default = true for repo {}",
+            file.repo
+        ),
+        others => bail!(
+            "default: herds {} also set default = true for repo {}",
+            others.join(", "),
+            file.repo
+        ),
+    }
+}
+
+/// The herds that conflict with `file` as `herd`'s: each other default on its
+/// repo, none when `file` isn't a default itself.
+fn other_defaults(paths: &Paths, herd: &str, file: &HerdFile) -> Result<Vec<String>> {
     if !file.default {
-        return Ok(());
+        return Ok(vec![]);
     }
     let repo = expand_home(&file.repo, &paths.home);
     let names = paths.definitions.names()?;
     // Where the filesystem ignores case, a name in another case reads this herd's file.
     let own = (names.iter().find(|name| *name == herd))
         .or_else(|| names.iter().find(|name| name.eq_ignore_ascii_case(herd)));
-    let others: Vec<&str> = (names.iter())
+    let others = (names.iter())
         .filter(|other| Some(*other) != own)
         .filter(|other| {
             load_unchecked(paths, other).is_ok_and(|o| {
                 o.default && crate::worktree::same_dir(&expand_home(&o.repo, &paths.home), &repo)
             })
         })
-        .map(String::as_str)
+        .cloned()
         .collect();
-    match others.as_slice() {
-        [] => Ok(()),
-        [other] => bail!(
-            "default: herd {other} also sets default = true for repo {}",
-            file.repo
-        ),
-        _ => bail!(
-            "default: herds {} also set default = true for repo {}",
-            others.join(", "),
-            file.repo
-        ),
-    }
+    Ok(others)
 }
 
 /// Where `herd`'s definition is, for a message about one already read.
@@ -5563,6 +5584,58 @@ args = ["--model", "opus"]
 
         assert!(!report.contains("default"), "{report}");
         assert_eq!(code, 0, "{report}");
+    }
+
+    #[test]
+    fn two_default_herds_created_at_once_on_one_repo_leave_only_one() {
+        for round in 0..20 {
+            let config = Config::with(&[]);
+            let paths = config.paths();
+            let start = std::sync::Barrier::new(2);
+            let create_default = |herd: &str| {
+                start.wait();
+                create(&paths, herd, &herd_on("/r", "default = true"), &[]).map(|_| ())
+            };
+
+            let (a, b) = std::thread::scope(|threads| {
+                let a = threads.spawn(|| create_default("a"));
+                let b = threads.spawn(|| create_default("b"));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+
+            let (winner, refused) = match (a, b) {
+                (Ok(()), Err(refused)) => ("a", refused),
+                (Err(refused), Ok(())) => ("b", refused),
+                both => panic!("round {round}: {both:?}"),
+            };
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.contains(&format!(
+                    "default: herd {winner} also sets default = true for repo /r"
+                )),
+                "{refused}"
+            );
+            assert_eq!(paths.definitions.names().unwrap(), [winner]);
+        }
+    }
+
+    #[test]
+    fn a_refused_second_default_herd_leaves_none_of_its_prompts() {
+        let config = Config::with(&[("a", &herd_on("/r", "default = true"))]);
+        let paths = config.paths();
+        let prompt = Path::new("b-lead.md");
+
+        let refused = create(
+            &paths,
+            "b",
+            &herd_on("/r", "default = true"),
+            &[(prompt, "lead\n")],
+        );
+
+        assert!(refused.is_err());
+        assert!(!paths.definitions.has_prompt(prompt));
+        create(&paths, "b", &herd_on("/r", "default = false"), &[]).unwrap();
+        create(&paths, "c", &herd_on("/other", "default = true"), &[]).unwrap();
     }
 
     #[test]
