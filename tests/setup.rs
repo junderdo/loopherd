@@ -541,6 +541,29 @@ fn at_a_window_whose_cap_is_under_the_floor_a_percentage_is_over_it_only_past_80
 }
 
 #[test]
+fn the_over_cap_message_offers_a_token_count_only_when_setup_would_take_it() {
+    let config = Config::new(None);
+    let over_cap = |context: &str| {
+        let out = config.setup(&["--context", context]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    for limit in ["81%", "10000"] {
+        let err = over_cap(&format!("window=12499,limit={limit}"));
+        assert!(
+            err.contains("over the cap of 9996, 80% of the 12499-token window; give 80% or less,"),
+            "{err}"
+        );
+    }
+    let err = over_cap("window=12500,limit=81%");
+    assert!(err.contains("give 10000 or 80% or less,"), "{err}");
+
+    succeeded(&config.setup(&["--context", "window=12499,limit=80%"]));
+    succeeded(&config.setup(&["--context", "window=12500,limit=10000"]));
+}
+
+#[test]
 fn a_percentage_answer_floored_over_the_cap_echoes_the_cap() {
     let config = Config::new(Some("context_window = 10000\n"));
 
