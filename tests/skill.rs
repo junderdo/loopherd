@@ -500,7 +500,7 @@ const GATHER_MINORS_ONCE: [&str; 7] = [
     "Gather minors and nits once, at the first of: the PR passes, you write its merge question, the human answers its round-limit question with merge as-is, or it merges",
     "when the human merges while a review is still running, wait for that post-merge verification to finish, so its minors are gathered too",
     "Gather from every round's review file, not only the last one, into one follow-up and one nit comment",
-    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
+    "First check for everything an earlier gathering can leave: a follow-up citing PR <n>, a question to the human listing its follow-up minors, a comment on the card (on PR <n> where the tracker has no comments) routing its minors into the member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no record of a gathering",
     "Later rounds don't repeat earlier rounds' minors and nits, so a failed round's live only in its file",
     "records each PR whose minors and nits are gathered",
     "doesn't refile them",
@@ -779,6 +779,18 @@ fn a_pr_closed_unmerged_closes_the_follow_up_gathered_for_it() {
 }
 
 #[test]
+fn the_lead_cores_after_merge_points_to_the_closed_pr_rule() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    let brief = flat_section(&printed, "**Task life:**", "6. **Handoff:**");
+    let lead = flat_section(&brief, "5. **After merge**", "\u{0}");
+    assert!(
+        lead.contains("For a PR closed unmerged, follow Verify in `loopherd docs lead-review`"),
+        "{lead}"
+    );
+}
+
+#[test]
 fn the_lead_section_says_what_a_post_merge_verification_is() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
@@ -820,10 +832,11 @@ fn a_handoff_lists_a_still_running_post_merge_verification_under_state() {
     let handoffs = flat_section(&printed, "# Handoffs\n", "\n## Your own handoff\n");
     assert!(
         handoffs.contains(
-            "once any post-merge verification finishes (if one is still running, skip that PR's cleanup and list its directory under State as needing that verification rerun), then stop"
+            "If a post-merge verification is still running, still stop (TaskStop) its verifier and every background shell or Monitor for that PR, but skip the gathering and the removal, and list the directory under State as needing that verification rerun"
         ),
         "{handoffs}"
     );
+    assert!(!handoffs.contains("skip that PR's cleanup"), "{handoffs}");
 }
 
 #[test]

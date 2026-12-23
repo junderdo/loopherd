@@ -178,7 +178,8 @@ shepherd`.
    one, into one follow-up and one nit comment, each routed as below.
    First check for everything an earlier gathering can leave: a follow-up
    citing PR <n>, a question to the human listing its follow-up minors, a
-   comment routing its minors into the member's next PR, and a nit comment
+   comment on the card (on PR <n> where the tracker has no comments)
+   routing its minors into the member's next PR, and a nit comment
    on PR <n>; file only what's
    missing, since a restart before the handoff leaves no record of a
    gathering.
