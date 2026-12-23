@@ -383,6 +383,35 @@ fn broker_restart_with_no_broker_running_starts_one() {
 }
 
 #[test]
+fn a_broker_starts_and_can_say_why_it_failed_while_the_temp_dir_is_unusable() {
+    let world = World::new();
+    drop(world.broker());
+    let missing = world.root.path().join("no-such-dir");
+    let restart = || {
+        let mut cmd = world.loopherd(None, &["broker-restart", "lead-k"]);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            cmd.env(name, &missing);
+        }
+        cmd.output().unwrap()
+    };
+
+    let started = stdout(&restart());
+
+    assert!(
+        started.starts_with("started lead-k's broker: pid "),
+        "{started}"
+    );
+    assert!(world.serving());
+
+    fs::write(world.config().join("config.toml"), "[max]\nk = 0\n").unwrap();
+    let err = String::from_utf8_lossy(&restart().stderr).into_owned();
+    assert!(
+        err.contains(": feed can't tell where to reserve names: "),
+        "{err}"
+    );
+}
+
+#[test]
 fn broker_restart_from_a_leads_pane_is_refused_and_leaves_its_broker_alone() {
     let world = World::new();
     let mut broker = world.broker();
