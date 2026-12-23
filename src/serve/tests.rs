@@ -2144,6 +2144,41 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
     assert_eq!(log.read_after("alpha", 0).unwrap().len(), 7);
 }
 
+#[test]
+fn an_operator_clears_a_reservation_only_once_it_is_no_longer_live() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "alices-laptop"),
+    );
+    let reserve = |member: &str, minutes_ago: u64| {
+        let at = std::time::SystemTime::now() - Duration::from_secs(minutes_ago * 60);
+        let at = humantime::format_rfc3339_seconds(at).to_string();
+        let body = json!({
+            "kind": "reservation", "member": member, "card": "7", "host": "desk", "at": at,
+        });
+        let write_id = format!("authority:reservation-{member}");
+        log.append("alpha", &write_id, body).unwrap();
+    };
+    reserve("live", 25);
+    reserve("lapsed", 31);
+
+    let state = operator.snapshot("alpha").unwrap().state;
+    let clear = |member: &str| {
+        let body = crate::herd_state::reservation_cleared(&state, member);
+        operator.append("alpha", &format!("op-{member}"), body)
+    };
+    let (live, lapsed) = (clear("live"), clear("lapsed"));
+
+    let left = &log.snapshot("alpha").unwrap().state["reservations"];
+    assert_eq!(left["live"], state["reservations"]["live"]);
+    assert_eq!(left["lapsed"], Value::Null);
+    assert_forbidden(live);
+    assert!(lapsed.is_ok(), "{lapsed:?}");
+}
+
 fn assert_forbidden(written: Result<Appended, LogError>) {
     assert!(
         matches!(&written, Err(LogError::Transport(m)) if m.starts_with("forbidden")),

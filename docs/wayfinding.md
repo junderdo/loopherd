@@ -480,6 +480,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D473](decisions/D473.md) | From LH-1588, amends D404: `land` groups a head's workflow runs by workflow and event, with or without a readable rollup, so a passing `push` run never hides a failed `pull_request` run of the same workflow on the same commit. |
 | [D474](decisions/D474.md) | Amends D407. A shepherd's percentage limit that grew with its model's window prints one `shepherd context limit …` line on its own watch per session, naming the `shepherd.context_limit` pin; the member note and doctor say a `default_context_limit` pin also lowers models already at 1M, and offer `context_windows.<model> 200000` for one model alone (LH-1594). |
 | [D475](decisions/D475.md) | From LH-1598, amends D408: plain `doctor` and `start` probe the sandbox once per distinct herd repo, each with the `claude` that repo pins, and report `sandbox <repo>` for each when herds live in several; a missing repo is left out while another is there. |
+| [D476](decisions/D476.md) | From LH-1625, amends D419 item 2: the authority refuses an operator's `reservation.cleared` for a reservation under 30 minutes old by its own clock, whichever device made it; an older one, any device's, may be cleared, and an owner's write isn't checked. |
 
 ## Emerging model
 

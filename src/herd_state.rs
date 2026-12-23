@@ -57,19 +57,29 @@ pub fn reservation<'a>(
     let reservation = &state["reservations"][member];
     let host = reservation["host"].as_str()?;
     let at = reservation["at"].as_str().unwrap_or("an unknown time");
-    let live = humantime::parse_rfc3339(at).is_ok_and(|at| {
+    Some(Reservation {
+        member,
+        host,
+        at,
+        live: is_live(at, now),
+    })
+}
+
+/// Whether a reservation made `at` may still be starting its member at `now`.
+fn is_live(at: &str, now: SystemTime) -> bool {
+    humantime::parse_rfc3339(at).is_ok_and(|at| {
         let apart = match now.duration_since(at) {
             Ok(apart) => apart,
             Err(ahead) => ahead.duration(),
         };
         apart < RESERVATION_LIFETIME
-    });
-    Some(Reservation {
-        member,
-        host,
-        at,
-        live,
     })
+}
+
+/// Whether `body` would end a reservation still live at `now`. The fold ends
+/// only the one whose `at` the body names, so the body alone tells.
+pub fn clears_live_reservation(body: &Value, now: SystemTime) -> bool {
+    body["kind"] == "reservation.cleared" && body["at"].as_str().is_some_and(|at| is_live(at, now))
 }
 
 impl Reservation<'_> {
