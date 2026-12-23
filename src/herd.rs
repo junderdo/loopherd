@@ -4014,11 +4014,18 @@ args = ["--model", "opus"]
         let now = resolved_prompts("github-every-template.txt");
 
         // The claim check now lowercases the filled account itself, and counts
-        // only that account's claims.
+        // only that account's claims, and a push says it holds over HTTPS only.
         let own = r#".comments[] | select(.author.login | ascii_downcase == "acme") | .body"#;
         let now: Vec<String> = (now.iter())
             .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
             .map(|p| p.replace(own, ".comments[].body"))
+            .map(|p| {
+                p.split_inclusive('\n')
+                    .filter(|l| {
+                        !l.contains("over HTTPS only;") && !l.contains("over SSH, git uses")
+                    })
+                    .collect()
+            })
             .collect();
         assert_eq!(now, before);
         assert!(before.iter().all(|p| !p.contains("{gh_account}")));

@@ -165,7 +165,7 @@ const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batc
    {path}, sets its `Status:` line back to `grilling grill:batch`, commits,
    @RELAY_PUSH@ and switches back, then runs
    `loopherd release --keep-branch {name}`. The next feed fast-forwards
-   {branch} to origin's and starts a fresh member on it.";
+   {branch} to origin's and starts a fresh member on it.@RELAY_HTTPS_ONLY@";
 const BATCH_TABLE_RELEASE: &str =
     "# so feed reaps it. Once the human answers, the shepherd drops @NEEDS_INFO@ and
 # runs `loopherd release <member>`, and feed starts a fresh one to finish.";
@@ -175,7 +175,7 @@ const LOCAL_BATCH_TABLE_RELEASE: &str =
 # the batch, sets that Status: line back to `grilling grill:batch`, commits,
 # @RELAY_PUSH@ and switches back, then runs
 # `loopherd release --keep-branch <member>`; feed fast-forwards the kept branch
-# to origin's and starts a fresh one to finish.";
+# to origin's and starts a fresh one to finish.@RELAY_HTTPS_ONLY@";
 const OTHER_BATCH_POST: &str = "comment it on task {number}. (fill in)";
 const OTHER_BATCH_WAIT: &str = "mark task {number} @NEEDS_INFO@. (fill in)";
 const LEAD_GRILLING: &str = "Grilling is always the human's.";
@@ -199,7 +199,7 @@ back to `grilling grill:batch`, commits, @RELAY_PUSH@
 and switches back, then runs
 `loopherd release --keep-branch <member>`. Your next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
-decision.";
+decision.@RELAY_HTTPS_ONLY@";
 
 pub(crate) const GRILL_CLAIM_FIRST: &str = "Claim it first";
 /// Tracker-neutral, so `herd upgrade` can reword any herd's grill prompt to it.
@@ -219,7 +219,7 @@ asks:";
 
 const AGREED: &str = "When the human agrees the outcome, ";
 const GRILL_PUSH: &str = "push the branch as @ACCOUNT@:
-  `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.@HTTPS_ONLY@
   Open a PR with `@GH_TOKEN@ gh pr create --repo @OWNER_REPO@ --base @BRANCH@ --head {branch} --assignee @ACCOUNT@ --title \"<title>\" --body \"<summary>\"`";
 const GITHUB_GRILL_READ: &str = "the issue and every comment:
 `@GH_TOKEN@ gh issue view {number} --repo @OWNER_REPO@ --comments`.";
@@ -288,7 +288,7 @@ const LOCAL_GH_NOTE: &str = "\nRun every gh command as @ACCOUNT@, prefixed with
 `@GH_TOKEN@` as in the commands below.
 ";
 const LOCAL_PR_HAND_IN: &str = "6. Push the branch as @ACCOUNT@:
-   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.@HTTPS_ONLY@
    Open a PR with `@GH_TOKEN@ gh pr create --repo @OWNER_REPO@ --base @BRANCH@ --head {branch} --assignee @ACCOUNT@ --title \"<title>\" --body \"<summary>\"`.";
 const LOCAL_PUSH_HAND_IN: &str =
     "6. Push the branch with `git push -u origin HEAD`. Open no pull request;
@@ -326,7 +326,7 @@ the PR link, any PR that must merge first, and the full sha of the head your
 reviewer verified. Your token can't merge, so the human merges from their own
 terminal: `gh pr merge <n> --repo @OWNER_REPO@ @MERGE_METHOD@ --admin --match-head-commit <full sha>`.";
 const OTHER_PR_HAND_IN: &str = "5. Push the branch as @ACCOUNT@:
-   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.@HTTPS_ONLY@
    Then open a pull request into @BRANCH@ with `@GH_TOKEN@ gh pr create --repo @OWNER_REPO@ --base @BRANCH@ --head {branch} --assignee @ACCOUNT@ --title \"<title>\" --body \"<summary>\"`.
    Link it on task {number}, so the task closes when the PR merges. (fill in)";
 const OTHER_PUSH_HAND_IN: &str =
@@ -1039,7 +1039,7 @@ fn settle(
             repo.display()
         );
     }
-    let relay = relay_push(
+    let relay = relay(
         github.as_ref().map(|github| {
             (
                 github.account.as_str(),
@@ -1047,6 +1047,7 @@ fn settle(
             )
         }),
         "<branch>",
+        "",
     );
     let sections = sections(
         tracker.kind,
@@ -1603,6 +1604,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         MergeMethod::Merge => format!("declined = [\"{}\"]\n", herd::SQUASH_MERGE),
         MergeMethod::Squash => String::new(),
     };
+    let https_only = member_https_only(herd, "   ");
     let mut values = vec![
         ("DECLINED", declined.as_str()),
         ("MERGE_METHOD", herd.merge_method.flag()),
@@ -1612,6 +1614,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("CHECK_TOKEN", &check_token),
         ("GH_ACCOUNT_KEY", &gh_account_key),
         ("GH_TOKEN", &prompt_token),
+        ("HTTPS_ONLY", &https_only),
         ("CHECKOUT_OF", checkout_of),
         ("HERD", name),
         ("REPO", &repo_path),
@@ -2123,14 +2126,16 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
                 .find(|doc| doc.path == tracker::TRACKER_DOC)
         })
         .map(|doc| doc.text);
-    let section = sections(herd.tracker.kind, true, false, "", "");
-    let batch = sections(
-        herd.tracker.kind,
-        false,
-        true,
-        &herd.tracker.labels.needs_info,
-        &relay_push(push_account(herd), "<branch>"),
-    );
+    let section = sections(herd.tracker.kind, true, false, "", &Relay::default());
+    let relay = relay(push_account(herd), "<branch>", "");
+    let relay_without_note = Relay {
+        https_only: String::new(),
+        ..relay.clone()
+    };
+    let batches = [relay, relay_without_note].map(|relay| {
+        let needs_info = &herd.tracker.labels.needs_info;
+        sections(herd.tracker.kind, false, true, needs_info, &relay)
+    });
     let mut undone = vec![(
         format!(
             "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
@@ -2151,9 +2156,15 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
     let run = Box::new(move || {
         let tracker_doc = |body: &str| tracker_body.as_deref() == Some(body);
         let added = [
-            add_wayfinding_section(&repo, tracker::TRACKER_DOC, &tracker_doc, &section, &batch),
+            add_wayfinding_section(
+                &repo,
+                tracker::TRACKER_DOC,
+                &tracker_doc,
+                &section,
+                &batches,
+            ),
             // Init records no checks, which loopherd.md names, so any body is taken as init's.
-            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batch),
+            add_wayfinding_section(&repo, agents::LOOPHERD_DOC, &|_| true, &section, &batches),
         ];
         let mut done: Vec<_> = added.into_iter().flatten().collect();
         if let Some(github) = &github {
@@ -2187,15 +2198,16 @@ fn wayfinding_on_apply(herd: &Herd) -> herd::OnApply {
 }
 
 /// Adds `section` to the repo's `doc` where init writes it: before init's
-/// `batch` section ending the doc, else at its end, when `by_init` takes the
-/// doc's text above them. Says what it did, or shows the section when where
-/// it goes is the human's call; none when the doc already has it.
+/// batch section ending the doc, in any form `batches` holds, else at its end,
+/// when `by_init` takes the doc's text above them. Says what it did, or shows
+/// the section when where it goes is the human's call; none when the doc
+/// already has it.
 fn add_wayfinding_section(
     repo: &Path,
     doc: &str,
     by_init: &dyn Fn(&str) -> bool,
     section: &str,
-    batch: &str,
+    batches: &[String],
 ) -> Option<(String, String)> {
     let path = repo.join(doc);
     let not_changed = |why: &str| {
@@ -2219,9 +2231,12 @@ fn add_wayfinding_section(
         return None;
     }
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let (section, batch) = (section.replace('\n', nl), batch.replace('\n', nl));
-    let (body, tail) = match text.strip_suffix(batch.as_str()) {
-        Some(head) if has("## Batch grills") => (head, batch.as_str()),
+    let section = section.replace('\n', nl);
+    let ending = batches
+        .iter()
+        .find_map(|batch| text.strip_suffix(batch.replace('\n', nl).as_str()));
+    let (body, tail) = match ending {
+        Some(head) if has("## Batch grills") => (head, &text[head.len()..]),
         _ if has("## Batch grills") => {
             return not_changed("whose Batch grills section isn't the one init writes at its end");
         }
@@ -2284,7 +2299,7 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
             false,
             true,
             needs_info,
-            &relay_push(push_account(herd), "<branch>"),
+            &relay(push_account(herd), "<branch>", ""),
         )
         .trim()
         .to_string(),
@@ -2369,15 +2384,74 @@ fn template_account(herd: &Herd) -> Option<(&str, String)> {
     Some(prompt_account(herd, &github.account))
 }
 
-/// How whoever relays a local batch grill's answer pushes it to `branch`: as the
-/// account, with its token prefix, when the herd is on GitHub.
-fn relay_push(as_account: Option<(&str, String)>, branch: &str) -> String {
+/// How whoever relays a local batch grill's answer pushes it to its branch.
+#[derive(Clone, Default)]
+struct Relay {
+    push: String,
+    https_only: String,
+}
+
+impl Relay {
+    fn values(&self) -> [(&str, &str); 2] {
+        [
+            ("RELAY_PUSH", &self.push),
+            ("RELAY_HTTPS_ONLY", &self.https_only),
+        ]
+    }
+}
+
+/// The [`Relay`] to `branch`: as the account, with its token prefix, when the
+/// herd is on GitHub. `line_start` begins each line it adds.
+fn relay(as_account: Option<(&str, String)>, branch: &str, line_start: &str) -> Relay {
     match as_account {
-        Some((account, token)) => format!(
-            "pushes as {account} with `{token} git -c credential.helper= \
-             -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}`"
-        ),
-        None => format!("pushes with `git push origin HEAD:{branch}`"),
+        Some((account, token)) => Relay {
+            push: format!(
+                "pushes as {account} with `{token} git -c credential.helper= \
+                 -c credential.helper='!gh auth git-credential' push origin HEAD:{branch}`"
+            ),
+            https_only: https_only("The relay's", line_start),
+        },
+        None => Relay {
+            push: format!("pushes with `git push origin HEAD:{branch}`"),
+            https_only: String::new(),
+        },
+    }
+}
+
+/// [`relay`] for the herd's own files, without its note where [`member_https_only`]
+/// leaves it out.
+fn herd_relay(
+    herd: &Herd,
+    as_account: Option<(&str, String)>,
+    branch: &str,
+    line_start: &str,
+) -> Relay {
+    let relay = relay(as_account, branch, line_start);
+    match herd.literal_account {
+        true => Relay {
+            https_only: String::new(),
+            ..relay
+        },
+        false => relay,
+    }
+}
+
+/// Git ignores the token and credential helper of a push over SSH. The note sits
+/// on lines of its own, so a re-run still places a changed account in a herd
+/// written without it.
+fn https_only(whose: &str, line_start: &str) -> String {
+    format!(
+        "\n{line_start}{whose} push runs as the account over HTTPS only;\n\
+         {line_start}over SSH, git uses the machine's SSH key."
+    )
+}
+
+/// [`https_only`] for a member's own push. A herd whose prompts name the account
+/// itself renders as it was written, without it (D352).
+fn member_https_only(herd: &Herd, line_start: &str) -> String {
+    match herd.literal_account {
+        true => String::new(),
+        false => https_only("Your", line_start),
     }
 }
 
@@ -2387,12 +2461,13 @@ fn lead_grill_batch(herd: &Herd) -> String {
         tracker::Kind::Local => LOCAL_LEAD_GRILL_BATCH,
         tracker::Kind::GitHub | tracker::Kind::Other => LEAD_GRILL_BATCH,
     };
-    let push = relay_push(template_account(herd), "<branch>");
+    let relay = herd_relay(herd, template_account(herd), "<branch>", "");
     fill(
         text,
         &[
             ("NEEDS_INFO", &herd.tracker.labels.needs_info),
-            ("RELAY_PUSH", &push),
+            ("RELAY_PUSH", &relay.push),
+            ("RELAY_HTTPS_ONLY", &relay.https_only),
         ],
     )
 }
@@ -2453,7 +2528,11 @@ fn grill_steps(herd: &Herd, values: &[(&str, &str)]) -> GrillSteps {
             pick(OTHER_GRILL_PR, OTHER_GRILL_PUSH).to_string(),
         ),
     };
-    let push = fill(GRILL_PUSH, values);
+    let https_only = member_https_only(herd, "  ");
+    let push = fill(
+        GRILL_PUSH,
+        &[&[("HTTPS_ONLY", https_only.as_str())], values].concat(),
+    );
     let values = [values, &[("GRILL_PUSH", push.as_str())]].concat();
     GrillSteps {
         issue: fill(issue, &values),
@@ -2575,17 +2654,11 @@ fn grill_batch(
             BATCH_TABLE_RELEASE,
         ),
     };
-    let release_push = relay_push(template_account(herd), "{branch}");
-    let table_push = relay_push(push_account(herd), "<branch>");
+    let release_relay = herd_relay(herd, template_account(herd), "{branch}", "   ");
+    let table_relay = herd_relay(herd, push_account(herd), "<branch>", "# ");
     let hold = fill(hold, values);
-    let release = fill(
-        release,
-        &[values, &[("RELAY_PUSH", &release_push)]].concat(),
-    );
-    let table_release = fill(
-        table_release,
-        &[values, &[("RELAY_PUSH", &table_push)]].concat(),
-    );
+    let release = fill(release, &[values, &release_relay.values()].concat());
+    let table_release = fill(table_release, &[values, &table_relay.values()].concat());
     let (key, task_word, done, post, wait) = match herd.tracker.kind {
         tracker::Kind::GitHub => (
             "number",
@@ -2617,6 +2690,10 @@ fn grill_batch(
         Some(_) => fill(LOCAL_BATCH_GH_PUSH, values),
         None => LOCAL_BATCH_GIT_PUSH.to_string(),
     };
+    let batch_https_only = match (herd.tracker.kind, &herd.github) {
+        (tracker::Kind::Local, Some(_)) => member_https_only(herd, "   "),
+        _ => String::new(),
+    };
     let with_push = [values, &[("BATCH_PUSH", batch_push.as_str())]].concat();
     let [post, wait] = [post, wait].map(|text| fill(text, &with_push));
     // The batch's outcome runs once the human has accepted, so it waits on no one.
@@ -2642,6 +2719,7 @@ fn grill_batch(
             ("BATCH_REPORT", report),
             ("BATCH_HOLD", &hold),
             ("BATCH_RELEASE", &release),
+            ("BATCH_HTTPS_ONLY", &batch_https_only),
             ("BATCH_TABLE_RELEASE", &table_release),
             ("TRACKER_DOC", tracker::TRACKER_DOC),
         ],
@@ -2683,7 +2761,7 @@ fn sections(
     wayfinding: bool,
     grill_batch: bool,
     needs_info: &str,
-    relay_push: &str,
+    relay: &Relay,
 ) -> String {
     let (wayfinding_section, batch_section) = match kind {
         tracker::Kind::GitHub => (GITHUB_WAYFINDING_SECTION, GITHUB_BATCH_SECTION),
@@ -2697,7 +2775,7 @@ fn sections(
     if grill_batch {
         text.push_str(&fill(
             batch_section,
-            &[("NEEDS_INFO", needs_info), ("RELAY_PUSH", relay_push)],
+            &[&[("NEEDS_INFO", needs_info)][..], &relay.values()].concat(),
         ));
     }
     text
@@ -2767,7 +2845,7 @@ commits, @RELAY_PUSH@ and switches back, then runs
 `loopherd release --keep-branch <member>`. The next feed fast-forwards the
 kept branch to origin's and starts a fresh member on it, which writes the
 decision and files its issues. A `grilling` issue without `grill:batch` waits for a live
-grill.
+grill.@RELAY_HTTPS_ONLY@
 ";
 const OTHER_BATCH_SECTION: &str = "
 ## Batch grills

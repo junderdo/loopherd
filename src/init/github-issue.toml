@@ -19,7 +19,7 @@ Run every gh command as @ACCOUNT@, prefixed with
 4. Before calling it done, run each check and fix what fails:
 @CHECKS@
 5. Push the branch as @ACCOUNT@:
-   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   `@GH_TOKEN@ git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.@HTTPS_ONLY@
    Open a PR with `@GH_TOKEN@ gh pr create --repo @OWNER_REPO@ --base @BRANCH@ --head {branch} --assignee @ACCOUNT@ --title "<title>" --body "<summary>"`,
    the body ending with the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.

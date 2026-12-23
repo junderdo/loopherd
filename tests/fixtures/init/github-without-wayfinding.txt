@@ -75,6 +75,8 @@ Run every gh command as {gh_account}, prefixed with
    - `cargo fmt --check`
 5. Push the branch as {gh_account}:
    `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+   Your push runs as the account over HTTPS only;
+   over SSH, git uses the machine's SSH key.
    Open a PR with `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --repo acme/widgets --base main --head {branch} --assignee {gh_account} --title "<title>" --body "<summary>"`,
    the body ending with the line `Closes #{number}`.
 6. Finish with `loopherd report --kind done "<PR link and one-line summary>"`.
