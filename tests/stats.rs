@@ -2608,6 +2608,43 @@ fn a_fold_records_last_released_life_keeps_its_row_with_the_lives_before_it() {
 }
 
 #[test]
+fn only_a_released_life_of_a_fold_record_folds_into_the_next() {
+    let state = tempfile::tempdir().unwrap();
+    write_lives(
+        state.path(),
+        &[
+            folding(
+                Member::new("g-1", "2026-11-01T00:00:00Z")
+                    .ended("2026-11-01T01:00:00Z", Some("released")),
+            ),
+            folding(
+                Member::new("g-1", "2026-11-01T03:00:00Z")
+                    .ended("2026-11-01T04:00:00Z", Some("closed")),
+            ),
+            folding(
+                Member::new("g-1", "2026-11-01T07:00:00Z")
+                    .ended("2026-11-01T09:00:00Z", Some("retired")),
+            ),
+        ],
+    );
+
+    let json = json(state.path(), &[]);
+
+    let rows = json["herds"][0]["retired"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["started"], "2026-11-01T00:00:00Z");
+    assert_eq!(rows[0]["lives"], 2);
+    assert_eq!(rows[0]["waited_secs"], 2 * 3600);
+    assert_eq!(rows[0]["total_secs"], 2 * 3600);
+    assert_eq!(rows[0]["outcome"], "closed");
+    assert_eq!(rows[1]["started"], "2026-11-01T07:00:00Z");
+    assert_eq!(rows[1]["lives"], 1);
+    assert_eq!(rows[1]["waited_secs"], 0);
+    assert_eq!(rows[1]["total_secs"], 2 * 3600);
+    assert_eq!(rows[1]["outcome"], "retired");
+}
+
+#[test]
 fn a_folded_run_keeps_the_lead_wait_of_a_life_the_lead_acted_on() {
     let state = tempfile::tempdir().unwrap();
     write_lives(
