@@ -25,7 +25,7 @@ With none on the @TASK_WORD@:
    decision you'd write in a short paragraph, and each implementation issue
    you'd file in full, saying which you'd mark ready for agents. End with:
    "Reply here: `accept all`, or override by number (`3: <your answer>`), or
-   `discuss <n>` to take a question back out."
+   @BATCH_CLOSING@
 3. Post it: @BATCH_POST@
 4. Stop: `loopherd report --kind question "@BATCH_REPORT@"`,
    then @BATCH_WAIT@ That lets the herd reap you, so do it last, and end your
@@ -34,10 +34,7 @@ With none on the @TASK_WORD@:
 ## Later runs: a batch is on the @TASK_WORD@
 
 Take the comments after the latest `Batch grill @BATCH_KEY@, round <k>` as
-the human's answer, leaving out your own.
-
-- **No answer after it:** comment "No answer found after round <k>" as you
-  post a batch, and stop as in step 4.
+the human's answer, @BATCH_UNRECOGNIZED@
 - **`discuss <n>`:** answer the human's points on those questions, re-check
   any pick they change, post round <k+1> with every question (the settled
   ones marked as such), and stop as in step 4.

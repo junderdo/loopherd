@@ -47,11 +47,13 @@ last part) as the human's answer, leaving out your own: those starting
 `claimed by`, `No answer found` or `No accept all`.
 
 - **No comment after it:** nothing was answered. Comment "No answer found
-  after round <k>", and stop cleanly as in step 3 above.
+  after round <k>", and stop cleanly as in step 3 above, but with this report
+  instead, as step 3's reads like round 1 again:
+  `loopherd report --kind question "LH-{card}: no recognized answer to round <k>; reply on the card with accept all, an override by number (3: <your answer>) or discuss <n>, then tell the shepherd"`.
 - **Comments, but none is `accept all`, an override or `discuss`** (a
   triage note, a PR link): don't read them as an answer. Comment "No accept
-  all, override or discuss found after round <k>", and stop cleanly as in
-  step 3 above.
+  all, override or discuss found after round <k>", and stop cleanly with
+  that same report.
 - **`discuss <n>`:** answer the human's points on those questions, re-check
   any pick they change, and post round <k+1> with every question (the
   settled ones marked as such), then stop cleanly again.

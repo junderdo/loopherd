@@ -10074,6 +10074,63 @@ fn the_github_grill_batch_prompt_posts_a_batch_waits_then_writes_the_accepted_de
     assert!(post < report && report < wait, "{prompt}");
 }
 
+const UNRECOGNIZED_ANSWER_BRANCHES: [&str; 5] = [
+    "leaving out your own: those starting `claimed by`, `No answer found` or `No accept all`.",
+    "comment \"No answer found after round <k>\" as you post a batch",
+    "**Comments, but none is `accept all`, an override or `discuss`**",
+    "Comment \"No accept all, override or discuss found after round <k>\" as you post a batch",
+    "stop as in step 4, but with this report instead, as step 4's reads like round 1 again:",
+];
+
+fn one_line(prompt: &str) -> String {
+    prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn off_a_local_tracker_the_batch_has_the_human_tell_the_shepherd_and_a_non_answer_asks_again() {
+    let trackers: [&[&str]; 2] = [
+        &[],
+        &[
+            "--tracker",
+            "other",
+            "--tracker-desc",
+            "Issues live in Linear.",
+        ],
+    ];
+    for tracker in trackers {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&[tracker, &["--with", "grill-batch"]].concat()));
+
+        let prompt = one_line(&grill_batch_prompt(&fixture));
+
+        assert_has(&prompt, &UNRECOGNIZED_ANSWER_BRANCHES);
+        assert_has(
+            &prompt,
+            &[
+                "`discuss <n>` to take a question back out. Then tell the shepherd you replied: nothing watches for it here.\"",
+                "`loopherd report --kind question \"#{number}: no recognized answer to round <k>; reply there with accept all, an override by number (3: <your answer>) or discuss <n>, then tell the shepherd\"`",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_local_batch_is_answered_through_its_relayer_and_a_non_answer_asks_again() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+
+    let prompt = one_line(&grill_batch_prompt(&fixture));
+
+    assert_has(&prompt, &UNRECOGNIZED_ANSWER_BRANCHES);
+    assert_has(
+        &prompt,
+        &[
+            "`discuss <n>` to take a question back out.\" 3. Post it",
+            "`loopherd report --kind question \"{id}: no recognized answer to round <k> in {path} on {branch}; answer with accept all, an override by number (3: <your answer>) or discuss <n>\"`",
+        ],
+    );
+}
+
 #[test]
 fn with_grill_batch_init_creates_the_grilling_labels_where_missing() {
     let fixture = Fixture::new(&["acme"]);
@@ -11237,6 +11294,49 @@ fn herd_upgrade_has_a_batch_herds_older_grill_prompt_leave_batch_tasks_as_inits_
         "{}",
         text(&unbatched.stdout)
     );
+}
+
+#[test]
+fn herd_upgrade_rewords_an_older_grill_batch_prompt_to_inits_now() {
+    let trackers: [(&[&str], &str); 2] = [
+        (&[], "github-grill-batch-prompt-before-non-answers.md"),
+        (
+            &["--tracker", "local"],
+            "local-grill-batch-prompt-before-non-answers.md",
+        ),
+    ];
+    for (tracker, older) in trackers {
+        let fixture = Fixture::new(&["acme"]);
+        let with = [
+            "--with",
+            "groom",
+            "--with",
+            "wayfinding",
+            "--with",
+            "grill-batch",
+        ];
+        assert_ok(&fixture.init(&[tracker, &with].concat()));
+        let current = grill_batch_prompt(&fixture);
+        let older = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/upgrade")
+            .join(older);
+        fs::copy(older, fixture.herds().join("widgets-grill-batch.md")).unwrap();
+        let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        assert!(
+            text(&listed.stdout).contains("widgets: 1 new feature: grill-batch-non-answers\n"),
+            "{}",
+            text(&listed.stdout)
+        );
+        assert_eq!(grill_batch_prompt(&fixture), current);
+        let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+        assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
+    }
 }
 
 #[test]

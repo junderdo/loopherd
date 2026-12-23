@@ -125,7 +125,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 14] = [
+static MIGRATIONS: [Migration; 15] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -224,6 +224,13 @@ static MIGRATIONS: [Migration; 14] = [
                       template, and start interactively instead of offering batch from the start.",
         lead_reads_at_start: false,
         state: grill_leaves_batch,
+    },
+    Migration {
+        id: "grill-batch-non-answers",
+        explanation: "Has a batch grill ask again when the comments on its batch hold no answer, and,\n\
+                      off a local tracker, tell the human to tell the shepherd they replied.",
+        lead_reads_at_start: false,
+        state: grill_batch_non_answers,
     },
 ];
 
@@ -429,6 +436,16 @@ fn grill_leaves_batch(herd: &Herd) -> State {
         Some(_) => table_prompt(herd, &["template", "grill"], &GRILL_LEAVES_BATCH),
         None => State::Current,
     }
+}
+
+/// Not for a herd whose tracker can't be read, as the wording is per tracker.
+fn grill_batch_non_answers(herd: &Herd) -> State {
+    let edit = match local_tracker(herd) {
+        Some(true) => &LOCAL_GRILL_BATCH_NON_ANSWERS,
+        Some(false) => &GRILL_BATCH_NON_ANSWERS,
+        None => return State::Current,
+    };
+    table_prompt(herd, &["template", "grill-batch"], edit)
 }
 
 /// A local source cuts each id to fit; elsewhere `<herd>-research-<number>` must.
@@ -693,6 +710,26 @@ const GRILL_LEAVES_BATCH: Reworded = Reworded {
         (crate::init::GRILL_MODE, crate::init::GRILL_INTERACTIVE_MODE),
     ],
     place: "in place of its claim step's opening and its Mode paragraph's first sentences",
+};
+
+/// The batch grill's own comments and its one branch for no answer, as init
+/// wrote them before it told a comment that answers nothing from an answer.
+const BATCH_NO_ANSWER_ONLY: &str = "leaving out your own.\n\n\
+     - **No answer after it:** comment \"No answer found after round <k>\" as you\n  \
+     post a batch, and stop as in step 4.";
+const GRILL_BATCH_NON_ANSWERS: Reworded = Reworded {
+    has: "`No accept all`",
+    needs: "leaving out your own.",
+    sentences: &[
+        (crate::init::LOCAL_BATCH_CLOSING, crate::init::BATCH_CLOSING),
+        (BATCH_NO_ANSWER_ONLY, crate::init::BATCH_UNRECOGNIZED),
+    ],
+    place: "in place of its batch's closing words and its No answer branch",
+};
+const LOCAL_GRILL_BATCH_NON_ANSWERS: Reworded = Reworded {
+    sentences: &[(BATCH_NO_ANSWER_ONLY, crate::init::LOCAL_BATCH_UNRECOGNIZED)],
+    place: "in place of its No answer branch",
+    ..GRILL_BATCH_NON_ANSWERS
 };
 
 const DRAINED: Anchored = Anchored {
