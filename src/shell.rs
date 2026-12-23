@@ -355,7 +355,8 @@ pub fn quote(value: &str) -> String {
 const POLL: Duration = Duration::from_millis(20);
 
 /// A pipe drained on a thread of its own, whose bytes can be taken while it
-/// is still being read.
+/// is still being read. The thread keeps draining the pipe once the reader is
+/// gone, so a process still writing to it isn't blocked, but discards the bytes.
 struct Reader {
     thread: JoinHandle<()>,
     read: Arc<Mutex<Vec<u8>>>,
@@ -373,17 +374,20 @@ impl Reader {
 
 fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Reader {
     let read = Arc::new(Mutex::new(Vec::new()));
-    let into = Arc::clone(&read);
+    let into = Arc::downgrade(&read);
     let thread = std::thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => return,
-                Ok(n) => into
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if let Some(read) = into.upgrade() {
+                        read.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extend_from_slice(&chunk[..n]);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return,
             }
@@ -936,6 +940,46 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("hi"),
             "{out:?}"
         );
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn assert_late_writes_are_drained_but_not_kept(abandon: impl FnOnce(Reader)) {
+        use std::io::Write;
+        let (pipe, mut lingering) = std::io::pipe().unwrap();
+        let reader = read_in_background(Some(pipe));
+        lingering.write_all(b"early").unwrap();
+        wait_until("the early write is read", || {
+            *reader.read.lock().unwrap() == b"early"
+        });
+        let buffer = Arc::downgrade(&reader.read);
+
+        abandon(reader);
+        let more_than_a_pipe_holds = vec![b'x'; 1 << 20];
+        lingering.write_all(&more_than_a_pipe_holds).unwrap();
+
+        wait_until("the buffer is freed while the pipe is open", || {
+            buffer.strong_count() == 0
+        });
+        drop(lingering);
+    }
+
+    #[test]
+    fn what_is_written_after_the_output_is_taken_is_drained_but_not_kept() {
+        assert_late_writes_are_drained_but_not_kept(|reader| {
+            assert_eq!(reader.read_so_far(), b"early");
+        });
+    }
+
+    #[test]
+    fn what_is_written_after_a_reader_is_dropped_untaken_is_drained_but_not_kept() {
+        assert_late_writes_are_drained_but_not_kept(drop);
     }
 
     /// A pid the test process can check, which on Windows is the Windows pid
