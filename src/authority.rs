@@ -1539,8 +1539,8 @@ mod tests {
 
     /// `text`'s production statements, each without comments. One ends at a
     /// line whose code closes in `;`, or in `{`, `,` or `}` once its brackets
-    /// close, so fields and match arms stay apart; at a block's `{` when a
-    /// binding opens the block; and for an attribute, at its closing `]`.
+    /// close, so fields and match arms stay apart; before a line that starts
+    /// with a binding; and for an attribute, at its closing `]`.
     fn statements(text: &str) -> Vec<Statement> {
         let mut comments = Comments::default();
         let mut within = None;
@@ -1556,9 +1556,8 @@ mod tests {
             if open.is_none() && code.trim().is_empty() {
                 continue;
             }
-            let opens_block = |s: &Statement| !in_string && s.code.trim_end().ends_with('{');
-            if binding_keyword(code.trim_start()).is_some() {
-                done.extend(open.take_if(|(s, _)| opens_block(s)).map(|(s, _)| s));
+            if !in_string && binding_keyword(after_attributes(&code)).is_some() {
+                done.extend(open.take().map(|(statement, _)| statement));
             }
             let (statement, opened_at) = open.get_or_insert_with(|| {
                 let statement = Statement {
@@ -1832,6 +1831,49 @@ mod tests {
     fn the_mark_file_check_binds_a_kind_that_opens_a_closure_s_body() {
         let text = r#"fn retire(dir: &Path, names: &[&str]) {
     names.iter().for_each(|name| {
+        let kind = "blocked";
+        remove(dir.join(format!("{name}.{kind}")));
+    });
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_an_attributed_kind_atop_a_closure_s_body() {
+        for attributed in [
+            "#[allow(unused)]\n        let kind",
+            "#[allow(unused)] let kind",
+        ] {
+            let text = format!(
+                r#"fn retire(dir: &Path, names: &[&str]) {{
+    names.iter().for_each(|name| {{
+        {attributed} = "blocked";
+        remove(dir.join(format!("{{name}}.{{kind}}")));
+    }});
+}}
+"#
+            );
+
+            assert_eq!(
+                mark_file_strays("retire.rs", &text),
+                ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"],
+                "{attributed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_after_a_block_atop_a_closure_s_body() {
+        let text = r#"fn retire(dir: &Path, names: &[&str]) {
+    names.iter().for_each(|name| {
+        match name.len() {
+            _ => {}
+        }
         let kind = "blocked";
         remove(dir.join(format!("{name}.{kind}")));
     });
