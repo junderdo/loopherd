@@ -398,9 +398,9 @@ pub struct Paths {
     /// Every `credential.helper` the human's git config, read from `home`, sets, one per line;
     /// [`crate::credentials::git_credential_helpers`] under [`Paths::of`]; tests supply their own.
     pub credential_helpers: fn(&Path) -> String,
-    /// The token this host's gh holds for a login, `None` when it holds none;
+    /// The token this host's gh holds for a login, `None` when it holds none, erring when gh can't be asked;
     /// [`crate::github::token_for`] under [`Paths::of`]; tests supply their own.
-    pub gh_token: fn(&str) -> Option<String>,
+    pub gh_token: fn(&str) -> Result<Option<String>>,
     /// loopherd's config dir, holding `config.toml` beside the definitions.
     pub config: PathBuf,
     /// The authority's herd definitions.
@@ -524,7 +524,7 @@ impl Paths {
             env: |_| None,
             credential_helpers: |_| String::new(),
             // Every login is logged in, so only a test that asks sees one missing.
-            gh_token: |_| Some("token".into()),
+            gh_token: |_| Ok(Some("token".into())),
             config: config.to_path_buf(),
             definitions_dir: definitions.folder().to_path_buf(),
             definitions,
@@ -1066,9 +1066,8 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         .with_context(|| format!("template {} {}", req.template, checked.prompt.source))?;
     if let Some((_, account)) = &gh_account
         && joined
-        && (paths.gh_token)(account).is_none()
     {
-        bail!("{}", gh_account::not_logged_in(account, &host(), &req.herd));
+        gh_account::token(paths, account, &host(), &req.herd)?;
     }
     if let Some(account) = gh_account::on_this_host(paths, &local, &req.herd)
         && let Some(other) = gh_account::other_login(&checked.prompt.text, &account)
@@ -2384,9 +2383,7 @@ pub fn land_token(paths: &Paths, herd: &str) -> Result<Option<String>> {
             gh_account::RECORD_ONE
         );
     };
-    let token = (paths.gh_token)(&account)
-        .with_context(|| gh_account::not_logged_in(&account, &host, herd))?;
-    Ok(Some(token))
+    gh_account::token(paths, &account, &host, herd).map(Some)
 }
 
 /// `herds`' line for this machine's `[max] <herd>`, when the herd has a queue.
@@ -4274,7 +4271,7 @@ args = ["--model", "opus"]
         let config = Config::with(&[("h", &account_herd())]);
         joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
         let paths = Paths {
-            gh_token: |account| Some(format!("token-of-{account}")),
+            gh_token: |account| Ok(Some(format!("token-of-{account}"))),
             ..config.paths()
         };
 
@@ -4288,7 +4285,7 @@ args = ["--model", "opus"]
         let config = Config::with(&[("h", &account_herd())]);
         joined_laptop(&config, "");
         let paths = Paths {
-            gh_token: |account| Some(format!("token-of-{account}")),
+            gh_token: |account| Ok(Some(format!("token-of-{account}"))),
             ..config.paths()
         };
 
@@ -4301,7 +4298,7 @@ args = ["--model", "opus"]
     fn the_herds_hosts_lead_lands_with_its_own_gh_login() {
         let config = Config::with(&[("h", &account_herd())]);
         let paths = Paths {
-            gh_token: |account| Some(format!("token-of-{account}")),
+            gh_token: |account| Ok(Some(format!("token-of-{account}"))),
             ..config.paths()
         };
 
@@ -4321,7 +4318,7 @@ args = ["--model", "opus"]
         let config = Config::with(&[("h", &account_herd())]);
         joined_laptop(&config, "[gh_accounts]\nh = \"lapuser\"\n");
         let paths = Paths {
-            gh_token: |_| None,
+            gh_token: |_| Ok(None),
             ..config.paths()
         };
 
@@ -4394,7 +4391,7 @@ args = ["--model", "opus"]
         let repo = tempfile::tempdir().unwrap();
         joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
         let paths = Paths {
-            gh_token: |_| None,
+            gh_token: |_| Ok(None),
             ..config.paths()
         };
 
@@ -4410,12 +4407,32 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn a_joined_host_whose_gh_cant_be_asked_refuses_the_add_and_the_land_without_blaming_the_login()
+    {
+        let config = Config::with(&[("h", &account_herd())]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+        let paths = Paths {
+            gh_token: |_| bail!("gh auth token didn't answer in time"),
+            ..config.paths()
+        };
+
+        let added = add_with(&paths, &request("h", "grill", &["lh-1"])).unwrap_err();
+        let landed = land_token(&paths, "h").unwrap_err();
+
+        let why = "couldn't ask gh on laptop for lapuser's token: \
+                   gh auth token didn't answer in time";
+        assert!(format!("{added:#}").ends_with(why), "{added:#}");
+        assert_eq!(format!("{landed:#}"), why);
+    }
+
+    #[test]
     fn a_joined_host_asks_gh_for_the_herds_recorded_account_without_an_entry() {
         let config = Config::with(&[("h", &account_herd())]);
         let repo = tempfile::tempdir().unwrap();
         joined_with_repo(&config, repo.path(), "");
         let paths = Paths {
-            gh_token: |account| (account != "snuedev").then(|| "t".into()),
+            gh_token: |account| Ok((account != "snuedev").then(|| "t".into())),
             ..config.paths()
         };
 
@@ -4509,7 +4526,7 @@ args = ["--model", "opus"]
     fn a_machine_not_joined_adds_without_asking_gh() {
         let config = Config::with(&[("h", &account_herd())]);
         let paths = Paths {
-            gh_token: |_| None,
+            gh_token: |_| Ok(None),
             ..config.paths()
         };
 

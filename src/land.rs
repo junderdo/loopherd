@@ -1880,7 +1880,7 @@ mod tests {
         )
         .unwrap();
         let paths = Paths {
-            gh_token: |account| Some(format!("token-of-{account}")),
+            gh_token: |account| Ok(Some(format!("token-of-{account}"))),
             ..Paths::configured(&config, dir.path())
         };
 

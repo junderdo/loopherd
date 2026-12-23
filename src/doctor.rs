@@ -3240,10 +3240,19 @@ pub fn joined_account_checks(
             continue;
         };
         let name = format!("herd {herd} gh account");
-        let Some(token) = (paths.gh_token)(&account) else {
-            let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
-            checks.push(failure(&name, why, format!("gh auth login, as {account}")));
-            continue;
+        let token = match (paths.gh_token)(&account) {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
+                checks.push(failure(&name, why, format!("gh auth login, as {account}")));
+                continue;
+            }
+            Err(e) => {
+                let why = crate::herd::gh_account::unasked(&account, &host);
+                let fix = format!("check gh auth token --user {account} answers on {host}");
+                checks.push(failure(&name, format!("{why}: {e:#}"), fix));
+                continue;
+            }
         };
         let unasked = |about: String, e: anyhow::Error| {
             warning(
@@ -4942,7 +4951,7 @@ mod tests {
             assert!(git.unwrap().status.success());
         }
         let paths = Paths {
-            gh_token: |login| (login == "lapuser").then(|| "lapuser-token".into()),
+            gh_token: |login| Ok((login == "lapuser").then(|| "lapuser-token".into())),
             ..Paths::under(dir.path())
         };
         std::fs::create_dir_all(paths.herds_dir()).unwrap();
@@ -4995,6 +5004,26 @@ mod tests {
             checks[0].detail,
             "acme isn't logged in to gh on laptop; run gh auth login, \
              or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_cant_be_asked_fails_without_blaming_the_login() {
+        let mut laptop = JoinedLaptop::with_repo("", "{gh_account}");
+        laptop.paths.gh_token = |_| anyhow::bail!("no GitHub CLI (gh) on PATH");
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Failure);
+        assert_eq!(
+            checks[0].detail,
+            "couldn't ask gh on laptop for acme's token: no GitHub CLI (gh) on PATH"
+        );
+        assert_eq!(
+            checks[0].fix.as_deref(),
+            Some("check gh auth token --user acme answers on laptop")
         );
     }
 
