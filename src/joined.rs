@@ -205,11 +205,7 @@ impl Place {
     }
 
     fn lock_refused(&self) -> Result<Lock> {
-        let path = self.refused.with_extension("lock");
-        let dir = path.parent().expect("a file is in a folder");
-        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+        lock_briefly(&self.refused.with_extension("lock"))
     }
 
     /// Removes the saved refusal if it is still `seen`, not one another command saved since.
@@ -263,14 +259,52 @@ impl WatchCursors {
         text.trim().parse().ok()
     }
 
-    fn save(&self, herd: &str, seq: u64) -> Result<()> {
+    fn write(&self, herd: &str, seq: u64) -> Result<()> {
         write_replacing(&self.0.join(herd), &format!("{seq}\n"))
     }
 
-    fn save_all(&self, read: &BTreeMap<String, u64>) -> Result<()> {
-        read.iter()
-            .try_for_each(|(herd, seq)| self.save(herd, *seq))
+    fn lock(&self) -> Result<Lock> {
+        lock_briefly(&self.0.join(".lock"))
     }
+
+    /// Moves each herd's cursor up to what was `read`, never back from where
+    /// another watch of this watcher's has moved it.
+    fn save_all(&self, read: &BTreeMap<String, u64>) -> Result<()> {
+        let _held = self.lock()?;
+        for (herd, seq) in read {
+            if self.load(herd).is_none_or(|saved| saved < *seq) {
+                self.write(herd, *seq)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `herd`'s cursor, made at `seq` when there is none.
+    fn load_or_start(&self, herd: &str, seq: u64) -> Result<u64> {
+        let _held = self.lock()?;
+        if let Some(saved) = self.load(herd) {
+            return Ok(saved);
+        }
+        self.write(herd, seq)?;
+        Ok(seq)
+    }
+
+    /// Moves `herd`'s cursor back to `head` if it is still `refused`, one the
+    /// log calls ahead of it, so it is from a log since started afresh.
+    fn move_back(&self, herd: &str, refused: u64, head: u64) -> Result<()> {
+        let _held = self.lock()?;
+        match self.load(herd) == Some(refused) && head < refused {
+            true => self.write(herd, head),
+            false => Ok(()),
+        }
+    }
+}
+
+fn lock_briefly(path: &Path) -> Result<Lock> {
+    let dir = path.parent().expect("a file is in a folder");
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
 /// A herd's state caught up from `synced`, or from a snapshot when there is
@@ -1512,8 +1546,8 @@ const RESTART_POLL: Duration = Duration::from_secs(2);
 /// watcher's cursor, until a member's report, stop, block or gone,
 /// a pane herdr shows blocked or gone, or a finished request wakes it, or
 /// `timeout` passes (`None`). A herd it watches for the first time starts
-/// from now. A watch that ends with nothing to print moves the cursor past
-/// what it read.
+/// from now, or for a lead from this machine's shepherd's cursor. A watch
+/// that ends with nothing to print moves the cursor past what it read.
 pub fn watch(
     authority: &mut JoinedAuthority,
     follows: Arc<Follows>,
@@ -1541,6 +1575,7 @@ pub fn watch(
         );
     }
     let cursors = authority.place().watch_cursors(watcher.lead);
+    let shepherds_cursors = authority.place().watch_cursors(None);
     let log = authority.log.clone();
     let heads: BTreeMap<String, u64> = authority
         .states()
@@ -1563,14 +1598,11 @@ pub fn watch(
         });
     };
     let mut read = BTreeMap::new();
+    let mut started = BTreeMap::new();
     for (herd, head) in &heads {
-        let cursor = match cursors.load(herd) {
-            Some(cursor) => cursor,
-            None => {
-                cursors.save(herd, *head)?;
-                *head
-            }
-        };
+        let first = shepherds_cursors.load(herd).unwrap_or(*head);
+        let cursor = cursors.load_or_start(herd, first)?;
+        started.insert(herd.clone(), cursor);
         read.insert(herd.clone(), cursor);
         start(herd, cursor);
     }
@@ -1650,10 +1682,18 @@ pub fn watch(
                     let host = event.body["host"].as_str().map(str::to_string);
                     followed.insert((herd.clone(), event.seq), host);
                 }
-                let mut woken = match watcher.lead.is_none() && leads.handle(&herd, &event.body) {
-                    true => vec![],
-                    false => wake_lines(&herd, &event.body),
-                };
+                let mut woken = wake_lines(&herd, &event.body);
+                let left_to_lead = watcher.lead.is_none() && leads.handle(&herd, &event.body);
+                if left_to_lead && !woken.is_empty() {
+                    woken.clear();
+                    // A lead with no cursor yet would start past this news and never see it.
+                    for lead in leads.of(&herd) {
+                        if !leads_elsewhere.contains_key(lead) {
+                            let cursors = authority.place().watch_cursors(Some(lead));
+                            cursors.load_or_start(&herd, event.seq - 1)?;
+                        }
+                    }
+                }
                 if let (Some(first), Some(host)) = (
                     woken.first_mut(),
                     handed_off_elsewhere(&event.body, &leads_elsewhere),
@@ -1675,8 +1715,11 @@ pub fn watch(
                 leads.restart(&herd, &snapshot.state["ledger"]);
                 read.insert(herd, snapshot.cursor);
             }
-            Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
+            Err(e @ (LogError::CursorAhead { .. } | LogError::CursorCompacted { .. })) => {
                 let head = heads[&herd];
+                if matches!(e, LogError::CursorAhead { .. }) {
+                    cursors.move_back(&herd, started[&herd], head)?;
+                }
                 read.insert(herd.clone(), head);
                 start(&herd, head);
             }
@@ -1729,6 +1772,10 @@ impl Leads {
                 self.note(herd, &record);
             }
         }
+    }
+
+    fn of(&self, herd: &str) -> impl Iterator<Item = &str> {
+        self.0.get(herd).into_iter().flatten().map(String::as_str)
     }
 
     /// Whether `body` is news of a member that `herd`'s lead handles, not the shepherd.
@@ -3060,18 +3107,14 @@ mod watch_tests {
         set_member(&desktop, "alpha", lead_record("lead-alpha", None));
         set_member(&desktop, "alpha", worker_record("lh-1"));
         let state = TempDir::new().unwrap();
-        let the_lead = Watcher {
-            lead: Some("lead-alpha"),
-            ..ON_THE_LAPTOP
-        };
         assert_eq!(watched(&desktop, state.path(), &[]), None);
-        assert_eq!(watched_by(&the_lead, &desktop, state.path(), &[]), None);
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
 
         desktop.pane("alpha", "lh-1", "blocked");
         assert_eq!(watched(&desktop, state.path(), &[]), None);
 
         assert_eq!(
-            watched_by(&the_lead, &desktop, state.path(), &[]).unwrap(),
+            watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap(),
             ["lh-1 blocked (herd alpha)"]
         );
     }
@@ -3116,6 +3159,99 @@ mod watch_tests {
 
             assert_eq!(wake.unwrap().unwrap().lines[0], expected);
         }
+    }
+
+    const THE_LEAD: Watcher = Watcher {
+        lead: Some("lead-alpha"),
+        ..ON_THE_LAPTOP
+    };
+
+    #[test]
+    fn a_leads_first_watch_starts_from_the_shepherds_cursor() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        desktop.pane("alpha", "lh-1", "blocked");
+
+        assert_eq!(
+            watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap(),
+            ["lh-1 blocked (herd alpha)"]
+        );
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_report_from_before_its_herd_was_led_wakes_the_new_leads_watch_after_the_shepherds_passed_it()
+     {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let done = entry(Body::report(Kind::Done, "PR #7 is up"));
+        desktop.mailbox("alpha", "lh-1", 0, done);
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        let lines = watched_by(&THE_LEAD, &desktop, state.path(), &[]).unwrap();
+        assert!(lines[0].starts_with("lh-1 done"), "{lines:?}");
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn the_shepherds_watch_never_moves_a_cursor_a_lead_already_has() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        desktop.pane("alpha", "lh-1", "blocked");
+        assert!(watched_by(&THE_LEAD, &desktop, state.path(), &[]).is_some());
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        assert_eq!(watched_by(&THE_LEAD, &desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn watches_saving_one_cursor_at_once_all_succeed_and_leave_the_newest() {
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &PIN);
+
+        thread::scope(|scope| {
+            for watch in 0..8 {
+                let cursors = place.watch_cursors(None);
+                scope.spawn(move || {
+                    for seq in (1..=20).rev() {
+                        let read = BTreeMap::from([("alpha".to_string(), seq * 8 + watch)]);
+                        cursors.save_all(&read).unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(place.watch_cursors(None).load("alpha"), Some(20 * 8 + 7));
+    }
+
+    #[test]
+    fn a_cursor_from_a_log_since_started_afresh_moves_back_to_its_head() {
+        let desktop = Desktop::new();
+        desktop.pane("alpha", "lh-1", "working");
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &PIN);
+        let read = BTreeMap::from([("alpha".to_string(), 40)]);
+        place.watch_cursors(None).save_all(&read).unwrap();
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        assert_eq!(place.watch_cursors(None).load("alpha"), Some(1));
+        desktop.pane("alpha", "lh-1", "blocked");
+        assert_eq!(
+            watched(&desktop, state.path(), &[]).unwrap(),
+            ["lh-1 blocked (herd alpha)"]
+        );
     }
 
     #[test]

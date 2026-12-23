@@ -332,9 +332,15 @@ fn desktop_with_a_herd() -> Machine {
 }
 
 fn report(desktop: &Machine, kind: &str, text: &str) {
+    report_of(desktop, "lh-1", kind, text);
+}
+
+fn report_of(machine: &Machine, member: &str, kind: &str, text: &str) {
     use std::io::Write;
     let line = serde_json::json!({"at": "2026-12-17T10:00:00Z", "kind": kind, "text": text});
-    let mailbox = desktop.state().join("reports/lh-1/mailbox.jsonl");
+    let folder = machine.state().join("reports").join(member);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mailbox = folder.join("mailbox.jsonl");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1590,4 +1596,52 @@ fn a_joined_machines_lead_out_of_its_pane_is_refused_a_reply_and_sends_nothing()
     let journal = desktop.state().join("authority/log/alpha.journal");
     let logged = std::fs::read_to_string(journal).unwrap();
     assert!(!logged.contains("shepherd_reply"), "{logged}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_machines_lead_wakes_on_its_worker_and_its_shepherd_only_on_the_leads_question() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    let socket = laptop.0.path().join("no-herdr.sock");
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let lead = serde_json::json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
+        "socket": socket, "process": {"pid": std::process::id(), "start": start},
+    }});
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let _hosting = start_hosting(&laptop);
+    desktop_record_once(&desktop, "lead-alpha-laptop", |r| r["host"] == "laptop");
+    let watch_in_the_lead = || {
+        let out = laptop
+            .loopherd(&["watch", "--timeout", "30"])
+            .env("HERDR_PANE_ID", "w1:p-lead")
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8_lossy(bytes).to_string();
+        (text(&out.stdout), text(&out.stderr), out.status.code())
+    };
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    report(&desktop, "question", "which base?");
+    let (out, err, code) = watch_in_the_lead();
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("lh-1 question"), "{out}");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    report_of(&laptop, "lead-alpha-laptop", "question", "merge it?");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "30"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("lead-alpha-laptop question") && out.contains("merge it?"),
+        "{out}"
+    );
+    assert!(!out.contains("lh-1"), "{out}");
 }
