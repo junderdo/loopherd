@@ -556,9 +556,9 @@ Each one is usable end to end on its own, and they're in build order.
 
 Each question is tracked as a card on the
 [board](https://trello.com/b/MtiTIrp1/loopherd), where its details and
-discussion live. When one is resolved, record it under Decisions and remove
-its row here.
+discussion live. List one here while it's open; when it's resolved, record it
+under Decisions and remove it from here.
 
-None open. Q4 (LH-2, whether herdr offers an event stream or we poll) is
-settled by [D24](decisions/D24.md): the view reads on pushed events, with
-polling as the fallback ([research](research/herdr-events.md)).
+None listed here now. Q4 (LH-2, whether herdr offers an event stream or we
+poll) is settled by [D24](decisions/D24.md): the view reads on pushed events,
+with polling as the fallback ([research](research/herdr-events.md)).
