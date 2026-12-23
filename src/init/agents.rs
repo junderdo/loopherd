@@ -174,7 +174,7 @@ fn shepherd_doc() -> Doc {
 }
 
 fn loopherd_doc(herd: &Herd) -> Doc {
-    let checks: Vec<String> = herd.checks.iter().map(|c| format!("- `{c}`")).collect();
+    let checks: Vec<String> = herd.checks.iter().map(|c| check_line(c)).collect();
     let template = match herd.tracker {
         Kind::GitHub => LOOPHERD,
         Kind::Local => LOOPHERD_LOCAL,
@@ -214,6 +214,43 @@ fn loopherd_doc(herd: &Herd) -> Doc {
     );
     text.push_str(herd.sections);
     Doc::new(LOOPHERD_DOC, text)
+}
+
+/// The doc init writes for one herd, on either side of its checks, which init
+/// doesn't record.
+pub struct LoopherdBody {
+    before: String,
+    after: String,
+}
+
+impl LoopherdBody {
+    /// `herd`'s doc whatever checks it names; its own checks are ignored.
+    pub fn of(herd: &Herd) -> Option<LoopherdBody> {
+        const CHECK: &str = "<any check>";
+        let doc = loopherd_doc(&Herd {
+            checks: &[CHECK.to_string()],
+            ..*herd
+        });
+        let (before, after) = doc.text.split_once(&check_line(CHECK))?;
+        Some(LoopherdBody {
+            before: before.to_string(),
+            after: after.to_string(),
+        })
+    }
+
+    pub fn is(&self, text: &str) -> bool {
+        text.strip_prefix(&self.before)
+            .and_then(|rest| rest.strip_suffix(&self.after))
+            .is_some_and(|checks| {
+                checks
+                    .lines()
+                    .all(|line| line.starts_with("- `") && line.ends_with('`'))
+            })
+    }
+}
+
+fn check_line(check: &str) -> String {
+    format!("- `{check}`")
 }
 
 /// The section to append to `existing`, a blank line apart and in its line endings.
