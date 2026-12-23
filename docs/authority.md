@@ -691,7 +691,9 @@ it once.
   A phone paired before loopherd marked phones is told to pair again.
 - The shepherd answers with `loopherd shepherd reply <herd>/<seq> "<text>"`,
   which its watch prints with your message, on the host or on a joined
-  machine of the herd's keeper. A lead or a worker is refused.
+  machine of the herd's keeper. A lead or a worker is refused. With no answer
+  from the host in 60 seconds it says the reply may still be sent, and not to
+  send it again.
 - `loopherd tell` refuses a shepherd on every machine. On a
   [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
 
