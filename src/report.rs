@@ -1103,7 +1103,8 @@ pub fn member_of_own_pane<'a>(
         !e.retired
             && e.hosted_elsewhere(here).is_none()
             && e.is_own_pane(own_pane, lineage)
-            && e.socket.as_deref() == socket
+            && e.socket.is_some() == socket.is_some()
+            && e.on_herdr(socket)
     })
 }
 
@@ -4128,5 +4129,25 @@ mod tests {
             at("2026-11-01T09:00:00Z"),
         );
         assert_eq!(name.unwrap(), "zzz-here");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_finds_the_member_recorded_on_another_spelling_of_this_herdrs_socket() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join("herdr.sock");
+        fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run.path(), run.path().join("link")).unwrap();
+        let mut lh_1 = member("lh-1", "w1:p3", None, false);
+        lh_1.socket = Some(run.path().join("link/herdr.sock"));
+        let ledger = ledger(vec![member("aaa-socketless", "w1:p3", None, false), lh_1]);
+        let who = Reporter {
+            own_pane: Some("w1:p3"),
+            own_socket: Some(&socket),
+            as_name: None,
+            own_lineage: &[],
+        };
+
+        assert_eq!(reporter(&ledger, &who).unwrap(), "lh-1");
     }
 }
