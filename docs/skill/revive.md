@@ -3,6 +3,11 @@
 What a revive after a herdr restart prompts, and when the human may
 force a restart after one.
 
+Revive prompts a lead to re-arm whenever nothing holds its
+`watch-<lead>.lock`, whether herdr resumed the lead or revive did, unless
+its handoff is waiting. It first ends a watch holding that lock that
+outlived the lead's Claude.
+
 After a herdr restart, revive doesn't
 prompt a member whose handoff is waiting (its handoff file is there and
 its stop after the `handoff` reads `finished` with nothing in flight):
