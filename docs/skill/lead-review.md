@@ -225,7 +225,8 @@ Attended members are the human's (D112). Your broker refuses
 attended template; your watch shows only its `done`, `merged` and `gone`.
 A grill's `done` carries its PR (D250). Start no reviewer and run no gate
 for it: the human approved its outcome in the grill. `tell` a grill only
-after its `done`, since it replaces what the human may be typing there.
+after its `done`: your broker refuses it before then, since it replaces
+what the human may be typing there.
 Hand its PR to `loopherd land <n> <full head sha>` as for a worker's: on
 an attended member's PR it waits on the checks alone, runs no gate, and
 merges with `merge` on or asks the human with it off. Send a failing

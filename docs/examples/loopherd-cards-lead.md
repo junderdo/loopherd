@@ -31,8 +31,9 @@ reviewer and run no gate: hand its PR to `loopherd land <n> <full head sha>`
 as below, which waits on its checks alone, then merges, or with merge off
 asks the human, and run the after-merge steps below once it merges. If land
 wakes you with a failing check or a conflict, send that to the grill with
-`loopherd tell`, as for a worker, but only after its `done`: a tell replaces
-what the human may be typing in its pane.
+`loopherd tell`, as for a worker, but only after its `done`: your broker
+refuses it before then, as a tell replaces what the human may be typing in its
+pane.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.
