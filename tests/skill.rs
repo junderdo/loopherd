@@ -620,7 +620,7 @@ const TRIAGE_BEFORE_LEAVING_THE_FILE: [&str; 11] = [
     "A round whose blocking findings are all downgraded or dropped passes",
     "There is no fix-now bucket",
     "The blocking comment lists what goes back, then each downgraded or dropped finding with its reason",
-    "The one gathered nit comment lists each minor's follow-up, each nit and each drop with its reason; there is no separate triage comment",
+    "The one gathered nit comment lists each minor's follow-up key, or the PR it went into, each nit and each drop with its reason; there is no separate triage comment",
     "The human reverses a triage call by telling the shepherd",
     "A finding ruled in a review file's `## Pushback` is never re-sorted or dropped on any ground: a rejected one is forwarded as blocking with its ruling, and one accepted on (b) stays a minor through the gathering and is never raised back as an unfixed earlier blocker",
     "Only the human reverses a ruling, by telling the shepherd",
