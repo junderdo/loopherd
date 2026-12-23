@@ -132,15 +132,19 @@ pub fn session_in(transcript: &Path) -> String {
 
 /// A transcript as read when it was file `id`, had `len` bytes and was
 /// modified at `modified`: `last` covers its complete lines, the first
-/// `scanned` bytes.
+/// `scanned` bytes, which end in `tail`.
 struct Seen {
     id: Option<FileId>,
     len: u64,
     modified: SystemTime,
     scanned: u64,
+    tail: Vec<u8>,
     last: Option<Next>,
     next: Next,
 }
+
+/// How much of what was read is kept to tell an append from a rewrite.
+const TAIL_LEN: usize = 256;
 
 /// The last `continued-in`, `user` or `assistant` record: the session it
 /// continued in, or none for a turn or an unusable record.
@@ -162,7 +166,8 @@ fn file_id(_: &fs::Metadata) -> Option<FileId> {
 
 /// Transcripts already read. Claude only appends to them, so a watch tick
 /// reads just what was added since the last one, while the file is the same
-/// one and its modified time hasn't gone back.
+/// one, its modified time hasn't gone back and the bytes before the new ones
+/// are still those read last time.
 static SEEN: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
 
 /// The session the last `continued-in` record names, when it is a plain file
@@ -178,14 +183,21 @@ fn continued_in(transcript: &Path) -> Option<String> {
     let Ok(modified) = meta.modified() else {
         return last_record(&read_from(transcript, 0)?).flatten();
     };
-    let (from, earlier) = match seen().get(transcript) {
+    let grown = match seen().get(transcript) {
         Some(s) if (s.id, s.len, s.modified) == (id, len, modified) => return s.next.clone(),
         Some(s) if s.id == id && s.modified <= modified && s.len < len => {
-            (s.scanned, s.last.clone())
+            Some((s.scanned, s.tail.clone(), s.last.clone()))
         }
-        _ => (0, None),
+        _ => None,
     };
-    let bytes = read_from(transcript, from)?;
+    let appended = grown.and_then(|(scanned, tail, last)| {
+        let bytes = appended_after(transcript, scanned, &tail)?;
+        Some((scanned, tail, last, bytes))
+    });
+    let (from, mut tail, earlier, bytes) = match appended {
+        Some(appended) => appended,
+        None => (0, Vec::new(), None, read_from(transcript, 0)?),
+    };
     let (complete, partial) = match bytes.iter().rposition(|b| *b == b'\n') {
         Some(end) => bytes.split_at(end + 1),
         None => (&[][..], &bytes[..]),
@@ -193,6 +205,8 @@ fn continued_in(transcript: &Path) -> Option<String> {
     let last = last_record(complete).or(earlier);
     let next = last_record(partial).or(last.clone()).flatten();
     let scanned = from + complete.len() as u64;
+    tail.extend_from_slice(&complete[complete.len().saturating_sub(TAIL_LEN)..]);
+    tail.drain(..tail.len().saturating_sub(TAIL_LEN));
     seen().insert(
         transcript.to_path_buf(),
         Seen {
@@ -200,11 +214,19 @@ fn continued_in(transcript: &Path) -> Option<String> {
             len,
             modified,
             scanned,
+            tail,
             last,
             next: next.clone(),
         },
     );
     next
+}
+
+/// The bytes past the first `scanned`, unless those no longer end in `tail`:
+/// the file was then rewritten in place, not appended to.
+fn appended_after(path: &Path, scanned: u64, tail: &[u8]) -> Option<Vec<u8>> {
+    let bytes = read_from(path, scanned - tail.len() as u64)?;
+    bytes.strip_prefix(tail).map(<[u8]>::to_vec)
 }
 
 fn read_from(path: &Path, offset: u64) -> Option<Vec<u8>> {
@@ -558,6 +580,10 @@ mod tests {
     fn a_transcript_that_grew_is_read_only_past_what_was_read() {
         let c = Claude::new();
         let a = c.transcript("a", Some("b"));
+        let padding = "x".repeat(TAIL_LEN);
+        let padded = std::fs::read_to_string(&a).unwrap()
+            + &format!("{{\"type\":\"cost-state\",\"text\":\"{padding}\"}}\n");
+        std::fs::write(&a, padded).unwrap();
         c.transcript("b", None);
         c.transcript("c", None);
         assert_eq!(live_session(c.dir(), "a"), "b");
@@ -606,6 +632,25 @@ mod tests {
         let file = std::fs::File::options().write(true).open(&a).unwrap();
         file.set_modified(modified - std::time::Duration::from_secs(60))
             .unwrap();
+
+        assert_eq!(live_session(c.dir(), "a"), "a");
+    }
+
+    #[test]
+    fn a_transcript_rewritten_in_place_to_a_longer_file_is_read_whole() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        let before = std::fs::metadata(&a).unwrap();
+        std::fs::write(&a, longer_turns("a")).unwrap();
+        let file = std::fs::File::options().write(true).open(&a).unwrap();
+        file.set_modified(before.modified().unwrap() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let after = std::fs::metadata(&a).unwrap();
+        assert_eq!(file_id(&after), file_id(&before));
+        assert!(after.len() > before.len());
 
         assert_eq!(live_session(c.dir(), "a"), "a");
     }
