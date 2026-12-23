@@ -67,9 +67,9 @@ last part) as the human's answer, leaving out your own: those starting
 - Work and commit only in {worktree}.
 - Write the decision as `docs/decisions/D<n>.md` (`## Decision` and `## Why`)
   plus its one-line row in `docs/wayfinding.md`, saying it came from a batch
-  grill accepted on the card. Take the next D number free on origin/main
-  *and* in open PRs: the highest D file after `git fetch`, and the D files
-  each open PR adds (`gh pr list --state open --json number,files`).
+  grill accepted on the card. Pick its number, and check it again after
+  opening the PR, as "Picking a decision number" in
+  `docs/agents/issue-tracker.md` says.
 - File the cards the batch listed, as accepted or overridden. Add
   `ready-for-agent` only to the ones the accepted batch says.
 - Comment a three-line summary of the outcome on LH-{card}.

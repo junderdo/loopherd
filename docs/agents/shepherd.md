@@ -531,9 +531,9 @@ is set), so they never send to the human; give such a run its own
   the OAuth header from `~/.config/loopherd/trello.env`.
 - A card that settles a decision, of any kind, adds a new
   `docs/decisions/D<n>.md` file plus an index row in `docs/wayfinding.md`.
-  Check the highest D file first; card numbers are never reused. Two PRs
-  colliding on a D number follow the renumber rule in
-  [issue-tracker.md](issue-tracker.md).
+  Pick its number, and settle a collision, as
+  [issue-tracker.md](issue-tracker.md#picking-a-decision-number) says; card
+  numbers are never reused.
 - Push as the herd's gh account (`loopherd herds` shows it), written
   `<account>` throughout this runbook:
   `GH_TOKEN=$(gh auth token --user <account>) git -c credential.helper= -c credential.helper='!gh auth git-credential' push …`.
