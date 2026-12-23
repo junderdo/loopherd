@@ -158,7 +158,11 @@ pub fn fold(state: &mut Value, event: &Event) {
         "pane.state" => state["panes"][member] = body["state"].clone(),
         "host.state" => {
             let host = body["host"].as_str().unwrap_or_default();
-            state["hosts"][host] = json!({"connected": body["connected"], "since": body["since"]})
+            let mut link = json!({"connected": body["connected"], "since": body["since"]});
+            if body["out_of_date"] == true {
+                link["out_of_date"] = json!(true);
+            }
+            state["hosts"][host] = link
         }
         "wait.set" if !is_retired(state, member) => {
             state["waiting"][member] = json!({"step": body["step"], "host": body["host"]})

@@ -354,6 +354,7 @@ mod tests {
             started_by: None,
             host: None,
             unreachable_since: None,
+            host_out_of_date: false,
             unsandboxed: None,
             sockets_unblocked: None,
             template: None,

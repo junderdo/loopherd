@@ -224,11 +224,11 @@ pub fn request(
     holder
         .stamp(&mut body)
         .map_err(|why| Failure::new(403, "forbidden", why))?;
-    if let Some(host) = hosts
-        .unconnected(log, herd, write_id, &body)
+    if let Some(refusal) = hosts
+        .refusal(log, herd, write_id, &body)
         .map_err(log_failure)?
     {
-        return Err(log_failure(LogError::HostNotConnected(host)));
+        return Err(log_failure(refusal));
     }
     let (seq, duplicate) = match log.append(herd, write_id, body).map_err(log_failure)? {
         Appended::New(seq) => (seq, false),
@@ -270,6 +270,7 @@ fn log_failure(error: LogError) -> Failure {
         LogError::CursorAhead { .. }
         | LogError::CursorCompacted { .. }
         | LogError::HostNotConnected(_)
+        | LogError::HostOutOfDate(_)
         | LogError::WriteIdReused(_) => 409,
         _ => 500,
     };
