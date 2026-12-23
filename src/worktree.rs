@@ -9448,14 +9448,34 @@ mod windows_tests {
         assert_eq!(plain(&long), long);
     }
 
-    // Git refuses a share it doesn't list in safe.directory; the runner image lists `*`.
+    /// Why this machine can't run a test on `repo`, which `share` holds, or None if it can.
+    fn share_unusable(share: &Path, repo: &Path) -> Option<String> {
+        if let Err(e) = std::fs::read_dir(share) {
+            return Some(format!("can't open {}: {e}", share.display()));
+        }
+        let refused = git(repo, &["rev-parse", "--git-dir"]).err()?.to_string();
+        refused.contains("safe.directory").then_some(refused)
+    }
+
+    // Needs two things of the machine, and is skipped without either, except in
+    // CI, whose runners have both:
+    // - The drive's admin share (`\\localhost\C$`), which Windows opens only to an
+    //   elevated administrator.
+    // - A `safe.directory` in the system or global git config that covers the
+    //   share, such as `*`: git refuses a repo on any other share.
     #[test]
     fn git_runs_in_a_repo_reached_through_a_share() {
         let root = tempfile::tempdir().unwrap();
         let repo = dunce::canonicalize(repo_with_origin(root.path())).unwrap();
         let on_drive = repo.to_str().unwrap();
         let (drive, rest) = on_drive.split_once(":").unwrap();
-        let shared = PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+        let share = format!(r"\\localhost\{drive}$");
+        let shared = PathBuf::from(format!("{share}{rest}"));
+        if let Some(reason) = share_unusable(Path::new(&format!(r"{share}\")), &shared) {
+            assert!(std::env::var_os("CI").is_none(), "{reason}");
+            eprintln!("skipped: {reason}");
+            return;
+        }
         let verbatim = shared.canonicalize().unwrap();
         assert!(
             verbatim.to_string_lossy().starts_with(r"\\?\UNC\"),
