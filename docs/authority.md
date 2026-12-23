@@ -263,8 +263,8 @@ Each person has one of two roles:
   managing people. The host's own commands always act as an owner, and an
   authority always keeps at least one.
 - An **operator** may run herds from a joined machine: `tell`, `feed`,
-  `pause`, `resume` and marking reports read. A request an operator's role
-  doesn't allow is refused with `forbidden` and never runs.
+  `pause`, `resume`, `herd get` and marking reports read. A request an
+  operator's role doesn't allow is refused with `forbidden` and never runs.
 
 List people on the host:
 

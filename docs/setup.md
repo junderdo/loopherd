@@ -85,7 +85,7 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
   one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,
-  `restart`, `retire`, `release` and `gate` run in its broker, a process
+  `restart`, `retire`, `release`, `gate` and `land` run in its broker, a process
   `loopherd lead` starts outside the sandbox, which acts only on the lead's
   own herd ([D98](decisions/D98.md)). With the broker down they fail,
   naming `loopherd revive --name <lead>`, which starts it again.
@@ -156,6 +156,14 @@ in per [runbook.md](runbook.md), a tracker doc if the repo has none, and a
 `## loopherd` section in `AGENTS.md`. The tracker can be GitHub issues,
 local markdown issue files, or another one you describe. `init --diff`
 shows what it would write now, against what it wrote.
+
+On a terminal it also asks whether to add three optional templates: `groom`
+(triages unready tasks when the herd runs low), `wayfinding` (research,
+domain and prototype tasks) and `grill-batch` (runs grilling tasks marked
+for batch mode unattended). Off a terminal they are left out unless named:
+`--with groom`, `--with wayfinding`, `--with grill-batch`.
+`loopherd herd upgrade` offers them to a herd written without them. A herd
+name too long for a template's member names goes without that template.
 
 Its printed steps also cover adding an origin remote and writing by hand a
 repo file init left alone (a symlinked `AGENTS.md`, a doc that would land

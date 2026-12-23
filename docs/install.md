@@ -139,11 +139,11 @@ scripts/install
 
 On a terminal it also offers loopherd's [agent types](#agent-types)
 (`builder`, `reviewer`, `researcher`, `scout`), the `mattpocock-skills`
-plugin, loopherd's herdr plugin (below) and the allow rules, with the same
-defaults as the release installer.
+plugin, loopherd's [herdr plugin](#herdr-plugin) and its key bindings, and
+the allow rules, with the same defaults as the release installer.
 Unlike the release installer, `scripts/install` takes flags for working
-on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin` and
-`--with-allows` install one
+on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin`,
+`--with-herdr-keys` and `--with-allows` install one
 without asking (naming an extra skips the other offers and setup), and
 `scripts/install --help` lists the rest.
 
@@ -262,12 +262,27 @@ input from a pipe or `NUL`, or in a Git Bash window without `winpty`.
 
 ## What the hooks do
 
-The hooks act only in a member's pane: they record each stop, each
-subagent it starts or finishes in its mailbox, note each permission dialog
-it is about to block on (`PermissionRequest`, so `view` and `watch` say why
-once herdr's plugin or a watch records the block), keep its session current
-across `/clear` and resume, and deny a lead the commands its switches leave
-to you. `install-hook` backs up `settings.json` before changing it.
+The hooks act only in the herdr panes below; in any other Claude session
+they do nothing:
+
+- **A member's**: they record each stop, and each subagent it starts or
+  finishes, in its mailbox, note each permission dialog it is about to
+  block on (`PermissionRequest`, so `view` and `watch` say why once herdr's
+  plugin or a watch records the block), keep its session current across
+  `/clear` and resume, and ask an unattended member past its context limit
+  for a handoff.
+- **A lead's**, besides: they deny the commands its switches leave to you,
+  and record that you answered its question.
+- **A shepherd's**, once a watch or handoff has recorded it: they record
+  its stops, follow its session across `/clear`, giving the new session the
+  handoff it wrote, and, once it stops after a handoff, start the wait that
+  restarts it in its pane, which your next prompt there cancels.
+  `loopherd config set shepherd.self_restart false` turns the restart off
+  (`loopherd docs handoffs`).
+- **One loopherd labelled**, with a member's question, say: your next
+  prompt there clears the label.
+
+`install-hook` backs up `settings.json` before changing it.
 
 The guide a shepherd or lead follows is the loopherd skill: `loopherd
 --skill` prints its router, and `--section shepherd`, `--section lead` or
@@ -308,26 +323,22 @@ loopherd install-allows --remove    # the same
 rm ~/.local/bin/loopherd
 ```
 
-Agent types from `scripts/install` are yours to remove: the files listed in
+Agent types an installer copied are yours to remove: the files listed in
 `$XDG_STATE_HOME/loopherd/agents.sha256`, then that file.
 
 ## herdr plugin
 
-Optional, once loopherd is installed. Needs herdr 0.7.5 or later. The
-installer asks "Install loopherd's herdr plugin?" when herdr is on `PATH`
-and the plugin is missing or older than the one it ships, and from source
-`scripts/install --with-herdr-plugin` installs or updates it without
-asking. Updating needs herdr 0.9.4; on an older herdr, or when an update
-leaves the version where it was, the installer prints the reinstall to run
-by hand, which installs over the plugin with no uninstall first. A
-release install, when `herdr plugin install --help` names `--ref`, pins
-the plugin to the release's tag, and moves an older plugin to the new tag
-by installing over it; a failed or declined install leaves the old one.
-herdr 0.9.4 and later keep a disabled plugin disabled across the
-install-over; an older herdr enables it again. When herdr doesn't take
-`--ref`, a release install comes from GitHub's default branch and says so.
-A plugin herdr installed from another GitHub source, such as a fork, is
-left as is. Or by hand, from a release or from `main`:
+Optional, once loopherd is installed; it needs the herdr loopherd does,
+0.9.5 or later. The installer asks "Install loopherd's herdr plugin?" when
+herdr is on `PATH` and the plugin is missing or older than the one it
+ships, and from source `scripts/install --with-herdr-plugin` installs or
+updates it without asking. When an update leaves the version where it was,
+the installer prints the reinstall to run by hand, which installs over the
+plugin with no uninstall first. A release install pins the plugin to the
+release's tag, and moves an older plugin to the new tag by installing over
+it; a failed or declined install leaves the old one, and a disabled plugin
+stays disabled. A plugin herdr installed from another GitHub source, such
+as a fork, is left as is. Or by hand, from a release or from `main`:
 
 ```bash
 herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
