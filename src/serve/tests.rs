@@ -2147,6 +2147,41 @@ fn an_operator_writes_only_the_event_kinds_its_own_commands_do_and_an_owner_any(
     assert_eq!(log.read_after("alpha", 0).unwrap().len(), 7);
 }
 
+#[test]
+fn an_operator_clears_a_reservation_only_once_it_is_no_longer_live() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    let operator = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "alices-laptop"),
+    );
+    let reserve = |member: &str, minutes_ago: u64| {
+        let at = std::time::SystemTime::now() - Duration::from_secs(minutes_ago * 60);
+        let at = humantime::format_rfc3339_seconds(at).to_string();
+        let body = json!({
+            "kind": "reservation", "member": member, "card": "7", "host": "desk", "at": at,
+        });
+        let write_id = format!("authority:reservation-{member}");
+        log.append("alpha", &write_id, body).unwrap();
+    };
+    reserve("live", 25);
+    reserve("lapsed", 31);
+
+    let state = operator.snapshot("alpha").unwrap().state;
+    let clear = |member: &str| {
+        let body = crate::herd_state::reservation_cleared(&state, member);
+        operator.append("alpha", &format!("op-{member}"), body)
+    };
+    let (live, lapsed) = (clear("live"), clear("lapsed"));
+
+    let left = &log.snapshot("alpha").unwrap().state["reservations"];
+    assert_eq!(left["live"], state["reservations"]["live"]);
+    assert_eq!(left["lapsed"], Value::Null);
+    assert_forbidden(live);
+    assert!(lapsed.is_ok(), "{lapsed:?}");
+}
+
 fn assert_forbidden(written: Result<Appended, LogError>) {
     assert!(
         matches!(&written, Err(LogError::Transport(m)) if m.starts_with("forbidden")),
@@ -4514,6 +4549,18 @@ fn host_state(log: &dyn HerdLog, herd: &str, host: &str, connected: bool) -> Val
     }
 }
 
+/// The laptop's state in `alpha`'s fold once it reads as out of date, within ten seconds.
+fn host_out_of_date(log: &dyn HerdLog) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let laptop = log.snapshot("alpha").unwrap().state["hosts"]["laptop"].clone();
+        if laptop["out_of_date"] == true || Instant::now() > deadline {
+            return laptop;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Whether `joined`'s fold of `herd` holds `host` connected.
 fn shows_connected(joined: &crate::joined::JoinedAuthority, herd: &str, host: &str) -> bool {
     let synced = joined.states().get(herd);
@@ -5191,6 +5238,80 @@ fn a_herds_publisher_has_its_connection_published_there_though_no_record_names_i
     assert_eq!(connected(&while_hosting), true, "{while_hosting}");
     assert_eq!(connected(&after), false, "{after}");
     assert_eq!(host_states(&*log, "beta"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_laptop_that_publishes_its_herd_but_never_follows_it_reads_as_out_of_date_until_it_does() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let (laptop, phone) = (client(&running, TOKEN), client(&running, "tok-phone"));
+    let resume = || json!({"kind": "request", "verb": "resume"});
+    let paused = json!({"kind": "paused.set", "since": "T1", "reason": null});
+    let away = host_state(&*log, "alpha", "laptop", false);
+    let a_while_ago = SystemTime::now() - Duration::from_secs(60 * 60);
+    let hosts = &running.shared.hosts;
+    hosts.published("laptop", "alpha", a_while_ago);
+
+    let silent = phone.append("alpha", "phone-1", resume());
+    laptop.append("alpha", "laptop-sync-2", paused).unwrap();
+    let publishing = phone.append("alpha", "phone-1", resume());
+    let outdated = host_out_of_date(&*log);
+    let _follow = hosting(&laptop, "alpha");
+    let updated = phone.append("alpha", "phone-1", resume());
+    let connected = host_state(&*log, "alpha", "laptop", true);
+
+    assert_eq!(silent, Err(LogError::HostNotConnected("laptop".into())));
+    assert_eq!(publishing, Err(LogError::HostOutOfDate("laptop".into())));
+    assert_eq!(outdated["connected"], false, "{outdated}");
+    assert_eq!(outdated["out_of_date"], true, "{outdated}");
+    assert_eq!(outdated["since"], away["laptop"]["since"]);
+    assert!(updated.is_ok(), "{updated:?}");
+    assert!(connected["laptop"]["out_of_date"].is_null(), "{connected}");
+}
+
+#[test]
+fn a_host_reads_as_out_of_date_only_while_it_publishes_a_herd_it_never_followed() {
+    let hosts = super::socket::Hosts::new(Some("desk".into()));
+    let start = SystemTime::now();
+    let after = |secs| start + Duration::from_secs(secs);
+    let reads = |secs| hosts.out_of_date("laptop", "alpha", after(secs));
+    hosts.published("laptop", "alpha", start);
+
+    let just_started = reads(5);
+    let once_it_should_follow = reads(40);
+    let long_silent = reads(60 * 60);
+    hosts.published("laptop", "alpha", after(60 * 60));
+    let publishing_again = reads(60 * 60 + 1);
+    let another_herd = hosts.out_of_date("laptop", "beta", after(40));
+
+    assert!(!just_started);
+    assert!(once_it_should_follow);
+    assert!(!long_silent);
+    assert!(publishing_again);
+    assert!(!another_herd);
+}
+
+#[test]
+fn a_laptop_that_followed_its_herd_and_dropped_is_away_not_out_of_date() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let phone = client(&running, "tok-phone");
+    let hosts = &running.shared.hosts;
+    let now = SystemTime::now();
+    hosts.published("laptop", "alpha", now - Duration::from_secs(60));
+    hosts.published("laptop", "alpha", now);
+
+    let follow = hosting(&client(&running, TOKEN), "alpha");
+    host_state(&*log, "alpha", "laptop", true);
+    drop(follow);
+    host_state(&*log, "alpha", "laptop", false);
+    let refused = phone.append(
+        "alpha",
+        "phone-1",
+        json!({"kind": "request", "verb": "resume"}),
+    );
+
+    assert_eq!(refused, Err(LogError::HostNotConnected("laptop".into())));
 }
 
 #[test]

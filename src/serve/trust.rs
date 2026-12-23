@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::identity::hex;
+use crate::herd_state;
 use crate::lock::{self, Lock};
 use crate::platform;
 use crate::replace;
@@ -64,7 +65,8 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// Refuses a body whose verb or kind this holder's role may not write, and
+    /// Refuses a body whose verb or kind this holder's role may not write, or
+    /// an operator's that clears a live reservation (D476), and
     /// stamps a `request` or `request.done` with their `actor`; any other body
     /// is left as sent.
     pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
@@ -79,6 +81,12 @@ impl Holder {
                 return Err("an operator may not answer a request".into());
             }
             Some("request.done") => {}
+            Some("reservation.cleared")
+                if self.role != Role::Owner
+                    && herd_state::clears_live_reservation(body, SystemTime::now()) =>
+            {
+                return Err("an operator may not clear a reservation that is still live".into());
+            }
             kind => {
                 let kind = kind.unwrap_or_default();
                 return match self.role.may_write(kind) {

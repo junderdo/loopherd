@@ -12,9 +12,17 @@ use crate::ledger::Ledger;
 /// One herd's fold's `hosts` and `waiting`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Away {
-    /// When each host the fold says is disconnected went.
-    disconnected: BTreeMap<String, String>,
+    /// Each host the fold says is disconnected.
+    disconnected: BTreeMap<String, Disconnected>,
     waiting: BTreeMap<String, Wait>,
+}
+
+/// A host the fold says is disconnected.
+#[derive(Debug, Clone, PartialEq)]
+struct Disconnected {
+    since: String,
+    /// It still publishes the herd, so its loopherd is too old to connect.
+    out_of_date: bool,
 }
 
 /// Each herd's [`Away`], and when they were read from the authority, when
@@ -49,13 +57,19 @@ pub struct HostedHerd {
     /// When its host disconnected, while it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreachable_since: Option<String>,
+    /// Whether it is disconnected only because its loopherd looks out of date.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_date: bool,
 }
 
 impl HostedHerd {
     pub fn text(&self) -> String {
         let HostedHerd { herd, host, .. } = self;
         match &self.unreachable_since {
-            Some(since) => format!("{herd}: hosted {}", unreachable(host, since)),
+            Some(since) => {
+                let unreachable = unreachable(host, since, self.out_of_date);
+                format!("{herd}: hosted {unreachable}")
+            }
             None => format!("{herd}: hosted on {host}"),
         }
     }
@@ -74,7 +88,13 @@ impl Away {
         let hosts = state["hosts"].as_object().into_iter().flatten();
         let disconnected = hosts
             .filter(|(_, host)| host["connected"] == false)
-            .map(|(name, host)| (name.clone(), text(&host["since"])))
+            .map(|(name, host)| {
+                let disconnected = Disconnected {
+                    since: text(&host["since"]),
+                    out_of_date: host["out_of_date"] == true,
+                };
+                (name.clone(), disconnected)
+            })
             .collect();
         let waits = state["waiting"].as_object().into_iter().flatten();
         let waiting = waits
@@ -94,7 +114,12 @@ impl Away {
 
     /// When `host` disconnected, while the fold says it is.
     pub fn disconnected_since(&self, host: &str) -> Option<&str> {
-        self.disconnected.get(host).map(String::as_str)
+        self.disconnected.get(host).map(|d| d.since.as_str())
+    }
+
+    /// Whether `host` is disconnected only because its loopherd looks out of date.
+    pub fn out_of_date(&self, host: &str) -> bool {
+        self.disconnected.get(host).is_some_and(|d| d.out_of_date)
     }
 
     pub fn waiting(&self, member: &str) -> Option<&Wait> {
@@ -147,8 +172,11 @@ pub fn waiting_line(step: &str, member: &str, host: &str, since: &str) -> String
 }
 
 /// A member's status while its host is disconnected.
-pub fn unreachable(host: &str, since: &str) -> String {
-    format!("on {host}, unreachable since {since}")
+pub fn unreachable(host: &str, since: &str, out_of_date: bool) -> String {
+    match out_of_date {
+        true => format!("on {host}, which looks out of date; update loopherd there"),
+        false => format!("on {host}, unreachable since {since}"),
+    }
 }
 
 /// The body that records `wait` for `member` in a herd's log, or clears it.

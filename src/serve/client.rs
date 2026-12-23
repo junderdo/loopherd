@@ -687,7 +687,11 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
             compacted: frame["compacted"].as_u64().unwrap_or_default(),
         },
         "host_not_connected" => {
-            LogError::HostNotConnected(frame["host"].as_str().unwrap_or_default().into())
+            let host = frame["host"].as_str().unwrap_or_default().into();
+            match frame["out_of_date"] == true {
+                true => LogError::HostOutOfDate(host),
+                false => LogError::HostNotConnected(host),
+            }
         }
         "internal" => LogError::Internal(message),
         code => LogError::Transport(format!("{code}: {message}")),
