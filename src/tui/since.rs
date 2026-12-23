@@ -4,12 +4,15 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::herd_view::{Member, View};
+use crate::herd_view::{Member, Shepherd, View};
 use crate::herdr::AgentStatus;
 use crate::status::{ageless_label, sections};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Since(BTreeMap<String, Seen>);
+pub struct Since {
+    members: BTreeMap<String, Seen>,
+    shepherds: BTreeMap<String, Seen>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
@@ -26,26 +29,81 @@ impl Since {
             return self.clone();
         }
         let members = sections(view).into_iter().flat_map(|(_, members)| members);
-        Since(
-            members
+        let shepherds = view.shepherds.iter();
+        Since {
+            members: members
                 .map(|m| {
-                    let status = ageless_label(m);
-                    let since = match self.0.get(&m.name) {
-                        _ if m.retired.is_some() => None,
-                        Some(seen) if seen.status == status => seen.since,
-                        Some(_) => Some(now),
-                        None => None,
-                    };
-                    (m.name.clone(), Seen { status, since })
+                    let mut seen = held(self.members.get(&m.name), ageless_label(m), now);
+                    seen.since = seen.since.filter(|_| m.retired.is_none());
+                    (m.name.clone(), seen)
                 })
                 .collect(),
-        )
+            shepherds: shepherds
+                .map(|s| {
+                    let status = crate::shepherds::label(s).to_string();
+                    (
+                        s.name.clone(),
+                        held(self.shepherds.get(&s.name), status, now),
+                    )
+                })
+                .collect(),
+        }
     }
 
     /// How long `member` has been in its status, if a change was observed.
     pub fn of(&self, member: &str, now: Instant) -> Option<Duration> {
-        let since = self.0.get(member)?.since?;
-        Some(now.saturating_duration_since(since))
+        self.members.get(member)?.time(now)
+    }
+
+    /// [`Self::of`] a shepherd, blank unless it is live in this herdr.
+    pub fn of_shepherd(&self, shepherd: &Shepherd, now: Instant) -> Option<Duration> {
+        shepherd.pane()?;
+        self.shepherds.get(&shepherd.name)?.time(now)
+    }
+}
+
+impl Seen {
+    fn time(&self, now: Instant) -> Option<Duration> {
+        Some(now.saturating_duration_since(self.since?))
+    }
+}
+
+fn held(last: Option<&Seen>, status: String, now: Instant) -> Seen {
+    let since = match last {
+        Some(seen) if seen.status == status => seen.since,
+        Some(_) => Some(now),
+        None => None,
+    };
+    Seen { status, since }
+}
+
+/// How long a shepherd's watch may be down before the view says so: longer
+/// than it takes to act on a wake and arm the next watch.
+const REARM_GRACE: Duration = Duration::from_secs(60);
+
+/// How long the view has seen each shepherd's watch lock held by nobody.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unwatched(BTreeMap<String, Duration>, Option<Instant>);
+
+impl Unwatched {
+    /// The tracking after one more read at `now`. The time runs only between
+    /// reads, so a watch armed since the last one is never called missing.
+    pub fn observe(&self, view: &View, now: Instant) -> Unwatched {
+        let passed = self
+            .1
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let down = view.shepherds.iter().filter(|s| s.watched == Some(false));
+        let times = down.map(|s| {
+            let time = self.0.get(&s.name).map_or(Duration::ZERO, |t| *t + passed);
+            (s.name.clone(), time)
+        });
+        Unwatched(times.collect(), Some(now))
+    }
+
+    /// Whether `shepherd` is live here with no watch for over [`REARM_GRACE`].
+    pub fn warns(&self, shepherd: &Shepherd) -> bool {
+        let down = self.0.get(&shepherd.name);
+        shepherd.pane().is_some() && down.is_some_and(|time| *time > REARM_GRACE)
     }
 }
 
@@ -110,6 +168,7 @@ mod tests {
     fn snapshot(members: Vec<Member>) -> View {
         View {
             herdr_reachable: true,
+            shepherds: vec![],
             herds: vec![],
             ungrouped: members,
             hosted_elsewhere: vec![],

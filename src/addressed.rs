@@ -599,6 +599,7 @@ mod tests {
             None,
             &crate::watch::WatchLocks::in_dir(desk.dir.path()),
             &crate::away::read(Some(&desk.desk), &ledger, None),
+            None,
         );
         out.unwrap().stderr
     }
