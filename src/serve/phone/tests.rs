@@ -938,18 +938,18 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
     }
 }
 
+/// Skipped without Node.js, except on CI, whose runners have it.
 #[test]
-fn a_shepherds_thread_merges_replies_in_time_order_and_counts_the_unread_ones_per_phone() {
-    let served = served();
-    let script = http(&served, "GET", "/phone.js", None, "").body;
-    for wiring in [
-        "const SHOWN_ENTRIES = 50;",
-        "order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES)",
-        "entry.seq > (seen[entry.herd] ?? 0)",
-        "if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));",
-        "save(SEEN, seen);",
-        "scrollBy(0, typing.getBoundingClientRect().top - top);",
-    ] {
-        assert!(script.contains(wiring), "phone.js lacks {wiring}");
-    }
+fn the_page_run_under_node_keeps_its_thread_unread_count_and_drafts() {
+    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/src/serve/phone/page_test.js");
+    let run = match std::process::Command::new("node").arg(test).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("skipped: the phone page's tests need node on PATH");
+            return;
+        }
+        run => run.expect("run node"),
+    };
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{out}{err}");
 }

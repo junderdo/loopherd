@@ -1,0 +1,221 @@
+"use strict";
+
+// Runs phone.js as the browser would, against just enough of a DOM for `render`.
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const SCRIPT = fs.readFileSync(path.join(__dirname, "phone.js"), "utf8");
+
+function matchesPart(node, part) {
+  const [, tag, classes, open] = part.match(/^([a-z0-9]*)((?:\.[a-z]+)*)(\[open\])?$/);
+  const has = (node.className || "").split(" ");
+  return (!tag || node.tag === tag) && classes.split(".").filter(Boolean).every((name) => has.includes(name)) && (!open || node.open);
+}
+
+function matches(node, selector) {
+  return selector.split(", ").some((path) => {
+    const parts = path.split(" ");
+    if (!matchesPart(node, parts.pop())) return false;
+    let above = node.parentElement;
+    while (parts.length) {
+      while (above && !matchesPart(above, parts.at(-1))) above = above.parentElement;
+      if (!above) return false;
+      parts.pop();
+      above = above.parentElement;
+    }
+    return true;
+  });
+}
+
+class FakeNode {
+  constructor(tag) {
+    Object.assign(this, { tag, childNodes: [], parentElement: null, dataset: {}, className: "" });
+  }
+  adopt(at, nodes) {
+    const adopted = nodes.map((node) => (typeof node === "string" ? Object.assign(new FakeNode("#text"), { textContent: node }) : node));
+    for (const node of adopted) node.remove();
+    this.childNodes.splice(at(), 0, ...adopted);
+    for (const node of adopted) node.parentElement = this;
+  }
+  append(...nodes) {
+    this.adopt(() => this.childNodes.length, nodes);
+  }
+  before(...nodes) {
+    this.parentElement.adopt(() => this.parentElement.childNodes.indexOf(this), nodes);
+  }
+  after(...nodes) {
+    this.parentElement.adopt(() => this.parentElement.childNodes.indexOf(this) + 1, nodes);
+  }
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.childNodes.splice(this.parentElement.childNodes.indexOf(this), 1);
+    this.parentElement = null;
+  }
+  replaceChildren(...nodes) {
+    for (const node of [...this.childNodes]) node.remove();
+    this.append(...nodes);
+  }
+  contains(node) {
+    return node === this || this.childNodes.some((child) => child.contains(node));
+  }
+  closest(selector) {
+    return matches(this, selector) ? this : (this.parentElement?.closest(selector) ?? null);
+  }
+  querySelectorAll(selector) {
+    return this.childNodes.flatMap((child) => [...(matches(child, selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  get form() {
+    return this.closest("form");
+  }
+  addEventListener() {}
+  getBoundingClientRect() {
+    return { top: 0 };
+  }
+}
+
+/** The page as loaded in a browser whose localStorage is `stored`. */
+function load(stored = new Map()) {
+  const main = new FakeNode("main");
+  const others = { toast: new FakeNode("div"), live: new FakeNode("div") };
+  const document = {
+    title: "",
+    activeElement: null,
+    createElement: (tag) => new FakeNode(tag),
+    getElementById: (id) => (id === "main" ? main : others[id]),
+  };
+  let report;
+  let observed = [];
+  class IntersectionObserver {
+    constructor(callback) {
+      report = callback;
+    }
+    observe(node) {
+      observed.push(node);
+    }
+    disconnect() {
+      observed = [];
+    }
+  }
+  const localStorage = {
+    getItem: (key) => stored.get(key) ?? null,
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: (key) => stored.delete(key),
+  };
+  const page = vm.createContext({
+    document, localStorage, IntersectionObserver, URLSearchParams,
+    crypto: require("node:crypto").webcrypto,
+    location: { hash: "" },
+    scrollBy() {},
+    setInterval() {},
+    setTimeout() {},
+  });
+  vm.runInContext(SCRIPT, page);
+  return {
+    main,
+    document,
+    render: page.render,
+    threadOf: page.threadOf,
+    box: () => main.querySelector(".shepherd").querySelector("textarea"),
+    unread: () => main.querySelector(".unread"),
+    shown: () => main.querySelectorAll(".message").map((node) => node.textContent),
+    showReplies: () => report(observed.map((target) => ({ isIntersecting: true, target }))),
+  };
+}
+
+const at = (minute, second = 0) => `2026-12-21T10:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}Z`;
+const message = (seq, when, text = `m${seq}`) => ({ seq, from: "olive", at: when, about: null, text, state: "waiting" });
+const reply = (seq, when, text = `r${seq}`) => ({ seq, message: 1, from: "shepherd", host: "desk", at: when, text });
+const herd = (name, { messages = [], replies = [] } = {}) => ({
+  name, paused: null, queue: { templates: [], max: null }, members: [], mailbox: [],
+  shepherd: "shepherd", shepherd_messages: messages, shepherd_replies: replies,
+});
+
+test("a thread merges its herds' messages and replies by time, then herd, then seq", () => {
+  const page = load();
+  page.render([
+    herd("beta", { messages: [message(1, at(3), "third"), message(2, at(5), "beta at five")] }),
+    herd("alpha", { messages: [message(4, at(1), "first"), message(9, at(5), "alpha, seq 9")], replies: [reply(7, at(5), "alpha, seq 7"), reply(5, at(2), "second")] }),
+  ]);
+  assert.deepEqual(page.shown(), ["first", "second", "third", "alpha, seq 7", "alpha, seq 9", "beta at five"]);
+});
+
+test("a thread shows its latest 50 entries across herds", () => {
+  const messages = Array.from({ length: 30 }, (_, i) => message(i + 1, at(i, 0), `m${i}`));
+  const replies = Array.from({ length: 30 }, (_, i) => reply(i + 1, at(i, 30), `r${i}`));
+  const page = load();
+  page.render([herd("alpha", { messages }), herd("beta", { replies })]);
+  assert.equal(page.shown().length, 50);
+  assert.deepEqual(page.shown().slice(0, 2), ["m5", "r5"]);
+  assert.equal(page.shown().at(-1), "r29");
+});
+
+test("replies count as unread until shown, across herds and page loads", () => {
+  const stored = new Map();
+  const page = load(stored);
+  const before = [herd("alpha", { messages: [message(1, at(1))], replies: [reply(2, at(2)), reply(3, at(2))] }), herd("beta", { replies: [reply(2, at(3))] })];
+  page.render(before);
+  assert.equal(page.unread().textContent, "3 unread");
+  assert.equal(page.unread().hidden, false);
+  assert.equal(page.document.title, "(3) loopherd");
+
+  page.showReplies();
+  assert.equal(page.unread().hidden, true);
+  assert.equal(page.document.title, "loopherd");
+
+  const after = [herd("alpha", { replies: [reply(3, at(2)), reply(4, at(2))] }), before[1]];
+  const reloaded = load(stored);
+  reloaded.render(after);
+  assert.equal(reloaded.unread().textContent, "1 unread");
+});
+
+test("a herd missing from one poll keeps its replies read", () => {
+  const page = load();
+  const both = [herd("alpha", { replies: [reply(2, at(2))] }), herd("beta")];
+  page.render(both);
+  page.showReplies();
+  page.render([both[1]]);
+  page.render(both);
+  assert.equal(page.unread().hidden, true);
+});
+
+test("a herd re-created under the same name starts unread, and can be read", () => {
+  const page = load();
+  page.render([herd("alpha", { replies: [reply(90, at(2))] })]);
+  page.showReplies();
+  const recreated = [herd("alpha", { replies: [reply(3, at(9))] })];
+  page.render(recreated);
+  assert.equal(page.unread().textContent, "1 unread");
+  page.showReplies();
+  page.render(recreated);
+  assert.equal(page.unread().hidden, true);
+});
+
+test("a draft outlives updates and page loads, and the box being typed in stays in place", () => {
+  const stored = new Map();
+  const page = load(stored);
+  page.render([herd("alpha")]);
+  const box = page.box();
+  box.value = "feed it";
+  box.oninput();
+
+  page.document.activeElement = box;
+  page.render([herd("alpha", { replies: [reply(2, at(2))] })]);
+  assert.equal(page.box(), box);
+  assert.deepEqual(page.shown(), ["r2"]);
+
+  page.document.activeElement = null;
+  page.render([herd("alpha", { replies: [reply(2, at(2)), reply(3, at(3))] })]);
+  assert.notEqual(page.box(), box);
+  assert.equal(page.box().value, "feed it");
+
+  const reloaded = load(stored);
+  reloaded.render([herd("alpha")]);
+  assert.equal(reloaded.box().value, "feed it");
+});
