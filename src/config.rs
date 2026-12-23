@@ -322,10 +322,11 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     )
 }
 
-/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave.
+/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave. An
+/// unreadable `config` counts as setting nothing, so a set can repair it.
 pub fn lead_defaults_after_set(config: &Path, on: &str) -> Result<SwitchValues> {
     let on = switch_list(on)?;
-    let mut defaults = lead_defaults(config)?.unwrap_or_default();
+    let mut defaults = lead_defaults(config).ok().flatten().unwrap_or_default();
     for name in SwitchValues::NAMES {
         defaults.set(name, on.contains(&name));
     }
