@@ -527,6 +527,33 @@ fn on_a_terminal_the_question_defaults_to_yes() {
     );
 }
 
+/// Ctrl-D, which the terminal turns into an end of file.
+const CTRL_D: &str = "\x04";
+
+#[test]
+fn ctrl_d_at_the_question_installs_no_plugin() {
+    let sandbox = Sandbox::new();
+
+    // Enter to the agent types, then Ctrl-D.
+    let Some(out) = sandbox.install_on_terminal(&[], &format!("\n{CTRL_D}")) else {
+        return;
+    };
+
+    assert!(out.contains("[Y/n]"), "{out}");
+    assert!(
+        out.contains("skipped the mattpocock-skills plugin"),
+        "{out}"
+    );
+    assert!(
+        !sandbox
+            .claude_calls()
+            .iter()
+            .any(|c| c.contains("install") || c.contains("add")),
+        "{:?}",
+        sandbox.claude_calls()
+    );
+}
+
 #[test]
 fn no_on_a_terminal_installs_no_plugin() {
     let sandbox = Sandbox::new();

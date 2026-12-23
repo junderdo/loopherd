@@ -614,8 +614,9 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
     );
 }
 
-/// An `exe` standing in for a release from before `--skip-lead-defaults`: it
-/// appends its arguments to `LOOPHERD_STUB_LOG` and refuses that flag as clap does.
+/// An `exe` standing in for a release from before `--skip-lead-defaults` and
+/// `install-summary`: it appends its arguments to `LOOPHERD_STUB_LOG` and
+/// refuses both as clap does.
 fn older_loopherd(exe: &Path) {
     powershell(&format!(
         "Add-Type -OutputType ConsoleApplication -OutputAssembly '{}' -TypeDefinition @'
@@ -624,6 +625,10 @@ using System.IO;
 static class Stub {{
     static int Main(string[] args) {{
         File.AppendAllText(Environment.GetEnvironmentVariable(\"LOOPHERD_STUB_LOG\"), string.Join(\" \", args) + \"\\n\");
+        if (args.Length > 0 && args[0] == \"install-summary\") {{
+            Console.Error.WriteLine(\"error: unrecognized subcommand 'install-summary'\");
+            return 2;
+        }}
         if (Array.IndexOf(args, \"--skip-lead-defaults\") < 0) return 0;
         Console.Error.WriteLine(\"error: unexpected argument '--skip-lead-defaults' found\");
         return 2;
@@ -635,7 +640,7 @@ static class Stub {{
 }
 
 #[test]
-fn install_ps1_runs_plain_setup_once_for_a_release_that_refuses_skip_lead_defaults() {
+fn install_ps1_runs_plain_setup_once_and_skips_the_summary_for_a_release_without_either() {
     let profile = tempfile::tempdir().unwrap();
     let stub = profile.path().join("older.exe");
     older_loopherd(&stub);
@@ -669,7 +674,9 @@ fn install_ps1_runs_plain_setup_once_for_a_release_that_refuses_skip_lead_defaul
     assert!(
         said.contains("install: next: loopherd start")
             && !said.contains("unexpected argument")
-            && !said.contains("setup failed"),
+            && !said.contains("setup failed")
+            && !said.contains("unrecognized subcommand")
+            && !said.contains("summary"),
         "{said}"
     );
 }
