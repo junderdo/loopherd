@@ -365,7 +365,10 @@ live ([D322](decisions/D322.md)):
   from now. For a herd with a lead, on any machine, it wakes on the lead's
   news and on finished requests, and leaves the other members to the lead,
   as the host's own watch does. Run in this machine's lead, it wakes on
-  every member.
+  every member, and its first run starts from where this machine's
+  shepherd's `watch` left off, so a report from before the lead started
+  still wakes it. If the new lead is on another machine, such a report wakes
+  no `watch` here; `loopherd reports` still shows it.
 - **`loopherd stats`** reports from the host's herd log: every machine's
   members, their reports and the herd's gate runs. Tokens are those recorded
   when a member retired; an open member's, and a lead's, show only on the
