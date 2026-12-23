@@ -11,7 +11,7 @@ use super::http::Failure;
 use super::socket::Hosts;
 use super::trust::{Holder, Role};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
-use crate::host_loop::requests::{Answerer, Request, Writer, answers, publisher_of};
+use crate::host_loop::requests::{Answerer, LastPublishers, Request, Writer, answers};
 use crate::shepherd_mail;
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
@@ -48,7 +48,12 @@ pub fn asset(path: &str) -> Option<Asset> {
 }
 
 /// Every herd's view as `role` may see it and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
-pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value, Failure> {
+pub fn state(
+    log: &dyn HerdLog,
+    publishers: &LastPublishers,
+    role: Role,
+    since: Option<&str>,
+) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
     let mut cursors = BTreeMap::new();
     let mut herds = vec![];
@@ -56,8 +61,8 @@ pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value
         let Snapshot { cursor, state } = log.snapshot(&herd).map_err(log_failure)?;
         cursors.insert(herd.clone(), cursor);
         if state.is_object() {
-            let publisher = publisher_of(log, &herd).map_err(log_failure)?;
-            let mut view = herd_view(&herd, &state, &publisher);
+            let publisher = publishers.device(log, &herd).map_err(log_failure)?;
+            let mut view = herd_view(&herd, &state, publisher.as_deref());
             if role == Role::Owner {
                 view["shepherd"] = json!(shepherd_of(&state));
                 view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
@@ -72,7 +77,7 @@ pub fn state(log: &dyn HerdLog, role: Role, since: Option<&str>) -> Result<Value
             thread::sleep(POLL);
         }
         if Instant::now() < deadline {
-            return state(log, role, None);
+            return state(log, publishers, role, None);
         }
     }
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
@@ -106,11 +111,7 @@ fn shepherd_of(state: &Value) -> Option<String> {
 
 /// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.
 /// A member's `host`, when its record names none, is its herd's publisher's device, or null on the authority's own machine.
-fn herd_view(name: &str, state: &Value, publisher: &Writer) -> Value {
-    let herd_host = match publisher {
-        Writer::Device(device) => json!(device),
-        Writer::Authority => Value::Null,
-    };
+fn herd_view(name: &str, state: &Value, herd_host: Option<&str>) -> Value {
     let definition: toml::Table = state["herd"]["definition"]
         .as_str()
         .and_then(|text| text.parse().ok())
@@ -158,7 +159,7 @@ fn herd_view(name: &str, state: &Value, publisher: &Writer) -> Value {
         members.push(json!({
             "name": member,
             "state": state["panes"][member],
-            "host": record["host"].as_str().map_or_else(|| herd_host.clone(), Value::from),
+            "host": record["host"].as_str().or(herd_host),
             "question": question.map(|asked| &asked["text"]),
             "question_id": question.map(|asked| &asked["at"]),
         }));
@@ -238,9 +239,15 @@ pub fn request(
 }
 
 /// The authority's answer to request `seq`, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
-pub fn answer(log: &dyn HerdLog, herd: &str, seq: u64) -> Result<Value, Failure> {
+pub fn answer(
+    log: &dyn HerdLog,
+    publishers: &LastPublishers,
+    herd: &str,
+    seq: u64,
+) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
-    let host = Answerer::Publisher(publisher_of(log, herd).map_err(log_failure)?);
+    let device = publishers.device(log, herd).map_err(log_failure)?;
+    let host = Answerer::Publisher(device.map_or(Writer::Authority, Writer::Device));
     loop {
         let events = log.read_after(herd, seq).map_err(log_failure)?;
         if let Some(done) = events.iter().find(|e| answers(e, seq, &host)) {

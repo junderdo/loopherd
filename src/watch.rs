@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Locks, Paused, ShepherdRecord};
-use crate::context::{SHEPHERD, ShepherdHandoff};
+use crate::context::{SHEPHERD, ShepherdLine};
 use crate::feed::{
     MergeState, claimable, claimable_count, listed_prs, run_check, run_in_repo, run_merged_check,
     run_source,
@@ -158,9 +158,9 @@ pub struct Request<'a> {
     /// How long each check's command may run. The shepherd's watch reads it
     /// only when it has a herd to check, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
-    /// Measures the caller's Claude for the shepherd's own handoff line; run
+    /// Measures the caller's Claude for the shepherd's own context lines; run
     /// as the watch exits, only when it is the shepherd's.
-    pub shepherd_handoff: Option<&'a dyn Fn() -> Option<ShepherdHandoff>>,
+    pub shepherd_lines: Option<&'a dyn Fn() -> Vec<ShepherdLine>>,
     /// Tells the checks whether the feed running a worker's after_merge
     /// still runs.
     pub procs: &'a dyn Procs,
@@ -207,8 +207,8 @@ pub struct Wake {
     pending: Vec<Pending>,
     fired: Option<Fired>,
     no_starts: Option<NoStarts>,
-    /// The handoff line's, with the shepherd the watch reads as.
-    handoff: Option<(String, ShepherdHandoff)>,
+    /// The shepherd's own context lines, with the shepherd the watch reads as.
+    own_lines: Option<(String, Vec<ShepherdLine>)>,
     messages: Option<Printed>,
     /// Held until marked read, so an overlapping watch can't print it too.
     _only: Lock,
@@ -227,8 +227,12 @@ impl Wake {
         if let Some(fired) = self.fired {
             fired.save(&mut |w| warn(w.to_string()));
         }
-        self.handoff
-            .map_or(Ok(()), |(name, h)| h.mark(&*shepherd.of(&name), warn))?;
+        if let Some((name, own_lines)) = self.own_lines {
+            let shepherd = shepherd.of(&name);
+            own_lines
+                .into_iter()
+                .try_for_each(|line| line.mark(&*shepherd, warn))?;
+        }
         self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
     }
 }
@@ -729,10 +733,14 @@ pub fn watch(
         let left = req.timeout.map(|t| t.saturating_sub(clock.elapsed()));
         let woken = !lines.is_empty() || claimed.is_some();
         let exiting = woken || left == Some(Duration::ZERO);
-        let handoff = exiting
-            .then(|| shepherd_handoff(ledger, req, &reader))
+        let own_lines = exiting
+            .then(|| shepherd_lines(ledger, req, &reader))
             .flatten();
-        lines.extend(handoff.iter().map(|(_, h)| h.line.clone()));
+        lines.extend(
+            own_lines
+                .iter()
+                .flat_map(|(_, own)| own.iter().map(|l| l.line.clone())),
+        );
         if !lines.is_empty() || claimed.is_some() {
             if !waiting.is_empty() {
                 let entries = ledger.entries()?;
@@ -777,7 +785,7 @@ pub fn watch(
                 pending,
                 fired,
                 no_starts,
-                handoff,
+                own_lines,
                 _only: only,
             }));
         }
@@ -2766,13 +2774,13 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
     })
 }
 
-/// The shepherd's handoff line, from a shepherd's watch run from no member's
+/// The shepherd's own context lines, from a shepherd's watch run from no member's
 /// pane, measuring no member's session: members are told by their Stop hook.
-fn shepherd_handoff(
+fn shepherd_lines(
     ledger: &dyn Ledger,
     req: &Request,
     reader: &Reader,
-) -> Option<(String, ShepherdHandoff)> {
+) -> Option<(String, Vec<ShepherdLine>)> {
     let Reader::Shepherd(scope) = reader else {
         return None;
     };
@@ -2789,10 +2797,13 @@ fn shepherd_handoff(
     }) {
         return None;
     }
-    let handoff = (req.shepherd_handoff?)()?;
-    let a_members =
-        |e: &AgentRecord| !e.retired && e.session_id.as_deref() == Some(handoff.session.as_str());
-    (!entries.values().any(a_members)).then(|| (scope.name.clone(), handoff))
+    let mut lines = (req.shepherd_lines?)();
+    lines.retain(|line| {
+        !entries
+            .values()
+            .any(|e| !e.retired && e.session_id.as_deref() == Some(line.session.as_str()))
+    });
+    Some((scope.name.clone(), lines))
 }
 
 fn shown(socket: Option<&Path>) -> String {
@@ -3436,7 +3447,7 @@ mod tests {
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
-        shepherd_handoff: None,
+        shepherd_lines: None,
         notify_own: None,
         merges: None,
         pane_label: false,
@@ -4584,7 +4595,7 @@ mod tests {
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
-        shepherd_handoff: None,
+        shepherd_lines: None,
         notify_own: None,
         merges: None,
         pane_label: false,
@@ -5941,9 +5952,9 @@ mod tests {
         session: &str,
     ) -> Option<Vec<String>> {
         let marker = dir.join("told").join(session);
-        let check = || Some(ShepherdHandoff::new(TOLD, session, marker.clone()));
+        let check = || vec![ShepherdLine::new(TOLD, session, marker.clone())];
         let req = Request {
-            shepherd_handoff: Some(&check),
+            shepherd_lines: Some(&check),
             ..*req
         };
         let woke = run(herdr, ledger, dir, &req, &mut steps(|_| {}));
@@ -12450,19 +12461,19 @@ mod tests {
         };
         let marker = state.path().join("told/s-prs");
         let check = || {
-            Some(ShepherdHandoff::resuming(
+            vec![ShepherdLine::resuming(
                 TOLD,
                 "s-prs",
                 marker.clone(),
                 place.clone(),
-            ))
+            )]
         };
         let resolved = || Ok("shepherd-prs".to_string());
         let req = Request {
             herds: &[],
             herd_files: Some(&world.paths),
             shepherd: Some(&resolved),
-            shepherd_handoff: Some(&check),
+            shepherd_lines: Some(&check),
             ..ONCE
         };
         let dir = world.reports();

@@ -2858,7 +2858,7 @@ fn c() {}
         ("context.rs", "note_failed_limit"),
         ("context.rs", "note_unknown_model"),
         ("context.rs", "note_grown_limit"),
-        ("context.rs", "shepherd_handoff"),
+        ("context.rs", "shepherd_lines"),
         // The mailbox paths that `local_paths()` callers print, delete or hand on.
         ("doctor.rs", "state_checks"),
         ("main.rs", "run_herd"),
