@@ -38,7 +38,8 @@ const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 /// Where an authority listens, and the name its certificate is checked against.
 #[derive(Clone, Debug)]
 pub struct Address {
-    socket: SocketAddr,
+    /// Every address the host resolved to, in the order to try them.
+    sockets: Vec<SocketAddr>,
     /// `<host>:<port>` as the URL gave it, for `Host` headers.
     host_port: String,
     name: ServerName<'static>,
@@ -48,22 +49,29 @@ impl Address {
     /// The authority at `https://<host>:<port>`, its host looked up now.
     pub fn of_url(url: &str) -> Result<Self> {
         let host_port = url.trim_start_matches("https://").trim_end_matches('/');
-        let socket = host_port
+        let sockets = host_port
             .to_socket_addrs()
             .with_context(|| format!("look up {host_port}"))?
-            .next()
-            .with_context(|| format!("{host_port} has no address"))?;
+            .collect();
+        Self::at(host_port, sockets)
+    }
+
+    fn at(host_port: &str, sockets: Vec<SocketAddr>) -> Result<Self> {
+        let first = sockets
+            .first()
+            .with_context(|| format!("{host_port} has no address"))?
+            .ip();
         let host = host_port
             .rsplit_once(':')
             .map_or(host_port, |(host, _)| host)
             .trim_start_matches('[')
             .trim_end_matches(']');
         Ok(Address {
-            socket,
+            sockets,
             host_port: host_port.to_string(),
             // A scoped IPv6 literal such as fe80::1%2 is no server name; its address still is.
             name: ServerName::try_from(host.to_string())
-                .unwrap_or_else(|_| ServerName::IpAddress(socket.ip().into())),
+                .unwrap_or_else(|_| ServerName::IpAddress(first.into())),
         })
     }
 }
@@ -71,7 +79,7 @@ impl Address {
 impl From<SocketAddr> for Address {
     fn from(socket: SocketAddr) -> Self {
         Address {
-            socket,
+            sockets: vec![socket],
             host_port: socket.to_string(),
             name: ServerName::IpAddress(socket.ip().into()),
         }
@@ -473,15 +481,26 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
 }
 
 fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
-    let tcp = retry_port_clashes(
-        || TcpStream::connect_timeout(&address.socket, CONNECT_TIMEOUT),
-        CONNECT_BACKOFF,
-    )
-    .map_err(transport)?;
+    let tcp = connect_to_any(&address.sockets).map_err(transport)?;
     tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
     let conn = ClientConnection::new(tls.clone(), address.name.clone()).map_err(transport)?;
     Ok(StreamOwned::new(conn, tcp))
+}
+
+/// Connects to the first of `sockets` that answers, or fails with the last one's error.
+fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut outcome = Err(std::io::ErrorKind::AddrNotAvailable.into());
+    for socket in sockets {
+        outcome = retry_port_clashes(
+            || TcpStream::connect_timeout(socket, CONNECT_TIMEOUT),
+            CONNECT_BACKOFF,
+        );
+        if outcome.is_ok() {
+            break;
+        }
+    }
+    outcome
 }
 
 fn shake_hands(stream: &mut Stream) -> Result<()> {
@@ -785,14 +804,16 @@ impl ServerCertVerifier for Pinned {
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind, Result};
-    use std::net::TcpListener;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
     use std::time::Duration;
     #[cfg(target_os = "linux")]
     use std::{net::TcpStream, os::fd::AsRawFd, time::Instant};
 
     #[cfg(target_os = "linux")]
     use super::Pairing;
-    use super::{CONNECT_TRIES, client_config, retry_port_clashes, shake_hands, tls_stream};
+    use super::{
+        Address, CONNECT_TRIES, client_config, retry_port_clashes, shake_hands, tls_stream,
+    };
 
     /// Retries a connect that fails `failures` times with `kind`, then succeeds; returns the outcome and the tries made.
     fn retried(failures: u32, kind: ErrorKind) -> (Result<()>, u32) {
@@ -883,5 +904,43 @@ mod tests {
             "the authority is unreachable: connection timed out"
         );
         assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    }
+
+    /// Nothing can listen on port 0. WSL2's mirrored networking drops connects to closed ports of 127.0.0.1, but refuses 127.0.0.2's.
+    const REFUSING: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
+
+    fn resolving_to(sockets: &[SocketAddr]) -> Address {
+        Address::at("localhost:443", sockets.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_connect_whose_first_address_refuses_reaches_the_second() {
+        let serving = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = serving.local_addr().unwrap();
+        let address = resolving_to(&[REFUSING, second]);
+        let stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
+        assert_eq!(stream.sock.peer_addr().unwrap(), second);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_connect_whose_first_address_never_answers_reaches_the_second() {
+        let (unanswering, _queued) = unanswering_listener();
+        let serving = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = serving.local_addr().unwrap();
+        let address = resolving_to(&[unanswering.local_addr().unwrap(), second]);
+        let stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
+        assert_eq!(stream.sock.peer_addr().unwrap(), second);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_connect_that_fails_at_every_address_reports_the_last_error() {
+        let (unanswering, _queued) = unanswering_listener();
+        let address = resolving_to(&[unanswering.local_addr().unwrap(), REFUSING]);
+        let error = tls_stream(&address, &client_config(None).unwrap())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("refused"), "{error}");
     }
 }
