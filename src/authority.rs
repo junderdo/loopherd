@@ -1556,7 +1556,7 @@ mod tests {
             if open.is_none() && code.trim().is_empty() {
                 continue;
             }
-            if !in_string && binding_keyword(after_attributes(&code)).is_some() {
+            if !in_string && binding(&code).is_some() {
                 done.extend(open.take().map(|(statement, _)| statement));
             }
             let (statement, opened_at) = open.get_or_insert_with(|| {
@@ -1614,12 +1614,7 @@ mod tests {
         if !statement.literals.iter().any(|l| is_mark_kind(l)) {
             return None;
         }
-        let code = after_attributes(&statement.code);
-        let code = code
-            .strip_prefix("pub ")
-            .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
-            .unwrap_or(code);
-        let (keyword, rest) = binding_keyword(code)?;
+        let (keyword, rest) = binding(&statement.code)?;
         let name: String = rest
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -1631,8 +1626,14 @@ mod tests {
         (!name.is_empty()).then_some((within, name))
     }
 
-    /// The keyword `code` opens a binding with, and the code after it.
-    fn binding_keyword(code: &str) -> Option<(&'static str, &str)> {
+    /// The keyword of the binding `code` starts with, past any attributes
+    /// and visibility, and the code after it.
+    fn binding(code: &str) -> Option<(&'static str, &str)> {
+        let code = after_attributes(code);
+        let code = code
+            .strip_prefix("pub ")
+            .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
+            .unwrap_or(code);
         ["let mut ", "let ", "const ", "static "]
             .into_iter()
             .find_map(|keyword| Some((keyword, code.strip_prefix(keyword)?)))
@@ -1863,6 +1864,32 @@ mod tests {
                 mark_file_strays("retire.rs", &text),
                 ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"],
                 "{attributed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_visible_kind_atop_a_closure_s_body() {
+        for binding in [
+            "pub const KIND",
+            "pub(crate) const KIND",
+            "pub(in crate::herd) static KIND",
+            "#[allow(unused)] pub(super) const KIND",
+        ] {
+            let text = format!(
+                r#"fn retire(dir: &Path, names: &[&str]) {{
+    names.iter().for_each(|name| {{
+        {binding}: &str = "blocked";
+        remove(dir.join(format!("{{name}}.{{KIND}}")));
+    }});
+}}
+"#
+            );
+
+            assert_eq!(
+                mark_file_strays("retire.rs", &text),
+                ["retire.rs: remove(dir.join(format!(\"{name}.{KIND}\")));"],
+                "{binding}"
             );
         }
     }
