@@ -2716,9 +2716,13 @@ fn c() {}
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = String::new();
+        let mut self_is_paths = false;
         for (code, defined) in chains_joined(text) {
             if code.ends_with("mod tests {") {
                 break;
+            }
+            if opens_an_impl_or_trait(&code) {
+                self_is_paths = is_an_impl_of_paths(&code);
             }
             if let Some(name) = defined {
                 function = name;
@@ -2729,17 +2733,32 @@ fn c() {}
             // `local_paths()`'s callers are capped by their own test.
             let read = code.replace("local_paths().state", "local_paths()");
             let names = STATE_PATHS.iter().any(|name| read.contains(name));
-            if (names || lends_a_state_dir(&read)) && !allowed {
+            if (names || lends_a_state_dir(&read, self_is_paths)) && !allowed {
                 strays.push(format!("{file}: {function}: {code}"));
             }
         }
         strays
     }
 
+    fn opens_an_impl_or_trait(code: &str) -> bool {
+        let item = match code.strip_prefix("pub") {
+            Some(rest) => rest.trim_start_matches(|c| c != ' ').trim_start(),
+            None => code,
+        };
+        ["impl ", "impl<", "trait "]
+            .iter()
+            .any(|opening| item.starts_with(opening))
+    }
+
+    fn is_an_impl_of_paths(code: &str) -> bool {
+        code == "impl Paths {" || (code.starts_with("impl") && code.ends_with(" for Paths {"))
+    }
+
     /// Whether `code` borrows a `Paths` binding's `state` or `paused` dir,
     /// as in `read_dir(&p.state)` or `let s = &paths.state;`. A `Paths` is
-    /// known by its name: `p`, `paths`, or a `paths()` call.
-    fn lends_a_state_dir(code: &str) -> bool {
+    /// known by its name: `p`, `paths`, a `paths()` call, or `self` where
+    /// `self_is_paths`.
+    fn lends_a_state_dir(code: &str, self_is_paths: bool) -> bool {
         [".state", ".paused"].iter().any(|field| {
             code.match_indices(field).any(|(at, _)| {
                 let after = &code[at + field.len()..];
@@ -2747,11 +2766,13 @@ fn c() {}
                     .trim_end_matches(|c: char| c.is_alphanumeric() || "_.()".contains(c));
                 let binding = &code[before.len()..at];
                 let last = binding.rsplit('.').next().unwrap_or_default();
-                let is_paths =
-                    ["p", "paths", "paths()"].contains(&last) || last.ends_with("_paths()");
-                let ends = [")", ",", "]", " }", ";"]
-                    .iter()
-                    .any(|end| after.starts_with(end));
+                let is_paths = ["p", "paths", "paths()"].contains(&last)
+                    || last.ends_with("_paths()")
+                    || (self_is_paths && last == "self");
+                let ends = after.is_empty()
+                    || [")", ",", "]", " }", ";"]
+                        .iter()
+                        .any(|end| after.starts_with(end));
                 is_paths && ends && (before.ends_with('&') || before.ends_with("&mut "))
             })
         })
@@ -2867,6 +2888,48 @@ fn run_more(p: &Paths) {
                 "main.rs: run_other: let probe = ProbeDir { dir: &paths.state };",
                 "main.rs: run_other: let gone = std::mem::take(&mut p.paused);",
                 "main.rs: run_other: let owned = take(&mut setup.paths().state, &own_paths().paused);",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_state_dir_paths_lends_through_self() {
+        let text = "impl Paths {
+    fn entries(&self) -> io::Result<ReadDir> {
+        std::fs::read_dir(&self.state)
+    }
+    pub fn pauses(&self) -> &Path {
+        &self.paused
+    }
+}
+impl From<Paths> for PathBuf {
+    fn from(paths: Paths) -> PathBuf {
+        own(&self.state)
+    }
+}
+impl AsRef<Path> for Paths {
+    fn as_ref(&self) -> &Path {
+        &self.state
+    }
+}
+pub(crate) trait Screen {
+    fn show(&self) {
+        draw(&self.state);
+    }
+}
+impl<'a> App<'a> {
+    fn draw(&self) {
+        draw(&self.state);
+    }
+}
+";
+
+        assert_eq!(
+            state_path_strays("herd.rs", text),
+            [
+                "herd.rs: entries: std::fs::read_dir(&self.state)",
+                "herd.rs: pauses: &self.paused",
+                "herd.rs: as_ref: &self.state",
             ]
         );
     }
