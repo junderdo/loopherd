@@ -574,8 +574,8 @@ pub struct AddRequest {
 pub struct Added {
     pub name: String,
     pub spawned: Spawned,
-    /// Set when the member took the herd past its queue's `max`, or its
-    /// pane couldn't be focused.
+    /// Every warning, joined by `; `: the sandbox's, the member taking the
+    /// herd past its queue's `max`, and its pane not taking focus.
     pub warning: Option<String>,
 }
 
@@ -626,19 +626,18 @@ pub fn add(
             held + 1
         )
     });
-    let warnings: Vec<String> = sandbox_warnings.into_iter().chain(past_max).collect();
-    let mut warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    let mut warnings: Vec<String> = sandbox_warnings.into_iter().chain(past_max).collect();
     if attended
         && req.focus
         && !spawned.blocked
         && let Err(e) = herdr.focus(&spawned.pane_id)
     {
-        warning = Some(format!("focus {}: {e:#}", spawned.pane_id));
+        warnings.push(format!("focus {}: {e:#}", spawned.pane_id));
     }
     Ok(Added {
         name: spawn_req.name,
         spawned,
-        warning,
+        warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
     })
 }
 
@@ -3849,6 +3848,35 @@ args = ["--model", "opus"]
         .unwrap();
         assert!(added.spawned.blocked);
         assert_eq!(blocked.focused(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_focus_is_warned_after_the_sandbox_warning() {
+        let herd = format!("{GRILL_HERD}[worker]\nsandbox = \"prefer\"\n");
+        let config = Config::with(&[("h", &herd)]);
+        let mut herdr = herdr();
+        herdr.fail_focus = true;
+
+        let added = add(
+            &herdr,
+            &mut MemLedger::default(),
+            &config.paths().locks(),
+            &crate::report::FileMailboxes::in_state(config.paths().state_dir()),
+            &config.paths(),
+            &attended_request(None, true),
+            Some("w1"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            added.warning,
+            Some(format!(
+                "grill-lh-1 runs unsandboxed (it has no worktree of its own, and its sandbox \
+                 won't open the main checkout); give herd h's template grill a branch; \
+                 focus {}: focus failed",
+                added.spawned.pane_id
+            ))
+        );
     }
 
     #[test]
