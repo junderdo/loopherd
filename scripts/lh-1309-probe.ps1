@@ -36,3 +36,14 @@ Run 'admin without safe.directory' before
 Run 'admin without safe.directory' after
 $env:CI = $ci
 Run 'admin without safe.directory, CI set' after
+$env:GIT_CONFIG_NOSYSTEM = $null; $env:GIT_CONFIG_GLOBAL = $null
+'=== admin share access rule'
+$raw = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\DefaultSecurity').SrvsvcShareAdminConnect
+if ($raw) { (New-Object System.Security.AccessControl.RawSecurityDescriptor ([byte[]]$raw), 0).GetSddlForm('All') } else { 'no SrvsvcShareAdminConnect value' }
+net localgroup Administrators 2>&1 | Out-String
+net share 'C$' /delete /y 2>&1 | Out-String
+$env:CI = $null
+Run 'share turned off' before
+Run 'share turned off' after
+$env:CI = $ci
+Run 'share turned off, CI set' after
