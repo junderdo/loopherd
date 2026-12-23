@@ -64,7 +64,7 @@ impl<'a> Logins<'a> {
             if let Some(value) = ASSIGNEE.long_value(&words[at..]) {
                 self.assigns.extend(value.logins(in_code));
             }
-            if words[at] != "gh" {
+            if !is_gh(words[at]) {
                 continue;
             }
             match &words[at + 1..] {
@@ -189,6 +189,12 @@ fn quoted_in(word: &str) -> Option<&str> {
     let (_, after) = word.split_once(QUOTES)?;
     let quote = word[..word.len() - after.len()].chars().next_back()?;
     Some(after.split_once(quote)?.0)
+}
+
+/// `word` runs gh, by its name or its path.
+fn is_gh(word: &str) -> bool {
+    let program = word.trim_matches(QUOTES).rsplit(['/', '\\']).next();
+    program.is_some_and(|name| name.strip_suffix(".exe").unwrap_or(name) == "gh")
 }
 
 /// `word` has the shape of a GitHub login, an enterprise's `name_company` included.

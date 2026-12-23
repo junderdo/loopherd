@@ -373,4 +373,23 @@ mod tests {
             assert_eq!(other_login(prompt, "acme"), Some("carol"), "{prompt}");
         }
     }
+
+    #[test]
+    fn a_gh_called_by_its_path_or_in_quotes_names_a_login() {
+        for gh in [
+            "/usr/local/bin/gh",
+            "~/bin/gh",
+            "\"/opt/homebrew/bin/gh\"",
+            r"C:\tools\gh.exe",
+            "gh.exe",
+            "sh -c \"gh",
+        ] {
+            for args in ["auth token --user carol", "pr create -a carol"] {
+                let prompt = format!("GH_TOKEN=$({gh} {args}) git push");
+                assert_eq!(other_login(&prompt, "acme"), Some("carol"), "{prompt}");
+            }
+        }
+        let another_program = "/usr/bin/high auth token --user carol";
+        assert_eq!(other_login(another_program, "acme"), None);
+    }
 }
