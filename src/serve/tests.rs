@@ -4451,6 +4451,18 @@ fn host_state(log: &dyn HerdLog, herd: &str, host: &str, connected: bool) -> Val
     }
 }
 
+/// The laptop's state in `alpha`'s fold once it reads as out of date, within ten seconds.
+fn host_out_of_date(log: &dyn HerdLog) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let laptop = log.snapshot("alpha").unwrap().state["hosts"]["laptop"].clone();
+        if laptop["out_of_date"] == true || Instant::now() > deadline {
+            return laptop;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Whether `joined`'s fold of `herd` holds `host` connected.
 fn shows_connected(joined: &crate::joined::JoinedAuthority, herd: &str, host: &str) -> bool {
     let synced = joined.states().get(herd);
@@ -5127,6 +5139,80 @@ fn a_herds_publisher_has_its_connection_published_there_though_no_record_names_i
     assert_eq!(connected(&while_hosting), true, "{while_hosting}");
     assert_eq!(connected(&after), false, "{after}");
     assert_eq!(host_states(&*log, "beta"), Vec::<Value>::new());
+}
+
+#[test]
+fn a_laptop_that_publishes_its_herd_but_never_follows_it_reads_as_out_of_date_until_it_does() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let (laptop, phone) = (client(&running, TOKEN), client(&running, "tok-phone"));
+    let resume = || json!({"kind": "request", "verb": "resume"});
+    let paused = json!({"kind": "paused.set", "since": "T1", "reason": null});
+    let away = host_state(&*log, "alpha", "laptop", false);
+    let a_while_ago = SystemTime::now() - Duration::from_secs(60 * 60);
+    let hosts = &running.shared.hosts;
+    hosts.published("laptop", "alpha", a_while_ago);
+
+    let silent = phone.append("alpha", "phone-1", resume());
+    laptop.append("alpha", "laptop-sync-2", paused).unwrap();
+    let publishing = phone.append("alpha", "phone-1", resume());
+    let outdated = host_out_of_date(&*log);
+    let _follow = hosting(&laptop, "alpha");
+    let updated = phone.append("alpha", "phone-1", resume());
+    let connected = host_state(&*log, "alpha", "laptop", true);
+
+    assert_eq!(silent, Err(LogError::HostNotConnected("laptop".into())));
+    assert_eq!(publishing, Err(LogError::HostOutOfDate("laptop".into())));
+    assert_eq!(outdated["connected"], false, "{outdated}");
+    assert_eq!(outdated["out_of_date"], true, "{outdated}");
+    assert_eq!(outdated["since"], away["laptop"]["since"]);
+    assert!(updated.is_ok(), "{updated:?}");
+    assert!(connected["laptop"]["out_of_date"].is_null(), "{connected}");
+}
+
+#[test]
+fn a_host_reads_as_out_of_date_only_while_it_publishes_a_herd_it_never_followed() {
+    let hosts = super::socket::Hosts::new(Some("desk".into()));
+    let start = SystemTime::now();
+    let after = |secs| start + Duration::from_secs(secs);
+    let reads = |secs| hosts.out_of_date("laptop", "alpha", after(secs));
+    hosts.published("laptop", "alpha", start);
+
+    let just_started = reads(5);
+    let once_it_should_follow = reads(40);
+    let long_silent = reads(60 * 60);
+    hosts.published("laptop", "alpha", after(60 * 60));
+    let publishing_again = reads(60 * 60 + 1);
+    let another_herd = hosts.out_of_date("laptop", "beta", after(40));
+
+    assert!(!just_started);
+    assert!(once_it_should_follow);
+    assert!(!long_silent);
+    assert!(publishing_again);
+    assert!(!another_herd);
+}
+
+#[test]
+fn a_laptop_that_followed_its_herd_and_dropped_is_away_not_out_of_date() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_with_a_laptops_herd(dir.path());
+    let phone = client(&running, "tok-phone");
+    let hosts = &running.shared.hosts;
+    let now = SystemTime::now();
+    hosts.published("laptop", "alpha", now - Duration::from_secs(60));
+    hosts.published("laptop", "alpha", now);
+
+    let follow = hosting(&client(&running, TOKEN), "alpha");
+    host_state(&*log, "alpha", "laptop", true);
+    drop(follow);
+    host_state(&*log, "alpha", "laptop", false);
+    let refused = phone.append(
+        "alpha",
+        "phone-1",
+        json!({"kind": "request", "verb": "resume"}),
+    );
+
+    assert_eq!(refused, Err(LogError::HostNotConnected("laptop".into())));
 }
 
 #[test]
