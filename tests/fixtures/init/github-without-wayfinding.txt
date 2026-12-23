@@ -52,7 +52,7 @@ params = ["number", "type", "skill", "slug"]
 name = "{herd}-{number}"
 branch = "{type}/{number}-{slug}"
 done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt = '''
 You're {name}, working GitHub issue #{number} of acme/widgets on branch
 {branch} in {worktree}.
@@ -99,7 +99,7 @@ attended = true
 name = "{herd}-grill-{number}"
 branch = "docs/{number}-{slug}"
 done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt_file = "widgets-grill.md"
 
 [lead]

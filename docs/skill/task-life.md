@@ -23,8 +23,12 @@ shepherd`.
    another template while its first member is open gets a second member.
    `--dry-run` names each member's template, and `status --json` gives each member's `template`.
    A top-level `after_merge = ["<cmd>", …]` is run by feed in `repo`, in
-   order and stopping at the first failure, once per member the first time
-   its template's `merged` check passes, paused or not. The member's mailbox
+   order and stopping at the first failure, paused or not, when a member's
+   `merged` check first passes, and again when that check names a PR it
+   hasn't run for: a later PR of the member's stack, or a new one from its
+   branch. PRs that merge between two feeds share one run. The check names
+   PRs by printing each merged one's number on a line of its own; one that
+   prints none gets a single run per member (D467). The member's mailbox
    gets a `note` (`after_merge ok`, or the failing command, its exit and last
    20 lines), and its `done` check waits for a feed after that note (D28).
    It runs after feed releases its lock. If that feed dies first, the next
