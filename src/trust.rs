@@ -177,7 +177,9 @@ impl Trust {
     /// Marks `dir` trusted, so Claude started there asks nothing, and records
     /// it first so [`Trust::revoke`] can find it. Claude rewrites the file
     /// whole and takes no lock, so the entry is read back and rewritten until
-    /// it holds. Fails with [`Untrusted`] when it can't be written or never holds.
+    /// it holds. A record of `dir` naming no file gives way to this one when
+    /// the file already trusts `dir`, as that trust is then the record's own.
+    /// Fails with [`Untrusted`] when it can't be written or never holds.
     pub fn grant(&self, dir: &Path) -> Result<()> {
         self.grant_between(dir, &|| {})
     }
@@ -205,6 +207,13 @@ impl Trust {
         let comparable = |k: &str| self.keys.comparable(k);
         let same = |r: &Recorded| matches!(r, Recorded::Grant(g) if comparable(&g.dir) == comparable(&key) && g.config == self.config);
         if !recorded.iter().any(same) {
+            let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
+            if recorded.iter().any(of_dir)
+                && !self.regranted(&recorded, &key)
+                && self.accepts_a_spelling(&key)?
+            {
+                recorded.retain(|r| !of_dir(r));
+            }
             recorded.push(Recorded::Grant(Grant {
                 dir: key.clone(),
                 config: self.config.clone(),
@@ -239,8 +248,8 @@ impl Trust {
 
     /// Removes `dir`'s whole `projects` entry, from each file it was granted
     /// in, and loopherd's record of it, when loopherd recorded it; any other
-    /// entry is the human's, left alone. A record naming no file is kept
-    /// unless the running file held the entry, for a sweep under its own.
+    /// entry is the human's, left alone. A record naming no file is kept, for
+    /// a sweep under its own, unless the running file held its own entry.
     pub fn revoke(&self, dir: &Path) -> Result<()> {
         let key = self.key(dir)?;
         if !self.record.exists() {
@@ -256,8 +265,9 @@ impl Trust {
             let removed = remove_entries(&file, &[&key], self.keys)?[0];
             in_running |= removed && file == self.config;
         }
+        let own_entry = in_running && !self.regranted(&recorded, &key);
         let before = recorded.len();
-        recorded.retain(|r| !of_dir(r) || matches!(r, Recorded::Dir(_)) && !in_running);
+        recorded.retain(|r| !of_dir(r) || matches!(r, Recorded::Dir(_)) && !own_entry);
         if recorded.len() == before {
             return Ok(());
         }
@@ -269,7 +279,7 @@ impl Trust {
     /// already gone: a Claude saving what it read earlier can put an entry
     /// back, for the next call to remove. A file is written only when it held
     /// such an entry. A record naming no file is never dropped on a miss, as
-    /// its entry may be in another file; one whose entry is found is named.
+    /// its entry may be in another file; one whose own entry is found is named.
     pub fn forget_gone(&self) -> Result<()> {
         if !self.record.exists() {
             return Ok(());
@@ -299,22 +309,32 @@ impl Trust {
                 }
             }
         }
-        let mut kept: Vec<Recorded> = vec![];
-        for (r, found) in recorded.into_iter().zip(found) {
-            let r = match (r, found) {
-                (Recorded::Grant(_), Some(false)) => continue,
-                (Recorded::Dir(dir), Some(true)) => Recorded::Grant(Grant {
-                    dir,
-                    config: self.config.clone(),
-                }),
-                (r, _) => r,
-            };
-            if !kept.contains(&r) {
-                kept.push(r);
-            }
+        let kept: Vec<Recorded> = (recorded.iter().zip(found))
+            .filter_map(|(r, found)| match (r, found) {
+                (Recorded::Grant(_), Some(false)) => None,
+                (Recorded::Dir(dir), Some(true)) if !self.regranted(&recorded, dir) => {
+                    Some(Recorded::Grant(Grant {
+                        dir: dir.clone(),
+                        config: self.config.clone(),
+                    }))
+                }
+                _ => Some(r.clone()),
+            })
+            .collect();
+        if kept != recorded {
+            self.write_record(&kept)?;
         }
-        self.write_record(&kept)?;
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Whether a grant naming its file is recorded for `dir`: an entry found
+    /// for it may then be that grant's, not a record's naming no file. Any
+    /// file counts, as one file can be named by several paths.
+    fn regranted(&self, recorded: &[Recorded], dir: &str) -> bool {
+        let dir = self.keys.comparable(dir);
+        recorded
+            .iter()
+            .any(|r| matches!(r, Recorded::Grant(g) if self.keys.comparable(&g.dir) == dir))
     }
 
     /// Each recorded dir that is gone while its entry remains in the file it
@@ -339,6 +359,14 @@ impl Trust {
             );
         }
         Ok(left)
+    }
+
+    /// Whether the running file accepts `key` under any spelling.
+    fn accepts_a_spelling(&self, key: &str) -> Result<bool> {
+        let config = read_config(&self.config)?;
+        Ok(config["projects"].as_object().is_some_and(|projects| {
+            (entry_keys(projects, key, self.keys).iter()).any(|k| accepted(&config, k))
+        }))
     }
 
     /// Whether the exact `key` Claude reads is accepted.
@@ -1088,6 +1116,161 @@ mod tests {
             .unwrap();
         assert!(granted["projects"].get(clone).is_none(), "{granted}");
         assert!(under_config_dir.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_naming_no_file_survives_a_running_file_that_lacks_its_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let gone = clone_in(root.path(), "gone");
+        let gone = gone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[gone]);
+        std::fs::remove_dir(gone).unwrap();
+        let running = root.path().join(".claude.json");
+        std::fs::write(&running, r#"{"projects": {"/mine": {}}}"#).unwrap();
+        let under_home = trust_with_config_dir(root.path(), None);
+
+        under_home.forget_gone().unwrap();
+        under_home.revoke(Path::new(gone)).unwrap();
+
+        assert_eq!(
+            under_home.recorded().unwrap(),
+            [Recorded::Dir(gone.to_string())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&running).unwrap(),
+            r#"{"projects": {"/mine": {}}}"#
+        );
+    }
+
+    /// A clone path recorded with no file, its entry in `config_dir`'s
+    /// `.claude.json`, then reused by a grant in `root`'s.
+    fn reused_unnamed_path(root: &Path, config_dir: &Path) -> PathBuf {
+        let clone = clone_in(root, "clone");
+        unnamed_records(root, config_dir, &[clone.to_str().unwrap()]);
+        trust_with_config_dir(root, None).grant(&clone).unwrap();
+        clone
+    }
+
+    fn assert_a_later_sweep_removes_the_old_entry(root: &Path, config_dir: &Path, clone: &str) {
+        let recorded = trust_with_config_dir(root, None).recorded().unwrap();
+        assert!(
+            recorded.contains(&Recorded::Dir(clone.to_string())),
+            "{recorded:?}"
+        );
+        trust_with_config_dir(root, Some(config_dir))
+            .forget_gone()
+            .unwrap();
+        let old = read_json(&config_dir.join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        assert!(old["projects"].get(clone).is_none(), "{old}");
+    }
+
+    #[test]
+    fn a_sweep_removing_a_reused_paths_newer_grant_keeps_its_record_naming_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = reused_unnamed_path(root.path(), &config_dir);
+        std::fs::remove_dir(&clone).unwrap();
+        let sweeping = trust_with_config_dir(root.path(), None);
+
+        // The first removes the newer grant's entry, the second drops its record.
+        sweeping.forget_gone().unwrap();
+        sweeping.forget_gone().unwrap();
+
+        let clone = clone.to_str().unwrap();
+        assert_eq!(dirs(&sweeping.recorded().unwrap()), [clone]);
+        assert_a_later_sweep_removes_the_old_entry(root.path(), &config_dir, clone);
+    }
+
+    #[test]
+    fn revoking_a_reused_paths_newer_grant_keeps_its_record_naming_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = reused_unnamed_path(root.path(), &config_dir);
+        let revoking = trust_with_config_dir(root.path(), None);
+
+        revoking.revoke(&clone).unwrap();
+
+        let running = read_json(&root.path().join(".claude.json"))
+            .unwrap()
+            .unwrap();
+        let key = clone.to_str().unwrap();
+        assert!(running["projects"].get(key).is_none(), "{running}");
+        std::fs::remove_dir(&clone).unwrap();
+        assert_a_later_sweep_removes_the_old_entry(root.path(), &config_dir, key);
+    }
+
+    #[test]
+    fn regranting_an_unnamed_records_path_in_its_own_file_leaves_no_record_once_revoked() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone_in(root.path(), "clone");
+        let key = clone.to_str().unwrap();
+        unnamed_records(root.path(), root.path(), &[key]);
+        let trust = trust_with_config_dir(root.path(), None);
+
+        trust.grant(&clone).unwrap();
+        assert_eq!(
+            trust.recorded().unwrap(),
+            [Recorded::Grant(Grant {
+                dir: key.to_string(),
+                config: root.path().join(".claude.json"),
+            })]
+        );
+        trust.revoke(&clone).unwrap();
+        assert!(trust.recorded().unwrap().is_empty());
+
+        // The human trusts a dir of their own there, later gone.
+        let theirs =
+            serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": true} }}).to_string();
+        let file = root.path().join(".claude.json");
+        std::fs::write(&file, &theirs).unwrap();
+        std::fs::remove_dir(&clone).unwrap();
+        trust.forget_gone().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_grant_over_an_entry_that_isnt_accepted_keeps_the_record_naming_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = clone_in(root.path(), "clone");
+        let key = clone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[key]);
+        // As Claude writes for a dir it ran in without its trust being asked.
+        let untrusted =
+            serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": false} }}).to_string();
+        std::fs::write(root.path().join(".claude.json"), untrusted).unwrap();
+        let granting = trust_with_config_dir(root.path(), None);
+
+        granting.grant(&clone).unwrap();
+
+        assert_eq!(dirs(&granting.recorded().unwrap()), [key, key]);
+        std::fs::remove_dir(&clone).unwrap();
+        assert_a_later_sweep_removes_the_old_entry(root.path(), &config_dir, key);
+    }
+
+    #[test]
+    fn a_sweep_that_changes_no_record_leaves_the_record_file_unwritten() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        unnamed_records(
+            root.path(),
+            &clone_in(root.path(), "claude-config"),
+            &[gone.to_str().unwrap()],
+        );
+        let record = root.path().join("trusted.json");
+        // A write renames a new file over it.
+        let written = || std::fs::metadata(&record).unwrap().ino();
+        let before = written();
+
+        trust_with_config_dir(root.path(), None)
+            .forget_gone()
+            .unwrap();
+
+        assert_eq!(written(), before);
     }
 
     #[test]
