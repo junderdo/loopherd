@@ -148,7 +148,7 @@ pub trait Github {
 }
 
 /// The members whose branch a PR is from; each field holds only when it does
-/// for all of them, so no other host's record lifts a member's gate (D477).
+/// for all of them, so no other host's record lifts a member's gate (D478).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     /// An attended grill's PR runs no gate (D250).
