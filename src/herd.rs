@@ -1840,7 +1840,12 @@ fn lenient_shepherd(paths: &Paths, herd: &str) -> Option<(String, Option<String>
 /// none, read without the file's other checks; `None` when the file or the
 /// key can't be read.
 pub fn shepherd_key(paths: &Paths, herd: &str) -> Option<Option<String>> {
-    let table: toml::Table = toml::from_str(&paths.definitions.read(herd).ok()?).ok()?;
+    shepherd_key_in(&*paths.definitions, herd)
+}
+
+/// [`shepherd_key`] of `herd`'s file in `herds`.
+pub fn shepherd_key_in(herds: &dyn crate::authority::Herds, herd: &str) -> Option<Option<String>> {
+    let table: toml::Table = toml::from_str(&herds.read(herd).ok()?).ok()?;
     shepherd_in(&table)
 }
 

@@ -1406,7 +1406,7 @@ mod tests {
             }
             self.record.update_with(place, change)
         }
-        fn place(&self) -> Option<(Place, Option<Process>)> {
+        fn recorded_place(&self) -> Result<Option<(Place, Option<Process>)>> {
             unreachable!()
         }
         fn session_started(

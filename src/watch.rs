@@ -2755,6 +2755,13 @@ impl WatchLocks {
         lead_lock_path(&self.0, lead)
     }
 
+    /// Whether shepherd `name`'s watch holds its lock, read from the lock's
+    /// record without probing it. Fails when that can't be told.
+    pub fn shepherd_watched(&self, name: &str) -> Result<bool> {
+        let path = shepherd_lock_path(&self.0, name);
+        crate::lock::holder_runs(&path).with_context(|| format!("read {}", path.display()))
+    }
+
     /// Whether a watch holds `lead`'s lock, probed with the same
     /// non-blocking take a watch uses. A missing lock file means none does.
     pub fn running(&self, lead: &str) -> Result<bool> {
@@ -2808,6 +2815,13 @@ pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
     dir.join(format!("watch-{lead}.lock"))
 }
 
+fn shepherd_lock_path(dir: &Path, name: &str) -> PathBuf {
+    match name {
+        SHEPHERD => dir.join("watch.lock"),
+        named => lead_lock_path(dir, named),
+    }
+}
+
 fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
     held(&lead_lock_path(dir, lead))
 }
@@ -2830,10 +2844,8 @@ fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = match reader {
-        Reader::Shepherd(scope) if scope.name == SHEPHERD => dir.join("watch.lock"),
-        Reader::Shepherd(Scope { name, .. }) | Reader::Lead { name, .. } => {
-            lead_lock_path(dir, name)
-        }
+        Reader::Shepherd(scope) => shepherd_lock_path(dir, &scope.name),
+        Reader::Lead { name, .. } => lead_lock_path(dir, name),
     };
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
     let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?

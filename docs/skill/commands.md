@@ -43,7 +43,13 @@ refuses.
   them as data, `--settings <file>` checks another settings file. Exits 0
   clean or warnings only, 1 on any failure, 2 when it couldn't run or
   `<herd>` is unknown (D63).
-- `loopherd status` lists members by herd with herdr's live status, except
+- `loopherd status` first lists each shepherd a herd file belongs to, with
+  its herdr status, how many herds it covers and its pane: `not live` with
+  no live session, `live elsewhere` when it runs outside this herdr,
+  `unknown` when it can't be checked. `--json` has them under `shepherds`
+  (D466). `loopherd view` adds `no watch` to a live one whose watch has been
+  down for over 60 seconds. A lead's `status` leaves them out.
+  Below them it lists members by herd with herdr's live status, except
   that a worker whose latest report since its start is `done`, and that has
   stopped, reads `in review` (D200), and a blocked member whose pane shows
   Claude's trust dialog reads `stopped at trust dialog` (D265);
