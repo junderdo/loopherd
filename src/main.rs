@@ -2176,7 +2176,8 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
             false => println!("{key} was not set in {herd}"),
         },
         HerdAction::Upgrade { herd } => {
-            let running_leads = running_leads(&authority?)?;
+            let authority = authority?;
+            let running_leads = running_leads(&authority)?;
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -2186,6 +2187,9 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 terminal: terminal.then_some(&mut input as &mut dyn BufRead),
                 render: &|herd, template| init::template(&paths, herd, template, None),
                 local_tracker: &init::tracker_is_local,
+                members: &LedgerMembers(Some(&authority)),
+                lacks_wayfinding_setup: &|herd| init::lacks_wayfinding_setup(&paths, herd),
+                wayfinding_setup: &|herd| init::wayfinding_setup(&paths, herd),
             };
             herd::upgrade(&paths, herd.as_deref(), how, &mut std::io::stdout())?;
         }
@@ -5749,9 +5753,12 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
         merge_guard: args.merge_guard,
         context_limit: args.context_limit,
         with: &args.with,
-        // Only a re-run's migration offers read it, to note a running lead.
+        // Only a re-run's migration offers read these.
+        members: &LedgerMembers(authority.as_ref().ok()),
         running_leads: &authority
-            .and_then(|a| running_leads(&a))
+            .as_ref()
+            .ok()
+            .and_then(|a| running_leads(a).ok())
             .unwrap_or_default(),
     };
     if args.diff {
@@ -5767,6 +5774,31 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
         println!("{line}");
     }
     Ok(0)
+}
+
+/// The members in the authority's ledger, none when it can't be opened.
+struct LedgerMembers<'a>(Option<&'a EmbeddedAuthority>);
+
+impl LedgerMembers<'_> {
+    fn authority(&self) -> Result<&EmbeddedAuthority> {
+        self.0.context("the ledger can't be opened")
+    }
+}
+
+impl herd::Members for LedgerMembers<'_> {
+    fn unretired(&self, herd: &str, template: &str) -> Result<Vec<String>> {
+        let entries = self.authority()?.ledger().entries()?;
+        Ok(entries
+            .into_values()
+            .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
+            .filter(|r| r.template.as_deref() == Some(template))
+            .map(|r| r.name)
+            .collect())
+    }
+
+    fn hold_feed(&self) -> Result<authority::Held> {
+        self.authority()?.locks().feed()
+    }
 }
 
 /// The herds whose lead is in the ledger and not retired.

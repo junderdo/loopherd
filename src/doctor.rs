@@ -1210,7 +1210,10 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
 /// One info line per herd with upgrades it hasn't declined.
 fn upgrade_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
     // An unreadable herd already failed in herd_checks.
-    let pending = crate::herd::pending(paths, &crate::init::tracker_is_local).unwrap_or_default();
+    let pending = crate::herd::pending(paths, &crate::init::tracker_is_local, &|herd| {
+        crate::init::lacks_wayfinding_docs(paths, herd)
+    })
+    .unwrap_or_default();
     pending
         .into_iter()
         .filter(|(herd, _)| only.is_none_or(|only| only == herd))
