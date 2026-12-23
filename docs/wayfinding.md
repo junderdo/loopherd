@@ -489,6 +489,7 @@ says; it checks open PRs.
 | [D478](decisions/D478.md) | From LH-1498, refines D369 items 5 and 8 and D250: a host's `member_set` may set any field of its own member's record; readers keep it to that host, so it holds no slot here, in the TUI's count too; `land` skips the gate only when every unretired member on the branch is attended. |
 | [D479](decisions/D479.md) | From LH-1833, refines D468 item 1: every open list of herds fetches `/herds/` again when the list changes, a cost that is accepted; the herd screens' script holds the reader's place itself in every browser, with `overflow-anchor` off, and opens 5 connections at a time. |
 | [D480](decisions/D480.md) | Amends D18: a new decision's number is one past the highest on main and in open PRs, checked again right after opening the PR; on a collision the PR that pushed the number later renumbers at once; a PR is stacked on another only when its decision builds on that one's; D18's renumber at merge stays as the fallback. |
+| [D481](decisions/D481.md) | From LH-1343, extends D335 to a record whose role is from another loopherd version (D99): with an unreadable kept lead record it fails revive even under `--name`, and doctor names it, its fix being `revive --name` from the release that recorded it. |
 
 ## Emerging model
 

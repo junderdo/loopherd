@@ -561,6 +561,25 @@ fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom
     ))
 }
 
+/// A `member` whose role is from another loopherd version and whose kept
+/// `.lead.json` doesn't load, so revive can't tell whether its ledger entry
+/// may stand in for it; the release that recorded it can.
+fn unknown_role_check(paths: &Paths, member: &AgentRecord) -> Option<Check> {
+    let name = &member.name;
+    let e = crate::sandbox::Lead::kept(paths, name).err()?;
+    Some(warning(
+        &format!("member {name}"),
+        format!(
+            "the ledger records {name} with a role this loopherd doesn't know, and revive fails \
+             on it, since its kept {name}.lead.json doesn't load: {e:#}"
+        ),
+        format!(
+            "quit its Claude, then run loopherd revive --name {name} from the release that \
+             recorded it"
+        ),
+    ))
+}
+
 /// A member named as a shepherd is, from before `spawn` reserved `shepherd-*`.
 fn shepherd_named_member_check(
     paths: &Paths,
@@ -2106,6 +2125,12 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
             .filter_map(|worker| lead_named_worker_check(&setup.paths, worker, retire_from)),
+    );
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && r.may_be_lead() && !r.is_lead())
+            .filter_map(|member| unknown_role_check(&setup.paths, member)),
     );
     checks.extend(
         members
@@ -7648,6 +7673,59 @@ mod tests {
             ),
             "{warning}"
         );
+    }
+
+    /// The problems with the ledger role of a `lead-x` whose role is from
+    /// another version, with `kept` as its `.lead.json`.
+    fn unknown_role_warnings(kept: Option<&str>) -> Vec<String> {
+        let m = machine(&ALL);
+        let dir = m.paths().config_dir().join("sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lead-x.lead.json");
+        if let Some(kept) = kept {
+            std::fs::write(&file, kept).unwrap();
+        }
+        let mut record = member("lead-x", "h", "w1:p2", None);
+        record.role = Some(crate::ledger::Role::Unknown("overseer".into()));
+        m.ledger(&[record]);
+
+        problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("lead-x.lead.json") || p.contains("a role this loopherd"))
+            .map(|p| p.replace(&file.display().to_string(), "<kept>"))
+            .collect()
+    }
+
+    #[test]
+    fn a_role_from_another_version_with_an_unreadable_kept_lead_is_named_as_failing_revive() {
+        let found = unknown_role_warnings(Some("not json"));
+
+        let [warning] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert!(
+            warning.starts_with(
+                "warning member lead-x: the ledger records lead-x with a role this loopherd \
+                 doesn't know, and revive fails on it, since its kept lead-x.lead.json doesn't \
+                 load: parse <kept>: "
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with(
+                "; fix: quit its Claude, then run loopherd revive --name lead-x from the release \
+                 that recorded it"
+            ),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_role_from_another_version_whose_kept_lead_loads_or_is_missing_is_not_named() {
+        let kept = r#"{"herd":"h","args":[]}"#;
+
+        assert_eq!(unknown_role_warnings(Some(kept)), Vec::<String>::new());
+        assert_eq!(unknown_role_warnings(None), Vec::<String>::new());
     }
 
     #[test]
