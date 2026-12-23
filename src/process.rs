@@ -2531,6 +2531,25 @@ mod tests {
         assert!(!is_claude(&p, 1, Path::new(other)));
     }
 
+    /// npm's retired names end in a hash of 8 ASCII letters and digits; any
+    /// other dotted folder is someone else's copy.
+    #[test]
+    fn a_dotted_claude_code_folder_without_an_npm_hash_is_not_claude() {
+        let p = FakeProcs::default();
+        let others = [
+            ".claude-code-backup/bin/claude.exe",
+            ".claude-code-KQvZwdg/bin/claude.exe",
+            ".claude-code-KQvZwdgFx/bin/claude.exe",
+            ".claude-code-KQvZ_dgF/bin/claude.exe",
+            ".claude-code-linux-x64-backup/claude",
+        ];
+
+        for other in others {
+            let exe = format!("/usr/lib/node_modules/@anthropic-ai/{other}");
+            assert!(!is_claude(&p, 1, Path::new(&exe)), "{exe}");
+        }
+    }
+
     #[test]
     fn only_the_claude_binary_of_a_platform_package_is_claude() {
         let p = FakeProcs::default();
