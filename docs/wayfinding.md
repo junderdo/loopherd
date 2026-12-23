@@ -481,6 +481,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D474](decisions/D474.md) | Amends D407. A shepherd's percentage limit that grew with its model's window prints one `shepherd context limit …` line on its own watch per session, naming the `shepherd.context_limit` pin; the member note and doctor say a `default_context_limit` pin also lowers models already at 1M, and offer `context_windows.<model> 200000` for one model alone (LH-1594). |
 | [D475](decisions/D475.md) | From LH-1598, amends D408: plain `doctor` and `start` probe the sandbox once per distinct herd repo, each with the `claude` that repo pins, and report `sandbox <repo>` for each when herds live in several; a missing repo is left out while another is there. |
 | [D476](decisions/D476.md) | From LH-1625, amends D419 item 2: the authority refuses an operator's `reservation.cleared` for a reservation under 30 minutes old by its own clock, whichever device made it; an older one, any device's, may be cleared, and an owner's write isn't checked. |
+| [D477](decisions/D477.md) | From LH-1498, refines D369 items 5 and 8 and D250: a host's `member_set` may set any field of its own member's record; readers keep it to that host, so it holds no slot here, in the TUI's count too; `land` skips the gate only when every unretired member on the branch is attended. |
 
 ## Emerging model
 

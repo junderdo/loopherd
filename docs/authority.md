@@ -197,8 +197,11 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
   A name already paired fails with `device_exists`; pick another with
-  `--device`, or `revoke` the old one first. The name of another person's
-  revoked device fails with `device_name_taken`; pick another.
+  `--device`, or `revoke` the old one first. The name of a revoked
+  device fails with `device_name_taken` unless the code is for the person
+  it belonged to; the refusal names them. A code made without `--person` is
+  the first owner's, so a second owner's old name needs
+  `pair --person <name>`.
   A paired phone that scans a new code keeps its pairing: the page opens
   its herds, says which name it is paired as, and leaves the code unspent.
   If the page can't check that pairing (no network, or a server error), it
@@ -262,8 +265,12 @@ Each person has one of two roles:
   managing people. The host's own commands always act as an owner, and an
   authority always keeps at least one.
 - An **operator** may run herds from a joined machine: `tell`, `feed`,
-  `pause`, `resume` and marking reports read. A request an operator's role
-  doesn't allow is refused with `forbidden` and never runs.
+  `pause`, `resume` and marking reports read. Their joined machine may also
+  host members: it sends the host verbs
+  ([protocol](protocol.md), "Requests") that write its own members' stores
+  on the herd's host, and is refused for any other machine's member
+  ([D369](decisions/D369.md) item 8). Any other request is refused with
+  `forbidden` and never runs.
 
 List people on the host:
 

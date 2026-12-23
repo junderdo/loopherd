@@ -914,7 +914,7 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 | `bad_pairing_code` | 403 | | Pairing code wrong, used or expired |
 | `bad_device_name` | 400 | | Pairing with a device name outside the rules |
 | `device_exists` | 409 | | Pairing with a device name already in use |
-| `device_name_taken` | 409 | | Pairing with the name of another person's revoked device |
+| `device_name_taken` | 409 | | Pairing with the name of a revoked device whose person the code isn't for; `message` names them |
 | `bad_herd_name` | 400 | frame, socket stays open | The path's herd isn't a herd name; on the socket or a phone request, a new herd differing only in case from a held one (carries `held`) |
 | `not_found` | 404 | | No such path |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |

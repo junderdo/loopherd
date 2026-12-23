@@ -147,7 +147,8 @@ pub trait Github {
     fn merge(&self, pr: u64, sha: &str) -> Result<()>;
 }
 
-/// The member whose branch a PR is from.
+/// The members whose branch a PR is from; each field holds only when it does
+/// for all of them, so no other host's record lifts a member's gate (D477).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     /// An attended grill's PR runs no gate (D250).
@@ -913,13 +914,20 @@ impl Herd for BrokerHerd<'_> {
 
     fn owner(&self, branch: &str) -> Option<Owner> {
         let entries = self.ledger.entries().ok()?;
-        let record = (entries.into_values()).find(|r| self.has_branch(r, branch))?;
+        let on_branch: Vec<&AgentRecord> = (entries.values())
+            .filter(|r| self.has_branch(r, branch))
+            .collect();
+        if on_branch.is_empty() {
+            return None;
+        }
         let merged = crate::herd::member_checks(self.paths, self.herd)
             .ok()?
             .merged;
+        let has_merged_check =
+            |r: &AgentRecord| (r.template.as_ref()).is_some_and(|t| merged.contains_key(t));
         Some(Owner {
-            attended: record.attended.is_some(),
-            merged_check: (record.template.as_ref()).is_some_and(|t| merged.contains_key(t)),
+            attended: on_branch.iter().all(|r| r.attended.is_some()),
+            merged_check: on_branch.iter().all(|r| has_merged_check(r)),
         })
     }
 
@@ -1868,6 +1876,43 @@ mod tests {
                  runs where it merged"
             )
         );
+    }
+
+    #[test]
+    fn another_hosts_attended_record_on_a_workers_branch_leaves_its_pr_gated() {
+        let attended_on = |host, name: &str, branch: &str| AgentRecord {
+            branch: Some(branch.into()),
+            attended: Some(Default::default()),
+            ..on(host, name, None)
+        };
+        let ledger = crate::ledger::MemLedger(
+            records(vec![
+                attended_on(Some("laptop"), "a-made-up", "feat/desk-1"),
+                attended_on(Some("laptop"), "b-made-up", "feat/tow-1"),
+                on(None, "desk-1", None),
+                on(Some("tower"), "tow-1", None),
+                attended_on(None, "grill-1", "docs/grill-1"),
+            ]),
+            vec![],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir().join("herds")).unwrap();
+        std::fs::write(paths.config_dir().join("herds/h.toml"), "repo = \"/r\"\n").unwrap();
+        let herd = BrokerHerd {
+            paths: &paths,
+            ledger: &ledger,
+            mailboxes: &crate::report::FileMailboxes::in_state(dir.path()),
+            lead: "lead-h",
+            created: "",
+            herd: "h",
+        };
+        let attended = |branch: &str| herd.owner(branch).map(|owner| owner.attended);
+
+        assert_eq!(attended("feat/desk-1"), Some(false));
+        assert_eq!(attended("feat/tow-1"), Some(false));
+        assert_eq!(attended("docs/grill-1"), Some(true));
+        assert_eq!(attended("feat/nobodys"), None);
     }
 
     #[test]

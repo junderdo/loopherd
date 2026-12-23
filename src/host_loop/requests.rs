@@ -4692,6 +4692,118 @@ mod tests {
         assert_eq!(marks.kinds("lh-1").unwrap(), Vec::<String>::new());
     }
 
+    #[test]
+    fn an_operators_device_changes_no_member_another_joined_device_hosts() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let phones = AgentRecord {
+            host: Some("phone".into()),
+            ..member("ph-1", "alpha")
+        };
+        EmbeddedAuthority::at(host.state())
+            .ledger_mut()
+            .record(phones.clone())
+            .unwrap();
+        let rehomed = AgentRecord {
+            host: Some("laptop".into()),
+            ..phones.clone()
+        };
+        let requests = [
+            host_verb("mark_set", "ph-1", json!({"mark": "pr", "text": "#1"})),
+            host_verb("member_set", "ph-1", json!({"record": rehomed})),
+            host_verb("member_removed", "ph-1", json!({})),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            let mut bobs = on("laptop", "p-bob", request);
+            bobs["actor"]["role"] = json!("operator");
+            host.send("alpha", &format!("laptop-{n}"), bobs);
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let refused = (2, "refused: ph-1 runs on phone, not laptop".to_string());
+        assert_eq!(
+            answers(&host, "alpha"),
+            [refused.clone(), refused.clone(), refused]
+        );
+        let authority = EmbeddedAuthority::at(host.state());
+        assert_eq!(authority.ledger().entries().unwrap()["ph-1"], phones);
+        assert_eq!(
+            authority.mailboxes().marks().kinds("ph-1").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_made_up_member_shows_on_its_sender_and_takes_no_slot_or_lead_here() {
+        let host = Host::new();
+        serving_as_desktop(&host);
+        let desktops = member("lh-1", "alpha");
+        EmbeddedAuthority::at(host.state())
+            .ledger_mut()
+            .record(desktops.clone())
+            .unwrap();
+        let worker = AgentRecord {
+            branch: Some("fix/lh-1".into()),
+            shepherd: Some("shepherd-mine".into()),
+            started_by: Some(crate::ledger::StartedBy {
+                person: "p-olive".into(),
+                name: "olive".into(),
+            }),
+            after_merge: Some(crate::ledger::AfterMerge::Noted),
+            ..laptops("made-up")
+        };
+        let attended = AgentRecord {
+            attended: Some(Default::default()),
+            ..laptops("made-up-grill")
+        };
+        let lead = AgentRecord {
+            role: Some(crate::ledger::Role::Lead),
+            ..laptops("made-up-lead")
+        };
+        for record in [&worker, &attended, &lead] {
+            let set = host_verb("member_set", &record.name, json!({"record": record}));
+            let mut bobs = on("laptop", "p-bob", set);
+            bobs["actor"]["role"] = json!("operator");
+            host.send("alpha", &format!("laptop-{}", record.name), bobs);
+        }
+
+        host.pass(&mut Requests::new(Writer::Authority, None));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [0, 0, 0]);
+        let authority = EmbeddedAuthority::at(host.state());
+        let ledger = authority.ledger();
+        let entries = ledger.entries().unwrap();
+        assert_eq!(entries["lh-1"], desktops);
+        assert_eq!(crate::herd::members(ledger, "alpha").unwrap(), 1);
+        let view = crate::herd_view::view(
+            &entries,
+            Some(&[]),
+            ledger.host(),
+            Default::default(),
+            |_| None,
+        );
+        let alpha = &view.herds[0];
+        assert_eq!(alpha.slots, 1);
+        let shown: Vec<(&str, String)> = alpha
+            .members
+            .iter()
+            .filter(|m| m.name.starts_with("made-up"))
+            .map(|m| (m.name.as_str(), crate::status::label(m)))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("made-up-lead", "on laptop".to_string()),
+                ("made-up", "on laptop".to_string()),
+                ("made-up-grill", "on laptop".to_string()),
+            ]
+        );
+        let leads = crate::ledger::leads_elsewhere(entries.values(), "alpha", ledger.host());
+        assert_eq!(leads, [("laptop", "made-up-lead")].into());
+    }
+
     fn from_person_alone(person: &str, mut request: Value) -> Value {
         request["actor"] = json!({"person": person});
         request

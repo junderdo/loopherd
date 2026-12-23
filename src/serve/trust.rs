@@ -186,8 +186,9 @@ pub enum Refused {
     DeviceExists,
     /// The name is the serving machine's own, which only its loopback device takes.
     OwnName,
-    /// A revoked device of another person's had the name; whoever took it would host its members.
-    NameOfAnother,
+    /// A revoked device of a person the code isn't for had the name; whoever took it would host its
+    /// members. Holds that person's name, when they are on record.
+    NameOfAnother(Option<String>),
 }
 
 impl Trust {
@@ -294,12 +295,15 @@ impl Trust {
             Some(_) => return Ok(Err(Refused::BadCode)),
             None => store.owner_or_new(&self.owner_name).id.clone(),
         };
-        if store
+        if let Some(earlier) = store
             .devices
             .iter()
-            .any(|d| d.name == device && d.person.as_deref() != Some(person.as_str()))
+            .find(|d| d.name == device && d.person.as_deref() != Some(person.as_str()))
         {
-            return Ok(Err(Refused::NameOfAnother));
+            let whose = (store.people.iter())
+                .find(|p| Some(&p.id) == earlier.person.as_ref())
+                .map(|p| p.name.clone());
+            return Ok(Err(Refused::NameOfAnother(whose)));
         }
         if let Some(back) = store.people.iter_mut().find(|p| p.id == person) {
             back.removed_at = None;
