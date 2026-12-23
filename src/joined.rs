@@ -1451,6 +1451,10 @@ fn herds_status(
         Some(&subagents),
         &WatchLocks::beside(&authority.mailboxes),
         &away,
+        Some(&crate::shepherds::Shepherds {
+            herds: authority.herds(),
+            checks: None,
+        }),
     )
 }
 
@@ -3680,6 +3684,31 @@ mod status_tests {
             .map(|(n, s, g)| (n.to_string(), s.to_string(), *g))
             .collect();
         assert_eq!(shown, want);
+    }
+
+    #[test]
+    fn status_shows_the_served_herds_shepherds_as_unknown() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        for (herd, definition) in [
+            ("alpha", "repo = \"/r\"\nshepherd = \"caelum\"\n"),
+            ("beta", "repo = \"/r\"\n"),
+        ] {
+            let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+            log.append(herd, "authority:sync-1", defined).unwrap();
+        }
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+
+        let out = status(&mut joined, Options::default(), Format::Json).unwrap();
+
+        let json: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            json["shepherds"],
+            json!([
+                {"name": "shepherd", "state": "unknown", "herds": ["beta"]},
+                {"name": "shepherd-caelum", "state": "unknown", "herds": ["alpha"]},
+            ])
+        );
     }
 
     #[test]

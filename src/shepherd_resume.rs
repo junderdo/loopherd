@@ -185,14 +185,26 @@ fn write(s: &FileShepherd, record: &Record) -> Result<()> {
 }
 
 /// The last record's place and the shell its pane ran, used or not.
-fn recorded_place_and_shell(s: &FileShepherd) -> Option<(Place, Option<Process>)> {
-    last_record(s).map(|r| (r.place, r.shell))
+fn recorded_place_and_shell(s: &FileShepherd) -> Result<Option<(Place, Option<Process>)>> {
+    Ok(read_last_record(s)?.map(|r| (r.place, r.shell)))
 }
 
 /// The record, used or not; `None` when missing or it won't parse.
 fn last_record(s: &FileShepherd) -> Option<Record> {
-    let text = fs::read_to_string(s.record_path()).ok()?;
-    serde_json::from_str(&text).ok()
+    read_last_record(s).ok().flatten()
+}
+
+/// The record, used or not; `None` when missing.
+fn read_last_record(s: &FileShepherd) -> Result<Option<Record>> {
+    let path = s.record_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let record =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(record))
 }
 
 /// The unused record for `place`; see [`read_any`].
@@ -311,7 +323,7 @@ impl ShepherdRecord for FileShepherd {
         Ok(update(self, place, change)?.is_some())
     }
 
-    fn place(&self) -> Option<(Place, Option<Process>)> {
+    fn recorded_place(&self) -> Result<Option<(Place, Option<Process>)>> {
         recorded_place_and_shell(self)
     }
 
@@ -543,7 +555,7 @@ mod tests {
     }
 
     fn recorded_place_and_shell(state: &Path) -> Option<(Place, Option<Process>)> {
-        super::recorded_place_and_shell(&FileShepherd::new(state))
+        super::recorded_place_and_shell(&FileShepherd::new(state)).unwrap()
     }
 
     fn handoff_path(state: &Path) -> PathBuf {

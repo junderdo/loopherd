@@ -158,6 +158,37 @@ nothing is filed or marked ready; {branch} is pushed only to post the batch.
 Silence is never a yes.";
 const BATCH_REPORT: &str = "#{number}: batch posted, waiting on your answer there";
 const LOCAL_BATCH_REPORT: &str = "{id}: batch posted in {path} on {branch}, waiting on your answer";
+/// The last line of the closing words a batch ends with.
+pub(crate) const BATCH_CLOSING: &str = "`discuss <n>` to take a question back out. Then tell the
+   shepherd you replied: nothing watches for it here.\"";
+/// A local batch is answered through whoever relays it, so there's no one to tell.
+pub(crate) const LOCAL_BATCH_CLOSING: &str = "`discuss <n>` to take a question back out.\"";
+/// The member's own comments, and its branches for comments that answer nothing.
+macro_rules! batch_unrecognized {
+    ($report:literal) => {
+        concat!(
+            "leaving out your own: those starting
+`claimed by`, `No answer found` or `No accept all`.
+
+- **No answer after it:** comment \"No answer found after round <k>\" as you
+  post a batch, and stop as in step 4, but with this report instead, as
+  step 4's reads like round 1 again:
+  `loopherd report --kind question \"",
+            $report,
+            "\"`.
+- **Comments, but none is `accept all`, an override or `discuss`** (a triage
+  note, a PR link): don't read them as an answer. Comment \"No accept all,
+  override or discuss found after round <k>\" as you post a batch, and stop
+  with that same report."
+        )
+    };
+}
+pub(crate) const BATCH_UNRECOGNIZED: &str = batch_unrecognized!(
+    "#{number}: no recognized answer to round <k>; reply there with accept all, an override by number (3: <your answer>) or discuss <n>, then tell the shepherd"
+);
+pub(crate) const LOCAL_BATCH_UNRECOGNIZED: &str = batch_unrecognized!(
+    "{id}: no recognized answer to round <k> in {path} on {branch}; answer with accept all, an override by number (3: <your answer>) or discuss <n>"
+);
 const BATCH_RELEASE: &str = "Once the human answers, the shepherd drops @NEEDS_INFO@ and runs
    `loopherd release {name}`, and the next feed starts a fresh member.";
 const LOCAL_BATCH_RELEASE: &str = "The human answers wherever they read the batch. The
@@ -2930,6 +2961,10 @@ fn grill_batch(
             BATCH_TABLE_RELEASE,
         ),
     };
+    let (closing, unrecognized) = match herd.tracker.kind {
+        tracker::Kind::Local => (LOCAL_BATCH_CLOSING, LOCAL_BATCH_UNRECOGNIZED),
+        tracker::Kind::GitHub | tracker::Kind::Other => (BATCH_CLOSING, BATCH_UNRECOGNIZED),
+    };
     let release_relay = herd_relay(herd, template_account(herd), "{branch}", "   ");
     let table_relay = herd_relay(herd, push_account(herd), "<branch>", "# ");
     let hold = fill(hold, values);
@@ -2999,6 +3034,8 @@ fn grill_batch(
             ("BATCH_WAIT", &wait),
             ("BATCH_KEY", batch_key),
             ("BATCH_REPORT", report),
+            ("BATCH_CLOSING", closing),
+            ("BATCH_UNRECOGNIZED", unrecognized),
             ("BATCH_HOLD", &hold),
             ("BATCH_RELEASE", &release),
             ("BATCH_HTTPS_ONLY", &batch_https_only),
