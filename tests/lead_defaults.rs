@@ -1,5 +1,5 @@
 //! `loopherd lead-defaults --set`: it refuses new defaults that would make a
-//! valid herd invalid.
+//! valid herd invalid, and repairs a wrong-typed switch.
 
 use std::fs;
 use std::path::PathBuf;
@@ -40,6 +40,10 @@ impl Herds {
             .env_remove("LOOPHERD_BROKER_OF")
             .output()
             .unwrap()
+    }
+
+    fn write_config(&self, text: &str) {
+        fs::write(self.root.join("config/config.toml"), text).unwrap();
     }
 
     fn config(&self) -> String {
@@ -92,6 +96,21 @@ fn a_herd_already_invalid_neither_refuses_nor_is_named() {
     assert!(!stderr(&out).contains("broken"), "{}", stderr(&out));
     assert!(
         herds.config().contains("merge = false"),
+        "{}",
+        herds.config()
+    );
+}
+
+#[test]
+fn a_wrong_typed_switch_is_repaired() {
+    let herds = Herds::new(&[("open", OPEN_SOCKETS)]);
+    herds.write_config("[lead_defaults]\nmerge = \"yes\"\n");
+
+    let out = herds.set("merge");
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        herds.config().contains("merge = true"),
         "{}",
         herds.config()
     );
