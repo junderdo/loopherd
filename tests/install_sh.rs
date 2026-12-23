@@ -104,7 +104,8 @@ impl Release {
 
     /// One tarball per target, each holding a `loopherd` that logs `<tag> <args>`,
     /// whose `doctor` reports a failure, whose `setup` finds no terminal and whose
-    /// `install-summary` is the real one, and with `extras` the files beside it.
+    /// `install-summary` is the real one unless `exits` refuses it, and with
+    /// `extras` the files beside it.
     fn publish(&self, path: &str, tag: &str, extras: bool) {
         let out = self.base().join(path);
         fs::create_dir_all(&out).unwrap();
@@ -119,7 +120,7 @@ impl Release {
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\n[ \"$1\" != install-summary ] || exec '{real}' \"$@\"\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\nif [ \"$1\" = install-summary ]; then [ ! -f \"{exits}/$1\" ] || {{ echo \"error: unrecognized subcommand '$1'\" >&2; exit \"$(cat \"{exits}/$1\")\"; }}; exec '{real}' \"$@\"; fi\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
@@ -584,6 +585,33 @@ fn a_pinned_release_that_refuses_skip_lead_defaults_runs_plain_setup() {
 }
 
 #[test]
+fn a_pinned_release_without_install_summary_skips_the_summary_quietly() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("install-summary", 2);
+
+    let out = release.install(&[("LOOPHERD_VERSION", "v0.1.0")]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(!said.contains("unrecognized subcommand"), "{said}");
+    assert!(!said.contains("summary"), "{said}");
+    assert!(said.contains("install: next: loopherd start"), "{said}");
+    assert!(said.contains(DOCTOR_FAILS), "{said}");
+}
+
+#[test]
+fn a_summary_that_fails_otherwise_is_said() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("install-summary", 1);
+
+    let out = release.install(&[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("couldn't print the summary"), "{said}");
+}
+
+#[test]
 fn a_setup_that_fails_otherwise_is_not_run_again() {
     let release = Release::new("Linux", "x86_64");
     release.exits("setup", 1);
@@ -909,12 +937,30 @@ impl Release {
         );
     }
 
-    /// A `claude` on PATH with no plugins installed, so the skills plugin is offered.
+    /// A `claude` on PATH that logs its arguments and has no plugins
+    /// installed, so the skills plugin is offered.
     fn claude_without_skills(&self) {
         executable(
             &self.fake_bin.join("claude"),
-            "#!/bin/sh\ncase \"$*\" in *--json) echo '[]' ;; esac\n",
+            format!(
+                "#!/bin/sh\necho \"claude $*\" >> '{}'\ncase \"$*\" in *--json) echo '[]' ;; esac\n",
+                self.claude_log().display()
+            ),
         );
+    }
+
+    fn claude_log(&self) -> PathBuf {
+        self.dir.path().join("claude-log")
+    }
+
+    /// The `claude plugin install` and `marketplace add` calls.
+    fn claude_changes(&self) -> Vec<String> {
+        fs::read_to_string(self.claude_log())
+            .unwrap_or_default()
+            .lines()
+            .filter(|call| !call.ends_with("--json"))
+            .map(String::from)
+            .collect()
     }
 
     /// A `herdr` on PATH that logs its arguments and lists loopherd's plugin
@@ -1633,6 +1679,37 @@ fn enter_through_install_on_a_terminal_installs_the_herdr_plugin_and_summarises_
     let block = release_summary(&release, "yes", "yes", "no", "no");
     let said = said.replace('\r', "");
     assert!(said.contains(&block), "{block}\n---\n{said}");
+}
+
+#[test]
+fn enter_through_install_on_a_terminal_installs_the_skills_plugin() {
+    let release = Release::new("Linux", "x86_64");
+    release.claude_without_skills();
+
+    // No herdr, so the agent types, the skills and the allow rules are asked.
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n\n") else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert!(
+        said.contains("Install the mattpocock-skills plugin (mattpocock-skills@claude-plugins-official)? [Y/n]"),
+        "{said}"
+    );
+    assert_eq!(
+        release.claude_changes(),
+        [
+            "claude plugin marketplace add anthropics/claude-plugins-official",
+            "claude plugin install mattpocock-skills@claude-plugins-official",
+        ],
+        "{said}"
+    );
+    assert!(!release.agents_dir().exists(), "{said}");
+    assert!(said.contains("  agent types: no; to add: "), "{said}");
+    assert!(
+        said.contains("  mattpocock-skills plugin: yes; to remove: "),
+        "{said}"
+    );
 }
 
 #[test]

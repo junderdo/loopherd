@@ -414,6 +414,19 @@ fn enter_on_a_terminal_installs_the_plugin() {
 }
 
 #[test]
+fn ctrl_d_on_a_terminal_installs_nothing() {
+    let sandbox = Sandbox::new();
+
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\n\x04") else {
+        return;
+    };
+
+    assert!(out.contains("[Y/n]"), "{out}");
+    assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
+    assert!(out.contains("skipped loopherd's herdr plugin"), "{out}");
+}
+
+#[test]
 fn no_on_a_terminal_installs_nothing() {
     let sandbox = Sandbox::new();
 
