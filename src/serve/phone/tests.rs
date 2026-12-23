@@ -628,9 +628,24 @@ fn a_scanned_code_is_offered_for_pairing_only_after_the_stored_token_is_checked(
     let served = served();
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
-        "if (code && !(await alreadyPaired())) return pairing(code);",
+        "const check = await checkPairing();",
+        "if (check !== \"paired\") return pairing(code, check === \"unchecked\");",
         "await api(\"GET\", \"/v1/phone/state\");",
         "This phone is already paired as ",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+#[test]
+fn a_pairing_check_that_cannot_run_is_told_apart_from_a_refused_token_and_offers_a_retry() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "return error instanceof Unauthorized ? \"unpaired\" : \"unchecked\";",
+        "couldn't be checked",
+        "textContent: \"Check again\", onclick: start",
+        "unchecked ? uncheckedPairing() : null",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
