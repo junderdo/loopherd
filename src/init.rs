@@ -34,7 +34,7 @@ const LOCAL_ISSUE: &str = include_str!("init/local-issue.toml");
 const OTHER_ISSUE: &str = include_str!("init/other-issue.toml");
 const PLACEHOLDER_SOURCE: &str = include_str!("init/placeholder-source.toml");
 const MERGED_GITHUB: &str = include_str!("init/merged-github.toml");
-/// How [`MERGED_GITHUB`]'s command ends, printing each merged PR's number (D467).
+/// How [`MERGED_GITHUB`]'s command ends, printing each merged PR's number (D471).
 const NAMED_MERGES: &str = "--jq '.[].number' | grep .";
 /// How it ended before, printing none.
 const UNNAMED_MERGES: &str = "--jq 'length > 0' | grep -qx true";
@@ -530,7 +530,7 @@ struct Herd {
     /// before `{gh_account}` (D350), which it renders as it was.
     literal_account: bool,
     /// Whether its merged checks print no PR numbers, as init wrote them
-    /// before D467, which it renders as they were.
+    /// before D471, which it renders as they were.
     unnamed_merges: bool,
 }
 

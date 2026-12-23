@@ -28,7 +28,7 @@ shepherd`.
    hasn't run for: a later PR of the member's stack, or a new one from its
    branch. PRs that merge between two feeds share one run. The check names
    PRs by printing each merged one's number on a line of its own; one that
-   prints none gets a single run per member (D467). The member's mailbox
+   prints none gets a single run per member (D471). The member's mailbox
    gets a `note` (`after_merge ok`, or the failing command, its exit and last
    20 lines), and its `done` check waits for a feed after that note (D28).
    It runs after feed releases its lock. If that feed dies first, the next
