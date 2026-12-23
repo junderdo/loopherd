@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -848,6 +848,74 @@ fn a_pairing_code_trades_for_a_token_that_reads_the_log_and_only_its_hash_is_kep
     let devices = std::fs::read_to_string(dir.path().join("authority/devices.json")).unwrap();
     assert!(devices.contains(&token_sha256(&token)), "{devices}");
     assert!(!devices.contains(&token), "{devices}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pairing_waits_out_a_brief_reader_of_the_devices_file() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let issued = trust(dir.path()).issue(SystemTime::now(), None).unwrap();
+    let reader = std::fs::File::open(dir.path().join("authority/devices.json")).unwrap();
+    let held_for = Duration::from_millis(500);
+    let started = Instant::now();
+
+    let token = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(held_for);
+            drop(reader);
+        });
+        pair(&running, &issued.code, "phone").unwrap()
+    });
+
+    assert!(started.elapsed() >= held_for, "{:?}", started.elapsed());
+    assert!(client(&running, &token).herds().is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pairing_refused_by_a_lasting_reader_names_the_devices_file_and_keeps_the_code() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let issued = trust(dir.path()).issue(SystemTime::now(), None).unwrap();
+    let before = devices_json(dir.path());
+    let reader = std::fs::File::open(dir.path().join("authority/devices.json")).unwrap();
+
+    let refused = pair(&running, &issued.code, "phone").unwrap_err();
+
+    assert_eq!(refused.code, "internal");
+    assert!(refused.message.contains("devices.json"), "{refused}");
+    assert!(refused.message.contains("os error 5"), "{refused}");
+    assert_eq!(devices_json(dir.path()), before);
+    drop(reader);
+    assert!(pair(&running, &issued.code, "phone").is_ok());
+}
+
+#[test]
+fn a_reader_of_the_devices_file_sees_it_whole_while_devices_pair() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pairing_done = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut reads = 0;
+            while !pairing_done.load(Ordering::Relaxed) {
+                assert!(devices_json(dir.path())["devices"].is_array());
+                reads += 1;
+            }
+            reads
+        });
+        let pairings = s.spawn(|| {
+            for n in 0..10 {
+                paired(&running, dir.path(), None, &format!("phone-{n}"));
+            }
+        });
+        let paired = pairings.join();
+        pairing_done.store(true, Ordering::Relaxed);
+        paired.unwrap();
+        assert!(reader.join().unwrap() > 0);
+    });
 }
 
 fn refused_with(outcome: Result<String, Refusal>) -> String {
