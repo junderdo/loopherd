@@ -1730,16 +1730,27 @@ pub(crate) mod tests {
         let link = dir.path().join(".claude/skills");
         fs::create_dir_all(&link).unwrap();
         let mine = [
-            ".loopherd.backup.old",
             ".loopherd.backup.tmp",
             ".loopherd.1-x.old",
             ".loopherd.-1.old",
             ".loopherd.1-.tmp",
             ".loopherd.1-2-3.old",
+            ".loopherd.+1-2.old",
+            ".loopherd.1-+2.old",
+            ".loopherd.\u{661}-2.old",
+            ".loopherd.1-\u{662}.old",
+            ".loopherd.1.2-3.old",
+            ".loopherd.x1-2.old",
         ];
         for name in mine {
             std::os::unix::fs::symlink(dir.path(), link.join(name)).unwrap();
         }
+        // What the sweep deletes under a swap name, so only the names save these.
+        let copy = link.join(".loopherd.backup.old");
+        fs::create_dir(&copy).unwrap();
+        let text = "---\nname: loopherd\n---\nmine\n";
+        fs::write(copy.join("SKILL.md"), text).unwrap();
+        fs::create_dir(link.join(".loopherd.empty.old")).unwrap();
 
         install(&linked(dir.path())).unwrap();
 
@@ -1748,9 +1759,14 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        let mut expected: Vec<_> = mine.iter().chain(&["loopherd"]).copied().collect();
+        let mut expected: Vec<_> = mine
+            .iter()
+            .chain(&[".loopherd.backup.old", ".loopherd.empty.old", "loopherd"])
+            .copied()
+            .collect();
         expected.sort();
         assert_eq!(names, expected);
+        assert_eq!(fs::read_to_string(copy.join("SKILL.md")).unwrap(), text);
     }
 
     #[test]
