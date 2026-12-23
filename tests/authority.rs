@@ -1055,6 +1055,7 @@ fn relay(
     client.sock.set_read_timeout(poll)?;
     server.sock.set_read_timeout(poll)?;
     let mut buffer = vec![0; 64 * 1024];
+    let mut unmarking = Unmarking::default();
     loop {
         match waiting(client.read(&mut buffer))? {
             Some(0) => return Ok(()),
@@ -1062,9 +1063,10 @@ fn relay(
             None => {}
         }
         match waiting(server.read(&mut buffer)) {
-            Ok(Some(read)) if read > 0 => client.write_all(&unmarked(&buffer[..read]))?,
+            Ok(Some(read)) if read > 0 => client.write_all(&unmarking.pass(&buffer[..read]))?,
             Ok(None) => {}
             _ => {
+                client.write_all(&unmarking.rest())?;
                 client.conn.send_close_notify();
                 return client.flush();
             }
@@ -1072,14 +1074,64 @@ fn relay(
     }
 }
 
-/// `bytes` with `serve`'s mark blanked to the same length, so `Content-Length` still holds.
-fn unmarked(bytes: &[u8]) -> Vec<u8> {
-    let mark = br#""self_hosted":true"#;
-    let mut bytes = bytes.to_vec();
-    if let Some(at) = bytes.windows(mark.len()).position(|w| w == mark) {
-        bytes[at..at + mark.len()].copy_from_slice(br#""self_hosted":null"#);
+/// Blanks `serve`'s mark to the same length, so `Content-Length` still holds.
+#[derive(Default)]
+struct Unmarking {
+    held: Vec<u8>,
+}
+
+impl Unmarking {
+    const MARK: &[u8] = br#""self_hosted":true"#;
+    const BLANKED: &[u8] = br#""self_hosted":null"#;
+
+    /// `bytes` after any held before, but for an ending that may begin the mark, held until more come.
+    fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut ready = self.rest();
+        ready.extend_from_slice(bytes);
+        while let Some(at) = ready
+            .windows(Self::MARK.len())
+            .position(|w| w == Self::MARK)
+        {
+            ready[at..at + Self::MARK.len()].copy_from_slice(Self::BLANKED);
+        }
+        let begun = (1..Self::MARK.len())
+            .rev()
+            .find(|&len| ready.ends_with(&Self::MARK[..len]))
+            .unwrap_or(0);
+        self.held = ready.split_off(ready.len() - begun);
+        ready
     }
-    bytes
+
+    fn rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+#[test]
+fn the_cloud_relay_hides_the_mark_however_the_reply_is_split() {
+    let reply = br#"{"herds":["alpha"],"self_hosted":true,"published_by":{}}"#;
+    let hidden = br#"{"herds":["alpha"],"self_hosted":null,"published_by":{}}"#;
+    for size in 1..=reply.len() {
+        let mut unmarking = Unmarking::default();
+        let mut passed = vec![];
+        for chunk in reply.chunks(size) {
+            passed.extend(unmarking.pass(chunk));
+        }
+        passed.extend(unmarking.rest());
+        assert_eq!(
+            String::from_utf8_lossy(&passed),
+            String::from_utf8_lossy(hidden),
+            "in chunks of {size}"
+        );
+    }
+}
+
+#[test]
+fn the_cloud_relay_passes_on_a_reply_that_ends_partway_through_the_mark() {
+    let mut unmarking = Unmarking::default();
+    let mut passed = unmarking.pass(br#"{"self_hosted":"#);
+    passed.extend(unmarking.rest());
+    assert_eq!(passed, br#"{"self_hosted":"#);
 }
 
 #[test]

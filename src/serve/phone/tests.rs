@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use super::super::client::{Certificate, RemoteLog};
 use super::super::trust::{Trust, token_sha256};
 use super::super::{Config, Running, start};
 use super::phone_url;
-use crate::herd_log::{HerdLog, InProcessLog};
+use crate::herd_log::{Appended, Event, HerdLog, InProcessLog, LogError, Snapshot};
 use crate::herd_state;
 
 const TOKEN: &str = "tok-phone-0123456789";
@@ -22,12 +22,15 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_from(Arc::new(InProcessLog::new(herd_state::fold)))
+}
+
+fn served_from(log: Arc<dyn HerdLog>) -> Served {
     let dir = TempDir::new().unwrap();
     let authority = dir.path().join("authority");
     std::fs::create_dir_all(&authority).unwrap();
     let devices = json!({"devices": [{"name": "phone", "token_sha256": token_sha256(TOKEN)}]});
     std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
-    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(herd_state::fold));
     let running = start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: authority,
@@ -36,6 +39,44 @@ fn served() -> Served {
     })
     .unwrap();
     Served { log, running, dir }
+}
+
+/// A log that notes how many events each read copied out of it.
+struct CountingReads {
+    log: InProcessLog,
+    copied: Mutex<Vec<usize>>,
+}
+
+impl CountingReads {
+    fn copied_by(&self, ask: impl FnOnce()) -> usize {
+        self.copied.lock().unwrap().clear();
+        ask();
+        self.copied.lock().unwrap().iter().sum()
+    }
+}
+
+impl HerdLog for CountingReads {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.log.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        let events = self.log.read_after(herd, cursor)?;
+        self.copied.lock().unwrap().push(events.len());
+        Ok(events)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.log.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.log.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.log.compact(herd, through)
+    }
 }
 
 struct Reply {
@@ -182,6 +223,41 @@ fn state_shows_a_member_of_a_herd_another_device_publishes_on_that_device() {
     let reply = get(&served, "/v1/phone/state");
     let shown = &reply.json()["herds"][0]["members"][0];
     assert_eq!(shown["host"], "laptop", "{}", reply.body);
+}
+
+#[test]
+fn a_state_or_answer_asked_again_copies_only_the_events_since_the_last() {
+    let log = Arc::new(CountingReads {
+        log: InProcessLog::new(herd_state::fold),
+        copied: Mutex::default(),
+    });
+    let served = served_from(log.clone());
+    herd_with_a_questioning_member(log.as_ref());
+    let host_shown = || {
+        let state = get(&served, "/v1/phone/state").json();
+        state["herds"][0]["members"][0]["host"].clone()
+    };
+    assert_eq!(host_shown(), Value::Null);
+
+    let unchanged = log.copied_by(|| assert_eq!(host_shown(), Value::Null));
+    assert_eq!(unchanged, 0);
+
+    let adopted = json!({"kind": "pane.state", "member": "lh-1", "state": "working"});
+    append(log.as_ref(), "alpha", "desktop-adopt-1", adopted);
+    let republished = log.copied_by(|| assert_eq!(host_shown(), json!("desktop")));
+    assert_eq!(republished, 1);
+
+    let request = json!({"kind": "request", "verb": "pause"});
+    let seq = append(log.as_ref(), "alpha", "phone-1", request);
+    let done = json!({"kind": "request.done", "request": seq, "code": 0, "message": "paused", "actor": {"device": "desktop"}});
+    append(log.as_ref(), "alpha", &format!("desktop-done-{seq}"), done);
+    let path = format!("/v1/phone/herds/alpha/requests/{seq}");
+    get(&served, "/v1/phone/state");
+    let answered = log.copied_by(|| {
+        let answer = get(&served, &path).json();
+        assert_eq!(answer["done"]["message"], "paused", "{answer}");
+    });
+    assert_eq!(answered, 1);
 }
 
 #[test]
