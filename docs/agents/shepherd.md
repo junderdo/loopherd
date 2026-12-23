@@ -370,7 +370,8 @@ them), else is off; `loopherd herds` shows each switch's value and source.
 Each lead runs in the Claude Code sandbox from settings loopherd writes
 from its switches (D89), a guard rail rather than containment (D89 lists
 what gets past it). `loopherd doctor` fails when the sandbox can't start
-here while a herd has a lead, and `[lead] sandbox = "require"`, the
+here while a herd has a lead (with herds on several repos, one
+`sandbox <repo>` check each, D474), and `[lead] sandbox = "require"`, the
 default, then refuses to start the lead; `prefer` starts it guarded by its
 hook alone, flagged in `loopherd view`, and only the human sets it. Native
 Windows has no sandbox (D276): a lead there needs `prefer`, doctor fails a

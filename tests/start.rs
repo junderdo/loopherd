@@ -144,3 +144,38 @@ fn start_stops_at_an_invalid_herd_file_with_the_line_herds_prints() {
         assert_eq!(stdout.matches("    fix: ").count(), 1, "{stdout}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn start_probes_the_sandbox_from_each_repo_not_from_home() {
+    let machine = Machine::new();
+    executable(
+        &machine.bin.join("claude"),
+        "#!/bin/sh\ncase \"$*\" in\n'auth status') echo '{\"loggedIn\": true}' ;;\n\
+         *) if [ -f .tool-versions ]; then echo '2.1.319 (Claude Code)'; \
+         else echo '2.0.0 (Claude Code)'; fi ;;\nesac\n",
+    );
+    let herds = machine.dir.path().join("config/herds");
+    fs::create_dir_all(&herds).unwrap();
+    let herd_on = |herd: &str| {
+        let repo = machine.dir.path().join(herd);
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            herds.join(format!("{herd}.toml")),
+            format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"),
+        )
+        .unwrap();
+        repo
+    };
+    let pinned = herd_on("pinned");
+    let old = herd_on("old");
+    fs::write(pinned.join(".tool-versions"), "claude 2.1.319\n").unwrap();
+
+    let out = machine.loopherd(&["start"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let too_old: Vec<&str> = (stdout.lines().filter(|l| l.contains("is older"))).collect();
+    assert_eq!(too_old.len(), 1, "{stdout}");
+    let failure = format!("  sandbox {}: can't start: ", old.display());
+    assert!(too_old[0].starts_with(&failure), "{stdout}");
+}
