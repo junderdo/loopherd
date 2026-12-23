@@ -75,7 +75,10 @@ fn herds_lists_herd_files_flags_invalid_ones_and_only_lists_herdrs_agents() {
     let typo = run_herds(config.path(), bin.path());
     let stdout = String::from_utf8_lossy(&typo.stdout);
     assert!(
-        stdout.ends_with("invalid typo.toml: template t: prompt: unknown placeholder {nmae}\n"),
+        stdout.ends_with(
+            "invalid typo.toml: template t: prompt: unknown placeholder {nmae}\n  \
+             shepherd shepherd, not live\n"
+        ),
         "{stdout}"
     );
     assert_eq!(typo.status.code(), Some(1));
