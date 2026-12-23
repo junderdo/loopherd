@@ -9459,8 +9459,8 @@ mod windows_tests {
 
     // Needs two things of the machine, and is skipped without either, except in
     // CI, whose runners have both:
-    // - The drive's admin share (`\\localhost\C$`), which Windows opens only to an
-    //   elevated administrator.
+    // - The drive's admin share (`\\localhost\C$`), open to the user running the
+    //   test. A machine can have it turned off, or closed to all but administrators.
     // - A `safe.directory` in the system or global git config that covers the
     //   share, such as `*`: git refuses a repo on any other share.
     #[test]
