@@ -41,8 +41,9 @@ pub struct Upgrade<'a> {
 }
 
 pub trait Members {
-    /// The names of `herd`'s unretired members of `template`, read afresh.
-    fn unretired(&self, herd: &str, template: &str) -> Result<Vec<String>>;
+    /// The names `herd`'s members of `template` hold, as feed counts them:
+    /// every one not released, retired or not. Read afresh.
+    fn unreleased(&self, herd: &str, template: &str) -> Result<Vec<String>>;
     /// Keeps feed from starting a member until dropped.
     fn hold_feed(&self) -> Result<Held>;
 }
@@ -54,6 +55,9 @@ pub struct RepoSetup {
     pub creates: Vec<(String, String)>,
     /// What the human must place, each a heading saying why over the text.
     pub by_hand: Vec<(String, String)>,
+    /// Whether gh failed while a doc lacks its section, so an answer to what
+    /// is shown by hand must not decline the section for good.
+    pub ask_again: bool,
     /// Makes the change as the repo reads now, and says what it did or left.
     pub run: Box<dyn Fn() -> Vec<(String, String)>>,
 }
@@ -574,22 +578,22 @@ fn wayfinding_name(herd: &Herd) -> State {
 /// has a member only by the member's name.
 fn keeps_old_wayfinding_name(members: &dyn Members, herd: &str) -> Option<String> {
     let old_form = format!("{herd}-research-");
-    let open = match members.unretired(herd, "wayfinding") {
+    let holding = match members.unreleased(herd, "wayfinding") {
         Ok(mut names) => {
             names.retain(|name| name.starts_with(&old_form));
             names
         }
-        Err(e) => return Some(format!("can't tell which members are open: {e:#}")),
+        Err(e) => return Some(format!("can't tell which members have the old name: {e:#}")),
     };
-    let (are, tasks) = match open.len() {
+    let (have, tasks) = match holding.len() {
         0 => return None,
-        1 => ("is", "its task"),
-        _ => ("are", "their tasks"),
+        1 => ("has", "its task"),
+        _ => ("have", "their tasks"),
     };
     Some(format!(
-        "{} {are} still open under the old name, and feed would start a second member for {tasks} \
-         under the new one. Run loopherd herd upgrade {herd} again once retired",
-        open.join(", ")
+        "{} still {have} the old name, and feed would start a second member for {tasks} under \
+         the new one. Run loopherd herd upgrade {herd} again once released",
+        holding.join(", ")
     ))
 }
 
@@ -1369,7 +1373,6 @@ fn upgrade_herd(
                     Err(e) => {
                         writeln!(out, "{header}")?;
                         writeln!(out, "Not applied: can't work it out: {e:#}")?;
-                        decline(ask(input, out, "Stop offering this?", false)?, backups)?;
                         continue;
                     }
                 };
@@ -1386,11 +1389,16 @@ fn upgrade_herd(
                 show_elsewhere(out, &setup.creates)?;
                 if !applies {
                     show_elsewhere(out, &setup.by_hand)?;
+                    if setup.ask_again {
+                        writeln!(out, "Run loopherd herd upgrade {herd} again once gh works.")?;
+                        continue;
+                    }
                     ask(input, out, "Stop offering this?", false)?
                 } else if ask(input, out, "Apply?", true)? {
                     show_elsewhere(out, &(setup.run)())?;
                     false
                 } else {
+                    show_elsewhere(out, &setup.by_hand)?;
                     true
                 }
             }
@@ -1554,7 +1562,7 @@ mod tests {
     struct NoMembers;
 
     impl Members for NoMembers {
-        fn unretired(&self, _: &str, _: &str) -> Result<Vec<String>> {
+        fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
             Ok(vec![])
         }
 
@@ -2821,7 +2829,7 @@ merge = false # the human merges
     }
 
     impl Members for Joining {
-        fn unretired(&self, _: &str, _: &str) -> Result<Vec<String>> {
+        fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
             let now = self.reads.borrow_mut().remove(0);
             Ok(now.into_iter().map(String::from).collect())
         }
@@ -2879,7 +2887,7 @@ merge = false # the human merges
             (
                 vec!["h-research-q-01", "h-research-q-02"],
                 false,
-                "Not applied: h-research-q-01, h-research-q-02 are still open under the old name",
+                "Not applied: h-research-q-01, h-research-q-02 still have the old name",
             ),
             (vec![], true, "Not applied: another feed is running."),
         ] {

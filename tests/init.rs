@@ -9870,12 +9870,14 @@ impl Fixture {
     }
 
     /// Records one member of `widgets`, from `template`.
-    fn record_member(&self, name: &str, template: &str, retired: bool) {
+    fn record_member(&self, name: &str, template: &str, retired: bool, released: bool) {
+        let released_at = released.then_some("2026-12-02T00:00:00Z");
         let record = serde_json::json!({name: {
             "name": name, "pane_id": "w1:p1", "session_id": null, "repo": "/",
             "branch": "b", "worktree": "/", "workspace": "w1", "prompt": null,
             "prompt_sent": true, "created": "2026-12-01T00:00:00Z",
             "herd": "widgets", "template": template, "retired": retired,
+            "released_at": released_at,
         }});
         let state = self.state().join("loopherd");
         fs::create_dir_all(&state).unwrap();
@@ -9936,31 +9938,33 @@ fn herd_upgrade_renames_an_older_local_wayfinding_template_so_no_task_is_skipped
 }
 
 #[test]
-fn herd_upgrade_keeps_the_old_wayfinding_name_while_a_member_has_it() {
+fn herd_upgrade_keeps_the_old_wayfinding_name_until_its_member_is_released() {
     let (fixture, current) = Fixture::with_old_wayfinding_name();
     let before = fixture.herd_file();
     let name = "widgets-research-queue-01";
-    fixture.record_member(name, "wayfinding", false);
 
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
-        return;
-    };
+    for retired in [false, true] {
+        fixture.record_member(name, "wayfinding", retired, false);
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
 
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(shown.contains("wayfinding-name — "), "{shown}");
-    assert!(
-        shown.contains(&format!(
-            "Not applied: {name} is still open under the old name, and feed would start a \
-             second member for its task under the new one."
-        )),
-        "{shown}"
-    );
-    assert!(!shown.contains("Apply?"), "{shown}");
-    assert_eq!(fixture.herd_file(), before);
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains("wayfinding-name — "), "{shown}");
+        assert!(
+            shown.contains(&format!(
+                "Not applied: {name} still has the old name, and feed would start a second \
+                 member for its task under the new one."
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("Apply?"), "{shown}");
+        assert_eq!(fixture.herd_file(), before);
+    }
 
-    for (template, retired) in [("issue", false), ("wayfinding", true)] {
-        fixture.record_member(name, template, retired);
+    for (template, released) in [("issue", false), ("wayfinding", true)] {
+        fixture.record_member(name, template, released, released);
         fs::write(fixture.herds().join("widgets.toml"), &before).unwrap();
         let out = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
         let shown = out.map(|out| text(&out.stdout).to_string());
@@ -10086,21 +10090,68 @@ fn herd_upgrade_shows_the_section_and_stops_offering_it_when_it_can_place_none()
 }
 
 #[test]
-fn herd_upgrade_with_labels_gh_cant_list_offers_nothing_for_them_and_says_so() {
+fn herd_upgrade_shows_the_label_commands_when_gh_fails() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&EVERY_TEMPLATE));
+    let herd = fixture.herd_file();
     fixture.fail_gh();
 
-    let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
 
     assert_ok(&out);
-    assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
+    let shown = text(&out.stdout);
     assert!(
-        text(&out.stderr)
-            .contains("note: can't tell whether acme/widgets has the wayfinding labels"),
-        "{}",
-        text(&out.stderr)
+        shown.contains("Not created: labels on acme/widgets, as "),
+        "{shown}"
     );
+    for label in ["research", "domain", "prototype"] {
+        let create = format!(
+            "GH_TOKEN=$(gh auth token --user acme) gh label create wayfinding:{label} \
+             --repo acme/widgets"
+        );
+        assert!(shown.contains(&create), "{shown}");
+    }
+    assert!(!shown.contains("## Wayfinding tasks"), "{shown}");
+    assert!(!shown.contains("Apply?"), "{shown}");
+    assert_eq!(fixture.herd_file(), herd);
+}
+
+#[test]
+fn herd_upgrade_shows_the_section_when_gh_fails_and_offers_it_again_whatever_the_answer() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&EVERY_TEMPLATE));
+    let docs = || WAYFINDING_DOCS.map(|doc| repo_file(&fixture, doc));
+    let as_init_writes = docs();
+    fixture.forget_wayfinding_setup();
+    let herd = fixture.herd_file();
+    let working_gh = fs::read_to_string(fixture.gh_dir().join("gh")).unwrap();
+    fixture.fail_gh();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "y\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    for doc in WAYFINDING_DOCS {
+        assert!(
+            shown.contains(&format!("Not changed: {doc}, as ")),
+            "{shown}"
+        );
+    }
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    assert!(
+        shown.contains("gh label create wayfinding:research --repo acme/widgets"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Stop offering this?"), "{shown}");
+    assert_eq!(fixture.herd_file(), herd);
+
+    executable(&fixture.gh_dir().join("gh"), &working_gh);
+    fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
+    assert_eq!(docs(), as_init_writes);
 }
 
 /// The route line init wrote before it ordered the wayfinding labels.

@@ -2034,7 +2034,7 @@ pub fn template(
 struct NoMembers;
 
 impl herd::Members for NoMembers {
-    fn unretired(&self, _: &str, _: &str) -> Result<Vec<String>> {
+    fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
         bail!("no ledger to read")
     }
 
@@ -2139,17 +2139,10 @@ fn has_heading(text: &str, heading: &str) -> bool {
 }
 
 /// Whether the docs of `herd`'s repo lack the section init writes for
-/// wayfinding, or its GitHub repo a label. A tracker doc init didn't write
+/// wayfinding, or its GitHub repo a label, or may as gh can't say. A tracker doc init didn't write
 /// is the human's, as init leaves it.
 pub fn lacks_wayfinding_setup(paths: &Paths, herd: &str) -> bool {
-    lacks_wayfinding_docs(paths, herd)
-        || match lacks_wayfinding_labels(paths, herd) {
-            Ok(lacks) => lacks,
-            Err(e) => {
-                eprintln!("note: {e:#}");
-                false
-            }
-        }
+    lacks_wayfinding_docs(paths, herd) || lacks_wayfinding_labels(paths, herd).unwrap_or(true)
 }
 
 /// As [`lacks_wayfinding_setup`], of the docs alone, so it asks GitHub nothing.
@@ -2173,30 +2166,73 @@ fn lacks_wayfinding_labels(paths: &Paths, herd: &str) -> Result<bool> {
     let Ok(repo) = herd::repo(paths, herd).and_then(|repo| checkout_root(&repo)) else {
         return Ok(false);
     };
-    let on_github = match tracker::read(&repo.join(tracker::TRACKER_DOC))? {
-        Some(doc) => tracker::kind_named(&doc) == tracker::Kind::GitHub,
-        None => true,
-    };
-    let recorded = Recorded::read(paths, herd).and_then(|r| r.github);
-    let origin = || github_repo(&repo).map(|(owner, name)| format!("{owner}/{name}"));
-    let Some(slug) = recorded.or_else(|| origin().ok()).filter(|_| on_github) else {
+    if tracker_kind(&repo)? != tracker::Kind::GitHub {
+        return Ok(false);
+    }
+    let Some(slug) = recorded_slug(paths, herd, &repo) else {
         return Ok(false);
     };
-    let missing = || {
-        let token = recorded_account(paths, herd)
-            .map(|account| gh(None, &["auth", "token", "--user", &account]))
-            .transpose()?;
-        missing_labels(token.as_deref().map(str::trim), &slug, &wayfinding_labels())
-    };
-    let missing = missing()
-        .with_context(|| format!("can't tell whether {slug} has the wayfinding labels"))?;
-    Ok(!missing.is_empty())
+    let token = recorded_account(paths, herd)
+        .map(|account| gh(None, &["auth", "token", "--user", &account]))
+        .transpose()?;
+    let token = token.as_deref().map(str::trim);
+    Ok(!missing_labels(token, &slug, &wayfinding_labels())?.is_empty())
+}
+
+/// The tracker the repo's doc names, GitHub when it has none.
+fn tracker_kind(repo: &Path) -> Result<tracker::Kind> {
+    let doc = tracker::read(&repo.join(tracker::TRACKER_DOC))?;
+    Ok(doc.map_or(tracker::Kind::GitHub, |doc| tracker::kind_named(&doc)))
+}
+
+/// The `owner/name` the herd file records, else origin's.
+fn recorded_slug(paths: &Paths, herd: &str, repo: &Path) -> Option<String> {
+    let recorded = Recorded::read(paths, herd).and_then(|r| r.github);
+    let origin = || github_repo(repo).map(|(owner, name)| format!("{owner}/{name}"));
+    recorded.or_else(|| origin().ok())
 }
 
 /// What the repo of `herd`, which has a wayfinding template, lacks of what
 /// init writes for it.
 pub fn wayfinding_setup(paths: &Paths, herd: &str) -> Result<herd::RepoSetup> {
-    Ok(WayfindingSetup::of(&settle_existing(paths, herd, &[])?).offer())
+    match settle_existing(paths, herd, &[]) {
+        Ok(herd) => Ok(WayfindingSetup::of(&herd).offer()),
+        Err(e) => wayfinding_setup_by_hand(paths, herd, &e),
+    }
+}
+
+/// [`wayfinding_setup`] for a herd that `error` keeps from being settled, as
+/// when gh fails: all of it for the human, read without gh.
+fn wayfinding_setup_by_hand(
+    paths: &Paths,
+    herd: &str,
+    error: &anyhow::Error,
+) -> Result<herd::RepoSetup> {
+    let repo = checkout_root(&herd::repo(paths, herd)?)?;
+    let kind = tracker_kind(&repo)?;
+    let section = sections(kind, true, false, "", &Relay::default());
+    let has_section = |doc: &str| {
+        fs::read_to_string(repo.join(doc)).is_ok_and(|text| has_heading(&text, WAYFINDING_HEADING))
+    };
+    let mut by_hand: Vec<_> = [tracker::TRACKER_DOC, agents::LOOPHERD_DOC]
+        .into_iter()
+        .filter(|doc| !has_section(doc))
+        .map(|doc| section_not_added(doc, &format!("as {error:#}"), &section))
+        .collect();
+    let ask_again = !by_hand.is_empty();
+    let slug = recorded_slug(paths, herd, &repo).filter(|_| kind == tracker::Kind::GitHub);
+    if let Some(slug) = slug {
+        let account = recorded_account(paths, herd);
+        let creates = label_creates_as(account.as_deref(), &slug, &wayfinding_labels());
+        by_hand.push(labels_not_created(&slug, creates, error));
+    }
+    Ok(herd::RepoSetup {
+        edits: vec![],
+        creates: vec![],
+        by_hand,
+        ask_again,
+        run: Box::new(Vec::new),
+    })
 }
 
 /// The text init's tracker doc has above its sections, for the tracker the repo's names.
@@ -2283,6 +2319,8 @@ impl WayfindingSetup {
                 Placement::ByHand(why) => by_hand.push(self.not_changed(doc, &why)),
             }
         }
+        let docs_by_hand = !by_hand.is_empty();
+        let mut labels_unread = false;
         let mut creates = vec![];
         if let Some(github) = &self.github {
             let wanted = wayfinding_labels();
@@ -2292,13 +2330,18 @@ impl WayfindingSetup {
                     format!("Creates labels on {}, as:", github.slug),
                     label_creates(github, &missing),
                 )),
-                Err(e) => by_hand.push(labels_not_created(github, &wanted, &e)),
+                Err(e) => {
+                    labels_unread = true;
+                    let creates = label_creates(github, &wanted);
+                    by_hand.push(labels_not_created(&github.slug, creates, &e));
+                }
             }
         }
         herd::RepoSetup {
             edits,
             creates,
             by_hand,
+            ask_again: labels_unread && docs_by_hand,
             run: Box::new(move || self.run()),
         }
     }
@@ -2352,17 +2395,15 @@ impl WayfindingSetup {
                 }
             }
             if let Some(e) = error {
-                done.push(labels_not_created(github, &failed, &e));
+                let creates = label_creates(github, &failed);
+                done.push(labels_not_created(&github.slug, creates, &e));
             }
         }
         done
     }
 
     fn not_changed(&self, doc: &str, why: &str) -> (String, String) {
-        (
-            format!("Not changed: {doc}, {why}. Add this section to it:"),
-            self.section.trim().to_string(),
-        )
+        section_not_added(doc, why, &self.section)
     }
 
     /// Where the section goes in the repo's `doc`: where init writes it,
@@ -2407,29 +2448,38 @@ impl WayfindingSetup {
     }
 }
 
-fn labels_not_created(
-    github: &GitHub,
-    labels: &[Label],
-    error: &anyhow::Error,
-) -> (String, String) {
+fn section_not_added(doc: &str, why: &str, section: &str) -> (String, String) {
+    (
+        format!("Not changed: {doc}, {why}. Add this section to it:"),
+        section.trim().to_string(),
+    )
+}
+
+fn labels_not_created(slug: &str, creates: String, error: &anyhow::Error) -> (String, String) {
     (
         format!(
-            "Not created: labels on {}, as {error:#}. Init creates each where missing with:",
-            github.slug
+            "Not created: labels on {slug}, as {error:#}. Init creates each where missing with:"
         ),
-        label_creates(github, labels),
+        creates,
     )
 }
 
 /// The `gh label create` line for each of `labels` on the herd's repo, as its account.
-fn label_creates(github: &GitHub, labels: &[(&str, &str, &str)]) -> String {
+fn label_creates(github: &GitHub, labels: &[Label]) -> String {
+    label_creates_as(Some(&github.account), &github.slug, labels)
+}
+
+/// [`label_creates`] on `slug`, as gh's active account when none is given.
+fn label_creates_as(account: Option<&str>, slug: &str, labels: &[Label]) -> String {
+    let token = account
+        .map(|account| format!("GH_TOKEN=$(gh auth token --user {account}) "))
+        .unwrap_or_default();
     labels
         .iter()
         .map(|(name, description, color)| {
             format!(
-                "GH_TOKEN=$(gh auth token --user {}) gh label create {name} --repo {} \
-                 --description {description:?} --color {color}",
-                github.account, github.slug
+                "{token}gh label create {name} --repo {slug} \
+                 --description {description:?} --color {color}"
             )
         })
         .collect::<Vec<_>>()

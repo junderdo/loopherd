@@ -5791,11 +5791,11 @@ impl LedgerMembers<'_> {
 }
 
 impl herd::Members for LedgerMembers<'_> {
-    fn unretired(&self, herd: &str, template: &str) -> Result<Vec<String>> {
+    fn unreleased(&self, herd: &str, template: &str) -> Result<Vec<String>> {
         let entries = self.authority()?.ledger().entries()?;
         Ok(entries
             .into_values()
-            .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
+            .filter(|r| r.released_at.is_none() && r.herd.as_deref() == Some(herd))
             .filter(|r| r.template.as_deref() == Some(template))
             .map(|r| r.name)
             .collect())
