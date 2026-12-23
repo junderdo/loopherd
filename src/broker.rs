@@ -2046,7 +2046,7 @@ impl LockRecord {
     /// on it. Padding a shorter record with blank lines before trimming it
     /// keeps the file from reading empty; a read racing the rewrite can still
     /// mix the old and new changed line or end on a fragment, so readers use
-    /// `read_record`.
+    /// `read_until_agreed`.
     fn write(&self) {
         let Ok(file) = OpenOptions::new()
             .create(true)
@@ -4056,7 +4056,7 @@ pub fn running(paths: &Paths, lead: &str) -> bool {
 /// The git timeout the broker holding `lock` recorded; an older broker's
 /// record is empty, so this loopherd's own stands in.
 fn broker_remote_timeout(lock: &Path) -> Duration {
-    read_record(lock)
+    read_ascii_lines(|| read_at_once(lock))
         .and_then(|text| text.lines().next()?.trim().parse().ok())
         .map(Duration::from_secs)
         .unwrap_or_else(|| {
@@ -4149,7 +4149,7 @@ impl FileId {
 
 /// The binary `lead`'s broker recorded; `None` from one that predates recording it.
 fn recorded_binary(paths: &Paths, lead: &str) -> Option<Binary> {
-    match recorded(paths, lead) {
+    match recorded(&record_reader(paths, lead)) {
         Recorded::Binary(binary) => Some(binary),
         Recorded::Unwritten | Recorded::Unreadable | Recorded::NoBuild => None,
     }
@@ -4167,8 +4167,17 @@ pub enum Recorded {
     Binary(Binary),
 }
 
-pub fn recorded(paths: &Paths, lead: &str) -> Recorded {
-    let Some(text) = read_record(&lock_file(paths, lead)) else {
+/// One read of a broker's lock record, `None` when it can't be read.
+pub type ReadRecord<'a> = &'a dyn Fn() -> Option<Vec<u8>>;
+
+/// Reads the lock record of `lead`'s broker.
+pub fn record_reader(paths: &Paths, lead: &str) -> impl Fn() -> Option<Vec<u8>> + use<> {
+    let lock = lock_file(paths, lead);
+    move || read_at_once(&lock)
+}
+
+pub fn recorded(read: ReadRecord) -> Recorded {
+    let Some(text) = read_until_settled(read) else {
         return Recorded::Unreadable;
     };
     if text.trim().is_empty() {
@@ -4189,9 +4198,9 @@ pub fn recorded(paths: &Paths, lead: &str) -> Recorded {
     binary().map_or(Recorded::NoBuild, Recorded::Binary)
 }
 
-/// The install `lead`'s broker last couldn't move onto, which it won't try again.
-pub fn failed_install(paths: &Paths, lead: &str) -> Option<FileId> {
-    let text = read_record(&lock_file(paths, lead))?;
+/// The install the broker last couldn't move onto, which it won't try again.
+pub fn failed_install(read: ReadRecord) -> Option<FileId> {
+    let text = read_until_settled(read)?;
     let (dev, ino) = text
         .lines()
         .find_map(|line| line.strip_prefix(FAILED))?
@@ -4203,14 +4212,8 @@ pub fn failed_install(paths: &Paths, lead: &str) -> Option<FileId> {
 }
 
 fn marks_starts(lock: &Path) -> bool {
-    read_record(lock).is_some_and(|text| text.lines().any(|line| line == MARKS))
-}
-
-/// A lock record read until it settles, as [`read_until_settled`] does: a
-/// read racing a rewrite can mix the old and new bytes of a line or stop
-/// partway through the new record, alike for as long as the writer stalls.
-fn read_record(lock: &Path) -> Option<String> {
-    read_until_settled(|| read_at_once(lock))
+    read_ascii_lines(|| read_at_once(lock))
+        .is_some_and(|text| text.lines().any(|line| line == MARKS))
 }
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
@@ -4238,23 +4241,40 @@ fn read_at_once(lock: &Path) -> Option<Vec<u8>> {
 /// Far past any record, so a whole one comes from a single `read`.
 const RECORD_READ_SIZE: usize = 64 * 1024;
 
-/// Reads until two reads agree on whole lines of text. Past [`RECORD_SETTLES_WITHIN`]
-/// two agreeing back-to-back reads of text suffice, whole or not, with a millisecond
-/// between pairs; past [`RECORD_GIVEN_UP`] the last read does, unchecked, and
-/// is `None` if it isn't UTF-8.
-fn read_until_settled(mut read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
+/// The record for its ASCII lines alone: bytes that aren't UTF-8 can only sit
+/// in other lines, so they are replaced rather than read again.
+fn read_ascii_lines(read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
+    let bytes = read_until_agreed(read, |_| true)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The record as text, `None` if it still isn't UTF-8 at [`RECORD_GIVEN_UP`]:
+/// a read torn inside a multibyte character, as of a non-ASCII path, isn't.
+fn read_until_settled(read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
+    let bytes = read_until_agreed(read, |bytes| std::str::from_utf8(bytes).is_ok())?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Reads until two reads agree on whole lines that are `usable`, as a read
+/// racing a rewrite can mix the old and new bytes of a line or stop partway
+/// through the new record, alike for as long as the writer stalls. Past
+/// [`RECORD_SETTLES_WITHIN`] two agreeing back-to-back usable reads suffice,
+/// whole or not, with a millisecond between pairs; past [`RECORD_GIVEN_UP`]
+/// the last read does, unchecked.
+fn read_until_agreed(
+    mut read: impl FnMut() -> Option<Vec<u8>>,
+    usable: fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
     let started = Instant::now();
     let mut text = read()?;
     loop {
         let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
         let whole = again.ends_with(b"\n") || !again.contains(&b'\n');
-        // A read torn inside a multibyte character, as of a non-ASCII path.
-        let utf8 = std::str::from_utf8(&again).is_ok();
         let waited = started.elapsed();
-        let agree = again == text && utf8;
+        let agree = again == text && usable(&again);
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
-            return String::from_utf8(again).ok();
+            return Some(again);
         }
         text = if waited >= RECORD_SETTLES_WITHIN {
             std::thread::sleep(Duration::from_millis(1));
@@ -7167,6 +7187,30 @@ mod tests {
         assert_eq!(broker_remote_timeout(&lock), Duration::from_secs(7));
         std::fs::write(&lock, "").unwrap();
         assert_eq!(broker_remote_timeout(&lock), own);
+    }
+
+    #[test]
+    fn a_corrupt_record_still_tells_a_lead_its_brokers_timeout_and_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lead-h.lock");
+        std::fs::write(&lock, b"7\nmarks\nbinary /zo\xff\xfe\n").unwrap();
+
+        assert_eq!(broker_remote_timeout(&lock), Duration::from_secs(7));
+        assert!(marks_starts(&lock));
+    }
+
+    #[test]
+    fn a_corrupt_record_is_read_for_its_ascii_lines_without_a_wait() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(b"7\nmarks\nbinary /zo\xff\xfe\n".to_vec())
+        };
+
+        let text = read_ascii_lines(read).unwrap();
+
+        assert!(text.starts_with("7\nmarks\n"), "{text:?}");
+        assert_eq!(reads.get(), 2);
     }
 
     #[test]
@@ -10876,7 +10920,7 @@ mod tests {
                     .collect();
                 let mut torn = vec![];
                 while !done.load(Ordering::SeqCst) {
-                    let text = read_record(&path).unwrap();
+                    let text = read_until_settled(|| read_at_once(&path)).unwrap();
                     if !whole_up_to_a_fragment(&text, &failed) {
                         torn.push(text);
                     }
