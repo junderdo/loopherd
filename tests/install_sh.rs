@@ -1054,7 +1054,9 @@ esac
     }
 
     /// A `herdr` on PATH that logs its arguments and lists no loopherd plugin;
-    /// its `plugin install --help` names `--ref` when `takes_ref`.
+    /// its `plugin install --help` names `--ref` when `takes_ref`. Its
+    /// `--version` prints a second line a moment after its first, so a reader
+    /// that leaves after one line breaks its pipe.
     fn herdr_without_plugin(&self, takes_ref: bool) {
         let help = if takes_ref {
             "      --ref <REF>"
@@ -1064,7 +1066,7 @@ esac
         executable(
             &self.fake_bin.join("herdr"),
             format!(
-                "#!/bin/sh\necho \"herdr $*\" >> '{log}'\ncase \"$*\" in\n  --version) echo 'herdr 0.9.5' ;;\n  'plugin install --help') echo '{help}' ;;\n  'plugin list'*) echo '{{\"result\":{{\"plugins\":[]}}}}' ;;\nesac\n",
+                "#!/bin/sh\necho \"herdr $*\" >> '{log}'\ncase \"$*\" in\n  --version) echo 'herdr 0.9.5'; sleep 0.3; echo 'more about herdr' ;;\n  'plugin install --help') echo '{help}' ;;\n  'plugin list'*) echo '{{\"result\":{{\"plugins\":[]}}}}' ;;\nesac\n",
                 log = self.herdr_log().display(),
             ),
         );
