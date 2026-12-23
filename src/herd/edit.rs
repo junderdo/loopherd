@@ -180,12 +180,11 @@ fn check_edit(paths: &Paths, herd: &str, original: &str, text: &str) -> Result<H
             Err(Err(other)) => return Err(other),
             Err(Ok(refusal)) => refusal,
         };
-    let already = check(herd, original, paths, &defaults)
-        .err()
-        .is_some_and(|e| {
-            e.downcast_ref::<CredentialsRefusal>()
-                .is_some_and(|was| was.rule.same_as(refusal.rule))
-        });
+    let already = toml::from_str::<HerdFile>(original).is_ok_and(|was| {
+        was.broken_credentials_rules(&defaults)
+            .iter()
+            .any(|rule| rule.same_as(refusal.rule))
+    });
     let fix = if already { Fix::Commands } else { Fix::Edit };
     Err(CredentialsRefusal { fix, ..refusal }.into())
 }
@@ -592,8 +591,10 @@ sandbox = "require"
             "merge_guard = \"credentials\"\nunix_sockets = \"all\"",
         );
         let unrequired = CREDENTIALS_HERD.replace("\n[worker]\nsandbox = \"require\"\n", "");
+        let worker_open = format!("{CREDENTIALS_HERD}unix_sockets = \"all\"\n");
         for (file, fix) in [
             (paired, "run loopherd herd unset h lead.unix_sockets"),
+            (worker_open, "run loopherd herd unset h worker.unix_sockets"),
             (
                 unrequired,
                 "run loopherd herd set h worker.sandbox '\"require\"'",
@@ -608,6 +609,66 @@ sandbox = "require"
             assert!(!err.contains("make the edit"), "{err}");
             assert_eq!(text(&paths), file);
         }
+    }
+
+    #[test]
+    fn clearing_one_broken_credentials_rule_gives_the_files_fix_for_another_it_already_broke() {
+        let open_and_unrequired = CREDENTIALS_HERD
+            .replace("\n[worker]\nsandbox = \"require\"\n", "")
+            + "unix_sockets = \"all\"\n";
+        let (_dir, paths) = herds(&open_and_unrequired);
+        let err = format!("{:#}", unset(&paths, "h", "lead.unix_sockets").unwrap_err());
+        assert!(
+            err.contains("run loopherd herd set h worker.sandbox '\"require\"'"),
+            "{err}"
+        );
+        assert!(!err.contains("make the edit"), "{err}");
+        assert_eq!(text(&paths), open_and_unrequired);
+    }
+
+    #[test]
+    fn clearing_an_unrelated_error_gives_the_files_fix_for_a_credentials_rule_it_already_broke() {
+        let open = CREDENTIALS_HERD.replace(
+            "merge_guard = \"credentials\"",
+            "merge_guard = \"credentials\"\nunix_sockets = \"all\"",
+        );
+        let duplicated = open.replace(
+            "\n[worker]",
+            "mcp_servers = [\"github\", \"github\"]\n\n[worker]",
+        );
+        let stalled = format!("stalled_after = 0\n{open}");
+        for (file, key, value) in [
+            (duplicated, "lead.mcp_servers", "[\"github\"]"),
+            (stalled, "stalled_after", "5"),
+        ] {
+            let (_dir, paths) = herds(&file);
+            let err = format!("{:#}", set(&paths, "h", key, value).unwrap_err());
+            assert!(
+                err.contains("run loopherd herd unset h lead.unix_sockets"),
+                "{key}: {err}"
+            );
+            assert!(!err.contains("make the edit"), "{key}: {err}");
+            assert_eq!(text(&paths), file);
+        }
+    }
+
+    #[test]
+    fn breaking_a_credentials_rule_beside_a_different_broken_one_gives_advice_for_the_edit() {
+        let unrequired = CREDENTIALS_HERD.replace("\"require\"", "\"prefer\"");
+        let (_dir, paths) = herds(&unrequired);
+        let err = format!(
+            "{:#}",
+            set(&paths, "h", "worker.unix_sockets", "\"all\"").unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "make the edit leave lead.merge = true, or only one of worker.unix_sockets = \
+                 \"all\" and lead.merge_guard = \"credentials\""
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("run loopherd"), "{err}");
+        assert_eq!(text(&paths), unrequired);
     }
 
     #[test]
