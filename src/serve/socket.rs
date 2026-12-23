@@ -11,6 +11,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
+use super::Defines;
 use super::client::PING;
 use super::deadline::DeadlineStream;
 use super::trust::Holder;
@@ -48,6 +49,7 @@ pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 pub struct Hosts {
     pub(super) label: Option<String>,
     pub(super) publishers: LastPublishers,
+    defines: Defines,
     links: Mutex<Links>,
     changed: Condvar,
 }
@@ -74,10 +76,11 @@ struct PublishedAt {
 }
 
 impl Hosts {
-    pub fn new(label: Option<String>) -> Self {
+    pub fn new(label: Option<String>, defines: Defines) -> Self {
         Hosts {
             label,
             publishers: LastPublishers::default(),
+            defines,
             links: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -256,7 +259,7 @@ type End = Option<u16>;
 /// `None` keeps the session going; `Some(end)` stops it.
 type Flow = Option<End>;
 
-/// Whether the authority publishes the socket's herd, as far as its log was read.
+/// Whether the authority has published the socket's herd, as far as its log was read.
 #[derive(Default)]
 struct Published {
     through: u64,
@@ -384,11 +387,12 @@ impl Session<'_> {
         if let Err(message) = holder.stamp(&mut body) {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
-        if herd_state::is_published(body["kind"].as_str().unwrap_or_default()) {
-            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id);
+        let kind = body["kind"].as_str().unwrap_or_default();
+        if herd_state::is_published(kind) {
+            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id, kind);
             let refused = match own_id {
                 false => Some("only a herd's publisher writes its state"),
-                true => match self.published.by_authority(self.log, self.herd) {
+                true => match self.authority_publishes() {
                     Ok(true) => Some("the authority publishes this herd's state itself"),
                     Ok(false) => None,
                     Err(error) => return self.refuse(&error, Some(write_id)),
@@ -426,6 +430,13 @@ impl Session<'_> {
             }
             Err(error) => self.refuse(&error, Some(write_id)),
         }
+    }
+
+    /// Whether this machine publishes the herd's state: it defines the herd, or has published it before.
+    fn authority_publishes(&mut self) -> Result<bool, LogError> {
+        let defined = (self.hosts.defines)(self.herd)
+            .map_err(|e| LogError::Internal(format!("read the herd definitions: {e:#}")))?;
+        Ok(defined || self.published.by_authority(self.log, self.herd)?)
     }
 
     fn snapshot(&mut self) -> Flow {

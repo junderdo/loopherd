@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -36,7 +36,7 @@ pub fn run(
             eprintln!("loopherd: {failure}");
         }
         published(pass.published);
-        watch.show(pushed.still_open(pass.panes));
+        watch.show(pushed.passed(pass.panes, pass.failed.is_empty()));
         match watch.signals.recv_timeout(poll) {
             Ok(Signal::Invalidated) => pushed.changed(),
             Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -45,18 +45,34 @@ pub fn run(
     }
 }
 
+/// How long herdr may take to list its agents before a pass goes on without them.
+const AGENTS_WAIT: Duration = Duration::from_secs(5);
+/// How long passes go without asking a herdr that hung.
+const HUNG_BACKOFF: Duration = Duration::from_secs(30);
+
 /// herdr's agents, asked for at the start and after each push, and again on
-/// every pass until herdr answers, so a failed call loses no push.
+/// every pass until herdr answers and a pass applies the answer, so neither
+/// a failed call nor a failed pass loses a push. A herdr that hangs is left
+/// alone for [`HUNG_BACKOFF`], so it doesn't hold up every pass.
 pub(super) struct PushedAgents {
     unread: bool,
-    panes: Vec<String>,
+    /// Whether the pass running now was given herdr's answer.
+    in_pass: bool,
+    open: Vec<String>,
+    shown: Vec<String>,
+    wait: Duration,
+    retry_at: Option<Instant>,
 }
 
 impl Default for PushedAgents {
     fn default() -> Self {
         PushedAgents {
             unread: true,
-            panes: vec![],
+            in_pass: false,
+            open: vec![],
+            shown: vec![],
+            wait: AGENTS_WAIT,
+            retry_at: None,
         }
     }
 }
@@ -66,22 +82,37 @@ impl PushedAgents {
         self.unread = true;
     }
 
-    /// herdr's answer to a push not read yet, or `None`.
+    /// herdr's answer to a push no pass has applied yet, or `None`.
     pub(super) fn read(&mut self, herdr: &dyn Herdr) -> Option<Vec<Agent>> {
-        if !self.unread {
+        self.in_pass = false;
+        if !self.unread || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return None;
         }
-        let agents = herdr.agents().ok()?;
+        let answer = herdr.agents_within(self.wait);
+        let hung = matches!(answer, Ok(None));
+        self.retry_at = hung.then(|| Instant::now() + HUNG_BACKOFF);
+        let agents = answer.ok()??;
         self.unread = false;
-        self.panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+        self.in_pass = true;
+        self.open = agents.iter().map(|a| a.pane_id.clone()).collect();
         Some(agents)
     }
 
-    /// Those of `panes` in herdr's latest answer, as herdr refuses a whole
-    /// subscribe that names one pane it no longer has.
-    pub(super) fn still_open(&self, mut panes: Vec<String>) -> Vec<String> {
-        panes.retain(|pane| self.panes.contains(pane));
-        panes
+    /// Ends the pass [`PushedAgents::read`] began, which found `panes`, and
+    /// returns the panes to subscribe to. One that failed may have missed
+    /// some, so those shown before stay, and its push is read again.
+    pub(super) fn passed(&mut self, panes: Vec<String>, applied: bool) -> Vec<String> {
+        if applied {
+            self.shown.clear();
+        } else {
+            self.unread |= self.in_pass;
+        }
+        self.shown.extend(panes);
+        // herdr refuses a whole subscribe that names one pane it no longer has.
+        self.shown.retain(|pane| self.open.contains(pane));
+        self.shown.sort();
+        self.shown.dedup();
+        self.shown.clone()
     }
 }
 
@@ -892,6 +923,93 @@ mod tests {
         });
 
         assert_eq!(after_push.as_deref(), Some("blocked"));
+    }
+
+    #[test]
+    fn a_hung_herdr_is_asked_once_per_backoff_even_as_pushes_come() {
+        use crate::herdr::fake::FakeHerdr;
+
+        let (answer, gate) = std::sync::mpsc::channel();
+        let mut herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.agents_gate = Some(gate.into());
+        let mut pushed = PushedAgents {
+            wait: Duration::from_millis(20),
+            ..PushedAgents::default()
+        };
+
+        assert!(pushed.read(&herdr).is_none());
+        answer.send(()).unwrap();
+        for _ in 0..3 {
+            pushed.changed();
+            assert!(pushed.read(&herdr).is_none(), "asked within the backoff");
+        }
+
+        pushed.retry_at = Some(Instant::now());
+        let agents = pushed.read(&herdr).expect("asked again after the backoff");
+        assert_eq!(agents[0].pane_id, "w1:p3");
+        assert!(pushed.read(&herdr).is_none(), "the push was read already");
+    }
+
+    #[test]
+    fn a_failed_pass_keeps_its_push_and_its_panes_subscribed() {
+        use crate::herdr::events::Subscription;
+        use crate::herdr::fake::{FakeHerdr, FakeSubscriber, Which};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        let desk = Desk::new().with_member("ann");
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.set_status("ann", AgentStatus::Working);
+        let subscriber = FakeSubscriber::default();
+        let watch = crate::tui::watcher::watch(subscriber.clone());
+        let (stop, failed_passes) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let until = |what: &dyn Fn() -> bool| {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            while !what() {
+                assert!(Instant::now() < given_up, "timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let shows = |state: &str| {
+            let snapshot = desk.log.snapshot("alpha");
+            snapshot.is_ok_and(|s| s.state["panes"]["ann"] == state)
+        };
+        let subscribed = || {
+            let status = Subscription::AgentStatusChanged("w1:p3".into());
+            subscriber.open().contains(&vec![status])
+        };
+        let ledger = desk.dir.path().join("ledger.json");
+
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let _stops_the_mirror = StopOnDrop(&stop);
+                until(&|| shows("working") && subscribed());
+                std::thread::sleep(Duration::from_millis(100));
+                let kept = std::fs::read(&ledger).unwrap();
+                std::fs::write(&ledger, "not json").unwrap();
+                herdr.set_status("ann", AgentStatus::Blocked);
+                subscriber.push(Which::Lifecycle);
+                until(&|| failed_passes.load(Ordering::SeqCst) >= 5);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(subscribed(), "a failed pass unsubscribed its panes");
+                assert!(!shows("blocked"));
+                std::fs::write(&ledger, kept).unwrap();
+                until(&|| shows("blocked"));
+            });
+            run(
+                &desk.mirror(),
+                &herdr,
+                &watch,
+                Duration::from_millis(10),
+                &stop,
+                &|published| {
+                    if published.is_empty() {
+                        failed_passes.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+            watcher.join().unwrap();
+        });
     }
 
     fn rewrite_keeping_size_and_time(path: &Path, from: &str, to: &str) {
