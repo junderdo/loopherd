@@ -358,8 +358,13 @@ pub trait ShepherdRecord: Sync {
     /// Runs `change` on the record at `place`, used or not, and saves what it
     /// changed; false when there's no record for `place`. See [`update`](dyn ShepherdRecord::update).
     fn update_with(&self, place: &Place, change: &mut dyn FnMut(&mut Recorded)) -> Result<bool>;
-    /// The last record's place and the shell its pane ran, used or not.
-    fn place(&self) -> Option<(Place, Option<Process>)>;
+    /// The last record's place and the shell its pane ran, used or not;
+    /// fails when there is a record that can't be read.
+    fn recorded_place(&self) -> Result<Option<(Place, Option<Process>)>>;
+    /// [`Self::recorded_place`], a record that can't be read being none.
+    fn place(&self) -> Option<(Place, Option<Process>)> {
+        self.recorded_place().ok().flatten()
+    }
     /// Called on every session start at `place`; the context resuming the
     /// shepherd when this start is the `/clear` after its handoff.
     fn session_started(
@@ -1072,12 +1077,9 @@ impl ShepherdRecord for MemShepherd {
         Ok(true)
     }
 
-    fn place(&self) -> Option<(Place, Option<Process>)> {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|r| (r.place.clone(), r.shell))
+    fn recorded_place(&self) -> Result<Option<(Place, Option<Process>)>> {
+        let record = self.0.lock().unwrap();
+        Ok(record.as_ref().map(|r| (r.place.clone(), r.shell)))
     }
 
     fn session_started(

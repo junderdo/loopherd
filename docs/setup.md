@@ -27,9 +27,9 @@ cloned as its main checkout. Then, in order:
 3. **Check it.** `loopherd herds` calls the herd file valid, and
    `loopherd feed <herd> --dry-run` lists the tasks you expect.
 4. **Open the herd view.** In a new herdr tab, run `loopherd view`. It
-   lists every member, sorted by what needs you, with the subagents each
-   is running; Enter focuses the selected member's pane, `s` focuses the
-   shepherd (or, with none, starts one in a pane split left of the view, or
+   lists each shepherd and whether it is live, then every member, sorted by
+   what needs you, with the subagents each is running; Enter focuses the
+   selected row's pane, `s` focuses the shepherd (or, with none, starts one in a pane split left of the view, or
    below it with `view.layout` set to `stacked`), `v` switches the view and
    the shepherd between side by side and stacked, saving it as
    `view.layout`, and `t` switches between its purple-orange, phosphor and

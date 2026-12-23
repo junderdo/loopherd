@@ -12,6 +12,7 @@ use crate::herdr::{
     Agent, AgentStatus, DockStep, Herdr, Side, StartOutcome, WaitOutcome, dock,
     wait_for_shell_prompt,
 };
+use crate::ledger::Process;
 use crate::process::{self, Procs};
 use crate::prompt::{self, Delivery, Unsubmitted};
 use crate::shepherd_resume::{NewResume, Place};
@@ -80,6 +81,18 @@ pub enum Live {
     Gone,
 }
 
+/// What an agent list and `shepherd`'s record tell of where it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sighting {
+    Told(Live),
+    /// Its Claude has exited, but the shell it ran in is alive and an agent is
+    /// in its pane; the shepherd's only while herdr still runs `shell` there.
+    InShell {
+        pane: String,
+        shell: Process,
+    },
+}
+
 /// The agent named as `shepherd`'s record is, else the place that record
 /// holds, while its Claude, or the shell it ran in, is alive (D82, D88) and
 /// herdr doesn't name the agent there another shepherd.
@@ -89,26 +102,48 @@ pub fn live_shepherd(
     shepherd: &dyn ShepherdRecord,
 ) -> Result<Live> {
     let agents = herdr.agents()?;
+    // An unreadable record places no shepherd, so it can't stop one starting.
+    let sighting =
+        sight(&agents, &|| herdr.socket(), procs, shepherd).unwrap_or(Sighting::Told(Live::Gone));
+    Ok(match sighting {
+        Sighting::Told(live) => live,
+        Sighting::InShell { pane, shell } => match herdr.shell_pid(&pane)? == Some(shell.pid) {
+            true => Live::Here(pane),
+            false => Live::Gone,
+        },
+    })
+}
+
+/// [`live_shepherd`] as far as `agents` alone can tell, asking herdr nothing
+/// but its `socket`. Fails when the record can't be read.
+pub fn sight(
+    agents: &[Agent],
+    socket: &dyn Fn() -> Option<PathBuf>,
+    procs: &dyn Procs,
+    shepherd: &dyn ShepherdRecord,
+) -> Result<Sighting> {
     let named = |a: &&Agent| a.name.as_deref() == Some(shepherd.name());
     if let Some(agent) = agents.iter().find(named) {
-        return Ok(Live::Here(agent.pane_id.clone()));
+        return Ok(Sighting::Told(Live::Here(agent.pane_id.clone())));
     }
-    let Some((place, shell)) = shepherd.place() else {
-        return Ok(Live::Gone);
+    let Some((place, shell)) = shepherd.recorded_place()? else {
+        return Ok(Sighting::Told(Live::Gone));
     };
-    let here = herdr.socket().as_deref() == Some(place.socket.as_path())
+    let here = socket().as_deref() == Some(place.socket.as_path())
         && agents.iter().any(|a| a.pane_id == place.pane);
     let claude_runs = process::live(procs, Some(place.process)).is_some();
-    // The shell outlives a Claude restarted in it; a pane id reused later runs another.
-    let in_its_shell = match process::live(procs, shell) {
-        Some(shell) if here && !claude_runs => herdr.shell_pid(&place.pane)? == Some(shell.pid),
-        _ => false,
-    };
-    Ok(match (here && (claude_runs || in_its_shell), claude_runs) {
-        (true, _) if named_other_than(&agents, &place.pane, shepherd.name()) => Live::Gone,
-        (true, _) => Live::Here(place.pane),
-        (false, true) => Live::Elsewhere(place),
-        (false, false) => Live::Gone,
+    if here && named_other_than(agents, &place.pane, shepherd.name()) {
+        return Ok(Sighting::Told(Live::Gone));
+    }
+    Ok(match (here, claude_runs, process::live(procs, shell)) {
+        (true, true, _) => Sighting::Told(Live::Here(place.pane)),
+        (false, true, _) => Sighting::Told(Live::Elsewhere(place)),
+        // The shell outlives a Claude restarted in it; a pane id reused later runs another.
+        (true, false, Some(shell)) => Sighting::InShell {
+            pane: place.pane,
+            shell,
+        },
+        _ => Sighting::Told(Live::Gone),
     })
 }
 

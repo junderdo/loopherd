@@ -71,6 +71,7 @@ mod shepherd_mail;
 mod shepherd_pane;
 mod shepherd_restart;
 mod shepherd_resume;
+mod shepherds;
 mod skill;
 mod spawn;
 mod stall;
@@ -326,7 +327,8 @@ enum Command {
         #[arg(long, conflicts_with = "name")]
         startup: bool,
     },
-    /// List ledger members by herd with herdr's live status; read-only.
+    /// List the shepherds, then ledger members by herd, with herdr's live
+    /// status; read-only.
     /// Exits 2 when herdr is unreachable, or 3 when its `agent list` reply is
     /// malformed, showing every status as unknown.
     Status {
@@ -381,9 +383,9 @@ enum Command {
         json: bool,
     },
     /// The herd view as a live TUI, refreshed every 2s. Read-only except that
-    /// Enter focuses the selected agent's pane in herdr, `t` saves the theme it
+    /// Enter focuses the selected agent's or shepherd's pane in herdr, `t` saves the theme it
     /// switches to as `view.theme` in config.toml, `s` focuses the
-    /// shepherd or, run in a pane, starts one beside the view as `view.layout`
+    /// selected row's shepherd or, run in a pane, starts one beside the view as `view.layout`
     /// places it, and `v` moves a shepherd in the view's tab to the other
     /// layout, saving it as `view.layout`.
     View {
@@ -2569,6 +2571,13 @@ fn run_status(
         Some(&subagents),
         &authority.watch_locks(),
         &away::read(elsewhere, ledger, None),
+        Some(&shepherds::Shepherds {
+            herds: authority.herds(),
+            checks: Some(shepherds::Checks {
+                record: authority.shepherd(),
+                procs: &process::ProcFs,
+            }),
+        }),
     )?;
     print!("{}", out.stdout);
     for line in out.stderr.lines() {
@@ -2643,6 +2652,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
     let dirs = tui::Dirs {
         herds,
         local_mailboxes: report::local::dir(&state),
+        watch_locks: authority.watch_locks(),
         config,
         // A popup with no readable cwd still opens, its `s` taking the default.
         cwd: match &view_pane {

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use super::gates::Gates;
 use super::mail::{Mail, Why};
 use super::theme::Theme;
-use crate::herd_view::{Member, Stray};
+use crate::herd_view::{Member, Shepherd, Stray};
 use crate::report::{Body, Stop};
 
 /// `time` is how long it has held its status, blank when unseen.
@@ -77,6 +77,20 @@ pub fn member(
         lines.push(Line::default());
         lines.push(Line::styled(heading, theme.report(kind)));
         lines.extend(text.lines().map(linked));
+    }
+    lines
+}
+
+/// `status` is its STATUS cell, and `time` as for [`member`].
+pub fn shepherd(shepherd: &Shepherd, status: &str, time: &str) -> Vec<Line<'static>> {
+    let covered = &shepherd.herds;
+    let mut lines = vec![
+        Line::raw(format!("{status} {time}").trim_end().to_string()),
+        Line::raw(format!("herds {}", covered.join(", "))),
+    ];
+    let place = crate::shepherds::place(shepherd);
+    if !place.is_empty() {
+        lines.push(Line::raw(format!("pane {place}")));
     }
     lines
 }

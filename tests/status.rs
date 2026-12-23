@@ -307,7 +307,8 @@ fn status_counts_each_backlog_herds_claimable_and_unready_tasks() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         format!(
-            "idle  claimable unknown (source failed ({EXITED}: 3): first … boom), 0 unready\n\
+            "shepherds\n  shepherd  not live  3 herds\n\
+             idle  claimable unknown (source failed ({EXITED}: 3): first … boom), 0 unready\n\
              prs  2 claimable, 2 unready\n  lh-1  blocked  -  -  w1:t1/w1:p1\n\
              +0 strays (live in herdr, not in loopherd's ledger)\n"
         )
@@ -395,7 +396,7 @@ fn a_bad_git_timeout_warns_and_status_still_counts() {
         .unwrap();
 
     assert!(
-        String::from_utf8_lossy(&out.stdout).starts_with("prs  1 claimable, 1 unready\n"),
+        String::from_utf8_lossy(&out.stdout).contains("\nprs  1 claimable, 1 unready\n"),
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );

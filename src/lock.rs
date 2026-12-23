@@ -332,6 +332,26 @@ pub fn live_holder(path: &Path) -> Option<u32> {
     recorded_holder(path).and_then(still_running)
 }
 
+/// Whether the process `path` records still runs, without taking the lock, so
+/// a watch arming meanwhile isn't refused. No file, or a record its holder
+/// cleared, is none; fails when the record can't be read or checked.
+pub fn holder_runs(path: &Path) -> io::Result<bool> {
+    let file = match unfollowed(OpenOptions::new().read(true)).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() == 0 {
+        return Ok(false);
+    }
+    let checkable = |holder: &Holder| meta.is_file() && holder.start.is_some();
+    match read_record(&file).filter(checkable) {
+        Some(holder) => Ok(still_running(holder).is_some()),
+        None => Err(io::Error::other("it records no holder that can be checked")),
+    }
+}
+
 /// `holder`'s pid if it still has its recorded start; a record from before
 /// starts were recorded can't be checked, so it names no one.
 fn still_running(holder: Holder) -> Option<u32> {
@@ -1040,5 +1060,26 @@ mod tests {
 
         assert!(Lock::adopt(open_at(&path)).unwrap().is_none());
         assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
+    }
+
+    #[test]
+    fn holder_runs_tells_a_held_a_released_a_missing_and_an_unreadable_lock_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.lock");
+        assert!(!holder_runs(&path).unwrap(), "missing");
+
+        let held = Lock::try_take(open(&path).unwrap()).unwrap().unwrap();
+        assert!(holder_runs(&path).unwrap(), "held");
+        drop(held);
+        assert!(!holder_runs(&path).unwrap(), "released");
+
+        std::fs::write(&path, format!("{} 1\n", std::process::id())).unwrap();
+        assert!(!holder_runs(&path).unwrap(), "its holder was killed");
+
+        for unreadable in ["garbled", "12\n"] {
+            std::fs::write(&path, unreadable).unwrap();
+            assert!(holder_runs(&path).is_err(), "{unreadable}");
+        }
+        assert!(holder_runs(dir.path()).is_err(), "a directory");
     }
 }

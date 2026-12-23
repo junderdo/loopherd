@@ -31,18 +31,20 @@ use ratatui::{Frame, Terminal};
 
 use crate::authority::{Authority, ShepherdRecord};
 use crate::herd;
-use crate::herd_view::{Member, Options, RunningSubagent, Stray};
+use crate::herd_view::{Member, Options, RunningSubagent, Shepherd, ShepherdState, Stray};
 use crate::herdr::events::Subscriber;
 use crate::herdr::{AgentStatus, Herdr};
 use crate::ledger::Ledger;
 use crate::pause::Pauses;
 use crate::shepherd_pane::{self, Summoned, Switch, ViewPane};
+use crate::shepherds::{Checks, Shepherds, mark_watched};
 use crate::status::{
     Read, Subagents, aligned, mark_lead_waits, read, row, sections, stray_lines, widths,
 };
+use crate::watch::WatchLocks;
 use gates::Gates;
 use mail::{Mail, Waiting, waiting};
-use since::{Since, Staleness, staleness};
+use since::{Since, Staleness, Unwatched, staleness};
 use theme::{Palette, Theme};
 use title::Outlines;
 use watcher::{Signal, Watch, watch};
@@ -85,9 +87,17 @@ pub enum Request {
     Read(Options),
     Focus(String),
     SaveTheme(Palette),
-    /// `s`, with the selected row's herd.
-    Shepherd(Option<String>),
+    Shepherd(Summon),
     SwitchLayout,
+}
+
+/// Which shepherd `s` brings up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Summon {
+    /// The one whose row is selected.
+    Named(String),
+    /// The one over the selected row's herd, or the view's cwd without one (D360).
+    Over(Option<String>),
 }
 
 pub enum Response {
@@ -104,6 +114,7 @@ pub struct Dirs {
     /// The mailboxes' directory on this machine, for the paths a warning names.
     pub local_mailboxes: PathBuf,
     pub herds: herd::Paths,
+    pub watch_locks: WatchLocks,
     /// config.toml, where a theme picked with `t` is saved.
     pub config: PathBuf,
     /// The pane `s` splits a shepherd off; `None` in a popup, which has no pane.
@@ -130,7 +141,23 @@ pub fn serve(
                 store: authority.paused(),
                 herds: authority.herds(),
             };
-            let read = read(herdr, ledger, &pauses, options, Some(&subagents)).map(|mut read| {
+            let shepherds = Shepherds {
+                herds: &*dirs.herds.definitions,
+                checks: Some(Checks {
+                    record: authority.shepherd(),
+                    procs: &crate::process::ProcFs,
+                }),
+            };
+            let read = read(
+                herdr,
+                ledger,
+                &pauses,
+                options,
+                Some(&subagents),
+                Some(&shepherds),
+            )
+            .map(|mut read| {
+                mark_watched(&mut read.view, &dirs.watch_locks);
                 // Unreadable herd files are already reported by `Outlines`.
                 mark_lead_waits(&mut read.view, Some(&dirs.herds), SystemTime::now());
                 let mut mail = Mail::read(authority.mailboxes(), &dirs.local_mailboxes, &read.view);
@@ -147,8 +174,13 @@ pub fn serve(
             Response::Focus(pane, result)
         }
         Request::SaveTheme(palette) => save_theme(&dirs.config, palette),
-        Request::Shepherd(herd) => {
-            let name = shepherd_pane::shepherd_for(&dirs.herds, herd.as_deref(), &dirs.cwd);
+        Request::Shepherd(summon) => {
+            let name = match summon {
+                Summon::Named(name) => name,
+                Summon::Over(herd) => {
+                    shepherd_pane::shepherd_for(&dirs.herds, herd.as_deref(), &dirs.cwd)
+                }
+            };
             let named = (name != crate::context::SHEPHERD).then(|| authority.shepherd().of(&name));
             let summoned = shepherd_pane::summon(
                 herdr,
@@ -285,6 +317,7 @@ pub struct App {
     outlines: Outlines,
     gates: Gates,
     since: Since,
+    unwatched: Unwatched,
     selected: usize,
     /// The selected row's identity, to keep it selected as rows re-sort.
     selected_key: Option<Key>,
@@ -308,11 +341,13 @@ pub struct App {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
+    Shepherd(String),
     Member(String),
     Stray(String),
 }
 
 enum Target<'a> {
+    Shepherd(&'a Shepherd),
     Member(&'a Member),
     Stray(&'a Stray),
 }
@@ -320,6 +355,7 @@ enum Target<'a> {
 impl Target<'_> {
     fn key(&self) -> Key {
         match self {
+            Target::Shepherd(s) => Key::Shepherd(s.name.clone()),
             Target::Member(m) => Key::Member(m.name.clone()),
             Target::Stray(s) => Key::Stray(s.pane.clone()),
         }
@@ -385,6 +421,7 @@ impl App {
             outlines: Outlines::default(),
             gates: Gates::default(),
             since: Since::default(),
+            unwatched: Unwatched::default(),
             selected: 0,
             selected_key: None,
             message: None,
@@ -452,6 +489,7 @@ impl App {
                 self.polled = Some(now);
                 let (read, mail, outlines, gates) = *result?;
                 self.since = self.since.observe(&read.view, now);
+                self.unwatched = self.unwatched.observe(&read.view, now);
                 let events: HashSet<_> = mail
                     .events(&read.view)
                     .into_iter()
@@ -468,7 +506,9 @@ impl App {
                     .selected_key
                     .as_ref()
                     .and_then(|key| self.keys_in_order().iter().position(|k| k == key));
-                self.select(kept.unwrap_or(self.selected));
+                let opened = self.selected_key.is_none();
+                let first = opened.then(|| self.first_agent()).flatten();
+                self.select(kept.or(first).unwrap_or(self.selected));
             }
             Response::Focus(_, Ok(())) => {}
             Response::Focus(pane, Err(e)) => self.message = Some(format!("focus {pane}: {e:#}")),
@@ -532,7 +572,7 @@ impl App {
             KeyCode::Char('s') if self.summoning => {}
             KeyCode::Char('s') => {
                 self.summoning = true;
-                return Some(Request::Shepherd(self.selected_herd()));
+                return Some(Request::Shepherd(self.summon()));
             }
             KeyCode::Char('v') => return Some(Request::SwitchLayout),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
@@ -798,7 +838,8 @@ impl App {
     /// agent, or only idle leads of herds that are all paused.
     fn at_rest(&self) -> Option<&'static str> {
         let read = self.read.as_ref()?;
-        let targets = self.targets();
+        let mut targets = self.targets();
+        targets.retain(|t| !matches!(t, Target::Shepherd(_)));
         if targets.is_empty() {
             return Some("the herd is quiet");
         }
@@ -832,6 +873,14 @@ impl App {
 
     fn detail(&self, now: Instant) -> Option<Detail> {
         Some(match self.targets().get(self.selected)? {
+            Target::Shepherd(s) => Detail {
+                title: s.name.clone(),
+                lines: detail::shepherd(
+                    s,
+                    &self.shepherd_status(s),
+                    &time(self.since.of_shepherd(s, now)),
+                ),
+            },
             Target::Member(m) => {
                 let time = time(self.since.of(&m.name, now));
                 Detail {
@@ -897,6 +946,31 @@ impl App {
         self.targets().iter().map(Target::key).collect()
     }
 
+    /// The first member or stray, which the view opens on: the human's next
+    /// step is there more often than on a shepherd's row.
+    fn first_agent(&self) -> Option<usize> {
+        let targets = self.targets();
+        targets
+            .iter()
+            .position(|t| !matches!(t, Target::Shepherd(_)))
+    }
+
+    fn summon(&self) -> Summon {
+        match &self.selected_key {
+            Some(Key::Shepherd(name)) => Summon::Named(name.clone()),
+            _ => Summon::Over(self.selected_herd()),
+        }
+    }
+
+    /// A shepherd's STATUS cell.
+    fn shepherd_status(&self, shepherd: &Shepherd) -> String {
+        let status = crate::shepherds::label(shepherd);
+        match self.unwatched.warns(shepherd) {
+            true => format!("{status}, no watch"),
+            false => status.into(),
+        }
+    }
+
     /// The herd whose section holds the selected row.
     fn selected_herd(&self) -> Option<String> {
         let Some(Key::Member(name)) = &self.selected_key else {
@@ -915,6 +989,21 @@ impl App {
     fn focus(&mut self) -> Option<Request> {
         let targets = self.targets();
         let refusal = match targets.get(self.selected)? {
+            Target::Shepherd(s) => match &s.state {
+                ShepherdState::Live { pane, .. } => return Some(Request::Focus(pane.clone())),
+                ShepherdState::Elsewhere { .. } => format!(
+                    "{} runs in {}, outside this herdr",
+                    s.name,
+                    crate::shepherds::place(s)
+                ),
+                ShepherdState::NotLive => {
+                    format!("{} isn't live; press s to start it", s.name)
+                }
+                ShepherdState::Unknown => format!(
+                    "can't tell whether {} is live; press s to focus or start it",
+                    s.name
+                ),
+            },
             Target::Member(m) if m.gone => {
                 format!("{} is gone; `loopherd revive` can bring it back", m.name)
             }
@@ -934,23 +1023,25 @@ impl App {
         self.targets()
             .into_iter()
             .filter_map(|t| match t {
+                Target::Shepherd(s) => s.pane().map(str::to_string),
                 Target::Member(m) => m.tab.as_ref().map(|_| m.pane.clone()),
                 Target::Stray(s) => Some(s.pane.clone()),
             })
             .collect()
     }
 
-    /// Members in display order, then listed strays.
+    /// The shepherds, members in display order, then listed strays.
     fn targets(&self) -> Vec<Target<'_>> {
         let Some(read) = &self.read else {
             return vec![];
         };
+        let shepherds = read.view.shepherds.iter().map(Target::Shepherd);
         let members = sections(&read.view)
             .into_iter()
             .flat_map(|(_, members)| members)
             .map(Target::Member);
         let strays = read.view.strays.agents.iter().flatten().map(Target::Stray);
-        members.chain(strays).collect()
+        shepherds.chain(members).chain(strays).collect()
     }
 
     /// Lines under the panels: the gone legend, mail, outline and herdr problems,
@@ -991,7 +1082,45 @@ impl App {
         notes
     }
 
-    /// The herd tables and strays; `marked` adds [`REVIEWER_RUNNING`] to
+    /// The shepherds' rows, above the herds; `None` with no herd files.
+    fn shepherds_panel(&self, now: Instant) -> Option<Panel> {
+        let shepherds = &self.read.as_ref()?.view.shepherds;
+        let cells: Vec<Vec<String>> = shepherds
+            .iter()
+            .map(|s| {
+                vec![
+                    s.name.clone(),
+                    self.shepherd_status(s),
+                    time(self.since.of_shepherd(s, now)),
+                    crate::shepherds::herd_count(s),
+                    crate::shepherds::place(s),
+                ]
+            })
+            .collect();
+        let mut widths = widths(&cells);
+        let time_width = widths.get_mut(2)?;
+        *time_width = (*time_width).max(TIME_WIDTH);
+        let rows: Vec<Row> = cells
+            .iter()
+            .enumerate()
+            .map(|(target, cells)| Row {
+                line: Line::raw(format!(" {}", aligned(cells, &widths))),
+                target: Some(target),
+            })
+            .collect();
+        let title = Line::styled(" shepherds ", Modifier::BOLD);
+        let widest = rows.iter().map(|r| r.line.width()).max().unwrap_or(0);
+        let width = (widest.max(title.width()) + 2).min(u16::MAX as usize) as u16;
+        Some(Panel {
+            title,
+            rows,
+            width,
+            least: width,
+            table: false,
+        })
+    }
+
+    /// The shepherds, herd tables and strays; `marked` adds [`REVIEWER_RUNNING`] to
     /// each STATUS a lead's reviewer checks.
     fn panels(&self, now: Instant, marked: bool) -> Vec<Panel> {
         let Some(read) = &self.read else {
@@ -1085,8 +1214,8 @@ impl App {
             now.saturating_duration_since(at).as_millis() / TICK.as_millis()
         }) as usize;
         let branch = if gauged { GAUGE + 2 } else { GAUGE + 1 };
-        let mut panels = vec![];
-        let mut target = 0;
+        let mut panels: Vec<Panel> = self.shepherds_panel(now).into_iter().collect();
+        let mut target = view.shepherds.len();
         for (i, ((((name, members), cells), gauges), reviews)) in sections
             .iter()
             .zip(&cells)
@@ -2207,14 +2336,30 @@ max = 3
         Dirs {
             local_mailboxes: mailboxes.into(),
             herds: plain_herds(),
+            watch_locks: WatchLocks::in_dir(mailboxes),
             config: "/nonexistent/config.toml".into(),
             view_pane: None,
             cwd: "/repo".into(),
         }
     }
 
-    /// [`serve`] with `authority` keeping its mailboxes where `dirs` says.
+    /// [`serve_whole`] without the shepherds' box, which would push down the
+    /// member tables that most tests here lay out.
     fn serve_in(
+        request: Request,
+        herdr: &FakeHerdr,
+        authority: MemAuthority,
+        dirs: &Dirs,
+    ) -> Response {
+        let mut response = serve_whole(request, herdr, authority, dirs);
+        if let Response::Read(_, Ok(read)) = &mut response {
+            read.0.view.shepherds.clear();
+        }
+        response
+    }
+
+    /// [`serve`] with `authority` keeping its mailboxes where `dirs` says.
+    fn serve_whole(
         request: Request,
         herdr: &FakeHerdr,
         authority: MemAuthority,
@@ -6897,5 +7042,234 @@ max = 3
                 .any(|l| l.starts_with(&format!("last gate {} failed", &world.head("lh-1")[..7]))),
             "{failed:#?}"
         );
+    }
+
+    impl TwoShepherds {
+        /// Reads into `app` as a poll at `now` does.
+        fn poll(&self, app: &mut App, herdr: &FakeHerdr, now: Instant) {
+            let request = app.request_read(now);
+            let mail = quiet_mail(&self.ledger);
+            let dirs = Dirs {
+                local_mailboxes: mail.path().into(),
+                watch_locks: WatchLocks::in_dir(self.root.path()),
+                ..self.dirs(None, "/src/cards")
+            };
+            let authority = MemAuthority::new(self.ledger.clone()).herds_in(self.root.path());
+            app.apply(serve_whole(request, herdr, authority, &dirs), now)
+                .unwrap();
+        }
+
+        fn app(&self, herdr: &FakeHerdr, now: Instant) -> App {
+            let mut app = App::new(Options::default(), truecolor());
+            self.poll(&mut app, herdr, now);
+            app
+        }
+
+        fn lock(&self, file: &str) -> std::path::PathBuf {
+            self.root.path().join(file)
+        }
+    }
+
+    fn default_live(status: AgentStatus) -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(Some("shepherd"), "w4:p12", status))
+    }
+
+    fn select_shepherd(app: &mut App, name: &str) {
+        let key = Key::Shepherd(name.into());
+        let index = app.keys_in_order().iter().position(|k| *k == key);
+        app.select(index.unwrap_or_else(|| panic!("no row for {name}")));
+    }
+
+    fn shepherd_row(app: &App, now: Instant, name: &str) -> String {
+        let shown = text(&render_at(app, now, 90, 40));
+        let row = shown.iter().find(|l| l.starts_with(&format!("{name} ")));
+        row.unwrap_or_else(|| panic!("no row for {name} in {shown:#?}"))
+            .clone()
+    }
+
+    #[test]
+    fn the_shepherds_box_sits_above_the_herds_with_how_long_a_live_one_held_its_status() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        let mut app = world.app(&default_live(AgentStatus::Idle), t0);
+        world.poll(&mut app, &default_live(AgentStatus::Working), t0 + POLL);
+        let now = t0 + POLL + Duration::from_secs(3 * 60);
+
+        let shown = text(&render_at(&app, now, 90, 40));
+
+        let top = shown.iter().position(|l| l.starts_with("╭ shepherds ─"));
+        let herd = shown.iter().position(|l| l.starts_with("╭ caelumwise "));
+        assert!(top.unwrap() < herd.unwrap(), "{shown:#?}");
+        assert_eq!(
+            shepherd_row(&app, now, "shepherd"),
+            "shepherd         working   for 3m   1 herd  w4:p12"
+        );
+        assert_eq!(
+            shepherd_row(&app, now, "shepherd-caelum"),
+            "shepherd-caelum  not live           1 herd"
+        );
+    }
+
+    #[test]
+    fn a_live_shepherd_shows_no_watch_once_its_lock_is_unheld_for_over_60s() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        let herdr = default_live(AgentStatus::Working);
+        let mut app = world.app(&herdr, t0);
+        let shows = |app: &App, now| shepherd_row(app, now, "shepherd").contains("no watch");
+
+        world.poll(&mut app, &herdr, t0 + Duration::from_secs(60));
+        assert!(!shows(&app, t0 + Duration::from_secs(65)), "at 60s");
+
+        world.poll(&mut app, &herdr, t0 + Duration::from_secs(61));
+        let now = t0 + Duration::from_secs(61);
+        assert_eq!(
+            shepherd_row(&app, now, "shepherd"),
+            "shepherd         working, no watch           1 herd  w4:p12"
+        );
+        assert!(!shepherd_row(&app, now, "shepherd-caelum").contains("no watch"));
+    }
+
+    #[test]
+    fn a_watch_re_armed_within_60s_shows_nothing_and_starts_the_count_again() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        let herdr = both_shepherds_live();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut app = world.app(&herdr, t0);
+        let hold = |file: &str| {
+            let file = crate::lock::open(&world.lock(file)).unwrap();
+            crate::lock::Lock::try_take(file).unwrap().unwrap()
+        };
+
+        let held = [hold("watch.lock"), hold("watch-shepherd-caelum.lock")];
+        world.poll(&mut app, &herdr, at(50));
+        world.poll(&mut app, &herdr, at(120));
+        drop(held);
+        world.poll(&mut app, &herdr, at(130));
+        world.poll(&mut app, &herdr, at(190));
+
+        for name in ["shepherd", "shepherd-caelum"] {
+            let row = shepherd_row(&app, at(190), name);
+            assert!(!row.contains("no watch"), "{row}");
+        }
+        world.poll(&mut app, &herdr, at(191));
+        for name in ["shepherd", "shepherd-caelum"] {
+            let row = shepherd_row(&app, at(191), name);
+            assert!(row.contains("no watch"), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_watch_lock_that_cant_be_read_shows_no_warning() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        std::fs::write(world.lock("watch.lock"), "garbled").unwrap();
+        std::fs::create_dir(world.lock("watch-shepherd-caelum.lock")).unwrap();
+        let herdr = both_shepherds_live();
+        let mut app = world.app(&herdr, t0);
+        let now = t0 + Duration::from_secs(600);
+        world.poll(&mut app, &herdr, now);
+
+        for name in ["shepherd", "shepherd-caelum"] {
+            let row = shepherd_row(&app, now, name);
+            assert!(!row.contains("no watch"), "{row}");
+        }
+    }
+
+    #[test]
+    fn the_view_opens_on_the_first_member_and_k_reaches_the_shepherds() {
+        let (world, now) = (two_shepherds(), Instant::now());
+        let mut app = world.app(&both_shepherds_live(), now);
+        assert_eq!(app.selected_key, Some(Key::Member("cw-1".into())));
+
+        app.press(KeyCode::Char('k'), now);
+        assert_eq!(
+            app.selected_key,
+            Some(Key::Shepherd("shepherd-caelum".into()))
+        );
+        let shown = text(&render_at(&app, now, 90, 40)).join("\n");
+        assert!(shown.contains("herds caelumwise"), "{shown}");
+
+        world.poll(&mut app, &both_shepherds_live(), now + POLL);
+        assert_eq!(
+            app.selected_key,
+            Some(Key::Shepherd("shepherd-caelum".into()))
+        );
+    }
+
+    #[test]
+    fn enter_on_a_shepherds_row_focuses_a_live_one_and_else_says_to_press_s() {
+        let (world, now) = (two_shepherds(), Instant::now());
+        let mut app = world.app(&default_live(AgentStatus::Idle), now);
+
+        select_shepherd(&mut app, "shepherd");
+        assert_eq!(
+            app.press(KeyCode::Enter, now),
+            Some(Request::Focus("w4:p12".into()))
+        );
+
+        select_shepherd(&mut app, "shepherd-caelum");
+        assert_eq!(app.press(KeyCode::Enter, now), None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("shepherd-caelum isn't live; press s to start it")
+        );
+    }
+
+    #[test]
+    fn enter_on_a_shepherd_that_cant_be_checked_doesnt_call_it_not_live() {
+        let (world, now) = (two_shepherds(), Instant::now());
+        let mut herdr = default_live(AgentStatus::Idle);
+        herdr.unreachable = true;
+        let mut app = world.app(&herdr, now);
+        assert!(shepherd_row(&app, now, "shepherd").contains("unknown"));
+
+        select_shepherd(&mut app, "shepherd");
+        assert_eq!(app.press(KeyCode::Enter, now), None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("can't tell whether shepherd is live; press s to focus or start it")
+        );
+    }
+
+    #[test]
+    fn s_on_a_shepherds_row_brings_up_that_one_not_the_one_the_cwd_names() {
+        let (world, now) = (two_shepherds(), Instant::now());
+        let herdr = default_live(AgentStatus::Idle);
+        let view = herdr.add_tab("w1", "view", std::path::Path::new("/repo"), true);
+        let dirs = world.dirs(Some(&view), "/src/caelum");
+        let mut app = world.app(&herdr, now);
+        let mut press_s = |name: &str| {
+            select_shepherd(&mut app, name);
+            let request = app.press(KeyCode::Char('s'), now).unwrap();
+            let authority = MemAuthority::new(world.ledger.clone()).herds_in(world.root.path());
+            app.apply(serve_whole(request, &herdr, authority, &dirs), now)
+                .unwrap();
+            app.message.clone().unwrap()
+        };
+
+        assert_eq!(press_s("shepherd"), "s: shepherd, live in w4:p12");
+        assert_eq!(herdr.focused(), ["w4:p12"]);
+
+        let shown = press_s("shepherd-caelum");
+        assert!(
+            shown.starts_with("s: shepherd-caelum, started in "),
+            "{shown}"
+        );
+        assert_eq!(herdr.started()[0].name, "shepherd-caelum");
+    }
+
+    #[test]
+    fn a_shepherd_is_no_stray_and_leaves_the_quiet_herd_quiet() {
+        let now = Instant::now();
+        let world = TwoShepherds {
+            ledger: MemLedger::default(),
+            ..two_shepherds()
+        };
+        let app = world.app(&both_shepherds_live(), now);
+
+        let shown = text(&render_at(&app, now, 90, 40)).join("\n");
+
+        assert!(shown.contains("╭ +0 strays "), "{shown}");
+        assert!(shown.contains("the herd is quiet"), "{shown}");
+        assert!(shown.contains("nothing waiting on you"), "{shown}");
+        assert_eq!(app.panes(), ["w1:p5", "w7:pZ"]);
     }
 }
