@@ -201,6 +201,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   revoked device fails with `device_name_taken`; pick another.
   A paired phone that scans a new code keeps its pairing: the page opens
   its herds, says which name it is paired as, and leaves the code unspent.
+  If the page can't check that pairing (no network, or a server error), it
+  says so above the pairing form, keeps the pairing, and offers **Check again**.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
