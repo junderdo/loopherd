@@ -5687,18 +5687,23 @@ fn on_a_terminal_a_local_tracker_without_github_takes_enter_as_none() {
 
 #[test]
 fn a_default_branch_the_herds_shell_commands_cant_hold_is_refused() {
-    let fixture = Fixture::new(&["acme"]);
-    fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "a{b}"}}"#);
+    for branch in ["a{b}", "it's"] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json(
+            "repo.json",
+            &format!(r#"{{"defaultBranchRef": {{"name": "{branch}"}}}}"#),
+        );
 
-    let out = fixture.init(&[]);
+        let out = fixture.init(&[]);
 
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("init takes a branch of letters, digits and - _ . / only"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert!(!fixture.herds().join("widgets.toml").exists());
+        assert_eq!(out.status.code(), Some(1), "{branch}");
+        assert!(
+            text(&out.stderr).contains("init takes a branch of letters, digits and - _ . / only"),
+            "{}",
+            text(&out.stderr)
+        );
+        assert!(!fixture.herds().join("widgets.toml").exists(), "{branch}");
+    }
 }
 
 impl Fixture {
@@ -7466,8 +7471,8 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Mark <path> ready' -- '<path>'`".into(),
         "- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`".into(),
-        "Keep each `<path>` inside its single quotes,\nwriting any `'` in the path as `'\\''`:".into(),
-        "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
+        "Keep each `<path>`\nand `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,".into(),
+        "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7662,6 +7667,10 @@ fn diff_with_groom_shows_the_groom_template_init_would_add() {
 /// The local groom prompt's `form` line for `path`, with the prefix and
 /// suffix it says every command takes.
 fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
+    local_groom_line_saying(fixture, form, path, "<what's missing>")
+}
+
+fn local_groom_line_saying(fixture: &Fixture, form: &str, path: &str, comment: &str) -> String {
     let prompt = groom(fixture)["prompt"].as_str().unwrap().to_string();
     let between = |start: &str, end: &str| {
         let from = prompt
@@ -7675,9 +7684,10 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let command = between(&format!("- {form}: `"), "`");
     let command = command.split("  # <reason>").next().unwrap();
     format!("{prefix}{command}{suffix}")
-        .replace("<path>", &path.replace('\'', r"'\''"))
         .replace("{{", "{")
         .replace("}}", "}")
+        .replace("<path>", &path.replace('\'', r"'\''"))
+        .replace("<what's missing>", &comment.replace('\'', r"'\''"))
 }
 
 fn origin_main(fixture: &Fixture) -> String {
@@ -8070,6 +8080,25 @@ fn local_groom_lines_on_a_path_with_a_quote_or_a_dollar_edit_and_commit_it_runni
             }
         }
     }
+}
+
+#[test]
+fn a_local_needs_spec_line_writes_its_comment_as_is_running_nothing() {
+    let comment = r#"It's unclear what $(touch PWNED) or `touch PWNED` does to "$HOME" \ {x}"#;
+    let fixture = local_groom_fixture(LOCAL_ISSUES);
+    let issue = fixture.repo().join(LOGIN);
+
+    let out = run_batch_line(
+        &fixture,
+        &local_groom_line_saying(&fixture, "needs spec", LOGIN, comment),
+    );
+
+    assert_ok(&out);
+    for dir in [fixture.root.path().to_path_buf(), fixture.repo()] {
+        assert!(!dir.join("PWNED").exists(), "{}", dir.display());
+    }
+    let after = fs::read_to_string(&issue).unwrap();
+    assert!(after.ends_with(&format!("\n{comment}\n")), "{after}");
 }
 
 #[test]

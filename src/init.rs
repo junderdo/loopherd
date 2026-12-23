@@ -294,10 +294,11 @@ const LOCAL_GROOM_READ: &str = "issue file at the path it prints";
 const LOCAL_GROOM_FORMS: &str = "\
 Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- '<path>' || (echo 'not run: check out @BRANCH@ with no unpushed commits or edits to <path>' >&2; false)) && `
 and end it, before any `# <reason>`, with ` && git push -q origin HEAD:@BRANCH@`, so it commits only
-its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `<path>` inside its single quotes,
-writing any `'` in the path as `'\\''`:
+its own edit, on an up-to-date @BRANCH@ with nothing unpushed. Keep each `<path>`
+and `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,
+whatever the Groom section says of double quotes:
 - mark ready: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' @READY_FOR_AGENT@' @STATUS_AWK@) && git commit -qm 'Mark <path> ready' -- '<path>'`
-- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`
+- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`
 - close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 @STATUS_AWK@) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`";
 /// Sets the first Status line above `## Comments` (appending one when there is
 /// none) to `value`, or appends `value` to it; POSIX awk, CRLF kept. `BINMODE=3`
