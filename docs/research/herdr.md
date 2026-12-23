@@ -474,8 +474,9 @@ missing (`doctor::herdr_lookalikes`). Read from the live install scripts on
   install.ps1 890). A shell opened before the install keeps its old PATH, so
   doctor also probes both `Programs` dirs.
 - **The Windows hard link** canonicalizes to its own path, so doctor's
-  `same_file` doesn't tie `hc.exe` to `herdr-core.exe`. It names both, the
-  `hc` hedged.
+  `same_file` compares file identity instead: volume serial and file index on
+  Windows, device and inode on Unix. That ties `hc.exe` to `herdr-core.exe`,
+  and doctor names only `herdr-core.exe`.
 - **Install dir overrides.** `HC_INSTALL_DIR` (core) and `HERDR_INSTALL_DIR`
   (CLI) move the install dir, and `HERDR_HOME` moves the Windows CLI's
   releases (install.ps1 lines 5, 715-731). Doctor reads none of them.
