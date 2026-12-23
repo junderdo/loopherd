@@ -46,15 +46,15 @@ per session naming the file; fix it (`loopherd herds` validates both).
 Before handing off, a member that verifies PRs removes the `<scratch>/pr<n>/`
 directories of PRs that already merged or closed (see After merge in `loopherd docs task-life`): first
 gather a merged PR's minors and nits if not yet gathered, once any
-post-merge verification finishes (if one is still running, skip that
-PR's cleanup and list its directory under State as needing that
-verification rerun), then stop (TaskStop) every background
-shell or Monitor still running for that PR's
-review, then remove its worktrees and the directory. It also lists
+post-merge verification finishes, then stop (TaskStop) every background
+shell or Monitor still running for that PR's review, then remove its
+worktrees and the directory. If a post-merge verification is still
+running, still stop (TaskStop) its verifier and every background shell or
+Monitor for that PR, but skip the gathering and the removal, and list the
+directory under State as needing that verification rerun. It also lists
 each one still in use by absolute path under State, naming each PR's
 current review file and whether its minors and nits are gathered. A
-restart gets a new
-`<scratch>`, so the successor removes those listed directories the same way
+restart gets a new `<scratch>`, so the successor removes those listed directories the same way
 once their PRs merge or close.
 
 The handoff file has a fixed outline, and leaves out what's already in the

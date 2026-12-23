@@ -34,10 +34,10 @@ verification to finish, so its minors are gathered too. Gather from
 every round's review file, not only the last one, into one follow-up
 and one PR comment marked non-blocking for the nits. First check for
 everything an earlier gathering can leave: a follow-up citing PR <n>, a
-question to the human listing its follow-up minors, a comment routing its
-minors into the member's next PR, and a nit comment on PR <n>; file only
-what's missing, since a restart
-before the handoff leaves no record of a gathering. The
+question to the human listing its follow-up minors, a comment on the card
+(on PR <n> where the tracker has no comments) routing its minors into the
+member's next PR, and a nit comment on PR <n>; file only what's missing,
+since a restart before the handoff leaves no record of a gathering. The
 follow-up goes where Review rounds below says:
 one follow-up task per PR, or the member's next PR in the same card's
 stack; with `new_tasks` off, a question to the human. Later rounds don't
@@ -144,9 +144,10 @@ every round's review file, not only the last one, into one follow-up
 and one nit comment marked non-blocking; the follow-up is routed as
 above, and nits are not tasks. First check for everything an earlier
 gathering can leave: a follow-up citing PR <n>, a question to the human
-listing its follow-up minors, a comment routing its minors into the
-member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no
-record of a gathering. Later rounds don't repeat
+listing its follow-up minors, a comment on the card (on PR <n> where the
+tracker has no comments) routing its minors into the member's next PR, and
+a nit comment on PR <n>; file only what's missing, since a restart before
+the handoff leaves no record of a gathering. Later rounds don't repeat
 earlier rounds' minors and
 nits, so a failed round's live only in its file. Your handoff records
 each PR whose minors and nits are gathered, so a restarted lead doesn't
