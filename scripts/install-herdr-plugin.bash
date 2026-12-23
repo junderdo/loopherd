@@ -104,7 +104,7 @@ offer_herdr_plugin() {
     echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
   fi
   if [[ "$want" == ask ]]; then
-    read -r -p "$question [Y/n] " answer || answer=
+    read -r -p "$question [Y/n] " answer || answer=n # Ctrl-D is no
     [[ "$answer" != [nN]* ]] || {
       echo "skipped loopherd's herdr plugin"
       [[ -n "${herdr_plugin_installed:-}" ]] || record_extra herdr-plugin no

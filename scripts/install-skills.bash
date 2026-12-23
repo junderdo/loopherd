@@ -83,7 +83,7 @@ offer_skills() {
   fi
   skills_list_overlaps "$skills_dir"
   if [[ "$want" == ask ]]; then
-    read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [Y/n] " answer || answer=
+    read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [Y/n] " answer || answer=n # Ctrl-D is no
     [[ "$answer" != [nN]* ]] || { echo "skipped the $skills_plugin plugin"; record_extra skills no; return 0; }
   fi
   # Bun on macOS fails on a terminal stdin (kqueue EINVAL). Neither call asks: the plugin's marketplace entry

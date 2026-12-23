@@ -324,6 +324,15 @@ function Test-SkipLeadDefaults([string]$Loopherd) {
     return $LASTEXITCODE -ne 2
 }
 
+# False for a release from before install-summary, which refuses it as a usage
+# error, exit 2.
+function Test-InstallSummary([string]$Loopherd) {
+    # As in Test-SkipLeadDefaults.
+    $ErrorActionPreference = "Continue"
+    & $Loopherd install-summary --help 2>&1 | Out-Null
+    return $LASTEXITCODE -ne 2
+}
+
 function Install-Loopherd {
     if ($env:OS -ne "Windows_NT") { Fail "install.ps1 is for Windows; use install.sh on Linux or macOS" }
     if ($env:LOOPHERD_UPDATE -eq "1") {
@@ -407,8 +416,10 @@ function Install-Loopherd {
             }
         }
         # Without Git Bash or under an update no offer ran, so the summary says none were offered.
-        & $loopherd install-summary --binary $loopherd --release $tag --extras $summary
-        if ($LASTEXITCODE -ne 0) { Say "couldn't print the summary" }
+        if (Test-InstallSummary $loopherd) {
+            & $loopherd install-summary --binary $loopherd --release $tag --extras $summary
+            if ($LASTEXITCODE -ne 0) { Say "couldn't print the summary" }
+        }
         Say "next: loopherd start"
         # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
         & $loopherd doctor

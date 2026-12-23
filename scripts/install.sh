@@ -52,6 +52,14 @@ run_setup() {
   "$bin_dir/loopherd" setup "$@" </dev/null
 }
 
+# A pinned release from before install-summary refuses it as a usage error,
+# exit 2; --help finds that out, and it then prints no summary.
+print_summary() {
+  "$bin_dir/loopherd" install-summary --help </dev/null >/dev/null 2>&1 || [ $? -ne 2 ] || return 0
+  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" --release "$tag" \
+    --extras "$work/extras-summary" </dev/null
+}
+
 need_tools() {
   if command -v curl >/dev/null; then
     fetch=curl
@@ -216,8 +224,7 @@ main() {
 
   warn_missing
   # An update offers no extras, so the summary says none were offered.
-  "$bin_dir/loopherd" install-summary --binary "$bin_dir/loopherd" --release "$tag" \
-    --extras "$work/extras-summary" </dev/null || say "couldn't print the summary"
+  print_summary || say "couldn't print the summary"
   say "next: loopherd start"
   # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
   "$bin_dir/loopherd" doctor </dev/null || true
