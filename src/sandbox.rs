@@ -1135,6 +1135,7 @@ fn start(
             ..lead.clone()
         };
         let set = |path: &Option<String>| path.clone().filter(|p| !p.is_empty());
+        let _keeping = crate::broker::hold_keep(paths, name)?;
         // An unreadable record hides the PATH the broker serves, so it owes a restart too.
         let changed = match Lead::kept(paths, name) {
             Ok(before) => before.is_some_and(|before| set(&before.path) != set(&kept.path)),
@@ -1147,9 +1148,9 @@ fn start(
         } else {
             crate::broker::owe_restart_for_kept(paths, name, kept_path.as_deref())?;
         }
-        let file = lead_file(paths, name);
-        std::fs::write(&file, serde_json::to_string_pretty(&kept)? + "\n")
-            .with_context(|| format!("write {}", file.display()))?;
+        // Replaced whole, so a keep killed or failing here leaves the old record readable.
+        let record = serde_json::to_string_pretty(&kept)? + "\n";
+        crate::broker::write_replacing(&lead_file(paths, name), &record)?;
         write_private(&mcp, &mcp_text).with_context(|| format!("write {}", mcp.display()))
     };
     if paths.native_windows {
