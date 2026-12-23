@@ -7,13 +7,15 @@ nothing to a first herd at work.
 ## Install
 
 You need herdr running and Claude Code (`claude`) logged in. The latest
-release:
+release, on Linux, macOS or WSL2:
 
 ```bash
 curl -fsSL https://junderdo.dev/loopherd/install.sh | sh
 ```
 
-Or from source, with a Rust toolchain:
+On Windows, use the PowerShell install in
+[Installing loopherd](install.md#windows). Or from source, on Linux, macOS
+or WSL2, with a Rust toolchain:
 
 ```bash
 git clone https://github.com/junderdo/loopherd.git
@@ -21,8 +23,8 @@ cd loopherd
 scripts/install
 ```
 
-Both put `~/.local/bin/loopherd` in place and add loopherd's Claude hooks
-and skill. [Installing loopherd](install.md) has the requirements, the
+Each adds loopherd's Claude hooks and skill; on Linux and macOS the binary
+is `~/.local/bin/loopherd`. [Installing loopherd](install.md) has the requirements, the
 extras each installer offers, and updating.
 
 ## Four terms

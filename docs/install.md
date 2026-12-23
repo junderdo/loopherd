@@ -87,10 +87,15 @@ irm https://github.com/junderdo/loopherd/releases/latest/download/install.ps1 | 
 It checks the release against its `SHA256SUMS` and unpacks it into its own
 folder, `%LOCALAPPDATA%\Programs\loopherd\vX.Y.Z`. The `bin` junction
 beside that folder points at the current release, and the installer puts
-`bin` on your user `Path`, so open a new terminal to run `loopherd` by name.
-It removes older releases' folders, except one whose `loopherd.exe` is
-still running. Then it does what `install.sh` does, running the extras'
-offers through Git Bash; without Git Bash it skips them.
+`bin` on your user `Path`. It removes every other release's folder, newer
+ones included, except one whose `loopherd.exe` is still running. Then it
+does what `install.sh` does, running the extras' offers through Git Bash;
+without Git Bash it skips them.
+
+After a first install, open a new terminal and restart herdr's server from
+it. A terminal or server already running keeps its old `Path`, so herdr's
+panes may not find `loopherd`; reopening herdr's client leaves the old
+server running.
 
 It takes no options. To pin a release:
 
@@ -102,9 +107,14 @@ The variable stays set in that PowerShell window; `$env:LOOPHERD_NO_SPLASH = '1'
 skips the splash. **Update:** `loopherd update`, as [above](#from-a-release).
 
 Windows herds are trusted herds with no sandbox
-([D248](decisions/D248.md)); a lead runs there under
-`[lead] sandbox = "prefer"`, guarded by its tool hook alone
-([D276](decisions/D276.md)).
+([D248](decisions/D248.md)). A lead won't start there under the default,
+`[lead] sandbox = "require"`, and `loopherd doctor` fails on its herd until
+you set `prefer`, which runs the lead guarded by its tool hook alone
+([D276](decisions/D276.md)):
+
+```powershell
+loopherd herd set <herd> lead.sandbox "'prefer'"
+```
 
 ### When Group Policy blocks `loopherd update`
 
@@ -127,7 +137,8 @@ says so and prints both ways to install the release:
 
 ## From source
 
-For contributors, or for the latest `main`. Also needs `git`, a
+For contributors, or for the latest `main`, on Linux, macOS or WSL2;
+Windows has no source install. Also needs `git`, a
 [Rust toolchain](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/).
 
@@ -273,10 +284,11 @@ they do nothing:
   for a handoff.
 - **A lead's**, besides: they deny the commands its switches leave to you,
   and record that you answered its question.
-- **A shepherd's**, once a watch or handoff has recorded it: they record
-  its stops, follow its session across `/clear`, giving the new session the
-  handoff it wrote, and, once it stops after a handoff, start the wait that
-  restarts it in its pane, which your next prompt there cancels.
+- **A shepherd's**, once its `loopherd watch` has printed a `shepherd
+  handoff` line, which records its pane and session: they record its stops,
+  follow its session across `/clear`, giving the new session the handoff it
+  wrote, and, once it stops after a handoff, start the wait that restarts it
+  in its pane, which your next prompt there cancels.
   `loopherd config set shepherd.self_restart false` turns the restart off
   (`loopherd docs handoffs`).
 - **One loopherd labelled**, with a member's question, say: your next
@@ -323,6 +335,21 @@ loopherd install-allows --remove    # the same
 rm ~/.local/bin/loopherd
 ```
 
+On Windows, with every `loopherd` stopped (views, watches, leads' brokers),
+in PowerShell:
+
+```powershell
+loopherd install-hook --remove
+loopherd install-allows --remove
+cmd /c rmdir "$env:LOCALAPPDATA\Programs\loopherd\bin"
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\loopherd"
+```
+
+Remove `bin` first, as here: it is a junction, and a recursive delete can
+follow it into the release it points at. Then delete the
+`Programs\loopherd\bin` entry from your user `Path`, under "Edit environment
+variables for your account" in Windows' settings.
+
 Agent types an installer copied are yours to remove: the files listed in
 `$XDG_STATE_HOME/loopherd/agents.sha256`, then that file.
 
@@ -366,6 +393,21 @@ neither, gives the same warning.
 The plugin adds a `loopherd: herd status` action and a `loopherd: open herd view`
 action, which opens `loopherd view` in a popup over most of the screen;
 `q` or Escape quits the view and closes the popup.
+
+### Updating the plugin
+
+`loopherd update` doesn't move the plugin. After a release install, run the
+installer again and say yes to its offer, or install over the plugin at the
+new tag, with `herdr-plugin-windows` on Windows:
+
+```bash
+herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
+```
+
+`herdr plugin update loopherd` refetches the ref the plugin was installed
+at, so one pinned to a tag never reaches a newer release with it, though
+`loopherd doctor` may name it as the fix. It is the update for a plugin
+installed without `--ref`, as a source install's is.
 
 ### Key bindings
 

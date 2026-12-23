@@ -162,8 +162,9 @@ On a terminal it also asks whether to add three optional templates: `groom`
 domain and prototype tasks) and `grill-batch` (runs grilling tasks marked
 for batch mode unattended). Off a terminal they are left out unless named:
 `--with groom`, `--with wayfinding`, `--with grill-batch`.
-`loopherd herd upgrade` offers them to a herd written without them. A herd
-name too long for a template's member names goes without that template.
+`loopherd herd upgrade` offers them to a herd written without them. When a
+herd name is too long for a template's member names, init skips that
+question, and refuses the template when `--with` names it.
 
 Its printed steps also cover adding an origin remote and writing by hand a
 repo file init left alone (a symlinked `AGENTS.md`, a doc that would land

@@ -104,13 +104,16 @@ the summary says which.
 - On Linux, macOS and WSL2 the binary is `~/.local/bin/loopherd`; put
   `~/.local/bin` on `PATH`.
 - On Windows each release unpacks into its own folder under
-  `%LOCALAPPDATA%\Programs\loopherd`, and the installer puts that folder's
-  `bin` junction on your user `Path`.
+  `%LOCALAPPDATA%\Programs\loopherd`, and the installer puts the `bin`
+  junction beside those folders, which points at the current release, on
+  your user `Path`. A terminal or herdr server already running keeps its
+  old `Path`: open a new terminal and restart herdr's server from it, or
+  herdr's panes may not find `loopherd`.
 - The installers take no options. Pin a release with
   `LOOPHERD_VERSION=vX.Y.Z` in front of `sh`, or `$env:LOOPHERD_VERSION`
   on Windows.
 
-From source (needs `git`, [Rust](https://rustup.rs/) and
+From source, on Linux, macOS or WSL2 (needs `git`, [Rust](https://rustup.rs/) and
 [`jq`](https://jqlang.github.io/jq/download/)):
 
 ```bash
@@ -122,10 +125,12 @@ scripts/install
 Update and check:
 
 ```bash
-loopherd update                 # --check only looks
-herdr plugin update loopherd    # if you installed the herdr plugin
+loopherd update    # --check only looks
 loopherd doctor
 ```
+
+`loopherd update` doesn't move the herdr plugin;
+[docs/install.md](docs/install.md#updating-the-plugin) says how to.
 
 [docs/install.md](docs/install.md) has the extras, unattended installs,
 `loopherd setup`, a second machine and
@@ -134,9 +139,10 @@ loopherd doctor
 ### Windows notes
 
 Windows herds are trusted herds with no sandbox
-([D248](docs/decisions/D248.md)); a lead runs there under
-`[lead] sandbox = "prefer"`, guarded by its tool hook alone
-([D276](docs/decisions/D276.md)).
+([D248](docs/decisions/D248.md)). A lead won't start there until you set
+`sandbox = "prefer"` in the herd file's `[lead]` table, which runs it
+guarded by its tool hook alone ([D276](docs/decisions/D276.md));
+`loopherd doctor` fails on a herd that still needs it.
 
 A Group Policy execution policy can block `loopherd update`, though not the
 one-line install; [docs/install.md](docs/install.md#windows) has the two
@@ -157,7 +163,8 @@ asks before running it. Run it again after each step:
 
 1. **Readiness**: `loopherd doctor`'s checks, each failure with its fix.
 2. **A herd**: `loopherd init` writes the herd file, asking for what it
-   can't infer.
+   can't infer. Follow the steps it prints: fill in each `(fill in)`
+   placeholder it lists, then review and commit the repo files it added.
 3. **Claude's trust**: run `claude` in the repo once and accept the trust
    dialog.
 4. **A shepherd**: `loopherd view` opens in a new herdr tab with the
