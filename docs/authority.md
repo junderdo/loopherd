@@ -503,6 +503,9 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
 - **Name.** The host's lead stays `lead-<herd>`; a joined machine's is
   `lead-<herd>-<host>`, which must fit a member name (at most 32 of a-z,
   0-9, `_` and `-`), else `lead` refuses and says to set a shorter `host`.
+  A name another herd's lead has or had refuses too, as herd `alpha` on
+  `laptop` and herd `alpha-laptop` on the host both give
+  `lead-alpha-laptop`.
   Its record carries `host = <label>` and reaches the host through
   `loopherd host`'s outbox.
 - **One per host.** A second `lead` on the same host refuses, naming the
@@ -581,7 +584,7 @@ a lead starts on the machine that runs `lead`.
 While a machine hosting members is disconnected, the herd's host waits for
 it ([D382](decisions/D382.md)). Feed leaves a member's `after_merge` and
 retire for its next run, and a lead's `tell`, `retire`, `release` or
-`restart` on one exits 6, running nothing; the member keeps its slot.
+`restart` on one exits 6, running nothing; the member keeps its host's slot.
 `status`, on any machine, says so:
 
 ```text

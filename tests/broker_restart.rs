@@ -383,6 +383,35 @@ fn broker_restart_with_no_broker_running_starts_one() {
 }
 
 #[test]
+fn a_broker_starts_and_can_say_why_it_failed_while_the_temp_dir_is_unusable() {
+    let world = World::new();
+    drop(world.broker());
+    let missing = world.root.path().join("no-such-dir");
+    let restart = || {
+        let mut cmd = world.loopherd(None, &["broker-restart", "lead-k"]);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            cmd.env(name, &missing);
+        }
+        cmd.output().unwrap()
+    };
+
+    let started = stdout(&restart());
+
+    assert!(
+        started.starts_with("started lead-k's broker: pid "),
+        "{started}"
+    );
+    assert!(world.serving());
+
+    fs::write(world.config().join("config.toml"), "[max]\nk = 0\n").unwrap();
+    let err = String::from_utf8_lossy(&restart().stderr).into_owned();
+    assert!(
+        err.contains(": feed can't tell where to reserve names: "),
+        "{err}"
+    );
+}
+
+#[test]
 fn broker_restart_from_a_leads_pane_is_refused_and_leaves_its_broker_alone() {
     let world = World::new();
     let mut broker = world.broker();
@@ -944,6 +973,32 @@ fn the_startup_check_fails_naming_a_config_toml_the_broker_cant_read() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
         err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_broker_that_fails_at_start_says_why_to_whoever_started_it() {
+    let world = World::new();
+    let config = world.config();
+    fs::create_dir_all(config.join("sandbox")).unwrap();
+    fs::write(
+        config.join("sandbox/lead-k.lead.json"),
+        r#"{"herd": "k", "args": []}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(config.join("herds")).unwrap();
+    fs::write(config.join("herds/k.toml"), "repo = \"/\"\n").unwrap();
+    fs::write(config.join("config.toml"), "[max]\nk = 0\n").unwrap();
+
+    let out = world.run(None, &["broker-restart", "lead-k"]);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("it exited at once")
+            && err.contains(": feed can't tell where to reserve names: ")
+            && err.contains("config.toml"),
         "{err}"
     );
 }

@@ -14,7 +14,8 @@ use brokers::Broker;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const URL: &str = "https://desktop.lan:7443";
+/// No resolver answers `.invalid` (RFC 2606), so no test reaches a real host.
+const URL: &str = "https://desktop.invalid:7443";
 
 const HERDR: &str = r#"#!/bin/sh
 case "$1 $2" in
@@ -104,6 +105,26 @@ impl Laptop {
         synced["self_hosted"] = json!(self_hosted);
         fs::write(path, synced.to_string()).unwrap();
         self
+    }
+
+    /// Makes the herd's repo a checkout with one commit, on an origin of its own.
+    fn make_repo_with_origin(&self) {
+        let origin = self.root.path().join("origin.git");
+        let origin = origin.display().to_string();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(self.repo())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q", "--bare", "-b", "main", &origin]);
+        git(&["init", "-q", "-b", "main"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "x"]].concat());
+        git(&["remote", "add", "origin", &origin]);
+        git(&["push", "-q", "-u", "origin", "main"]);
     }
 
     fn config(&self) -> PathBuf {
@@ -293,7 +314,7 @@ fn retire_release_and_revive_of_a_desktop_member_refuse_naming_its_host() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
         assert!(
-            err.contains("pr-1 runs on desktop.lan; run it there"),
+            err.contains("pr-1 runs on desktop.invalid; run it there"),
             "{args:?}: {err}"
         );
     }
@@ -312,7 +333,7 @@ fn a_desktop_member_from_the_fold_holds_its_name_but_no_slot_here() {
     let out = laptop.run(&["add", "alpha", "pr", "1"], "");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("pr-1 runs on desktop.lan"), "{err}");
+    assert!(err.contains("pr-1 runs on desktop.invalid"), "{err}");
     assert!(laptop.ledger()["pr-1"].is_null());
     let members: Vec<_> = verbs(&laptop.outbox())
         .into_iter()
@@ -347,7 +368,7 @@ fn a_name_the_desktop_reused_is_refused_before_a_tab_is_created() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     let calls = fs::read_to_string(calls).unwrap_or_default();
     assert!(!calls.contains("tab create"), "{calls}");
-    assert!(err.contains("pr-1 runs on desktop.lan"), "{err}");
+    assert!(err.contains("pr-1 runs on desktop.invalid"), "{err}");
     assert_eq!(laptop.ledger(), ledger);
 }
 
@@ -359,7 +380,10 @@ fn a_name_the_desktop_reused_is_read_as_the_desktops_member() {
         let out = laptop.run(args, "");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
-        assert!(err.contains("pr-1 runs on desktop.lan"), "{args:?}: {err}");
+        assert!(
+            err.contains("pr-1 runs on desktop.invalid"),
+            "{args:?}: {err}"
+        );
     }
 }
 
@@ -590,13 +614,43 @@ fn a_lead_on_a_joined_machine_is_planned_here_named_for_this_host() {
     assert!(said.starts_with("name lead-alpha-laptop\n"), "{said}");
     assert!(laptop.outbox().is_empty());
 
-    let out = laptop.run(&["lead", "alpha", "--host", "desktop.lan"], "");
+    let out = laptop.run(&["lead", "alpha", "--host", "desktop.invalid"], "");
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "loopherd lead: --host desktop.lan: a lead starts on the machine that runs `lead`; \
-         run it on desktop.lan\n"
+        "loopherd lead: --host desktop.invalid: a lead starts on the machine that runs `lead`; \
+         run it on desktop.invalid\n"
     );
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn a_lead_started_on_a_joined_machine_queues_its_record_for_the_authority() {
+    let laptop = Laptop::with_herd(
+        json!({}),
+        "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n",
+    );
+    laptop.make_repo_with_origin();
+
+    let mut lead = laptop.loopherd();
+    let out = brokers::leashed(&mut lead)
+        .args(["lead", "alpha"])
+        .output()
+        .unwrap();
+
+    succeeded(&out);
+    let record = &laptop.ledger()["lead-alpha-laptop"];
+    assert_eq!(record["role"], "lead", "{record}");
+    assert_eq!(record["host"], "laptop", "{record}");
+    let queued = laptop.outbox();
+    assert!(
+        verbs(&queued).contains(&("member_set", "lead-alpha-laptop")),
+        "{queued:?}"
+    );
+    let set = queued
+        .iter()
+        .rfind(|line| line["body"]["verb"] == "member_set")
+        .unwrap();
+    assert_eq!(&set["body"]["record"], record);
 }
 
 #[test]
@@ -626,7 +680,7 @@ fn feed_in_this_machines_lead_goes_to_its_broker_here_and_a_persons_to_the_herds
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(!err.contains("broker"), "{err}");
-    assert!(err.contains("look up desktop.lan:7443"), "{err}");
+    assert!(err.contains("look up desktop.invalid:7443"), "{err}");
 }
 
 #[test]
@@ -680,6 +734,31 @@ fn feed_in_this_machines_lead_fails_naming_a_config_toml_it_cant_read() {
         "{err}"
     );
     assert!(laptop.outbox().is_empty());
+}
+
+#[test]
+fn feed_in_this_machines_lead_fails_naming_a_config_toml_broken_since_its_broker_started() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": laptop_lead(Value::Null)});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let _broker = Broker::start(
+        laptop.loopherd(),
+        &laptop.config(),
+        "lead-alpha-laptop",
+        "alpha",
+    );
+    let config = format!("authority = {URL:?}\nhost = \"laptop\"\n[max]\nalpha = 0\n");
+    fs::write(laptop.config().join("config.toml"), config).unwrap();
+
+    let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p-lead")], &["feed", "alpha"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("feed can't tell where to reserve names") && err.contains("config.toml"),
+        "{err}"
+    );
 }
 
 fn laptop_lead(process: Value) -> Value {
@@ -865,7 +944,7 @@ fn a_joined_machine_reads_its_own_members_pane_and_refuses_a_desktop_members_nam
     assert_eq!(laptop.outbox(), queued);
     assert_eq!(
         String::from_utf8_lossy(&desktops.stderr),
-        "loopherd read: refused: pr-1 runs on desktop.lan; run it there\n"
+        "loopherd read: refused: pr-1 runs on desktop.invalid; run it there\n"
     );
     assert_eq!(desktops.status.code(), Some(1));
     assert!(desktops.stdout.is_empty());

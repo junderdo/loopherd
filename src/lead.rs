@@ -8,10 +8,12 @@ use anyhow::{Context, Result, bail};
 use crate::broker::{LockHeld, StartBroker};
 use crate::herd::{Paths, Switches, lead_config, plan};
 use crate::herdr::Herdr;
-use crate::ledger::{Ledger, Role};
+use crate::ledger::{AgentRecord, Ledger, Role};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{self, Probe};
-use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, spawn};
+use crate::spawn::{
+    Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, is_member_name, spawn,
+};
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
@@ -262,6 +264,9 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             existing.name
         );
     }
+    if let Some(held) = entries.get(&name) {
+        refuse_another_herds_lead(held, &req.herd, joined.is_some())?;
+    }
     if entries.get(&name).is_some_and(|e| !e.retired) {
         bail!("{name} is already in the ledger as another member; retire it first");
     }
@@ -295,6 +300,29 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             started_by: crate::requester::Requester::host(paths.config_dir()).started_by(),
         }),
     })
+}
+
+/// Refuses a name that is or was another herd's lead's, as `lead-<herd>-<host>`
+/// can equal `lead-<other herd>`: taking it would continue that lead's mailbox
+/// and history, and keep that herd from starting its own lead again.
+fn refuse_another_herds_lead(held: &AgentRecord, herd: &str, joined: bool) -> Result<()> {
+    let Some(other) = held.herd.as_deref().filter(|other| *other != herd) else {
+        return Ok(());
+    };
+    if !held.may_be_lead() {
+        return Ok(());
+    }
+    let on = (held.host.as_deref())
+        .map(|host| format!(" on {host}"))
+        .unwrap_or_default();
+    let fix = match joined {
+        true => "set another `host` in config.toml and join the authority again",
+        false => "give this herd another name",
+    };
+    bail!(
+        "{} is the name of herd {other}'s lead{on}, so herd {herd}'s can't take it; {fix}",
+        held.name
+    )
 }
 
 fn refuse_kept_linked_worktree(repo: &Path, name: &str, herd: &str) -> Result<()> {
@@ -361,28 +389,24 @@ fn with_review_rounds(mut prompt: Prompt) -> Result<Prompt> {
 
 /// `lead-<herd>`, failing unless that is a valid member name.
 pub fn lead_name(herd: &str) -> Result<String> {
-    let valid = herd.len() <= 27
-        && herd
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !valid {
+    let name = format!("lead-{herd}");
+    if !is_member_name(&name) {
         bail!(
             "herd {herd:?} can't name a lead: lead-<herd> must match [a-z][a-z0-9_-]{{0,31}}, \
              so the herd name must be at most 27 of a-z, 0-9, _ and -"
         );
     }
-    Ok(format!("lead-{herd}"))
+    Ok(name)
 }
 
 /// The lead a machine joined to its herd's authority starts, named for
 /// `host`, as the herd's host's lead holds `lead-<herd>`.
 fn joined_lead_name(herd: &str, host: &str) -> Result<String> {
+    if host.is_empty() {
+        bail!("this host has no label to name {herd}'s lead here; set `host` in config.toml");
+    }
     let name = format!("lead-{herd}-{host}");
-    let valid = name.len() <= 32
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !valid {
+    if !is_member_name(&name) {
         bail!(
             "this host, {host}, can't name {herd}'s lead here: {name} must match \
              [a-z][a-z0-9_-]{{0,31}}; set a shorter `host` of a-z, 0-9, _ and - in config.toml"
@@ -5074,6 +5098,77 @@ mod tests {
         ledger.0.insert(laptop_lead.name.clone(), laptop_lead);
 
         assert_eq!(lead_in(&setup, &mut ledger).unwrap(), "lead-h");
+    }
+
+    #[test]
+    fn a_lead_name_another_herds_lead_held_on_another_host_is_refused_even_once_retired() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        setup.copy_herd("h-laptop");
+        let mut laptop_lead = lead_on("laptop", "lead-h-laptop", &setup);
+        laptop_lead.retired = true;
+        let mut ledger = MemLedger::default();
+        ledger
+            .0
+            .insert(laptop_lead.name.clone(), laptop_lead.clone());
+        let paths = setup.paths();
+
+        let started = lead(
+            &herdr(),
+            &mut ledger,
+            &FileMailboxes::in_state(paths.state_dir()),
+            &paths,
+            &request_for("h-laptop"),
+            Some("w1"),
+        )
+        .unwrap_err();
+        let planned = dry_run(
+            &herdr(),
+            &ledger,
+            &paths,
+            &request_for("h-laptop"),
+            Some("w1"),
+        )
+        .unwrap_err();
+
+        for err in [started, planned] {
+            assert_eq!(
+                format!("{err:#}"),
+                "lead-h-laptop is the name of herd h's lead on laptop, so herd h-laptop's \
+                 can't take it; give this herd another name"
+            );
+        }
+        assert_eq!(ledger.0["lead-h-laptop"], laptop_lead);
+    }
+
+    #[test]
+    fn a_joined_lead_is_refused_the_name_of_another_herds_lead_on_the_herds_host() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut desktop_lead = lead_on("desktop", "lead-h-laptop", &setup);
+        desktop_lead.herd = Some("h-laptop".into());
+        desktop_lead.retired = true;
+        let mut ledger = joined_ledger(&setup, "laptop", &[desktop_lead]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "lead-h-laptop is the name of herd h-laptop's lead on desktop, so herd h's can't \
+             take it; set another `host` in config.toml and join the authority again"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_with_an_empty_label_is_refused_a_lead() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = joined_ledger(&setup, "", &[]);
+
+        let err = lead_in(&setup, &mut ledger).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "this host has no label to name h's lead here; set `host` in config.toml"
+        );
+        assert!(ledger.entries().unwrap().is_empty());
     }
 
     #[test]
