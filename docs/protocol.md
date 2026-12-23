@@ -889,8 +889,8 @@ wait that long gives up on the write instead; `loopherd` gives up when
 `retry_after_ms` is over 30 s. Either may come as the HTTP
 answer to the upgrade of the socket a write was opened for, or as a frame
 naming the write's `write_id`, after which the socket stays open.
-The cloud authority refuses an event body over 1 MiB of JSON with
-`quota_exceeded`, until its 64 KB beta cap (D279, D341).
+The cloud authority refuses an event body over 65,536 bytes of JSON with
+`quota_exceeded` (D458).
 `loopherd authority serve` keeps no caps and never sends either.
 
 | `code` | HTTP | On the socket | When |
@@ -913,7 +913,7 @@ The cloud authority refuses an event body over 1 MiB of JSON with
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event, or one of a herd's state from a device that isn't its publisher |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host` |
-| `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write would go over a cap; not retried |
+| `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
