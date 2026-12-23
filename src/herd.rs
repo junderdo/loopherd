@@ -1274,7 +1274,7 @@ pub fn context_limit(
     let limit = own.as_ref().map(|(limit, _)| *limit);
     let mut session = crate::context::effective_limit(limit, &config_file(paths), model)?;
     if let (Some(grown), Some((_, table))) = (&mut session.grown, own) {
-        grown.set = format!("loopherd herd set {table}.context_limit");
+        grown.own_set = Some(format!("loopherd herd set {table}.context_limit"));
     }
     Ok(session)
 }
