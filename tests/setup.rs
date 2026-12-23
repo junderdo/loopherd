@@ -203,6 +203,20 @@ fn enter_keeps_a_limit_already_set_and_writes_no_shepherd_limit() {
 }
 
 #[test]
+fn an_unset_shepherd_limit_shows_the_percentage_it_follows() {
+    let text = "default_context_limit = \"65%\"\n";
+    let config = Config::new(Some(text));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "\n\n") else {
+        return;
+    };
+
+    let (_, shepherd) = out.split_once("shepherd.context_limit: ").unwrap();
+    assert!(shepherd.contains("[65%]"), "{out}");
+    assert_eq!(config.text().unwrap(), text);
+}
+
+#[test]
 fn enter_on_an_unset_limit_shows_and_saves_tokens_at_a_set_window() {
     for (window, tokens, shown) in [
         (400_000, 250_000, "[250000]"),
