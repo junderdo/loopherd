@@ -58,7 +58,7 @@ case "$1 $2" in
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
 # As gh's own --jq: a null result is a blank line, any jq error exits 1, and
-# lines end LF, which -b keeps a Windows jq to.
+# lines end LF, which -b keeps a Windows jq to. -b needs jq 1.7 or later.
 jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || exit 1
 "#;
 
