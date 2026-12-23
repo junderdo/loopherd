@@ -99,9 +99,10 @@ re-arm, since only a lead that handed off on `<herd> drained` is forced
 (`loopherd docs revive`). A `handoff` without that label, followed by
 `paused` stops and no `finished` or `start`, is a lead that ran `restart
 --self` with its watch up (or forgot the label): `loopherd tell` it to
-stop its watch and background shells and end its turn, so the waiter
-restarts it, or run `loopherd restart <name>` once its stop reads
-`finished`.
+stop its watch and background shells and end its turn. The waiter then
+restarts it only if one is still running (a `restart --self` within its 30
+minutes); otherwise run `loopherd restart <name>` yourself once its stop
+reads `finished`.
 
 For anyone else, wait for its `finished` line, then `loopherd
 restart <name>`. It
