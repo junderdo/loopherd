@@ -390,6 +390,86 @@ fn a_joined_laptops_herds_shows_its_own_max_for_a_herd() {
     assert!(out.contains("\n  max: 3 (this host)\n"), "{out}");
 }
 
+/// A desktop whose herd `alpha` records `acme` and has a prompt writing `{gh_account}`.
+fn desktop_whose_prompt_names_its_account() -> Machine {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(
+        desktop.config().join("herds/alpha.toml"),
+        "repo = \"/r\"\ngh_account = \"acme\"\n\
+         [template.pr]\nparams = []\nprompt = \"push as {gh_account}\"\n",
+    )
+    .unwrap();
+    desktop
+}
+
+/// A laptop joined to `desktop` at `url` that acts as `lapuser` in herd `alpha`.
+fn laptop_acting_as_lapuser(desktop: &Machine, url: &str) -> Machine {
+    let laptop = Machine::new();
+    join_from(&laptop, desktop, url);
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{joined}[gh_accounts]\nalpha = \"lapuser\"\n"),
+    )
+    .unwrap();
+    laptop
+}
+
+#[test]
+fn a_joined_laptops_herds_shows_the_account_it_acts_as_or_says_why_it_cant() {
+    let desktop = desktop_whose_prompt_names_its_account();
+    let (_served, url) = serve(&desktop);
+    let laptop = laptop_acting_as_lapuser(&desktop, &url);
+
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("\n  gh account: lapuser (this host)\n"),
+        "{out}"
+    );
+    assert!(!err.contains("aren't shown"), "{err}");
+
+    let without_a_home = laptop
+        .loopherd(&["herds"])
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap();
+
+    let out = String::from_utf8_lossy(&without_a_home.stdout);
+    let err = String::from_utf8_lossy(&without_a_home.stderr);
+    assert_eq!(without_a_home.status.code(), Some(0), "{out}{err}");
+    assert!(out.contains("alpha"), "{out}");
+    assert!(!out.contains("gh account:"), "{out}");
+    let warning = "loopherd herds: warning: this machine's gh accounts and maxes aren't shown: ";
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+}
+
+#[test]
+fn a_joined_laptops_doctor_checks_the_account_of_the_authoritys_herd() {
+    let desktop = desktop_whose_prompt_names_its_account();
+    let (_served, url) = serve(&desktop);
+    let laptop = laptop_acting_as_lapuser(&desktop, &url);
+    fakes::executable(&laptop.bin().join("gh"), "#!/bin/sh\nexit 1\n");
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+
+    let checks: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let account = (checks["checks"].as_array().unwrap().iter())
+        .find(|check| check["name"] == "herd alpha gh account")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(
+        account["detail"],
+        "lapuser isn't logged in to gh on laptop; run gh auth login, \
+         or set [gh_accounts] alpha in config.toml",
+        "{account}"
+    );
+}
+
 #[test]
 fn a_joined_laptop_reads_the_desktops_herds_live() {
     let desktop = desktop_with_a_herd();

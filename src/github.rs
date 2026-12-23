@@ -383,18 +383,20 @@ impl GhCli {
 }
 
 /// The token this machine's gh holds for `login`, from `gh auth token --user`;
-/// `None` when gh holds none, or there's no gh.
-pub fn token_for(login: &str) -> Option<String> {
-    GhCli::default().token_for(login)
+/// `None` when gh holds none. Errs when gh can't be run or doesn't answer in time.
+pub fn token_for(login: &str) -> Result<Option<String>> {
+    GhCli::default().token_for(login, HEAD_TIMEOUT)
 }
 
 impl GhCli {
-    fn token_for(&self, login: &str) -> Option<String> {
+    fn token_for(&self, login: &str, deadline: Duration) -> Result<Option<String>> {
         let args = ["auth", "token", "--user", login];
         let dir = crate::dirs::lasting(crate::dirs::env);
-        let output = self.run(&dir, &args, HEAD_TIMEOUT).ok()??;
+        let Some(output) = self.run(&dir, &args, deadline)? else {
+            bail!("no GitHub CLI (gh) on PATH");
+        };
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !token.is_empty()).then_some(token)
+        Ok((output.status.success() && !token.is_empty()).then_some(token))
     }
 }
 
@@ -863,8 +865,30 @@ mod tests {
              echo 'no oauth token found for github.com account other' >&2\nexit 1\n",
         );
 
-        assert_eq!(gh.token_for("lapuser").as_deref(), Some("gho_1"));
-        assert_eq!(gh.token_for("other"), None);
+        let token_for = |login| gh.token_for(login, HEAD_TIMEOUT).unwrap();
+        assert_eq!(token_for("lapuser").as_deref(), Some("gho_1"));
+        assert_eq!(token_for("other"), None);
+    }
+
+    #[test]
+    fn a_gh_that_hangs_or_is_missing_is_an_error_and_not_a_login_it_lacks() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        crate::test_fakes::executable(&gh.program, "#!/bin/sh\nsleep 30\n");
+        let missing = GhCli {
+            program: dir.path().join("no-gh"),
+        };
+
+        let hung = gh.token_for("lapuser", Duration::from_millis(200));
+        let absent = missing.token_for("lapuser", HEAD_TIMEOUT);
+
+        assert_eq!(
+            format!("{:#}", hung.unwrap_err()),
+            "gh auth token didn't answer in time"
+        );
+        assert_eq!(
+            format!("{:#}", absent.unwrap_err()),
+            "no GitHub CLI (gh) on PATH"
+        );
     }
 
     #[test]

@@ -614,14 +614,17 @@ Every gh account in a template's prompt is written `{gh_account}`, which
 - when gh holds no token for the account:
   `<login> isn't logged in to gh on <host>; run gh auth login, or set
   [gh_accounts] <herd> in config.toml`;
+- when gh is missing or doesn't answer in time:
+  `couldn't ask gh on <host> for <login>'s token: <why>`;
 - a template whose prompt runs `gh auth token --user <X>` or assigns
-  `--assignee <X>` for another login: `template <t>'s prompt names <X>;
+  `--assignee <X>` for another login, in any form gh takes (`--assignee=<X>`,
+  `-a <X>`, `-u <X>`, a comma list): `template <t>'s prompt names <X>;
   write {gh_account} so it pushes as <login> on <host>`. `@me` and
   placeholders such as `{requested_by}` are fine.
 
 `doctor` on a joined machine checks each herd set up there (a `[repos]` or
 `[gh_accounts]` entry, or a live member) whose prompts use `{gh_account}`.
-`herd <herd> gh account` fails when gh lacks the account. It warns when
+`herd <herd> gh account` fails when gh lacks the account or can't be asked. It warns when
 GitHub says the account can't push to the repo, or when it couldn't ask.
 
 ## 9. Steer from a phone

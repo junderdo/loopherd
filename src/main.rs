@@ -1876,7 +1876,13 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         println!("no herds on {url}");
     }
     // The synced copy `add` reads, so the account shown is the one it fills.
-    let here = joined::hosting_from_env(url, joined::Members::Own).and_then(|a| Paths::of(&a));
+    let here = joined::hosting_from_env(url, joined::Members::Own)
+        .and_then(|a| Paths::of(&a))
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd herds: warning: this machine's gh accounts and maxes aren't shown: {e:#}"
+            )
+        });
     for herd in names {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
