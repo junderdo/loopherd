@@ -2921,8 +2921,9 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
 /// first, and anything else there set aside; a clone or worktree with a branch
 /// checked out, or a clone of another origin, is refused untouched.
 /// The clone is made beside `path` and moved there once whole, so a gate
-/// killed while cloning leaves only what the next one deletes. The warnings
-/// name what was moved aside but wouldn't delete.
+/// killed while cloning leaves only what the next one deletes, by its marker;
+/// anything unmarked there is refused untouched. The warnings name what was
+/// moved aside but wouldn't delete.
 fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
     let refuse = |branch: String| {
         bail!(
@@ -2938,6 +2939,16 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
     }
     if let Some(why) = other_origin(repo, path)? {
         bail!("refused: {} is {why}", path.display());
+    }
+    let making = gate_clone_in_making(path)?;
+    let half_made = making.symlink_metadata().is_ok();
+    if half_made && marked_clone_origin(repo, &making)?.is_none() {
+        bail!(
+            "refused: {} isn't a clone loopherd made for {}; \
+             once nothing in it is needed, delete it by hand",
+            making.display(),
+            repo.display()
+        );
     }
     git(repo, &["worktree", "prune"])?;
     let mut left = vec![];
@@ -2957,8 +2968,7 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
     if path.symlink_metadata().is_ok() {
         left.extend(set_aside(path)?);
     }
-    let making = gate_clone_in_making(path)?;
-    if making.symlink_metadata().is_ok() {
+    if half_made {
         left.extend(set_aside(&making)?);
     }
     make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
@@ -3729,6 +3739,13 @@ pub mod testing {
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Makes `dir` a bare-bones checkout marked as a clone made for `repo`.
+    pub fn mark_as_clone_of(dir: &Path, repo: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "--quiet"]);
+        run(dir, &["config", CLONE_MARKER, repo.to_str().unwrap()]);
     }
 
     /// A repo in `dir` whose `origin/main` holds `file` reading `contents`,
@@ -7684,15 +7701,41 @@ mod tests {
             &repo,
             &[("LOOPHERD_GIT_TIMEOUT", "1")],
         );
-        let left = worktree_path(&repo, "loopherd-gate-lead-h").exists();
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let left = path.exists();
+        let making = gate_clone_in_making(&path).unwrap();
+        let half_made = making.is_dir();
         git_in(&repo, &["config", "--unset-all", &hang]);
         let sha = head(&repo);
         let merged = merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None);
 
         assert!(out.contains("origin didn't answer within 1s"), "{out}");
         assert!(!left, "a killed clone left its gate's path");
+        assert!(half_made, "a killed clone left nothing to delete");
         let merged = merged.unwrap();
         assert_eq!(head(&merged.path), sha);
+        assert!(!making.exists(), "the next gate kept the half-made clone");
+        assert_eq!(left_aside(&making), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_folder_without_the_marker_where_a_gate_clone_is_made_is_refused_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_clone_in_making(&path).unwrap();
+        for dir in [&path, &making] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("kept"), "mine").unwrap();
+        }
+
+        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+
+        let refusal = format!("refused: {} isn't a clone loopherd made", making.display());
+        assert!(format!("{err:#}").contains(&refusal), "{err:#}");
+        assert!(making.join("kept").exists());
+        assert!(path.join("kept").exists());
+        assert_eq!(left_aside(&making), Vec::<PathBuf>::new());
     }
 
     /// A folder under `dir` its owner can't delete from, until [`unstick`].
@@ -7731,6 +7774,7 @@ mod tests {
         let repo = repo_with_origin(root.path());
         let path = worktree_path(&repo, "loopherd-gate-lead-h");
         let making = gate_clone_in_making(&path).unwrap();
+        testing::mark_as_clone_of(&making, &repo);
         stuck_folder(&making);
 
         let made = ensure_gate_clone(&repo, &path);
