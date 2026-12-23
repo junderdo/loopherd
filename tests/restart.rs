@@ -1,6 +1,8 @@
 //! `loopherd restart --self` through the binary.
 
 mod brokers;
+#[cfg(windows)]
+mod ctrl_break;
 mod fakes;
 
 use brokers::{Broker, held};
@@ -106,6 +108,45 @@ fn self_restart_returns_at_once_and_leaves_a_detached_waiter_holding_the_claim()
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(broker);
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_break_on_a_waiters_hidden_console_leaves_it_waiting() {
+    let state = tempfile::tempdir().unwrap();
+    write_member(state.path());
+    let broker = start_broker(state.path());
+    let out = run(state.path(), &["report", "--kind", "handoff", "at step 3"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(state.path(), &["restart", "--self"]);
+    assert!(out.status.success(), "{out:?}");
+
+    ctrl_break::break_on_the_console_of(waiter_started_by(&broker, state.path()));
+
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(waiter_holds_its_claim(state.path()));
+    fs::remove_file(state.path().join("loopherd/handoffs/lh-1/handoff.md")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while waiter_holds_its_claim(state.path()) {
+        assert!(Instant::now() < deadline, "the waiter never exited");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The pid lh-1's claim records, once the waiter's replaces the broker's.
+#[cfg(windows)]
+fn waiter_started_by(broker: &Broker, state: &Path) -> u32 {
+    let claim = state.join("loopherd/restarts/lh-1.waiter.lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let record = fs::read_to_string(&claim).unwrap();
+        let recorded = record.split_whitespace().next();
+        match recorded.and_then(|pid| pid.parse().ok()) {
+            Some(pid) if pid != broker.pid() => return pid,
+            _ => assert!(Instant::now() < deadline, "no waiter in {record:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
