@@ -1734,3 +1734,147 @@ fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
     drop(watch);
     status_line(&laptop, |l| l.contains(name) && l.contains(" stalled "));
 }
+
+/// A laptop joined to a desktop with herds alpha and beta, hosting a lead of
+/// each whose handoff no start followed.
+struct LaptopWithOverdueLeads {
+    laptop: Machine,
+    _served: Served,
+    _desktop: Machine,
+}
+
+const ALPHA_OVERDUE: &str = "lead-alpha-laptop no start after handoff\n";
+const BETA_OVERDUE: &str = "lead-beta-laptop no start after handoff\n";
+
+impl LaptopWithOverdueLeads {
+    fn new() -> Self {
+        let desktop = desktop_with_a_herd();
+        let beta = desktop.config().join("herds/beta.toml");
+        std::fs::write(beta, "repo = \"/r\"\n").unwrap();
+        let (served, url) = serve(&desktop);
+        let laptop = Machine::new();
+        join_from(&laptop, &desktop, &url);
+        std::fs::create_dir_all(laptop.state()).unwrap();
+        let start: u64 = fakes::own_start().parse().unwrap();
+        let lead = |herd: &str| {
+            serde_json::json!({
+                "name": format!("lead-{herd}-laptop"), "pane_id": format!("w1:p-{herd}"),
+                "session_id": null, "repo": "/", "worktree": null, "workspace": "w1",
+                "prompt": "lead", "prompt_sent": true, "created": "2026-12-17T09:00:00Z",
+                "role": "lead", "herd": herd, "host": "laptop",
+                "socket": laptop.0.path().join("no-herdr.sock"),
+                "process": {"pid": std::process::id(), "start": start},
+            })
+        };
+        let ledger = serde_json::json!({
+            "lead-alpha-laptop": lead("alpha"), "lead-beta-laptop": lead("beta"),
+        });
+        std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+        for name in ["lead-alpha-laptop", "lead-beta-laptop"] {
+            report_of(&laptop, name, "handoff", "step 3");
+        }
+        LaptopWithOverdueLeads {
+            laptop,
+            _served: served,
+            _desktop: desktop,
+        }
+    }
+
+    fn herd_lock(&self, herd: &str) -> PathBuf {
+        let reports = self.laptop.state().join("reports");
+        reports.join(format!("herd-watch-{herd}.lock"))
+    }
+
+    fn watch(&self, args: &[&str]) -> (String, String, Option<i32>) {
+        let mut all = vec!["watch", "--timeout", "5"];
+        all.extend(args);
+        self.laptop.run_loopherd(&all, "")
+    }
+}
+
+#[test]
+fn a_joined_watch_naming_no_herd_locks_and_asks_of_every_herd_on_the_authority() {
+    let joined = LaptopWithOverdueLeads::new();
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, format!("{ALPHA_OVERDUE}{BETA_OVERDUE}"), "{err}");
+    assert!(joined.herd_lock("alpha").exists() && joined.herd_lock("beta").exists());
+}
+
+#[test]
+fn a_joined_watch_naming_a_herd_locks_and_asks_of_that_one_only() {
+    let joined = LaptopWithOverdueLeads::new();
+
+    let (out, err, code) = joined.watch(&["beta"]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, BETA_OVERDUE, "{err}");
+    assert!(!joined.herd_lock("alpha").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_leads_own_watch_takes_no_herd_lock_and_asks_nothing() {
+    let joined = LaptopWithOverdueLeads::new();
+
+    let out = joined
+        .laptop
+        .loopherd(&["watch", "--timeout", "1"])
+        .env("HERDR_PANE_ID", "w1:p-alpha")
+        .output()
+        .unwrap();
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    assert!(!joined.herd_lock("alpha").exists());
+    assert!(!joined.herd_lock("beta").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_watch_leaves_a_herd_another_watch_holds_to_it() {
+    let joined = LaptopWithOverdueLeads::new();
+    std::fs::create_dir_all(joined.laptop.state().join("reports")).unwrap();
+    let held = std::fs::File::create(joined.herd_lock("alpha")).unwrap();
+    held.try_lock().unwrap();
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, BETA_OVERDUE, "{err}");
+    assert!(!err.contains("unchecked"), "{err}");
+}
+
+#[test]
+fn a_joined_watch_warns_of_a_herd_lock_it_cant_take_and_asks_of_the_others() {
+    let joined = LaptopWithOverdueLeads::new();
+    std::fs::create_dir_all(joined.herd_lock("alpha")).unwrap();
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, BETA_OVERDUE, "{err}");
+    let warning = "loopherd watch: warning: alpha's leads here go unchecked for restarts: ";
+    assert!(err.contains(warning), "{err}");
+}
+
+#[test]
+fn a_joined_watch_warns_of_a_lead_whose_mailbox_it_cant_read_and_asks_of_the_others() {
+    let joined = LaptopWithOverdueLeads::new();
+    let mailbox = joined
+        .laptop
+        .state()
+        .join("reports/lead-alpha-laptop/mailbox.jsonl");
+    std::fs::remove_file(&mailbox).unwrap();
+    std::fs::create_dir(&mailbox).unwrap();
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, BETA_OVERDUE, "{err}");
+    let warning = "loopherd watch: warning: lead-alpha-laptop goes unchecked for a restart: ";
+    assert!(err.contains(warning), "{err}");
+}

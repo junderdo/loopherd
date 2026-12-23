@@ -1995,7 +1995,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
     let checks_own = own.is_some();
     let mut poll = || match own.as_mut() {
         Some(own) => own.poll(&mut |warning| eprintln!("loopherd watch: {warning}")),
-        None => Ok(None),
+        None => None,
     };
     let shepherd = hosting.as_ref().and_then(|hosting| {
         joined_shepherd(hosting, herds)

@@ -457,9 +457,9 @@ naming its host:
 loopherd retire: refused: lh-1 runs on 192.168.1.20; run it there
 ```
 
-`restart <name>` runs here too, for this machine's own members, and
-`restart --self` in this machine's own lead
-([D412](decisions/D412.md)). Any other `restart`, and the commands that
+`restart <name>` runs here too, for this machine's own members, a lead it
+hosts included ([D389](decisions/D389.md)), and `restart --self` in this
+machine's own lead ([D412](decisions/D412.md)). Any other `restart`, and the commands that
 change herd files, run only on the host, and refuse here, naming the host:
 
 ```text
@@ -536,7 +536,8 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   running here over the herd: it asks `<lead> no start after handoff` of
   this machine's leads, and ends other machines' leads' handoffs `(on
   <host>)`. `doctor` warns `herd <herd> shepherd` while no watch here reads
-  a herd with a lead here.
+  a herd with a lead here. That includes the time a shepherd spends on a
+  wake before its next `watch`, so run `doctor` again before acting on it.
 - **Its handoff.** The lead runs `loopherd restart --self` after its handoff,
   as the host's lead does, and this machine's shepherd can run `loopherd
   restart <lead>`. Both queue their writes for `loopherd host`.

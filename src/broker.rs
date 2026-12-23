@@ -4308,7 +4308,9 @@ const RECORD_GIVEN_UP: Duration = Duration::from_secs(1);
 
 /// Whether a restart holds `restart`.
 fn restarting(restart: &Path) -> bool {
-    std::fs::File::open(restart).is_ok_and(|file| crate::lock::held_by_another(&file))
+    std::fs::File::open(restart)
+        .and_then(|file| crate::lock::held_by_another(&file))
+        .unwrap_or(false)
 }
 
 fn held(lock: &Path) -> bool {

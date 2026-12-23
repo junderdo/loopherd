@@ -34,7 +34,9 @@ use crate::pane_event::{
 };
 use crate::pause;
 use crate::process::{Procs, live};
-use crate::report::{Body, Filter, Mailbox, Mailboxes, Pending, Read, Stop, member_of_own_pane};
+use crate::report::{
+    Body, Filter, Mailbox, Mailboxes, Marks, Pending, Read, Stop, member_of_own_pane,
+};
 use crate::shepherd_inbox::{Claimed, Inbox, Printed};
 use crate::shepherd_mail;
 use crate::stall;
@@ -2840,8 +2842,7 @@ impl WatchLocks {
         crate::lock::holder_runs(&path).with_context(|| format!("read {}", path.display()))
     }
 
-    /// Whether a watch holds `lead`'s lock, probed with the same
-    /// non-blocking take a watch uses. A missing lock file means none does.
+    /// Whether a watch holds `lead`'s lock. A missing lock file means none does.
     pub fn running(&self, lead: &str) -> Result<bool> {
         lead_watch_running(&self.0, lead)
     }
@@ -2862,7 +2863,7 @@ impl WatchLocks {
         fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
         let path = self.herd_lock(herd);
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
+        Lock::try_take_past_probes(file).with_context(|| format!("lock {}", path.display()))
     }
 
     /// Whether a joined machine's shepherd watch reads `herd` now.
@@ -2922,16 +2923,14 @@ fn lead_watch_running(dir: &Path, lead: &str) -> Result<bool> {
     held(&lead_lock_path(dir, lead))
 }
 
-/// Whether a watch holds the lock at `path`, probed with the same
-/// non-blocking take a watch uses. A missing lock file means none does.
+/// Whether anyone holds the lock at `path`. A missing lock file means no one does.
 fn held(path: &Path) -> Result<bool> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
     };
-    let free = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
-    Ok(free.is_none())
+    crate::lock::held_by_another(&file).with_context(|| format!("lock {}", path.display()))
 }
 
 /// Holds the reader's lock in `dir`, or fails naming the lock and its holder
@@ -2954,7 +2953,8 @@ fn sole_hold(dir: &Path, path: &Path, hint: &str) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
-    let lock = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
+    let lock =
+        Lock::try_take_past_probes(file).with_context(|| format!("lock {}", path.display()))?;
     lock.ok_or_else(|| {
         let holder =
             crate::lock::live_holder(path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
@@ -2963,8 +2963,8 @@ fn sole_hold(dir: &Path, path: &Path, hint: &str) -> Result<Lock> {
 }
 
 /// The wake lines of each unread stop in `wakes`, but an attended member's. A
-/// lead's own watch is probed only for a lead with stops to judge, since the
-/// probe briefly takes the lock that watch arms with.
+/// lead's own watch is probed only for a lead with stops to judge, since a
+/// probe briefly holds off a watch arming meanwhile.
 fn stop_lines(
     wakes: &[Mailbox],
     attended: &HashSet<&str>,
@@ -3042,10 +3042,13 @@ struct Restarts {
     /// Each `(lead, handoff time)` this watch warned unreadable, so a mark
     /// that can't be written doesn't repeat it every check.
     warned: HashSet<(String, String)>,
+    /// Each lead whose last check failed, with why, so a lasting failure warns once.
+    failing: HashMap<String, Option<String>>,
 }
 
 impl Restarts {
-    /// The overdue handoffs not yet asked about, once a check is due.
+    /// The overdue handoffs not yet asked about, once a check is due. A lead
+    /// whose mailbox or marks can't be read is warned of and skipped.
     fn overdue(
         &mut self,
         mailboxes: &dyn Mailboxes,
@@ -3069,40 +3072,59 @@ impl Restarts {
             if matches!(paused.read(herd), pause::Reading::Paused(_)) {
                 continue;
             }
-            let (history, _) = mailboxes.history(lead)?;
-            let last = history
-                .iter()
-                .rev()
-                .find(|e| matches!(e.body, Body::Handoff { .. } | Body::Start { .. }));
-            let Some(handoff) = last.filter(|e| matches!(e.body, Body::Handoff { .. })) else {
-                continue;
-            };
-            let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
-                let marked = marks.read(lead, UNREADABLE_HANDOFF_MARK)?;
-                if marked.as_deref() != Some(handoff.at.as_str())
-                    && self.warned.insert((lead.to_string(), handoff.at.clone()))
-                {
-                    warn(&format!(
-                        "warning: {lead}'s handoff at {:?} isn't a time, so its restart goes unchecked",
-                        handoff.at
-                    ));
-                    if let Err(e) = marks.write(lead, UNREADABLE_HANDOFF_MARK, &handoff.at) {
-                        warn(&format!("warning: {e:#}"));
-                    }
-                }
-                continue;
-            };
-            if clock.now() < handed_off + RESTART_GRACE
-                || marks.read(lead, NO_START_MARK)?.as_deref() == Some(handoff.at.as_str())
-            {
-                continue;
+            let checked = self.unasked_handoff(mailboxes, &*marks, lead, clock.now(), warn);
+            let failure = (checked.as_ref().err())
+                .map(|e| format!("warning: {lead} goes unchecked for a restart: {e:#}"));
+            warn_once(
+                self.failing.entry(lead.to_string()).or_default(),
+                failure,
+                warn,
+            );
+            if let Ok(Some(at)) = checked {
+                handoffs.push((lead.to_string(), at));
             }
-            handoffs.push((lead.to_string(), handoff.at.clone()));
         }
         Ok((!handoffs.is_empty()).then(|| NoStarts {
             mailboxes: mailboxes.shared(),
             handoffs,
         }))
+    }
+
+    /// When `lead` last handed off, if that is overdue a start and not yet asked about.
+    fn unasked_handoff(
+        &mut self,
+        mailboxes: &dyn Mailboxes,
+        marks: &dyn Marks,
+        lead: &str,
+        now: SystemTime,
+        warn: &mut dyn FnMut(&str),
+    ) -> Result<Option<String>> {
+        let (history, _) = mailboxes.history(lead)?;
+        let last = history
+            .iter()
+            .rev()
+            .find(|e| matches!(e.body, Body::Handoff { .. } | Body::Start { .. }));
+        let Some(handoff) = last.filter(|e| matches!(e.body, Body::Handoff { .. })) else {
+            return Ok(None);
+        };
+        let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
+            let marked = marks.read(lead, UNREADABLE_HANDOFF_MARK)?;
+            if marked.as_deref() != Some(handoff.at.as_str())
+                && self.warned.insert((lead.to_string(), handoff.at.clone()))
+            {
+                warn(&format!(
+                    "warning: {lead}'s handoff at {:?} isn't a time, so its restart goes unchecked",
+                    handoff.at
+                ));
+                if let Err(e) = marks.write(lead, UNREADABLE_HANDOFF_MARK, &handoff.at) {
+                    warn(&format!("warning: {e:#}"));
+                }
+            }
+            return Ok(None);
+        };
+        let unasked = now >= handed_off + RESTART_GRACE
+            && marks.read(lead, NO_START_MARK)?.as_deref() != Some(handoff.at.as_str());
+        Ok(unasked.then(|| handoff.at.clone()))
     }
 }
 
@@ -3118,6 +3140,8 @@ pub struct OwnRestarts<'a> {
     herds: &'a [String],
     clock: RealClock,
     restarts: Restarts,
+    /// Why the last check failed whole, so a lasting failure warns once.
+    failing: Option<String>,
 }
 
 impl<'a> OwnRestarts<'a> {
@@ -3135,14 +3159,27 @@ impl<'a> OwnRestarts<'a> {
             herds,
             clock: RealClock::start(),
             restarts: Restarts::default(),
+            failing: None,
         }
     }
 
-    /// The overdue handoffs not yet asked about, once a check is due.
-    pub fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Result<Option<NoStarts>> {
+    /// The overdue handoffs not yet asked about, once a check is due. What
+    /// can't be checked is only warned of, so the watch goes on without it.
+    pub fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Option<NoStarts> {
         if self.clock.elapsed() < self.restarts.next {
-            return Ok(None);
+            return None;
         }
+        let checked = self.check(warn);
+        let failure = (checked.as_ref().err())
+            .map(|e| format!("warning: this machine's leads go unchecked for restarts: {e:#}"));
+        if failure.is_some() {
+            self.restarts.next = self.clock.elapsed() + CHECK_EVERY;
+        }
+        warn_once(&mut self.failing, failure, warn);
+        checked.ok().flatten()
+    }
+
+    fn check(&mut self, warn: &mut dyn FnMut(&str)) -> Result<Option<NoStarts>> {
         let here = self.ledger.host();
         let entries = self.ledger.entries()?;
         let leads: Vec<&str> = (entries.values())
@@ -10014,6 +10051,116 @@ mod tests {
         assert!(!locks.herd_watched("cards").unwrap());
     }
 
+    /// Another process's probe of the lock at `path`, under way until dropped.
+    fn probing(path: &Path) -> File {
+        let probe = crate::lock::open(path).unwrap();
+        probe.try_lock_shared().unwrap();
+        probe
+    }
+
+    #[test]
+    fn a_herds_watch_lock_under_a_probe_reads_unheld_to_another_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::in_dir(dir.path());
+        let _probe = probing(&locks.herd_lock("cards"));
+
+        assert!(!locks.herd_watched("cards").unwrap());
+    }
+
+    #[test]
+    fn a_watch_starting_during_a_probe_of_its_lock_still_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WatchLocks::in_dir(dir.path());
+        let shepherd =
+            Reader::Shepherd(Scope::start(SHEPHERD.into(), &[], None, &mut |_| {}).unwrap());
+        let lead = Reader::Lead {
+            name: "lead-cards".into(),
+            herd: "cards".into(),
+            created: String::new(),
+        };
+        type Take<'a> = &'a dyn Fn() -> Result<Option<Lock>>;
+        let watches: [(&str, PathBuf, Take); 4] = [
+            ("a joined shepherd's", locks.herd_lock("cards"), &|| {
+                locks.hold_herd("cards")
+            }),
+            ("a joined lead's", locks.lead("lead-cards"), &|| {
+                locks.hold_lead("lead-cards").map(Some)
+            }),
+            ("a lead's", locks.lead("lead-cards"), &|| {
+                locks.take(&lead).map(Some)
+            }),
+            (
+                "a shepherd's",
+                shepherd_lock_path(dir.path(), SHEPHERD),
+                &|| locks.take(&shepherd).map(Some),
+            ),
+        ];
+        for (whose, path, take) in watches {
+            let probe = probing(&path);
+            let probed = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(probe);
+            });
+            let taken = take();
+            probed.join().unwrap();
+            assert!(matches!(taken, Ok(Some(_))), "{whose}: {taken:?}");
+        }
+    }
+
+    #[test]
+    fn a_lead_whose_mailbox_cant_be_read_is_warned_of_once_and_the_others_are_still_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(vec![
+            lead("lead-cards", "w9:p0", "cards"),
+            lead("lead-prs", "w9:p2", "prs"),
+        ]);
+        fs::create_dir_all(dir.path().join("lead-cards/mailbox.jsonl")).unwrap();
+        send(&ledger, dir.path(), "lead-prs", Kind::Handoff, "step 3");
+        let mailboxes = FileMailboxes::at(dir.path());
+        let herds = ["cards".to_string(), "prs".to_string()];
+        let mut restarts =
+            OwnRestarts::new(&mailboxes, &ledger, &crate::authority::Unpaused, &herds);
+        let mut warnings = vec![];
+
+        for _ in 0..2 {
+            restarts.restarts.next = Duration::ZERO;
+            let no_starts = restarts.poll(&mut |w| warnings.push(w.to_string()));
+            let lines: Vec<String> = no_starts.iter().flat_map(NoStarts::lines).collect();
+            assert_eq!(lines, ["lead-prs no start after handoff"]);
+        }
+
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].starts_with("warning: lead-cards goes unchecked for a restart: "),
+            "{warnings:#?}"
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_cant_be_read_is_warned_of_once_and_leaves_the_leads_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        fs::write(&path, "not json").unwrap();
+        let ledger = FileLedger::hosted(path, None);
+        let mailboxes = FileMailboxes::at(dir.path());
+        let herds = ["cards".to_string()];
+        let mut restarts =
+            OwnRestarts::new(&mailboxes, &ledger, &crate::authority::Unpaused, &herds);
+        let mut warnings = vec![];
+
+        for _ in 0..2 {
+            restarts.restarts.next = Duration::ZERO;
+            let no_starts = restarts.poll(&mut |w| warnings.push(w.to_string()));
+            assert!(no_starts.is_none());
+        }
+
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].starts_with("warning: this machine's leads go unchecked for restarts: "),
+            "{warnings:#?}"
+        );
+    }
+
     #[test]
     fn own_restarts_ask_once_of_this_machines_leads_in_the_watched_herds() {
         let dir = tempfile::tempdir().unwrap();
@@ -10032,7 +10179,7 @@ mod tests {
         let mailboxes = FileMailboxes::at(dir.path());
         let herds = ["cards".to_string()];
         let asked = |restarts: &mut OwnRestarts| {
-            let no_starts = restarts.poll(&mut |w| panic!("{w}")).unwrap();
+            let no_starts = restarts.poll(&mut |w| panic!("{w}"));
             let lines: Vec<String> = no_starts.iter().flat_map(NoStarts::lines).collect();
             no_starts.as_ref().map(NoStarts::save).transpose().unwrap();
             lines
