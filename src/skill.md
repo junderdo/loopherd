@@ -289,19 +289,19 @@ Read each when its event comes:
   with `jq`; moving the main checkout needs `git worktree repair`.
 - On Windows members' clones share the main checkout's `.git/lfs`. Never run
   `git lfs prune` in it or any clone while members exist: it can delete
-  another member's unpushed asset.
+  another's unpushed asset.
 - On Windows a clone something still holds (an editor, a shell, a virus
   scan) is kept whole when retired or released; the `kept` line or the
-  error names the process where Windows can say. Retire stops what the
-  member's pane started, but not a process that outlived its launcher, nor
-  anything once the tab is gone. Close it, then rerun.
-- On Windows never close a member's tab by hand (`herdr tab close`): its
-  pane's processes keep running and hold the clone. For a tab retire keeps
-  (busy, moved, several panes), once the human confirms it is the member's,
-  run `loopherd retire --close <name> --tab <tab-id>`, which release's error
-  names; a lead can't pass `--tab`. A tab whose agent another session named
-  after the member is refused; if it is the member after all, close it by
-  hand, then end what still holds its clone.
+  error names the process where Windows can. Retire stops what its pane
+  started, but not a process that outlived its launcher, nor anything once
+  the tab is gone. Close it, then rerun.
+- On Windows never `herdr tab close` a member's tab: its processes keep
+  running, holding the clone. Once the human confirms a tab retire keeps
+  (busy, moved, several panes) is the member's, run `loopherd retire --close
+  <name> --tab <tab-id>`, which release's error names; leads can't pass
+  `--tab`. It refuses a tab whose agent another session named after the
+  member: unname it first, as that error says. Only if the human confirms
+  it's the member, close by hand, rerun, and end what its `kept` line names.
 
 ## Lead
 

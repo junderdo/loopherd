@@ -197,6 +197,25 @@ fn retired_since(record: &AgentRecord) -> String {
     format!("already retired (since {since})")
 }
 
+/// The processes `pane_id`'s shell started, itself first, or why none can be told.
+#[cfg(windows)]
+fn pane_tree(
+    herdr: &dyn Herdr,
+    pane_id: &str,
+) -> std::result::Result<Vec<crate::ledger::Process>, String> {
+    let shell = herdr
+        .shell_pid(pane_id)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or("herdr shows no shell pid")?;
+    let tree = crate::process::tree(shell);
+    if tree.is_empty() {
+        return Err(format!(
+            "its shell, pid {shell}, has exited or can't be read"
+        ));
+    }
+    Ok(tree)
+}
+
 /// Retires `name` as `outcome` unless it already is, records its tokens from
 /// `claude_dir`'s transcripts unless its mailbox in `mailboxes` has them,
 /// removes its notify and awaiting marks there, then closes its tab and removes its
@@ -270,22 +289,16 @@ pub fn retire_and_close(
             out.extend(return_focus(herdr, procs, shepherd, &record, &pane_id));
             // On Windows what the pane started can outlive its tab, holding the clone.
             #[cfg(windows)]
-            let started = match herdr.shell_pid(&pane_id) {
-                Ok(Some(pid)) => crate::process::tree(pid),
-                unknown => {
-                    if confirmed_tab.is_some() {
-                        let why = match unknown {
-                            Err(e) => format!("{e:#}"),
-                            Ok(_) => "herdr shows no shell pid".into(),
-                        };
-                        out.push(format!(
-                            "warning: couldn't record {pane_id}'s processes ({why}); if \
-                             {name}'s clone is kept in use, end the processes holding it"
-                        ));
-                    }
-                    vec![]
+            let started = pane_tree(herdr, &pane_id).unwrap_or_else(|why| {
+                if confirmed_tab.is_some() {
+                    out.push(format!(
+                        "warning: couldn't record {pane_id}'s processes ({why}); if {name}'s \
+                         clone is kept in use, end the processes its `kept` line names, then \
+                         rerun loopherd retire --close {name}"
+                    ));
                 }
-            };
+                vec![]
+            });
             herdr.close_tab(&tab_id)?;
             out.push(format!("closed tab {tab_id}"));
             #[cfg(windows)]
@@ -499,7 +512,8 @@ pub fn open_tab(
             // `--tab` refuses this tab, so its pane's processes outlive a hand close.
             let held = match cfg!(windows) {
                 true => format!(
-                    ", then, if {name}'s clone is kept in use, end the processes holding it"
+                    ", then rerun loopherd retire --close {name}; if it keeps {name}'s clone in \
+                     use, end the processes its `kept` line names and rerun it"
                 ),
                 false => String::new(),
             };
@@ -5088,7 +5102,8 @@ mod windows_tests {
             &out,
             &format!(
                 "warning: couldn't record {pane}'s processes (herdr shows no shell pid); \
-                 if a's clone is kept in use, end the processes holding it"
+                 if a's clone is kept in use, end the processes its `kept` line names, then \
+                 rerun loopherd retire --close a"
             ),
         );
     }
@@ -5105,7 +5120,32 @@ mod windows_tests {
             &out,
             &format!(
                 "warning: couldn't record {pane}'s processes (herdr pane process-info failed); \
-                 if a's clone is kept in use, end the processes holding it"
+                 if a's clone is kept in use, end the processes its `kept` line names, then \
+                 rerun loopherd retire --close a"
+            ),
+        );
+    }
+
+    #[test]
+    fn closing_a_confirmed_tab_warns_when_its_pane_s_shell_has_exited() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, pane) = retired_in_a_busy_pane(root.path(), None);
+        let mut shell = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        shell.wait().unwrap();
+        let pid = shell.id();
+        herdr.set_shell_pid(&pane, Some(pid));
+
+        let out = close_confirmed(&herdr, &mut ledger, root.path());
+
+        warned_before_closing(
+            &out,
+            &format!(
+                "warning: couldn't record {pane}'s processes (its shell, pid {pid}, has exited \
+                 or can't be read); if a's clone is kept in use, end the processes its `kept` \
+                 line names, then rerun loopherd retire --close a"
             ),
         );
     }
@@ -5123,7 +5163,8 @@ mod windows_tests {
             Some(
                 "herdr agent rename a --clear  # a: tab w1:t1 is open: the name is held by \
                  another session; if that agent is a, close its tab instead: herdr tab close \
-                 w1:t1, then, if a's clone is kept in use, end the processes holding it"
+                 w1:t1, then rerun loopherd retire --close a; if it keeps a's clone in use, end \
+                 the processes its `kept` line names and rerun it"
             )
         );
     }
