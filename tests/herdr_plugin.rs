@@ -540,6 +540,22 @@ fn ledger_with_lh_1(state: &Path) {
     fs::write(dir.join("ledger.json"), ledger).unwrap();
 }
 
+/// Makes the repo `lh-1` was spawned from a checkout whose origin is `url`,
+/// and puts the real git in `bin` to read it.
+fn origin_of_lh_1(state: &Path, bin: &Path, url: &str) {
+    let mut init = Command::new("git");
+    init.args(["init", "--quiet"]).arg(state);
+    assert!(init.status().unwrap().success());
+    let config = state.join(".git/config");
+    let remote = format!("[remote \"origin\"]\n\turl = {url}\n");
+    fs::write(config, remote).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+}
+
 /// `loopherd pr` as the link handler runs it, on a click of `url`, with only
 /// `bin` on `PATH`.
 fn clicked(tmp: &Path, bin: &Path, url: &str) -> Output {
@@ -620,7 +636,7 @@ fn a_pr_on_a_members_branch_opens_the_popup() {
     let bin = tmp.path().join("bin");
     ledger_with_lh_1(&tmp.path().join("state"));
     stub(&bin, "gh", "echo o/r feat/lh-1");
-    stub(&bin, "git", "echo git@github.com:o/r.git");
+    origin_of_lh_1(&tmp.path().join("state"), &bin, "git@github.com:o/r.git");
     stub(&bin, "xdg-open", "");
     stub(&bin, "open", "");
     stub(&bin, "herdr", "");
@@ -640,12 +656,41 @@ fn a_pr_on_a_members_branch_opens_the_popup() {
 }
 
 #[test]
+fn a_pr_whose_members_head_is_a_fifo_opens_the_popup_without_hanging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let state = tmp.path().join("state");
+    ledger_with_lh_1(&state);
+    stub(&bin, "gh", "echo o/r feat/lh-1");
+    stub(&bin, "herdr", "");
+    origin_of_lh_1(&state, &bin, "https://github.com/o/r.git");
+    let head = state.join(".git/HEAD");
+    fs::remove_file(&head).unwrap();
+    let made = Command::new("mkfifo").arg(&head).status().unwrap();
+    assert!(made.success());
+    let (sent, clicked_out) = std::sync::mpsc::channel();
+    let (root, path) = (tmp.path().to_path_buf(), bin.clone());
+    std::thread::spawn(move || sent.send(clicked(&root, &path, PR)));
+
+    let out = clicked_out
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("loopherd pr blocked on a FIFO HEAD");
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(stub_args(&bin, "herdr").is_some(), "{out:?}");
+}
+
+#[test]
 fn a_pr_from_another_repo_on_a_members_branch_name_opens_in_the_browser() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     ledger_with_lh_1(&tmp.path().join("state"));
     stub(&bin, "gh", "echo someone/fork feat/lh-1");
-    stub(&bin, "git", "echo https://github.com/o/r.git");
+    origin_of_lh_1(
+        &tmp.path().join("state"),
+        &bin,
+        "https://github.com/o/r.git",
+    );
     stub(&bin, "xdg-open", "");
     stub(&bin, "open", "");
     stub(&bin, "herdr", "");

@@ -448,6 +448,22 @@ pub(crate) fn origin_url(repo: &Path) -> Result<String> {
     })
 }
 
+/// The URL `checkout`'s own config gives origin, before any `insteadOf`
+/// rewrite. The config is read as data, only when it is a plain file: git
+/// run in a member's checkout blocks on a `HEAD` or config made a FIFO.
+pub(crate) fn configured_origin(checkout: &Path) -> Result<String> {
+    let config = common_dir(checkout)?.join("config");
+    let mut text = Vec::new();
+    crate::report::plain_file_to_read(&config)
+        .and_then(|file| {
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, CONFIG_MAX), &mut text)
+        })
+        .with_context(|| format!("read {}", config.display()))?;
+    let url = config_values_in(&text, &["--get", "remote.origin.url"])
+        .with_context(|| format!("read {}", config.display()))?;
+    Ok(url.trim().to_string())
+}
+
 /// Every git this module runs starts here.
 fn git_process() -> Command {
     #[cfg(test)]
@@ -3557,6 +3573,9 @@ impl PinnedGit {
     }
 }
 
+/// The most of a checkout's config read for its origin.
+const CONFIG_MAX: u64 = 1 << 20;
+
 /// The largest `config.worktree` read whole to check; git would read a bigger
 /// one past any part checked, so it is refused.
 const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
@@ -3585,9 +3604,7 @@ fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
             file.display()
         );
     }
-    let copy = tempfile::NamedTempFile::new().context("copy a config.worktree to read")?;
-    std::fs::write(copy.path(), &text).context("copy a config.worktree to read")?;
-    let keys = config_values(copy.path(), &["--name-only", "--list"])
+    let keys = config_values_in(&text, &["--name-only", "--list"])
         .with_context(|| format!("read {}", file.display()))?;
     if let Some(key) = keys.lines().find(|key| !SPARSE_KEYS.contains(key)) {
         bail!(
@@ -3596,6 +3613,13 @@ fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// [`config_values`] of a config file holding `text`.
+fn config_values_in(text: &[u8], args: &[&str]) -> Result<String> {
+    let copy = tempfile::NamedTempFile::new().context("copy a git config to read")?;
+    std::fs::write(copy.path(), text).context("copy a git config to read")?;
+    config_values(copy.path(), args)
 }
 
 /// `git config --file file args`'s stdout; empty when nothing matches.
