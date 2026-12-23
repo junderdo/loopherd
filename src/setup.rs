@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::config::{self, ConfigFile};
-use crate::context::{self, DEFAULT_LIMIT, LARGEST_WINDOW, Limit};
+use crate::context::{self, DEFAULT_LIMIT, LARGEST_WINDOW, Limit, MIN_TOKENS};
 use crate::herd::SwitchValues;
 
 /// One group of settings: `None` to ask it only while unset (all of them
@@ -169,10 +169,14 @@ fn over_cap(limit: Limit, window: u64) -> Option<String> {
         Limit::Tokens(tokens) => tokens > cap(window),
     };
     over.then(|| {
+        let cap = cap(window);
+        let accepted = if cap < MIN_TOKENS {
+            "80% or less".to_string()
+        } else {
+            format!("{cap} or 80% or less")
+        };
         format!(
-            "{limit} is over the cap of {}, 80% of the {window}-token window; give {} or 80% or less, or a bigger window",
-            cap(window),
-            cap(window)
+            "{limit} is over the cap of {cap}, 80% of the {window}-token window; give {accepted}, or a bigger window"
         )
     })
 }
