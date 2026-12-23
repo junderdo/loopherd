@@ -369,8 +369,11 @@ What differs from the shepherd:
 - **Subagent models.** By judgment, not duration: **Haiku** for
   exact-command errands, **Sonnet** to recheck findings on a small diff,
   your **own model** for triage. A first-round review runs the reviewer
-  as defined (D46). Spot-check a cheaper model's verdict against the raw
-  output.
+  as defined (D46). Brief a cheaper model with the exact commands, the
+  success signal, and what makes a result invalid; for a test run:
+  `--nocapture`, never from a temp dir, and a `skipped:` line or an
+  implausible time makes it inconclusive, never a pass. Spot-check a
+  cheaper model's verdict against the raw output.
 - **On `<worker> stalled`.** A paused worker has sat idle past
   `stalled_after`. Read its pane with `loopherd read <worker>`; if the
   shell or task it waits on is hung, `loopherd tell` it to stop that and
@@ -408,12 +411,9 @@ What differs from the shepherd:
   something, ask; don't route around it. What it allows, and how to wait
   on a process: `loopherd docs lead-sandbox`.
 - **Herd files and loopherd's config are the human's.** The hook always
-  denies `loopherd herd set`, `unset` and `remove` in your pane, and also `loopherd
-  lead-defaults --set`, `loopherd config set` and `unset`, `loopherd
-  setup`, and `scripts/install --lead-defaults`, `--context` or
-  `--revive-on-startup`, whatever your switches, so you can't loosen your
-  own limits; `loopherd herd get`, `loopherd config get` and `loopherd
-  lead-defaults` are fine. Ask for a change instead.
+  denies the commands that change them in your pane, whatever your
+  switches; reading them is fine. Ask for a change instead. Which
+  commands: `loopherd docs lead-sandbox`.
 - **Retiring a lead is the shepherd's or the human's.** `loopherd retire`
   refuses to retire you from your own pane, and the hook also denies
   `loopherd retire` of a `lead-` name there, and always `loopherd retire
@@ -475,14 +475,12 @@ What differs from the shepherd:
   What each line it prints asks of you, exit 2 included: `loopherd docs
   lead-watch`.
 - **After a restart** the shepherd, or the herdr plugin's startup hook,
-  runs `loopherd revive`, which prompts you
-  to re-arm whenever nothing holds `watch-<your name>.lock`, whether herdr
-  resumed you or revive did, unless your handoff is waiting: then nothing
-  prompts you, and a restart puts you on it once revive's line
-  for you names no watch-lock fault first (a fault exits 1: `loopherd docs revive`). A watch holding it that outlived your Claude
-  is ended first. Re-read `loopherd status` and `loopherd reports
-  --all --tail 40` and the skill's Lead section (`loopherd --skill --section
-  lead`, not the whole skill), then re-arm your watch.
+  runs `loopherd revive`, which prompts you to re-arm whenever nothing
+  holds `watch-<your name>.lock`, unless your handoff is waiting: then a
+  restart puts you on it (`loopherd docs revive`). Re-read `loopherd
+  status` and `loopherd reports --all --tail 40` and the skill's Lead
+  section (`loopherd --skill --section lead`, not the whole skill), then
+  re-arm your watch.
 - **On each wake** re-read `loopherd status` and `loopherd reports --all
   --tail 40` (for a fuller history, `--since <time>` or plain `--all`)
   before acting: auto-compaction drops detail, and your state lives in the

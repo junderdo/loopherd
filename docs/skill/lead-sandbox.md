@@ -64,3 +64,13 @@ neither is yours to use against the sandbox. The sandbox
 is a guard rail the human set, not the whole boundary: when it refuses
 something, ask; don't route around it through herdr, a member or
 another tool.
+
+## Herd files and config
+
+Herd files and loopherd's config are the human's. The hook always
+denies `loopherd herd set`, `unset` and `remove` in your pane, and also
+`loopherd lead-defaults --set`, `loopherd config set` and `unset`,
+`loopherd setup`, and `scripts/install --lead-defaults`, `--context` or
+`--revive-on-startup`, whatever your switches, so you can't loosen your
+own limits. `loopherd herd get`, `loopherd config get` and `loopherd
+lead-defaults` are fine. Ask for a change instead.
