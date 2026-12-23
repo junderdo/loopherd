@@ -20,7 +20,7 @@ use crate::report::Mailboxes;
 use crate::shepherds::Shepherds;
 use crate::stall;
 pub use crate::subagents::Subagents;
-use crate::watch::{WatchLocks, line, printable};
+use crate::watch::{LeadWatches, line, printable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -263,7 +263,7 @@ pub fn status(
     options: Options,
     format: Format,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
@@ -276,7 +276,7 @@ pub fn status(
         format,
         None,
         subagents,
-        watch_locks,
+        lead_watches,
         away,
         shepherds,
     )
@@ -294,7 +294,7 @@ pub fn herd_status(
     format: Format,
     herd: &str,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
@@ -307,7 +307,7 @@ pub fn herd_status(
         format,
         Some(herd),
         subagents,
-        watch_locks,
+        lead_watches,
         away,
         None,
     )
@@ -323,7 +323,7 @@ fn status_of(
     format: Format,
     only: Option<&str>,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
@@ -350,7 +350,7 @@ fn status_of(
         .collect();
     problem = (!lines.is_empty()).then(|| lines.join("\n"));
     if let Some(mailboxes) = subagents {
-        let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
+        let watching = |lead: &str| lead_watches.may_run(lead);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
         let waits = mark_lead_waits(&mut view, queues.map(|q| q.paths), mailboxes.now);
         let lines = problem
@@ -878,6 +878,7 @@ mod tests {
     use crate::pause::Pauses;
     use crate::report::Body;
     use crate::report::FileMailboxes;
+    use crate::watch::WatchLocks;
     use std::path::Path;
 
     /// Watch locks a status without mailboxes never probes.
