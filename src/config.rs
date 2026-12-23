@@ -510,7 +510,8 @@ fn whole_number(key: &str, value: &str) -> Result<i64> {
     as_i64(key, number)
 }
 
-fn as_i64(key: &str, number: u64) -> Result<i64> {
+/// `number` as a TOML integer, refused when it's too big for one.
+pub fn as_i64(key: &str, number: u64) -> Result<i64> {
     i64::try_from(number).with_context(|| format!("{key}: {number} is too big"))
 }
 
@@ -771,7 +772,8 @@ fn link_target(path: &Path) -> Result<PathBuf> {
     bail!("{}: too many levels of symlinks", path.display())
 }
 
-fn switch_list(list: &str) -> Result<Vec<&str>> {
+/// The switches `list` (comma-separated, or `none`) names; an unknown one is refused.
+pub fn switch_list(list: &str) -> Result<Vec<&str>> {
     if list.trim() == "none" {
         return Ok(vec![]);
     }
