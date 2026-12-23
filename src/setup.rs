@@ -200,7 +200,11 @@ fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
     for part in &parts {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
         match name.trim() {
-            "window" => context.window = Some(context::tokens("context_window", value)?),
+            "window" => {
+                let window = context::tokens("context_window", value)?;
+                config::as_i64("context_window", window)?;
+                context.window = Some(window);
+            }
             "limit" => context.limit = Some(context::limit("default_context_limit", value)?),
             "shepherd" => context.shepherd = Some(context::limit("shepherd.context_limit", value)?),
             other => bail!(

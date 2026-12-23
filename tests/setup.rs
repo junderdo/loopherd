@@ -773,14 +773,23 @@ fn setup_renames_lead_defaults_new_cards_to_new_tasks_in_place() {
 }
 
 #[test]
-fn setup_refused_on_a_bad_flag_leaves_new_cards_unrenamed() {
-    let text = "[lead_defaults]\nnew_cards = true\n";
-    let config = Config::new(Some(text));
+fn a_refused_setup_leaves_config_toml_unchanged() {
+    let text = "[lead_defaults]\nnew_cards = true # mine\n";
+    for (args, refusal) in [
+        (["--lead-defaults", "merge,new_cards"], "unknown switch"),
+        (["--context", "window=abc"], "whole number of tokens"),
+        (["--context", "window=9999999999999999999"], "too big"),
+        (["--revive-on-startup", "maybe"], "must be true or false"),
+    ] {
+        let config = Config::new(Some(text));
 
-    let out = config.setup(&["--context", "window=abc"]);
+        let out = config.setup(&args);
 
-    assert!(!out.status.success());
-    assert_eq!(config.text().unwrap(), text);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(refusal), "{args:?}: {err}");
+        assert_eq!(config.text().unwrap(), text, "{args:?}");
+    }
 }
 
 const MERGE_ON: &str = "# mine\n[lead_defaults]\nmerge = true\nnew_cards = true\n";
