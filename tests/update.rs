@@ -14,7 +14,6 @@ use std::process::{Command, Output};
 
 const RESTART_LINE: &str = "restart any open `loopherd view`: a running view keeps the old binary";
 const GITHUB: &str = "https://github.com/junderdo/loopherd/releases";
-const PLUGIN_OLDER: &str = r#"{"checks":[{"name":"herdr plugin","status":"warning","detail":"plugin 0.1.0 differs from loopherd 0.2.0","fix":"herdr plugin update loopherd"}]}"#;
 const PLUGIN_CURRENT: &str =
     r#"{"checks":[{"name":"herdr plugin","status":"ok","detail":"0.2.0, enabled","fix":null}]}"#;
 
@@ -589,16 +588,65 @@ fn run_from_the_installed_binary_it_doesnt_say_which() {
 }
 
 #[test]
-fn an_older_herdr_plugin_is_named_with_its_update_command_not_run() {
+fn an_older_herdr_plugin_is_named_with_doctors_command_not_run() {
+    for fix in [
+        "herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0",
+        "herdr plugin update loopherd",
+    ] {
+        let said = said_with_the_plugin("plugin 0.1.0 differs from loopherd 0.2.0", fix);
+
+        assert_eq!(
+            said.matches("herdr plugin ").count(),
+            1,
+            "only doctor's command: {said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "herdr's loopherd plugin is older than loopherd; update it with: {fix}\n"
+            )),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_herdr_plugin_no_herdr_command_moves_isnt_mentioned() {
+    let differs = "plugin 0.1.0 differs from loopherd 0.2.0";
+    for (detail, fix) in [
+        (
+            differs,
+            "bring the linked plugin at /src/herdr-plugin to loopherd 0.2.0",
+        ),
+        (
+            "plugin 0.3.0 differs from loopherd 0.2.0",
+            "update loopherd to 0.3.0",
+        ),
+        (
+            "loopherd's herdr plugin isn't installed, so its actions, popups and event hooks are unavailable",
+            "herdr plugin install junderdo/loopherd/herdr-plugin",
+        ),
+        (
+            "loopherd's herdr plugin is disabled, so its actions, popups and event hooks are unavailable",
+            "herdr plugin enable loopherd",
+        ),
+    ] {
+        let said = said_with_the_plugin(detail, fix);
+
+        assert!(!said.contains("plugin"), "{fix}: {said}");
+    }
+}
+
+/// What an update to v0.2.0 prints when the new doctor warns of the plugin so.
+fn said_with_the_plugin(detail: &str, fix: &str) -> String {
     let releases = Releases::new();
     releases.installed_at("v0.1.0");
     releases.latest("v0.2.0");
     releases.publish("v0.2.0");
-    releases.doctor_says(PLUGIN_OLDER);
-
-    let said = stdout(&releases.run(&[]));
-
-    assert!(said.contains("herdr plugin update loopherd"), "{said}");
+    let check = serde_json::json!({
+        "name": "herdr plugin", "status": "warning", "detail": detail, "fix": fix,
+    });
+    releases.doctor_says(&serde_json::json!({"checks": [check]}).to_string());
+    stdout(&releases.run(&[]))
 }
 
 #[test]
@@ -625,7 +673,7 @@ fn a_current_herdr_plugin_isnt_mentioned() {
 
     let said = stdout(&releases.run(&[]));
 
-    assert!(!said.contains("herdr plugin update"), "{said}");
+    assert!(!said.contains("plugin"), "{said}");
 }
 
 /// A source install: a temp origin, the human's clone of it recorded in

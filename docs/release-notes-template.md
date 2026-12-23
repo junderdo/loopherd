@@ -6,7 +6,7 @@
 
 ## Upgrading
 
-<!-- The commands to run after installing: `loopherd update`, `herdr plugin update loopherd`, and restarting any open `loopherd view`. Add a migration step only when the release needs one. -->
+<!-- The commands to run after installing: `loopherd update`, `herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z` (a release install pins the plugin to its tag, so `herdr plugin update` never moves it; `herdr-plugin-windows` on Windows, and `herdr plugin update loopherd` for a plugin installed without `--ref`), and restarting any open `loopherd view`. Add a migration step only when the release needs one. -->
 
 ## Breaking changes
 

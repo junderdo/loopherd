@@ -223,7 +223,8 @@ fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
         true => warning(
             "release",
             format!("loopherd {latest} is out, this is {ours}"),
-            "loopherd update, then herdr plugin update loopherd".into(),
+            // `update` names the command for how the plugin was installed, if it's behind.
+            "loopherd update, then any herdr plugin command it prints".into(),
         ),
         false => ok("release", format!("{ours}, latest release {latest}")),
     })
@@ -2959,6 +2960,11 @@ const PLUGIN_INSTALL: &str = if cfg!(windows) {
     "herdr plugin install junderdo/loopherd/herdr-plugin"
 };
 
+/// Whether herdr installed `plugin` from loopherd's own repo, not a fork.
+fn ours_on_github(plugin: &crate::herdr::Plugin) -> bool {
+    (plugin.repo.as_deref()).is_some_and(|repo| repo.eq_ignore_ascii_case("junderdo/loopherd"))
+}
+
 /// Only ever warns: loopherd works without its herdr plugin.
 fn plugin_check(herdr: &dyn Herdr) -> Check {
     let ours = env!("CARGO_PKG_VERSION");
@@ -2995,6 +3001,10 @@ fn plugin_check(herdr: &dyn Herdr) -> Check {
                 "bring the linked plugin at {} to loopherd {ours}",
                 dir.display()
             ),
+            // `plugin update` refetches the pinned ref, so only an install over it moves.
+            None if plugin.pinned.is_some() && ours_on_github(&plugin) => {
+                format!("{PLUGIN_INSTALL} --ref v{ours}")
+            }
             None => "herdr plugin update loopherd".into(),
         };
         let detail = format!("plugin {} differs from loopherd {ours}", plugin.version);
@@ -4478,6 +4488,16 @@ mod tests {
             enabled,
             version: version.into(),
             linked: linked.map(PathBuf::from),
+            repo: linked.is_none().then(|| "junderdo/loopherd".into()),
+            pinned: None,
+        })
+    }
+
+    fn installed_from(repo: &str, pinned: Option<&str>, version: &str) -> Option<Plugin> {
+        Some(Plugin {
+            repo: Some(repo.into()),
+            pinned: pinned.map(String::from),
+            ..plugin(true, version, None).unwrap()
         })
     }
 
@@ -4542,6 +4562,37 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_pinned_to_another_release_names_installing_over_it_at_this_one() {
+        // GitHub's names ignore case, and herdr keeps them as typed.
+        for repo in ["junderdo/loopherd", "Junderdo/LoopHerd"] {
+            let (out, code) = with_plugin(installed_from(repo, Some("v0.0.1"), "0.0.1"), false);
+            assert_eq!(
+                out,
+                format!(
+                    "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
+                     fix: {PLUGIN_INSTALL} --ref v{VERSION}\n\
+                     doctor: 20 ok, 1 warnings, 0 failures\n"
+                )
+            );
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
+    fn a_plugin_from_another_repo_is_never_replaced_with_ours() {
+        for pinned in [None, Some("v0.0.1")] {
+            let (out, _) = with_plugin(installed_from("someone/loopherd", pinned, "0.0.1"), false);
+            assert!(
+                out.starts_with(&format!(
+                    "warning herdr plugin: plugin 0.0.1 differs from loopherd {VERSION}; \
+                     fix: herdr plugin update loopherd\n"
+                )),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
     fn a_plugin_newer_than_loopherd_names_updating_loopherd() {
         for linked in [None, Some("/src/herdr-plugin")] {
             let (out, code) = with_plugin(plugin(true, "999.0.0", linked), false);
@@ -4588,7 +4639,7 @@ mod tests {
             release_line(&checks).unwrap(),
             format!(
                 "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
-                 fix: loopherd update, then herdr plugin update loopherd"
+                 fix: loopherd update, then any herdr plugin command it prints"
             )
         );
         assert!(text(&checks, false).ends_with("doctor: 21 ok, 1 warnings, 0 failures\n"));
@@ -4603,7 +4654,7 @@ mod tests {
         assert_eq!(release["status"], "warning");
         assert_eq!(
             release["fix"],
-            "loopherd update, then herdr plugin update loopherd"
+            "loopherd update, then any herdr plugin command it prints"
         );
     }
 
@@ -4703,7 +4754,7 @@ mod tests {
             release_line(&checks).unwrap(),
             format!(
                 "warning release: loopherd v999.0.0 is out, this is {VERSION}; \
-                 fix: loopherd update, then herdr plugin update loopherd"
+                 fix: loopherd update, then any herdr plugin command it prints"
             )
         );
     }

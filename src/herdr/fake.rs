@@ -420,6 +420,8 @@ impl FakeHerdr {
                 enabled: true,
                 version: env!("CARGO_PKG_VERSION").into(),
                 linked: None,
+                repo: Some("junderdo/loopherd".into()),
+                pinned: None,
             }),
             continued: BTreeMap::new(),
             state: Mutex::default(),
