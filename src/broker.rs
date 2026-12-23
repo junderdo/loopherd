@@ -12995,6 +12995,22 @@ mod tests {
     }
 
     #[test]
+    fn a_second_gate_keeps_the_first_s_clone_and_its_ignored_build_cache() {
+        let (world, _) = gating_world(&["test ! -f second || test -f cache", "touch cache"]);
+        let ignoring = (".gitignore", "cache\n");
+        let first = push_files(&world, "feat/a", "main", &[ignoring]);
+        let second = push_files(&world, "feat/b", "main", &[ignoring, ("second", "")]);
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (_, _, first) = world.client().call(&gate(&first)).unwrap();
+        let (out, _, second) = world.client().call(&gate(&second)).unwrap();
+
+        assert_eq!((first, second), (0, 0), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
     fn a_gate_won_t_take_over_a_branch_s_worktree_at_its_path() {
         let (world, repo) = gating_world(&["true"]);
         let pr = push_file(&world, "feat/x", "from-pr");
@@ -13064,6 +13080,7 @@ mod tests {
         let pr = push_file(&world, "feat/x", "from-pr");
         let gate_path = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
         let making = gate_path.with_file_name(".loopherd-gate-lead-h.making");
+        crate::worktree::testing::mark_as_clone_of(&making, &repo);
         let stuck = making.join("stuck");
         std::fs::create_dir_all(&stuck).unwrap();
         std::fs::write(stuck.join("held"), "").unwrap();
