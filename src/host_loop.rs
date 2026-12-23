@@ -342,7 +342,7 @@ mod tests {
         let mut authority = EmbeddedAuthority::at(dir.path());
         authority
             .herds()
-            .create("alpha", "repo = \"/src/app\"\n", &[])
+            .create("alpha", "repo = \"/src/app\"\n", &[], &|| Ok(()))
             .unwrap();
         let record = serde_json::from_value(json!({
             "name": "lh-1", "pane_id": PANE, "session_id": null, "repo": "/r",

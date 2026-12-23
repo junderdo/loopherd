@@ -2920,7 +2920,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
     for herd in ["alpha", "beta"] {
         stores
             .herds()
-            .create(herd, "repo = \"/src/app\"\n", &[])
+            .create(herd, "repo = \"/src/app\"\n", &[], &|| Ok(()))
             .unwrap();
     }
     let member = serde_json::from_value(json!({
@@ -3043,7 +3043,10 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
     std::fs::write(laptop_dir.path().join("config.toml"), "host = \"laptop\"\n").unwrap();
     let mut stores = EmbeddedAuthority::at(laptop_dir.path());
     let definition = "repo = \"/src/app\"\n";
-    stores.herds().create("alpha", definition, &[]).unwrap();
+    stores
+        .herds()
+        .create("alpha", definition, &[], &|| Ok(()))
+        .unwrap();
     let record = serde_json::from_value(json!({
         "name": "tab-1", "pane_id": "w9:p9", "session_id": null, "repo": "/r",
         "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
@@ -3122,7 +3125,10 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
     let stores = |dir: &TempDir, herd: &str, member: &str| {
         let mut stores = EmbeddedAuthority::at(dir.path());
         let definition = "repo = \"/src/app\"\n";
-        stores.herds().create(herd, definition, &[]).unwrap();
+        stores
+            .herds()
+            .create(herd, definition, &[], &|| Ok(()))
+            .unwrap();
         let record = json!({
             "name": member, "pane_id": "w9:p9", "session_id": null, "repo": "/r",
             "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
@@ -3253,7 +3259,9 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds().create("alpha", JOINED_HERD, &[]).unwrap();
+    desk.herds()
+        .create("alpha", JOINED_HERD, &[], &|| Ok(()))
+        .unwrap();
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -4010,7 +4018,9 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds().create("alpha", definition, &[]).unwrap();
+    desk.herds()
+        .create("alpha", definition, &[], &|| Ok(()))
+        .unwrap();
     let desk_paths = crate::herd::Paths::under(desk_dir.path());
     let desk_herdr = crate::herdr::fake::FakeHerdr::new(&[("w1", "desk")]);
     let prs = crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
@@ -4727,11 +4737,16 @@ fn two_devices_after(
     let desk_dir = TempDir::new().unwrap();
     std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
-    desk.herds().create("alpha", definition, &[]).unwrap();
+    desk.herds()
+        .create("alpha", definition, &[], &|| Ok(()))
+        .unwrap();
     let laptop_dir = TempDir::new().unwrap();
     std::fs::write(laptop_dir.path().join("config.toml"), laptop_config).unwrap();
     let laptop = EmbeddedAuthority::at(laptop_dir.path());
-    laptop.herds().create("alpha", definition, &[]).unwrap();
+    laptop
+        .herds()
+        .create("alpha", definition, &[], &|| Ok(()))
+        .unwrap();
     let through_loopback = Addressed::serving(
         desk_dir.path().to_path_buf(),
         super::log_dir(desk_dir.path()),
@@ -5092,7 +5107,10 @@ fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_
     std::fs::create_dir(&repo).unwrap();
     let stores = EmbeddedAuthority::at(laptop_dir.path());
     let definition = queue_herd(&repo, "echo ran >> runs", 1);
-    stores.herds().create("alpha", &definition, &[]).unwrap();
+    stores
+        .herds()
+        .create("alpha", &definition, &[], &|| Ok(()))
+        .unwrap();
     let paths = Paths::under(laptop_dir.path());
     let herdr = FakeHerdr::new(&[("w1", "lap")]);
     let (laptop, phone) = (client(&running, TOKEN), client(&running, "tok-phone"));

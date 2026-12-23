@@ -3382,7 +3382,7 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         .find(|(path, _)| *path == herd_file)
         .map(|(_, text)| text.as_str())
         .context("init renders no herd file")?;
-    let created = paths.definitions.create(name, definition, &prompts)?;
+    let created = herd::create(paths, name, definition, &prompts)?;
     let mut written = herd::NewFiles::default();
     for doc in &herd.docs {
         let done = match doc.append {
