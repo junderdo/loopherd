@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -925,7 +926,8 @@ impl Requests {
 /// have landed, and waits up to `wait` for that machine's `request.done`, or
 /// the herd's host's. A request sent before under `write_id` isn't run
 /// again: its answer comes back. A follow that compaction overtakes goes on,
-/// after looking for the answer among the events compaction left.
+/// after looking for the answer among the events compaction left; a look that
+/// fails is taken again while the follow goes on.
 pub fn send(
     log: &dyn HerdLog,
     follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
@@ -956,6 +958,7 @@ pub fn send(
     };
     let deadline = Instant::now() + wait;
     let mut compacted = false;
+    let mut next_look: Option<Instant> = None;
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
     let answerer = host.clone();
@@ -971,21 +974,29 @@ pub fn send(
         }
     });
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match received.recv_timeout(left) {
+        if next_look.is_some_and(|at| at <= Instant::now()) {
+            next_look = match events_left_after(log, herd, seq) {
+                Ok(left) => {
+                    if let Some(answer) = left.iter().find(|e| answers(e, seq, &host)) {
+                        return Ok(Done::told_by(answer));
+                    }
+                    None
+                }
+                Err(_) => Some(Instant::now() + LOOK_AGAIN_AFTER),
+            };
+        }
+        let until = next_look.map_or(deadline, |at| at.min(deadline));
+        match received.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
                 return Ok(Done::told_by(&event));
             }
             Ok(Ok(Followed::Restarted(_))) => {
-                let left = events_left_after(log, herd, seq)
-                    .map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?;
-                if let Some(answer) = left.iter().find(|e| answers(e, seq, &host)) {
-                    return Ok(Done::told_by(answer));
-                }
                 compacted = true;
+                next_look = Some(Instant::now());
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
             Err(_) => return Err(unanswered(herd, seq, compacted).into()),
         }
     }
@@ -1198,6 +1209,9 @@ impl LastPublishers {
         Ok(device)
     }
 }
+
+/// How long a sender waits to look again for its answer after a failed look.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// Retries of a write that may not have landed, and of one refused as `rate_limited`.
 const UNSURE_RETRIES: u32 = 2;
@@ -3000,6 +3014,92 @@ mod tests {
             wait,
         )
         .unwrap();
+        assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
+    }
+
+    /// `log`, failing its next `failures` reads after an event; one from the log's start succeeds.
+    struct FailingReads {
+        log: Arc<InProcessLog>,
+        failures: std::sync::atomic::AtomicU32,
+    }
+
+    impl FailingReads {
+        fn new(log: &Arc<InProcessLog>, failures: u32) -> Self {
+            FailingReads {
+                log: log.clone(),
+                failures: failures.into(),
+            }
+        }
+    }
+
+    impl HerdLog for FailingReads {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            let take_one = |left: u32| left.checked_sub(1);
+            let fails = cursor > 0
+                && self
+                    .failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, take_one)
+                    .is_ok();
+            match fails {
+                true => Err(LogError::Transport("a network blip".into())),
+                false => self.log.read_after(herd, cursor),
+            }
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn a_request_whose_reads_fail_after_compaction_still_gets_the_answer_its_follow_hears() {
+        let host = Host::new();
+        let log = FailingReads::new(&host.log, u32::MAX);
+        let follow = |herd: &str, cursor: u64| {
+            host.send(herd, "phone-1", json!({"kind": "note"}));
+            host.log.compact(herd, 2).unwrap();
+            let log = host.log.clone();
+            Box::new(AnsweredAfterRestart {
+                follow: crate::test_fakes::restarting_follow(log.clone(), herd, cursor),
+                log,
+                restarted: false,
+            }) as Box<dyn Follow>
+        };
+        let wait = std::time::Duration::from_secs(5);
+        let resume = Request::Resume;
+        let done = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap();
+        assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
+    }
+
+    #[test]
+    fn an_answer_compaction_left_in_the_log_is_found_once_a_failed_read_of_it_is_retried() {
+        let host = Host::new();
+        let log = FailingReads::new(&host.log, 1);
+        let follow = |herd: &str, cursor: u64| {
+            host.send(herd, "phone-1", json!({"kind": "note"}));
+            let done = json!({
+                "kind": "request.done", "request": 1, "verb": "resume",
+                "code": 0, "message": "resumed",
+            });
+            host.send(herd, "authority:done-1", done);
+            host.log.compact(herd, 2).unwrap();
+            crate::test_fakes::restarting_follow(host.log.clone(), herd, cursor)
+        };
+        let wait = std::time::Duration::from_secs(10);
+        let resume = Request::Resume;
+        let done = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap();
         assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
     }
 
