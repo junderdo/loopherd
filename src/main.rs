@@ -752,7 +752,9 @@ enum Command {
     /// per reader at a time, and only
     /// with loopherd's Stop, StopFailure and SessionStart hooks installed. Run
     /// from no member's pane, it adds `shepherd handoff <n>k over <limit>k`
-    /// once per session when its caller's Claude is past the shepherd's limit.
+    /// once per session when its caller's Claude is past the shepherd's limit,
+    /// and `shepherd context limit …` once per session when that percentage
+    /// limit grew with a newly known model's window.
     /// It exits with `<herd> drained` (a lead's) or `all drained` (the
     /// shepherd's) once the herds it reads are paused with nothing in flight.
     Watch {
@@ -760,7 +762,7 @@ enum Command {
         /// narrows the shepherd to its lead.
         herds: Vec<String>,
         /// Give up after this many seconds, exiting 2 with no output unless a
-        /// shepherd handoff line is due.
+        /// shepherd handoff or context limit line is due.
         #[arg(long)]
         timeout: Option<u64>,
         /// Check for the hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
@@ -3843,7 +3845,7 @@ fn run_watch(
         locks: authority.locks(),
         lfs: &lfs_lock::GitLfs,
         check_timeout: remote_timeout,
-        shepherd_handoff: None,
+        shepherd_lines: None,
         procs: &process::ProcFs,
         notify_own: None,
         merges: None,
@@ -3854,7 +3856,7 @@ fn run_watch(
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
-    let handoff = || shepherd_handoff(&herd_paths, &state);
+    let own_lines = || shepherd_lines(&herd_paths, &state);
     let config = herd_paths.config_dir().join("config.toml");
     let mailboxes = authority.mailboxes();
     let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, mailboxes);
@@ -3886,7 +3888,7 @@ fn run_watch(
         inbox: inbox.as_ref(),
         shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
-        shepherd_handoff: Some(&handoff),
+        shepherd_lines: Some(&own_lines),
         notify_own: Some(&notify_own),
         merges: merge_lookups(&config, &gh),
         pane_label: notify::labels_panes(&config),
@@ -4112,17 +4114,19 @@ fn run_notify(
     Ok(0)
 }
 
-/// The shepherd's handoff line when its Claude is past its limit; a failing
-/// check warns and adds no line.
-fn shepherd_handoff(paths: &Paths, state: &Path) -> Option<context::ShepherdHandoff> {
+/// The lines the shepherd's Claude is due about its own context; a failing
+/// check warns and adds none.
+fn shepherd_lines(paths: &Paths, state: &Path) -> Vec<context::ShepherdLine> {
     let config = paths.config_dir().join("config.toml");
     let limit = |model: Option<&str>| {
         context::shepherd_limit(&config, model)
             .inspect_err(|e| eprintln!("loopherd watch: warning: {e:#}"))
             .ok()
     };
-    let claude_dir = install_hook::claude_dir().ok()?;
-    context::shepherd_handoff(&context::ShepherdCheck {
+    let Ok(claude_dir) = install_hook::claude_dir() else {
+        return vec![];
+    };
+    context::shepherd_lines(&context::ShepherdCheck {
         procs: &process::ProcFs,
         claude_pid: std::env::var("CLAUDE_PID").ok().as_deref(),
         me: std::process::id(),

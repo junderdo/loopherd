@@ -477,6 +477,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D470](decisions/D470.md) | From LH-1514, amends D383 item 1: a clone member's recorded session dir that matches revive's own only after resolving symlinks or `..` passes only when the session's transcript is there; otherwise revive refuses, untouched, since the link may have been repointed after spawn. |
 | [D471](decisions/D471.md) | From LH-1506, amends D28 and D315: a `merged` check that prints each merged PR's number on its own line gets `after_merge` run again when a new number appears, before the member is reaped; feed records the numbers in the ledger; a check that prints none keeps one run per member. |
 | [D472](decisions/D472.md) | From LH-1521, amends D386: creating or deleting a herd file takes `.herds.lock` too, and a create refuses a second default herd on its repo under it, so two `init` runs at once can't both write one; an edit is refused when it adds a default conflict the herd didn't have, even if it had another. |
+| [D474](decisions/D474.md) | Amends D407. A shepherd's percentage limit that grew with its model's window prints one `shepherd context limit …` line on its own watch per session, naming the `shepherd.context_limit` pin; the member note and doctor say a `default_context_limit` pin also lowers models already at 1M, and offer `context_windows.<model> 200000` for one model alone (LH-1594). |
 
 ## Emerging model
 

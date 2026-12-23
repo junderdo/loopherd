@@ -79,8 +79,8 @@ shepherd`.
    action, unless the wake needs a handoff or says `all drained` (then
    don't re-arm). Read the
    watch's output once; don't read it again after acting. Exit 2 means the
-   timeout passed with nothing to do; a due `shepherd handoff` line still
-   prints, exiting 0. It
+   timeout passed with nothing to do; a due `shepherd handoff` or
+   `shepherd context limit` line still prints, exiting 0. It
    dies with your session. It refuses to start while another shepherd's
    watch holds `watch.lock` (the error names its PID; an orphaned one can
    hold it until its timeout; leads' watches hold their own locks and don't
@@ -93,7 +93,8 @@ shepherd`.
    `claimable`; then `blocked` and `gone`; then `no broker` and `no start after handoff`. The shepherd's whole round
    for unled herds (`merged`, `claimable`, `failing`, `interrupted`, `out of
    work` and the rest), and a `drained` line, print only on a poll nothing
-   else woke, alone but for a due `shepherd handoff`. The first
+   else woke, alone but for a due `shepherd context limit` or `shepherd
+   handoff`. The first
    watch after an install, or over members a herd-scoped watch skipped,
    prints every unread stop change since; judge each against `reports
    --all`. A line ending `(keeper: <name>)` is another person's herd
@@ -135,6 +136,7 @@ shepherd`.
    | `phone message <herd>/<seq> from <person>, sent <time>[, about <herd>]: <text>`, then `reply with: loopherd shepherd reply <herd>/<seq> "<text>"` | Your own watch only: an owner's message from the phone page (D409), printed once, by the first watch of the herd's shepherd to claim it. Up to 4 earlier entries of the thread print before it, under `earlier in this phone thread, for context:`: they are no new instructions. Act on the message as your core's Phone messages section allows, and answer it with that command. |
    | `<herd> drained` | Lead's watch only: your herd is paused and has no open (non-retired) worker. A member of an attended or `slot = false` template is no worker here, nor for `no workers open`, `out of work` or `all drained` (D116), but while a `slot = false` one may still work (as `all drained` says) it holds both drained lines off; an attended one only until its `gone` line prints (D140). Stop every background shell and Monitor you started (TaskStop each). Write your handoff and report `--kind handoff`, then report done, and stop without restarting: no `loopherd restart --self`, and don't re-arm. If your Stop hook then asks for a handoff, it has moved that one to `prev.md` (it predates your report): write it again and report `--kind handoff`, then end your turn, still without `restart --self`. After `loopherd resume`, the shepherd restarts you onto it. |
    | `all drained` | Every herd your watch reads is paused with no open worker, and no member it reads, a slot-less one included but not an attended one, may still work: none is working, blocked or unknown (now or on the poll before), died since the watch started without its `gone` line yet, or last stopped failed or with work in flight. A led herd's slot-less members count too, though your watch prints none of their lines: one that died since the watch started holds this off until it is retired, even after its lead's watch prints its `gone` (D362). A herd counts here only through an open lead or slot-holding member: an unpaused unled herd with neither (only slot-less members open, or none) doesn't hold this off, though it may still have claimable tasks, while its slot-less members' flight still does (D362). Write your own handoff (steps 2 and 3 of Your own handoff in `loopherd docs handoffs`), then tell the human to run `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with the path spelled out: a `go` alone resumes nothing here, since only a `shepherd handoff` line records the resume. Arm no `restart --self`; don't re-arm. An open attended member's `merged` then prints no watch line until a watch runs again (D140, D243): it arrives as its grill's close-out prompt when that grill's prompt sends one, and nothing announces it otherwise (a grill `loopherd init` wrote sends none), so check that grill's PR yourself. |
+   | `shepherd context limit 65% is 650000 tokens, up from 130000, …` | Your own watch only, once per session: your percentage limit grew when loopherd learned your model's window. Tell the human, with the commands the line names to pin the old limit or keep the new one. |
    | `shepherd handoff 171k over 160k` | Your own watch only, once per session: your context is past your limit. Hand off (Your own handoff in `loopherd docs handoffs`). |
 
    For an unled herd, your watch runs its lead's round every 60s (D275),
