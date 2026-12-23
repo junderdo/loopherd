@@ -464,6 +464,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D455](decisions/D455.md) | From LH-1727, refines D451 items 1 and 2: two overlapping account picks can both fail and need a new sign-in, as does a pick whose spend fails or times out; a failing registry keeps the choice alive only in its own region's accounts; every `Directory` or registry call by sign-in and picks gives up after 5 s. |
 | [D456](decisions/D456.md) | From LH-1399, amends D351: `shepherd claim` exits 6, claiming nothing, when herdr can't be read before the rename; a split that ends in exit 5 or fails partway prints the `herd unset`/`herd set` lines that undo it; `herds` shows an invalid herd file's shepherd while it can be read; doctor warns of a member named `shepherd-*`. |
 | [D458](decisions/D458.md) | From LH-1124, builds D279 item 5 with D446 item 5's figures and replaces D341 item 3: the cloud takes 100 writes at once per herd, then 20 a second; a body is at most 65,536 bytes; a socket or an 11th device over its cap gets HTTP 403 `quota_exceeded`, and the pairing code stays good; a write refused for a full history starts a compaction. |
+| [D459](decisions/D459.md) | From LH-1752, adds to D279 item 5: each cloud sign-in step and `POST /v1/pair` takes 10 attempts a minute per IPv4 address or IPv6 /64, counted apart by Cloudflare's rate limiting binding, then answers 429 `rate_limited` with `retry_after_ms: 60000`; the spend notification is a Cloudflare budget alert the service admin makes. |
 
 ## Emerging model
 
