@@ -2125,13 +2125,16 @@ impl std::fmt::Display for BrokersOwn {
     }
 }
 
-/// What `lead`'s broker records, given until `own`'s deadline to move onto
+/// What a broker records, by `read`, given until `own`'s deadline to move onto
 /// `own` when it follows that install, or to write a record it hasn't yet.
-fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::broker::Recorded {
+fn recorded_after_moving(
+    read: crate::broker::ReadRecord,
+    own: &BrokersOwn,
+) -> crate::broker::Recorded {
     use crate::broker::Recorded;
     let mut pause = Duration::from_millis(1);
     loop {
-        let recorded = crate::broker::recorded(paths, lead);
+        let recorded = crate::broker::recorded(read);
         let waits = match &recorded {
             Recorded::Binary(r) => !own.runs(r) && own.followed_by(r),
             Recorded::Unwritten => own.on_path,
@@ -2150,6 +2153,16 @@ fn recorded_after_moving(paths: &Paths, lead: &str, own: &BrokersOwn) -> crate::
 
 /// Fails while no broker serves `lead`; warns while one runs another build than `own`.
 fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
+    broker_check_reading(&crate::broker::record_reader(paths, lead), paths, lead, own)
+}
+
+/// As [`broker_check`], taking the broker's lock record from `read`.
+fn broker_check_reading(
+    read: crate::broker::ReadRecord,
+    paths: &Paths,
+    lead: &str,
+    own: &BrokersOwn,
+) -> Option<Check> {
     let name = format!("broker {lead}");
     if !crate::broker::running(paths, lead) {
         return Some(failure(
@@ -2168,12 +2181,12 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
             format!("the shepherd runs loopherd broker-restart {lead}"),
         ));
     }
-    let failed = crate::broker::failed_install(paths, lead)
+    let failed = crate::broker::failed_install(read)
         .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
     let moving = || {
         !failed
             && matches!(
-                crate::broker::recorded(paths, lead),
+                crate::broker::recorded(read),
                 crate::broker::Recorded::Binary(r) if !own.runs(&r) && own.followed_by(&r)
             )
     };
@@ -2184,8 +2197,8 @@ fn broker_check(paths: &Paths, lead: &str, own: &BrokersOwn) -> Option<Check> {
         ));
     }
     let recorded = match failed {
-        true => crate::broker::recorded(paths, lead),
-        false => recorded_after_moving(paths, lead, own),
+        true => crate::broker::recorded(read),
+        false => recorded_after_moving(read, own),
     };
     use crate::broker::Recorded;
     let runs = match recorded {
@@ -6366,21 +6379,81 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_whose_record_goes_after_the_running_check_is_unreadable_without_a_wait() {
+        let mut m = machine(&ALL);
+        let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
+        m.install.broker_move_grace = Duration::from_secs(30);
+        let own = BrokersOwn::of(&m.install);
+        let read_lock = crate::broker::record_reader(m.paths(), "lead-h");
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let _ = std::fs::remove_file(&lock);
+            read_lock()
+        };
+
+        let check = broker_check_reading(&read, m.paths(), "lead-h", &own).unwrap();
+
+        assert!(
+            check
+                .detail
+                .contains("a build its unreadable lock record doesn't name"),
+            "{}",
+            check.detail
+        );
+        // One for the failed install and one for the build; a wait would read on.
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_broker_restarting_after_a_failed_move_isnt_called_one_from_before_builds() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        let own = BrokersOwn::of(&m.install);
+        let install = std::fs::metadata(m.install.on_path.as_ref().unwrap()).unwrap();
+        let failed = format!("{current}failed {} {}\n", install.dev(), install.ino());
+        std::fs::write(&lock, &failed).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(match reads.get() {
+                1 | 2 => failed.clone().into_bytes(),
+                _ => vec![],
+            })
+        };
+
+        let check = broker_check_reading(&read, m.paths(), "lead-h", &own).unwrap();
+
+        assert!(
+            check.detail.contains("lead-h's broker couldn't move onto")
+                && check
+                    .detail
+                    .contains("serves on a build its empty lock record doesn't name")
+                && !check.detail.contains("before brokers recorded their build"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
     fn a_broker_record_read_torn_mid_character_is_read_again_until_it_names_a_build() {
         let mut m = machine(&ALL);
         let (_held, lock, _) = lead_on_an_earlier_build(&mut m);
-        std::fs::write(&lock, b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3").unwrap();
-        m.install.broker_move_grace = Duration::from_secs(30);
-        let rewriting = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            runs_another_build(&lock);
-        });
+        runs_another_build(&lock);
+        let own = BrokersOwn::of(&m.install);
+        let read_lock = crate::broker::record_reader(m.paths(), "lead-h");
+        let torn = std::cell::Cell::new(true);
+        let read = || match torn.replace(false) {
+            true => Some(b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3".to_vec()),
+            false => read_lock(),
+        };
 
-        let brokers = broker_problems(&m);
+        let recorded = recorded_after_moving(&read, &own);
 
-        rewriting.join().unwrap();
-        assert_eq!(brokers.len(), 1, "{brokers:?}");
-        assert!(brokers[0].contains("/old/loopherd"), "{}", brokers[0]);
+        assert!(
+            matches!(&recorded, crate::broker::Recorded::Binary(b) if b.path == Path::new("/old/loopherd")),
+            "{recorded:?}"
+        );
     }
 
     #[test]
@@ -6404,7 +6477,8 @@ mod tests {
         let unrecorded = (0..2000)
             .filter(|_| {
                 let own = BrokersOwn::of(&m.install);
-                recorded_after_moving(m.paths(), "lead-h", &own) == crate::broker::Recorded::NoBuild
+                let read = crate::broker::record_reader(m.paths(), "lead-h");
+                recorded_after_moving(&read, &own) == crate::broker::Recorded::NoBuild
             })
             .count();
 

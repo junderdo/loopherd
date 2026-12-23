@@ -1516,3 +1516,49 @@ fn install_ps1_reads_no_property_of_a_null_command_under_a_strict_caller() {
         );
     }
 }
+
+/// Whether `scripts/install`'s `trusted_clone` finds `tree`, as Git Bash spells it, in the
+/// ledger under `profile`. Only its functions run: Windows has no source install yet (D248).
+fn install_trusts(profile: &Path, tree: &Path) -> bool {
+    let script = r#"
+        set -euo pipefail
+        eval "$(sed -n '/^state_dir() {/,/^}/p; /^trusted_clone() {/,/^}/p' "$1")"
+        tree=$(cd "$2" && pwd -P)
+        [[ "$tree" == /* ]] || { echo "not a Git Bash path: $tree" >&2; exit 2; }
+        if trusted_clone "$tree"; then echo trusted; else echo untrusted; fi
+    "#;
+    let out = fakes::bash()
+        .args(["-c", script, "bash"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install"))
+        .arg(tree)
+        .env("LOCALAPPDATA", profile.join("AppData/Local"))
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(succeeded(&out), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim() == "trusted"
+}
+
+#[test]
+fn scripts_install_finds_a_clone_in_the_trust_ledger_however_windows_spells_it() {
+    let profile = tempfile::tempdir().unwrap();
+    let (clone, other) = (profile.path().join("clone"), profile.path().join("other"));
+    let state = profile.path().join("AppData/Local/loopherd");
+    for dir in [&clone, &other, &state] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let backslashed = clone.display().to_string().replace('/', "\\");
+    let slashed = backslashed.replace('\\', "/");
+
+    for spelling in [backslashed, slashed] {
+        for ledger in [
+            serde_json::json!([spelling]),
+            serde_json::json!(["C:/gone", { "dir": spelling, "config": "C:/x/.claude.json" }]),
+        ] {
+            std::fs::write(state.join("trusted.json"), ledger.to_string()).unwrap();
+
+            assert!(install_trusts(profile.path(), &clone), "{ledger}");
+            assert!(!install_trusts(profile.path(), &other), "{ledger}");
+        }
+    }
+}

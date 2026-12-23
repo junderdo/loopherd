@@ -794,6 +794,54 @@ fn a_marker_less_clone_with_a_trust_grant_warns_and_records_itself() {
 }
 
 #[test]
+fn a_marker_less_clone_the_trust_ledger_spells_otherwise_warns() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("member"));
+    let link = sandbox.dir.path().join("link");
+    std::os::unix::fs::symlink(&clone, &link).unwrap();
+    trust_ledger(&sandbox, &[&link]);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn under_git_bash_the_trust_ledger_is_read_from_localappdata() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let clone = clone_at(&sandbox, &main, &sandbox.dir.path().join("member"));
+    let local = sandbox.dir.path().join("Local");
+    fs::create_dir_all(local.join("loopherd")).unwrap();
+    fs::write(
+        local.join("loopherd/trusted.json"),
+        serde_json::json!([clone]).to_string(),
+    )
+    .unwrap();
+    executable(
+        &sandbox.fake_bin.join("uname"),
+        "#!/bin/sh\necho MINGW64_NT-10.0-26100\n",
+    );
+
+    let out = sandbox
+        .command_at(&clone.join("scripts/install"), &["--no-extras"])
+        .env("LOCALAPPDATA", &local)
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_marker_less_clone_the_human_made_records_itself_without_a_note() {
     let sandbox = Sandbox::new(false);
     let main = repo_fixture(&sandbox);
@@ -979,6 +1027,35 @@ fn a_clone_whose_checkout_has_a_relative_local_origin_records_the_checkout() {
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
         "{out:?}"
+    );
+}
+
+/// git follows the symlink before `..`; a logical `cd` lands on the decoy beside the link.
+#[test]
+fn a_clone_whose_origin_goes_up_from_a_symlinked_checkout_records_the_checkout() {
+    let sandbox = Sandbox::new(false);
+    let main = repo_fixture(&sandbox);
+    let links = sandbox.dir.path().join("links");
+    fs::create_dir(&links).unwrap();
+    let link = links.join("main");
+    std::os::unix::fs::symlink(&main, &link).unwrap();
+    git(
+        sandbox.dir.path(),
+        &["init", "--quiet", "--bare", "origin.git"],
+    );
+    git(&links, &["init", "--quiet", "--bare", "origin.git"]);
+    git(&main, &["remote", "set-url", "origin", "../origin.git"]);
+    let clone = clone_fixture(&sandbox, &main);
+    let through_link = format!("{}/../origin.git", link.display());
+    git(&clone, &["remote", "set-url", "origin", &through_link]);
+
+    let out = run_script_in(&sandbox, &clone, &["--no-extras"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        sandbox.record().unwrap().starts_with(&record_for(&main)),
+        "{:?}\n{out:?}",
+        sandbox.record()
     );
 }
 
