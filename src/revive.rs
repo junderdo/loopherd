@@ -108,6 +108,8 @@ pub fn revive(
     // Shared, so leads herdr hasn't resumed for want of a client wait it out once;
     // started at the first wait, so entries before it don't spend it.
     let unstarted_by = std::cell::OnceCell::new();
+    // Shared too: restored Claudes boot side by side, so one lead's wait is every lead's.
+    let boot_wait_left = std::cell::Cell::new(req.settle_timeout);
     // herdr may still list a continued session under its old id.
     for agent in &mut agents {
         agent.session_id = agent.session_id.take().map(|s| live(&s));
@@ -288,6 +290,7 @@ pub fn revive(
                 &record,
                 handoff.as_ref(),
                 &unstarted_by,
+                &boot_wait_left,
                 waiting,
                 &mut outcome,
             ),
@@ -538,6 +541,7 @@ fn rearm_lead(
     record: &AgentRecord,
     handoff: Option<&Handoff>,
     unstarted_by: &std::cell::OnceCell<Instant>,
+    boot_wait_left: &std::cell::Cell<Duration>,
     waiting: Option<bool>,
     outcome: &mut Outcome,
 ) -> Vec<String> {
@@ -685,10 +689,12 @@ fn rearm_lead(
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match prompt_when_ready(herdr, req, name).and_then(|()| match pane {
-                // A live lead's status before the re-arm isn't read, so it may be done.
-                Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
-                None => Ok(()),
+            Ok(_) => match prompt_when_ready(herdr, req, name, boot_wait_left).and_then(|()| {
+                match pane {
+                    // A live lead's status before the re-arm isn't read, so it may be done.
+                    Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
+                    None => Ok(()),
+                }
             }) {
                 Ok(()) => Rearm::Sent,
                 Err(error) => Rearm::Failed(error),
@@ -737,18 +743,27 @@ fn started_pane(
     }
 }
 
-/// Prompts `name`, waiting up to `settle_timeout` while herdr refuses it as
-/// not running, as while a resumed Claude boots in a pane herdr has just started.
-fn prompt_when_ready(herdr: &dyn Herdr, req: &ReviveRequest, name: &str) -> Result<()> {
-    let by = Instant::now() + req.settle_timeout;
-    loop {
+/// Prompts `name`, retrying while herdr refuses it as not running, as while a
+/// resumed Claude boots in a pane herdr has just started. The time spent comes
+/// out of `boot_wait_left`; with none left it still tries once.
+fn prompt_when_ready(
+    herdr: &dyn Herdr,
+    req: &ReviveRequest,
+    name: &str,
+    boot_wait_left: &std::cell::Cell<Duration>,
+) -> Result<()> {
+    let began = Instant::now();
+    let by = began + boot_wait_left.get();
+    let sent = loop {
         match herdr.prompt(name, REARM_PROMPT) {
             Err(error) if error.is::<AgentNotReady>() && Instant::now() < by => {
                 std::thread::sleep(req.poll_interval);
             }
-            sent => return sent,
+            sent => break sent,
         }
-    }
+    };
+    boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
+    sent
 }
 
 enum Holder {
@@ -7234,6 +7249,43 @@ mod tests {
                 1
             )
         );
+    }
+
+    #[test]
+    fn leads_whose_claudes_never_boot_share_one_boot_wait_and_a_booted_one_is_still_prompted() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut herdr = dev_herdr();
+        let mut leads = vec![];
+        for n in 1..=9 {
+            let name = format!("lead-{n}");
+            let pane = herdr.add_tab("w1", &name, Path::new("/tmp"), false);
+            herdr = herdr.with_live_agent(Some(&name), Some(&format!("sess-{name}")), &pane);
+            if n < 9 {
+                herdr.resume_pending(&pane, Some(0), u32::MAX);
+            }
+            leads.push(dev(lead(&name, cwd.path())));
+        }
+        let mut ledger = ledger(leads);
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(10),
+            ..startup(state.path())
+        };
+
+        let begun = Instant::now();
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+        let took = begun.elapsed();
+
+        assert_eq!(code, 1);
+        assert_eq!(out.matches("re-arm failed").count(), 8, "{out}");
+        assert_eq!(herdr.prompts(), rearmed("lead-9"));
+        assert!(took >= req.settle_timeout, "took {took:?}");
+        assert!(took < 4 * req.settle_timeout, "took {took:?}");
     }
 
     #[test]
