@@ -180,6 +180,7 @@ mod os {
 
     /// Whether `pid` runs; one this process may not open runs too while it holds
     /// handles, as EPERM says on Unix, though a pid another user reused still counts.
+    /// Where its handles can't be read it counts too, as a caller may stop on a false "ended".
     pub fn alive(pid: u32) -> bool {
         alive_by(pid, query_processes)
     }
@@ -189,7 +190,8 @@ mod os {
         match open(pid, 0) {
             Ok(handle) => handle.is_some(),
             Err(e) => {
-                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && open_handles(pid, query) > 0
+                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && open_handles(pid, query).is_none_or(|handles| handles > 0)
             }
         }
     }
@@ -207,10 +209,14 @@ mod os {
         }
     }
 
-    /// How many handles `pid` holds, read without opening it. An exiting process
+    /// How many handles `pid` holds, read without opening it: 0 once it is no
+    /// longer listed, `None` where the listing fails. An exiting process
     /// closes them all before its exit is signalled, but stays listed with its
     /// last thread for a while after, so a thread count can't say it has ended.
-    fn open_handles(pid: u32, mut query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS) -> u32 {
+    fn open_handles(
+        pid: u32,
+        mut query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS,
+    ) -> Option<u32> {
         // u64s, so each entry in the buffer is aligned.
         let mut buf = vec![0u64; 64 * 1024];
         loop {
@@ -223,7 +229,7 @@ mod os {
                 continue;
             }
             if status < 0 {
-                return 0;
+                return None;
             }
             break;
         }
@@ -232,10 +238,10 @@ mod os {
             // SAFETY: the call wrote a chain of entries, each inside `buf`.
             let listed = unsafe { &*entry };
             if listed.UniqueProcessId as usize == pid as usize {
-                return listed.HandleCount;
+                return Some(listed.HandleCount);
             }
             if listed.NextEntryOffset == 0 {
-                return 0;
+                return Some(0);
             }
             // SAFETY: a nonzero offset leads to the next entry in the chain.
             entry = unsafe { entry.byte_add(listed.NextEntryOffset as usize) };
