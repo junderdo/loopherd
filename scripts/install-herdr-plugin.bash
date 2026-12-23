@@ -73,7 +73,8 @@ offer_herdr_plugin() {
   fi
   if [[ -n "$version" && -z "$at_ref" ]] && ! herdr_has_plugin_update; then
     local herdr_says
-    herdr_says=$(herdr --version </dev/null 2>/dev/null | head -n 1) || herdr_says=
+    herdr_says=$(herdr --version </dev/null 2>/dev/null) || herdr_says=
+    herdr_says=${herdr_says%%$'\n'*} # not head: see herdr_below_minimum
     echo "loopherd's herdr plugin $version is older than $from's $ours, and ${herdr_says:-this herdr} has no plugin update (0.9.4 or later); reinstall it by hand: $herdr_plugin_reinstall"
     return 0
   fi
@@ -100,7 +101,8 @@ offer_herdr_plugin() {
     run+=(--ref "$release")
   elif [[ -n "$release" ]]; then
     local herdr_says
-    herdr_says=$(herdr --version </dev/null 2>/dev/null | head -n 1) || herdr_says=
+    herdr_says=$(herdr --version </dev/null 2>/dev/null) || herdr_says=
+    herdr_says=${herdr_says%%$'\n'*} # not head: see herdr_below_minimum
     echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
   fi
   if [[ "$want" == ask ]]; then

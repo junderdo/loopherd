@@ -144,11 +144,15 @@ offer_allows() {
 # loopherd supports or its version can't be read. False when there's no herdr,
 # or the loopherd is too old to name its minimum.
 herdr_below_minimum() {
-  local min said have h1 h2 h3 m1 m2 m3
+  local min said why= have h1 h2 h3 m1 m2 m3
   command -v herdr >/dev/null || return 1
   min=$("$1" min-herdr </dev/null 2>/dev/null) || return 1
   [[ "$min" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  said=$(run_read_only herdr --version | head -n 1) || said=
+  # Not through head: it leaves after one line, and a herdr that then writes
+  # again dies of SIGPIPE, which pipefail takes for a failed read.
+  said=$(run_read_only herdr --version) || { why=" (exit status $?)"; said=; }
+  said=${said%%$'\n'*}
+  [[ -z "$said" ]] || why=" (\"$said\")"
   have=$(sed -n 's/^herdr \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' <<<"$said")
   if [[ -n "$have" ]]; then
     # In bash, not sort -V: older macOS sort lacks -V.
@@ -157,7 +161,7 @@ herdr_below_minimum() {
     ((10#$h1 != 10#$m1 ? 10#$h1 < 10#$m1 : 10#$h2 != 10#$m2 ? 10#$h2 < 10#$m2 : 10#$h3 < 10#$m3)) || return 1
     echo "warning: herdr $have is older than $min, the oldest loopherd supports; fix: upgrade herdr to $min or later and restart its server"
   else
-    echo "warning: can't read herdr's version from herdr --version${said:+ (\"$said\")}; loopherd needs $min or later; fix: upgrade herdr to $min or later and restart its server"
+    echo "warning: can't read herdr's version from herdr --version$why; loopherd needs $min or later; fix: upgrade herdr to $min or later and restart its server"
   fi
 }
 
