@@ -594,55 +594,71 @@ fn adds_a_member_from_a_temp_herd_file() {
     );
 }
 
-struct RemoveDir(PathBuf);
-
-impl Drop for RemoveDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// What git prints for `args` run in `repo`.
+fn git_read(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {}: {out:?}", args.join(" "));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-struct RemoveFile(PathBuf);
+/// Clones `repo`'s origin to `to` with git clone's `args`, copying the objects
+/// `repo` already has.
+fn clone_origin(repo: &Path, to: &Path, args: &[&str]) {
+    let origin = git_read(repo, &["config", "--get", "remote.origin.url"]);
+    let common = git_read(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let cloned = Command::new("git")
+        .args(["clone", "--quiet", "--reference", &common, "--dissociate"])
+        .args(args)
+        .arg(&origin)
+        .arg(to)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{cloned:?}");
+}
 
-impl Drop for RemoveFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// A throwaway main checkout of this checkout's origin, for a herd whose
+/// members get worktrees. This checkout may be a member's clone, which
+/// loopherd refuses as a herd's `repo` (D445).
+struct MainCheckout {
+    /// Deleted on drop.
+    _root: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+impl MainCheckout {
+    fn new() -> MainCheckout {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().canonicalize().unwrap().join("proj/proj");
+        clone_origin(Path::new(env!("CARGO_MANIFEST_DIR")), &repo, &[]);
+        MainCheckout { _root: root, repo }
+    }
+
+    /// Where loopherd puts the worktrees of this checkout's members.
+    fn worktrees(&self) -> PathBuf {
+        self.repo.with_file_name("worktrees")
     }
 }
 
 /// Clones `repo`'s origin to `worktree` detached at origin's default branch,
 /// marked as `loopherd lead` marks the clone it makes for `repo`.
 fn lead_clone(repo: &Path, worktree: &Path) {
-    let read = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
-    let origin = read(&["config", "--get", "remote.origin.url"]);
-    let common = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     let marker = format!(
         "loopherd.checkout={}",
         repo.canonicalize().unwrap().display()
     );
-    let cloned = Command::new("git")
-        .args(["clone", "--quiet", "--no-checkout", "--reference", &common])
-        .args(["--dissociate", "-c", &marker, &origin])
-        .arg(worktree)
-        .output()
-        .unwrap();
-    assert!(cloned.status.success(), "{cloned:?}");
-    let detached = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["checkout", "--quiet", "--detach", "origin/HEAD"])
-        .output()
-        .unwrap();
-    assert!(detached.status.success(), "{detached:?}");
+    clone_origin(repo, worktree, &["--no-checkout", "-c", &marker]);
+    git(
+        worktree,
+        &["checkout", "--quiet", "--detach", "origin/HEAD"],
+    );
 }
 
 /// Removes a member's clone, then retires and closes it, which drops the trust
@@ -733,16 +749,11 @@ fn a_lead_starts_with_no_mcp_tools() {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-mcp-{}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let config = state.path().join("loopherd/config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
@@ -809,15 +820,10 @@ fn herdr_from_a_lead(herd: &str, lead_line: &str) -> String {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let config = state.path().join("loopherd/config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
@@ -960,16 +966,11 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-sbx-{}-{attempt}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     // Inside the state dir, which the sandbox lets the lead write, so only the config dir's deny stops it.
     let config = state.path().join("loopherd/config");
     let herds = config.join("herds");
@@ -979,10 +980,8 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     // A member's worktree beside the lead's, and the herd's main checkout: both outside its own.
     let sibling = worktree.with_file_name(format!("{name}-sibling"));
     std::fs::create_dir_all(&sibling).unwrap();
-    let _sibling = RemoveDir(sibling.clone());
     let in_sibling = sibling.join("sandbox-probe");
     let in_checkout = repo.join(format!("sandbox-probe-{}", std::process::id()));
-    let _in_checkout = RemoveFile(in_checkout.clone());
     let state_dir = state.path().join("loopherd");
     let write_other = state_dir.join("broker/lead-other/requests/write-probe");
     let write_later = state_dir.join("broker/lead-later/requests/write-probe");
@@ -1132,7 +1131,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     let before = std::fs::read_to_string(&herd_file).unwrap();
     if let Some(exposed) = doctor_findings(state.path(), &config, &herd, "sandbox repo", "warning")
     {
-        eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
+        eprintln!("skipped: the temp dir can't hold a sandboxed lead to its worktree: {exposed}");
         return Ok(());
     }
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
@@ -1418,18 +1417,12 @@ fn a_sandboxed_worker_writes_only_its_own_worktree_mailbox_and_handoff() {
 fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
-    // This checkout is already trusted; a fresh repo would stop the worker at the trust dialog.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-wsbx-{}-{attempt}", std::process::id());
     let name = format!("{herd}-1");
     let branch = format!("probe/{name}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(branch.replace('/', "-"));
+    let worktree = main.worktrees().join(branch.replace('/', "-"));
     let config = state.path().join("loopherd/config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let herds = config.join("herds");
@@ -1450,7 +1443,6 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
         state_dir.join("handoffs/lh-other/written.md"),
         repo.join("main-checkout-probe.written"),
     ];
-    let _written = RemoveFiles(written.to_vec());
     let write_paths: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
     let results = state_dir.join(format!("handoffs/{name}/probe.out"));
     let probe = state.path().join("probe.py");
@@ -1662,17 +1654,6 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes files `.0` when dropped, should a write the test expects refused go through.
-struct RemoveFiles(Vec<PathBuf>);
-
-impl Drop for RemoveFiles {
-    fn drop(&mut self) {
-        for file in &self.0 {
-            let _ = std::fs::remove_file(file);
-        }
-    }
-}
-
 /// The Write tool calls on `paths`, in order, from Claude session `session`'s
 /// transcript, each with whether permissions refused it.
 fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
@@ -1746,19 +1727,6 @@ fn tool_calls(
         .collect()
 }
 
-/// Unsets `loopherd.probe` in the repo's config when dropped.
-struct UnsetProbe(PathBuf);
-
-impl Drop for UnsetProbe {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
-            .args(["config", "--local", "--unset", "loopherd.probe"])
-            .output();
-    }
-}
-
 #[test]
 fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     if !live_enabled() {
@@ -1774,18 +1742,12 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
     ]);
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-gitcfg-{}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
-    let _probe = UnsetProbe(repo.clone());
     server.ok(&[
         "workspace",
         "create",
@@ -1953,16 +1915,11 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
     ]);
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-killed-{}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     server.ok(&[
         "workspace",
@@ -2099,16 +2056,11 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // This checkout's origin is on GitHub, as credentials need.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-cred-{}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state.path().join("config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
@@ -2223,7 +2175,7 @@ fn a_credentials_lead_reads_only_its_own_key_of_loopherds_config_and_no_windows_
     // A credentials herd's lead refuses an exposed worktree under either mode.
     if let Some(exposed) = doctor_findings(state.path(), &config, &herd, "sandbox repo", "failure")
     {
-        eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
+        eprintln!("skipped: the temp dir can't hold a sandboxed lead to its worktree: {exposed}");
         return;
     }
     let _cleanup = CloseTab(name.clone());
@@ -2305,16 +2257,11 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // This checkout's origin is on GitHub, as credentials need.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-proc-{}", std::process::id());
     let name = format!("lead-{herd}");
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let config = state.path().join("config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
     let credentials = config.join("credentials");
@@ -2356,7 +2303,7 @@ fn a_credentials_leads_file_tools_are_refused_proc_and_its_sandbox_cant_see_its_
     .unwrap();
     if let Some(exposed) = doctor_findings(state.path(), &config, &herd, "sandbox repo", "failure")
     {
-        eprintln!("skipped: this checkout can't hold a sandboxed lead to its worktree: {exposed}");
+        eprintln!("skipped: the temp dir can't hold a sandboxed lead to its worktree: {exposed}");
         return;
     }
     let _cleanup = CloseTab(name.clone());
@@ -2428,21 +2375,20 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
     let workspace = assert_dev_session();
     let state = tempfile::tempdir().unwrap();
     // The lead works in its own trusted clone of this checkout's origin.
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = MainCheckout::new();
+    let repo = main.repo.clone();
     let herd = format!("lh-live-brk-{}", std::process::id());
     let name = format!("lead-{herd}");
     let worker = format!("{herd}-1");
     let outsider = format!("lh-live-out-{}", std::process::id());
-    let checkout = repo.file_name().unwrap().to_str().unwrap();
-    let parent = repo.parent().unwrap();
-    let worktree = match parent.file_name() == repo.file_name() {
-        true => parent.join("worktrees"),
-        false => parent.join(format!("{checkout}-worktrees")),
-    }
-    .join(&name);
+    let worktree = main.worktrees().join(&name);
     let state_dir = state.path().join("loopherd");
     let config = state_dir.join("config");
     let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    // On a branch, the worker gets its own clone, which loopherd trusts; in the untrusted
+    // checkout itself it would stop at the trust dialog.
+    let worker_clone = main.worktrees().join(format!("probe-{worker}"));
+    let _worker_retired = RetireMember::new(state.path(), &config, &worker, &worker_clone);
     let herds = config.join("herds");
     std::fs::create_dir_all(&herds).unwrap();
     // Another herd's member; the broker refuses it from the ledger, before any herdr call.
@@ -2494,6 +2440,7 @@ fn a_sandboxed_lead_s_feed_tell_read_and_status_go_through_its_broker_and_stop_a
         herds.join(format!("{herd}.toml")),
         format!(
             "{}[template.echo]\nparams = [\"n\"]\nname = \"{{herd}}-{{n}}\"\n\
+             branch = \"probe/{{name}}\"\n\
              prompt = \"Reply with just the word ok.\"\n\
              [queue]\ntemplate = \"echo\"\nsource = \"cat {}\"\nmax = 1\n\
              [lead]\nsandbox = \"prefer\"\n\
