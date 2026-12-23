@@ -484,6 +484,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D475](decisions/D475.md) | From LH-1598, amends D408: plain `doctor` and `start` probe the sandbox once per distinct herd repo, each with the `claude` that repo pins, and report `sandbox <repo>` for each when herds live in several; a missing repo is left out while another is there. |
 | [D476](decisions/D476.md) | From LH-1625, amends D419 item 2: the authority refuses an operator's `reservation.cleared` for a reservation under 30 minutes old by its own clock, whichever device made it; an older one, any device's, may be cleared, and an owner's write isn't checked. |
 | [D477](decisions/D477.md) | From LH-1646, amends D322 and D152: a lead's own `watch` on a joined machine holds `reports/watch-<lead>.lock` there and a second is refused; `status` there shows this machine's own members by state, `on <host>, unreachable` while its `loopherd host` is disconnected, and never calls another machine's lead `stalled`. |
+| [D479](decisions/D479.md) | From LH-1833, refines D468 item 1: every open list of herds fetches `/herds/` again when the list changes, a cost that is accepted; the herd screens' script holds the reader's place itself in every browser, with `overflow-anchor` off, and opens 5 connections at a time. |
 
 ## Emerging model
 
