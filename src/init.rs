@@ -2845,6 +2845,11 @@ fn grill_batch(
             LOCAL_BATCH_WAIT,
         ),
     };
+    let member_name = match herd.tracker.kind {
+        // A plain local id ends in its issue's number, so no plain name ends in -grill-batch.
+        tracker::Kind::Local => "{herd}-{id}-grill-batch",
+        tracker::Kind::GitHub | tracker::Kind::Other => "{herd}-grill-batch-{number}",
+    };
     let done = fill(done, values);
     let checks = check_lines(&[&done, value(values, "MERGED")]);
     let prompt_file = toml_string(prompt_file);
@@ -2868,6 +2873,7 @@ fn grill_batch(
         values,
         &[
             ("GRILL_KEY", key),
+            ("GRILL_BATCH_NAME", member_name),
             ("BATCH_PARAMS", params),
             ("BATCH_CHECKS", &checks),
             ("BATCH_PROMPT", &prompt_file),
