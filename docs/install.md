@@ -405,9 +405,9 @@ herdr plugin install junderdo/loopherd/herdr-plugin --ref vX.Y.Z
 ```
 
 `herdr plugin update loopherd` refetches the ref the plugin was installed
-at, so one pinned to a tag never reaches a newer release with it, though
-`loopherd doctor` may name it as the fix. It is the update for a plugin
-installed without `--ref`, as a source install's is.
+at, so one pinned to a tag never reaches a newer release with it. It is the
+update for a plugin installed without `--ref`, as a source install's is.
+`loopherd update` and `loopherd doctor` name the command that fits yours.
 
 ### Key bindings
 

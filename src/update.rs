@@ -385,10 +385,10 @@ fn say_which_loopherd(places: &Places, out: &mut dyn Write) -> Result<()> {
 }
 
 fn after_install(places: &Places, out: &mut dyn Write) -> Result<()> {
-    if herdr_plugin_older(&places.installed) {
+    if let Some(command) = moves_herdr_plugin(&places.installed) {
         writeln!(
             out,
-            "herdr's loopherd plugin is older than loopherd; update it with: herdr plugin update loopherd"
+            "herdr's loopherd plugin is older than loopherd; update it with: {command}"
         )?;
     }
     writeln!(out, "{RESTART_VIEW}")?;
@@ -537,23 +537,21 @@ fn refused_by_execution_policy(stderr: &str) -> bool {
     stderr.contains("about_Execution_Policies") && stderr.contains("UnauthorizedAccess")
 }
 
-/// Whether the new binary's doctor names `herdr plugin update` as the fix.
-fn herdr_plugin_older(installed: &Path) -> bool {
+/// The herdr command the new binary's doctor names to move a plugin at another
+/// version, which depends on how herdr installed it; `None` when the plugin
+/// matches, is missing or disabled, or no herdr command moves it.
+fn moves_herdr_plugin(installed: &Path) -> Option<String> {
     let doctor = Command::new(installed)
         .args(["doctor", "--json"])
         .env(DOCTOR_OFFLINE, "1")
         .output();
-    let Ok(output) = doctor else {
-        return false;
-    };
-    let Ok(doctor) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return false;
-    };
-    doctor["checks"].as_array().is_some_and(|checks| {
-        checks.iter().any(|check| {
-            check["name"] == "herdr plugin" && check["fix"] == "herdr plugin update loopherd"
-        })
-    })
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.ok()?.stdout).ok()?;
+    let check = (doctor["checks"].as_array()?.iter()).find(|c| c["name"] == "herdr plugin")?;
+    let differs = check["detail"]
+        .as_str()?
+        .contains(" differs from loopherd ");
+    let fix = check["fix"].as_str()?;
+    (differs && fix.starts_with("herdr plugin ")).then(|| fix.to_string())
 }
 
 /// The latest release's tag from `base`, or GitHub's releases, giving up

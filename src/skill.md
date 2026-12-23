@@ -70,8 +70,8 @@ At the start of each session, run `loopherd doctor` (with `--settings
 <file>` if you installed with it). It prints only problems; relay each
 failure to the human with the fix it names (D63). When it warns that a
 newer loopherd release is out, recommend the human run `loopherd update`,
-then `herdr plugin update loopherd`, and restart any open `loopherd view`;
-don't run them yourself (D259).
+then any `herdr plugin` command it prints, and restart any open `loopherd
+view`; don't run them yourself (D259).
 
 The human's shepherd only, never a lead or member: at each session's
 start, also run `loopherd shepherd claim` in your herdr pane. It names your
