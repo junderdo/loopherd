@@ -3640,7 +3640,8 @@ enum HandoffOf {
 /// shepherd whose record places this pane, since a shepherd's pane may
 /// carry a dead member's old id after a herdr restart; else the pane's
 /// member's; else the shepherd herdr names the pane. `None` for a stray pane.
-/// Only a caller neither lead nor recorded shepherd needs `member`'s ledger read.
+/// `member` reads the ledger, so an unreadable one fails any caller not already
+/// placed, an unsandboxed lead included: only its ledger entry names it.
 fn handoff_of(
     lead: Option<String>,
     recorded: Option<String>,
