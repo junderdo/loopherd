@@ -3441,6 +3441,8 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
+    #[cfg(windows)]
+    stop_signal::ignore_on_a_console_of_its_own()?;
     let mut authority = authority?;
     // Restart claims are liveness locks, kept on this host.
     let state = authority.local_paths().state.to_path_buf();

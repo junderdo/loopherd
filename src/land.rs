@@ -131,11 +131,11 @@ pub struct Runs {
     /// A run yet to finish may still add checks: a job waiting on another
     /// reports none until it starts.
     pub unfinished: bool,
-    /// Each workflow whose newest run failed, as `workflow (conclusion)`. A
+    /// Each workflow whose newest run of some event failed, as `workflow (conclusion)`. A
     /// run that failed before starting a job, say on a broken workflow file,
     /// adds no check to the rollup.
     pub failed: Vec<String>,
-    /// Each workflow whose newest run was cancelled, as `workflow (cancelled)`.
+    /// Each workflow whose newest run of some event was cancelled, as `workflow (cancelled)`.
     pub cancelled: Vec<String>,
 }
 
@@ -595,7 +595,7 @@ impl Github for GhCli {
     }
 
     fn runs(&self, sha: &str) -> Result<Runs> {
-        let fields = "databaseId,workflowDatabaseId,status,conclusion,workflowName";
+        let fields = "databaseId,workflowDatabaseId,event,status,conclusion,workflowName";
         let args = [
             "run", "list", "--commit", sha, "--json", fields, "--limit", "100",
         ];
@@ -630,7 +630,7 @@ impl GhCli {
     }
 }
 
-/// Each workflow's newest run, and its newest uncancelled one when that differs:
+/// Each workflow's newest run per event, and its newest uncancelled one when that differs:
 /// a cancelled run neither clears an older failure nor passes itself.
 fn parse_counted_run_ids(json: &str) -> Result<BTreeSet<u64>> {
     #[derive(Deserialize)]
@@ -638,8 +638,8 @@ fn parse_counted_run_ids(json: &str) -> Result<BTreeSet<u64>> {
         workflow_runs: Vec<Run>,
     }
     let runs: Runs = serde_json::from_str(json).context("read the Actions API's runs")?;
-    let newest = newest_per_workflow(runs.workflow_runs.iter());
-    let uncancelled = newest_uncancelled_per_workflow(&runs.workflow_runs);
+    let newest = newest_per_workflow_and_event(runs.workflow_runs.iter());
+    let uncancelled = newest_uncancelled_per_workflow_and_event(&runs.workflow_runs);
     Ok((newest.values().chain(uncancelled.values()))
         .map(|run| run.id)
         .collect())
@@ -797,6 +797,8 @@ struct Run {
     id: u64,
     #[serde(alias = "workflowDatabaseId")]
     workflow_id: u64,
+    /// What started it, such as `push` or `pull_request`.
+    event: String,
     status: String,
     conclusion: Option<String>,
     #[serde(default, rename = "workflowName")]
@@ -809,10 +811,13 @@ impl Run {
     }
 }
 
-fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64, &'a Run> {
-    let mut newest: BTreeMap<u64, &Run> = BTreeMap::new();
+/// The newest run of each workflow and event, by workflow id and event.
+type NewestRuns<'a> = BTreeMap<(u64, &'a str), &'a Run>;
+
+fn newest_per_workflow_and_event<'a>(runs: impl Iterator<Item = &'a Run>) -> NewestRuns<'a> {
+    let mut newest = NewestRuns::new();
     for run in runs {
-        let kept = newest.entry(run.workflow_id).or_insert(run);
+        let kept = newest.entry((run.workflow_id, &run.event)).or_insert(run);
         if run.id > kept.id {
             *kept = run;
         }
@@ -820,19 +825,21 @@ fn newest_per_workflow<'a>(runs: impl Iterator<Item = &'a Run>) -> BTreeMap<u64,
     newest
 }
 
-fn newest_uncancelled_per_workflow(runs: &[Run]) -> BTreeMap<u64, &Run> {
-    newest_per_workflow(runs.iter().filter(|r| r.conclusion() != "cancelled"))
+fn newest_uncancelled_per_workflow_and_event(runs: &[Run]) -> NewestRuns<'_> {
+    newest_per_workflow_and_event(runs.iter().filter(|r| r.conclusion() != "cancelled"))
 }
 
 fn parse_runs(json: &str) -> Result<Runs> {
     let runs: Vec<Run> = serde_json::from_str(json).context("read gh run list's answer")?;
-    let newest = newest_per_workflow(runs.iter());
-    let newest_uncancelled = newest_uncancelled_per_workflow(&runs);
-    let concluded = |newest: &BTreeMap<u64, &Run>, conclusions: &[&str]| -> Vec<String> {
-        (newest.values())
+    let newest = newest_per_workflow_and_event(runs.iter());
+    let newest_uncancelled = newest_uncancelled_per_workflow_and_event(&runs);
+    let concluded = |newest: &NewestRuns, conclusions: &[&str]| -> Vec<String> {
+        let mut named: Vec<String> = (newest.values())
             .filter(|r| r.status == "completed" && conclusions.contains(&r.conclusion()))
             .map(|r| format!("{} ({})", r.workflow_name, r.conclusion()))
-            .collect()
+            .collect();
+        named.dedup();
+        named
     };
     Ok(Runs {
         unfinished: runs.iter().any(|r| r.status != "completed"),
@@ -2003,7 +2010,7 @@ mod tests {
             r#"case "$*" in
 *statusCheckRollup*) echo 'GraphQL: Resource not accessible by personal access token (repository.pullRequest.statusCheckRollup)' >&2; exit 1 ;;
 "pr view"*) echo '{"state":"OPEN","headRefOid":"abc","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE"}' ;;
-*"runs?head_sha=abc"*) echo '{"workflow_runs":[{"id":5,"workflow_id":1,"status":"in_progress","conclusion":null},{"id":6,"workflow_id":2,"status":"completed","conclusion":"failure"}]}' ;;
+*"runs?head_sha=abc"*) echo '{"workflow_runs":[{"id":5,"workflow_id":1,"event":"pull_request","status":"in_progress","conclusion":null},{"id":6,"workflow_id":2,"event":"pull_request","status":"completed","conclusion":"failure"}]}' ;;
 *runs/5/jobs*) echo '{"jobs":[{"name":"check (ubuntu-latest)","status":"completed","conclusion":"success"},{"name":"check (windows-2025)","status":"in_progress","conclusion":null}]}' ;;
 *runs/6/jobs*) echo '{"jobs":[{"name":"docs","status":"completed","conclusion":"skipped"},{"name":"lint","status":"completed","conclusion":"failure"}]}' ;;
 *commits/abc/status*) echo '{"statuses":[{"context":"ci/external","state":"pending"},{"context":"ci/other","state":"error"}]}' ;;
@@ -2038,12 +2045,13 @@ esac
         );
     }
 
-    /// gh for a token refused the rollup, with "ci" run as 5 then 6 on one sha.
+    /// gh for a token refused the rollup, with "ci" run as 5 then 6 on one sha,
+    /// each an `(event, conclusion)`.
     #[cfg(unix)]
-    fn two_ci_runs_without_a_rollup(dir: &Path, older: &str, newer: &str) -> GhCli {
-        let run = |id: u64, conclusion: &str| {
+    fn two_ci_runs_without_a_rollup(dir: &Path, older: (&str, &str), newer: (&str, &str)) -> GhCli {
+        let run = |id: u64, (event, conclusion): (&str, &str)| {
             format!(
-                r#"{{"id":{id},"workflow_id":1,"status":"completed","conclusion":"{conclusion}"}}"#
+                r#"{{"id":{id},"workflow_id":1,"event":"{event}","status":"completed","conclusion":"{conclusion}"}}"#
             )
         };
         let jobs = |conclusion: &str| {
@@ -2065,8 +2073,8 @@ esac
 "#,
                 run(6, newer),
                 run(5, older),
-                jobs(older),
-                jobs(newer),
+                jobs(older.1),
+                jobs(newer.1),
             ),
         )
     }
@@ -2075,7 +2083,11 @@ esac
     #[test]
     fn without_a_rollup_a_failed_job_a_newer_run_passed_no_longer_counts() {
         let dir = tempfile::tempdir().unwrap();
-        let gh = two_ci_runs_without_a_rollup(dir.path(), "failure", "success");
+        let gh = two_ci_runs_without_a_rollup(
+            dir.path(),
+            ("pull_request", "failure"),
+            ("pull_request", "success"),
+        );
 
         let view = gh.view(12).unwrap();
 
@@ -2086,7 +2098,11 @@ esac
     #[test]
     fn without_a_rollup_a_cancelled_newer_run_leaves_an_older_failed_job_counting() {
         let dir = tempfile::tempdir().unwrap();
-        let gh = two_ci_runs_without_a_rollup(dir.path(), "failure", "cancelled");
+        let gh = two_ci_runs_without_a_rollup(
+            dir.path(),
+            ("pull_request", "failure"),
+            ("pull_request", "cancelled"),
+        );
 
         let view = gh.view(12).unwrap();
 
@@ -2103,7 +2119,11 @@ esac
     #[test]
     fn without_a_rollup_a_cancelled_newest_run_s_jobs_still_hold_the_merge() {
         let dir = tempfile::tempdir().unwrap();
-        let gh = two_ci_runs_without_a_rollup(dir.path(), "success", "cancelled");
+        let gh = two_ci_runs_without_a_rollup(
+            dir.path(),
+            ("pull_request", "success"),
+            ("pull_request", "cancelled"),
+        );
 
         let view = gh.view(12).unwrap();
 
@@ -2112,6 +2132,27 @@ esac
             [
                 checked("test", CheckState::Passed),
                 checked("test", CheckState::Failed("cancelled".into())),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_rollup_a_passing_push_run_leaves_a_failed_pull_request_job_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = two_ci_runs_without_a_rollup(
+            dir.path(),
+            ("pull_request", "failure"),
+            ("push", "success"),
+        );
+
+        let view = gh.view(12).unwrap();
+
+        assert_eq!(
+            view.checks,
+            [
+                checked("test", CheckState::Failed("failure".into())),
+                checked("test", CheckState::Passed),
             ]
         );
     }
@@ -2204,11 +2245,11 @@ esac
     #[test]
     fn gh_s_runs_read_unfinished_and_failing_runs() {
         let json = r#"[
-            {"databaseId":5,"workflowDatabaseId":1,"status":"queued","conclusion":"","workflowName":"docs"},
-            {"databaseId":4,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"ci"},
-            {"databaseId":3,"workflowDatabaseId":2,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
-            {"databaseId":2,"workflowDatabaseId":3,"status":"completed","conclusion":"startup_failure","workflowName":"lint"},
-            {"databaseId":1,"workflowDatabaseId":4,"status":"completed","conclusion":"failure","workflowName":"release"}]"#;
+            {"databaseId":5,"workflowDatabaseId":1,"event":"pull_request","status":"queued","conclusion":"","workflowName":"docs"},
+            {"databaseId":4,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":3,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":2,"workflowDatabaseId":3,"event":"pull_request","status":"completed","conclusion":"startup_failure","workflowName":"lint"},
+            {"databaseId":1,"workflowDatabaseId":4,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"release"}]"#;
 
         let runs = parse_runs(json).unwrap();
 
@@ -2220,17 +2261,17 @@ esac
                 ..Runs::default()
             }
         );
-        let done = parse_runs(r#"[{"databaseId":1,"workflowDatabaseId":1,"status":"completed","conclusion":"success"}]"#).unwrap();
+        let done = parse_runs(r#"[{"databaseId":1,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"success"}]"#).unwrap();
         assert_eq!(done, Runs::default());
     }
 
     #[test]
     fn a_failed_run_a_newer_run_of_its_workflow_passed_no_longer_counts() {
         let json = r#"[
-            {"databaseId":30,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},
-            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"},
-            {"databaseId":10,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"},
-            {"databaseId":11,"workflowDatabaseId":2,"status":"completed","conclusion":"failure","workflowName":"lint"}]"#;
+            {"databaseId":30,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":20,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"lint"},
+            {"databaseId":11,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"lint"}]"#;
 
         let runs = parse_runs(json).unwrap();
 
@@ -2238,11 +2279,33 @@ esac
     }
 
     #[test]
+    fn a_passing_push_run_leaves_its_workflow_s_failed_pull_request_run_counting() {
+        let json = r#"[
+            {"databaseId":101,"workflowDatabaseId":1,"event":"push","status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":100,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"ci"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(runs.failed, ["ci (failure)"]);
+    }
+
+    #[test]
+    fn a_workflow_failing_on_both_events_is_named_once() {
+        let json = r#"[
+            {"databaseId":101,"workflowDatabaseId":1,"event":"push","status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":100,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"ci"}]"#;
+
+        let runs = parse_runs(json).unwrap();
+
+        assert_eq!(runs.failed, ["ci (failure)"]);
+    }
+
+    #[test]
     fn a_cancelled_newer_run_leaves_an_older_failure_counting() {
         let json = r#"[
-            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
-            {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"},
-            {"databaseId":15,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
+            {"databaseId":20,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"failure","workflowName":"ci"},
+            {"databaseId":15,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"lint"}]"#;
 
         let runs = parse_runs(json).unwrap();
 
@@ -2252,10 +2315,10 @@ esac
     #[test]
     fn a_workflow_whose_newest_run_was_cancelled_reads_as_cancelled() {
         let json = r#"[
-            {"databaseId":20,"workflowDatabaseId":1,"status":"completed","conclusion":"cancelled","workflowName":"ci"},
-            {"databaseId":10,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},
-            {"databaseId":12,"workflowDatabaseId":2,"status":"completed","conclusion":"cancelled","workflowName":"lint"},
-            {"databaseId":13,"workflowDatabaseId":2,"status":"completed","conclusion":"success","workflowName":"lint"}]"#;
+            {"databaseId":20,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"cancelled","workflowName":"ci"},
+            {"databaseId":10,"workflowDatabaseId":1,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"ci"},
+            {"databaseId":12,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"cancelled","workflowName":"lint"},
+            {"databaseId":13,"workflowDatabaseId":2,"event":"pull_request","status":"completed","conclusion":"success","workflowName":"lint"}]"#;
 
         let runs = parse_runs(json).unwrap();
 
