@@ -1399,10 +1399,15 @@ impl Desk<'_> {
                     true => drop(ledger.update(&member, &mut |r| {
                         // Feed records after_merge here, which the member's host never reads.
                         let same_run = r.created == record.created;
+                        let merged_prs = match same_run && record.merged_prs.is_empty() {
+                            true => std::mem::take(&mut r.merged_prs),
+                            false => record.merged_prs.clone(),
+                        };
                         let kept = r.after_merge.take().filter(|_| same_run);
                         let after_merge = record.after_merge.clone().or(kept);
                         *r = (*record).clone();
                         r.after_merge = after_merge;
+                        r.merged_prs = merged_prs;
                         Ok(())
                     })?),
                     false => ledger.record(*record)?,
@@ -4225,6 +4230,7 @@ mod tests {
             .ledger_mut()
             .update("lt-1", &mut |r| {
                 r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                r.merged_prs = [1181].into();
                 Ok(())
             })
             .unwrap();
@@ -4245,6 +4251,7 @@ mod tests {
         let stored = &authority.ledger().entries().unwrap()["lt-1"];
         assert!(stored.retired);
         assert_eq!(stored.after_merge, Some(crate::ledger::AfterMerge::Noted));
+        assert_eq!(stored.merged_prs, [1181].into());
     }
 
     #[test]
@@ -4258,6 +4265,7 @@ mod tests {
             .update("lt-1", &mut |r| {
                 r.retired = true;
                 r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                r.merged_prs = [1181].into();
                 Ok(())
             })
             .unwrap();

@@ -42,7 +42,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D25](decisions/D25.md) | A queue can route each task to one of several templates: with `[queue] templates`, the first word of each `source` line names the template; one `max` covers them all. |
 | [D26](decisions/D26.md) | `scripts/install` optionally copies loopherd's own agent types into `~/.claude/agents/` (hash-tracked, never overwriting unasked) and installs the mattpocock-skills plugin; both default to no. |
 | [D27](decisions/D27.md) | `scripts/install` reads the mattpocock-skills plugin's skill names from its GitHub manifest at the catalog's pinned commit; naming one extra installs just it, asking nothing else. |
-| [D28](decisions/D28.md) | A herd file's top-level `after_merge` runs from `loopherd feed` once per member when its `merged` check first passes, after feed releases its lock, noted in its mailbox; from a lead's pane, any command the hook would deny holds back all of them. |
+| [D28](decisions/D28.md) | A herd file's top-level `after_merge` runs from `loopherd feed` when a member's `merged` check first passes, and again for each later PR it names (D471), after feed releases its lock, noted in its mailbox; from a lead's pane, any command the hook would deny holds back all of them. |
 | [D29](decisions/D29.md) | `loopherd herd get\|set\|unset` edits herd files format-preservingly, refusing any result `loopherd herds` calls invalid; the tool hook denies `set`/`unset` in a lead's pane. |
 | [D30](decisions/D30.md) | `loopherd stats` measures a worker from its ledger `created` to its `retired_at`, counting `done` reports in between; leads and herdless entries are left out, and `--since` filters by start. |
 | [D31](decisions/D31.md) | A lead's switches resolve from its herd file's `[lead]`, else `config.toml`'s `[lead_defaults]` (set by `scripts/install`), else off; no project-level layer. |
@@ -475,6 +475,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D466](decisions/D466.md) | From LH-1818, amends D13 and D360: `status` and `view` list each shepherd above the herds with its herdr status, herd count and pane, `not live`, `live elsewhere` or `unknown`; the view adds `no watch` once its lock is unheld for over 60s; Enter focuses it, `s` on its row brings it up; no member, slot or stray; `--json` key `shepherds`. |
 | [D469](decisions/D469.md) | From LH-1510, refines D381: a reftable checkout's branch is read by git from a copy of its ref files in a scratch repo, each opened only when plain, so it shows without git running in the checkout; `loopherd pr` reads a checkout's origin from a copy of its config the same way, so a FIFO `HEAD` can't hang it. |
 | [D470](decisions/D470.md) | From LH-1514, amends D383 item 1: a clone member's recorded session dir that matches revive's own only after resolving symlinks or `..` passes only when the session's transcript is there; otherwise revive refuses, untouched, since the link may have been repointed after spawn. |
+| [D471](decisions/D471.md) | From LH-1506, amends D28 and D315: a `merged` check that prints each merged PR's number on its own line gets `after_merge` run again when a new number appears, before the member is reaped; feed records the numbers in the ledger; a check that prints none keeps one run per member. |
 
 ## Emerging model
 

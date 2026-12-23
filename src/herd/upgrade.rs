@@ -1017,7 +1017,7 @@ fn merged_repo(herd: &Herd) -> State {
         .unwrap_or_default();
     let command = format!(
         "{token}gh pr list --repo <owner>/<name> --head {{branch}} --state merged \
-         --json number --jq 'length > 0' | grep -qx true"
+         --json number --jq '.[].number' | grep ."
     );
     State::Tailored(HandEdit {
         reason: "this herd's own value is kept".into(),
@@ -1895,7 +1895,7 @@ merge = false # the human merges
             "merged-repo — Names the repo in [template.issue]'s merged check with --repo <owner>/<name>,\n\
              so it works from any directory and behind an ssh host alias.\n\
              Not applied: this herd's own value is kept. It belongs in [template.issue]:\n  \
-             merged = \"GH_TOKEN=$(gh auth token --user me) gh pr list --repo <owner>/<name> --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user me) gh pr list --repo <owner>/<name> --head {branch} --state merged --json number --jq '.[].number' | grep .\"\n\
              Stop offering this? [y/N] "
         );
         assert_eq!(text(&paths), herd);

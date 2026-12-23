@@ -6944,8 +6944,8 @@ args = ["--model", "opus"]
             .find_map(|line| line.strip_prefix("# merged = "))
             .expect("the example's merged line");
         let herd = format!(
-            "repo = \"/r\"\n[template.card]\nparams = [\"n\"]\nprompt = \"go\"\n\
-             branch = \"feat/{{n}}\"\nmerged = {merged}\n\
+            "repo = \"/r\"\n[template.card]\nparams = [\"card\", \"type\"]\nprompt = \"go\"\n\
+             branch = \"{{type}}/LH-{{card}}\"\nmerged = {merged}\n\
              [queue]\ntemplate = \"card\"\nsource = \"true\"\nmax = 1\n"
         );
         let config = Config::with(&[("cards", &herd)]);
@@ -7145,6 +7145,7 @@ args = ["--model", "opus"]
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,

@@ -536,7 +536,7 @@ fn the_herds_done_and_merged_checks_ask_github_as_the_hosts_account_and_it_recor
     assert_eq!(
         get("template.issue.merged"),
         "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
-         --state merged --json number --jq 'length > 0' | grep -qx true\"\n"
+         --state merged --json number --jq '.[].number' | grep .\"\n"
     );
 }
 
@@ -5245,7 +5245,7 @@ fn a_local_tracker_with_a_github_origin_keeps_the_pr_merged_check_and_creates_no
     assert_eq!(
         fixture.herd_get("template.issue.merged"),
         "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
-         --state merged --json number --jq 'length > 0' | grep -qx true"
+         --state merged --json number --jq '.[].number' | grep ."
     );
     assert!(
         !fixture.gh_calls().contains("label"),
@@ -13333,7 +13333,10 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
             .map(|f| fs::read_to_string(fixture.herds().join(f)).unwrap())
             .collect()
     };
-    let today: Vec<String> = read().iter().map(|f| without_https_only(f)).collect();
+    let today: Vec<String> = read()
+        .iter()
+        .map(|f| without_named_merges(&without_https_only(f)))
+        .collect();
     fixture.write_herd_fixture("github-before-gh-account.txt");
     let checks_before = fs::read_to_string(&herd_file).unwrap();
 
@@ -13413,6 +13416,14 @@ fn unwrapped(text: &str) -> String {
         .filter(|word| *word != "#")
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `text` as init wrote it before its merged checks printed PR numbers.
+fn without_named_merges(text: &str) -> String {
+    text.replace(
+        "--jq '.[].number' | grep .\"",
+        "--jq 'length > 0' | grep -qx true\"",
+    )
 }
 
 /// `text` as init wrote it before its pushes said they hold over HTTPS only.

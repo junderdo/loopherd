@@ -34,6 +34,10 @@ const LOCAL_ISSUE: &str = include_str!("init/local-issue.toml");
 const OTHER_ISSUE: &str = include_str!("init/other-issue.toml");
 const PLACEHOLDER_SOURCE: &str = include_str!("init/placeholder-source.toml");
 const MERGED_GITHUB: &str = include_str!("init/merged-github.toml");
+/// How [`MERGED_GITHUB`]'s command ends, printing each merged PR's number (D471).
+const NAMED_MERGES: &str = "--jq '.[].number' | grep .";
+/// How it ended before, printing none.
+const UNNAMED_MERGES: &str = "--jq 'length > 0' | grep -qx true";
 const LEAD: &str = include_str!("init/lead.md");
 const GROOM: &str = include_str!("init/groom.toml");
 const GITHUB_WAYFINDING: &str = include_str!("init/github-wayfinding.toml");
@@ -525,6 +529,9 @@ struct Herd {
     /// Whether its prompts name the gh account itself, as init wrote them
     /// before `{gh_account}` (D350), which it renders as it was.
     literal_account: bool,
+    /// Whether its merged checks print no PR numbers, as init wrote them
+    /// before D471, which it renders as they were.
+    unnamed_merges: bool,
 }
 
 /// Writes the herd file, its lead and grill prompts and creates missing labels,
@@ -1153,6 +1160,7 @@ fn settle(
         dropped,
         default,
         literal_account: recorded.as_ref().is_some_and(|r| r.literal_account),
+        unnamed_merges: recorded.as_ref().is_some_and(|r| r.unnamed_merges),
     })
 }
 
@@ -1852,6 +1860,10 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
     let source = fill(source, &values);
     let source = source.trim_end();
     let merged = match github {
+        Some(_) if herd.unnamed_merges => fill(
+            &MERGED_GITHUB.replace(NAMED_MERGES, UNNAMED_MERGES),
+            &values,
+        ),
         Some(_) => fill(MERGED_GITHUB, &values),
         None => String::new(),
     };
@@ -3651,6 +3663,8 @@ struct Recorded {
     default: Option<bool>,
     /// Whether the worker prompt runs gh as the login itself, not `{gh_account}`.
     literal_account: bool,
+    /// Whether the `merged` check ends as [`UNNAMED_MERGES`] does.
+    unnamed_merges: bool,
 }
 
 impl Recorded {
@@ -3732,6 +3746,10 @@ impl Recorded {
                 .is_some_and(|t| t.get("grill-batch").is_some()),
             default: herd.get("default").and_then(toml::Value::as_bool),
             literal_account: !gh_account::literal_logins(prompt).is_empty(),
+            unnamed_merges: issue
+                .and_then(|t| t.get("merged"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|merged| merged.ends_with(UNNAMED_MERGES)),
         })
     }
 }

@@ -396,7 +396,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt = '''
 You're {name}, working the local issue {path} on branch {branch} in
 {worktree}. The issue is a markdown file in the repo; its `Status:` line near
@@ -452,7 +452,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt = '''
 You're {name}, resolving the local issue {path} on branch {branch} in
 {worktree}. It's a wayfinding task: its output is a research note, a decision
@@ -510,7 +510,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt_file = "widgets-grill.md"
 
 [lead]

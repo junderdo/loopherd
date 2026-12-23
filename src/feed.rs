@@ -908,9 +908,9 @@ struct Reaped {
     after_merge: Vec<AgentRecord>,
 }
 
-/// Runs each active member's checks, one line per member to `lines`. A
-/// member whose after_merge is due runs its merged check first; once that
-/// passes, its after_merge is queued and its done check waits for the next
+/// Runs each active member's checks, one line per member to `lines`. In a
+/// herd with after_merge its merged check runs first; when that passes, or
+/// names a PR after_merge hasn't run for, its after_merge is queued and its done check waits for the next
 /// feed, so a watch sees the note before it retires. The rest are retired
 /// and closed when their done check passes: as merged when their merged
 /// check passed then or earlier, else as closed (D92).
@@ -1027,7 +1027,7 @@ fn reap(
         let template = member.template.as_deref();
         let merged = template
             .and_then(|t| queue.merged.get(t))
-            .filter(|_| !queue.after_merge.is_empty() && member.after_merge.is_none());
+            .filter(|_| !queue.after_merge.is_empty());
         let done = template.and_then(|t| queue.done.get(t));
         if merged.is_none() && done.is_none() {
             continue;
@@ -1039,19 +1039,31 @@ fn reap(
             continue;
         };
         if let Some(check) = merged {
-            let passed = match check.render(member, params) {
-                Ok(command) => run_check(&command, &queue.repo, req.command_timeout),
+            let found = match check.render(member, params) {
+                Ok(command) => run_merged_check(&command, &queue.repo, req.command_timeout),
                 Err(e) => Err(format!("{e:#}")),
             };
-            match passed {
-                Ok(false) => {}
-                Err(why) => {
-                    lines.push(format!(
-                        "warning: merged check failed {name}: {why}; keeping it until after_merge runs"
-                    ));
+            match MergeState::of(member, found) {
+                MergeState::Settled => {}
+                MergeState::FirstNamed(prs) => {
+                    if !req.dry_run {
+                        lines.push(format!(
+                            "after_merge {name}: counted as run for {}",
+                            listed_prs(&prs)
+                        ));
+                        ledger
+                            .update(name, &mut |r| {
+                                r.merged_prs = prs.clone();
+                                Ok(())
+                            })
+                            .context("ledger")?;
+                    }
+                }
+                MergeState::Unread(why) => {
+                    lines.push(unread_merges(member, &why));
                     continue;
                 }
-                Ok(true) => {
+                MergeState::Due(prs) => {
                     if let Some(host) = reach {
                         let away = read_away(&mut away, req, lines);
                         if waits(away, req, name, host, "after_merge", lines, unsent) {
@@ -1059,11 +1071,12 @@ fn reap(
                         }
                     }
                     // A member's host records its locks, so its reap frees them there.
-                    if !req.dry_run && reach.is_none() {
+                    // Locks held at a later merge may be for a PR still open.
+                    if !req.dry_run && reach.is_none() && member.after_merge.is_none() {
                         let merged = &Outcome::Merged;
                         lines.extend(free_locks(req.lfs, paths, req.mailboxes, member, merged));
                     }
-                    if after_merge(ledger, queue, req, member, &held_back, lines, unsent)? {
+                    if after_merge(ledger, queue, req, member, &prs, &held_back, lines, unsent)? {
                         reaped.after_merge.push(member.clone());
                     }
                     continue;
@@ -1091,6 +1104,25 @@ fn reap(
             }
             Ok(true) => {
                 let outcome = if member.after_merge.is_some() {
+                    if let Some(check) = merged.filter(|_| !member.merged_prs.is_empty()) {
+                        let found = match check.render(member, params) {
+                            Ok(command) => {
+                                run_merged_check(&command, &queue.repo, req.command_timeout)
+                            }
+                            Err(e) => Err(format!("{e:#}")),
+                        };
+                        match MergeState::of(member, found) {
+                            MergeState::Settled | MergeState::FirstNamed(_) => {}
+                            MergeState::Unread(why) => {
+                                lines.push(unread_merges(member, &why));
+                                continue;
+                            }
+                            MergeState::Due(_) => {
+                                lines.push(kept_for_after_merge(name));
+                                continue;
+                            }
+                        }
+                    }
                     Outcome::Merged
                 } else {
                     let check = template.and_then(|t| queue.merged.get(t));
@@ -1109,10 +1141,8 @@ fn reap(
                         Some(Ok(false)) | None => Outcome::Closed,
                     }
                 };
-                if outcome == Outcome::Merged && merged.is_some() {
-                    lines.push(format!(
-                        "kept {name}: it merged after its merged check ran; after_merge runs next feed"
-                    ));
+                if outcome == Outcome::Merged && merged.is_some() && member.after_merge.is_none() {
+                    lines.push(kept_for_after_merge(name));
                     continue;
                 }
                 if let Some(host) = reach {
@@ -1453,15 +1483,73 @@ fn gate(
     }))
 }
 
-/// Handles the merged `member`'s after_merge: prints it in a dry run,
-/// else records it in the ledger as pending on this feed or, when
-/// `held_back`, notes why it won't run. Returns whether its commands are
-/// still to run.
+/// What a member's `merged` check says of its `after_merge`.
+pub(crate) enum MergeState {
+    /// It is to run, for these PRs where the check names any.
+    Due(BTreeSet<u64>),
+    /// It has run, unnamed until now; these PRs count as those it ran for.
+    FirstNamed(BTreeSet<u64>),
+    /// Nothing is to run.
+    Settled,
+    /// The check can't tell, for this reason, so the member is kept.
+    Unread(String),
+}
+
+impl MergeState {
+    /// Judges what `member`'s merged check `found`.
+    pub(crate) fn of(
+        member: &AgentRecord,
+        found: Result<Option<BTreeSet<u64>>, String>,
+    ) -> MergeState {
+        let ran = member.after_merge.is_some();
+        let known = &member.merged_prs;
+        match found {
+            Err(_) if ran && known.is_empty() => MergeState::Settled,
+            Err(why) => MergeState::Unread(why),
+            Ok(None) if ran && !known.is_empty() => MergeState::Unread(format!(
+                "it finds no merge, though after_merge ran for {}",
+                listed_prs(known)
+            )),
+            Ok(None) => MergeState::Settled,
+            Ok(Some(prs)) if !ran => MergeState::Due(prs),
+            Ok(Some(prs)) if prs.is_subset(known) => MergeState::Settled,
+            Ok(Some(prs)) if known.is_empty() => MergeState::FirstNamed(prs),
+            Ok(Some(prs)) => MergeState::Due(prs),
+        }
+    }
+}
+
+pub(crate) fn listed_prs(prs: &BTreeSet<u64>) -> String {
+    let prs: Vec<String> = prs.iter().map(u64::to_string).collect();
+    prs.join(", ")
+}
+
+fn unread_merges(member: &AgentRecord, why: &str) -> String {
+    let until = match member.after_merge {
+        None => "after_merge runs",
+        Some(_) => "its merges can be read",
+    };
+    format!(
+        "warning: merged check failed {}: {why}; keeping it until {until}",
+        member.name
+    )
+}
+
+fn kept_for_after_merge(name: &str) -> String {
+    format!("kept {name}: it merged after its merged check ran; after_merge runs next feed")
+}
+
+/// Handles the after_merge of `member`, whose merged check named `prs`:
+/// prints it in a dry run, else records it in the ledger as pending on this
+/// feed or, when `held_back`, notes why it won't run. Returns whether its
+/// commands are still to run.
+#[allow(clippy::too_many_arguments)]
 fn after_merge(
     ledger: &mut dyn Ledger,
     queue: &Queue,
     req: &FeedRequest,
     member: &AgentRecord,
+    prs: &BTreeSet<u64>,
     held_back: &Option<HeldBack>,
     lines: &mut Vec<String>,
     unsent: &mut Unsent,
@@ -1477,12 +1565,20 @@ fn after_merge(
         });
         return Ok(false);
     }
+    let state = match held_back {
+        None => AfterMerge::Pending { owner: req.owner },
+        Some(_) => AfterMerge::Noted,
+    };
+    ledger
+        .update(name, &mut |r| {
+            r.after_merge = Some(state.clone());
+            r.merged_prs.extend(prs);
+            Ok(())
+        })
+        .context("ledger")?;
     let Some(held) = held_back else {
-        let owner = req.owner;
-        set_after_merge(ledger, name, AfterMerge::Pending { owner }).context("ledger")?;
         return Ok(true);
     };
-    set_after_merge(ledger, name, AfterMerge::Noted).context("ledger")?;
     lines.push(format!("after_merge {name}: not run: {}", held.note()));
     let text = format!("after_merge not run: {}; {}", held.note(), held.hint());
     note(ledger, req, member, &text, lines, unsent);
@@ -1746,6 +1842,27 @@ fn is_retired(ledger: &dyn Ledger, name: &str) -> bool {
 /// Whether `command` reports its member finished: exit 0 yes, exit 1 no,
 /// anything else an error describing what happened.
 pub(crate) fn run_check(command: &str, repo: &Path, timeout: Duration) -> Result<bool, String> {
+    Ok(passing_output(command, repo, timeout)?.is_some())
+}
+
+/// Like [`run_check`] for a `merged` check: `None` when nothing merged, else
+/// the merged PRs it names, each a line of its output holding only a number.
+pub(crate) fn run_merged_check(
+    command: &str,
+    repo: &Path,
+    timeout: Duration,
+) -> Result<Option<BTreeSet<u64>>, String> {
+    let output = passing_output(command, repo, timeout)?;
+    Ok(output.map(|output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }))
+}
+
+/// The output of a check that exits 0, `None` for one that exits 1.
+fn passing_output(command: &str, repo: &Path, timeout: Duration) -> Result<Option<Output>, String> {
     let ran = snippet(command).and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout));
     let output = match ran {
         Ok(Some(output)) => output,
@@ -1758,8 +1875,8 @@ pub(crate) fn run_check(command: &str, repo: &Path, timeout: Duration) -> Result
         Err(e) => return Err(format!("run in {}: {e:#}", repo.display())),
     };
     match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(output)),
+        Some(1) => Ok(None),
         _ => Err(failure(&output)),
     }
 }
@@ -2236,6 +2353,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -6181,6 +6299,136 @@ mod tests {
             second.lines
         );
         assert!(ledger.0["zpr-1"].retired);
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+    }
+
+    /// A herd whose merged check prints the PRs listed in `prs-<n>`.
+    fn naming_prs(done: &str) -> Setup {
+        let checks = format!("done = \"{done}\"\nmerged = \"cat prs-{{number}} | grep .\"\n");
+        Setup::after_merge_checks(r#"["echo ran >> log"]"#, &checks, "")
+    }
+
+    fn write_prs(setup: &Setup, prs: &str) {
+        fs::write(setup.repo.path().join("prs-1"), prs).unwrap();
+    }
+
+    #[test]
+    fn after_merge_runs_again_when_a_members_later_pr_merges_before_it_is_reaped() {
+        let setup = naming_prs("test -f done-{number}");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+
+        write_prs(&setup, "1181\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        let between = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(between.lines[0], "still open zpr-1");
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+
+        write_prs(&setup, "1195\n1181\n");
+        setup.touch("done-1");
+        let later = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(later.lines.last().unwrap(), "after_merge zpr-1: ok");
+        assert!(!ledger.0["zpr-1"].retired);
+        assert_eq!(setup.read("log").unwrap(), "ran\nran\n");
+        assert_eq!(setup.notes("zpr-1"), ["after_merge ok", "after_merge ok"]);
+
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert!(ledger.0["zpr-1"].retired);
+        assert_eq!(ledger.0["zpr-1"].outcome, Some(Outcome::Merged));
+        assert_eq!(setup.read("log").unwrap(), "ran\nran\n");
+    }
+
+    #[test]
+    fn a_member_whose_only_named_pr_merged_runs_after_merge_once() {
+        let setup = naming_prs("test -f done-{number}");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+        write_prs(&setup, "1181\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        setup.touch("done-1");
+
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert!(ledger.0["zpr-1"].retired);
+        assert_eq!(setup.read("log").unwrap(), "ran\n");
+        assert_eq!(setup.notes("zpr-1"), ["after_merge ok"]);
+    }
+
+    #[test]
+    fn a_dry_run_says_a_later_merge_would_run_after_merge_and_records_nothing() {
+        let setup = naming_prs("exit 0");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+        write_prs(&setup, "1181\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        write_prs(&setup, "1181\n1195\n");
+        let before = ledger.0.clone();
+
+        let fed = setup.feed(&herdr, &mut ledger, true).unwrap();
+
+        assert_eq!(
+            fed.lines[0],
+            "would run after_merge for zpr-1: echo ran >> log"
+        );
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn a_later_pr_merging_between_the_merged_and_done_checks_keeps_the_member() {
+        let setup = naming_prs("test -f last-{number} && echo 1195 >> prs-{number}");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+        write_prs(&setup, "1181\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        setup.touch("last-1");
+
+        let kept = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            kept.lines[0],
+            "kept zpr-1: it merged after its merged check ran; after_merge runs next feed"
+        );
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(setup.read("log").unwrap(), "ran\nran\n");
+    }
+
+    #[test]
+    fn a_member_whose_merged_check_stops_naming_its_merges_is_kept_with_a_warning() {
+        let setup = naming_prs("exit 0");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+        write_prs(&setup, "1181\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
+        write_prs(&setup, "");
+
+        let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
+
+        assert_eq!(
+            fed.lines[0],
+            "warning: merged check failed zpr-1: it finds no merge, though after_merge ran for \
+             1181; keeping it until its merges can be read"
+        );
+        assert!(!ledger.0["zpr-1"].retired);
+    }
+
+    #[test]
+    fn merges_first_named_after_after_merge_was_noted_count_as_run() {
+        let setup = naming_prs("test -f done-{number}");
+        let herdr = herdr();
+        let mut ledger = fed_one(&setup, &herdr);
+        ledger.0.get_mut("zpr-1").unwrap().after_merge = Some(AfterMerge::Noted);
+        write_prs(&setup, "1181\n");
+
+        let adopted = setup.feed(&herdr, &mut ledger, false).unwrap();
+        assert_eq!(
+            adopted.lines[0],
+            "after_merge zpr-1: counted as run for 1181"
+        );
+        assert_eq!(setup.read("log"), None);
+
+        write_prs(&setup, "1181\n1195\n");
+        setup.feed(&herdr, &mut ledger, false).unwrap();
         assert_eq!(setup.read("log").unwrap(), "ran\n");
     }
 

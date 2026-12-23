@@ -1,6 +1,6 @@
 //! loopherd's record of the agents it spawned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -112,6 +112,10 @@ pub struct AgentRecord {
     /// How far `feed` has got with its herd's `after_merge` for this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_merge: Option<AfterMerge>,
+    /// The PRs its `merged` check had named when `after_merge` was last
+    /// taken on; empty for a check that names none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub merged_prs: BTreeSet<u64>,
     /// Where a member started in a clone keeps its sessions: the
     /// `CLAUDE_CONFIG_DIR` its tab was made with, else `~/.claude` (D309).
     /// Missing outside a clone, and in ledgers written before spawn recorded it.
@@ -163,7 +167,8 @@ impl Outcome {
     }
 }
 
-/// A member's `after_merge`, once a feed has taken it on; it never runs twice.
+/// A member's `after_merge`, once a feed has taken it on; it runs again only
+/// for a PR not in the member's `merged_prs`.
 /// A payload with a field this version lacks loads as `Unknown`, kept whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -833,6 +838,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -1262,6 +1268,7 @@ mod tests {
         let lead = AgentRecord {
             role: Some(Role::Lead),
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
