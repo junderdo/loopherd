@@ -468,6 +468,7 @@ decision is a new `decisions/D<n>.md` plus a row here.
 | [D459](decisions/D459.md) | From LH-1752, adds to D279 item 5: each cloud sign-in step and `POST /v1/pair` takes 10 attempts a minute per IPv4 address or IPv6 /64, counted apart by Cloudflare's rate limiting binding, then answers 429 `rate_limited` with `retry_after_ms: 60000`; the spend notification is a Cloudflare budget alert the service admin makes. |
 | [D460](decisions/D460.md) | From LH-1700, builds D446 items 6 and 7 and extends D418 item 2 and D443 to joining: a person joins a cloud account from an owner's `lhj_` link; the `Directory` spends the invite and adds them before the registry link, which the alarm retries; the registry links them only if the `Directory` still has them; someone already in the account is signed in whatever the invite's state; cancelling an invite takes one click. |
 | [D461](decisions/D461.md) | From LH-1419, amends D183: a local batch-grill member is `<herd>-<id>-grill-batch`, which no plain issue's name can be; other trackers keep `<herd>-grill-batch-<number>`, and herds that already have the template keep the old name. |
+| [D462](decisions/D462.md) | From LH-1427, amends D359: the `wayfinding` migration's offer lists the docs and labels a yes changes; `docs/agents/loopherd.md` takes the section only when its body is init's, whatever its checks, else it is printed; for a tracker that is neither GitHub nor local, the migration says it has no built-in doc and prints the section. |
 
 ## Emerging model
 
