@@ -340,6 +340,7 @@ mod tests {
     fn roles(theme: Theme) -> [Option<Color>; 10] {
         let idle = Member {
             name: "a".into(),
+            created: "2026-11-01T00:00:00Z".into(),
             status: AgentStatus::Idle,
             gone: false,
             session_mismatch: false,

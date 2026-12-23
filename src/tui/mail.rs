@@ -8,7 +8,9 @@ use std::path::Path;
 use crate::herd_view::{Member, View};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
-use crate::report::{Body, Entry, MailboxFile, Mailboxes, Unreadable, local, unreadable_fix};
+use crate::report::{
+    Body, Entry, MailboxFile, Mailboxes, Unreadable, current_run, local, unreadable_fix,
+};
 
 #[derive(Debug, Default)]
 pub struct Mail {
@@ -107,16 +109,14 @@ impl Mail {
         )
     }
 
-    /// The PR first linked (`…/pull/<n>`) in its newest `done` report that
+    /// The PR first linked (`…/pull/<n>`) in its current run's newest `done` that
     /// links one: a re-review's `done` often links none. A lead holds none,
     /// since its `done` quotes its workers' PRs.
     pub fn pr(&self, member: &Member) -> Option<Pr> {
         if member.lead {
             return None;
         }
-        self.boxes
-            .get(&member.name)?
-            .iter()
+        current_run(self.boxes.get(&member.name)?, &member.created)
             .rev()
             .find_map(|e| match &e.body {
                 Body::Done { text } => crate::github::first_pr_link(text),
