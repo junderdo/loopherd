@@ -113,6 +113,10 @@ write IDs. Clients act on the desktop through `request` events (below).
   code `4401` within that, and its next request is refused. A socket that
   can't check its token, because the devices file can't be read, closes
   with `1011`.
+- When `serve` closes a socket with a code, it reads and ignores what the
+  client still sends until the client answers the close, for up to 2 s. A
+  write racing the close therefore can't reset the connection before the
+  client reads the code.
 - Device names are unique among paired devices. Pairing with a name in use
   is refused with `device_exists`; revoke the old device first. A revoked
   device's name pairs again only for its own person, since a member's

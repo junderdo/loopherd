@@ -27,6 +27,8 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
 /// How often a socket checks that its device is still paired.
 const REVOKE_CHECK: Duration = Duration::from_millis(100);
+/// How long a closed socket waits for its client to answer the close.
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const REVOKED: u16 = 4401;
 const INTERNAL: u16 = 1011;
 
@@ -187,8 +189,19 @@ pub fn run(
             code: CloseCode::from(code),
             reason: "".into(),
         }));
+        session.hosting = None;
+        await_close_answer(&mut session.socket);
     }
     let _ = session.socket.flush();
+}
+
+/// Reads and drops what the client sends until it answers the close or
+/// [`CLOSE_WAIT`] passes. Dropping a TCP stream with bytes unread resets it,
+/// and on Windows a reset discards a close frame the client hasn't read yet.
+fn await_close_answer(socket: &mut Socket) {
+    let deadline = Instant::now() + CLOSE_WAIT;
+    socket.get_mut().get_mut().end_reads_at(deadline);
+    while socket.read().is_ok() {}
 }
 
 /// Where the session stops: `Some(code)` closes the socket with that code, `None` just drops it.

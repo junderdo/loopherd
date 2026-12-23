@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tungstenite::protocol::frame::Frame;
+use tungstenite::protocol::frame::coding::{Data, OpCode};
 
 use super::client::{Certificate, Follower, Pairing, Refusal, Socket, exchange, write_on};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
@@ -979,6 +981,43 @@ fn revoking_a_device_closes_its_open_socket_with_4401_at_once() {
     };
     assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4401));
     assert!(revoked.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_revoked_devices_socket_takes_late_writes_until_the_close_is_answered() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    assert!(trust(dir.path()).revoke("laptop").unwrap());
+    while !matches!(socket.read().unwrap(), tungstenite::Message::Close(_)) {}
+    let closed = Instant::now();
+
+    let write = json!({"type": "write", "write_id": "w1", "body": {"kind": "note"}});
+    let mut late = Vec::new();
+    let mut frame = Frame::message(write.to_string(), OpCode::Data(Data::Text), true);
+    frame.header_mut().mask = Some([1, 2, 3, 4]);
+    frame.format(&mut late).unwrap();
+    let stream = socket.get_mut();
+    stream.write_all(&late).unwrap();
+    stream.flush().unwrap();
+    let wait = Some(Duration::from_millis(100));
+    stream.sock.set_read_timeout(wait).unwrap();
+    let still_open = stream.sock.peek(&mut [0]).unwrap_err();
+    assert!(
+        matches!(
+            still_open.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ),
+        "{still_open}"
+    );
+
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(socket.read().is_err());
+    assert!(closed.elapsed() < super::socket::CLOSE_WAIT);
+    assert!(log.read_after("alpha", 0).is_err());
 }
 
 #[test]
