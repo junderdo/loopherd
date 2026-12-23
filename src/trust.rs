@@ -177,7 +177,9 @@ impl Trust {
     /// Marks `dir` trusted, so Claude started there asks nothing, and records
     /// it first so [`Trust::revoke`] can find it. Claude rewrites the file
     /// whole and takes no lock, so the entry is read back and rewritten until
-    /// it holds. Fails with [`Untrusted`] when it can't be written or never holds.
+    /// it holds. A record of `dir` naming no file gives way to this one when
+    /// the file already trusts `dir`, as that trust is then the record's own.
+    /// Fails with [`Untrusted`] when it can't be written or never holds.
     pub fn grant(&self, dir: &Path) -> Result<()> {
         self.grant_between(dir, &|| {})
     }
@@ -205,6 +207,13 @@ impl Trust {
         let comparable = |k: &str| self.keys.comparable(k);
         let same = |r: &Recorded| matches!(r, Recorded::Grant(g) if comparable(&g.dir) == comparable(&key) && g.config == self.config);
         if !recorded.iter().any(same) {
+            let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
+            if recorded.iter().any(of_dir)
+                && !self.regranted(&recorded, &key)
+                && self.accepts_a_spelling(&key)?
+            {
+                recorded.retain(|r| !of_dir(r));
+            }
             recorded.push(Recorded::Grant(Grant {
                 dir: key.clone(),
                 config: self.config.clone(),
@@ -350,6 +359,14 @@ impl Trust {
             );
         }
         Ok(left)
+    }
+
+    /// Whether the running file accepts `key` under any spelling.
+    fn accepts_a_spelling(&self, key: &str) -> Result<bool> {
+        let config = read_config(&self.config)?;
+        Ok(config["projects"].as_object().is_some_and(|projects| {
+            (entry_keys(projects, key, self.keys).iter()).any(|k| accepted(&config, k))
+        }))
     }
 
     /// Whether the exact `key` Claude reads is accepted.
@@ -1181,6 +1198,55 @@ mod tests {
             .unwrap();
         let key = clone.to_str().unwrap();
         assert!(running["projects"].get(key).is_none(), "{running}");
+        std::fs::remove_dir(&clone).unwrap();
+        assert_a_later_sweep_removes_the_old_entry(root.path(), &config_dir, key);
+    }
+
+    #[test]
+    fn regranting_an_unnamed_records_path_in_its_own_file_leaves_no_record_once_revoked() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone_in(root.path(), "clone");
+        let key = clone.to_str().unwrap();
+        unnamed_records(root.path(), root.path(), &[key]);
+        let trust = trust_with_config_dir(root.path(), None);
+
+        trust.grant(&clone).unwrap();
+        assert_eq!(
+            trust.recorded().unwrap(),
+            [Recorded::Grant(Grant {
+                dir: key.to_string(),
+                config: root.path().join(".claude.json"),
+            })]
+        );
+        trust.revoke(&clone).unwrap();
+        assert!(trust.recorded().unwrap().is_empty());
+
+        // The human trusts a dir of their own there, later gone.
+        let theirs =
+            serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": true} }}).to_string();
+        let file = root.path().join(".claude.json");
+        std::fs::write(&file, &theirs).unwrap();
+        std::fs::remove_dir(&clone).unwrap();
+        trust.forget_gone().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_grant_over_an_entry_that_isnt_accepted_keeps_the_record_naming_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = clone_in(root.path(), "claude-config");
+        let clone = clone_in(root.path(), "clone");
+        let key = clone.to_str().unwrap();
+        unnamed_records(root.path(), &config_dir, &[key]);
+        // As Claude writes for a dir it ran in without its trust being asked.
+        let untrusted =
+            serde_json::json!({"projects": { key: {"hasTrustDialogAccepted": false} }}).to_string();
+        std::fs::write(root.path().join(".claude.json"), untrusted).unwrap();
+        let granting = trust_with_config_dir(root.path(), None);
+
+        granting.grant(&clone).unwrap();
+
+        assert_eq!(dirs(&granting.recorded().unwrap()), [key, key]);
         std::fs::remove_dir(&clone).unwrap();
         assert_a_later_sweep_removes_the_old_entry(root.path(), &config_dir, key);
     }
