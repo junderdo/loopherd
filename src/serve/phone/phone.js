@@ -257,6 +257,10 @@ function textForm(key, placeholder, label, submit, ...above) {
   return form;
 }
 
+function isOpen(herd, part) {
+  return saved(OPEN)[herd]?.[part] ?? OPEN_BY_DEFAULT[part];
+}
+
 function saveOpen(herd, part, open) {
   const herds = saved(OPEN);
   herds[herd] = { ...herds[herd], [part]: open };
@@ -264,9 +268,13 @@ function saveOpen(herd, part, open) {
 }
 
 function collapsible(herd, part, summary, ...body) {
-  const node = el("details", { className: part, open: saved(OPEN)[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
-  // A click runs before the browser flips `open`; the later toggle event also fires for a newly built open <details>.
+  const node = el("details", { className: part, open: isOpen(herd, part) }, summary, ...body);
+  // A click runs before the browser flips `open`, so a render right after a tap can't undo it.
   summary.onclick = () => saveOpen(herd, part, !summary.parentElement.open);
+  // Find-in-page opens a section with no click. A newly built open <details> fires toggle too, but matches what is saved.
+  node.ontoggle = () => {
+    if (node.isConnected && node.open !== isOpen(herd, part)) saveOpen(herd, part, node.open);
+  };
   return node;
 }
 

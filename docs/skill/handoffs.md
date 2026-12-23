@@ -31,7 +31,9 @@ of Opus 5.6, Sonnet 5.6 and any other 5.x or later version it didn't list
 before, a `65%` limit there went from 130000 to 650000, and `250000` only
 lost its 160000 cap. A member whose percentage limit grew that way leaves a
 `note` once per session, and `doctor` warns, each naming both limits and the
-command that pins the old one in tokens. `loopherd setup --context` sets
+command that pins the old one in tokens. Pinning `default_context_limit` also
+lowers members on models that already had 1000000; `loopherd config set
+context_windows.<model> 200000` puts only that model back. `loopherd setup --context` sets
 `context_window`, `default_context_limit` and `shepherd.context_limit` in
 `config.toml`, and `loopherd config get|set|unset <key>` reads or writes
 one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
@@ -183,9 +185,9 @@ and, once per session past your limit, adds `shepherd handoff <n>k over
 context window. That window is found in the same order as a member's (see
 Handoffs), except that an unknown model gets 200000 with no `note`: if loopherd doesn't
 know your model, have the human set its `context_windows.<model>`. A
-percentage limit that grew with a newly known model isn't noted for you
-either: to pin yours, the human runs `loopherd config set
-shepherd.context_limit <tokens>`. When the line comes:
+percentage limit that grew with a newly known model adds `shepherd context
+limit …` to a watch once per session: tell the human, who runs the command it
+names to pin or keep it. When the handoff line comes:
 
 1. Handle the other lines it came with, but feed nothing new and don't
    re-arm the watch. Members and leads keep working; what they report
