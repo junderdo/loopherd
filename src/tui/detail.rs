@@ -245,6 +245,7 @@ mod tests {
     fn an_attended_worker_running_unsandboxed_is_marked_unsandboxed_as_status_marks_it() {
         let worker = Member {
             name: "grill-1".into(),
+            created: "2026-11-01T00:00:00Z".into(),
             status: AgentStatus::Idle,
             gone: false,
             session_mismatch: false,

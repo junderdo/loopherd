@@ -78,6 +78,7 @@ mod tests {
     fn member(name: &str, status: AgentStatus, gone: bool) -> Member {
         Member {
             name: name.into(),
+            created: "2026-11-01T00:00:00Z".into(),
             status,
             gone,
             session_mismatch: false,

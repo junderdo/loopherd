@@ -13,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::herd_view::member as member_view;
 use crate::herdr::{Herdr, Placement};
 use crate::ledger::AgentRecord;
-use crate::report::{Entry, Kind, Mailboxes};
+use crate::report::{Entry, Kind, Mailboxes, current_run};
 use crate::status;
 use crate::watch::printable;
 
@@ -182,7 +182,7 @@ fn named_in_reports(
                 continue;
             }
         };
-        let naming = current_run(&history, record)
+        let naming = current_run(&history, &record.created)
             .filter(|e| e.report().is_some_and(|(_, text)| names(text, pr)))
             .filter_map(|e| humantime::parse_rfc3339_weak(&e.at).ok())
             .min();
@@ -193,20 +193,6 @@ fn named_in_reports(
         }
     }
     first.map(|(_, name)| name.to_string())
-}
-
-/// The entries since `record` was spawned; a name fed again keeps its mailbox.
-fn current_run<'a>(
-    history: &'a [Entry],
-    record: &AgentRecord,
-) -> impl Iterator<Item = &'a Entry> + use<'a> {
-    let since = humantime::parse_rfc3339_weak(&record.created).ok();
-    history.iter().filter(
-        move |e| match (since, humantime::parse_rfc3339_weak(&e.at)) {
-            (Some(since), Ok(at)) => at >= since,
-            _ => true,
-        },
-    )
 }
 
 /// The popup's text for `member`, the owner of `pr`, each report cut to
@@ -236,7 +222,7 @@ pub fn card(
         Err(_) => "unknown (herdr unreachable)".to_string(),
     };
     let (history, _) = mailboxes.history(member)?;
-    let reports: Vec<(&Entry, Kind, &str)> = current_run(&history, record)
+    let reports: Vec<(&Entry, Kind, &str)> = current_run(&history, &record.created)
         .filter_map(|e| e.report().map(|(kind, text)| (e, kind, text)))
         .collect();
     let rounds = reports.iter().filter(|(_, k, _)| *k == Kind::Done).count();

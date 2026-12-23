@@ -2834,6 +2834,47 @@ max = 3
     }
 
     #[test]
+    fn a_name_fed_again_shows_no_pr_until_its_current_run_links_one() {
+        let (herdr, mut ledger, now) = (herdr(), ledger(), Instant::now());
+        ledger.0.get_mut("b").unwrap().created = "2026-11-02T00:00:00Z".into();
+        let mail = quiet_mail(&ledger);
+        let earlier = done("https://github.com/o/r/pull/900");
+        post_at(mail.path(), "b", "2026-11-01T09:00:00Z", earlier);
+        let start = Body::Start { resumed: false };
+        post_at(mail.path(), "b", "2026-11-02T00:00:01Z", start);
+        let current = done("nothing to change");
+        post_at(mail.path(), "b", "2026-11-02T09:00:00Z", current);
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 120, 24);
+
+        let rows = text(&terminal);
+        let row = rows.iter().find(|r| r.starts_with("⚠ b")).unwrap();
+        assert!(!row.contains("#900"), "{rows:#?}");
+        let detail = pane_text(&terminal, "b");
+        assert!(!detail.iter().any(|l| l.contains("900")), "{detail:#?}");
+    }
+
+    #[test]
+    fn a_resumed_run_keeps_the_pr_it_linked_before_the_resume() {
+        let (herdr, mut ledger, now) = (herdr(), ledger(), Instant::now());
+        ledger.0.get_mut("b").unwrap().created = "2026-11-02T00:00:00Z".into();
+        let mail = quiet_mail(&ledger);
+        let linked = done("https://github.com/o/r/pull/900");
+        post_at(mail.path(), "b", "2026-11-02T09:00:00Z", linked);
+        let resume = Body::Start { resumed: true };
+        post_at(mail.path(), "b", "2026-11-02T10:00:00Z", resume);
+        let unlinked = done("fixed the blockers");
+        post_at(mail.path(), "b", "2026-11-02T11:00:00Z", unlinked);
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let rows = text(&render_tall(&app, now));
+
+        let row = rows.iter().find(|r| r.starts_with("⚠ b")).unwrap();
+        assert!(row.contains("#900"), "{rows:#?}");
+    }
+
+    #[test]
     fn the_detail_shows_the_members_worktree_and_its_prs_url_underlined() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mail = quiet_mail(&ledger);

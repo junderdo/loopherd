@@ -290,6 +290,21 @@ pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) ->
     None
 }
 
+/// The entries since the run spawned at `spawned` (its ledger `created`)
+/// began; a name fed again keeps its mailbox.
+pub fn current_run<'a>(
+    history: &'a [Entry],
+    spawned: &str,
+) -> impl DoubleEndedIterator<Item = &'a Entry> + use<'a> {
+    let since = humantime::parse_rfc3339_weak(spawned).ok();
+    history.iter().filter(
+        move |e| match (since, humantime::parse_rfc3339_weak(&e.at)) {
+            (Some(since), Ok(at)) => at >= since,
+            _ => true,
+        },
+    )
+}
+
 /// Whether a non-resumed start after `before`, entries in mailbox order,
 /// restarted the run spawned at `spawned` (its ledger `created`) from a
 /// handoff: its latest report other than a note, looking past revives, is a

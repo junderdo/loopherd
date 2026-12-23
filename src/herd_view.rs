@@ -24,6 +24,9 @@ pub struct Options {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Member {
     pub name: String,
+    /// When its current run was spawned (RFC 3339), its ledger `created`.
+    #[serde(skip)]
+    pub created: String,
     pub status: AgentStatus,
     /// Not retired, yet no live agent matches it.
     pub gone: bool,
@@ -438,6 +441,7 @@ pub(crate) fn member(
     let live = matched.or(mismatched);
     Member {
         name: record.name.clone(),
+        created: record.created.clone(),
         status: live.map_or(AgentStatus::Unknown, |a| a.status),
         gone: !record.retired && agents.is_some() && live.is_none(),
         session_mismatch: mismatched.is_some(),
