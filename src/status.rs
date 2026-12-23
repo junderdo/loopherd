@@ -17,6 +17,7 @@ use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
 use crate::report::Mailboxes;
+use crate::shepherds::Shepherds;
 use crate::stall;
 pub use crate::subagents::Subagents;
 use crate::watch::{WatchLocks, line, printable};
@@ -55,9 +56,19 @@ pub fn read(
     pauses: &pause::Pauses,
     options: Options,
     subagents: Option<&Subagents>,
+    shepherds: Option<&Shepherds>,
 ) -> Result<Read> {
     let mailboxes = subagents.map(|s| (s, true));
-    let mut read = read_with(herdr, ledger, Some(pauses), options, None, true, mailboxes)?;
+    let mut read = read_with(
+        herdr,
+        ledger,
+        Some(pauses),
+        options,
+        None,
+        true,
+        mailboxes,
+        shepherds,
+    )?;
     mark_trust_dialogs(&mut read.view, herdr);
     if let Some(mailboxes) = subagents {
         mark_waits(&mut read.view, mailboxes);
@@ -68,10 +79,11 @@ pub fn read(
 /// [`read`] without each member's branch, which costs a git call per member,
 /// or the herds' pauses.
 pub fn read_statuses(herdr: &dyn Herdr, ledger: &dyn Ledger, options: Options) -> Result<Read> {
-    read_with(herdr, ledger, None, options, None, false, None)
+    read_with(herdr, ledger, None, options, None, false, None, None)
 }
 
 /// `mailboxes` marks members in review, and with `true` lists their subagents.
+#[allow(clippy::too_many_arguments)]
 fn read_with(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
@@ -80,6 +92,7 @@ fn read_with(
     only: Option<&str>,
     branches: bool,
     mailboxes: Option<(&Subagents, bool)>,
+    shepherds: Option<&Shepherds>,
 ) -> Result<Read> {
     let mut entries = ledger.entries()?;
     if let Some(herd) = only {
@@ -109,7 +122,16 @@ fn read_with(
     };
     let pinned = Branches::default();
     let branch = |record: &AgentRecord| branches.then(|| pinned.of(record)).flatten();
-    let mut view = view(&entries, agents.as_deref(), ledger.host(), options, branch);
+    // Listed whether shown or not, so a shepherd among them can be told and left out.
+    let listing = Options {
+        strays: true,
+        ..options
+    };
+    let mut view = view(&entries, agents.as_deref(), ledger.host(), listing, branch);
+    if let Some(shepherds) = shepherds {
+        view.show_shepherds(shepherds.read(herdr, agents.as_deref()));
+    }
+    view.strays.agents = view.strays.agents.filter(|_| options.strays);
     view.herdr_reachable = agents.is_some() || malformed;
     if let Some((mailboxes, list_subagents)) = mailboxes {
         if list_subagents {
@@ -231,6 +253,7 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
 /// `queues`, exiting 2 if herdr is unreachable and 3 if its `agent list`
 /// reply is malformed. The mailboxes in `subagents` mark stalled members,
 /// and list running subagents in the JSON.
+/// Each of `shepherds` is listed above the herds.
 #[allow(clippy::too_many_arguments)]
 pub fn status(
     herdr: &dyn Herdr,
@@ -242,6 +265,7 @@ pub fn status(
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
     away: &HerdsAway,
+    shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
     status_of(
         herdr,
@@ -254,11 +278,12 @@ pub fn status(
         subagents,
         watch_locks,
         away,
+        shepherds,
     )
 }
 
 /// [`status`] as a lead sees it: herd `herd` alone, with its retired members
-/// for `all`, and no strays, which belong to no herd.
+/// for `all`, and no shepherds or strays, which belong to no herd.
 #[allow(clippy::too_many_arguments)]
 pub fn herd_status(
     herdr: &dyn Herdr,
@@ -284,6 +309,7 @@ pub fn herd_status(
         subagents,
         watch_locks,
         away,
+        None,
     )
 }
 
@@ -299,13 +325,23 @@ fn status_of(
     subagents: Option<&Subagents>,
     watch_locks: &WatchLocks,
     away: &HerdsAway,
+    shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
         mut view,
         mut problem,
         code,
-    } = read_with(herdr, ledger, Some(pauses), options, only, true, mailboxes)?;
+    } = read_with(
+        herdr,
+        ledger,
+        Some(pauses),
+        options,
+        only,
+        true,
+        mailboxes,
+        shepherds,
+    )?;
     mark_trust_dialogs(&mut view, herdr);
     mark_away(&mut view, away);
     let lines: Vec<String> = problem
@@ -335,6 +371,7 @@ fn status_of(
             let mut json = serde_json::to_value(&view)?;
             if let Some(fields) = json.as_object_mut() {
                 fields.remove("strays");
+                fields.remove("shepherds");
             }
             serde_json::to_string_pretty(&json)? + "\n"
         }
@@ -367,6 +404,7 @@ pub fn lead_wait_of(
         Some(herd),
         false,
         Some((&subagents, false)),
+        None,
     )?;
     if read.code != 0 {
         return Ok((None, read.problem));
@@ -666,7 +704,7 @@ fn text(view: &View, color: bool, strays: bool) -> String {
     let all_widths = widths(rows.iter().flatten());
     // Sections start with the herds', in order; ungrouped and retired have no waits.
     let mut waits = view.herds.iter().map(|h| h.waiting.as_slice());
-    let mut out = String::new();
+    let mut out = crate::shepherds::text(&view.shepherds);
     for ((name, members), rows) in sections.iter().zip(&rows) {
         out += &format!("{name}\n");
         for (member, row) in members.iter().zip(rows) {
@@ -962,6 +1000,7 @@ mod tests {
                 None,
                 &no_watches(),
                 &HerdsAway::default(),
+                None,
             )
             .unwrap();
             assert!(out.stdout.starts_with(header), "{}", out.stdout);
@@ -991,6 +1030,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1013,6 +1053,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(json["herds"][1]["name"], "prs");
@@ -1036,6 +1077,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1059,6 +1101,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1084,6 +1127,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
         assert_eq!(
@@ -1108,6 +1152,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         );
         std::fs::set_permissions(&paused, std::fs::Permissions::from_mode(0o755)).ok();
         out.unwrap()
@@ -1180,6 +1225,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         );
         std::fs::set_permissions(&herds, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1212,6 +1258,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1239,6 +1286,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1266,6 +1314,7 @@ mod tests {
                 None,
                 &no_watches(),
                 &HerdsAway::default(),
+                None,
             )
             .unwrap();
             serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["herds"][0]["paused"]
@@ -1293,6 +1342,7 @@ mod tests {
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1372,6 +1422,7 @@ retired
         assert_eq!(json["herds"][0]["name"], "prs");
         assert_eq!(json["ungrouped"], serde_json::json!([]));
         assert!(json.get("strays").is_none(), "{json}");
+        assert!(json.get("shepherds").is_none(), "{json}");
     }
 
     #[test]
@@ -1392,6 +1443,7 @@ retired
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1425,6 +1477,7 @@ retired
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1459,6 +1512,7 @@ retired
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1492,6 +1546,7 @@ retired
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1531,6 +1586,7 @@ prs
                 None,
                 &no_watches(),
                 &HerdsAway::default(),
+                None,
             );
             out.unwrap().stdout
         };
@@ -1572,6 +1628,7 @@ prs
                 None,
                 &no_watches(),
                 &HerdsAway::default(),
+                None,
             );
             out.unwrap().stdout
         };
@@ -1627,6 +1684,7 @@ prs
                 None,
                 &no_watches(),
                 &away,
+                None,
             );
             out.unwrap().stdout
         };
@@ -1707,6 +1765,7 @@ prs
                 None,
                 &no_watches(),
                 &away,
+                None,
             );
             out.unwrap().stdout
         };
@@ -1761,6 +1820,7 @@ prs
             None,
             &no_watches(),
             &away,
+            None,
         );
 
         let json: serde_json::Value = serde_json::from_str(&out.unwrap().stdout).unwrap();
@@ -1800,6 +1860,7 @@ prs
                 None,
                 &no_watches(),
                 &HerdsAway::default(),
+                None,
             );
             out.unwrap().stdout
         };
@@ -1831,6 +1892,7 @@ prs
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1869,6 +1931,7 @@ strays unknown (herdr unreachable)
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1909,6 +1972,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json = status(
@@ -1921,6 +1985,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -1955,6 +2020,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json = status(
@@ -1967,6 +2033,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -2001,6 +2068,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -2028,6 +2096,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         assert!(
@@ -2151,6 +2220,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&subagents),
             &WatchLocks::in_dir(m),
             &crate::away::HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -2208,6 +2278,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 Some(&at(now)),
                 &WatchLocks::in_dir(m),
                 &crate::away::HerdsAway::default(),
+                None,
             )
             .unwrap();
             let line = out.stdout.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2220,6 +2291,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 &not_paused(),
                 Options::default(),
                 Some(&at(now)),
+                None,
             );
             let read = read.unwrap();
             let lead = read.view.herds[0].members.iter().find(|m| m.lead);
@@ -2290,6 +2362,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
                 &crate::away::HerdsAway::default(),
+                None,
             )
             .unwrap()
             .stdout
@@ -2314,6 +2387,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
             &crate::away::HerdsAway::default(),
+            None,
         );
         assert!(!out.unwrap().stdout.contains("stalled"));
         let json = status_at("2026-11-21T09:40:00Z", Format::Json);
@@ -2359,6 +2433,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
             &crate::away::HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -2411,6 +2486,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&mailboxes),
             &WatchLocks::in_dir(m),
             &crate::away::HerdsAway::default(),
+            None,
         )
         .unwrap();
 
@@ -2438,6 +2514,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
             &crate::away::HerdsAway::default(),
+            None,
         );
         out.unwrap().stdout
     }
@@ -2504,6 +2581,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -2737,6 +2815,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
                 &crate::away::HerdsAway::default(),
+                None,
             );
             out.unwrap().stdout
         };
@@ -2780,6 +2859,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 Some(&mailboxes),
                 &WatchLocks::in_dir(m),
                 &crate::away::HerdsAway::default(),
+                None,
             );
             let out = out.unwrap().stdout;
             let line = out.lines().find(|l| l.contains("lead-prs (lead)"));
@@ -2855,6 +2935,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
@@ -2878,6 +2959,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             json,
             serde_json::json!({
                 "herdr_reachable": true,
+                "shepherds": [],
                 "herds": [{"name": "prs", "paused": null, "members": [
                     member("zpr-2", "blocked", false, "pr-2", "w1:pzpr-2", Some("w1:tzpr-2")),
                     zpr_1,
@@ -2899,6 +2981,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&default.stdout).unwrap();
@@ -2925,6 +3008,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                         None,
                         &no_watches(),
                         &HerdsAway::default(),
+                        None,
                     )
                     .unwrap();
                     assert_eq!(herdr.mutations(), 0);
@@ -3005,7 +3089,15 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         }
         let herdr = FakeHerdr::new(&[("w1", "main")]);
 
-        let read = read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap();
+        let read = read(
+            &herdr,
+            &ledger,
+            &not_paused(),
+            Options::default(),
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(read.problem, None);
         let branches: Vec<_> = read
@@ -3205,6 +3297,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -3221,6 +3314,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
@@ -3246,7 +3340,17 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         ));
         let member = |read: Read| read.view.ungrouped[0].clone();
 
-        let full = member(read(&herdr, &ledger, &not_paused(), Options::default(), None).unwrap());
+        let full = member(
+            read(
+                &herdr,
+                &ledger,
+                &not_paused(),
+                Options::default(),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
         let statuses = member(read_statuses(&herdr, &ledger, Options::default()).unwrap());
 
         assert_eq!(full.branch.as_deref(), Some("main"));
@@ -3310,6 +3414,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Some(&mailboxes),
             &WatchLocks::in_dir(dir),
             &crate::away::HerdsAway::default(),
+            None,
         )
         .unwrap()
     }
@@ -3397,6 +3502,317 @@ gone: no live agent matches it; `loopherd revive` can bring it back
                 .contains("waiting on lead: 2, oldest 60m  lead saturated"),
             "{}",
             out.stdout
+        );
+    }
+
+    /// A config and state root whose herds `cards` and `zoo` are the default
+    /// shepherd's and `caelumwise` is `shepherd-caelum`'s.
+    fn two_shepherds() -> tempfile::TempDir {
+        let root = root();
+        for (herd, text) in [
+            ("caelumwise", "repo = \"/c\"\nshepherd = \"caelum\"\n"),
+            ("cards", "repo = \"/r\"\n"),
+            ("zoo", "repo = \"/z\"\n"),
+        ] {
+            write_herd(root.path(), herd, text);
+        }
+        root
+    }
+
+    fn write_herd(root: &Path, herd: &str, text: &str) {
+        std::fs::write(root.join(format!("herds/{herd}.toml")), text).unwrap();
+    }
+
+    fn with_shepherds(root: &Path, herdr: &FakeHerdr, options: Options, format: Format) -> Output {
+        let procs = crate::process::FakeProcs::default();
+        shepherds_among(root, herdr, options, format, Some(&procs))
+    }
+
+    /// `status` of [`ledger`] with the shepherds of `root`'s herd files,
+    /// checked by `procs`, or with `None` on a machine that can't check them.
+    fn shepherds_among(
+        root: &Path,
+        herdr: &FakeHerdr,
+        options: Options,
+        format: Format,
+        procs: Option<&dyn crate::process::Procs>,
+    ) -> Output {
+        let authority = crate::authority::EmbeddedAuthority::at(root);
+        let paths = Paths::under(root);
+        status(
+            herdr,
+            &ledger(),
+            &not_paused(),
+            None,
+            options,
+            format,
+            None,
+            &no_watches(),
+            &HerdsAway::default(),
+            Some(&Shepherds {
+                herds: &*paths.definitions,
+                checks: procs.map(|procs| crate::shepherds::Checks {
+                    record: crate::authority::Authority::shepherd(&authority),
+                    procs,
+                }),
+            }),
+        )
+        .unwrap()
+    }
+
+    fn default_shepherd_live() -> FakeHerdr {
+        herdr().with_raw_agent(agent(Some("shepherd"), "w4:p12", AgentStatus::Working))
+    }
+
+    /// The shepherds' section, its header left out.
+    fn shepherd_rows(out: &Output) -> Vec<&str> {
+        let mut lines = out.stdout.lines();
+        assert_eq!(lines.next(), Some("shepherds"), "{}", out.stdout);
+        lines.take_while(|l| l.starts_with("  ")).collect()
+    }
+
+    #[test]
+    fn each_herd_files_shepherd_has_a_row_above_the_herds_the_default_first() {
+        let root = two_shepherds();
+
+        let out = with_shepherds(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+
+        assert!(
+            out.stdout.starts_with(
+                "shepherds\n\
+                 \x20 shepherd         working   2 herds  w4:p12\n\
+                 \x20 shepherd-caelum  not live  1 herd\n\
+                 prs\n"
+            ),
+            "{}",
+            out.stdout
+        );
+    }
+
+    #[test]
+    fn with_no_herd_files_there_is_no_shepherds_section() {
+        let out = with_shepherds(
+            root().path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+        assert!(out.stdout.starts_with("prs\n"), "{}", out.stdout);
+    }
+
+    #[test]
+    fn a_shepherd_that_cant_be_checked_reads_unknown() {
+        let root = two_shepherds();
+        let mut unreachable = default_shepherd_live();
+        unreachable.unreachable = true;
+        let mut malformed = default_shepherd_live();
+        malformed.malformed_agents = true;
+        let procs = crate::process::FakeProcs::default();
+        for (herdr, procs) in [
+            (unreachable, Some(&procs as &dyn crate::process::Procs)),
+            (malformed, Some(&procs)),
+            (default_shepherd_live(), None),
+        ] {
+            let out = shepherds_among(root.path(), &herdr, Options::default(), PLAIN, procs);
+            assert_eq!(
+                shepherd_rows(&out),
+                [
+                    "  shepherd         unknown  2 herds",
+                    "  shepherd-caelum  unknown  1 herd"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_listed_live_shepherd_is_no_stray_and_no_member() {
+        let root = two_shepherds();
+        let listing = Options {
+            strays: true,
+            ..Options::default()
+        };
+
+        let count = with_shepherds(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+        let listed = with_shepherds(root.path(), &default_shepherd_live(), listing, Format::Json);
+
+        assert!(count.stdout.contains("\n+1 stray "), "{}", count.stdout);
+        let json: serde_json::Value = serde_json::from_str(&listed.stdout).unwrap();
+        assert_eq!(json["strays"]["count"], 1);
+        assert_eq!(json["strays"]["agents"][0]["pane"], "w2:p7");
+        assert_eq!(json["herds"][0]["members"].as_array().unwrap().len(), 2);
+        assert_eq!(json["ungrouped"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_live_shepherd_no_readable_herd_file_names_stays_a_stray() {
+        let out = with_shepherds(
+            root().path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+        assert!(out.stdout.contains("\n+2 strays "), "{}", out.stdout);
+    }
+
+    #[test]
+    fn json_lists_the_shepherds_under_a_key_of_their_own() {
+        let root = two_shepherds();
+
+        let out = with_shepherds(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            Format::Json,
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            json["shepherds"],
+            serde_json::json!([
+                {
+                    "name": "shepherd", "state": "live", "status": "working",
+                    "pane": "w4:p12", "herds": ["cards", "zoo"]
+                },
+                {"name": "shepherd-caelum", "state": "not_live", "herds": ["caelumwise"]}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_unreadable_herd_file_costs_only_its_herd() {
+        let root = two_shepherds();
+        write_herd(root.path(), "zoo", "not toml");
+        write_herd(root.path(), "yak", "repo = \"/y\"\nshepherd = 3\n");
+
+        let out = with_shepherds(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+
+        assert_eq!(
+            shepherd_rows(&out),
+            [
+                "  shepherd         working   1 herd  w4:p12",
+                "  shepherd-caelum  not live  1 herd"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_shepherd_record_costs_only_its_row() {
+        let root = two_shepherds();
+        std::fs::write(root.path().join("shepherd-caelum.json"), "not json").unwrap();
+
+        let out = with_shepherds(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+        );
+
+        assert_eq!(
+            shepherd_rows(&out),
+            [
+                "  shepherd         working  2 herds  w4:p12",
+                "  shepherd-caelum  unknown  1 herd"
+            ]
+        );
+        assert!(out.stdout.contains("\nprs\n"), "{}", out.stdout);
+    }
+
+    const RECORDED: crate::ledger::Process = crate::ledger::Process {
+        pid: 30,
+        start: 300,
+    };
+    const RECORDED_SHELL: crate::ledger::Process = crate::ledger::Process {
+        pid: 20,
+        start: 200,
+    };
+
+    fn running(process: crate::ledger::Process) -> crate::process::FakeProcs {
+        let mut procs = crate::process::FakeProcs::default();
+        procs.add(process.pid, "/bin/bash", 1, process.start);
+        procs
+    }
+
+    /// Records shepherd `name` in `pane` of the herdr at `socket`.
+    fn record_shepherd(root: &Path, name: &str, pane: &str, socket: &Path) {
+        let authority = crate::authority::EmbeddedAuthority::at(root);
+        let place = crate::shepherd_resume::Place {
+            pane: pane.into(),
+            socket: socket.into(),
+            process: RECORDED,
+        };
+        crate::authority::Authority::shepherd(&authority)
+            .of(name)
+            .record(&place, Some(RECORDED_SHELL), "s", SystemTime::now())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_recorded_shepherd_in_another_herdr_shows_live_elsewhere() {
+        let root = two_shepherds();
+        record_shepherd(
+            root.path(),
+            "shepherd-caelum",
+            "w7:p1",
+            Path::new("/other.sock"),
+        );
+        let procs = running(RECORDED);
+
+        let out = shepherds_among(
+            root.path(),
+            &default_shepherd_live(),
+            Options::default(),
+            PLAIN,
+            Some(&procs),
+        );
+
+        assert_eq!(
+            shepherd_rows(&out)[1],
+            "  shepherd-caelum  live elsewhere  1 herd   w7:p1 on /other.sock"
+        );
+    }
+
+    #[test]
+    fn shepherds_are_read_from_the_polls_own_agent_list_whatever_their_records_say() {
+        let calls = |herdr: &FakeHerdr, root: &Path| {
+            let procs = running(RECORDED_SHELL);
+            let before = herdr.calls();
+            let out = shepherds_among(root, herdr, Options::default(), PLAIN, Some(&procs));
+            (herdr.calls() - before, out)
+        };
+        let socket = herdr().socket().unwrap();
+        let one = root();
+        write_herd(one.path(), "a", "repo = \"/r\"\nshepherd = \"a\"\n");
+        record_shepherd(one.path(), "shepherd-a", "w2:p7", &socket);
+        let many = root();
+        for name in ["a", "b", "c"] {
+            let text = format!("repo = \"/r\"\nshepherd = \"{name}\"\n");
+            write_herd(many.path(), name, &text);
+            record_shepherd(many.path(), &format!("shepherd-{name}"), "w2:p7", &socket);
+        }
+
+        let (for_one, _) = calls(&herdr(), one.path());
+        let (for_many, out) = calls(&herdr(), many.path());
+
+        assert_eq!(for_many, for_one);
+        assert_eq!(
+            shepherd_rows(&out)[0],
+            "  shepherd-a  unknown  1 herd",
+            "only another herdr call could tell"
         );
     }
 }

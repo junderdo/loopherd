@@ -171,8 +171,9 @@ it lists, then review and commit the repo files it added. `loopherd herds`
 checks the herd file. Run `loopherd lead` yourself, or ask the shepherd to.
 
 **When you're unsure how to do something, ask your shepherd.** The shepherd
-is the Claude session you work in beside the herd. `s` in `loopherd view`
-focuses the selected herd's shepherd, or starts it beside the view when it
+is the Claude session you work in beside the herd. `loopherd view` lists
+each shepherd above the herds and says whether it is live; `s` there
+focuses the selected shepherd, or the selected herd's, or starts it beside the view when it
 isn't live; with the herdr
 plugin's key bindings, `prefix+shift+m` opens the view beside it. It reads
 loopherd's guide (`loopherd --skill`), so ask it things like "how do I pause

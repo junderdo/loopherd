@@ -271,9 +271,53 @@ impl Serialize for QueueTasks {
     }
 }
 
+/// A shepherd some herd file belongs to. No member, slot or stray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shepherd {
+    /// `shepherd`, or `shepherd-<name>` for herd files naming one.
+    pub name: String,
+    #[serde(flatten)]
+    pub state: ShepherdState,
+    pub herds: Vec<String>,
+    /// Whether its watch holds its lock; `None` when that can't be read.
+    /// Filled by the view alone, since one read can't tell for how long.
+    #[serde(skip)]
+    pub watched: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ShepherdState {
+    /// In this pane of this herdr.
+    Live {
+        status: AgentStatus,
+        pane: String,
+    },
+    /// Its recorded Claude runs, but not in a pane of this herdr.
+    Elsewhere {
+        pane: String,
+        socket: PathBuf,
+    },
+    NotLive,
+    /// It couldn't be checked.
+    Unknown,
+}
+
+impl Shepherd {
+    /// Its pane in this herdr, while it is live there.
+    pub fn pane(&self) -> Option<&str> {
+        match &self.state {
+            ShepherdState::Live { pane, .. } => Some(pane),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
     pub herdr_reachable: bool,
+    /// Filled by the caller, since reading them is I/O.
+    pub shepherds: Vec<Shepherd>,
     pub herds: Vec<Herd>,
     pub ungrouped: Vec<Member>,
     /// The herds other devices publish to this machine's `serve`; filled by the caller.
@@ -333,6 +377,7 @@ pub fn view(
     }
     View {
         herdr_reachable: agents.is_some(),
+        shepherds: vec![],
         herds: herds
             .into_iter()
             .filter(|(_, members)| options.all || !members.is_empty())
@@ -387,6 +432,19 @@ fn strays(
     Strays {
         count: Some(strays.len()),
         agents: options.strays.then_some(strays),
+    }
+}
+
+impl View {
+    /// Lists `shepherds`, whose live agents are then no strays.
+    pub fn show_shepherds(&mut self, shepherds: Vec<Shepherd>) {
+        self.shepherds = shepherds;
+        let shown = |s: &Stray| self.shepherds.iter().any(|sh| sh.pane() == Some(&s.pane));
+        let Some(strays) = &mut self.strays.agents else {
+            return;
+        };
+        strays.retain(|s| !shown(s));
+        self.strays.count = Some(strays.len());
     }
 }
 
