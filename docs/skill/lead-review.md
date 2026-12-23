@@ -166,8 +166,8 @@ round whose blocking findings are all downgraded or dropped passes. There
 is no fix-now bucket: minors go to the follow-up as above. The blocking
 comment lists what goes back, then each downgraded or dropped finding with
 its reason, unnumbered. The one gathered nit comment lists each minor's
-follow-up, each nit and each drop with its reason; there is no separate
-triage comment. The merge question reuses that triage: it lists only the
+follow-up key, or the PR it went into, each nit and each drop with its
+reason; there is no separate triage comment. The merge question reuses that triage: it lists only the
 follow-ups, nits and drops the gathering sorted, never a review file's own
 labels. Triage a passing round's minors and nits before deciding it
 passes: a finding raised to blocking fails the round, so forward it
