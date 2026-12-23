@@ -821,9 +821,11 @@ and never opens the log socket (D332).
   keeps the token in the browser's local storage for the page, and drops
   it on any `401`. Text typed for a member stays there too, with the write
   ID it was sent under, until a send of it answers with a `seq` or the
-  member or herd is gone from the state. The write ID is dropped sooner,
-  once the question it answered is closed or replaced, so a later answer
-  is a new write. A message for a shepherd is kept the same way, until it
+  member or herd is gone from the state. An answer's write ID is dropped
+  sooner, once the state's `question_id` is no longer the one it answered, so
+  a later answer is a new write; a tell keeps its own while a question is
+  open. A tab changes only its own drafts in storage, so a second tab's
+  stay. A message for a shepherd is kept the same way, until it
   is sent or no herd in the state names that shepherd.
 - **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
   `now` being the host's clock and `herds` one entry per herd with a log,
@@ -834,7 +836,7 @@ and never opens the log socket (D332).
     "name": "alpha",
     "paused": {"since": "…", "reason": "lunch"},
     "queue": {"templates": ["card"], "max": 3},
-    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"}],
+    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?", "question_id": "2026-12-18T10:05:00Z"}],
     "mailbox": [{"member": "lh-1", "at": "…", "kind": "question", "text": "merge or rebase?"}]
   }
   ```
@@ -843,7 +845,8 @@ and never opens the log socket (D332).
   and `host` the record's, else the device that publishes the herd
   (`null`: the authority's own machine);
   `question` is the text of a member's last question, until a later report,
-  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `answered` or `start` entry closes it, and `question_id` tells it from the
+  same text asked again: when it was asked, `null` with no question open. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
   left out. `queue` is the herd file's settings; the tasks waiting to be fed

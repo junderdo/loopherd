@@ -150,7 +150,7 @@ fn herd_view(name: &str, state: &Value, herd_host: Option<&str>) -> Value {
         let mut question = None;
         for entry in &entries {
             match entry["kind"].as_str().unwrap_or_default() {
-                "question" => question = Some(entry["text"].clone()),
+                "question" => question = Some(entry),
                 "answered" | "start" => question = None,
                 kind if REPORT_KINDS.contains(&kind) => question = None,
                 _ => {}
@@ -160,7 +160,8 @@ fn herd_view(name: &str, state: &Value, herd_host: Option<&str>) -> Value {
             "name": member,
             "state": state["panes"][member],
             "host": record["host"].as_str().or(herd_host),
-            "question": question,
+            "question": question.map(|asked| &asked["text"]),
+            "question_id": question.map(|asked| &asked["at"]),
         }));
     }
     mailbox.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
