@@ -16,7 +16,7 @@ let hostAheadMs = 0;
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
-// The last reply this phone has shown of each herd, by its `seq` in that herd's log.
+// The last reply this phone has shown of each herd, by its `at` and `seq`: a herd re-created under the same name counts `seq` from 1 again.
 const seen = saved(SEEN);
 let threads = new Map();
 const sending = new Set();
@@ -415,18 +415,26 @@ function messageState(message) {
   return age;
 }
 
+function order(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 // A shepherd's messages and replies across its herds, oldest first.
 function threadOf(herds) {
   const entries = herds.flatMap((herd) => [
     ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
     ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
   ]);
-  const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
   return entries.sort((a, b) => order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
 }
 
+function isAfterSeen({ herd, at, seq }) {
+  const last = seen[herd];
+  return !last?.at || (order(at, last.at) || seq - last.seq) > 0;
+}
+
 function isUnread(entry) {
-  return !!entry.isReply && entry.seq > (seen[entry.herd] ?? 0);
+  return !!entry.isReply && isAfterSeen(entry);
 }
 
 function showUnread() {
@@ -443,17 +451,13 @@ function showUnread() {
 // A reply counts as read once it has been on the screen; the browser reports none while the page is hidden.
 const reading = new IntersectionObserver((changes) => {
   for (const { isIntersecting, target } of changes) {
-    const { herd, seq } = target.dataset;
-    if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));
+    const { herd, at } = target.dataset;
+    const seq = Number(target.dataset.seq);
+    if (isIntersecting && isAfterSeen({ herd, at, seq })) seen[herd] = { at, seq };
   }
   save(SEEN, seen);
   showUnread();
 });
-
-function forgetGoneHerds(herds) {
-  const names = new Set(herds.map((herd) => herd.name));
-  for (const herd of Object.keys(seen)) if (!names.has(herd)) delete seen[herd];
-}
 
 function threadPlaces() {
   return new Map(Array.from(main.querySelectorAll(".thread"), (box) => {
@@ -479,7 +483,7 @@ function replyView(reply) {
     entryHead(reply, `${reply.from} on ${reply.host}`),
     quoted ? el("div", { className: "muted quoted", textContent: quoted }) : null,
     el("div", { className: "message", textContent: reply.text }));
-  Object.assign(node.dataset, { herd: reply.herd, seq: reply.seq });
+  Object.assign(node.dataset, { herd: reply.herd, at: reply.at, seq: reply.seq });
   return node;
 }
 
@@ -542,7 +546,6 @@ function render(herds) {
     return;
   }
   deferred = null;
-  forgetGoneHerds(herds);
   threads = new Map(shepherdsOf(herds).map(([shepherd, theirs]) => [shepherd, threadOf(theirs)]));
   const places = threadPlaces();
   shownQuestions = questions;

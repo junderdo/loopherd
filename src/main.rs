@@ -1766,6 +1766,8 @@ fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
 
 /// How long a joined machine waits for the host to answer a request.
 const REQUEST_WAIT: Duration = Duration::from_secs(600);
+/// How long a shepherd's reply waits: Claude Code's Bash tool kills a command after 2 minutes.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
     tell::refuse_shepherd(name)?;
@@ -1860,19 +1862,13 @@ fn run_shepherd_reply(
         shepherd,
         text,
     };
-    let follow = |herd: &str, cursor: u64| {
-        Box::new(pairing.log.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    let remote = pairing.log.clone();
+    let follow = move |herd: &str, cursor: u64| {
+        Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
     };
     let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
-    let done = host_loop::requests::send(
-        &pairing.log,
-        &follow,
-        herd,
-        &id,
-        &request,
-        None,
-        REQUEST_WAIT,
-    )?;
+    let log = std::sync::Arc::new(pairing.log.clone());
+    let done = host_loop::requests::send_reply(log, follow, herd, &id, request, REPLY_WAIT)?;
     Ok(print_answer(&done))
 }
 
