@@ -954,7 +954,7 @@ mod tests {
     /// Not a test of its own: the child the handover tests start. Adopts the
     /// lock passed down, reports whether a stray handle reached it, and holds
     /// the lock until its report file is removed, or exits at once when told
-    /// to `exit`.
+    /// to `exit`. Told to `refuse`, it exits without adopting the lock.
     #[test]
     #[cfg(windows)]
     fn adopter() {
@@ -963,6 +963,11 @@ mod tests {
             return;
         };
         let fields: Vec<&str> = passed.split('|').collect();
+        let report = Path::new(fields[1]);
+        if fields[3] == "refuse" {
+            std::fs::write(report, "refused").unwrap();
+            return;
+        }
         let handle = |value: &str| value.parse::<usize>().unwrap() as RawHandle;
         // SAFETY: the handle this child was started inheriting.
         let file = unsafe { File::from_raw_handle(handle(fields[0])) };
@@ -970,14 +975,13 @@ mod tests {
         // SAFETY: not dropped; reading a value that isn't an open handle fails.
         let stray =
             std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(handle(fields[2])) });
-        let report = Path::new(fields[1]);
         let said = format!(
             "adopted {}, stray {}",
             lock.is_some(),
             crate::platform::file_id(&stray).is_ok()
         );
         std::fs::write(report, said).unwrap();
-        if fields.get(3) == Some(&"exit") {
+        if fields[3] == "exit" {
             return;
         }
         let given_up = Instant::now() + Duration::from_secs(30);
@@ -986,10 +990,30 @@ mod tests {
         }
     }
 
+    /// Starts the [`adopter`] child, passing it `lock` and telling it to
+    /// `hold`, `exit` or `refuse`.
+    #[cfg(windows)]
+    fn start_adopter(
+        lock: &Lock,
+        report: &Path,
+        stray: &File,
+        told: &str,
+    ) -> crate::process::Detached {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let value = |file: &File| (file.as_raw_handle() as usize).to_string();
+        let report = report.display().to_string();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "lock::tests::adopter"]).env(
+            ADOPT_ENV,
+            [value(lock), report, value(stray), told.into()].join("|"),
+        );
+        crate::process::spawn_detached_inheriting(&child, lock.as_handle()).unwrap()
+    }
+
     #[test]
     #[cfg(windows)]
     fn a_lock_handed_to_another_process_is_never_free_to_take_during_the_handover() {
-        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use std::os::windows::io::AsRawHandle;
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.lock");
@@ -1004,13 +1028,7 @@ mod tests {
             )
         };
         let lock = Lock::try_take(open_at(&path)).unwrap().unwrap();
-        let value = |file: &File| (file.as_raw_handle() as usize).to_string();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", "lock::tests::adopter"]).env(
-            ADOPT_ENV,
-            [value(&lock), report.display().to_string(), value(&stray)].join("|"),
-        );
-        let child = crate::process::spawn_detached_inheriting(&child, lock.as_handle()).unwrap();
+        let child = start_adopter(&lock, &report, &stray, "hold");
 
         let handing_over = AtomicBool::new(true);
         let taken_meanwhile = std::thread::scope(|scope| {
@@ -1045,25 +1063,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_lock_adopted_by_a_process_that_then_exits_was_handed_over() {
-        use std::os::windows::io::{AsHandle, AsRawHandle};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.lock");
         let report = dir.path().join("report");
         let stray = File::create(dir.path().join("stray")).unwrap();
         let lock = Lock::try_take(open_at(&path)).unwrap().unwrap();
-        let value = |file: &File| (file.as_raw_handle() as usize).to_string();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", "lock::tests::adopter"]).env(
-            ADOPT_ENV,
-            [
-                value(&lock),
-                report.display().to_string(),
-                value(&stray),
-                "exit".into(),
-            ]
-            .join("|"),
-        );
-        let child = crate::process::spawn_detached_inheriting(&child, lock.as_handle()).unwrap();
+        let child = start_adopter(&lock, &report, &stray, "exit");
         let given_up = Instant::now() + Duration::from_secs(30);
         while child.running() {
             assert!(Instant::now() < given_up, "the adopter never exited");
@@ -1077,6 +1082,26 @@ mod tests {
             "adopted true, stray false"
         );
         handed_over.unwrap();
+        assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_exits_without_adopting_its_lock_fails_the_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let report = dir.path().join("report");
+        let stray = File::create(dir.path().join("stray")).unwrap();
+        let lock = Lock::try_take(open_at(&path)).unwrap().unwrap();
+        let child = start_adopter(&lock, &report, &stray, "refuse");
+
+        let handed_over = lock.release_once_adopted(Duration::from_secs(30), &child);
+
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "refused");
+        assert_eq!(
+            handed_over.unwrap_err().to_string(),
+            "it exited without taking the lock"
+        );
         assert!(Lock::try_take(open_at(&path)).unwrap().is_some());
     }
 
