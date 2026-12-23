@@ -306,8 +306,10 @@ socket write of one is `forbidden`, so no paired device can forge one.
 The kinds from `herd.defined` to `pane.state` are a herd's publisher's alone
 (D422). A socket write of one is `forbidden` unless its write ID is the sending
 device's own `<device>-adopt-<n>` or `<device>-sync-<n>`, or its request
-runner's `<device>-pane-<seq>` or `<device>-handoff-<seq>` for a member another
-machine hosts, and the authority doesn't publish the herd itself.
+runner's `<device>-pane-<seq>` for `pane.state` or `<device>-handoff-<seq>` for
+the `handoff.` kinds, for a member another machine hosts. It is `forbidden` too
+when the authority publishes the herd itself: it defines the herd, or the log
+holds an event it published.
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each

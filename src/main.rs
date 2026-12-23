@@ -5003,11 +5003,13 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         herd_state::fold,
         SERVE_WAIT,
     )?);
+    let authority = EmbeddedAuthority::from_env()?;
     let running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
         request_timeout: serve::REQUEST_TIMEOUT,
         log: log.clone(),
+        defines: Box::new(move |herd| authority.herds().defines(herd)),
     })?;
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
