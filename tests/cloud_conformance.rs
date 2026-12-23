@@ -8,6 +8,20 @@
 //! its herds must fold as the suite's fold does, collecting every body in
 //! order. Compaction isn't on the socket, so the compaction checks run only
 //! where a test compacts the served log itself (`src/serve/tests.rs`).
+//!
+//! `cargo test` and CI set neither variable, so there this file only skips.
+//! `on_one_shared_authority` in `src/serve/tests.rs` stands in for LH-1117's
+//! third criterion, a green run against an in-process `serve` with the suite's
+//! fold. It runs the same checks through the same client on fresh herd names,
+//! but for the race, which runs there on a served log of its own. It leaves
+//! this file's own glue unrun:
+//! - reading the two variables, and the refusals of one set alone and of a URL
+//!   that isn't `https://`;
+//! - `Address::of_url`, as it connects to the served socket's address;
+//! - `Certificate::Public`, as it pins the served certificate.
+//!
+//! `tests/authority.rs` runs the last two through the binary, joining an
+//! authority by its URL and a trusted root, but not under the suite.
 
 // The binary crate has no library target, so the log, its suite and the client are included whole.
 #[allow(dead_code)]

@@ -1225,6 +1225,25 @@ fn an_authority_whose_certificate_chains_to_a_trusted_root_is_joined_without_a_p
 }
 
 #[test]
+fn after_a_public_join_a_trusted_roots_certificate_for_another_name_is_refused() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify(&desktop);
+    let (served, url) = serve(&desktop);
+    paired_with(&desktop, &laptop, &url, false);
+
+    drop(served);
+    root.certify_as(&desktop, &["desk.lan"]);
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("not valid for name"), "{err}");
+}
+
+#[test]
 fn a_self_signed_authority_is_pinned_and_refused_once_it_shows_another_certificate_even_a_trusted_one()
  {
     let root = TestRoot::new();
@@ -1343,7 +1362,7 @@ fn a_join_without_a_pin_refuses_a_self_signed_authority_pointing_at_pair() {
 }
 
 #[test]
-fn a_join_without_a_pin_refuses_a_trusted_roots_certificate_for_another_name_saying_why() {
+fn a_trusted_roots_certificate_for_another_name_is_refused_saying_why_and_joined_only_by_its_pin() {
     let root = TestRoot::new();
     let desktop = Machine::new();
     let laptop = Machine::new();
@@ -1360,7 +1379,13 @@ fn a_join_without_a_pin_refuses_a_trusted_roots_certificate_for_another_name_say
     );
     assert!(err.contains("not valid for name"), "{err}");
     assert!(!out.contains("pairing code"), "{out}");
-    assert!(!laptop.config().join("authority/client.json").exists());
+    let client_json = laptop.config().join("authority/client.json");
+    assert!(!client_json.exists());
+
+    let said = paired_with(&desktop, &laptop, &url, true);
+    assert!(said.contains("matches --pin"), "{said}");
+    let client = read_json(&client_json);
+    assert_eq!(client["pin"].as_str().map(str::len), Some(64), "{client}");
 }
 
 #[test]
