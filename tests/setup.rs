@@ -62,19 +62,44 @@ impl Config {
     /// Runs setup on a pty, typing `answers`, and returns what showed on it;
     /// None where util-linux `script` isn't available.
     fn setup_on_terminal(&self, args: &[&str], answers: &str) -> Option<String> {
-        on_terminal(
-            &format!(
-                "exec '{}' setup {}",
-                env!("CARGO_BIN_EXE_loopherd"),
-                args.join(" ")
+        on_terminal(&setup_command(args), answers, |cmd| self.env(cmd))
+    }
+
+    /// Adds a herd whose lead leaves merge to the default and guards merges by
+    /// credentials with every Unix socket open: valid only while merge is on.
+    fn add_open_sockets_herd(&self) {
+        fs::create_dir_all(self.dir.join("herds")).unwrap();
+        fs::write(
+            self.dir.join("herds/open.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 unix_sockets = \"all\"\n[worker]\nsandbox = \"require\"\n",
+                self.dir.display().to_string()
             ),
-            answers,
-            |cmd| self.env(cmd),
         )
+        .unwrap();
     }
 }
 
+fn setup_command(args: &[&str]) -> String {
+    format!(
+        "exec '{}' setup {}",
+        env!("CARGO_BIN_EXE_loopherd"),
+        args.join(" ")
+    )
+}
+
 fn on_terminal(shell: &str, answers: &str, env: impl Fn(&mut Command)) -> Option<String> {
+    let out = run_on_terminal(shell, answers, env)?;
+    assert!(out.status.success(), "{out:?}");
+    Some(shown(&out))
+}
+
+fn shown(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).replace('\r', "")
+}
+
+fn run_on_terminal(shell: &str, answers: &str, env: impl Fn(&mut Command)) -> Option<Output> {
     let util_linux = Command::new("script")
         .arg("--version")
         .output()
@@ -96,9 +121,7 @@ fn on_terminal(shell: &str, answers: &str, env: impl Fn(&mut Command)) -> Option
         .unwrap()
         .write_all(answers.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+    Some(child.wait_with_output().unwrap())
 }
 
 fn succeeded(out: &Output) -> String {
@@ -758,4 +781,54 @@ fn setup_refused_on_a_bad_flag_leaves_new_cards_unrenamed() {
 
     assert!(!out.status.success());
     assert_eq!(config.text().unwrap(), text);
+}
+
+const MERGE_ON: &str = "# mine\n[lead_defaults]\nmerge = true\nnew_cards = true\n";
+
+fn assert_names_the_herd_and_its_fix(refusal: &str) {
+    assert!(refusal.contains("herd open"), "{refusal}");
+    assert!(
+        refusal.contains("loopherd herd set open lead.merge true"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn a_lead_defaults_flag_that_would_invalidate_a_herd_is_refused_and_changes_nothing() {
+    let config = Config::new(Some(MERGE_ON));
+    config.add_open_sockets_herd();
+
+    let out = config.setup(&["--lead-defaults", "none", "--context", "limit=100000"]);
+
+    assert!(!out.status.success(), "{out:?}");
+    assert_names_the_herd_and_its_fix(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(config.text().unwrap(), MERGE_ON);
+}
+
+#[test]
+fn lead_default_answers_that_would_invalidate_a_herd_are_refused_and_change_nothing() {
+    let config = Config::new(Some(MERGE_ON));
+    config.add_open_sockets_herd();
+    let args = ["--context", "limit=100000", "--lead-defaults"];
+
+    let Some(out) = run_on_terminal(&setup_command(&args), "n\n\n\n\n\n\n\n", |cmd| {
+        config.env(cmd)
+    }) else {
+        return;
+    };
+
+    assert!(!out.status.success(), "{out:?}");
+    assert_names_the_herd_and_its_fix(&shown(&out));
+    assert_eq!(config.text().unwrap(), MERGE_ON);
+}
+
+#[test]
+fn lead_defaults_keeping_merge_on_are_set_for_a_herd_that_needs_it() {
+    let config = Config::new(Some(MERGE_ON));
+    config.add_open_sockets_herd();
+
+    succeeded(&config.setup(&["--lead-defaults", "merge"]));
+
+    assert_eq!(on(&config.values(), "merge"), Some(true));
+    assert_eq!(on(&config.values(), "new_tasks"), Some(false));
 }
