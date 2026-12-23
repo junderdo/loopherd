@@ -1,0 +1,168 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const script = fs.readFileSync(process.env.PHONE_JS, "utf8");
+
+function node() {
+  return {
+    dataset: {},
+    childNodes: [],
+    append() {},
+    addEventListener() {},
+    replaceChildren() {},
+    querySelector: () => node(),
+    querySelectorAll: () => [],
+  };
+}
+
+function browser() {
+  const kept = new Map([["loopherd-device", "phone"]]);
+  return {
+    getItem: (name) => kept.get(name) ?? null,
+    setItem: (name, value) => kept.set(name, String(value)),
+    removeItem: (name) => kept.delete(name),
+    drafts: () => JSON.parse(kept.get("loopherd-drafts") ?? "{}"),
+  };
+}
+
+function tab(localStorage) {
+  const sent = [];
+  let online = true;
+  const fetch = async (path, { method, body }) => {
+    if (method === "POST") sent.push(JSON.parse(body).write_id);
+    if (!online) throw new TypeError("network down");
+    return { ok: true, status: 200, json: async () => ({ seq: 1, done: { code: 0 } }) };
+  };
+  const page = vm.createContext({
+    localStorage,
+    fetch,
+    crypto: globalThis.crypto,
+    location: { hash: "" },
+    document: { getElementById: node, createElement: node, activeElement: null },
+    IntersectionObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    URLSearchParams,
+    setInterval() {},
+    setTimeout: (run) => setImmediate(run),
+    clearTimeout() {},
+  });
+  vm.runInContext(script, page);
+  return {
+    type: (key, text) => page.setDraft(key, { text }),
+    show: (...members) => page.render([{ name: "alpha", paused: null, queue: { templates: [], max: null }, members, mailbox: [] }]),
+    async send(key, { replyLost = false } = {}) {
+      online = !replyLost;
+      const from = sent.length;
+      await page.sendDraft(key, (text, write_id) => page.send("alpha", { verb: "tell", member: "lh-1", text }, "tell", write_id));
+      const ids = new Set(sent.slice(from));
+      assert.equal(ids.size, 1, "one send goes out under one write ID");
+      return [...ids][0];
+    },
+  };
+}
+
+const TELL = "tell:alpha:lh-1";
+const ANSWER = "answer:alpha:lh-1";
+const quiet = { name: "lh-1", question: null, question_id: null };
+const asking = (question_id, question = "merge?") => ({ name: "lh-1", question, question_id });
+
+test("a tell resent after a question opened and closed reuses its write ID", async () => {
+  const page = tab(browser());
+  page.show(quiet);
+  page.type(TELL, "rebase first");
+  const first = await page.send(TELL, { replyLost: true });
+  page.show(asking("q1"));
+  page.show(quiet);
+  assert.equal(await page.send(TELL), first);
+});
+
+test("a tell sent after a reload during a question reuses its write ID", async () => {
+  const storage = browser();
+  const page = tab(storage);
+  page.show(quiet);
+  page.type(TELL, "rebase first");
+  const first = await page.send(TELL, { replyLost: true });
+  const reloaded = tab(storage);
+  reloaded.show(asking("q1"));
+  reloaded.show(quiet);
+  assert.equal(await reloaded.send(TELL), first);
+});
+
+test("a render keeps the drafts and write IDs another tab saved", async () => {
+  const storage = browser();
+  const [one, two] = [tab(storage), tab(storage)];
+  one.show(quiet);
+  two.show(quiet);
+  two.type(TELL, "rebase first");
+  const sent = await two.send(TELL, { replyLost: true });
+  one.show(asking("q1"));
+  assert.equal(storage.drafts()[TELL]?.text, "rebase first");
+  assert.equal(storage.drafts()[TELL].write_id, sent);
+});
+
+test("typing in one tab keeps the other tab's drafts", () => {
+  const storage = browser();
+  const [one, two] = [tab(storage), tab(storage)];
+  two.type(TELL, "from two");
+  one.type(ANSWER, "from one");
+  assert.deepEqual(Object.keys(storage.drafts()).sort(), [ANSWER, TELL]);
+});
+
+test("a render that settles a stale draft leaves a newer one another tab saved under the same key", async () => {
+  const storage = browser();
+  const one = tab(storage);
+  one.show(asking("q1"));
+  one.type(ANSWER, "yes");
+  await one.send(ANSWER, { replyLost: true });
+  const two = tab(storage);
+  two.show(asking("q2"));
+  two.type(ANSWER, "no");
+  const newer = await two.send(ANSWER, { replyLost: true });
+  one.show(asking("q2"));
+  assert.equal(storage.drafts()[ANSWER].text, "no");
+  assert.equal(storage.drafts()[ANSWER].write_id, newer);
+});
+
+test("a send taken in one tab leaves what another tab typed since", async () => {
+  const storage = browser();
+  const [one, two] = [tab(storage), tab(storage)];
+  one.show(quiet);
+  one.type(TELL, "from one");
+  const sending = one.send(TELL);
+  two.type(TELL, "from two");
+  await sending;
+  assert.equal(storage.drafts()[TELL]?.text, "from two");
+});
+
+test("a render drops a gone member's drafts from storage", () => {
+  const storage = browser();
+  const page = tab(storage);
+  page.show(quiet);
+  page.type(TELL, "rebase first");
+  page.show();
+  assert.deepEqual(storage.drafts(), {});
+});
+
+test("an answer resent to the question it was sent for reuses its write ID", async () => {
+  const page = tab(browser());
+  page.show(asking("q1"));
+  page.type(ANSWER, "yes");
+  const first = await page.send(ANSWER, { replyLost: true });
+  page.show(asking("q1"));
+  assert.equal(await page.send(ANSWER), first);
+});
+
+test("the same question asked again gets a fresh write ID", async () => {
+  const page = tab(browser());
+  page.show(asking("q1"));
+  page.type(ANSWER, "yes");
+  const first = await page.send(ANSWER, { replyLost: true });
+  page.show(asking("q2"));
+  assert.notEqual(await page.send(ANSWER), first);
+});
