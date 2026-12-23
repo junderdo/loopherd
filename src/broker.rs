@@ -3487,13 +3487,15 @@ pub fn leave_callers_dir(paths: &Paths, lead: &str) -> Result<()> {
 
 /// Starts `loopherd broker <lead>` detached and waits until it, or another, serves.
 fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
+    let said = errors_file(paths);
+    let stderr = said.as_ref().and_then(|said| said.try_clone().ok());
     let mut command = std::process::Command::new(exe);
     command
         .args(["broker", lead])
         .env_remove("HERDR_PANE_ID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr.map_or_else(std::process::Stdio::null, Into::into));
     // The broker leaves this dir, which would change what a relative one names.
     for name in DIR_VARS {
         if let Some(dir) = std::env::var_os(name).filter(|dir| !dir.is_empty()) {
@@ -3506,7 +3508,31 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
             exe.display()
         )
     })?;
-    serving_once_started(paths, lead, child)
+    serving_once_started(paths, lead, child, said)
+}
+
+/// An unnamed file for a broker's stderr, as a pipe would break its writes once
+/// its starter exits. It is beside the broker's lock, not in the temp dir: a
+/// full disk under it panics the broker's warnings, and that one stops it anyway.
+/// None if it can't be made, which costs only the reason a start failed.
+fn errors_file(paths: &Paths) -> Option<std::fs::File> {
+    let dir = dir(paths);
+    std::fs::create_dir_all(&dir).ok()?;
+    tempfile::tempfile_in(dir).ok()
+}
+
+/// The error a broker that exited left in `said`, its stderr, without the
+/// command's own prefix; else the first line there, if any.
+fn first_error(mut said: std::fs::File) -> Option<String> {
+    use std::io::Seek;
+    let mut bytes = vec![];
+    said.rewind().ok()?;
+    said.take(4096).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next()?;
+    let error = lines.find_map(|line| line.strip_prefix("loopherd broker: "));
+    Some(error.unwrap_or(first).to_string())
 }
 
 /// Starts `command` in a session of its own, which outlives the shell that started it.
@@ -3567,6 +3593,7 @@ fn serving_once_started(
     paths: &Paths,
     lead: &str,
     mut child: std::process::Child,
+    said: Option<std::fs::File>,
 ) -> Result<Started> {
     let given_up = Instant::now() + START_TIMEOUT;
     loop {
@@ -3576,10 +3603,16 @@ fn serving_once_started(
             (Some(pid), _) if pid == child.id() => return Ok(Started::Own(pid)),
             // Another broker serves, as when this one lost the lock to it.
             (Some(pid), Some(_)) => return Ok(Started::Another(pid)),
-            (None, Some(status)) if !running(paths, lead) => bail!(
-                "it exited at once ({status}); run loopherd broker {lead} to see why, \
-                 then loopherd broker-restart {lead} to start it"
-            ),
+            (None, Some(status)) if !running(paths, lead) => match said.and_then(first_error) {
+                Some(why) => bail!(
+                    "it exited at once ({status}): {why}; once that is fixed, run loopherd \
+                     broker-restart {lead} to start it"
+                ),
+                None => bail!(
+                    "it exited at once ({status}); run loopherd broker {lead} to see why, \
+                     then loopherd broker-restart {lead} to start it"
+                ),
+            },
             _ => {}
         }
         if Instant::now() >= given_up {
@@ -11477,9 +11510,26 @@ mod tests {
         // A broker that found the lock taken exits at once, successfully.
         let lost = std::process::Command::new("true").spawn().unwrap();
 
-        let serving = serving_once_started(&world.paths, "lead-h", lost);
+        let serving = serving_once_started(&world.paths, "lead-h", lost, None);
 
         assert!(matches!(serving.unwrap(), Started::Another(pid) if pid == std::process::id()));
+    }
+
+    #[test]
+    fn a_broker_is_started_even_when_no_file_can_be_made_for_its_errors() {
+        let world = World::new();
+        let broker_dir = dir(&world.paths);
+        std::fs::create_dir_all(broker_dir.parent().unwrap()).unwrap();
+        std::fs::write(&broker_dir, "a file where the dir goes").unwrap();
+
+        let started = spawn(&world.paths, "lead-h", Path::new("true"));
+
+        let err = format!("{:#}", started.err().unwrap());
+        assert!(
+            err.contains("it exited at once")
+                && err.contains("run loopherd broker lead-h to see why"),
+            "{err}"
+        );
     }
 
     #[test]
