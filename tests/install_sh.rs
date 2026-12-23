@@ -7,6 +7,7 @@ mod fakes;
 
 use fakes::executable;
 use std::fs;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1426,7 +1427,61 @@ fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_install
     assert!(said.contains(DOCTOR_FAILS), "{said}");
 }
 
+const UNTIL_HERDR_IS_UPGRADED: &str = "until herdr is upgraded";
 const HERDR_OFFERS_SKIPPED_NO_TERMINAL: &str = "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again in a terminal to be asked";
+
+/// A pty's master, to keep open while its tty is in use, and that tty.
+fn open_pty() -> (OwnedFd, OwnedFd) {
+    let (mut master, mut tty) = (-1, -1);
+    // SAFETY: openpty fills in both fds, and takes null for the rest.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut tty,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: openpty succeeded, so both fds are open and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(tty)) }
+}
+
+#[test]
+fn with_a_terminal_for_stdin_the_too_old_herdr_skip_doesnt_ask_for_one() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+    release.herdr_version("0.8.2");
+    let shipped = release
+        .dir
+        .path()
+        .join("stage/v0.2.0/x86_64-unknown-linux-musl");
+    let (_master, tty) = open_pty();
+
+    let out = Command::new("bash")
+        .arg(shipped.join("scripts/install-extras"))
+        .args(["offers", "no", "no", "ask", "ask", "no"])
+        .arg(shipped.join("loopherd"))
+        .env_clear()
+        .env("HOME", &release.home)
+        .env("PATH", release.path())
+        .env("LOOPHERD_EXTRAS_RELEASE", "v0.2.0")
+        .env(
+            "LOOPHERD_EXTRAS_NO_TERMINAL",
+            "run this installer again in a terminal to be asked",
+        )
+        .stdin(tty)
+        .output()
+        .unwrap();
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.lines().any(|line| line == "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
+        "{said}"
+    );
+}
 
 #[test]
 fn a_release_install_with_no_terminal_on_a_too_old_herdr_says_to_rerun_in_a_terminal() {
@@ -1454,8 +1509,26 @@ fn without_jq_a_fresh_install_on_a_too_old_herdr_names_the_herdr_upgrade() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     assert!(said.contains(HERDR_TOO_OLD), "{said}");
-    assert!(said.contains(HERDR_OFFERS_SKIPPED_NO_TERMINAL), "{said}");
+    assert_eq!(
+        said.matches(HERDR_OFFERS_SKIPPED_NO_TERMINAL).count(),
+        1,
+        "{said}"
+    );
     assert!(said.contains(NEEDS_JQ), "{said}");
+    assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
+}
+
+#[test]
+fn without_jq_a_fresh_install_on_a_supported_herdr_says_nothing_of_upgrading_it() {
+    let release = Release::new("Linux", "x86_64");
+    release.herdr_lists_plugin("0.1.1", "github");
+
+    let out = release.run(INSTALL_SH, &release.path_without("jq"), &[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(NEEDS_JQ), "{said}");
+    assert!(!said.contains(UNTIL_HERDR_IS_UPGRADED), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
 
@@ -1485,6 +1558,7 @@ fn without_jq_an_update_on_a_too_old_herdr_still_warns() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     assert!(said.contains(HERDR_TOO_OLD), "{said}");
+    assert!(!said.contains(UNTIL_HERDR_IS_UPGRADED), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
 
