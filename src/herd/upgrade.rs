@@ -84,6 +84,9 @@ pub struct NewTemplate {
 }
 
 pub struct OnApply {
+    /// What `run` would change as things stand, a line each; asked only when
+    /// the template is offered.
+    pub offer: Box<dyn Fn() -> Vec<String>>,
     /// Run once the template is added; each heading says what it did or left
     /// undone, over any text the human needs.
     pub run: Box<dyn Fn() -> Vec<(String, String)>>,
@@ -1322,6 +1325,7 @@ fn upgrade_herd(
                         write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
                     }
                     show_elsewhere(out, &new.elsewhere)?;
+                    show_offer(out, &new)?;
                     if ask(input, out, "Apply?", true)? {
                         if let Some((prompt, text)) = &prompt {
                             paths.definitions.create_prompt(prompt, text)?;
@@ -1477,6 +1481,17 @@ fn apply(
         }
     }
     Ok(())
+}
+
+fn show_offer(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
+    let changes = match &new.on_apply {
+        Some(on_apply) => (on_apply.offer)(),
+        None => vec![],
+    };
+    if changes.is_empty() {
+        return Ok(());
+    }
+    show_elsewhere(out, &[("A yes also:".to_string(), changes.join("\n"))])
 }
 
 fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {

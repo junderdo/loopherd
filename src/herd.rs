@@ -2010,26 +2010,13 @@ fn check(herd: &str, text: &str, paths: &Paths, defaults: &SwitchValues) -> Resu
         let prompt = read_prompt(&lead.prompt, &lead.prompt_file, paths);
         prompt.and_then(|p| check_lead_prompt(&p)).context("lead")?;
         check_mcp_servers(&lead.mcp_servers).context("lead")?;
-        let credentials = lead.guards_by_credentials(defaults);
-        let refuse = |rule| CredentialsRefusal {
-            herd: herd.to_string(),
-            rule,
-            fix: Fix::Commands,
-        };
-        if credentials && lead.unix_sockets == Some(UnixSockets::All) {
-            return Err(refuse(CredentialsRule::Sockets("lead")).into());
-        }
-        let worker = parsed.worker.as_ref();
-        if credentials
-            && worker.is_some_and(|w| {
-                w.sandbox != WorkerSandbox::Off && w.unix_sockets == Some(UnixSockets::All)
-            })
-        {
-            return Err(refuse(CredentialsRule::Sockets("worker")).into());
-        }
-        let workers = worker.map(|w| w.sandbox).unwrap_or_default();
-        if credentials && workers != WorkerSandbox::Require {
-            return Err(refuse(CredentialsRule::Workers(workers)).into());
+        if let Some(&rule) = parsed.broken_credentials_rules(defaults).first() {
+            return Err(CredentialsRefusal {
+                herd: herd.to_string(),
+                rule,
+                fix: Fix::Commands,
+            }
+            .into());
         }
     }
     if let Some(worker) = &parsed.worker {
@@ -2506,6 +2493,30 @@ pub fn max_waiting(paths: &Paths, herd: &str) -> (Option<usize>, Option<String>)
 }
 
 impl HerdFile {
+    /// Every rule this herd breaks as a credentials lead's, in the order
+    /// `check` refuses them; none when its lead isn't one under `defaults`.
+    fn broken_credentials_rules(&self, defaults: &SwitchValues) -> Vec<CredentialsRule> {
+        let Some(lead) = (self.lead.as_ref()).filter(|lead| lead.guards_by_credentials(defaults))
+        else {
+            return vec![];
+        };
+        let mut broken = vec![];
+        if lead.unix_sockets == Some(UnixSockets::All) {
+            broken.push(CredentialsRule::Sockets("lead"));
+        }
+        let worker = self.worker.as_ref();
+        if worker.is_some_and(|w| {
+            w.sandbox != WorkerSandbox::Off && w.unix_sockets == Some(UnixSockets::All)
+        }) {
+            broken.push(CredentialsRule::Sockets("worker"));
+        }
+        let workers = worker.map(|w| w.sandbox).unwrap_or_default();
+        if workers != WorkerSandbox::Require {
+            broken.push(CredentialsRule::Workers(workers));
+        }
+        broken
+    }
+
     fn check_stalled_after(&self) -> Result<()> {
         if let Some(minutes) = self.stalled_after
             && minutes < 1

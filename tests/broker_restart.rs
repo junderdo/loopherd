@@ -20,6 +20,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = "/run/herdr-test.sock";
@@ -34,6 +36,8 @@ struct World {
     process: String,
     /// The process standing in for lead-k's live Claude, if it has one.
     claude: Option<Child>,
+    #[cfg(unix)]
+    first_build: OnceLock<Arc<SharedBuild>>,
 }
 
 impl World {
@@ -76,6 +80,8 @@ impl World {
             root,
             process,
             claude: None,
+            #[cfg(unix)]
+            first_build: OnceLock::new(),
         }
     }
 
@@ -626,13 +632,46 @@ fn file_id(path: &Path) -> (u64, u64) {
 }
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
-impl World {
-    /// Installs this build as `loopherd` on the broker's PATH, renaming over
-    /// any there, as `scripts/install` does, and returns its path.
-    fn install(&self) -> std::path::PathBuf {
-        self.install_from(Path::new(env!("CARGO_BIN_EXE_loopherd")))
+/// One copy of this build, some 200 MB, that the running tests hard-link their
+/// first install to. It goes once no test holds it.
+struct SharedBuild(tempfile::TempDir);
+
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+impl SharedBuild {
+    fn get() -> Arc<SharedBuild> {
+        static CURRENT: Mutex<Weak<SharedBuild>> = Mutex::new(Weak::new());
+        let mut current = CURRENT.lock().unwrap();
+        current.upgrade().unwrap_or_else(|| {
+            let build = Arc::new(SharedBuild(tempfile::tempdir().unwrap()));
+            copied(env!("CARGO_BIN_EXE_loopherd"), build.path());
+            *current = Arc::downgrade(&build);
+            build
+        })
     }
 
+    fn path(&self) -> std::path::PathBuf {
+        self.0.path().join("loopherd")
+    }
+}
+
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+impl World {
+    /// Puts this build as `loopherd` on the broker's PATH, where none is yet,
+    /// and returns its path.
+    fn install(&self) -> std::path::PathBuf {
+        let installed = self.root.path().join("bin/loopherd");
+        let build = self.first_build.get_or_init(SharedBuild::get);
+        fs::hard_link(build.path(), &installed).unwrap();
+        installed
+    }
+
+    /// Installs a fresh copy of this build, another file than the one it replaces.
+    fn reinstall(&self) {
+        self.install_from(Path::new(env!("CARGO_BIN_EXE_loopherd")));
+    }
+
+    /// Installs `source` as `loopherd` on the broker's PATH, renaming over any
+    /// there, as `scripts/install` does, and returns its path.
     fn install_from(&self, source: &Path) -> std::path::PathBuf {
         let installed = self.root.path().join("bin/loopherd");
         let part = installed.with_extension("part");
@@ -708,7 +747,7 @@ fn a_broker_moves_onto_a_reinstalled_loopherd_after_its_next_request_keeping_its
     let broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
 
-    world.install();
+    world.reinstall();
     let reinstalled = file_id(&installed);
     assert_eq!(world.read_as_lead(), "served\n");
 
@@ -845,7 +884,7 @@ fn a_reinstall_mid_request_answers_that_request_then_moves_the_broker() {
     let broker = world.broker_from(&installed);
     let in_flight = world.read_in_flight(&started);
 
-    world.install();
+    world.reinstall();
     let reinstalled = file_id(&installed);
     std::thread::sleep(Duration::from_millis(300));
     fs::write(&release, "").unwrap();
@@ -865,8 +904,8 @@ fn two_quick_reinstalls_end_with_the_newest_serving() {
     let _broker = world.broker_from(&installed);
     let in_flight = world.read_in_flight(&started);
 
-    world.install();
-    world.install();
+    world.reinstall();
+    world.reinstall();
     let newest = file_id(&installed);
     fs::write(&release, "").unwrap();
 
@@ -949,7 +988,7 @@ fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_t
     assert_eq!(world.recorded_file(), Some(running));
     assert_eq!(world.serving_pid(), broker.pid());
 
-    world.install();
+    world.reinstall();
     let fixed = file_id(&installed);
     assert_eq!(world.read_as_lead(), "served\n");
     world.wait_until_runs(fixed);
@@ -1038,6 +1077,26 @@ fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serv
 }
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+impl World {
+    /// A loopherd that adds a line to `served` for each broker it serves as, then
+    /// runs this build: a second file to install without a second copy.
+    fn serving_recorder(&self, served: &Path) -> std::path::PathBuf {
+        let replacement = self.root.path().join("replacement");
+        executable(
+            &replacement,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = broker ] && [ $# -eq 2 ]; then echo replacement >> {served}; fi\n\
+                 exec {dev_build} \"$@\"\n",
+                served = served.display(),
+                dev_build = env!("CARGO_BIN_EXE_loopherd"),
+            ),
+        );
+        replacement
+    }
+}
+
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     let world = World::new();
@@ -1045,9 +1104,8 @@ fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
-    let replacement = world.root.path().join("replacement");
-    copied(dev_build, &replacement);
-    let replaced = file_id(&replacement);
+    let served = world.root.path().join("served");
+    let replacement = world.serving_recorder(&served);
     let replacing = world.root.path().join("replacing");
     executable(
         &replacing,
@@ -1062,10 +1120,11 @@ fn an_install_replaced_during_its_check_is_followed_without_a_note() {
     );
 
     world.install_from(&replacing);
-    world.wait_until_runs_or_notes(replaced);
+    world.wait_until_runs_or_notes(file_id(dev_build));
 
     assert_eq!(notes(&world), Vec::<String>::new());
-    assert_eq!(world.recorded_file(), Some(replaced));
+    assert_eq!(world.recorded_file(), Some(file_id(dev_build)));
+    assert_eq!(fs::read_to_string(&served).unwrap(), "replacement\n");
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
@@ -1077,9 +1136,8 @@ fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
     let _broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
-    let replacement = world.root.path().join("replacement");
-    copied(dev_build, &replacement);
-    let replaced = file_id(&replacement);
+    let served = world.root.path().join("served");
+    let replacement = world.serving_recorder(&served);
     let failing = world.root.path().join("failing");
     executable(
         &failing,
@@ -1093,10 +1151,11 @@ fn an_install_replaced_while_its_check_fails_is_followed_without_a_note() {
     );
 
     world.install_from(&failing);
-    world.wait_until_runs_or_notes(replaced);
+    world.wait_until_runs_or_notes(file_id(dev_build));
 
     assert_eq!(notes(&world), Vec::<String>::new());
-    assert_eq!(world.recorded_file(), Some(replaced));
+    assert_eq!(world.recorded_file(), Some(file_id(dev_build)));
+    assert_eq!(fs::read_to_string(&served).unwrap(), "replacement\n");
     assert_eq!(world.read_as_lead(), "served\n");
 }
 
@@ -1182,7 +1241,7 @@ fn an_install_that_cant_serve_the_leads_config_is_noted_and_the_old_broker_serve
     let running = file_id(&installed);
     fs::write(world.config().join("herds/k.toml"), "repo = = \"/\"\n").unwrap();
 
-    world.install();
+    world.reinstall();
     assert_eq!(world.read_as_lead(), "served\n");
     wait_for_a_note(&world);
     std::thread::sleep(Duration::from_millis(300));
@@ -1249,7 +1308,7 @@ fn a_non_executable_loopherd_earlier_on_path_doesnt_stop_the_broker_following() 
     let _broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
     world.wait_until_runs(file_id(&installed));
 
-    world.install();
+    world.reinstall();
     let reinstalled = file_id(&installed);
     assert_eq!(world.read_as_lead(), "served\n");
 
@@ -1410,7 +1469,7 @@ fn a_restart_waiter_spawned_before_a_move_is_reaped_once_it_exits() {
         );
     };
 
-    world.install();
+    world.reinstall();
     let reinstalled = file_id(&installed);
     assert_eq!(world.read_as_lead(), "served\n");
     world.wait_until_runs(reinstalled);

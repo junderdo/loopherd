@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -2250,10 +2251,20 @@ struct WayfindingSetup {
     repo: PathBuf,
     /// The repo whose issues take the labels, on a GitHub tracker.
     github: Option<GitHub>,
-    tracker_body: Option<String>,
+    tracker_body: InitBody,
+    loopherd_body: InitBody,
     section: String,
     /// The batch section init may have ended a doc with, in each form it wrote.
     batches: [String; 2],
+}
+
+/// A doc's text as init writes it, above the routed templates' sections.
+enum InitBody {
+    Text(String),
+    Loopherd(agents::LoopherdBody),
+    /// The tracker's doc is the human's description, which init has no text for.
+    NotBuiltIn,
+    Unknown,
 }
 
 /// Where a section init writes goes in a doc.
@@ -2270,14 +2281,31 @@ impl WayfindingSetup {
             https_only: String::new(),
             ..relay.clone()
         };
+        let kind = herd.tracker.kind;
         let needs_info = &herd.tracker.labels.needs_info;
+        let tracker_body = match kind {
+            tracker::Kind::Other => InitBody::NotBuiltIn,
+            tracker::Kind::GitHub | tracker::Kind::Local => {
+                built_in_tracker_doc(&herd.repo).map_or(InitBody::Unknown, InitBody::Text)
+            }
+        };
+        let loopherd_body = agents::LoopherdBody::of(&agents::Herd {
+            account: herd.github.as_ref().map(|g| g.account.as_str()),
+            branch: &herd.branch,
+            checks: &[],
+            needs_info,
+            tracker: kind,
+            sections: "",
+        })
+        .map_or(InitBody::Unknown, InitBody::Loopherd);
         WayfindingSetup {
             repo: herd.repo.clone(),
-            github: (herd.github.clone()).filter(|_| herd.tracker.kind == tracker::Kind::GitHub),
-            tracker_body: built_in_tracker_doc(&herd.repo),
-            section: sections(herd.tracker.kind, true, false, "", &Relay::default()),
+            github: (herd.github.clone()).filter(|_| kind == tracker::Kind::GitHub),
+            tracker_body,
+            loopherd_body,
+            section: sections(kind, true, false, "", &Relay::default()),
             batches: [relay, relay_without_note]
-                .map(|relay| sections(herd.tracker.kind, false, true, needs_info, &relay)),
+                .map(|relay| sections(kind, false, true, needs_info, &relay)),
         }
     }
 
@@ -2299,10 +2327,43 @@ impl WayfindingSetup {
                 label_creates(github, &wayfinding_labels()),
             ));
         }
+        let setup = Rc::new(self);
         herd::OnApply {
-            run: Box::new(move || self.run()),
             undone,
+            offer: {
+                let setup = setup.clone();
+                Box::new(move || setup.changes())
+            },
+            run: Box::new(move || setup.run()),
         }
+    }
+
+    /// What `run` would change as things stand, a line each.
+    fn changes(&self) -> Vec<String> {
+        let mut offer = vec![];
+        for (doc, placement) in self.placements() {
+            if let Placement::Add { .. } = placement {
+                offer.push(format!(
+                    "adds the Wayfinding tasks section to {doc} (uncommitted)"
+                ));
+            }
+        }
+        if let Some(github) = &self.github {
+            let slug = &github.slug;
+            match missing_labels(Some(&github.token), slug, &wayfinding_labels()) {
+                Ok(missing) => offer.extend(
+                    missing
+                        .iter()
+                        .map(|(name, ..)| format!("creates label {name} in {slug}")),
+                ),
+                Err(e) => offer.push(format!(
+                    "creates each of these labels {slug} lacks, as listing its labels failed \
+                     ({e:#}): {}",
+                    wayfinding_labels().map(|(name, ..)| name).join(", ")
+                )),
+            }
+        }
+        offer
     }
 
     fn offer(self) -> herd::RepoSetup {
@@ -2347,18 +2408,11 @@ impl WayfindingSetup {
     }
 
     fn placements(&self) -> [(&'static str, Placement); 2] {
-        let by_init = |body: &str| self.tracker_body.as_deref() == Some(body);
         [
-            (
-                tracker::TRACKER_DOC,
-                self.placement(tracker::TRACKER_DOC, &by_init),
-            ),
-            // Init records no checks, which loopherd.md names, so any body is taken as init's.
-            (
-                agents::LOOPHERD_DOC,
-                self.placement(agents::LOOPHERD_DOC, &|_| true),
-            ),
+            (tracker::TRACKER_DOC, &self.tracker_body),
+            (agents::LOOPHERD_DOC, &self.loopherd_body),
         ]
+        .map(|(doc, init_body)| (doc, self.placement(doc, init_body)))
     }
 
     /// Makes the changes, saying what it did and what it left for the human.
@@ -2406,10 +2460,10 @@ impl WayfindingSetup {
         section_not_added(doc, why, &self.section)
     }
 
-    /// Where the section goes in the repo's `doc`: where init writes it,
-    /// before init's batch section ending the doc, in any form `batches`
-    /// holds, else at its end, when `by_init` takes the doc's text above them.
-    fn placement(&self, doc: &str, by_init: &dyn Fn(&str) -> bool) -> Placement {
+    /// The section goes where init writes it: before init's batch section
+    /// ending the doc, in any form `batches` holds, else at its end. Where it
+    /// goes in a doc that isn't init's is the human's call.
+    fn placement(&self, doc: &str, init_body: &InitBody) -> Placement {
         let by_hand = |why: &str| Placement::ByHand(why.to_string());
         let path = self.repo.join(doc);
         let text = match fs::symlink_metadata(&path) {
@@ -2425,6 +2479,9 @@ impl WayfindingSetup {
         if has_heading(&text, WAYFINDING_HEADING) {
             return Placement::Has;
         }
+        if let InitBody::NotBuiltIn = init_body {
+            return by_hand("as this tracker has no built-in doc");
+        }
         let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let section = self.section.replace('\n', nl);
         let ending = (self.batches.iter())
@@ -2437,7 +2494,13 @@ impl WayfindingSetup {
             }
             _ => (text.as_str(), ""),
         };
-        if !by_init(&body.replace("\r\n", "\n")) {
+        let unix_body = body.replace("\r\n", "\n");
+        let by_init = match init_body {
+            InitBody::Text(init) => *init == unix_body,
+            InitBody::Loopherd(init) => init.is(&unix_body),
+            InitBody::NotBuiltIn | InitBody::Unknown => false,
+        };
+        if !by_init {
             return by_hand("which isn't the one init writes");
         }
         let now = match tail {

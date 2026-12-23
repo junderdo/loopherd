@@ -10013,7 +10013,7 @@ fn herd_upgrade_gives_a_herd_with_wayfinding_the_labels_and_docs_init_writes() {
         match other {
             true => assert!(
                 shown.contains(
-                    "Not changed: docs/agents/issue-tracker.md, which isn't the one init writes"
+                    "Not changed: docs/agents/issue-tracker.md, as this tracker has no built-in doc"
                 ),
                 "{shown}"
             ),
@@ -10152,6 +10152,143 @@ fn herd_upgrade_shows_the_section_when_gh_fails_and_offers_it_again_whatever_the
     executable(&fixture.gh_dir().join("gh"), &working_gh);
     fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
     assert_eq!(docs(), as_init_writes);
+}
+
+/// What the wayfinding offer shows above its "Apply?".
+fn wayfinding_offer(shown: &str) -> &str {
+    let from = &shown[shown.find("wayfinding — ").expect(shown)..];
+    &from[..from.find("Apply?").expect(shown)]
+}
+
+#[test]
+fn herd_upgrade_names_the_labels_and_docs_a_yes_to_wayfinding_changes_before_asking() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fixture.gh_json("labels.json", r#"[{"name": "Wayfinding:Domain"}]"#);
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    assert!(
+        wayfinding_offer(&shown).ends_with(
+            "A yes also:\n  \
+             adds the Wayfinding tasks section to docs/agents/issue-tracker.md (uncommitted)\n  \
+             adds the Wayfinding tasks section to docs/agents/loopherd.md (uncommitted)\n  \
+             creates label wayfinding:research in acme/widgets\n  \
+             creates label wayfinding:prototype in acme/widgets\n"
+        ),
+        "{shown}"
+    );
+}
+
+#[test]
+fn herd_upgrade_creates_no_wayfinding_label_when_the_repo_has_all_three() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fixture.gh_json(
+        "labels.json",
+        r#"[{"name": "wayfinding:research"}, {"name": "wayfinding:domain"},
+            {"name": "wayfinding:prototype"}]"#,
+    );
+    fs::remove_file(fixture.gh_dir().join("calls")).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(herd_toml(&fixture)["template"].get("wayfinding").is_some());
+    let calls = fixture.gh_calls();
+    assert!(calls.contains("label list"), "{calls}");
+    assert!(!calls.contains("label create"), "{calls}");
+    assert!(
+        !wayfinding_offer(&shown).contains("creates label"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn herd_upgrade_shows_the_wayfinding_section_for_a_loopherd_doc_init_didnt_write() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+    let ours = "# Our workers\n\n## Checks\n\n- `make`\n";
+    fs::write(&loopherd_doc, ours).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_eq!(fs::read_to_string(&loopherd_doc).unwrap(), ours);
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/loopherd.md, which isn't the one init writes. \
+             Add this section to it:"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+    let offer = wayfinding_offer(&shown);
+    assert!(offer.contains("docs/agents/issue-tracker.md"), "{shown}");
+    assert!(!offer.contains("docs/agents/loopherd.md"), "{shown}");
+}
+
+#[test]
+fn herd_upgrade_adds_the_wayfinding_section_to_a_loopherd_doc_naming_any_checks() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+    let written = fs::read_to_string(&loopherd_doc).unwrap();
+    let (before, checks_on) = written.split_once("\n- `").unwrap();
+    let edited = format!("{before}\n- `make lint`\n- `{checks_on}");
+    fs::write(&loopherd_doc, &edited).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let now = fs::read_to_string(&loopherd_doc).unwrap();
+    let section = now.strip_prefix(&edited).expect(&now);
+    assert!(section.starts_with("\n## Wayfinding tasks"), "{now}");
+}
+
+#[test]
+fn herd_upgrade_says_another_tracker_has_no_built_in_doc_and_shows_the_wayfinding_section() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "other",
+        "--tracker-desc",
+        "Issues live in Linear.",
+        "--with",
+        "groom",
+    ]));
+    fill_in_the_source(&fixture);
+    let written = repo_file(&fixture, "docs/agents/issue-tracker.md");
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"\n".repeat(8))
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    assert_eq!(repo_file(&fixture, "docs/agents/issue-tracker.md"), written);
+    assert!(!shown.contains("isn't the one init writes. Add"), "{shown}");
+    assert!(
+        shown.contains(
+            "Not changed: docs/agents/issue-tracker.md, as this tracker has no built-in doc. \
+             Add this section to it:\n  ## Wayfinding tasks"
+        ),
+        "{shown}"
+    );
 }
 
 /// The route line init wrote before it ordered the wayfinding labels.
