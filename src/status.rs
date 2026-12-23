@@ -20,7 +20,7 @@ use crate::report::Mailboxes;
 use crate::shepherds::Shepherds;
 use crate::stall;
 pub use crate::subagents::Subagents;
-use crate::watch::{WatchLocks, line, printable};
+use crate::watch::{LeadWatches, line, printable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -263,7 +263,7 @@ pub fn status(
     options: Options,
     format: Format,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
@@ -276,7 +276,7 @@ pub fn status(
         format,
         None,
         subagents,
-        watch_locks,
+        lead_watches,
         away,
         shepherds,
     )
@@ -294,7 +294,7 @@ pub fn herd_status(
     format: Format,
     herd: &str,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
@@ -307,7 +307,7 @@ pub fn herd_status(
         format,
         Some(herd),
         subagents,
-        watch_locks,
+        lead_watches,
         away,
         None,
     )
@@ -323,7 +323,7 @@ fn status_of(
     format: Format,
     only: Option<&str>,
     subagents: Option<&Subagents>,
-    watch_locks: &WatchLocks,
+    lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
@@ -350,7 +350,7 @@ fn status_of(
         .collect();
     problem = (!lines.is_empty()).then(|| lines.join("\n"));
     if let Some(mailboxes) = subagents {
-        let watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
+        let watching = |lead: &str| lead_watches.may_run(lead);
         let fallbacks = mark_stalls(&mut view, mailboxes, queues.map(|q| q.paths), &watching);
         let waits = mark_lead_waits(&mut view, queues.map(|q| q.paths), mailboxes.now);
         let lines = problem
@@ -547,6 +547,7 @@ fn mark_away(view: &mut View, away: &HerdsAway) {
                 continue;
             };
             member.unreachable_since = Some(since.to_string());
+            member.host_out_of_date = away.out_of_date(host);
             if let Some(wait) = away.waiting(&member.name).filter(|w| w.host == *host) {
                 herd.waiting.push(HostWait {
                     member: member.name.clone(),
@@ -584,11 +585,11 @@ impl Branches {
     /// The worktree's checked-out branch, `detached`, or `None` when there's no
     /// worktree or it can't be read. The repo's own branch says nothing about the agent's.
     /// The worktree may be a member's to write, and git blocks on a HEAD made a
-    /// FIFO, so its HEAD is read from the file, never by git.
+    /// FIFO, so its HEAD is read from the file, never by git in the worktree.
     pub(crate) fn of(&self, record: &AgentRecord) -> Option<String> {
         let dir = record.worktree.as_deref().filter(|d| d.is_dir())?;
         crate::worktree::git_dir(dir)
-            .and_then(|git_dir| branch_in_head_file(&git_dir.join("HEAD")))
+            .and_then(|git_dir| branch_in(&git_dir))
             .inspect_err(|e| {
                 self.refusals.borrow_mut().push(format!(
                     "warning: {}'s branch is unknown: {e:#}",
@@ -603,32 +604,36 @@ impl Branches {
     }
 }
 
-/// The branch a `HEAD` file names, or `detached` for a commit, opened only
-/// when it is a plain file.
-fn branch_in_head_file(head: &Path) -> Result<String> {
+/// The branch the `HEAD` of `git_dir` names, or `detached` for a commit,
+/// opened only when it is a plain file.
+fn branch_in(git_dir: &Path) -> Result<String> {
+    let head = git_dir.join("HEAD");
     let mut text = String::new();
-    let file = crate::report::plain_file_to_read(head)
+    let file = crate::report::plain_file_to_read(&head)
         .with_context(|| format!("open {}", head.display()))?;
     std::io::Read::read_to_string(&mut std::io::Read::take(file, 1 << 10), &mut text)
         .with_context(|| format!("read {}", head.display()))?;
     let text = text.trim();
-    if text == "ref: refs/heads/.invalid" {
-        bail!(
-            "{} is a reftable repo's, whose refs loopherd doesn't read",
-            head.display()
-        );
-    }
-    let branch = text
-        .strip_prefix("ref:")
-        .and_then(|target| target.trim_start().strip_prefix("refs/heads/"));
-    match branch {
+    let target = if text == REFTABLE_HEAD {
+        crate::reftable::head(git_dir)?
+    } else if matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        None
+    } else {
+        let named = text.strip_prefix("ref:").unwrap_or_default();
+        Some(named.trim_start().to_string())
+    };
+    let Some(target) = target else {
+        return Ok("detached".into());
+    };
+    match target.strip_prefix("refs/heads/") {
         Some(branch) if is_branch_name(branch) => Ok(branch.to_string()),
-        None if matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit()) => {
-            Ok("detached".into())
-        }
         _ => bail!("{} names no branch or commit", head.display()),
     }
 }
+
+/// What git writes to the `HEAD` file of a reftable checkout, whose real
+/// `HEAD` is in its tables.
+const REFTABLE_HEAD: &str = "ref: refs/heads/.invalid";
 
 /// Whether git would take `name` as a branch name: no part empty, leading
 /// with `.` or ending `.lock`, and none of the characters git refuses.
@@ -760,7 +765,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
         (None, false) if let Some(host) = &member.host => match &member.unreachable_since {
-            Some(since) => crate::away::unreachable(host, since),
+            Some(since) => crate::away::unreachable(host, since, member.host_out_of_date),
             None => format!("on {host}"),
         },
         (None, false) => {
@@ -873,6 +878,7 @@ mod tests {
     use crate::pause::Pauses;
     use crate::report::Body;
     use crate::report::FileMailboxes;
+    use crate::watch::WatchLocks;
     use std::path::Path;
 
     /// Watch locks a status without mailboxes never probes.
@@ -914,6 +920,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -1653,9 +1660,9 @@ prs
     fn a_member_on_a_disconnected_host_reads_unreachable_and_its_waiting_step_is_shown() {
         let herdr = herdr();
         let mut ledger = ledger();
-        for name in ["lap-1", "lap-2"] {
+        for (name, host) in [("lap-1", "laptop"), ("lap-2", "laptop"), ("old-1", "tower")] {
             let mut away = entry(name, Some("prs"), name);
-            away.host = Some("laptop".into());
+            away.host = Some(host.into());
             ledger.0.insert(away.name.clone(), away);
         }
         let mut gone_home = entry("cloud-1", Some("prs"), "cloud-1");
@@ -1666,6 +1673,7 @@ prs
             "hosts": {
                 "laptop": {"connected": false, "since": "2026-12-19T10:00:00Z"},
                 "cloud": {"connected": true, "since": "2026-12-19T09:00:00Z"},
+                "tower": {"connected": false, "since": "2026-12-19T08:00:00Z", "out_of_date": true},
             },
             "waiting": {
                 "lap-1": {"step": "after_merge", "host": "laptop"},
@@ -1706,6 +1714,10 @@ prs
             "on laptop, unreachable since 2026-12-19T10:00:00Z"
         );
         assert_eq!(status_of("cloud-1"), "on cloud");
+        assert_eq!(
+            status_of("old-1"),
+            "on tower, which looks out of date; update loopherd there"
+        );
         let waiting: Vec<&str> = text.lines().filter(|l| l.contains("waiting:")).collect();
         assert_eq!(
             waiting,
@@ -1747,9 +1759,14 @@ prs
                     herd: herd.into(),
                     host: "laptop".into(),
                     unreachable_since: since.map(str::to_string),
+                    out_of_date: herd == "gamma",
                 };
                 let since = Some("2026-12-20T10:00:00Z");
-                Ok(vec![hosted("alpha", since), hosted("beta", None)])
+                Ok(vec![
+                    hosted("alpha", since),
+                    hosted("beta", None),
+                    hosted("gamma", since),
+                ])
             }
         }
         let ledger = ledger();
@@ -1780,6 +1797,7 @@ prs
             [
                 "alpha: hosted on laptop, unreachable since 2026-12-20T10:00:00Z",
                 "beta: hosted on laptop",
+                "gamma: hosted on laptop, which looks out of date; update loopherd there",
             ]
         );
         assert_eq!(
@@ -1787,6 +1805,7 @@ prs
             serde_json::json!([
                 {"herd": "alpha", "host": "laptop", "unreachable_since": "2026-12-20T10:00:00Z"},
                 {"herd": "beta", "host": "laptop"},
+                {"herd": "gamma", "host": "laptop", "unreachable_since": "2026-12-20T10:00:00Z", "out_of_date": true},
             ])
         );
         assert!(!one_herd.contains("hosted"), "{one_herd}");
@@ -3167,19 +3186,82 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
-    fn a_reftable_clone_shows_no_branch_and_says_why() {
+    fn a_reftable_checkout_shows_its_branch_as_it_moves() {
+        use crate::worktree::testing::git_in;
+        for object_format in ["sha1", "sha256"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = reftable_repo(root.path(), object_format);
+            let linked = linked_worktree(&repo, &root.path().join("linked"));
+            let branch = |dir: &Path| {
+                let branches = Branches::default();
+                let branch = branches.of(&checkout("lh-1", &repo, dir));
+                assert_eq!(branches.into_refusals(), Vec::<String>::new());
+                branch
+            };
+
+            assert_eq!(branch(&repo).as_deref(), Some("main"));
+            assert_eq!(branch(&linked).as_deref(), Some("feat/x"));
+
+            git_in(&repo, &["checkout", "--quiet", "-b", "fix/y"]);
+            assert_eq!(branch(&repo).as_deref(), Some("fix/y"));
+
+            git_in(&repo, &["checkout", "--quiet", "--detach"]);
+            assert_eq!(branch(&repo).as_deref(), Some("detached"));
+        }
+    }
+
+    #[test]
+    fn a_reftable_checkout_with_no_head_in_its_tables_shows_no_branch() {
         let root = tempfile::tempdir().unwrap();
-        let repo = crate::worktree::testing::repo_with_origin(root.path());
-        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
-        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        let repo = reftable_repo(root.path(), "sha1");
+        std::fs::write(repo.join(".git/reftable/tables.list"), "").unwrap();
         let branches = Branches::default();
 
-        assert_eq!(branches.of(&checkout("lh-1", &repo, &clone)), None);
-        let refusals = branches.into_refusals();
-        assert!(
-            refusals.len() == 1 && refusals[0].contains("reftable"),
-            "{refusals:?}"
-        );
+        assert_eq!(branches.of(&checkout("lh-1", &repo, &repo)), None);
+        assert_eq!(branches.into_refusals().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reftable_checkout_with_a_fifo_for_a_ref_file_shows_no_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = reftable_repo(root.path(), "sha1");
+        let tables = repo.join(".git/reftable");
+        let list = tables.join("tables.list");
+        let first = std::fs::read_to_string(&list).unwrap();
+        for file in [tables.join(first.lines().next().unwrap()), list] {
+            std::fs::remove_file(&file).unwrap();
+            make_fifo(&file);
+
+            assert_shows_no_branch_without_blocking(checkout("lh-1", &repo, &repo));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reftable_checkout_whose_config_is_a_fifo_shows_its_branch_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = reftable_repo(root.path(), "sha1");
+        let config = repo.join(".git/config");
+        std::fs::remove_file(&config).unwrap();
+        make_fifo(&config);
+
+        let (branch, refusals) = branch_without_blocking(checkout("lh-1", &repo, &repo));
+
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(refusals, Vec::<String>::new());
+    }
+
+    /// A repo on `main` with one commit, its refs in the reftable format.
+    fn reftable_repo(root: &Path, object_format: &str) -> std::path::PathBuf {
+        use crate::worktree::testing::{commit, git_in};
+        let repo = root.join("reftable");
+        std::fs::create_dir(&repo).unwrap();
+        let format = format!("--object-format={object_format}");
+        let init = ["init", "--quiet", "-b", "main", "--ref-format=reftable"];
+        git_in(&repo, &[&init[..], &[format.as_str()]].concat());
+        commit(&repo, "one");
+        repo
     }
 
     #[cfg(unix)]

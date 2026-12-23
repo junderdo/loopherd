@@ -53,6 +53,7 @@ mod process;
 mod prompt;
 mod read;
 mod references;
+mod reftable;
 mod release;
 mod replace;
 mod report;
@@ -235,6 +236,8 @@ enum Command {
     /// an unset handoff limit's default. Without
     /// one it asks nothing and names the flags for whatever is unset. Naming
     /// a group's flag handles just that group: set with a value, asked without.
+    /// Refuses, changing nothing, lead defaults that would make a valid herd
+    /// invalid, naming each.
     Setup(SetupArgs),
     /// Set up the split credentials of a herd whose lead has merge off and
     /// `merge_guard = "credentials"` (D83, D95), as your own gh login: makes
@@ -749,7 +752,9 @@ enum Command {
     /// per reader at a time, and only
     /// with loopherd's Stop, StopFailure and SessionStart hooks installed. Run
     /// from no member's pane, it adds `shepherd handoff <n>k over <limit>k`
-    /// once per session when its caller's Claude is past the shepherd's limit.
+    /// once per session when its caller's Claude is past the shepherd's limit,
+    /// and `shepherd context limit …` once per session when that percentage
+    /// limit grew with a newly known model's window.
     /// It exits with `<herd> drained` (a lead's) or `all drained` (the
     /// shepherd's) once the herds it reads are paused with nothing in flight.
     Watch {
@@ -757,7 +762,7 @@ enum Command {
         /// narrows the shepherd to its lead.
         herds: Vec<String>,
         /// Give up after this many seconds, exiting 2 with no output unless a
-        /// shepherd handoff line is due.
+        /// shepherd handoff or context limit line is due.
         #[arg(long)]
         timeout: Option<u64>,
         /// Check for the hook in this file instead of $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json.
@@ -1755,12 +1760,15 @@ fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
     let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?;
+    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?
+        .labelled(serve::host_label(Some(&config)));
     Ok((authority, pairing))
 }
 
 /// How long a joined machine waits for the host to answer a request.
 const REQUEST_WAIT: Duration = Duration::from_secs(600);
+/// How long a shepherd's reply waits: Claude Code's Bash tool kills a command after 2 minutes.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 fn run_joined_tell(name: &str, text: String) -> Result<i32> {
     tell::refuse_shepherd(name)?;
@@ -1855,19 +1863,13 @@ fn run_shepherd_reply(
         shepherd,
         text,
     };
-    let follow = |herd: &str, cursor: u64| {
-        Box::new(pairing.log.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    let remote = pairing.log.clone();
+    let follow = move |herd: &str, cursor: u64| {
+        Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
     };
     let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
-    let done = host_loop::requests::send(
-        &pairing.log,
-        &follow,
-        herd,
-        &id,
-        &request,
-        None,
-        REQUEST_WAIT,
-    )?;
+    let log = std::sync::Arc::new(pairing.log.clone());
+    let done = host_loop::requests::send_reply(log, follow, herd, &id, request, REPLY_WAIT)?;
     Ok(print_answer(&done))
 }
 
@@ -1878,7 +1880,13 @@ fn run_joined_herds(url: &str) -> Result<i32> {
         println!("no herds on {url}");
     }
     // The synced copy `add` reads, so the account shown is the one it fills.
-    let here = joined::hosting_from_env(url, joined::Members::Own).and_then(|a| Paths::of(&a));
+    let here = joined::hosting_from_env(url, joined::Members::Own)
+        .and_then(|a| Paths::of(&a))
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd herds: warning: this machine's gh accounts and maxes aren't shown: {e:#}"
+            )
+        });
     for herd in names {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
@@ -1929,24 +1937,29 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         }
     }
     let label = serve::host_label(herd::config_dir_from_env().as_deref());
-    let lead = own_joined_lead(&pairing.url);
+    let hosting = joined::hosting_from_env(&pairing.url, joined::Members::Own)
+        .inspect_err(|e| {
+            eprintln!(
+                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
+            )
+        })
+        .ok();
+    let lead = hosting
+        .as_ref()
+        .and_then(own_lead)
+        .map(|found| found.lead().to_string());
+    let _only_watch_of_the_lead = hosting
+        .as_ref()
+        .zip(lead.as_deref())
+        .map(|(hosting, lead)| hosting.watch_locks().hold_lead(lead))
+        .transpose()?;
     let watcher = joined::Watcher {
         lead: lead.as_deref(),
         here: label.as_deref(),
         herd_host: joined::url_host(&pairing.url),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
-    let shepherds = lead.is_none();
-    let hosting = shepherds
-        .then(|| joined::hosting_from_env(&pairing.url, joined::Members::Own))
-        .transpose()
-        .inspect_err(|e| {
-            eprintln!(
-                "loopherd watch: warning: this machine's leads go unchecked for restarts: {e:#}"
-            )
-        })
-        .ok()
-        .flatten();
+    let hosting = hosting.filter(|_| lead.is_none());
     // Only the watch holding a herd's lock asks of its leads, so two watches never both ask.
     let mut held = vec![];
     let mut held_herds = vec![];
@@ -2295,12 +2308,12 @@ fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
 }
 
 fn run_setup(args: SetupArgs) -> Result<i32> {
-    let config = config_path()?;
+    let paths = Paths::from_env()?;
     let mut terminal =
         platform::terminal().map(|(input, output)| (std::io::BufReader::new(input), output));
     let lines = setup::setup(
         setup::Request {
-            config: &config,
+            paths: &paths,
             again: args.again,
             skip_lead_defaults: args.skip_lead_defaults,
             lead_defaults: args.lead_defaults,
@@ -3430,6 +3443,8 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
+    #[cfg(windows)]
+    stop_signal::ignore_on_a_console_of_its_own()?;
     let mut authority = authority?;
     // Restart claims are liveness locks, kept on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -3834,7 +3849,7 @@ fn run_watch(
         locks: authority.locks(),
         lfs: &lfs_lock::GitLfs,
         check_timeout: remote_timeout,
-        shepherd_handoff: None,
+        shepherd_lines: None,
         procs: &process::ProcFs,
         notify_own: None,
         merges: None,
@@ -3845,7 +3860,7 @@ fn run_watch(
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
-    let handoff = || shepherd_handoff(&herd_paths, &state);
+    let own_lines = || shepherd_lines(&herd_paths, &state);
     let config = herd_paths.config_dir().join("config.toml");
     let mailboxes = authority.mailboxes();
     let notify_own = |events: &[notify::Waiting]| notify_waiting(events, &config, mailboxes);
@@ -3877,7 +3892,7 @@ fn run_watch(
         inbox: inbox.as_ref(),
         shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
-        shepherd_handoff: Some(&handoff),
+        shepherd_lines: Some(&own_lines),
         notify_own: Some(&notify_own),
         merges: merge_lookups(&config, &gh),
         pane_label: notify::labels_panes(&config),
@@ -4103,17 +4118,19 @@ fn run_notify(
     Ok(0)
 }
 
-/// The shepherd's handoff line when its Claude is past its limit; a failing
-/// check warns and adds no line.
-fn shepherd_handoff(paths: &Paths, state: &Path) -> Option<context::ShepherdHandoff> {
+/// The lines the shepherd's Claude is due about its own context; a failing
+/// check warns and adds none.
+fn shepherd_lines(paths: &Paths, state: &Path) -> Vec<context::ShepherdLine> {
     let config = paths.config_dir().join("config.toml");
     let limit = |model: Option<&str>| {
         context::shepherd_limit(&config, model)
             .inspect_err(|e| eprintln!("loopherd watch: warning: {e:#}"))
             .ok()
     };
-    let claude_dir = install_hook::claude_dir().ok()?;
-    context::shepherd_handoff(&context::ShepherdCheck {
+    let Ok(claude_dir) = install_hook::claude_dir() else {
+        return vec![];
+    };
+    context::shepherd_lines(&context::ShepherdCheck {
         procs: &process::ProcFs,
         claude_pid: std::env::var("CLAUDE_PID").ok().as_deref(),
         me: std::process::id(),
@@ -4517,8 +4534,8 @@ fn run_doctor(
             authority: authority?,
         })
     });
-    let repo = probed_repo(&setup, herd.as_deref());
-    let checks = doctor_install(settings, skills_dir, repo).and_then(|install| {
+    let probes = doctor::probe_sandboxes(&setup, herd.as_deref(), sandbox::probe);
+    let checks = doctor_install(settings, skills_dir, probes).and_then(|install| {
         let mut checks = doctor_checks(&install, &setup, herd.as_deref())?;
         if trackers {
             let paths = &setup.as_ref().map_err(|e| anyhow!("{e:#}"))?.paths;
@@ -4675,26 +4692,10 @@ fn run_update(
     update::update(&places, want, &on_path, &mut std::io::stdout())
 }
 
-/// The repo doctor probes the sandbox from: `herd`'s, else the one all herds
-/// share; `None` when they have several, since the check covers them all.
-fn probed_repo(setup: &Result<doctor::Setup>, herd: Option<&str>) -> Option<PathBuf> {
-    let paths = &setup.as_ref().ok()?.paths;
-    let herds = match herd {
-        Some(herd) => vec![herd.to_string()],
-        None => paths.definitions.names().ok()?,
-    };
-    let mut repos: std::collections::BTreeSet<PathBuf> = herds
-        .iter()
-        .filter_map(|herd| herd::repo(paths, herd).ok())
-        .collect();
-    let repo = repos.pop_first();
-    repo.filter(|_| repos.is_empty())
-}
-
 fn doctor_install(
     settings: Option<PathBuf>,
     skills_dir: Option<PathBuf>,
-    repo: Option<PathBuf>,
+    sandboxes: Vec<doctor::SandboxProbe>,
 ) -> Result<doctor::Install> {
     let settings_given = settings.is_some();
     let skill = skill_layout(skills_dir, settings.as_deref())?;
@@ -4712,7 +4713,7 @@ fn doctor_install(
         pane_label,
         on_path: on_path("loopherd"),
         running: std::env::current_exe().context("find this binary")?,
-        sandbox: sandbox::probe(&repo.unwrap_or_else(|| dirs::lasting(dirs::env))),
+        sandboxes,
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
         #[cfg(windows)]
@@ -5004,11 +5005,13 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
         herd_state::fold,
         SERVE_WAIT,
     )?);
+    let authority = EmbeddedAuthority::from_env()?;
     let running = serve::start(serve::Config {
         listen,
         dir: paths.config_dir().join("authority"),
         request_timeout: serve::REQUEST_TIMEOUT,
         log: log.clone(),
+        defines: Box::new(move |herd| authority.herds().defines(herd)),
     })?;
     let certificate = serve::hex(&running.fingerprint());
     for addr in running.addrs() {
@@ -5642,7 +5645,11 @@ fn run_start(authority: Result<EmbeddedAuthority>) -> Result<i32> {
             authority: authority?,
         })
     });
-    let install = doctor_install(None, None, probed_repo(&setup, None))?;
+    let install = doctor_install(
+        None,
+        None,
+        doctor::probe_sandboxes(&setup, None, sandbox::probe),
+    )?;
     let mut checks = doctor_checks(&install, &setup, None)?;
     // Doctor only warns without config and state; start can't go on without them.
     if setup.is_err() {
@@ -5727,7 +5734,7 @@ impl start::Act for CliAct {
 fn run_init(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let diff = args.diff;
     if !diff {
-        match doctor_install(None, None, None) {
+        match doctor_install(None, None, vec![]) {
             Ok(install) => {
                 for warning in start::warnings(&doctor::install_checks(&install, &CliHerdr)) {
                     eprintln!("loopherd init: {warning}");

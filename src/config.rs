@@ -322,10 +322,11 @@ pub fn set_lead_defaults(config: &Path, on: &str) -> Result<()> {
     )
 }
 
-/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave.
+/// The `[lead_defaults]` that `set_lead_defaults(config, on)` would leave. An
+/// unreadable `config` counts as setting nothing, so a set can repair it.
 pub fn lead_defaults_after_set(config: &Path, on: &str) -> Result<SwitchValues> {
     let on = switch_list(on)?;
-    let mut defaults = lead_defaults(config)?.unwrap_or_default();
+    let mut defaults = lead_defaults(config).ok().flatten().unwrap_or_default();
     for name in SwitchValues::NAMES {
         defaults.set(name, on.contains(&name));
     }
@@ -510,7 +511,8 @@ fn whole_number(key: &str, value: &str) -> Result<i64> {
     as_i64(key, number)
 }
 
-fn as_i64(key: &str, number: u64) -> Result<i64> {
+/// `number` as a TOML integer, refused when it's too big for one.
+pub fn as_i64(key: &str, number: u64) -> Result<i64> {
     i64::try_from(number).with_context(|| format!("{key}: {number} is too big"))
 }
 

@@ -34,10 +34,10 @@ verification to finish, so its minors are gathered too. Gather from
 every round's review file, not only the last one, into one follow-up
 and one PR comment marked non-blocking for the nits. First check for
 everything an earlier gathering can leave: a follow-up citing PR <n>, a
-question to the human listing its follow-up minors, a comment routing its
-minors into the member's next PR, and a nit comment on PR <n>; file only
-what's missing, since a restart
-before the handoff leaves no record of a gathering. The
+question to the human listing its follow-up minors, a comment on the card
+(on PR <n> where the tracker has no comments) routing its minors into the
+member's next PR, and a nit comment on PR <n>; file only what's missing,
+since a restart before the handoff leaves no record of a gathering. The
 follow-up goes where Review rounds below says:
 one follow-up task per PR, or the member's next PR in the same card's
 stack; with `new_tasks` off, a question to the human. Later rounds don't
@@ -144,9 +144,10 @@ every round's review file, not only the last one, into one follow-up
 and one nit comment marked non-blocking; the follow-up is routed as
 above, and nits are not tasks. First check for everything an earlier
 gathering can leave: a follow-up citing PR <n>, a question to the human
-listing its follow-up minors, a comment routing its minors into the
-member's next PR, and a nit comment on PR <n>; file only what's missing, since a restart before the handoff leaves no
-record of a gathering. Later rounds don't repeat
+listing its follow-up minors, a comment on the card (on PR <n> where the
+tracker has no comments) routing its minors into the member's next PR, and
+a nit comment on PR <n>; file only what's missing, since a restart before
+the handoff leaves no record of a gathering. Later rounds don't repeat
 earlier rounds' minors and
 nits, so a failed round's live only in its file. Your handoff records
 each PR whose minors and nits are gathered, so a restarted lead doesn't
@@ -166,8 +167,8 @@ round whose blocking findings are all downgraded or dropped passes. There
 is no fix-now bucket: minors go to the follow-up as above. The blocking
 comment lists what goes back, then each downgraded or dropped finding with
 its reason, unnumbered. The one gathered nit comment lists each minor's
-follow-up, each nit and each drop with its reason; there is no separate
-triage comment. The merge question reuses that triage: it lists only the
+follow-up key, or the PR it went into, each nit and each drop with its
+reason; there is no separate triage comment. The merge question reuses that triage: it lists only the
 follow-ups, nits and drops the gathering sorted, never a review file's own
 labels. Triage a passing round's minors and nits before deciding it
 passes: a finding raised to blocking fails the round, so forward it
@@ -224,7 +225,8 @@ Attended members are the human's (D112). Your broker refuses
 attended template; your watch shows only its `done`, `merged` and `gone`.
 A grill's `done` carries its PR (D250). Start no reviewer and run no gate
 for it: the human approved its outcome in the grill. `tell` a grill only
-after its `done`, since it replaces what the human may be typing there.
+after its `done`: your broker refuses it before then, since it replaces
+what the human may be typing there.
 Hand its PR to `loopherd land <n> <full head sha>` as for a worker's: on
 an attended member's PR it waits on the checks alone, runs no gate, and
 merges with `merge` on or asks the human with it off. Send a failing

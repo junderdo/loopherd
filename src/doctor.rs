@@ -2,7 +2,7 @@
 //! herd files and state are sound. It only reads, and names the command that
 //! fixes each problem.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use serde::Serialize;
 use anyhow::{Context, Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority, Paused};
+use crate::broker::FileId;
 use crate::herd::Paths;
 use crate::herd::{MergeGuard, Switches};
 use crate::herdr::{Agent, Herdr, Server};
@@ -35,9 +36,8 @@ pub struct Install {
     /// The `loopherd` a shell finds on PATH.
     pub on_path: Option<PathBuf>,
     pub running: PathBuf,
-    /// Why Claude Code's sandbox can't start on this machine, if it can't.
-    /// Whether it keeps Unix sockets closed when it does.
-    pub sandbox: Result<Sockets, Unavailable>,
+    /// What [`probe_sandboxes`] found.
+    pub sandboxes: Vec<SandboxProbe>,
     /// WSL2 lets this machine run Windows programs.
     pub wsl_interop: bool,
     /// This is native Windows, where Claude Code has no sandbox to probe.
@@ -59,6 +59,32 @@ pub struct Install {
     pub broker_move_grace: Duration,
     /// Asks for the latest release's tag; `None` keeps doctor offline.
     pub latest_release: Option<Box<dyn Fn() -> Result<String>>>,
+}
+
+/// One answer on whether Claude Code's sandbox can start here, and whether it
+/// keeps Unix sockets closed when it does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SandboxProbe {
+    /// The repo it speaks for; `None` when it speaks for every herd.
+    pub repo: Option<PathBuf>,
+    pub found: Result<Sockets, Unavailable>,
+}
+
+impl SandboxProbe {
+    fn check_name(&self) -> String {
+        match &self.repo {
+            Some(repo) => format!("sandbox {}", repo.display()),
+            None => "sandbox".into(),
+        }
+    }
+
+    fn herds(&self, paths: &Paths) -> Vec<String> {
+        let mut herds = paths.definitions.names().unwrap_or_default();
+        if let Some(repo) = &self.repo {
+            herds.retain(|herd| crate::herd::repo(paths, herd).is_ok_and(|r| r == *repo));
+        }
+        herds
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -109,7 +135,7 @@ pub fn checks(
         logins,
         setup.as_ref().ok().map(|s| &s.paths),
     ));
-    checks.push(sandbox_check(install, setup));
+    checks.extend(sandbox_checks(install, setup));
     checks.extend(install.git_bash.as_ref().map(git_bash_check));
     checks.extend(release_check(install, setup));
     if install.long_paths == Some(false) {
@@ -258,64 +284,128 @@ fn worktree_root_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
         .collect()
 }
 
-/// Fails only while some herd has a lead to run in the sandbox, or, for a
-/// filter that can't block Unix sockets, a lead it would refuse.
-fn sandbox_check(install: &Install, setup: &Result<Setup>) -> Check {
-    let has_lead = |paths: &Paths| {
-        paths.definitions.names().is_ok_and(|herds| {
-            herds
-                .iter()
-                .any(|herd| crate::herd::lead_sandbox(paths, herd).is_ok())
-        })
+/// Probes the sandbox from the repo of `herd`, or without one from each repo
+/// the herds live in, so each meets the `claude` its repo pins. A missing repo
+/// is left out while another is there, since none of its leads can start.
+pub fn probe_sandboxes(
+    setup: &Result<Setup>,
+    herd: Option<&str>,
+    probe: crate::sandbox::Probe,
+) -> Vec<SandboxProbe> {
+    let repos = match setup {
+        Ok(setup) => herd_repos(&setup.paths, herd),
+        Err(_) => BTreeSet::new(),
     };
-    if install.native_windows {
-        let detail = match setup {
-            Ok(setup) if has_lead(&setup.paths) => {
-                "no Claude Code sandbox on native Windows; leads and members run with your \
-                 credentials and reach herdr's pipe"
-            }
-            _ => "no Claude Code sandbox on native Windows; members run with your credentials",
-        };
-        return Check {
-            name: "sandbox".into(),
-            status: Status::Info,
-            detail: detail.into(),
-            fix: None,
-        };
+    let several = repos.len() > 1;
+    if repos.is_empty() {
+        return vec![SandboxProbe {
+            repo: None,
+            found: probe(&crate::dirs::lasting(crate::dirs::env)),
+        }];
     }
-    let (why, fix) = match &install.sandbox {
-        Ok(Sockets::Blocked) => return ok("sandbox", "can start".into()),
-        Ok(Sockets::Open(Unavailable { why, fix })) => {
-            return sockets_check(why, fix, setup);
-        }
-        Err(Unavailable { why, fix }) => (why, fix),
+    repos
+        .into_iter()
+        .map(|repo| SandboxProbe {
+            found: probe(&repo),
+            repo: several.then_some(repo),
+        })
+        .collect()
+}
+
+/// The distinct repos on this machine of `herd`, or of every herd.
+fn herd_repos(paths: &Paths, herd: Option<&str>) -> BTreeSet<PathBuf> {
+    let herds = match herd {
+        Some(herd) => vec![herd.to_string()],
+        None => paths.definitions.names().unwrap_or_default(),
     };
-    match setup {
-        Ok(setup) if !has_lead(&setup.paths) => warning(
-            "sandbox",
-            format!("can't start: {why}; no herd has a lead to run in it yet"),
-            fix.clone(),
-        ),
-        _ => failure("sandbox", format!("can't start: {why}"), fix.clone()),
+    herds
+        .iter()
+        .filter_map(|herd| crate::herd::repo(paths, herd).ok())
+        .filter(|repo| crate::dirs::runs_commands(repo))
+        .collect()
+}
+
+fn sandbox_checks(install: &Install, setup: &Result<Setup>) -> Vec<Check> {
+    if install.native_windows {
+        return vec![no_windows_sandbox_check(setup)];
+    }
+    install
+        .sandboxes
+        .iter()
+        .map(|probe| sandbox_check(probe, setup))
+        .collect()
+}
+
+fn has_lead(paths: &Paths, herds: &[String]) -> bool {
+    herds
+        .iter()
+        .any(|herd| crate::herd::lead_sandbox(paths, herd).is_ok())
+}
+
+fn no_windows_sandbox_check(setup: &Result<Setup>) -> Check {
+    let any_lead = |paths: &Paths| {
+        paths
+            .definitions
+            .names()
+            .is_ok_and(|herds| has_lead(paths, &herds))
+    };
+    let detail = match setup {
+        Ok(setup) if any_lead(&setup.paths) => {
+            "no Claude Code sandbox on native Windows; leads and members run with your \
+             credentials and reach herdr's pipe"
+        }
+        _ => "no Claude Code sandbox on native Windows; members run with your credentials",
+    };
+    Check {
+        name: "sandbox".into(),
+        status: Status::Info,
+        detail: detail.into(),
+        fix: None,
     }
 }
 
-fn sockets_check(why: &str, fix: &str, setup: &Result<Setup>) -> Check {
+/// Fails only while a herd the probe speaks for has a lead to run in the
+/// sandbox, or, for a filter that can't block Unix sockets, a lead it would
+/// refuse.
+fn sandbox_check(probe: &SandboxProbe, setup: &Result<Setup>) -> Check {
+    let name = &probe.check_name();
+    let (why, fix) = match &probe.found {
+        Ok(Sockets::Blocked) => return ok(name, "can start".into()),
+        Ok(Sockets::Open(unavailable)) => return sockets_check(probe, unavailable, setup),
+        Err(Unavailable { why, fix }) => (why, fix),
+    };
+    let detail = format!("can't start: {why}");
+    match setup {
+        Ok(setup) if !has_lead(&setup.paths, &probe.herds(&setup.paths)) => {
+            let whose = match probe.repo {
+                Some(_) => "no herd on this repo",
+                None => "no herd",
+            };
+            warning(
+                name,
+                format!("{detail}; {whose} has a lead to run in it yet"),
+                fix.clone(),
+            )
+        }
+        _ => failure(name, detail, fix.clone()),
+    }
+}
+
+fn sockets_check(probe: &SandboxProbe, open: &Unavailable, setup: &Result<Setup>) -> Check {
     use crate::sandbox::WhenLoosened;
     let refused = |paths: &Paths| {
-        paths.definitions.names().is_ok_and(|herds| {
-            herds.iter().any(|herd| {
-                crate::herd::lead_sandbox(paths, herd).is_ok()
-                    && !crate::sandbox::sockets_open(paths, herd).unwrap_or(false)
-                    && crate::sandbox::when_loosened(paths, herd)
-                        .is_ok_and(|when| when != WhenLoosened::Warn)
-            })
+        probe.herds(paths).iter().any(|herd| {
+            crate::herd::lead_sandbox(paths, herd).is_ok()
+                && !crate::sandbox::sockets_open(paths, herd).unwrap_or(false)
+                && crate::sandbox::when_loosened(paths, herd)
+                    .is_ok_and(|when| when != WhenLoosened::Warn)
         })
     };
-    let detail = format!("can't block Unix sockets: {why}");
+    let name = &probe.check_name();
+    let detail = format!("can't block Unix sockets: {}", open.why);
     match setup {
-        Ok(setup) if !refused(&setup.paths) => warning("sandbox", detail, fix.into()),
-        _ => failure("sandbox", detail, fix.into()),
+        Ok(setup) if !refused(&setup.paths) => warning(name, detail, open.fix.clone()),
+        _ => failure(name, detail, open.fix.clone()),
     }
 }
 
@@ -2125,7 +2215,7 @@ impl BrokersOwn {
     }
 
     fn runs(&self, recorded: &crate::broker::Binary) -> bool {
-        match crate::broker::FileId::of(&self.path) {
+        match FileId::of(&self.path) {
             Some(file) => recorded.file == file,
             None => self.is_at(&recorded.path),
         }
@@ -2213,8 +2303,8 @@ fn broker_check_reading(
             format!("the shepherd runs loopherd broker-restart {lead}"),
         ));
     }
-    let failed = crate::broker::failed_install(read)
-        .is_some_and(|file| crate::broker::FileId::of(&own.path) == Some(file));
+    let failed =
+        crate::broker::failed_install(read).is_some_and(|file| FileId::of(&own.path) == Some(file));
     let moving = || {
         !failed
             && matches!(
@@ -3023,9 +3113,10 @@ pub(crate) fn numbers(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
+/// Whether both paths lead to one file, through symlinks or hard links.
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
+    match (FileId::of(a), FileId::of(b)) {
+        (Some(a), Some(b)) => a == b,
         _ => a == b,
     }
 }
@@ -3240,10 +3331,19 @@ pub fn joined_account_checks(
             continue;
         };
         let name = format!("herd {herd} gh account");
-        let Some(token) = (paths.gh_token)(&account) else {
-            let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
-            checks.push(failure(&name, why, format!("gh auth login, as {account}")));
-            continue;
+        let token = match (paths.gh_token)(&account) {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                let why = crate::herd::gh_account::not_logged_in(&account, &host, &herd);
+                checks.push(failure(&name, why, format!("gh auth login, as {account}")));
+                continue;
+            }
+            Err(e) => {
+                let why = crate::herd::gh_account::unasked(&account, &host);
+                let fix = format!("check gh auth token --user {account} answers on {host}");
+                checks.push(failure(&name, format!("{why}: {e:#}"), fix));
+                continue;
+            }
         };
         let unasked = |about: String, e: anyhow::Error| {
             warning(
@@ -3439,6 +3539,20 @@ mod lookalike_tests {
         let path = std::env::join_paths([&a, &b]).unwrap();
         assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
     }
+
+    #[test]
+    fn herdr_lookalikes_name_herdr_core_over_its_hc_hard_link() {
+        for (windows, suffix) in [(true, ".exe"), (false, "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let core = touch(&dir.path().join(format!("herdr-core{suffix}")));
+            std::fs::hard_link(&core, dir.path().join(format!("hc{suffix}"))).unwrap();
+            let path = std::env::join_paths([dir.path()]).unwrap();
+            assert_eq!(
+                herdr_lookalikes(Some(&path), None, None, windows),
+                vec![core]
+            );
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -3619,7 +3733,7 @@ mod tests {
                 pane_label: false,
                 on_path: Some(exe.clone()),
                 running: exe,
-                sandbox: Ok(Sockets::Blocked),
+                sandboxes: everywhere(Ok(Sockets::Blocked)),
                 wsl_interop: false,
                 native_windows: false,
                 long_paths: None,
@@ -4942,7 +5056,7 @@ mod tests {
             assert!(git.unwrap().status.success());
         }
         let paths = Paths {
-            gh_token: |login| (login == "lapuser").then(|| "lapuser-token".into()),
+            gh_token: |login| Ok((login == "lapuser").then(|| "lapuser-token".into())),
             ..Paths::under(dir.path())
         };
         std::fs::create_dir_all(paths.herds_dir()).unwrap();
@@ -4995,6 +5109,26 @@ mod tests {
             checks[0].detail,
             "acme isn't logged in to gh on laptop; run gh auth login, \
              or set [gh_accounts] h in config.toml"
+        );
+    }
+
+    #[test]
+    fn a_joined_host_whose_gh_cant_be_asked_fails_without_blaming_the_login() {
+        let mut laptop = JoinedLaptop::with_repo("", "{gh_account}");
+        laptop.paths.gh_token = |_| anyhow::bail!("no GitHub CLI (gh) on PATH");
+
+        let checks = laptop.checks(&github_says(Ok(true)));
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "herd h gh account");
+        assert_eq!(checks[0].status, Status::Failure);
+        assert_eq!(
+            checks[0].detail,
+            "couldn't ask gh on laptop for acme's token: no GitHub CLI (gh) on PATH"
+        );
+        assert_eq!(
+            checks[0].fix.as_deref(),
+            Some("check gh auth token --user acme answers on laptop")
         );
     }
 
@@ -5262,11 +5396,19 @@ mod tests {
         );
     }
 
-    fn without_bubblewrap(m: &mut Machine) {
-        m.install.sandbox = Err(Unavailable {
+    fn everywhere(found: Result<Sockets, Unavailable>) -> Vec<SandboxProbe> {
+        vec![SandboxProbe { repo: None, found }]
+    }
+
+    fn no_bubblewrap() -> Unavailable {
+        Unavailable {
             why: "bubblewrap not installed".into(),
             fix: "install bubblewrap".into(),
-        });
+        }
+    }
+
+    fn without_bubblewrap(m: &mut Machine) {
+        m.install.sandboxes = everywhere(Err(no_bubblewrap()));
     }
 
     #[test]
@@ -5290,7 +5432,7 @@ mod tests {
     /// `m` as native Windows, where Claude Code has no sandbox.
     fn on_windows(m: &mut Machine) {
         m.install.native_windows = true;
-        m.install.sandbox = Err(crate::sandbox::no_windows_sandbox());
+        m.install.sandboxes = everywhere(Err(crate::sandbox::no_windows_sandbox()));
         if let Ok(setup) = &mut m.setup {
             setup.paths.native_windows = true;
         }
@@ -5572,7 +5714,7 @@ mod tests {
         assert_eq!(problems(&m, &herdr()), expected);
 
         m.install.native_windows = false;
-        m.install.sandbox = Ok(Sockets::Blocked);
+        m.install.sandboxes = everywhere(Ok(Sockets::Blocked));
         assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
     }
 
@@ -5666,10 +5808,10 @@ mod tests {
     #[test]
     fn a_sandbox_that_cant_block_unix_sockets_fails_for_a_lead_that_would_be_refused() {
         let mut m = machine(&ALL);
-        m.install.sandbox = Ok(Sockets::Open(Unavailable {
+        m.install.sandboxes = everywhere(Ok(Sockets::Open(Unavailable {
             why: "Claude Code finds no seccomp filter to block them with".into(),
             fix: "npm install -g @anthropic-ai/sandbox-runtime".into(),
-        }));
+        })));
         let repo = m.herd("h");
         let lead = |line: &str| {
             format!(
@@ -5883,6 +6025,52 @@ mod tests {
             ["warning sandbox: can't start: bubblewrap not installed; \
                  no herd has a lead to run in it yet; fix: install bubblewrap"]
         );
+    }
+
+    #[test]
+    fn a_repo_whose_sandbox_cant_start_is_judged_by_its_own_herds_leads() {
+        let mut m = machine(&ALL);
+        let led = m.herd("led");
+        m.herd_file(
+            "led",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n",
+                led.to_str().unwrap()
+            ),
+        );
+        let leadless = m.herd("leadless");
+        m.install.sandboxes = probe_sandboxes(&m.setup, None, |_| Err(no_bubblewrap()));
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                format!(
+                    "warning sandbox {}: can't start: bubblewrap not installed; no herd on this \
+                     repo has a lead to run in it yet; fix: install bubblewrap",
+                    leadless.display()
+                ),
+                format!(
+                    "failure sandbox {}: can't start: bubblewrap not installed; fix: install \
+                     bubblewrap",
+                    led.display()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_repo_isnt_probed_while_another_herds_repo_is_there() {
+        let m = machine(&ALL);
+        m.herd("there");
+        m.herd_file("gone", "repo = \"/no/such/repo\"\n");
+        let in_repo: crate::sandbox::Probe = |dir| {
+            assert!(dir.ends_with("there"), "probed from {}", dir.display());
+            Ok(Sockets::Blocked)
+        };
+
+        let probes = probe_sandboxes(&m.setup, None, in_repo);
+
+        assert_eq!(probes, everywhere(Ok(Sockets::Blocked)));
     }
 
     #[test]

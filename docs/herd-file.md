@@ -88,7 +88,11 @@ done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | g
 # done = "gh pr list --repo my-org/my-app --head {branch} --draft --json number --jq 'length > 0' | grep -qx true"
 # Exits 0 once its work is merged; the lead's watch wakes on it. A
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
-merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+# It prints each merged PR's number on a line of its own, so `after_merge` runs
+# again for a later one. With --head it finds PRs from this branch only. Where
+# members stack PRs from several branches, find them by the prefix they share:
+# `--search head:{type}/{number}-` in place of `--head {branch}`.
+merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq '.[].number' | grep ."
 # The member's first message. Besides params it takes {name}, {branch},
 # {worktree}, {pane}, {requested_by}, who asked for it (D325), and {shepherd},
 # the herdr name of the herd's shepherd (D355). `prompt_file = "<file>"`, beside the herd file,

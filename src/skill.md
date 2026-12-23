@@ -347,7 +347,8 @@ own herd's workers. Its prompt file carries the project's facts.
    feed reaps the member's. Then gather the PR's minors and nits if not
    yet gathered, once any post-merge verification finishes, then stop (TaskStop) every background shell or Monitor still running for that PR's
    review, `git worktree remove --force` each verify worktree under
-   `<scratch>/pr<n>/`, and delete that directory.
+   `<scratch>/pr<n>/`, and delete that directory. For a PR closed
+   unmerged, follow Verify in `loopherd docs lead-review`.
 6. **Handoff:** write your handoff with `loopherd handoff <<'EOF'`, which
    puts it at `$XDG_STATE_HOME/loopherd/handoffs/<your name>/handoff.md`;
    your sandbox refuses your file tools, and a `cat >` or `tee`, there. Use
@@ -401,8 +402,7 @@ What differs from the shepherd:
   lead-review`.
 - **Sandbox.** Your Claude runs in the Claude Code sandbox (D89). Bash
   writes only to your own worktree, your own `handoffs/<you>/` and temp
-  files, so write your handoff with `loopherd handoff`; keep long waits as
-  background tasks, and run `loopherd watch` bare. Your loopherd commands
+  files; keep long waits as background tasks. Your loopherd commands
   go through your broker, and with none running they fail, naming the
   shepherd's `loopherd revive --name <you>`. When the sandbox refuses
   something, ask; don't route around it. What it allows, and how to wait
@@ -544,6 +544,7 @@ backlog`) so the human can approve them in one go.
      command as a shell comment, `# <reason>`. Double-quote each text
      argument and escape any `"`, `$`, `` ` `` or `\` inside it with a
      backslash, so an apostrophe or quote in the text can't end it early.
+     Where your prompt's form single-quotes it, follow the prompt instead.
 
   Send the report as one `loopherd report --kind done "$(cat <<'EOF'`, the
   report, then `EOF` and `)"` on their own lines. The quoted heredoc keeps

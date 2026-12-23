@@ -378,7 +378,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt = '''
 You're {name}, working the local issue {path} on branch {branch} in
 {worktree}. The issue is a markdown file in the repo; its `Status:` line near
@@ -438,7 +438,7 @@ text=$(git show origin/main:{path}) && printf '%s\n' "$text" | awk '
   }}
   END {{ exit !closed }}'
 '''
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt_file = "widgets-grill.md"
 
 [lead]
@@ -476,9 +476,9 @@ its outcome in the grill, and run no gate. Hand its PR to
 end your turn. land waits for its checks, then merges it with merge on, or asks
 the human with it off; run the after-merge steps once it merges. If land wakes
 you with a failing check or a conflict, send that to the grill with
-`loopherd tell`, but only after its `done`: a tell replaces what the human may
-be typing there. Where land refuses because it runs on Windows, read the checks
-and merge, or ask, yourself.
+`loopherd tell`, but only after its `done`: your broker refuses it before then,
+as a tell replaces what the human may be typing there. Where land refuses
+because it runs on Windows, read the checks and merge, or ask, yourself.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.

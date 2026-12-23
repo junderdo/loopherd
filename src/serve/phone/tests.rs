@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use super::super::client::{Certificate, RemoteLog};
 use super::super::trust::{Trust, token_sha256};
 use super::super::{Config, Running, start};
 use super::phone_url;
-use crate::herd_log::{HerdLog, InProcessLog};
+use crate::herd_log::{Appended, Event, HerdLog, InProcessLog, LogError, Snapshot};
 use crate::herd_state;
 
 const TOKEN: &str = "tok-phone-0123456789";
@@ -22,20 +22,62 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_from(Arc::new(InProcessLog::new(herd_state::fold)))
+}
+
+fn served_from(log: Arc<dyn HerdLog>) -> Served {
     let dir = TempDir::new().unwrap();
     let authority = dir.path().join("authority");
     std::fs::create_dir_all(&authority).unwrap();
     let devices = json!({"devices": [{"name": "phone", "token_sha256": token_sha256(TOKEN)}]});
     std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
-    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(herd_state::fold));
     let running = start(Config {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         dir: authority,
         log: log.clone(),
         request_timeout: super::super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     Served { log, running, dir }
+}
+
+/// A log that notes how many events each read copied out of it.
+struct CountingReads {
+    log: InProcessLog,
+    copied: Mutex<Vec<usize>>,
+}
+
+impl CountingReads {
+    fn copied_by(&self, ask: impl FnOnce()) -> usize {
+        self.copied.lock().unwrap().clear();
+        ask();
+        self.copied.lock().unwrap().iter().sum()
+    }
+}
+
+impl HerdLog for CountingReads {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.log.append(herd, write_id, body)
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        let events = self.log.read_after(herd, cursor)?;
+        self.copied.lock().unwrap().push(events.len());
+        Ok(events)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.log.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.log.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.log.compact(herd, through)
+    }
 }
 
 struct Reply {
@@ -163,8 +205,8 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
             "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
             "queue": {"templates": ["card"], "max": 3},
             "members": [
-                {"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"},
-                {"name": "lh-2", "state": "working", "host": "laptop", "question": null},
+                {"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?", "question_id": "2026-12-18T10:05:00Z"},
+                {"name": "lh-2", "state": "working", "host": "laptop", "question": null, "question_id": null},
             ],
             "mailbox": [
                 {"member": "lh-1", "at": "2026-12-18T10:05:00Z", "kind": "question", "text": "merge or rebase?"},
@@ -182,6 +224,41 @@ fn state_shows_a_member_of_a_herd_another_device_publishes_on_that_device() {
     let reply = get(&served, "/v1/phone/state");
     let shown = &reply.json()["herds"][0]["members"][0];
     assert_eq!(shown["host"], "laptop", "{}", reply.body);
+}
+
+#[test]
+fn a_state_or_answer_asked_again_copies_only_the_events_since_the_last() {
+    let log = Arc::new(CountingReads {
+        log: InProcessLog::new(herd_state::fold),
+        copied: Mutex::default(),
+    });
+    let served = served_from(log.clone());
+    herd_with_a_questioning_member(log.as_ref());
+    let host_shown = || {
+        let state = get(&served, "/v1/phone/state").json();
+        state["herds"][0]["members"][0]["host"].clone()
+    };
+    assert_eq!(host_shown(), Value::Null);
+
+    let unchanged = log.copied_by(|| assert_eq!(host_shown(), Value::Null));
+    assert_eq!(unchanged, 0);
+
+    let adopted = json!({"kind": "pane.state", "member": "lh-1", "state": "working"});
+    append(log.as_ref(), "alpha", "desktop-adopt-1", adopted);
+    let republished = log.copied_by(|| assert_eq!(host_shown(), json!("desktop")));
+    assert_eq!(republished, 1);
+
+    let request = json!({"kind": "request", "verb": "pause"});
+    let seq = append(log.as_ref(), "alpha", "phone-1", request);
+    let done = json!({"kind": "request.done", "request": seq, "code": 0, "message": "paused", "actor": {"device": "desktop"}});
+    append(log.as_ref(), "alpha", &format!("desktop-done-{seq}"), done);
+    let path = format!("/v1/phone/herds/alpha/requests/{seq}");
+    get(&served, "/v1/phone/state");
+    let answered = log.copied_by(|| {
+        let answer = get(&served, &path).json();
+        assert_eq!(answer["done"]["message"], "paused", "{answer}");
+    });
+    assert_eq!(answered, 1);
 }
 
 #[test]
@@ -552,9 +629,24 @@ fn a_scanned_code_is_offered_for_pairing_only_after_the_stored_token_is_checked(
     let served = served();
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
-        "if (code && !(await alreadyPaired())) return pairing(code);",
+        "const check = await checkPairing();",
+        "if (check !== \"paired\") return pairing(code, check === \"unchecked\");",
         "await api(\"GET\", \"/v1/phone/state\");",
         "This phone is already paired as ",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
+}
+
+#[test]
+fn a_pairing_check_that_cannot_run_is_told_apart_from_a_refused_token_and_offers_a_retry() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "return error instanceof Unauthorized ? \"unpaired\" : \"unchecked\";",
+        "couldn't be checked",
+        "textContent: \"Check again\", onclick: start",
+        "unchecked ? uncheckedPairing() : null",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
@@ -570,10 +662,18 @@ fn a_collapse_is_saved_on_the_tap_itself_and_a_failed_save_is_ignored() {
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
-    assert!(
-        !script.contains("ontoggle"),
-        "creating an open <details> fires toggle too, so a render could overwrite a tap"
-    );
+}
+
+#[test]
+fn a_section_opened_without_a_tap_is_saved_unless_a_render_built_or_replaced_it() {
+    let served = served();
+    let script = http(&served, "GET", "/phone.js", None, "").body;
+    for wiring in [
+        "open: isOpen(herd, part) }",
+        "if (node.isConnected && node.open !== isOpen(herd, part)) saveOpen(herd, part, node.open);",
+    ] {
+        assert!(script.contains(wiring), "phone.js lacks {wiring}");
+    }
 }
 
 #[test]
@@ -582,7 +682,7 @@ fn the_page_pairs_as_a_phone_and_drops_a_draft_only_once_its_send_is_taken() {
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "device: device.value.trim(), phone: true }",
-        "if (!sent || drafts[key] !== draft) return;\n  setDraft(key, null);",
+        "if (!sent || drafts[key] !== draft) return;\n  reviseDraft(key, () => delete drafts[key]);",
         "draft.write_id ||= newWriteId();",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
@@ -608,12 +708,62 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
-        "if (!members.has(key) && !shepherds.has(key)) delete drafts[key];",
-        "else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;",
-        "draft.question = shownQuestions.get(key);",
+        "if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);",
+        "answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);",
+        "draft.question_id = shownQuestions.get(key);",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
     }
+}
+
+#[test]
+fn the_same_question_asked_again_has_an_id_of_its_own() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let member =
+        |served: &Served| get(served, "/v1/phone/state").json()["herds"][0]["members"][0].clone();
+    let first = member(&served);
+    let entries = [
+        json!({"at": "2026-12-18T10:07:00Z", "kind": "answered"}),
+        json!({"at": "2026-12-18T10:08:00Z", "kind": "question", "text": "merge or rebase?"}),
+    ];
+    for (n, entry) in entries.into_iter().enumerate() {
+        let body =
+            json!({"kind": "mailbox.appended", "member": "lh-1", "index": 3 + n, "entry": entry});
+        let write_id = format!("authority:sync-{n}");
+        append(served.log.as_ref(), "alpha", &write_id, body);
+    }
+    let again = member(&served);
+    assert_eq!(again["question"], first["question"]);
+    assert_ne!(again["question_id"], first["question_id"]);
+}
+
+/// Runs `test`, a script beside `phone.js`, against the page's script. Only CI must have Node.js, which its runners come with.
+fn run_under_node(test: &str) {
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve/phone");
+    let run = std::process::Command::new("node")
+        .arg("--test")
+        .arg(page.join(test))
+        .env("PHONE_JS", page.join("phone.js"))
+        .output();
+    let out = match run {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("skipped: node isn't on PATH");
+            return;
+        }
+        run => run.expect("node runs"),
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab() {
+    run_under_node("drafts_test.js");
 }
 
 #[test]
@@ -840,17 +990,6 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
 }
 
 #[test]
-fn a_shepherds_thread_merges_replies_in_time_order_and_counts_the_unread_ones_per_phone() {
-    let served = served();
-    let script = http(&served, "GET", "/phone.js", None, "").body;
-    for wiring in [
-        "const SHOWN_ENTRIES = 50;",
-        "order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES)",
-        "entry.seq > (seen[entry.herd] ?? 0)",
-        "if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));",
-        "save(SEEN, seen);",
-        "scrollBy(0, typing.getBoundingClientRect().top - top);",
-    ] {
-        assert!(script.contains(wiring), "phone.js lacks {wiring}");
-    }
+fn a_shepherds_thread_unread_count_and_drafts_hold_across_polls_and_page_loads() {
+    run_under_node("page_test.js");
 }

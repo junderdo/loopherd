@@ -332,9 +332,15 @@ fn desktop_with_a_herd() -> Machine {
 }
 
 fn report(desktop: &Machine, kind: &str, text: &str) {
+    report_of(desktop, "lh-1", kind, text);
+}
+
+fn report_of(machine: &Machine, member: &str, kind: &str, text: &str) {
     use std::io::Write;
     let line = serde_json::json!({"at": "2026-12-17T10:00:00Z", "kind": kind, "text": text});
-    let mailbox = desktop.state().join("reports/lh-1/mailbox.jsonl");
+    let folder = machine.state().join("reports").join(member);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mailbox = folder.join("mailbox.jsonl");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -388,6 +394,86 @@ fn a_joined_laptops_herds_shows_its_own_max_for_a_herd() {
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("(template pr, max 1,"), "{out}");
     assert!(out.contains("\n  max: 3 (this host)\n"), "{out}");
+}
+
+/// A desktop whose herd `alpha` records `acme` and has a prompt writing `{gh_account}`.
+fn desktop_whose_prompt_names_its_account() -> Machine {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(
+        desktop.config().join("herds/alpha.toml"),
+        "repo = \"/r\"\ngh_account = \"acme\"\n\
+         [template.pr]\nparams = []\nprompt = \"push as {gh_account}\"\n",
+    )
+    .unwrap();
+    desktop
+}
+
+/// A laptop joined to `desktop` at `url` that acts as `lapuser` in herd `alpha`.
+fn laptop_acting_as_lapuser(desktop: &Machine, url: &str) -> Machine {
+    let laptop = Machine::new();
+    join_from(&laptop, desktop, url);
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{joined}[gh_accounts]\nalpha = \"lapuser\"\n"),
+    )
+    .unwrap();
+    laptop
+}
+
+#[test]
+fn a_joined_laptops_herds_shows_the_account_it_acts_as_or_says_why_it_cant() {
+    let desktop = desktop_whose_prompt_names_its_account();
+    let (_served, url) = serve(&desktop);
+    let laptop = laptop_acting_as_lapuser(&desktop, &url);
+
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("\n  gh account: lapuser (this host)\n"),
+        "{out}"
+    );
+    assert!(!err.contains("aren't shown"), "{err}");
+
+    let without_a_home = laptop
+        .loopherd(&["herds"])
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap();
+
+    let out = String::from_utf8_lossy(&without_a_home.stdout);
+    let err = String::from_utf8_lossy(&without_a_home.stderr);
+    assert_eq!(without_a_home.status.code(), Some(0), "{out}{err}");
+    assert!(out.contains("alpha"), "{out}");
+    assert!(!out.contains("gh account:"), "{out}");
+    let warning = "loopherd herds: warning: this machine's gh accounts and maxes aren't shown: ";
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+}
+
+#[test]
+fn a_joined_laptops_doctor_checks_the_account_of_the_authoritys_herd() {
+    let desktop = desktop_whose_prompt_names_its_account();
+    let (_served, url) = serve(&desktop);
+    let laptop = laptop_acting_as_lapuser(&desktop, &url);
+    fakes::executable(&laptop.bin().join("gh"), "#!/bin/sh\nexit 1\n");
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+
+    let checks: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let account = (checks["checks"].as_array().unwrap().iter())
+        .find(|check| check["name"] == "herd alpha gh account")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(
+        account["detail"],
+        "lapuser isn't logged in to gh on laptop; run gh auth login, \
+         or set [gh_accounts] alpha in config.toml",
+        "{account}"
+    );
 }
 
 #[test]
@@ -975,6 +1061,7 @@ fn relay(
     client.sock.set_read_timeout(poll)?;
     server.sock.set_read_timeout(poll)?;
     let mut buffer = vec![0; 64 * 1024];
+    let mut unmarking = Unmarking::default();
     loop {
         match waiting(client.read(&mut buffer))? {
             Some(0) => return Ok(()),
@@ -982,9 +1069,10 @@ fn relay(
             None => {}
         }
         match waiting(server.read(&mut buffer)) {
-            Ok(Some(read)) if read > 0 => client.write_all(&unmarked(&buffer[..read]))?,
+            Ok(Some(read)) if read > 0 => client.write_all(&unmarking.pass(&buffer[..read]))?,
             Ok(None) => {}
             _ => {
+                client.write_all(&unmarking.rest())?;
                 client.conn.send_close_notify();
                 return client.flush();
             }
@@ -992,14 +1080,64 @@ fn relay(
     }
 }
 
-/// `bytes` with `serve`'s mark blanked to the same length, so `Content-Length` still holds.
-fn unmarked(bytes: &[u8]) -> Vec<u8> {
-    let mark = br#""self_hosted":true"#;
-    let mut bytes = bytes.to_vec();
-    if let Some(at) = bytes.windows(mark.len()).position(|w| w == mark) {
-        bytes[at..at + mark.len()].copy_from_slice(br#""self_hosted":null"#);
+/// Blanks `serve`'s mark to the same length, so `Content-Length` still holds.
+#[derive(Default)]
+struct Unmarking {
+    held: Vec<u8>,
+}
+
+impl Unmarking {
+    const MARK: &[u8] = br#""self_hosted":true"#;
+    const BLANKED: &[u8] = br#""self_hosted":null"#;
+
+    /// `bytes` after any held before, but for an ending that may begin the mark, held until more come.
+    fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut ready = self.rest();
+        ready.extend_from_slice(bytes);
+        while let Some(at) = ready
+            .windows(Self::MARK.len())
+            .position(|w| w == Self::MARK)
+        {
+            ready[at..at + Self::MARK.len()].copy_from_slice(Self::BLANKED);
+        }
+        let begun = (1..Self::MARK.len())
+            .rev()
+            .find(|&len| ready.ends_with(&Self::MARK[..len]))
+            .unwrap_or(0);
+        self.held = ready.split_off(ready.len() - begun);
+        ready
     }
-    bytes
+
+    fn rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+#[test]
+fn the_cloud_relay_hides_the_mark_however_the_reply_is_split() {
+    let reply = br#"{"herds":["alpha"],"self_hosted":true,"published_by":{}}"#;
+    let hidden = br#"{"herds":["alpha"],"self_hosted":null,"published_by":{}}"#;
+    for size in 1..=reply.len() {
+        let mut unmarking = Unmarking::default();
+        let mut passed = vec![];
+        for chunk in reply.chunks(size) {
+            passed.extend(unmarking.pass(chunk));
+        }
+        passed.extend(unmarking.rest());
+        assert_eq!(
+            String::from_utf8_lossy(&passed),
+            String::from_utf8_lossy(hidden),
+            "in chunks of {size}"
+        );
+    }
+}
+
+#[test]
+fn the_cloud_relay_passes_on_a_reply_that_ends_partway_through_the_mark() {
+    let mut unmarking = Unmarking::default();
+    let mut passed = unmarking.pass(br#"{"self_hosted":"#);
+    passed.extend(unmarking.rest());
+    assert_eq!(passed, br#"{"self_hosted":"#);
 }
 
 #[test]
@@ -1458,4 +1596,141 @@ fn a_joined_machines_lead_out_of_its_pane_is_refused_a_reply_and_sends_nothing()
     let journal = desktop.state().join("authority/log/alpha.journal");
     let logged = std::fs::read_to_string(journal).unwrap();
     assert!(!logged.contains("shepherd_reply"), "{logged}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_machines_lead_wakes_on_its_worker_and_its_shepherd_only_on_the_leads_question() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    let socket = laptop.0.path().join("no-herdr.sock");
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let lead = serde_json::json!({"lead-alpha-laptop": {
+        "name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
+        "socket": socket, "process": {"pid": std::process::id(), "start": start},
+    }});
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let _hosting = start_hosting(&laptop);
+    desktop_record_once(&desktop, "lead-alpha-laptop", |r| r["host"] == "laptop");
+    let watch_in_the_lead = || {
+        let out = laptop
+            .loopherd(&["watch", "--timeout", "30"])
+            .env("HERDR_PANE_ID", "w1:p-lead")
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8_lossy(bytes).to_string();
+        (text(&out.stdout), text(&out.stderr), out.status.code())
+    };
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    report(&desktop, "question", "which base?");
+    let (out, err, code) = watch_in_the_lead();
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("lh-1 question"), "{out}");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    report_of(&laptop, "lead-alpha-laptop", "question", "merge it?");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "30"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("lead-alpha-laptop question") && out.contains("merge it?"),
+        "{out}"
+    );
+    assert!(!out.contains("lh-1"), "{out}");
+}
+
+/// A `loopherd watch` in `machine`'s lead pane, once it holds the lead's lock, within ten seconds.
+#[cfg(unix)]
+fn watching_in_the_lead(machine: &Machine, lead: &str) -> Served {
+    let watch = machine
+        .loopherd(&["watch"])
+        .env("HERDR_PANE_ID", "w1:p-lead")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let watch = Served(watch);
+    let lock = machine.state().join(format!("reports/watch-{lead}.lock"));
+    let start = Instant::now();
+    while !std::fs::File::open(&lock).is_ok_and(|file| !fakes::try_lock(&file)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no watch holds {}",
+            lock.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    watch
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    let name = "lead-alpha-laptop";
+    let repo = laptop.0.path().join("r");
+    std::fs::create_dir_all(laptop.0.path().join("r-worktrees").join(name)).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    let repos = format!("{joined}\n[repos]\nalpha = {repo:?}\n");
+    std::fs::write(&config, repos).unwrap();
+    let agents = r#"{"result": {"agents": [{"name": "lead-alpha-laptop", "pane_id": "w1:p-lead", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s-lead"}}]}}"#;
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{agents}' ;;\n  \"pane read\") echo idle ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    let start: u64 = fakes::own_start().parse().unwrap();
+    let lead = serde_json::json!({name: {
+        "name": name, "pane_id": "w1:p-lead", "session_id": "s-lead", "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
+        "socket": laptop.0.path().join("no-herdr.sock"),
+        "process": {"pid": std::process::id(), "start": start},
+    }});
+    let mailbox = laptop.state().join("reports").join(name);
+    std::fs::create_dir_all(&mailbox).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let stop = serde_json::json!({"at": "2026-12-19T10:00:00Z", "kind": "stop", "background": {"shells": 1, "subagents": 0, "other": 0}, "crons": 0});
+    std::fs::write(mailbox.join("mailbox.jsonl"), format!("{stop}\n")).unwrap();
+    let _hosting = start_hosting(&laptop);
+    let revive = || {
+        let args = ["revive", "--name", name, "--dry-run"];
+        let (out, err, _) = laptop.run_loopherd(&args, "");
+        format!("{out}{err}")
+    };
+    status_line(&laptop, |l| l.contains(name) && l.contains(" stalled "));
+    let shown = revive();
+    assert!(shown.contains("re-arm"), "{shown}");
+
+    let watch = watching_in_the_lead(&laptop, name);
+
+    status_line(&laptop, |l| l.contains(name) && l.contains(" idle "));
+    let shown = revive();
+    let running = format!("alive {name} w1:p-lead (watch running)");
+    assert!(shown.contains(&running), "{shown}");
+    let second = laptop
+        .loopherd(&["watch", "--timeout", "1"])
+        .env("HERDR_PANE_ID", "w1:p-lead")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(1), "{err}");
+    let holder = format!("another watch (pid {}) holds ", watch.0.id());
+    assert!(err.contains(&holder), "{err}");
+
+    drop(watch);
+    status_line(&laptop, |l| l.contains(name) && l.contains(" stalled "));
 }

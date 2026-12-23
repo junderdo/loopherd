@@ -192,7 +192,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   machine's label is its own `config.toml` `host`, defaulting to its
   hostname; a record without `host` runs on its herd's host. Each machine
   acts on the panes, worktrees and herdr of its own members only:
-  `status` shows another host's member as `on <host>`, and `retire` or
+  `status` shows another host's member as `on <host>` and this machine's
+  own by their state ([D477](decisions/D477.md)), and `retire` or
   `release` of one refuses with `<name> runs on <host>; run it there`.
 - **A wrong or expired code** fails with `bad_pairing_code` and leaves a
   good code good, so retype it, or run `pair` again if 10 minutes passed.
@@ -201,6 +202,8 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   revoked device fails with `device_name_taken`; pick another.
   A paired phone that scans a new code keeps its pairing: the page opens
   its herds, says which name it is paired as, and leaves the code unspent.
+  If the page can't check that pairing (no network, or a server error), it
+  says so above the pairing form, keeps the pairing, and offers **Check again**.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -351,8 +354,12 @@ live ([D322](decisions/D322.md)):
 
 - **`loopherd herds`** lists the host's herd files.
 - **`loopherd status`** shows each member as the host's herdr last showed
-  it: working, idle, blocked or gone. It shows no queue task counts, which
-  the host works out.
+  it: working, idle, blocked or gone. This machine's own members show the
+  state its `loopherd host` last sent, or `on <this machine>, unreachable
+  since <T>` while that isn't connected. Its own lead shows `stalled` once
+  idle too long with no `loopherd watch` of its running; a lead on another
+  machine never does here, since only its machine can tell. It shows no
+  queue task counts, which the host works out.
 - **`loopherd reports`** shows the members' unread reports, and marks them
   read on this machine only: the host's own `reports` and `watch` still
   see them unread.
@@ -363,7 +370,11 @@ live ([D322](decisions/D322.md)):
   from now. For a herd with a lead, on any machine, it wakes on the lead's
   news and on finished requests, and leaves the other members to the lead,
   as the host's own watch does. Run in this machine's lead, it wakes on
-  every member.
+  every member, one such watch at a time: a second is refused, naming the
+  first. Its first run starts from where this machine's
+  shepherd's `watch` left off, so a report from before the lead started
+  still wakes it. If the new lead is on another machine, such a report wakes
+  no `watch` here; `loopherd reports` still shows it.
 - **`loopherd stats`** reports from the host's herd log: every machine's
   members, their reports and the herd's gate runs. Tokens are those recorded
   when a member retired; an open member's, and a lead's, show only on the
@@ -614,14 +625,17 @@ Every gh account in a template's prompt is written `{gh_account}`, which
 - when gh holds no token for the account:
   `<login> isn't logged in to gh on <host>; run gh auth login, or set
   [gh_accounts] <herd> in config.toml`;
+- when gh is missing or doesn't answer in time:
+  `couldn't ask gh on <host> for <login>'s token: <why>`;
 - a template whose prompt runs `gh auth token --user <X>` or assigns
-  `--assignee <X>` for another login: `template <t>'s prompt names <X>;
+  `--assignee <X>` for another login, in any form gh takes (`--assignee=<X>`,
+  `-a <X>`, `-u <X>`, a comma list): `template <t>'s prompt names <X>;
   write {gh_account} so it pushes as <login> on <host>`. `@me` and
   placeholders such as `{requested_by}` are fine.
 
 `doctor` on a joined machine checks each herd set up there (a `[repos]` or
 `[gh_accounts]` entry, or a live member) whose prompts use `{gh_account}`.
-`herd <herd> gh account` fails when gh lacks the account. It warns when
+`herd <herd> gh account` fails when gh lacks the account or can't be asked. It warns when
 GitHub says the account can't push to the repo, or when it couldn't ask.
 
 ## 9. Steer from a phone
@@ -683,7 +697,9 @@ it once.
   A phone paired before loopherd marked phones is told to pair again.
 - The shepherd answers with `loopherd shepherd reply <herd>/<seq> "<text>"`,
   which its watch prints with your message, on the host or on a joined
-  machine of the herd's keeper. A lead or a worker is refused.
+  machine of the herd's keeper. A lead or a worker is refused. With no answer
+  from the host in 60 seconds it says the reply may still be sent, and not to
+  send it again.
 - `loopherd tell` refuses a shepherd on every machine. On a
   [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
 
@@ -772,9 +788,20 @@ Other machines `join` the same authority as in step 5.
   alpha: hosted on laptop, unreachable since 2026-12-21T10:00:00Z
   ```
 
-  Every machine hosting herds this way needs a `loopherd host` from this
-  version on: an older one never counts as connected, so `serve` refuses
-  its herds' requests.
+  **Update every hosting laptop together with the desktop,** then restart
+  its `loopherd host`. One from v0.3.0 or before never counts as connected,
+  so until it is updated the updated `serve` refuses its herds' requests,
+  though the laptop is on and its herds keep running:
+
+  ```text
+  refused: host laptop looks out of date: it publishes this herd but takes no requests; update loopherd there and restart its `loopherd host`
+  ```
+
+  `status` then shows `on laptop, which looks out of date; update loopherd
+  there` for its members and its herds. Both say so from 30 seconds after
+  the old host first publishes a change to the herd, and until 5 minutes
+  after its last one. Outside that time `serve` can't tell it from a laptop
+  that is off, and they say `is not connected` and `unreachable since <T>`.
 
 - A machine either hosts herds of its own or runs members of another
   host's, never both. `join --host` on a joined machine with unretired
@@ -914,10 +941,11 @@ loopherd authority join https://192.168.1.20:7443 --pin fd730deaâ€¦f631bd
 - **`Connection refused` at once:** the host answered, but nothing listens
   on that port. Check `serve` is running, the port matches, and its
   `listen` address isn't `127.0.0.1`, which only the host itself can reach.
-- **It waits about five seconds, then `connection timed out`:** a firewall
-  is dropping the traffic, or the address is wrong. Check the Hyper-V rule
-  above, that mirrored mode is on (`ip -4 addr` in WSL shows the LAN
-  address), and that both machines are on the same network.
+- **It waits about five seconds for each address the host name has, then
+  `connection timed out`:** a firewall is dropping the traffic, or the
+  address is wrong. Check the Hyper-V rule above, that mirrored mode is on
+  (`ip -4 addr` in WSL shows the LAN address), and that both machines are on
+  the same network.
 - **It waits about 30 seconds, then `it accepted the connection but never
   answered`:** something listens at that address, but `serve` is stuck or
   overloaded, or another program holds the port. Check `serve` on the host

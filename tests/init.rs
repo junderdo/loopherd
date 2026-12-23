@@ -58,7 +58,7 @@ case "$1 $2" in
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
 # As gh's own --jq: a null result is a blank line, any jq error exits 1, and
-# lines end LF, which -b keeps a Windows jq to.
+# lines end LF, which -b keeps a Windows jq to. -b needs jq 1.7 or later.
 jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || exit 1
 "#;
 
@@ -342,6 +342,15 @@ impl Fixture {
         self.loopherd(&args)
     }
 
+    fn herd_file_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.herds())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Everything under the config dir, so a refusal can be shown to change nothing.
     /// Claude's own dir, where the fixture installed loopherd's hooks, is left out.
     fn config_listing(&self) -> Vec<(PathBuf, String)> {
@@ -536,7 +545,7 @@ fn the_herds_done_and_merged_checks_ask_github_as_the_hosts_account_and_it_recor
     assert_eq!(
         get("template.issue.merged"),
         "\"GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
-         --state merged --json number --jq 'length > 0' | grep -qx true\"\n"
+         --state merged --json number --jq '.[].number' | grep .\"\n"
     );
 }
 
@@ -839,7 +848,7 @@ fn a_rerun_switches_a_leads_merge_guard_to_credentials_as_a_fresh_init_writes_it
         "--with",
         "grill-batch",
     ]));
-    let guarded = fixture.config_listing();
+    let guarded = without_locks(fixture.config_listing());
     fs::remove_dir_all(fixture.herds()).unwrap();
     assert_ok(&fixture.init(&["--with", "wayfinding", "--with", "grill-batch"]));
 
@@ -1459,7 +1468,7 @@ fn a_failed_herd_file_write_leaves_neither_file_and_a_rerun_succeeds() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
     assert_ok(&fixture.init(&[]));
 }
 
@@ -1479,7 +1488,7 @@ fn a_failed_lead_prompt_write_leaves_no_file() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[cfg(unix)]
@@ -1498,7 +1507,7 @@ fn a_failed_grill_prompt_write_leaves_no_file() {
         "{}",
         text(&out.stderr)
     );
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[test]
@@ -3181,7 +3190,7 @@ fn on_a_terminal_a_rerun_adds_a_lead_guarded_by_credentials_as_init_writes_one()
         "--with",
         "grill-batch",
     ]));
-    let guarded = fixture.config_listing();
+    let guarded = without_locks(fixture.config_listing());
     fs::remove_dir_all(fixture.herds()).unwrap();
     assert_ok(&fixture.init(&["--no-lead", "--with", "wayfinding", "--with", "grill-batch"]));
     let typed = [
@@ -3453,7 +3462,7 @@ fn on_a_terminal_a_rerun_skips_tailored_checks_naming_where_to_edit_them() {
 fn on_a_terminal_a_rerun_adds_a_lead_as_init_writes_one() {
     for tracker in TRACKERS {
         let fixture = Fixture::with_herd(tracker);
-        let led = fixture.config_listing();
+        let led = without_locks(fixture.config_listing());
         fs::remove_dir_all(fixture.herds()).unwrap();
         // The repo's tracker doc, written by the first init, now names the tracker.
         assert_ok(&fixture.init(&["--no-lead", "--with", "wayfinding", "--with", "grill-batch"]));
@@ -3708,7 +3717,7 @@ fn on_a_terminal_a_rerun_of_an_other_trackers_herd_without_its_tracker_doc_asks_
     ]));
     fill_in_the_source(&fixture);
     fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
-    let unled = fixture.config_listing();
+    let unled = without_locks(fixture.config_listing());
 
     let out = fixture.on_terminal(&[], &"\n".repeat(12));
 
@@ -4462,7 +4471,7 @@ fn a_failed_append_truncates_agents_md_back_and_removes_the_files_and_dirs_init_
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
     assert_eq!(repo_file(&fixture, "AGENTS.md"), agents);
     assert!(!fixture.repo().join("docs").exists());
-    assert!(!fixture.herds().exists());
+    assert_eq!(fixture.herd_file_names(), [".herds.lock"]);
 }
 
 #[cfg(unix)]
@@ -5245,7 +5254,7 @@ fn a_local_tracker_with_a_github_origin_keeps_the_pr_merged_check_and_creates_no
     assert_eq!(
         fixture.herd_get("template.issue.merged"),
         "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} \
-         --state merged --json number --jq 'length > 0' | grep -qx true"
+         --state merged --json number --jq '.[].number' | grep ."
     );
     assert!(
         !fixture.gh_calls().contains("label"),
@@ -5687,18 +5696,23 @@ fn on_a_terminal_a_local_tracker_without_github_takes_enter_as_none() {
 
 #[test]
 fn a_default_branch_the_herds_shell_commands_cant_hold_is_refused() {
-    let fixture = Fixture::new(&["acme"]);
-    fixture.gh_json("repo.json", r#"{"defaultBranchRef": {"name": "a{b}"}}"#);
+    for branch in ["a{b}", "it's"] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json(
+            "repo.json",
+            &format!(r#"{{"defaultBranchRef": {{"name": "{branch}"}}}}"#),
+        );
 
-    let out = fixture.init(&[]);
+        let out = fixture.init(&[]);
 
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("init takes a branch of letters, digits and - _ . / only"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert!(!fixture.herds().join("widgets.toml").exists());
+        assert_eq!(out.status.code(), Some(1), "{branch}");
+        assert!(
+            text(&out.stderr).contains("init takes a branch of letters, digits and - _ . / only"),
+            "{}",
+            text(&out.stderr)
+        );
+        assert!(!fixture.herds().join("widgets.toml").exists(), "{branch}");
+    }
 }
 
 impl Fixture {
@@ -7466,8 +7480,8 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Mark <path> ready' -- '<path>'`".into(),
         "- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`".into(),
-        "Keep each `<path>` inside its single quotes,\nwriting any `'` in the path as `'\\''`:".into(),
-        "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' \"<what's missing>\" >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
+        "Keep each `<path>`\nand `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,".into(),
+        "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
         "Never change a Status: line".into(),
     ] {
         assert!(
@@ -7662,6 +7676,10 @@ fn diff_with_groom_shows_the_groom_template_init_would_add() {
 /// The local groom prompt's `form` line for `path`, with the prefix and
 /// suffix it says every command takes.
 fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
+    local_groom_line_saying(fixture, form, path, "<what's missing>")
+}
+
+fn local_groom_line_saying(fixture: &Fixture, form: &str, path: &str, comment: &str) -> String {
     let prompt = groom(fixture)["prompt"].as_str().unwrap().to_string();
     let between = |start: &str, end: &str| {
         let from = prompt
@@ -7675,9 +7693,10 @@ fn local_groom_line(fixture: &Fixture, form: &str, path: &str) -> String {
     let command = between(&format!("- {form}: `"), "`");
     let command = command.split("  # <reason>").next().unwrap();
     format!("{prefix}{command}{suffix}")
-        .replace("<path>", &path.replace('\'', r"'\''"))
         .replace("{{", "{")
         .replace("}}", "}")
+        .replace("<path>", &path.replace('\'', r"'\''"))
+        .replace("<what's missing>", &comment.replace('\'', r"'\''"))
 }
 
 fn origin_main(fixture: &Fixture) -> String {
@@ -8070,6 +8089,25 @@ fn local_groom_lines_on_a_path_with_a_quote_or_a_dollar_edit_and_commit_it_runni
             }
         }
     }
+}
+
+#[test]
+fn a_local_needs_spec_line_writes_its_comment_as_is_running_nothing() {
+    let comment = r#"It's unclear what $(touch PWNED) or `touch PWNED` does to "$HOME" \ {x}"#;
+    let fixture = local_groom_fixture(LOCAL_ISSUES);
+    let issue = fixture.repo().join(LOGIN);
+
+    let out = run_batch_line(
+        &fixture,
+        &local_groom_line_saying(&fixture, "needs spec", LOGIN, comment),
+    );
+
+    assert_ok(&out);
+    for dir in [fixture.root.path().to_path_buf(), fixture.repo()] {
+        assert!(!dir.join("PWNED").exists(), "{}", dir.display());
+    }
+    let after = fs::read_to_string(&issue).unwrap();
+    assert!(after.ends_with(&format!("\n{comment}\n")), "{after}");
 }
 
 #[test]
@@ -13231,14 +13269,11 @@ impl Fixture {
         }
     }
 
-    /// Every file in the herds directory, each under a `== <name>` line, with
-    /// the temp dir shown as `<root>`.
+    /// Every herd and prompt file in the herds directory, each under a
+    /// `== <name>` line, with the temp dir shown as `<root>`.
     fn herd_files(&self) -> String {
-        let mut names: Vec<String> = fs::read_dir(self.herds())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
+        let mut names = self.herd_file_names();
+        names.retain(|name| name != ".herds.lock");
         let repo = toml::Value::from(self.shown_repo().display().to_string());
         names
             .iter()
@@ -13333,7 +13368,10 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
             .map(|f| fs::read_to_string(fixture.herds().join(f)).unwrap())
             .collect()
     };
-    let today: Vec<String> = read().iter().map(|f| without_https_only(f)).collect();
+    let today: Vec<String> = read()
+        .iter()
+        .map(|f| without_named_merges(&without_https_only(f)))
+        .collect();
     fixture.write_herd_fixture("github-before-gh-account.txt");
     let checks_before = fs::read_to_string(&herd_file).unwrap();
 
@@ -13413,6 +13451,14 @@ fn unwrapped(text: &str) -> String {
         .filter(|word| *word != "#")
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `text` as init wrote it before its merged checks printed PR numbers.
+fn without_named_merges(text: &str) -> String {
+    text.replace(
+        "--jq '.[].number' | grep .\"",
+        "--jq 'length > 0' | grep -qx true\"",
+    )
 }
 
 /// `text` as init wrote it before its pushes said they hold over HTTPS only.

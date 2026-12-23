@@ -29,7 +29,7 @@ branch = "{type}/{number}-{slug}"
 # Fill in from docs/agents/issue-tracker.md:
 # done, a shell command that exits 0 once task {number} is closed, its braces
 # doubled. Until it's set no member counts as done, so feed never retires one.
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt = '''
 You're {name}, working task {number} on branch {branch} in {worktree}.
 
@@ -72,7 +72,7 @@ branch = "docs/{number}-{slug}"
 # Fill in from docs/agents/issue-tracker.md:
 # done, a shell command that exits 0 once task {number} is closed, its braces
 # doubled. Until it's set no member counts as done, so feed never retires one.
-merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq 'length > 0' | grep -qx true"
+merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
 prompt_file = "widgets-grill.md"
 
 [lead]
@@ -110,9 +110,9 @@ its outcome in the grill, and run no gate. Hand its PR to
 end your turn. land waits for its checks, then merges it with merge on, or asks
 the human with it off; run the after-merge steps once it merges. If land wakes
 you with a failing check or a conflict, send that to the grill with
-`loopherd tell`, but only after its `done`: a tell replaces what the human may
-be typing there. Where land refuses because it runs on Windows, read the checks
-and merge, or ask, yourself.
+`loopherd tell`, but only after its `done`: your broker refuses it before then,
+as a tell replaces what the human may be typing there. Where land refuses
+because it runs on Windows, read the checks and merge, or ask, yourself.
 
 Start now:
 1. `loopherd status` and `loopherd reports --all`, to see where the herd is.

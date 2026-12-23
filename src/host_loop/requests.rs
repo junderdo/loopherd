@@ -576,13 +576,18 @@ impl Done {
         }
     }
 
-    /// The answer to a request the authority refused because `host` isn't connected.
-    pub fn not_connected(host: &str) -> Done {
+    /// The answer to a request the authority refused with `refusal`, as its host isn't connected.
+    fn unreached(refusal: &LogError) -> Done {
         Done {
             code: REFUSED,
-            message: format!("refused: {}", LogError::HostNotConnected(host.into())),
+            message: format!("refused: {refusal}"),
             unreached: true,
         }
+    }
+
+    #[cfg(test)]
+    pub fn not_connected(host: &str) -> Done {
+        Done::unreached(&LogError::HostNotConnected(host.into()))
     }
 }
 
@@ -604,15 +609,21 @@ impl Writer {
         }
     }
 
-    /// Whether `write_id` is one this writer puts a herd's state under: its
-    /// mirror's `adopt-<n>` and `sync-<n>`, or its runner's `pane-<seq>` and
-    /// `handoff-<seq>` for a member on another machine.
-    pub fn writes_state_as(&self, write_id: &str) -> bool {
+    /// Whether `write_id` is one this writer puts a herd's `kind` of state
+    /// under: its mirror's `adopt-<n>` and `sync-<n>` for any kind, or its
+    /// runner's `pane-<seq>` for `pane.state` and `handoff-<seq>` for
+    /// `handoff.` kinds, for a member on another machine.
+    pub fn writes_state_as(&self, write_id: &str, kind: &str) -> bool {
         let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
         numbered.len() < write_id.len()
-            && ["adopt-", "sync-", "pane-", "handoff-"]
-                .iter()
-                .any(|name| self.id(name) == numbered)
+            && [
+                ("adopt-", true),
+                ("sync-", true),
+                ("pane-", kind == "pane.state"),
+                ("handoff-", kind.starts_with("handoff.")),
+            ]
+            .iter()
+            .any(|(name, allowed)| *allowed && self.id(name) == numbered)
     }
 
     /// The writer that published the event written as `write_id`, `None` for any other event.
@@ -930,7 +941,9 @@ pub fn send(
     }
     let seq = match append_retrying(log, herd, write_id, body) {
         Err(e) => match e.downcast_ref() {
-            Some(LogError::HostNotConnected(host)) => return Ok(Done::not_connected(host)),
+            Some(refusal @ (LogError::HostNotConnected(_) | LogError::HostOutOfDate(_))) => {
+                return Ok(Done::unreached(refusal));
+            }
             _ => return Err(e),
         },
         Ok(seq) => seq,
@@ -976,6 +989,39 @@ pub fn send(
             Err(_) => return Err(unanswered(herd, seq, compacted).into()),
         }
     }
+}
+
+/// Sends `reply` as [`send`] does, but gives up after `wait` in all, even
+/// while the authority itself is slow to answer. An error that leaves the
+/// reply possibly sent says so, since running the command again would log it twice.
+pub fn send_reply(
+    log: Arc<dyn HerdLog>,
+    follow: impl Fn(&str, u64) -> Box<dyn Follow> + Send + 'static,
+    herd: &str,
+    write_id: &str,
+    reply: Request,
+    wait: Duration,
+) -> Result<Done> {
+    let (sender, answer) = mpsc::channel();
+    let (to, id) = (herd.to_string(), write_id.to_string());
+    std::thread::spawn(move || {
+        let _ = sender.send(send(&*log, &follow, &to, &id, &reply, None, wait));
+    });
+    let why = match answer.recv_timeout(wait) {
+        Ok(Err(e)) if !refused_for_good(&e) => format!("{e:#}"),
+        Ok(answered) => return answered,
+        Err(_) => format!("no answer from herd {herd}'s host in {}s", wait.as_secs()),
+    };
+    Err(Unanswered(format!(
+        "the reply may still be sent, so don't send it again; the phone page shows it once it is: {why}"
+    ))
+    .into())
+}
+
+fn refused_for_good(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<LogError>()
+        .is_some_and(|e| !may_not_have_landed(e))
 }
 
 /// `herd`'s events after `cursor`, less any that compaction dropped.
@@ -1399,10 +1445,15 @@ impl Desk<'_> {
                     true => drop(ledger.update(&member, &mut |r| {
                         // Feed records after_merge here, which the member's host never reads.
                         let same_run = r.created == record.created;
+                        let merged_prs = match same_run && record.merged_prs.is_empty() {
+                            true => std::mem::take(&mut r.merged_prs),
+                            false => record.merged_prs.clone(),
+                        };
                         let kept = r.after_merge.take().filter(|_| same_run);
                         let after_merge = record.after_merge.clone().or(kept);
                         *r = (*record).clone();
                         r.after_merge = after_merge;
+                        r.merged_prs = merged_prs;
                         Ok(())
                     })?),
                     false => ledger.record(*record)?,
@@ -2214,7 +2265,10 @@ mod tests {
                 repo.to_str().unwrap()
             );
             for herd in ["alpha", "beta"] {
-                authority.herds().create(herd, &definition, &[]).unwrap();
+                authority
+                    .herds()
+                    .create(herd, &definition, &[], &|| Ok(()))
+                    .unwrap();
             }
             authority
                 .ledger_mut()
@@ -2271,7 +2325,7 @@ mod tests {
                 .collect()
         }
 
-        fn follows(&self) -> impl Fn(&str, u64) -> Box<dyn Follow> {
+        fn follows(&self) -> impl Fn(&str, u64) -> Box<dyn Follow> + use<> {
             let log = self.log.clone();
             move |herd, cursor| {
                 Box::new(Polling {
@@ -2497,7 +2551,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap()
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
         host.send("gamma", "phone-1", from("p-alice", feed));
         host.pass(&mut Requests::new(Writer::Authority, None));
@@ -2653,7 +2710,10 @@ mod tests {
         let host = Host::new();
         let definition = "repo = \"/r\"\n[lead]\nprompt = \"go\"\nmerge = false\n";
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", definition, &[], &|| Ok(()))
+            .unwrap();
         for (n, key) in [json!("lead.merge"), json!("lead.install"), Value::Null]
             .into_iter()
             .enumerate()
@@ -2815,6 +2875,82 @@ mod tests {
         assert!(error.is::<Unanswered>());
         let error = error.to_string();
         assert!(error.contains("request 1"), "{error}");
+    }
+
+    /// A log whose every append takes `takes`, then ends as `ends` says.
+    struct SlowAppends {
+        log: Arc<InProcessLog>,
+        takes: Duration,
+        ends: Option<LogError>,
+    }
+
+    impl HerdLog for SlowAppends {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            std::thread::sleep(self.takes);
+            match &self.ends {
+                Some(error) => Err(error.clone()),
+                None => self.log.append(herd, write_id, body),
+            }
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn reply_through(takes: Duration, ends: Option<LogError>, wait: Duration) -> String {
+        let host = Host::new();
+        let log = Arc::new(SlowAppends {
+            log: host.log.clone(),
+            takes,
+            ends,
+        });
+        let reply = Request::ShepherdReply {
+            message: 1,
+            shepherd: "shepherd".into(),
+            text: "fed".into(),
+        };
+        let sent = send_reply(log, host.follows(), "alpha", "desk-1", reply, wait);
+        format!("{:#}", sent.unwrap_err())
+    }
+
+    const MAY_BE_SENT: &str = "the reply may still be sent, so don't send it again";
+
+    #[test]
+    fn a_reply_gives_up_on_a_silent_host_or_a_stuck_authority_saying_not_to_resend_it() {
+        let wait = Duration::from_millis(50);
+        for append_takes in [Duration::ZERO, Duration::from_secs(20)] {
+            let started = Instant::now();
+            let error = reply_through(append_takes, None, wait);
+            assert!(error.contains(MAY_BE_SENT), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn a_reply_says_not_to_resend_it_after_a_lost_connection_but_not_after_a_refusal() {
+        let wait = Duration::from_secs(30);
+        let failed = |error| reply_through(Duration::ZERO, Some(error), wait);
+
+        let lost = failed(LogError::Transport("connection reset".into()));
+        assert!(lost.contains(MAY_BE_SENT), "{lost}");
+        assert!(lost.contains("connection reset"), "{lost}");
+
+        let refused = failed(LogError::Transport("forbidden: not yours".into()));
+        assert!(!refused.contains(MAY_BE_SENT), "{refused}");
+        assert!(refused.contains("not yours"), "{refused}");
     }
 
     /// Follows as `follow` does, with the host answering request 1 only once compaction has overtaken it.
@@ -3204,7 +3340,7 @@ mod tests {
         host.desk()
             .authority
             .herds()
-            .create("gamma", &definition, &[])
+            .create("gamma", &definition, &[], &|| Ok(()))
             .unwrap();
         let mut requests = joined_as_laptop(&host);
         let mut pass = |id: &str, request: Value| {
@@ -3275,6 +3411,7 @@ mod tests {
                 "gamma",
                 &format!("repo = {:?}\n", repo.to_str().unwrap()),
                 &[],
+                &|| Ok(()),
             )
             .unwrap();
         let mut away = member("pr-7", "gamma");
@@ -3762,7 +3899,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap(),
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
     }
 
     #[test]
@@ -3955,7 +4095,7 @@ mod tests {
         );
         EmbeddedAuthority::at(host.state())
             .herds()
-            .create("gamma", &definition, &[])
+            .create("gamma", &definition, &[], &|| Ok(()))
             .unwrap();
         let remote = Remote::over(&host);
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});
@@ -4081,6 +4221,7 @@ mod tests {
             dir: authority,
             log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
             request_timeout: crate::serve::REQUEST_TIMEOUT,
+            defines: Box::new(|_| Ok(false)),
         })
         .unwrap();
         let device = |token: &str| {
@@ -4225,6 +4366,7 @@ mod tests {
             .ledger_mut()
             .update("lt-1", &mut |r| {
                 r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                r.merged_prs = [1181].into();
                 Ok(())
             })
             .unwrap();
@@ -4245,6 +4387,7 @@ mod tests {
         let stored = &authority.ledger().entries().unwrap()["lt-1"];
         assert!(stored.retired);
         assert_eq!(stored.after_merge, Some(crate::ledger::AfterMerge::Noted));
+        assert_eq!(stored.merged_prs, [1181].into());
     }
 
     #[test]
@@ -4258,6 +4401,7 @@ mod tests {
             .update("lt-1", &mut |r| {
                 r.retired = true;
                 r.after_merge = Some(crate::ledger::AfterMerge::Noted);
+                r.merged_prs = [1181].into();
                 Ok(())
             })
             .unwrap();
@@ -4995,7 +5139,10 @@ mod tests {
             host.state().join("repo").to_str().unwrap()
         );
         let authority = EmbeddedAuthority::at(host.state());
-        authority.herds().create("gamma", &definition, &[]).unwrap();
+        authority
+            .herds()
+            .create("gamma", &definition, &[], &|| Ok(()))
+            .unwrap();
         host.send("gamma", "laptop-1", reserve("pr-7", "laptop"));
         host.send("gamma", "desk-1", reserve("pr-8", "desk"));
         let feed = json!({"kind": "request", "verb": "feed", "dry_run": false, "ready_timeout": 5});

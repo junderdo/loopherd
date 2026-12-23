@@ -16,7 +16,7 @@ let hostAheadMs = 0;
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
-// The last reply this phone has shown of each herd, by its `seq` in that herd's log.
+// The last reply this phone has shown of each herd, by its `at` and `seq`: a herd re-created under the same name counts `seq` from 1 again.
 const seen = saved(SEEN);
 let threads = new Map();
 const sending = new Set();
@@ -74,7 +74,16 @@ function unpaired(why) {
   );
 }
 
-function pairing(code) {
+function uncheckedPairing() {
+  return el(
+    "div",
+    { className: "question" },
+    el("p", { textContent: `This phone's pairing as ${deviceName()} couldn't be checked: the authority didn't answer as expected. It may still be good, so check again before pairing under a new name.` }),
+    el("button", { type: "button", textContent: "Check again", onclick: start }),
+  );
+}
+
+function pairing(code, unchecked) {
   const device = el("input", { value: "phone", autocapitalize: "off", spellcheck: false });
   const form = el("form", {}, el("label", { textContent: "Name this phone" }), device, el("button", { className: "primary", textContent: "Pair" }));
   form.onsubmit = async (event) => {
@@ -91,10 +100,8 @@ function pairing(code) {
     history.replaceState(null, "", "/phone");
     follow();
   };
-  main.replaceChildren(
-    el("p", { textContent: "Check that the certificate your browser warned about has the fingerprint `pair` printed." }),
-    form,
-  );
+  const certificate = el("p", { textContent: "Check that the certificate your browser warned about has the fingerprint `pair` printed." });
+  main.replaceChildren(...[unchecked ? uncheckedPairing() : null, certificate, form].filter(Boolean));
 }
 
 class Refused extends Error {}
@@ -128,8 +135,12 @@ async function write(path, body) {
   }
 }
 
+function deviceName() {
+  return localStorage.getItem(DEVICE) || "phone";
+}
+
 function newWriteId() {
-  return `${localStorage.getItem(DEVICE) || "phone"}-${writer}-${++writes}`;
+  return `${deviceName()}-${writer}-${++writes}`;
 }
 
 function requestsPath(herd) {
@@ -169,10 +180,27 @@ async function send(herd, request, what, write_id = newWriteId()) {
   }
 }
 
+function putDraft(all, key, draft) {
+  if (draft) all[key] = draft;
+  else delete all[key];
+}
+
+function storeDraft(key) {
+  const stored = saved(DRAFTS);
+  putDraft(stored, key, drafts[key]);
+  save(DRAFTS, stored);
+}
+
 function setDraft(key, draft) {
-  if (draft) drafts[key] = draft;
-  else delete drafts[key];
-  save(DRAFTS, drafts);
+  putDraft(drafts, key, draft);
+  storeDraft(key);
+}
+
+// Another tab may have saved its own draft under `key` since this one did; that one is left in storage.
+function reviseDraft(key, revise) {
+  const before = JSON.stringify(drafts[key]);
+  revise();
+  if (JSON.stringify(saved(DRAFTS)[key]) === before) storeDraft(key);
 }
 
 function draftKey(herd, member) {
@@ -187,21 +215,24 @@ function shepherdDraftKeys(herds) {
   return shepherdsOf(herds).map(([shepherd]) => shepherdDraftKey(shepherd));
 }
 
-// A shepherd's box answers no question, so its draft's is always null.
+// Only a member's answer box has a question; any other box's is null.
 function questionsByDraftKey(herds) {
-  const members = herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question || null]));
+  const members = herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question_id]));
   return new Map([...members, ...shepherdDraftKeys(herds).map((key) => [key, null])]);
 }
 
-// A send whose reply was lost may have landed, so its write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
+function answersAnotherQuestion(key, draft) {
+  return key.startsWith("answer:") && shownQuestions.get(key) !== draft.question_id;
+}
+
+// A send whose reply was lost may have landed, so an answer's write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
 function settleDrafts(herds) {
   const members = new Set(herds.flatMap((herd) => herd.members.flatMap(({ name }) => [`answer:${herd.name}:${name}`, `tell:${herd.name}:${name}`])));
   const shepherds = new Set(shepherdDraftKeys(herds));
   for (const [key, draft] of Object.entries(drafts)) {
-    if (!members.has(key) && !shepherds.has(key)) delete drafts[key];
-    else if (shownQuestions.get(key) !== draft.question) delete draft.write_id;
+    if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);
+    else if (draft.write_id && answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);
   }
-  save(DRAFTS, drafts);
 }
 
 function shownText(key) {
@@ -218,7 +249,7 @@ async function sendDraft(key, submit) {
   const draft = drafts[key];
   if (!draft?.text.trim() || sending.has(key)) return;
   draft.write_id ||= newWriteId();
-  draft.question = shownQuestions.get(key);
+  draft.question_id = shownQuestions.get(key);
   setDraft(key, draft);
   sending.add(key);
   showSending(key);
@@ -226,7 +257,7 @@ async function sendDraft(key, submit) {
   sending.delete(key);
   showSending(key);
   if (!sent || drafts[key] !== draft) return;
-  setDraft(key, null);
+  reviseDraft(key, () => delete drafts[key]);
   const text = shownText(key);
   if (!text) return;
   text.value = "";
@@ -246,6 +277,10 @@ function textForm(key, placeholder, label, submit, ...above) {
   return form;
 }
 
+function isOpen(herd, part) {
+  return saved(OPEN)[herd]?.[part] ?? OPEN_BY_DEFAULT[part];
+}
+
 function saveOpen(herd, part, open) {
   const herds = saved(OPEN);
   herds[herd] = { ...herds[herd], [part]: open };
@@ -253,9 +288,13 @@ function saveOpen(herd, part, open) {
 }
 
 function collapsible(herd, part, summary, ...body) {
-  const node = el("details", { className: part, open: saved(OPEN)[herd]?.[part] ?? OPEN_BY_DEFAULT[part] }, summary, ...body);
-  // A click runs before the browser flips `open`; the later toggle event also fires for a newly built open <details>.
+  const node = el("details", { className: part, open: isOpen(herd, part) }, summary, ...body);
+  // A click runs before the browser flips `open`, so a render right after a tap can't undo it.
   summary.onclick = () => saveOpen(herd, part, !summary.parentElement.open);
+  // Find-in-page opens a section with no click. A newly built open <details> fires toggle too, but matches what is saved.
+  node.ontoggle = () => {
+    if (node.isConnected && node.open !== isOpen(herd, part)) saveOpen(herd, part, node.open);
+  };
   return node;
 }
 
@@ -347,7 +386,7 @@ function aboutPicker(shepherd, herds, key) {
   picker.onchange = () => {
     save(ABOUT, { ...saved(ABOUT), [shepherd]: picker.value });
     // The write ID a lost reply was sent under names the message as it was then.
-    if (drafts[key]) setDraft(key, { text: drafts[key].text });
+    if (drafts[key]) reviseDraft(key, () => (drafts[key] = { text: drafts[key].text }));
   };
   return picker;
 }
@@ -376,18 +415,26 @@ function messageState(message) {
   return age;
 }
 
+function order(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 // A shepherd's messages and replies across its herds, oldest first.
 function threadOf(herds) {
   const entries = herds.flatMap((herd) => [
     ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
     ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
   ]);
-  const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
   return entries.sort((a, b) => order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
 }
 
+function isAfterSeen({ herd, at, seq }) {
+  const last = seen[herd];
+  return !last?.at || (order(at, last.at) || seq - last.seq) > 0;
+}
+
 function isUnread(entry) {
-  return !!entry.isReply && entry.seq > (seen[entry.herd] ?? 0);
+  return !!entry.isReply && isAfterSeen(entry);
 }
 
 function showUnread() {
@@ -404,17 +451,13 @@ function showUnread() {
 // A reply counts as read once it has been on the screen; the browser reports none while the page is hidden.
 const reading = new IntersectionObserver((changes) => {
   for (const { isIntersecting, target } of changes) {
-    const { herd, seq } = target.dataset;
-    if (isIntersecting) seen[herd] = Math.max(seen[herd] ?? 0, Number(seq));
+    const { herd, at } = target.dataset;
+    const seq = Number(target.dataset.seq);
+    if (isIntersecting && isAfterSeen({ herd, at, seq })) seen[herd] = { at, seq };
   }
   save(SEEN, seen);
   showUnread();
 });
-
-function forgetGoneHerds(herds) {
-  const names = new Set(herds.map((herd) => herd.name));
-  for (const herd of Object.keys(seen)) if (!names.has(herd)) delete seen[herd];
-}
 
 function threadPlaces() {
   return new Map(Array.from(main.querySelectorAll(".thread"), (box) => {
@@ -440,7 +483,7 @@ function replyView(reply) {
     entryHead(reply, `${reply.from} on ${reply.host}`),
     quoted ? el("div", { className: "muted quoted", textContent: quoted }) : null,
     el("div", { className: "message", textContent: reply.text }));
-  Object.assign(node.dataset, { herd: reply.herd, seq: reply.seq });
+  Object.assign(node.dataset, { herd: reply.herd, at: reply.at, seq: reply.seq });
   return node;
 }
 
@@ -503,7 +546,6 @@ function render(herds) {
     return;
   }
   deferred = null;
-  forgetGoneHerds(herds);
   threads = new Map(shepherdsOf(herds).map(([shepherd, theirs]) => [shepherd, threadOf(theirs)]));
   const places = threadPlaces();
   shownQuestions = questions;
@@ -559,22 +601,24 @@ async function follow() {
   unpaired();
 }
 
-async function alreadyPaired() {
-  if (!localStorage.getItem(TOKEN)) return false;
+async function checkPairing() {
+  if (!localStorage.getItem(TOKEN)) return "unpaired";
   try {
     await api("GET", "/v1/phone/state");
-    return true;
-  } catch {
-    return false;
+    return "paired";
+  } catch (error) {
+    return error instanceof Unauthorized ? "unpaired" : "unchecked";
   }
 }
 
 async function start() {
   const code = new URLSearchParams(location.hash.slice(1)).get("code");
-  if (code && !(await alreadyPaired())) return pairing(code);
   if (code) {
+    main.replaceChildren(el("p", { className: "muted", textContent: "Checking this phone's pairing…" }));
+    const check = await checkPairing();
+    if (check !== "paired") return pairing(code, check === "unchecked");
     history.replaceState(null, "", "/phone");
-    toast(`This phone is already paired as ${localStorage.getItem(DEVICE) || "phone"}`);
+    toast(`This phone is already paired as ${deviceName()}`);
   }
   if (localStorage.getItem(TOKEN)) follow();
   else unpaired();

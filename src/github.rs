@@ -323,7 +323,7 @@ impl PrHeads for GhCli {
     }
 
     fn repo_at(&self, dir: &Path) -> Option<String> {
-        let (host, repo) = github_repo(&origin_url(dir).ok()?)?;
+        let (host, repo) = github_repo(&crate::worktree::configured_origin(dir).ok()?)?;
         is_github_com(&host).then_some(repo)
     }
 }
@@ -383,18 +383,20 @@ impl GhCli {
 }
 
 /// The token this machine's gh holds for `login`, from `gh auth token --user`;
-/// `None` when gh holds none, or there's no gh.
-pub fn token_for(login: &str) -> Option<String> {
-    GhCli::default().token_for(login)
+/// `None` when gh holds none. Errs when gh can't be run or doesn't answer in time.
+pub fn token_for(login: &str) -> Result<Option<String>> {
+    GhCli::default().token_for(login, HEAD_TIMEOUT)
 }
 
 impl GhCli {
-    fn token_for(&self, login: &str) -> Option<String> {
+    fn token_for(&self, login: &str, deadline: Duration) -> Result<Option<String>> {
         let args = ["auth", "token", "--user", login];
         let dir = crate::dirs::lasting(crate::dirs::env);
-        let output = self.run(&dir, &args, HEAD_TIMEOUT).ok()??;
+        let Some(output) = self.run(&dir, &args, deadline)? else {
+            bail!("no GitHub CLI (gh) on PATH");
+        };
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !token.is_empty()).then_some(token)
+        Ok((output.status.success() && !token.is_empty()).then_some(token))
     }
 }
 
@@ -863,8 +865,30 @@ mod tests {
              echo 'no oauth token found for github.com account other' >&2\nexit 1\n",
         );
 
-        assert_eq!(gh.token_for("lapuser").as_deref(), Some("gho_1"));
-        assert_eq!(gh.token_for("other"), None);
+        let token_for = |login| gh.token_for(login, HEAD_TIMEOUT).unwrap();
+        assert_eq!(token_for("lapuser").as_deref(), Some("gho_1"));
+        assert_eq!(token_for("other"), None);
+    }
+
+    #[test]
+    fn a_gh_that_hangs_or_is_missing_is_an_error_and_not_a_login_it_lacks() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        crate::test_fakes::executable(&gh.program, "#!/bin/sh\nsleep 30\n");
+        let missing = GhCli {
+            program: dir.path().join("no-gh"),
+        };
+
+        let hung = gh.token_for("lapuser", Duration::from_millis(200));
+        let absent = missing.token_for("lapuser", HEAD_TIMEOUT);
+
+        assert_eq!(
+            format!("{:#}", hung.unwrap_err()),
+            "gh auth token didn't answer in time"
+        );
+        assert_eq!(
+            format!("{:#}", absent.unwrap_err()),
+            "no GitHub CLI (gh) on PATH"
+        );
     }
 
     #[test]
@@ -1066,6 +1090,40 @@ mod tests {
 
         assert_eq!(gh.repo_at(dir.path()), None);
         assert_eq!(gh.repo_at(bare.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_with_a_fifo_for_its_head_or_config_never_blocks_reading_its_repo() {
+        for (fifo, repo) in [("HEAD", Some("o/r")), ("config", None)] {
+            let (dir, gh) = fake_gh("https://github.com/o/r", "");
+            let file = dir.path().join(".git").join(fifo);
+            std::fs::remove_file(&file).unwrap();
+            let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            // SAFETY: mkfifo on a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let (sent, answer) = std::sync::mpsc::channel();
+            let checkout = dir.path().to_path_buf();
+            std::thread::spawn(move || sent.send(gh.repo_at(&checkout)));
+
+            let read = answer
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("blocked on a FIFO {fifo}"));
+
+            assert_eq!(read.as_deref(), repo, "{fifo}");
+        }
+    }
+
+    #[test]
+    fn a_linked_worktrees_repo_is_its_main_checkouts_origin() {
+        use crate::worktree::testing::{commit, git_in};
+        let (dir, gh) = fake_gh("https://github.com/o/r", "");
+        commit(dir.path(), "one");
+        let linked = dir.path().join("linked");
+        let at = linked.to_str().unwrap();
+        git_in(dir.path(), &["worktree", "add", "--quiet", "--detach", at]);
+
+        assert_eq!(gh.repo_at(&linked), Some("o/r".into()));
     }
 
     #[test]

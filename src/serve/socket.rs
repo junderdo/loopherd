@@ -11,6 +11,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Message};
 use tungstenite::{Error, WebSocket};
 
+use super::Defines;
 use super::client::PING;
 use super::deadline::DeadlineStream;
 use super::trust::Holder;
@@ -27,6 +28,14 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(90);
 /// How often a socket checks that its device is still paired.
 const REVOKE_CHECK: Duration = Duration::from_millis(100);
+/// How long a closed socket waits for its client to answer the close.
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// How long a device may publish a herd without following it as its host
+/// before it reads as out of date: a host publishes before its first follow,
+/// and reopens a follow a moment after `serve` restarts.
+pub(super) const FOLLOW_GRACE: Duration = Duration::from_secs(30);
+/// How long after its last published event a device still reads as running.
+pub(super) const PUBLISHING: Duration = Duration::from_secs(5 * 60);
 const REVOKED: u16 = 4401;
 const INTERNAL: u16 = 1011;
 
@@ -40,6 +49,7 @@ pub type CurrentHolder<'a> = &'a dyn Fn() -> anyhow::Result<Option<Holder>>;
 pub struct Hosts {
     pub(super) label: Option<String>,
     pub(super) publishers: LastPublishers,
+    defines: Defines,
     links: Mutex<Links>,
     changed: Condvar,
 }
@@ -47,6 +57,7 @@ pub struct Hosts {
 #[derive(Default)]
 struct Links {
     by_device_and_herd: BTreeMap<(String, String), Link>,
+    published: BTreeMap<(String, String), PublishedAt>,
     /// Counts changes and wakes, so a waiter sees one made while it wasn't waiting.
     changes: u64,
 }
@@ -57,11 +68,19 @@ struct Link {
     since: SystemTime,
 }
 
+/// When a device's first and last events publishing a herd came, since this `serve` started.
+#[derive(Clone, Copy)]
+struct PublishedAt {
+    first: SystemTime,
+    last: SystemTime,
+}
+
 impl Hosts {
-    pub fn new(label: Option<String>) -> Self {
+    pub fn new(label: Option<String>, defines: Defines) -> Self {
         Hosts {
             label,
             publishers: LastPublishers::default(),
+            defines,
             links: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -78,21 +97,53 @@ impl Hosts {
                 .is_some_and(|(connected, _)| connected)
     }
 
-    /// The host `request`, written to `herd` as `write_id`, would wait for:
-    /// the one it is addressed to, else the device that publishes the herd,
-    /// when that isn't connected. `None` when the write may land, or has.
-    pub(super) fn unconnected(
+    /// Why `request`, written to `herd` as `write_id`, is refused: the host it
+    /// would wait for, the one it is addressed to, else the device that
+    /// publishes the herd, isn't connected. `None` when the write may land, or has.
+    pub(super) fn refusal(
         &self,
         log: &dyn HerdLog,
         herd: &str,
         write_id: &str,
         request: &Value,
-    ) -> Result<Option<String>, LogError> {
+    ) -> Result<Option<LogError>, LogError> {
         let host = match request["host"].as_str() {
             Some(host) => Some(host.to_string()),
             None => self.publishers.device(log, herd)?,
         };
-        Ok(host.filter(|host| !self.connected(host, herd) && !landed(log, herd, write_id)))
+        let unconnected =
+            host.filter(|host| !self.connected(host, herd) && !landed(log, herd, write_id));
+        Ok(unconnected.map(
+            |host| match self.out_of_date(&host, herd, SystemTime::now()) {
+                true => LogError::HostOutOfDate(host),
+                false => LogError::HostNotConnected(host),
+            },
+        ))
+    }
+
+    /// Notes that `device` published `herd` at `at`.
+    pub(super) fn published(&self, device: &str, herd: &str, at: SystemTime) {
+        let key = (device.to_string(), herd.to_string());
+        let mut links = self.links.lock().unwrap();
+        let published = links.published.entry(key);
+        published
+            .or_insert(PublishedAt {
+                first: at,
+                last: at,
+            })
+            .last = at;
+    }
+
+    /// Whether `host` is publishing `herd` but has never followed it as its
+    /// host, as a `loopherd host` from before hosting follows (D420 item 5) does.
+    pub(super) fn out_of_date(&self, host: &str, herd: &str, now: SystemTime) -> bool {
+        let key = (host.to_string(), herd.to_string());
+        let links = self.links.lock().unwrap();
+        let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        !links.by_device_and_herd.contains_key(&key)
+            && links.published.get(&key).is_some_and(|published| {
+                since(published.first) >= FOLLOW_GRACE && since(published.last) <= PUBLISHING
+            })
     }
 
     /// Whether `host` follows `herd` as its host, and since when; `None`
@@ -187,8 +238,19 @@ pub fn run(
             code: CloseCode::from(code),
             reason: "".into(),
         }));
+        session.hosting = None;
+        await_close_answer(&mut session.socket);
     }
     let _ = session.socket.flush();
+}
+
+/// Reads and drops what the client sends until it answers the close or
+/// [`CLOSE_WAIT`] passes. Dropping a TCP stream with bytes unread resets it,
+/// and on Windows a reset discards a close frame the client hasn't read yet.
+fn await_close_answer(socket: &mut Socket) {
+    let deadline = Instant::now() + CLOSE_WAIT;
+    socket.get_mut().get_mut().end_reads_at(deadline);
+    while socket.read().is_ok() {}
 }
 
 /// Where the session stops: `Some(code)` closes the socket with that code, `None` just drops it.
@@ -197,7 +259,7 @@ type End = Option<u16>;
 /// `None` keeps the session going; `Some(end)` stops it.
 type Flow = Option<End>;
 
-/// Whether the authority publishes the socket's herd, as far as its log was read.
+/// Whether the authority has published the socket's herd, as far as its log was read.
 #[derive(Default)]
 struct Published {
     through: u64,
@@ -325,11 +387,12 @@ impl Session<'_> {
         if let Err(message) = holder.stamp(&mut body) {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
-        if herd_state::is_published(body["kind"].as_str().unwrap_or_default()) {
-            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id);
+        let kind = body["kind"].as_str().unwrap_or_default();
+        if herd_state::is_published(kind) {
+            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id, kind);
             let refused = match own_id {
                 false => Some("only a herd's publisher writes its state"),
-                true => match self.published.by_authority(self.log, self.herd) {
+                true => match self.authority_publishes() {
                     Ok(true) => Some("the authority publishes this herd's state itself"),
                     Ok(false) => None,
                     Err(error) => return self.refuse(&error, Some(write_id)),
@@ -347,17 +410,17 @@ impl Session<'_> {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
         if body["kind"] == "request" {
-            let unconnected = self.hosts.unconnected(self.log, self.herd, write_id, &body);
-            match unconnected {
+            match self.hosts.refusal(self.log, self.herd, write_id, &body) {
                 Ok(None) => {}
-                Ok(Some(host)) => {
-                    return self.refuse(&LogError::HostNotConnected(host), Some(write_id));
-                }
-                Err(error) => return self.refuse(&error, Some(write_id)),
+                Ok(Some(error)) | Err(error) => return self.refuse(&error, Some(write_id)),
             }
         }
         match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
+                if Writer::publishing(write_id) == Some(Writer::Device(holder.device.clone())) {
+                    self.hosts
+                        .published(&holder.device, self.herd, SystemTime::now());
+                }
                 let (seq, duplicate) = match outcome {
                     Appended::New(seq) => (seq, false),
                     Appended::Duplicate(seq) => (seq, true),
@@ -367,6 +430,13 @@ impl Session<'_> {
             }
             Err(error) => self.refuse(&error, Some(write_id)),
         }
+    }
+
+    /// Whether this machine publishes the herd's state: it defines the herd, or has published it before.
+    fn authority_publishes(&mut self) -> Result<bool, LogError> {
+        let defined = (self.hosts.defines)(self.herd)
+            .map_err(|e| LogError::Internal(format!("read the herd definitions: {e:#}")))?;
+        Ok(defined || self.published.by_authority(self.log, self.herd)?)
     }
 
     fn snapshot(&mut self) -> Flow {
@@ -462,6 +532,10 @@ impl Session<'_> {
                 frame["compacted"] = json!(compacted);
             }
             LogError::HostNotConnected(host) => frame["host"] = json!(host),
+            LogError::HostOutOfDate(host) => {
+                frame["host"] = json!(host);
+                frame["out_of_date"] = json!(true);
+            }
             LogError::CaseTwin { held, .. } => frame["held"] = json!(held),
             LogError::QuotaExceeded { message, .. } => frame["message"] = json!(message),
             LogError::RateLimited { retry_after_ms, .. } => {

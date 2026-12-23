@@ -16,7 +16,12 @@ last, so a failure there is the same report. A `release` warning means a newer
 loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
 update loopherd`, and restart any open `loopherd view`; don't run them yourself.
 When `claude --version` is newer than D173's "Last passed on", run its
-upgrade check ([D173](../decisions/D173.md), end of Why).
+upgrade check ([D173](../decisions/D173.md), end of Why). If the grep prints
+the WARN, the check passed: file an `impl:chore` card to bump "Last passed on"
+to that version, unless one is already open. If it prints nothing, leave the
+line alone and report it to the human with the version: D173's marker test
+comes next, since loopherd may be missing a settings file Claude Code now
+reads.
 
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
@@ -365,7 +370,8 @@ them), else is off; `loopherd herds` shows each switch's value and source.
 Each lead runs in the Claude Code sandbox from settings loopherd writes
 from its switches (D89), a guard rail rather than containment (D89 lists
 what gets past it). `loopherd doctor` fails when the sandbox can't start
-here while a herd has a lead, and `[lead] sandbox = "require"`, the
+here while a herd has a lead (with herds on several repos, one
+`sandbox <repo>` check each, D475), and `[lead] sandbox = "require"`, the
 default, then refuses to start the lead; `prefer` starts it guarded by its
 hook alone, flagged in `loopherd view`, and only the human sets it. Native
 Windows has no sandbox (D276): a lead there needs `prefer`, doctor fails a

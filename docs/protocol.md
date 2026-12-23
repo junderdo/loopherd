@@ -113,6 +113,10 @@ write IDs. Clients act on the desktop through `request` events (below).
   code `4401` within that, and its next request is refused. A socket that
   can't check its token, because the devices file can't be read, closes
   with `1011`.
+- When `serve` closes a socket with a code, it reads and ignores what the
+  client still sends until the client answers the close, for up to 2 s. A
+  write racing the close therefore can't reset the connection before the
+  client reads the code.
 - Device names are unique among paired devices. Pairing with a name in use
   is refused with `device_exists`; revoke the old device first. A revoked
   device's name pairs again only for its own person, since a member's
@@ -178,7 +182,9 @@ beside the devices:
   An operator's `request.done` is refused the same way: only an owner's
   device answers a request (D334). Of the other event kinds an operator may
   write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
-  own `feed` and `release` do; any other kind, or a body with none, is an
+  own `feed` and `release` do, though a `reservation.cleared` whose `at` is
+  under 30 minutes from the authority's clock is refused with `forbidden`,
+  as that reservation is still live (D476); any other kind, or a body with none, is an
   owner's and refused with `forbidden` (D419). An owner's device writes a
   herd's state only as its publisher ([Herd state](#herd-state)).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
@@ -286,7 +292,7 @@ described under [Host states](#host-states).
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
-| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time | `hosts[host]` becomes `{connected, since}` |
+| `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time; `out_of_date`, `true` or absent | `hosts[host]` becomes `{connected, since}`, with `out_of_date` when it is `true` |
 | `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
 | `wait.cleared` | `member` | `member` leaves `waiting` |
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
@@ -302,8 +308,10 @@ socket write of one is `forbidden`, so no paired device can forge one.
 The kinds from `herd.defined` to `pane.state` are a herd's publisher's alone
 (D422). A socket write of one is `forbidden` unless its write ID is the sending
 device's own `<device>-adopt-<n>` or `<device>-sync-<n>`, or its request
-runner's `<device>-pane-<seq>` or `<device>-handoff-<seq>` for a member another
-machine hosts, and the authority doesn't publish the herd itself.
+runner's `<device>-pane-<seq>` for `pane.state` or `<device>-handoff-<seq>` for
+the `handoff.` kinds, for a member another machine hosts. It is `forbidden` too
+when the authority publishes the herd itself: it defines the herd, or the log
+holds an event it published.
 
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
@@ -357,6 +365,12 @@ machine hosts, and the authority doesn't publish the herd itself.
   `serve` started is disconnected since then, unless the fold already says
   it is disconnected, whose `since` is kept. `serve` appends them under
   `authority:host-<n>`, numbered from the last `seq` its snapshot held.
+- **Out of date.** A disconnected host that has published the herd within 5
+  minutes, and for at least 30 seconds, without following it once since
+  `serve` started has `"out_of_date": true` ([D420](decisions/D420.md) item
+  6): its `loopherd host` predates hosting follows. `status` shows it as `on
+  <host>, which looks out of date; update loopherd there`, and `--json` adds
+  `host_out_of_date` on the member and `out_of_date` in `hosted_elsewhere`.
 - **Waits.** A step the herd's host leaves for a member until its host
   comes back is a `wait.set`, which the herd's host writes through its own
   device as it finds the host gone, and a `wait.cleared` once the host is
@@ -612,7 +626,8 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   overtakes that follow, it looks for the answer in the events still in the
   log and follows on ([Compaction](#compaction)). With no
   answer in 10 minutes it stops waiting and fails, saying so; the request
-  still runs once, and a `watch` wakes on its answer.
+  still runs once, and a `watch` wakes on its answer. A `shepherd_reply`
+  waits 60 seconds in all, and then says the reply may still be sent.
 - **Sent for a member elsewhere.** `tell`, `retire`, `release` and
   `restart` on a member whose record names another host, and `add --host
   <label>` for another machine, are sent as requests addressed to that
@@ -809,9 +824,11 @@ and never opens the log socket (D332).
   keeps the token in the browser's local storage for the page, and drops
   it on any `401`. Text typed for a member stays there too, with the write
   ID it was sent under, until a send of it answers with a `seq` or the
-  member or herd is gone from the state. The write ID is dropped sooner,
-  once the question it answered is closed or replaced, so a later answer
-  is a new write. A message for a shepherd is kept the same way, until it
+  member or herd is gone from the state. An answer's write ID is dropped
+  sooner, once the state's `question_id` is no longer the one it answered, so
+  a later answer is a new write; a tell keeps its own while a question is
+  open. A tab changes only its own drafts in storage, so a second tab's
+  stay. A message for a shepherd is kept the same way, until it
   is sent or no herd in the state names that shepherd.
 - **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
   `now` being the host's clock and `herds` one entry per herd with a log,
@@ -822,7 +839,7 @@ and never opens the log socket (D332).
     "name": "alpha",
     "paused": {"since": "…", "reason": "lunch"},
     "queue": {"templates": ["card"], "max": 3},
-    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?"}],
+    "members": [{"name": "lh-1", "state": "idle", "host": null, "question": "merge or rebase?", "question_id": "2026-12-18T10:05:00Z"}],
     "mailbox": [{"member": "lh-1", "at": "…", "kind": "question", "text": "merge or rebase?"}]
   }
   ```
@@ -831,7 +848,8 @@ and never opens the log socket (D332).
   and `host` the record's, else the device that publishes the herd
   (`null`: the authority's own machine);
   `question` is the text of a member's last question, until a later report,
-  `answered` or `start` entry closes it. `mailbox` holds the latest 30 reports (`done`, `question`,
+  `answered` or `start` entry closes it, and `question_id` tells it from the
+  same text asked again: when it was asked, `null` with no question open. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
   left out. `queue` is the herd file's settings; the tasks waiting to be fed
@@ -912,7 +930,7 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
 | `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event, or one of a herd's state from a device that isn't its publisher |
-| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host` |
+| `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host`, and `out_of_date: true` when that host looks out of date ([Host states](#host-states)) |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes, or a client's pairing attempts, come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |

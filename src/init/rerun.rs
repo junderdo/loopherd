@@ -220,6 +220,7 @@ fn settled(
         dropped: vec![],
         default: recorded.default,
         literal_account: recorded.literal_account,
+        unnamed_merges: recorded.unnamed_merges,
         tracker,
     })
 }
@@ -1171,8 +1172,9 @@ prompt = "work {key}"
             herd: &str,
             definition: &str,
             prompts: &[(&Path, &str)],
+            check: crate::authority::NewHerdCheck<'_>,
         ) -> Result<crate::authority::Created> {
-            self.0.create(herd, definition, prompts)
+            self.0.create(herd, definition, prompts, check)
         }
         fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
             self.0.create_prompt(file, text)?;

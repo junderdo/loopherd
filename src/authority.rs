@@ -116,7 +116,15 @@ pub trait Herds: Send + Sync {
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
     /// Writes a new herd: each prompt file, then `definition` as `herd`'s,
     /// making any missing folder; refuses a file that exists, writing none.
-    fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created>;
+    /// `check` runs first, under the lock every definition write takes, and
+    /// its error refuses the herd.
+    fn create(
+        &self,
+        herd: &str,
+        definition: &str,
+        prompts: &[(&Path, &str)],
+        check: NewHerdCheck<'_>,
+    ) -> Result<Created>;
     /// Writes `text` as a new prompt file `file`, refusing one that exists.
     fn create_prompt(&self, file: &Path, text: &str) -> Result<()>;
     /// Removes the prompt file `file` under its lock, refusing if it no
@@ -205,6 +213,9 @@ impl Backups {
 /// A rewrite of one herd definition: given its text and where it is, as
 /// messages name it, the new text, or `None` to leave it.
 pub type Change<'a> = Box<dyn FnOnce(&str, &Path) -> Result<Option<String>> + 'a>;
+
+/// What must hold among the other definitions for a new herd to be written.
+pub type NewHerdCheck<'a> = &'a dyn Fn() -> Result<()>;
 
 /// A [`Herds`] read when the environment names no config dir.
 #[derive(Debug)]
@@ -777,7 +788,13 @@ impl Herds for NoHerds {
         Err(self.read_prompt(file).unwrap_err().into())
     }
 
-    fn create(&self, herd: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+    fn create(
+        &self,
+        herd: &str,
+        _: &str,
+        _: &[(&Path, &str)],
+        _: NewHerdCheck<'_>,
+    ) -> Result<Created> {
         anyhow::bail!("no herds to write {herd}")
     }
 
@@ -1180,14 +1197,19 @@ mod tests {
     }
 
     #[test]
-    fn a_new_herd_is_written_whole_into_the_config_dir_and_undone_whole() {
+    fn a_new_herd_is_written_whole_into_the_config_dir_and_undone_to_its_lock() {
         let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let config = config.path().join("loopherd");
         let authority = EmbeddedAuthority::new(state.path(), Some(&config));
 
         let created = authority
             .herds()
-            .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")])
+            .create(
+                "h",
+                "[queue]\n",
+                &[(Path::new("h-lead.md"), "lead\n")],
+                &|| Ok(()),
+            )
             .unwrap();
 
         let herds = config.join("herds");
@@ -1200,7 +1222,11 @@ mod tests {
             "lead\n"
         );
         created.undo();
-        assert!(!config.exists());
+        let left: Vec<_> = fs::read_dir(&herds)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [".herds.lock"]);
     }
 
     #[test]
@@ -1211,10 +1237,12 @@ mod tests {
         fs::write(herds.join("h.toml"), "mine\n").unwrap();
         let authority = EmbeddedAuthority::new(state.path(), Some(config.path()));
 
-        let refused =
-            authority
-                .herds()
-                .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")]);
+        let refused = authority.herds().create(
+            "h",
+            "[queue]\n",
+            &[(Path::new("h-lead.md"), "lead\n")],
+            &|| Ok(()),
+        );
 
         let message = refused.err().unwrap().to_string();
         assert_eq!(message, format!("write {}", herds.join("h.toml").display()));
@@ -1538,9 +1566,9 @@ mod tests {
     }
 
     /// `text`'s production statements, each without comments. One ends at a
-    /// line whose code closes in `;` or `{`, or in `,` or `}` once its
-    /// brackets close, so fields and match arms stay apart; an attribute
-    /// ends at its closing `]`.
+    /// line whose code closes in `;`, or in `{`, `,` or `}` once its brackets
+    /// close, so fields and match arms stay apart; before a line that starts
+    /// with a binding; and for an attribute, at its closing `]`.
     fn statements(text: &str) -> Vec<Statement> {
         let mut comments = Comments::default();
         let mut within = None;
@@ -1548,12 +1576,16 @@ mod tests {
         let mut open: Option<(Statement, isize)> = None;
         for line in production_lines(text) {
             let depth_before = comments.depth;
+            let in_string = comments.string.is_some();
             let (code, defined) = comments.strip_naming(line);
             if defined.is_some() {
                 within = defined;
             }
             if open.is_none() && code.trim().is_empty() {
                 continue;
+            }
+            if !in_string && binding(&code).is_some() {
+                done.extend(open.take().map(|(statement, _)| statement));
             }
             let (statement, opened_at) = open.get_or_insert_with(|| {
                 let statement = Statement {
@@ -1578,7 +1610,7 @@ mod tests {
             let closed = comments.depth <= *opened_at;
             let attribute = statement.code.trim_start().starts_with('#') && end.ends_with(']');
             let ends =
-                end.ends_with([';', '{']) || (closed && (attribute || end.ends_with([',', '}'])));
+                end.ends_with(';') || (closed && (attribute || end.ends_with(['{', ',', '}'])));
             if comments.string.is_none() && ends {
                 done.extend(open.take().map(|(statement, _)| statement));
             }
@@ -1610,14 +1642,7 @@ mod tests {
         if !statement.literals.iter().any(|l| is_mark_kind(l)) {
             return None;
         }
-        let code = statement.code.trim_start();
-        let code = code
-            .strip_prefix("pub ")
-            .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
-            .unwrap_or(code);
-        let (keyword, rest) = ["let mut ", "let ", "const ", "static "]
-            .iter()
-            .find_map(|keyword| Some((*keyword, code.strip_prefix(keyword)?)))?;
+        let (keyword, rest) = binding(&statement.code)?;
         let name: String = rest
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -1627,6 +1652,36 @@ mod tests {
             .then_some(statement.within.as_deref())
             .flatten();
         (!name.is_empty()).then_some((within, name))
+    }
+
+    /// The keyword of the binding `code` starts with, past any attributes
+    /// and visibility, and the code after it.
+    fn binding(code: &str) -> Option<(&'static str, &str)> {
+        let code = after_attributes(code);
+        let code = code
+            .strip_prefix("pub ")
+            .or_else(|| Some(code.strip_prefix("pub(")?.split_once(") ")?.1))
+            .unwrap_or(code);
+        ["let mut ", "let ", "const ", "static "]
+            .into_iter()
+            .find_map(|keyword| Some((keyword, code.strip_prefix(keyword)?)))
+    }
+
+    /// `code` past any `#[...]` attributes it starts with.
+    fn after_attributes(code: &str) -> &str {
+        let mut rest = code.trim_start();
+        while rest.starts_with("#[") {
+            let closes = |end: &usize| {
+                let mut read = Comments::default();
+                read.strip(&rest[..=*end]);
+                read.depth == 0 && read.string.is_none()
+            };
+            let Some(end) = rest.match_indices(']').map(|(at, _)| at).find(closes) else {
+                break;
+            };
+            rest = rest[end + 1..].trim_start();
+        }
+        rest
     }
 
     fn holds_word(code: &str, word: &str) -> bool {
@@ -1766,6 +1821,141 @@ mod tests {
                 "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
                 "retire.rs: let b = dir.join(format!(\"{name}.{unix}\"));",
                 "retire.rs: let c = dir.join(format!(\"{name}.{noted}\"));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_reads_a_block_argument_with_its_call() {
+        let text = r#"fn retire(dir: &Path, name: &str, k: u8) {
+    let a = dir.join(format!(
+        "{name}.{}",
+        match k {
+            0 => "blocked",
+            _ => "other",
+        }
+    ));
+    let b = dir.join(format!(
+        "{name}.{}",
+        if k == 0 {
+            "other"
+        } else {
+            "merges"
+        }
+    ));
+    let status = "blocked";
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!( \"{name}.{}\", match k { 0 => \"blocked\", _ => \"other\", } ));",
+                "retire.rs: let b = dir.join(format!( \"{name}.{}\", if k == 0 { \"other\" } else { \"merges\" } ));",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_that_opens_a_closure_s_body() {
+        let text = r#"fn retire(dir: &Path, names: &[&str]) {
+    names.iter().for_each(|name| {
+        let kind = "blocked";
+        remove(dir.join(format!("{name}.{kind}")));
+    });
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_an_attributed_kind_atop_a_closure_s_body() {
+        for attributed in [
+            "#[allow(unused)]\n        let kind",
+            "#[allow(unused)] let kind",
+        ] {
+            let text = format!(
+                r#"fn retire(dir: &Path, names: &[&str]) {{
+    names.iter().for_each(|name| {{
+        {attributed} = "blocked";
+        remove(dir.join(format!("{{name}}.{{kind}}")));
+    }});
+}}
+"#
+            );
+
+            assert_eq!(
+                mark_file_strays("retire.rs", &text),
+                ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"],
+                "{attributed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_visible_kind_atop_a_closure_s_body() {
+        for binding in [
+            "pub const KIND",
+            "pub(crate) const KIND",
+            "pub(in crate::herd) static KIND",
+            "#[allow(unused)] pub(super) const KIND",
+        ] {
+            let text = format!(
+                r#"fn retire(dir: &Path, names: &[&str]) {{
+    names.iter().for_each(|name| {{
+        {binding}: &str = "blocked";
+        remove(dir.join(format!("{{name}}.{{KIND}}")));
+    }});
+}}
+"#
+            );
+
+            assert_eq!(
+                mark_file_strays("retire.rs", &text),
+                ["retire.rs: remove(dir.join(format!(\"{name}.{KIND}\")));"],
+                "{binding}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_after_a_block_atop_a_closure_s_body() {
+        let text = r#"fn retire(dir: &Path, names: &[&str]) {
+    names.iter().for_each(|name| {
+        match name.len() {
+            _ => {}
+        }
+        let kind = "blocked";
+        remove(dir.join(format!("{name}.{kind}")));
+    });
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            ["retire.rs: remove(dir.join(format!(\"{name}.{kind}\")));"]
+        );
+    }
+
+    #[test]
+    fn the_mark_file_check_binds_a_kind_on_its_attribute_s_line() {
+        let text = r#"#[doc = "a ] in text"] #[allow(dead_code)] pub(crate) const KIND: &str = "blocked";
+fn retire(dir: &Path, name: &str) {
+    #[cfg(any(unix, windows))] let g = "merges";
+    let a = dir.join(format!("{name}.{KIND}"));
+    let b = dir.join(format!("{name}.{g}"));
+}
+"#;
+
+        assert_eq!(
+            mark_file_strays("retire.rs", text),
+            [
+                "retire.rs: let a = dir.join(format!(\"{name}.{KIND}\"));",
+                "retire.rs: let b = dir.join(format!(\"{name}.{g}\"));",
             ]
         );
     }
@@ -2668,7 +2858,7 @@ fn c() {}
         ("context.rs", "note_failed_limit"),
         ("context.rs", "note_unknown_model"),
         ("context.rs", "note_grown_limit"),
-        ("context.rs", "shepherd_handoff"),
+        ("context.rs", "shepherd_lines"),
         // The mailbox paths that `local_paths()` callers print, delete or hand on.
         ("doctor.rs", "state_checks"),
         ("main.rs", "run_herd"),
@@ -2718,9 +2908,13 @@ fn c() {}
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = String::new();
+        let mut self_is_paths = false;
         for (code, defined) in chains_joined(text) {
             if code.ends_with("mod tests {") {
                 break;
+            }
+            if opens_an_impl_or_trait(&code) {
+                self_is_paths = is_an_impl_of_paths(&code);
             }
             if let Some(name) = defined {
                 function = name;
@@ -2731,17 +2925,32 @@ fn c() {}
             // `local_paths()`'s callers are capped by their own test.
             let read = code.replace("local_paths().state", "local_paths()");
             let names = STATE_PATHS.iter().any(|name| read.contains(name));
-            if (names || lends_a_state_dir(&read)) && !allowed {
+            if (names || lends_a_state_dir(&read, self_is_paths)) && !allowed {
                 strays.push(format!("{file}: {function}: {code}"));
             }
         }
         strays
     }
 
+    fn opens_an_impl_or_trait(code: &str) -> bool {
+        let item = match code.strip_prefix("pub") {
+            Some(rest) => rest.trim_start_matches(|c| c != ' ').trim_start(),
+            None => code,
+        };
+        ["impl ", "impl<", "trait "]
+            .iter()
+            .any(|opening| item.starts_with(opening))
+    }
+
+    fn is_an_impl_of_paths(code: &str) -> bool {
+        code == "impl Paths {" || (code.starts_with("impl") && code.ends_with(" for Paths {"))
+    }
+
     /// Whether `code` borrows a `Paths` binding's `state` or `paused` dir,
     /// as in `read_dir(&p.state)` or `let s = &paths.state;`. A `Paths` is
-    /// known by its name: `p`, `paths`, or a `paths()` call.
-    fn lends_a_state_dir(code: &str) -> bool {
+    /// known by its name: `p`, `paths`, a `paths()` call, or `self` where
+    /// `self_is_paths`.
+    fn lends_a_state_dir(code: &str, self_is_paths: bool) -> bool {
         [".state", ".paused"].iter().any(|field| {
             code.match_indices(field).any(|(at, _)| {
                 let after = &code[at + field.len()..];
@@ -2749,11 +2958,13 @@ fn c() {}
                     .trim_end_matches(|c: char| c.is_alphanumeric() || "_.()".contains(c));
                 let binding = &code[before.len()..at];
                 let last = binding.rsplit('.').next().unwrap_or_default();
-                let is_paths =
-                    ["p", "paths", "paths()"].contains(&last) || last.ends_with("_paths()");
-                let ends = [")", ",", "]", " }", ";"]
-                    .iter()
-                    .any(|end| after.starts_with(end));
+                let is_paths = ["p", "paths", "paths()"].contains(&last)
+                    || last.ends_with("_paths()")
+                    || (self_is_paths && last == "self");
+                let ends = after.is_empty()
+                    || [")", ",", "]", " }", ";"]
+                        .iter()
+                        .any(|end| after.starts_with(end));
                 is_paths && ends && (before.ends_with('&') || before.ends_with("&mut "))
             })
         })
@@ -2869,6 +3080,48 @@ fn run_more(p: &Paths) {
                 "main.rs: run_other: let probe = ProbeDir { dir: &paths.state };",
                 "main.rs: run_other: let gone = std::mem::take(&mut p.paused);",
                 "main.rs: run_other: let owned = take(&mut setup.paths().state, &own_paths().paused);",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_catches_a_state_dir_paths_lends_through_self() {
+        let text = "impl Paths {
+    fn entries(&self) -> io::Result<ReadDir> {
+        std::fs::read_dir(&self.state)
+    }
+    pub fn pauses(&self) -> &Path {
+        &self.paused
+    }
+}
+impl From<Paths> for PathBuf {
+    fn from(paths: Paths) -> PathBuf {
+        own(&self.state)
+    }
+}
+impl AsRef<Path> for Paths {
+    fn as_ref(&self) -> &Path {
+        &self.state
+    }
+}
+pub(crate) trait Screen {
+    fn show(&self) {
+        draw(&self.state);
+    }
+}
+impl<'a> App<'a> {
+    fn draw(&self) {
+        draw(&self.state);
+    }
+}
+";
+
+        assert_eq!(
+            state_path_strays("herd.rs", text),
+            [
+                "herd.rs: entries: std::fs::read_dir(&self.state)",
+                "herd.rs: pauses: &self.paused",
+                "herd.rs: as_ref: &self.state",
             ]
         );
     }

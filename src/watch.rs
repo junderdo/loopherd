@@ -12,8 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::authority::{Locks, Paused, ShepherdRecord};
-use crate::context::{SHEPHERD, ShepherdHandoff};
-use crate::feed::{claimable, claimable_count, run_check, run_in_repo, run_source};
+use crate::context::{SHEPHERD, ShepherdLine};
+use crate::feed::{
+    MergeState, claimable, claimable_count, listed_prs, run_check, run_in_repo, run_merged_check,
+    run_source,
+};
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
 use crate::herd_view::{LeadWait, Member, Options, View, lead_wait, lead_wait_known};
@@ -155,9 +158,9 @@ pub struct Request<'a> {
     /// How long each check's command may run. The shepherd's watch reads it
     /// only when it has a herd to check, and warns rather than fails on it.
     pub check_timeout: fn() -> Result<Duration>,
-    /// Measures the caller's Claude for the shepherd's own handoff line; run
+    /// Measures the caller's Claude for the shepherd's own context lines; run
     /// as the watch exits, only when it is the shepherd's.
-    pub shepherd_handoff: Option<&'a dyn Fn() -> Option<ShepherdHandoff>>,
+    pub shepherd_lines: Option<&'a dyn Fn() -> Vec<ShepherdLine>>,
     /// Tells the checks whether the feed running a worker's after_merge
     /// still runs.
     pub procs: &'a dyn Procs,
@@ -204,8 +207,8 @@ pub struct Wake {
     pending: Vec<Pending>,
     fired: Option<Fired>,
     no_starts: Option<NoStarts>,
-    /// The handoff line's, with the shepherd the watch reads as.
-    handoff: Option<(String, ShepherdHandoff)>,
+    /// The shepherd's own context lines, with the shepherd the watch reads as.
+    own_lines: Option<(String, Vec<ShepherdLine>)>,
     messages: Option<Printed>,
     /// Held until marked read, so an overlapping watch can't print it too.
     _only: Lock,
@@ -224,8 +227,12 @@ impl Wake {
         if let Some(fired) = self.fired {
             fired.save(&mut |w| warn(w.to_string()));
         }
-        self.handoff
-            .map_or(Ok(()), |(name, h)| h.mark(&*shepherd.of(&name), warn))?;
+        if let Some((name, own_lines)) = self.own_lines {
+            let shepherd = shepherd.of(&name);
+            own_lines
+                .into_iter()
+                .try_for_each(|line| line.mark(&*shepherd, warn))?;
+        }
         self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
     }
 }
@@ -726,10 +733,14 @@ pub fn watch(
         let left = req.timeout.map(|t| t.saturating_sub(clock.elapsed()));
         let woken = !lines.is_empty() || claimed.is_some();
         let exiting = woken || left == Some(Duration::ZERO);
-        let handoff = exiting
-            .then(|| shepherd_handoff(ledger, req, &reader))
+        let own_lines = exiting
+            .then(|| shepherd_lines(ledger, req, &reader))
             .flatten();
-        lines.extend(handoff.iter().map(|(_, h)| h.line.clone()));
+        lines.extend(
+            own_lines
+                .iter()
+                .flat_map(|(_, own)| own.iter().map(|l| l.line.clone())),
+        );
         if !lines.is_empty() || claimed.is_some() {
             if !waiting.is_empty() {
                 let entries = ledger.entries()?;
@@ -774,7 +785,7 @@ pub fn watch(
                 pending,
                 fired,
                 no_starts,
-                handoff,
+                own_lines,
                 _only: only,
             }));
         }
@@ -1155,8 +1166,10 @@ impl HerdRound<'_> {
         let mut out = None;
         for worker in workers {
             let done = run_member_check(&checks.done, &checks, &worker, budget);
-            let merged = run_member_check(&checks.merged, &checks, &worker, budget);
-            for (kind, check) in [("done", &done), ("merged", &merged)] {
+            let found = run_member_merged_check(&checks, &worker, budget);
+            let merged = (found.as_ref()).map(|found| found.as_ref().map(Option::is_some));
+            let done_said = done.as_ref().map(Result::as_ref);
+            for (kind, check) in [("done", done_said.map(|d| d.copied())), ("merged", merged)] {
                 let what = format!("{} {kind}", worker.name);
                 // Keyed as the shepherd's watch keys an attended member's merged check.
                 let keyed = match kind == "merged" && worker.attended.is_some() {
@@ -1169,7 +1182,12 @@ impl HerdRound<'_> {
                     Some(Err(Unchecked::OutOfTime)) | None => {}
                 }
             }
-            let due = after_merge && worker.after_merge.is_none();
+            let merges = found
+                .as_ref()
+                .filter(|_| after_merge)
+                .map(|found| merges_of(&worker, found));
+            let due = after_merge
+                && (worker.after_merge.is_none() || matches!(merges, Some(MergeState::Due(_))));
             // Feed keeps, done or not, a member whose after_merge is due or unnoted.
             let kept = match worker.after_merge.as_ref() {
                 Some(&AfterMerge::Pending { owner }) => {
@@ -1180,18 +1198,20 @@ impl HerdRound<'_> {
                     }
                     true
                 }
-                Some(AfterMerge::Noted) => false,
                 Some(AfterMerge::Unknown(_)) => true,
-                None => due && matches!(merged, Some(Ok(true) | Err(_))),
+                Some(AfterMerge::Noted) | None => {
+                    matches!(merges, Some(MergeState::Due(_) | MergeState::Unread(_)))
+                }
             };
             freed += usize::from(holds_slot(&worker) && done == Some(Ok(true)) && !kept);
             // An attended member's stops wake nothing, so its merge must, done or not.
             let announced = due || worker.attended.is_some();
             if merged == Some(Ok(true)) && (announced || matches!(done, None | Some(Ok(false)))) {
                 let line = format!("{} {}", worker.name, line::MERGED);
+                let later = found.as_ref().and_then(|found| later_prs(&worker, found));
                 // Keyed alike by both watches, so whichever prints first wins.
-                let said_as =
-                    (worker.attended.is_some()).then(|| format!("{line} since {}", worker.created));
+                let said_as = (worker.attended.is_some())
+                    .then(|| keyed_by_prs(format!("{line} since {}", worker.created), &later));
                 let mut said_elsewhere = |key: &String| {
                     let read = other_said(key);
                     let problem = read.as_ref().err().map(|e| format!("warning: {e:#}"));
@@ -1206,7 +1226,10 @@ impl HerdRound<'_> {
                         covers: None,
                         waiting: None,
                     }),
-                    None => events.push(Event::new(line)),
+                    None => events.push(Event {
+                        key: keyed_by_prs(line.clone(), &later),
+                        ..Event::new(line)
+                    }),
                 }
             }
         }
@@ -1857,7 +1880,9 @@ impl Unled<'_> {
             let what = format!("{} {}", member.name, line::MERGED);
             let since = format!("{what} since {}", member.created);
             let failing = format!("{herd} {} {since}", line::FAILING);
-            match run_member_check(&checks.merged, checks, member, budget) {
+            let found = run_member_merged_check(checks, member, budget);
+            let later = found.as_ref().and_then(|found| later_prs(member, found));
+            match found {
                 Some(Err(Unchecked::Failed(why))) => streaks.push(Event {
                     key: failing,
                     line: format!("{herd} {}  {what} {why}", line::FAILING),
@@ -1874,9 +1899,9 @@ impl Unled<'_> {
                             waiting: None,
                         });
                     }
-                    if merged {
+                    if merged.is_some() {
                         merges.push(Event {
-                            key: since,
+                            key: keyed_by_prs(since, &later),
                             line: what,
                             covers: None,
                             waiting: None,
@@ -2069,7 +2094,7 @@ impl Budget {
 }
 
 /// Why a member check has no answer.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Unchecked {
     /// The round's [`CHECK_EVERY`] ran out before or while it ran.
     OutOfTime,
@@ -2084,6 +2109,50 @@ fn run_member_check(
     worker: &AgentRecord,
     budget: &Budget,
 ) -> Option<Result<bool, Unchecked>> {
+    run_member_check_with(run_check, checks, herd, worker, budget)
+}
+
+/// The PRs a merged check names, `None` inside when nothing merged.
+type Found = Result<Option<BTreeSet<u64>>, Unchecked>;
+
+fn run_member_merged_check(
+    herd: &MemberChecks,
+    worker: &AgentRecord,
+    budget: &Budget,
+) -> Option<Found> {
+    run_member_check_with(run_merged_check, &herd.merged, herd, worker, budget)
+}
+
+fn merges_of(worker: &AgentRecord, found: &Found) -> MergeState {
+    let found = found.clone().map_err(|_| String::new());
+    MergeState::of(worker, found)
+}
+
+/// The PRs of a merge after the one `worker`'s after_merge last ran for.
+fn later_prs(worker: &AgentRecord, found: &Found) -> Option<BTreeSet<u64>> {
+    match merges_of(worker, found) {
+        MergeState::Due(prs) if worker.after_merge.is_some() => {
+            Some(prs.difference(&worker.merged_prs).copied().collect())
+        }
+        _ => None,
+    }
+}
+
+/// `key`, told apart for a `later` merge from the one already said under it.
+fn keyed_by_prs(key: String, later: &Option<BTreeSet<u64>>) -> String {
+    match later {
+        Some(prs) => format!("{key} of {}", listed_prs(prs)),
+        None => key,
+    }
+}
+
+fn run_member_check_with<T>(
+    run: impl Fn(&str, &Path, Duration) -> Result<T, String>,
+    checks: &BTreeMap<String, MemberCheck>,
+    herd: &MemberChecks,
+    worker: &AgentRecord,
+    budget: &Budget,
+) -> Option<Result<T, Unchecked>> {
     let check = checks.get(worker.template.as_ref()?)?;
     let Some(params) = &worker.params else {
         return Some(Err(Unchecked::Failed(why(
@@ -2098,7 +2167,7 @@ fn run_member_check(
         Ok(command) => command,
         Err(e) => return Some(Err(Unchecked::Failed(why(check.text(), &e.to_string())))),
     };
-    Some(run_check(&command, &herd.repo, timeout).map_err(|e| {
+    Some(run(&command, &herd.repo, timeout).map_err(|e| {
         if budget.cut(timeout) {
             Unchecked::OutOfTime
         } else {
@@ -2705,13 +2774,13 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
     })
 }
 
-/// The shepherd's handoff line, from a shepherd's watch run from no member's
+/// The shepherd's own context lines, from a shepherd's watch run from no member's
 /// pane, measuring no member's session: members are told by their Stop hook.
-fn shepherd_handoff(
+fn shepherd_lines(
     ledger: &dyn Ledger,
     req: &Request,
     reader: &Reader,
-) -> Option<(String, ShepherdHandoff)> {
+) -> Option<(String, Vec<ShepherdLine>)> {
     let Reader::Shepherd(scope) = reader else {
         return None;
     };
@@ -2728,10 +2797,13 @@ fn shepherd_handoff(
     }) {
         return None;
     }
-    let handoff = (req.shepherd_handoff?)()?;
-    let a_members =
-        |e: &AgentRecord| !e.retired && e.session_id.as_deref() == Some(handoff.session.as_str());
-    (!entries.values().any(a_members)).then(|| (scope.name.clone(), handoff))
+    let mut lines = (req.shepherd_lines?)();
+    lines.retain(|line| {
+        !entries
+            .values()
+            .any(|e| !e.retired && e.session_id.as_deref() == Some(line.session.as_str()))
+    });
+    Some((scope.name.clone(), lines))
 }
 
 fn shown(socket: Option<&Path>) -> String {
@@ -2749,14 +2821,8 @@ impl WatchLocks {
         WatchLocks(crate::report::local::dir(state))
     }
 
-    /// The locks beside a joined machine's copied mailboxes, a store only its
-    /// authority can build, so no caller can pass a bare dir.
-    pub fn beside(mailboxes: &crate::joined::CopiedMailboxes) -> WatchLocks {
-        WatchLocks(mailboxes.dir().to_path_buf())
-    }
-
     /// Test-only: production code passing a state dir here would probe a
-    /// lock no watch takes, so it goes through [`Self::in_state`] or [`Self::beside`].
+    /// lock no watch takes, so it goes through [`Self::in_state`].
     #[cfg(test)]
     pub fn in_dir(dir: &Path) -> WatchLocks {
         WatchLocks(dir.to_path_buf())
@@ -2782,6 +2848,12 @@ impl WatchLocks {
 
     fn take(&self, reader: &Reader) -> Result<Lock> {
         only_watch(&self.0, reader)
+    }
+
+    /// Held by `lead`'s own watch for its life; fails naming the holder while
+    /// another watch of that lead has it.
+    pub fn hold_lead(&self, lead: &str) -> Result<Lock> {
+        sole_hold(&self.0, &lead_lock_path(&self.0, lead), "")
     }
 
     /// Held by a joined machine's shepherd watch over `herd`; `None` while
@@ -2823,6 +2895,18 @@ impl WatchLocks {
     }
 }
 
+/// What is asked before a parked lead is called stalled.
+pub trait LeadWatches {
+    /// Whether `lead`'s own watch runs, or might where this machine can't tell.
+    fn may_run(&self, lead: &str) -> bool;
+}
+
+impl LeadWatches for WatchLocks {
+    fn may_run(&self, lead: &str) -> bool {
+        self.running(lead).unwrap_or(false)
+    }
+}
+
 pub(crate) fn lead_lock_path(dir: &Path, lead: &str) -> PathBuf {
     dir.join(format!("watch-{lead}.lock"))
 }
@@ -2850,30 +2934,32 @@ fn held(path: &Path) -> Result<bool> {
     Ok(free.is_none())
 }
 
-/// Holds the reader's lock in `dir`, which records this process, or fails
-/// naming the lock and its holder while another watch has it.
+/// Holds the reader's lock in `dir`, or fails naming the lock and its holder
+/// while another watch has it.
 fn only_watch(dir: &Path, reader: &Reader) -> Result<Lock> {
+    match reader {
+        Reader::Shepherd(scope) => sole_hold(
+            dir,
+            &shepherd_lock_path(dir, &scope.name),
+            "; to run a second shepherd, give its herds one with loopherd herd set \
+             <herd> shepherd <name>",
+        ),
+        Reader::Lead { name, .. } => sole_hold(dir, &lead_lock_path(dir, name), ""),
+    }
+}
+
+/// Holds the watch lock at `path` in `dir`, which records this process, or
+/// fails naming it and its holder, then `hint`, while another watch has it.
+fn sole_hold(dir: &Path, path: &Path, hint: &str) -> Result<Lock> {
     // A liveness lock, held for the watch's life, so it stays host-local (D221).
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = match reader {
-        Reader::Shepherd(scope) => shepherd_lock_path(dir, &scope.name),
-        Reader::Lead { name, .. } => lead_lock_path(dir, name),
-    };
-    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let Some(lock) = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?
-    else {
+    let file = crate::lock::open(path).with_context(|| format!("open {}", path.display()))?;
+    let lock = Lock::try_take(file).with_context(|| format!("lock {}", path.display()))?;
+    lock.ok_or_else(|| {
         let holder =
-            crate::lock::live_holder(&path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
-        let held = format!("another watch{holder} holds {}", path.display());
-        match reader {
-            Reader::Shepherd(_) => bail!(
-                "{held}; to run a second shepherd, give its herds one with loopherd herd set \
-                 <herd> shepherd <name>"
-            ),
-            Reader::Lead { .. } => bail!("{held}"),
-        }
-    };
-    Ok(lock)
+            crate::lock::live_holder(path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        anyhow!("another watch{holder} holds {}{hint}", path.display())
+    })
 }
 
 /// The wake lines of each unread stop in `wakes`, but an attended member's. A
@@ -3288,6 +3374,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -3374,7 +3461,7 @@ mod tests {
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
-        shepherd_handoff: None,
+        shepherd_lines: None,
         notify_own: None,
         merges: None,
         pane_label: false,
@@ -4522,7 +4609,7 @@ mod tests {
         paused: &crate::authority::Unpaused,
         locks: &crate::authority::FreeLocks,
         check_timeout: || bail!("no check timeout in this test"),
-        shepherd_handoff: None,
+        shepherd_lines: None,
         notify_own: None,
         merges: None,
         pane_label: false,
@@ -4945,6 +5032,7 @@ mod tests {
         AgentRecord {
             role: Some(crate::ledger::Role::Lead),
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,
@@ -5878,9 +5966,9 @@ mod tests {
         session: &str,
     ) -> Option<Vec<String>> {
         let marker = dir.join("told").join(session);
-        let check = || Some(ShepherdHandoff::new(TOLD, session, marker.clone()));
+        let check = || vec![ShepherdLine::new(TOLD, session, marker.clone())];
         let req = Request {
-            shepherd_handoff: Some(&check),
+            shepherd_lines: Some(&check),
             ..*req
         };
         let woke = run(herdr, ledger, dir, &req, &mut steps(|_| {}));
@@ -7605,6 +7693,36 @@ mod tests {
             world.touch("tasks", "1\n2\n3\n");
             assert_eq!(world.once("w9:p0"), woke, "{case}");
         }
+    }
+
+    #[test]
+    fn a_done_workers_later_merge_frees_no_slot_and_wakes_the_lead_again_until_after_merge_ran() {
+        let mut world =
+            Checked::with_template("done = \"exit 0\"\nmerged = \"cat prs | grep .\"\n");
+        world.edit_herd(|herd| {
+            format!(
+                "after_merge = [\"true\"]\n{}",
+                herd.replace("max = 2", "max = 1")
+            )
+        });
+        world.touch("prs", "1181\n");
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-1 merged"]);
+
+        let ran_for = |world: &mut Checked, prs: BTreeSet<u64>| {
+            let lh_1 = world.ledger.0.get_mut("lh-1").unwrap();
+            lh_1.after_merge = Some(AfterMerge::Noted);
+            lh_1.merged_prs = prs;
+        };
+        ran_for(&mut world, [1181].into());
+        assert_eq!(world.once("w9:p0"), None);
+
+        world.touch("tasks", "1\n2\n");
+        world.touch("prs", "1181\n1195\n");
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-1 merged"]);
+        assert_eq!(world.once("w9:p0"), None, "woke twice on one merge");
+
+        ran_for(&mut world, [1181, 1195].into());
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
     }
 
     /// The ledger of a watch whose procs' `start` stands in for a feed that
@@ -12357,19 +12475,19 @@ mod tests {
         };
         let marker = state.path().join("told/s-prs");
         let check = || {
-            Some(ShepherdHandoff::resuming(
+            vec![ShepherdLine::resuming(
                 TOLD,
                 "s-prs",
                 marker.clone(),
                 place.clone(),
-            ))
+            )]
         };
         let resolved = || Ok("shepherd-prs".to_string());
         let req = Request {
             herds: &[],
             herd_files: Some(&world.paths),
             shepherd: Some(&resolved),
-            shepherd_handoff: Some(&check),
+            shepherd_lines: Some(&check),
             ..ONCE
         };
         let dir = world.reports();

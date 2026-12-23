@@ -374,6 +374,7 @@ pub fn spawn(
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),
         fold: req.member_of.as_ref().is_some_and(|m| m.fold),
         after_merge: None,
+        merged_prs: Default::default(),
         unsandboxed: None,
         sockets_unblocked: None,
         claude_config_dir: clone.and(trust).and_then(Trust::session_dir),

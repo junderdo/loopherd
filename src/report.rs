@@ -290,6 +290,21 @@ pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) ->
     None
 }
 
+/// Whether any report since `name`'s latest start, in the run spawned at
+/// `spawned`, is a done one; an unreadable mailbox says no. The run bounds the
+/// search because a failed start append leaves no mark.
+pub fn any_done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) -> bool {
+    let Ok((mut entries, _)) = mailboxes.history(name) else {
+        return false;
+    };
+    // An older release may still append to the flat file, which reads first.
+    entries.sort_by(|a, b| a.at.cmp(&b.at));
+    current_run(&entries, spawned)
+        .rev()
+        .take_while(|e| !matches!(e.body, Body::Start { .. }))
+        .any(|e| matches!(e.report(), Some((Kind::Done, _))))
+}
+
 /// The entries since the run spawned at `spawned` (its ledger `created`)
 /// began; a name fed again keeps its mailbox.
 pub fn current_run<'a>(
@@ -408,10 +423,6 @@ impl FileMailboxes {
         FileMailboxes {
             dir: dir.to_path_buf(),
         }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 }
 
@@ -1960,6 +1971,7 @@ mod tests {
             no_slot: false,
             fold: false,
             after_merge: None,
+            merged_prs: Default::default(),
             unsandboxed: None,
             sockets_unblocked: None,
             claude_config_dir: None,

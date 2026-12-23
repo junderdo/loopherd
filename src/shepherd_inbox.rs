@@ -351,7 +351,10 @@ pub(crate) mod fake {
                 ("delta", ""),
             ] {
                 let definition = format!("{keys}repo = {:?}\n", dir.path().to_str().unwrap());
-                authority.herds().create(herd, &definition, &[]).unwrap();
+                authority
+                    .herds()
+                    .create(herd, &definition, &[], &|| Ok(()))
+                    .unwrap();
                 let body = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
                 log.append(herd, "authority:adopt-1", body).unwrap();
             }

@@ -2,10 +2,15 @@
 //! the prompt fills, or a login written literally, which would act as that
 //! login on every host (D350).
 
+mod logins;
+
 use std::collections::BTreeSet;
+
+use anyhow::{Context, Result};
 
 use super::{Paths, load, read_prompt};
 use crate::config::ConfigFile;
+use logins::Logins;
 
 /// What `add` fills with the account the herd's prompts run gh as (D308).
 pub const PLACEHOLDER: &str = "{gh_account}";
@@ -71,16 +76,22 @@ pub fn on_this_host(paths: &Paths, local: &ConfigFile, herd: &str) -> Option<Str
 /// `account`; `@me` and placeholders such as `{requested_by}` aren't logins.
 /// gh finds a token by the exact login, while GitHub assigns in any case.
 pub fn other_login<'a>(prompt: &'a str, account: &str) -> Option<&'a str> {
-    let logins_after = |before: &'a str| {
-        prompt.split(before).skip(1).filter_map(|after| {
-            let mut word = after.split(|c: char| c == ')' || c == '`' || c.is_whitespace());
-            let word = word.next()?.trim_matches([',', '.', ';', ':', '"', '\'']);
-            crate::init::is_github_name(word).then_some(word)
-        })
-    };
-    let runs_as = logins_after(TOKEN).filter(|login| *login != account);
-    let assigns = logins_after("--assignee ").filter(|login| !login.eq_ignore_ascii_case(account));
+    let Logins { runs_as, assigns } = Logins::in_prompt(prompt);
+    let runs_as = runs_as.into_iter().filter(|login| *login != account);
+    let assigns = (assigns.into_iter()).filter(|login| !login.eq_ignore_ascii_case(account));
     runs_as.chain(assigns).next()
+}
+
+/// The token `host`'s gh holds for `account`, which `herd`'s members act as.
+pub fn token(paths: &Paths, account: &str, host: &str, herd: &str) -> Result<String> {
+    (paths.gh_token)(account)
+        .with_context(|| unasked(account, host))?
+        .with_context(|| not_logged_in(account, host, herd))
+}
+
+/// Why it isn't known whether `host`'s gh holds a token for `account`.
+pub fn unasked(account: &str, host: &str) -> String {
+    format!("couldn't ask gh on {host} for {account}'s token")
 }
 
 /// Why a member of `herd` can't act as `account` on `host`, whose gh holds no token for it.
@@ -295,5 +306,90 @@ mod tests {
             with_placeholder("--user Acme) . == \"acme\"", "Acme"),
             "--user {gh_account}) . == (\"{gh_account}\" | ascii_downcase)"
         );
+    }
+
+    #[test]
+    fn a_word_of_prose_after_a_flag_is_no_login() {
+        for prompt in [
+            "Never pass --assignee as anything but @me.",
+            "Run gh auth token --user with your own login.",
+            "Pass `--assignee` only once, and --assignee to nobody else.",
+            "Take `gh auth token` and then git push -u origin HEAD.",
+            "Take gh auth token and then git push -u origin HEAD.",
+            "Approve with `gh pr review -a 7`, list with `ls -a src`.",
+            "`gh auth token\ngit push -u origin HEAD`",
+            "gh pr create --assignee @me, --assignee={requested_by} -a \"$LOGIN\"",
+        ] {
+            assert_eq!(other_login(prompt, "acme"), None, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_login_spelled_like_a_word_of_prose_is_one_in_a_command() {
+        for prompt in ["`gh pr create --assignee only`", "--assignee=only"] {
+            assert_eq!(other_login(prompt, "acme"), Some("only"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn every_way_gh_takes_an_assignee_names_a_login() {
+        for prompt in [
+            "Open the PR with --assignee carol, then stop.",
+            "--assignee=carol",
+            "--assignee=\"carol\"",
+            "--assignee 'carol'",
+            "--assignee acme,carol",
+            "--assignee=@me,carol",
+            "--assignee  carol",
+            "--assignee\tcarol",
+            "gh pr create \\\n  --assignee \\\n  carol",
+            "gh pr create -a carol",
+            "gh pr create -a=carol",
+            "gh pr create -acarol",
+            "gh issue create -a acme,carol",
+            "```sh\ngh pr create --fill -a carol\n```",
+            "`gh pr create --title \"fix(LH-1): a; b\" -a carol`",
+            "run \"gh pr create --assignee carol\"",
+        ] {
+            assert_eq!(other_login(prompt, "acme"), Some("carol"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn every_way_gh_takes_a_tokens_user_names_a_login() {
+        for prompt in [
+            "gh auth token --user carol",
+            "gh auth token --user=carol",
+            "gh auth token  --user\tcarol",
+            "gh auth token -u carol",
+            "gh auth token -u=carol",
+            "gh auth token -ucarol",
+            "gh auth token --hostname github.com --user carol",
+            "gh auth token -h github.com -u carol",
+            "gh auth token --secure-storage --user carol",
+            "GH_TOKEN=\"$(gh auth token -u carol)\" git push -u origin HEAD",
+            "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user carol)} gh pr list",
+        ] {
+            assert_eq!(other_login(prompt, "acme"), Some("carol"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_gh_called_by_its_path_or_in_quotes_names_a_login() {
+        for gh in [
+            "/usr/local/bin/gh",
+            "~/bin/gh",
+            "\"/opt/homebrew/bin/gh\"",
+            r"C:\tools\gh.exe",
+            "gh.exe",
+            "sh -c \"gh",
+        ] {
+            for args in ["auth token --user carol", "pr create -a carol"] {
+                let prompt = format!("GH_TOKEN=$({gh} {args}) git push");
+                assert_eq!(other_login(&prompt, "acme"), Some("carol"), "{prompt}");
+            }
+        }
+        let another_program = "/usr/bin/high auth token --user carol";
+        assert_eq!(other_login(another_program, "acme"), None);
     }
 }
