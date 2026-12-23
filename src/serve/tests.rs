@@ -14,6 +14,7 @@ use tungstenite::protocol::frame::coding::{Data, OpCode};
 use super::client::{Certificate, Follower, Pairing, Refusal, Socket, exchange, write_on};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
+use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd_log::{
     Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
     herd_log_conformance,
@@ -202,6 +203,7 @@ fn serve_with_request_timeout(
         dir: dir.join("authority"),
         log,
         request_timeout,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap()
 }
@@ -1880,6 +1882,7 @@ fn start_on(dir: &Path) -> Running {
         dir: dir.join("authority"),
         log: Arc::new(InProcessLog::new(bodies)),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap()
 }
@@ -2332,6 +2335,60 @@ fn a_host_device_publishes_its_own_herds_state_only_under_its_own_publishing_ids
 
     let published = laptop.append("alpha", "laptop-adopt-1", lead_question());
     assert_eq!(published, Ok(Appended::New(1)));
+}
+
+#[test]
+fn a_device_cant_plant_state_in_a_herd_the_authority_defines_but_hasnt_published() {
+    let dir = TempDir::new().unwrap();
+    write_devices(dir.path(), &[("laptop", TOKEN)]);
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    let stores = EmbeddedAuthority::at(dir.path());
+    let definition = "repo = \"/r\"\n";
+    stores
+        .herds()
+        .create("alpha", definition, &[], &|| Ok(()))
+        .unwrap();
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: dir.path().join("authority"),
+        log: log.clone(),
+        request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(move |herd| stores.herds().defines(herd)),
+    })
+    .unwrap();
+    let laptop = client(&running, TOKEN);
+
+    assert_forbidden(laptop.append("alpha", "laptop-adopt-1", lead_question()));
+
+    assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+    let elsewhere = laptop.append("beta", "laptop-adopt-1", lead_question());
+    assert_eq!(elsewhere, Ok(Appended::New(1)));
+}
+
+#[test]
+fn a_devices_runner_ids_publish_only_the_kinds_its_runner_writes() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let pane = json!({"kind": "pane.state", "member": "ann", "state": "idle"});
+    let written =
+        json!({"kind": "handoff.written", "member": "ann", "written_at": "2026-12-21T10:00:00Z"});
+    let set_aside = json!({"kind": "handoff.set_aside", "member": "ann"});
+
+    for id in ["laptop-pane-1", "laptop-handoff-1"] {
+        assert_forbidden(laptop.append("alpha", id, lead_question()));
+    }
+    assert_forbidden(laptop.append("alpha", "laptop-pane-1", written.clone()));
+    assert_forbidden(laptop.append("alpha", "laptop-handoff-1", pane.clone()));
+
+    for (id, body) in [
+        ("laptop-pane-1", pane),
+        ("laptop-handoff-2", written),
+        ("laptop-handoff-3", set_aside),
+    ] {
+        let published = laptop.append("alpha", id, body);
+        assert!(matches!(published, Ok(Appended::New(_))), "{published:?}");
+    }
 }
 
 #[test]
@@ -3116,6 +3173,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         dir: remote_dir.path().join("authority"),
         log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = client(&running, "tok-desktop");
@@ -3235,6 +3293,7 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
         dir: served_dir.path().join("authority"),
         log: log.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let (laptop, tablet) = (
@@ -3326,6 +3385,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         dir: served_dir.path().join("authority"),
         log: log.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let laptop = client(&running, "tok-laptop");
@@ -3443,6 +3503,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = HostLoop {
@@ -3828,6 +3889,7 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let definition = json!({"kind": "herd.defined", "definition": JOINED_HERD, "prompts": {}});
@@ -4204,6 +4266,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = HostLoop {
@@ -4940,6 +5003,7 @@ fn two_devices_after(
         dir: desk_dir.path().join("authority"),
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let (address, key) = (running.addrs()[0], running.fingerprint());
@@ -5299,7 +5363,7 @@ fn a_laptop_that_publishes_its_herd_but_never_follows_it_reads_as_out_of_date_un
 
 #[test]
 fn a_host_reads_as_out_of_date_only_while_it_publishes_a_herd_it_never_followed() {
-    let hosts = super::socket::Hosts::new(Some("desk".into()));
+    let hosts = super::socket::Hosts::new(Some("desk".into()), Box::new(|_| Ok(false)));
     let start = SystemTime::now();
     let after = |secs| start + Duration::from_secs(secs);
     let reads = |secs| hosts.out_of_date("laptop", "alpha", after(secs));

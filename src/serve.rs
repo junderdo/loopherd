@@ -60,7 +60,11 @@ pub struct Config {
     pub dir: PathBuf,
     pub log: Arc<dyn HerdLog>,
     pub request_timeout: Duration,
+    /// Whether this machine defines a herd itself, so its own publisher alone writes the herd's state.
+    pub defines: Defines,
 }
+
+pub type Defines = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
 
 pub struct Running {
     addrs: Vec<SocketAddr>,
@@ -77,7 +81,7 @@ pub fn start(config: Config) -> Result<Running> {
     trust.adopt()?;
     let shared = Arc::new(Shared {
         tls: identity.server_config()?,
-        hosts: socket::Hosts::new(label),
+        hosts: socket::Hosts::new(label, config.defines),
         trust,
         log: config.log,
         request_timeout: config.request_timeout,

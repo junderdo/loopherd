@@ -609,15 +609,21 @@ impl Writer {
         }
     }
 
-    /// Whether `write_id` is one this writer puts a herd's state under: its
-    /// mirror's `adopt-<n>` and `sync-<n>`, or its runner's `pane-<seq>` and
-    /// `handoff-<seq>` for a member on another machine.
-    pub fn writes_state_as(&self, write_id: &str) -> bool {
+    /// Whether `write_id` is one this writer puts a herd's `kind` of state
+    /// under: its mirror's `adopt-<n>` and `sync-<n>` for any kind, or its
+    /// runner's `pane-<seq>` for `pane.state` and `handoff-<seq>` for
+    /// `handoff.` kinds, for a member on another machine.
+    pub fn writes_state_as(&self, write_id: &str, kind: &str) -> bool {
         let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
         numbered.len() < write_id.len()
-            && ["adopt-", "sync-", "pane-", "handoff-"]
-                .iter()
-                .any(|name| self.id(name) == numbered)
+            && [
+                ("adopt-", true),
+                ("sync-", true),
+                ("pane-", kind == "pane.state"),
+                ("handoff-", kind.starts_with("handoff.")),
+            ]
+            .iter()
+            .any(|(name, allowed)| *allowed && self.id(name) == numbered)
     }
 
     /// The writer that published the event written as `write_id`, `None` for any other event.
@@ -4106,6 +4112,7 @@ mod tests {
             dir: authority,
             log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
             request_timeout: crate::serve::REQUEST_TIMEOUT,
+            defines: Box::new(|_| Ok(false)),
         })
         .unwrap();
         let device = |token: &str| {

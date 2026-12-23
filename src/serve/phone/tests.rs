@@ -36,6 +36,7 @@ fn served_from(log: Arc<dyn HerdLog>) -> Served {
         dir: authority,
         log: log.clone(),
         request_timeout: super::super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(false)),
     })
     .unwrap();
     Served { log, running, dir }
