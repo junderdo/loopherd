@@ -862,10 +862,11 @@ enum ShepherdAction {
     /// session's name (loopherd's record of this pane, the pane's herdr name
     /// `shepherd` or `shepherd-<name>`, then the herds whose repo holds the
     /// cwd), and name the pane that unless a live shepherd holds it. Prints
-    /// the name and its herds; herdr unread or refusing the rename warns and
-    /// exits 0. Exits 3 when the name can't be told, printing the choices; 4
-    /// when a live shepherd holds it, printing its pane and herds; 5 when
-    /// herdr gives the name to another agent meanwhile.
+    /// the name and its herds; a rename that fails other than on a taken name
+    /// warns and exits 0. Exits 3 when the name can't be told, printing the
+    /// choices; 4 when a live shepherd holds it, printing its pane and herds;
+    /// 5 when herdr gives the name to another agent meanwhile, printing how
+    /// to undo a split; 6 when herdr can't be read, claiming nothing.
     Claim {
         /// Give these herds a new shepherd, `shepherd-<name>`, through `herd
         /// set`, then claim it.

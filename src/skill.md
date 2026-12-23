@@ -74,11 +74,9 @@ then `herdr plugin update loopherd`, and restart any open `loopherd view`;
 don't run them yourself (D259).
 
 The human's shepherd only, never a lead or member: at each session's
-start, also run `loopherd shepherd claim` in your herdr pane. It works out
-which shepherd you are, `shepherd` or the `shepherd-<name>` that herd files
-name with `shepherd = "<name>"`, names your herdr agent so the herd view's
-`s` finds you, and prints your name and herds; a warning exits 0: tell the
-human what it says (D336, D351).
+start, also run `loopherd shepherd claim` in your herdr pane. It names your
+herdr agent, so the herd view's `s` finds you, and prints your name and
+herds; a warning exits 0: tell the human what it says (D336, D351).
 
 - Exit 3: it can't tell which shepherd you are and lists the choices; ask
   the human which, then run `loopherd shepherd claim --name <name>`.
@@ -89,6 +87,8 @@ human what it says (D336, D351).
   herds they name. Otherwise stop.
 - Exit 5: another shepherd took the name while you started; stop and
   tell the human (D88).
+- Exit 6: herdr can't be read, so a shepherd may already run; ask the
+  human before acting as one (D456).
 - Any other exit is an error it prints; relay it to the human.
 
 When the human asks you for a change too small for a task and a member,

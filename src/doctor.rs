@@ -463,10 +463,39 @@ fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom
              {name}.lead.json under that name doesn't load: {e:#}"
         ),
     };
+    Some(warning(
+        &format!("worker {name}"),
+        why,
+        retire_and_rename(paths, worker, from),
+    ))
+}
+
+/// A member named as a shepherd is, from before `spawn` reserved `shepherd-*`.
+fn shepherd_named_member_check(
+    paths: &Paths,
+    member: &AgentRecord,
+    from: RetireFrom,
+) -> Option<Check> {
+    let name = &member.name;
+    crate::context::is_shepherd(name).then(|| {
+        warning(
+            &format!("member {name}"),
+            format!(
+                "{name} is a member under a shepherd's name, so while it runs it counts as that \
+                 live shepherd, and neither its lead nor loopherd tell can reach it"
+            ),
+            retire_and_rename(paths, member, from),
+        )
+    })
+}
+
+/// The fix for a `member` whose name is kept for another role.
+fn retire_and_rename(paths: &Paths, member: &AgentRecord, from: RetireFrom) -> String {
+    let name = &member.name;
     // A bare `spawn` keeps no member file, so retire has none to remove.
     let has_files = crate::worker_sandbox::member_file(paths, name).is_file();
-    let elsewhere = elsewhere(from.socket, worker);
-    let retire = match &worker.socket {
+    let elsewhere = elsewhere(from.socket, member);
+    let retire = match &member.socket {
         Some(there) if elsewhere => {
             let files_go = match has_files {
                 true => {
@@ -486,13 +515,7 @@ fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom
         true => "quit its Claude, ",
         false => START_HERDR,
     };
-    Some(warning(
-        &format!("worker {name}"),
-        why,
-        format!(
-            "{first}run loopherd retire --close {retire} and start it again under another name"
-        ),
-    ))
+    format!("{first}run loopherd retire --close {retire} and start it again under another name")
 }
 
 /// Kept worker records under a `lead-*` name, which make `calling_lead` skip
@@ -1989,6 +2012,12 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead() && r.name.starts_with("lead-"))
             .filter_map(|worker| lead_named_worker_check(&setup.paths, worker, retire_from)),
+    );
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired)
+            .filter_map(|member| shepherd_named_member_check(&setup.paths, member, retire_from)),
     );
     checks.extend(named_files);
     checks.extend(
@@ -7122,6 +7151,34 @@ mod tests {
                 "warning sandbox lead-x: <kept> is worker lead-x's kept record, under a lead's \
                  name; fix: quit its Claude if it still runs, then run loopherd retire --close \
                  lead-x; its member, settings and MCP files go once its tab is closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_under_a_shepherds_name_is_warned_of_until_retired() {
+        let m = machine(&ALL);
+        m.herd("h");
+        let mut retired = member("shepherd-old", "h", "w1:p3", None);
+        retired.retired = true;
+        m.ledger(&[
+            member("shepherd-docs", "h", "w1:p2", None),
+            member("shepherds-dog", "h", "w1:p4", None),
+            retired,
+        ]);
+
+        let found: Vec<_> = problems(&m, &herdr())
+            .into_iter()
+            .filter(|p| p.contains("shepherd's name"))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                "warning member shepherd-docs: shepherd-docs is a member under a shepherd's \
+                 name, so while it runs it counts as that live shepherd, and neither its lead \
+                 nor loopherd tell can reach it; fix: quit its Claude, run loopherd retire \
+                 --close shepherd-docs and start it again under another name",
             ]
         );
     }
