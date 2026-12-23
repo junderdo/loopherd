@@ -11,7 +11,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use super::edit::edit;
 use super::{NEW_CARDS, Paths, SwitchValues, expand_home, lead_defaults, load, rename_new_cards};
-use crate::authority::{Backed, Backups};
+use crate::authority::{Backed, Backups, Held};
 use prompt::{Anchored, Place, Placed, PromptEdit, Reworded};
 
 mod gh_account;
@@ -32,6 +32,40 @@ pub struct Upgrade<'a> {
     /// Whether a repo's tracker is local, whose source cuts member names to
     /// fit; none when it can't be read.
     pub local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
+    /// The members whose names a rename must not leave behind.
+    pub members: &'a dyn Members,
+    /// Whether a herd's repo lacks what init writes there for wayfinding.
+    pub lacks_wayfinding_setup: &'a dyn Fn(&str) -> bool,
+    /// What a herd's repo lacks of it, read only when offered.
+    pub wayfinding_setup: &'a dyn Fn(&str) -> Result<RepoSetup>,
+}
+
+pub trait Members {
+    /// The names `herd`'s members of `template` hold, as feed counts them:
+    /// every one not released, retired or not. Read afresh.
+    fn unreleased(&self, herd: &str, template: &str) -> Result<Vec<String>>;
+    /// Keeps feed from starting a member until dropped.
+    fn hold_feed(&self) -> Result<Held>;
+}
+
+/// What a yes changes in a herd's repo, outside the herd file.
+pub struct RepoSetup {
+    pub edits: Vec<RepoEdit>,
+    /// What else a yes does, each a heading over the commands it stands for.
+    pub creates: Vec<(String, String)>,
+    /// What the human must place, each a heading saying why over the text.
+    pub by_hand: Vec<(String, String)>,
+    /// Whether gh failed while a doc lacks its section, so an answer to what
+    /// is shown by hand must not decline the section for good.
+    pub ask_again: bool,
+    /// Makes the change as the repo reads now, and says what it did or left.
+    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+}
+
+pub struct RepoEdit {
+    pub path: PathBuf,
+    pub was: String,
+    pub now: String,
 }
 
 /// A template as init would write it for one herd.
@@ -85,6 +119,7 @@ struct Herd<'a> {
     defaults: &'a SwitchValues,
     paths: &'a Paths,
     local_tracker: &'a dyn Fn(&Path) -> Option<bool>,
+    lacks_wayfinding_setup: &'a dyn Fn(&str) -> bool,
 }
 
 enum State {
@@ -96,6 +131,8 @@ enum State {
     Tailored(HandEdit),
     /// A template init writes, rendered when offered.
     Template(&'static str),
+    /// Repo docs and labels init writes for wayfinding, worked out when offered.
+    WayfindingSetup,
 }
 
 struct HandEdit {
@@ -128,7 +165,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 15] = [
+static MIGRATIONS: [Migration; 17] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -184,6 +221,20 @@ static MIGRATIONS: [Migration; 15] = [
                       then prototype, as a local tracker does, rather than by gh's label order.",
         lead_reads_at_start: false,
         state: wayfinding_order,
+    },
+    Migration {
+        id: WAYFINDING_NAME,
+        explanation: "Names a local tracker's wayfinding members <herd>-<id>-research, which no plain\n\
+                      issue's name can be, so feed never skips one of the two as existing.",
+        lead_reads_at_start: false,
+        state: wayfinding_name,
+    },
+    Migration {
+        id: "wayfinding-setup",
+        explanation: "Adds what init writes in the repo for [template.wayfinding]: the docs' Wayfinding\n\
+                      tasks section and, for a GitHub tracker, the wayfinding: labels.",
+        lead_reads_at_start: false,
+        state: wayfinding_setup,
     },
     Migration {
         id: "grill-batch",
@@ -513,6 +564,64 @@ fn ordered_wayfinding(source: &Value) -> Option<Value> {
     let mut new: Value = raw.parse().ok()?;
     *new.decor_mut() = source.decor().clone();
     Some(new)
+}
+
+const WAYFINDING_NAME: &str = "wayfinding-name";
+/// The name init gave a local wayfinding template before D359, and gives it now.
+const OLD_LOCAL_WAYFINDING_NAME: &str = "{herd}-research-{id}";
+const LOCAL_WAYFINDING_NAME: &str = "{herd}-{id}-research";
+
+fn wayfinding_name(herd: &Herd) -> State {
+    let name = table_at(herd.doc, &["template", "wayfinding"])
+        .and_then(|t| t.get("name"))
+        .and_then(Item::as_str);
+    if name != Some(OLD_LOCAL_WAYFINDING_NAME) || local_tracker(herd) != Some(true) {
+        return State::Current;
+    }
+    State::Pending(
+        vec![Change::Herd(Box::new(|doc| {
+            let name = (doc.get_mut("template"))
+                .and_then(|t| t.get_mut("wayfinding"))
+                .and_then(|t| t.get_mut("name"))
+                .and_then(Item::as_value_mut);
+            if let Some(name) = name {
+                let decor = name.decor().clone();
+                *name = Value::from(LOCAL_WAYFINDING_NAME);
+                *name.decor_mut() = decor;
+            }
+        }))],
+        None,
+    )
+}
+
+/// Why `herd`'s wayfinding template can't be renamed now: feed knows a task
+/// has a member only by the member's name.
+fn keeps_old_wayfinding_name(members: &dyn Members, herd: &str) -> Option<String> {
+    let old_form = format!("{herd}-research-");
+    let holding = match members.unreleased(herd, "wayfinding") {
+        Ok(mut names) => {
+            names.retain(|name| name.starts_with(&old_form));
+            names
+        }
+        Err(e) => return Some(format!("can't tell which members have the old name: {e:#}")),
+    };
+    let (have, tasks) = match holding.len() {
+        0 => return None,
+        1 => ("has", "its task"),
+        _ => ("have", "their tasks"),
+    };
+    Some(format!(
+        "{} still {have} the old name, and feed would start a second member for {tasks} under \
+         the new one. Run loopherd herd upgrade {herd} again once released",
+        holding.join(", ")
+    ))
+}
+
+fn wayfinding_setup(herd: &Herd) -> State {
+    match table_at(herd.doc, &["template", "wayfinding"]) {
+        Some(_) if (herd.lacks_wayfinding_setup)(herd.name) => State::WayfindingSetup,
+        _ => State::Current,
+    }
 }
 
 fn local_tracker(herd: &Herd) -> Option<bool> {
@@ -951,6 +1060,7 @@ pub fn upgrade(
 pub fn pending(
     paths: &Paths,
     local_tracker: &dyn Fn(&Path) -> Option<bool>,
+    lacks_wayfinding_setup: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, Vec<&'static str>)>> {
     let defaults = lead_defaults(paths)?;
     let mut pending = vec![];
@@ -958,7 +1068,13 @@ pub fn pending(
         if super::checked_alone(&herd, paths).is_err() {
             continue;
         }
-        let ids = offered(paths, &herd, &defaults, local_tracker)?;
+        let ids = offered(
+            paths,
+            &herd,
+            &defaults,
+            local_tracker,
+            lacks_wayfinding_setup,
+        )?;
         if !ids.is_empty() {
             pending.push((herd, ids.iter().map(|m| m.id).collect()));
         }
@@ -979,6 +1095,7 @@ fn offered(
     herd: &str,
     defaults: &SwitchValues,
     local_tracker: &dyn Fn(&Path) -> Option<bool>,
+    lacks_wayfinding_setup: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<&'static Migration>> {
     let declined = load(paths, herd)?.declined;
     let file = paths.definitions.location(herd)?;
@@ -997,6 +1114,7 @@ fn offered(
                 defaults,
                 paths,
                 local_tracker,
+                lacks_wayfinding_setup,
             };
             !matches!((m.state)(&herd), State::Current)
         })
@@ -1019,9 +1137,16 @@ fn upgrade_herd(
             defaults: &defaults,
             paths,
             local_tracker: how.local_tracker,
+            lacks_wayfinding_setup: how.lacks_wayfinding_setup,
         })
     };
-    let pending = offered(paths, herd, &defaults, how.local_tracker)?;
+    let pending = offered(
+        paths,
+        herd,
+        &defaults,
+        how.local_tracker,
+        how.lacks_wayfinding_setup,
+    )?;
     if pending.is_empty() {
         writeln!(out, "herd {herd} is up to date")?;
         return Ok(());
@@ -1045,7 +1170,16 @@ fn upgrade_herd(
             .parse()
             .with_context(|| file.display().to_string())?;
         let header = format!("{} — {}", migration.id, migration.explanation);
-        let decline = match state(migration, &doc) {
+        let decline = |declined: bool, backups: &mut Backups| -> Result<()> {
+            if declined {
+                edit(paths, herd, Some(backups), |doc| {
+                    add_declined(doc, migration.id);
+                    Ok(true)
+                })?;
+            }
+            Ok(())
+        };
+        let declined = match state(migration, &doc) {
             State::Current => continue,
             State::Pending(changes, by_hand) => {
                 writeln!(out, "{header}")?;
@@ -1083,7 +1217,26 @@ fn upgrade_herd(
                 if offered.is_empty() {
                     continue;
                 }
+                let renames = migration.id == WAYFINDING_NAME;
+                let kept = || keeps_old_wayfinding_name(how.members, herd).filter(|_| renames);
+                if let Some(why) = kept() {
+                    writeln!(out, "Not applied: {why}.")?;
+                    continue;
+                }
                 if ask(input, out, "Apply?", true)? {
+                    // Held through the edit, so no feed that read the old name starts a member.
+                    let held = renames.then(|| how.members.hold_feed()).transpose();
+                    let _feed = match held {
+                        Ok(held) => held,
+                        Err(e) => {
+                            writeln!(out, "Not applied: {e:#}.")?;
+                            continue;
+                        }
+                    };
+                    if let Some(why) = kept() {
+                        writeln!(out, "Not applied: {why}.")?;
+                        continue;
+                    }
                     for change in offered {
                         let pending = |doc: &DocumentMut| state(migration, doc);
                         apply(paths, herd, &pending, change, backups, out)?;
@@ -1109,12 +1262,7 @@ fn upgrade_herd(
                     Ok(offer) => offer,
                     Err(e) => {
                         writeln!(out, "Not applied: can't render it: {e:#}")?;
-                        if ask(input, out, "Stop offering this?", false)? {
-                            edit(paths, herd, Some(backups), |doc| {
-                                add_declined(doc, migration.id);
-                                Ok(true)
-                            })?;
-                        }
+                        decline(ask(input, out, "Stop offering this?", false)?, backups)?;
                         continue;
                     }
                 };
@@ -1260,18 +1408,48 @@ fn upgrade_herd(
                     }
                 }
             }
+            State::WayfindingSetup => {
+                let setup = match (how.wayfinding_setup)(herd) {
+                    Ok(setup) => setup,
+                    Err(e) => {
+                        writeln!(out, "{header}")?;
+                        writeln!(out, "Not applied: can't work it out: {e:#}")?;
+                        continue;
+                    }
+                };
+                let applies = !setup.edits.is_empty() || !setup.creates.is_empty();
+                if !applies && setup.by_hand.is_empty() {
+                    continue;
+                }
+                writeln!(out, "{header}")?;
+                for RepoEdit { path, was, now } in &setup.edits {
+                    let shown = path.display().to_string();
+                    let diff = similar::TextDiff::from_lines(was, now);
+                    write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
+                }
+                show_elsewhere(out, &setup.creates)?;
+                if !applies {
+                    show_elsewhere(out, &setup.by_hand)?;
+                    if setup.ask_again {
+                        writeln!(out, "Run loopherd herd upgrade {herd} again once gh works.")?;
+                        continue;
+                    }
+                    ask(input, out, "Stop offering this?", false)?
+                } else if ask(input, out, "Apply?", true)? {
+                    show_elsewhere(out, &(setup.run)())?;
+                    false
+                } else {
+                    show_elsewhere(out, &setup.by_hand)?;
+                    true
+                }
+            }
             State::Tailored(by_hand) => {
                 writeln!(out, "{header}")?;
                 by_hand.show(out, "Not applied")?;
                 ask(input, out, "Stop offering this?", false)?
             }
         };
-        if decline {
-            edit(paths, herd, Some(backups), |doc| {
-                add_declined(doc, migration.id);
-                Ok(true)
-            })?;
-        }
+        decline(declined, backups)?;
     }
     Ok(())
 }
@@ -1433,6 +1611,18 @@ mod tests {
 
     use super::*;
 
+    struct NoMembers;
+
+    impl Members for NoMembers {
+        fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        fn hold_feed(&self) -> Result<Held> {
+            bail!("nothing here renames")
+        }
+    }
+
     const LED: &str = r#"# Herd h
 repo = "/src/repo"
 
@@ -1535,6 +1725,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(paths, herd, how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -1822,6 +2015,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         let mut out = vec![];
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
@@ -1856,6 +2052,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(paths, Some("h"), how, &mut vec![])
     }
@@ -1905,6 +2104,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         let mut out = vec![];
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
@@ -1928,6 +2130,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(paths, herd, how, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
@@ -1974,6 +2179,9 @@ merge = false # the human merges
             terminal: None,
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(&paths, None, how, &mut out).unwrap();
         assert_eq!(
@@ -2001,6 +2209,9 @@ merge = false # the human merges
             terminal: None,
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "herd h is up to date\n");
@@ -2054,6 +2265,9 @@ merge = false # the human merges
             terminal: None,
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(&paths, None, listing, &mut every).unwrap();
         let every = String::from_utf8(every).unwrap();
@@ -2309,6 +2523,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         let mut out = vec![];
         upgrade(paths, Some("h"), how, &mut out)?;
@@ -2558,7 +2775,7 @@ merge = false # the human merges
             fs::write(paths.herds_dir().join(format!("{herd}.toml")), &groomless).unwrap();
         }
 
-        let pending = pending(&paths, &|_| Some(false)).unwrap();
+        let pending = pending(&paths, &|_| Some(false), &|_| false).unwrap();
 
         assert_eq!(
             pending,
@@ -2586,8 +2803,8 @@ merge = false # the human merges
         );
         let (_dir, paths, fits, too_long) = herds_at_the_limit(&without, 16);
 
-        let elsewhere = pending(&paths, &|_| Some(false)).unwrap();
-        let local = pending(&paths, &|_| Some(true)).unwrap();
+        let elsewhere = pending(&paths, &|_| Some(false), &|_| false).unwrap();
+        let local = pending(&paths, &|_| Some(true), &|_| false).unwrap();
 
         assert_eq!(
             elsewhere,
@@ -2613,8 +2830,8 @@ merge = false # the human merges
         );
         let (_dir, paths, fits, too_long) = herds_at_the_limit(&without, 13);
 
-        let not_local = pending(&paths, &|_| Some(false)).unwrap();
-        let local = pending(&paths, &|_| Some(true)).unwrap();
+        let not_local = pending(&paths, &|_| Some(false), &|_| false).unwrap();
+        let local = pending(&paths, &|_| Some(true), &|_| false).unwrap();
 
         assert_eq!(
             not_local,
@@ -2640,9 +2857,9 @@ merge = false # the human merges
         );
         let (_dir, paths) = herds(&without);
 
-        let not_local = pending(&paths, &|_| Some(false)).unwrap();
-        let local = pending(&paths, &|_| Some(true)).unwrap();
-        let unreadable = pending(&paths, &|_| None).unwrap();
+        let not_local = pending(&paths, &|_| Some(false), &|_| false).unwrap();
+        let local = pending(&paths, &|_| Some(true), &|_| false).unwrap();
+        let unreadable = pending(&paths, &|_| None, &|_| false).unwrap();
 
         let offered = [(
             "h".to_string(),
@@ -2654,6 +2871,89 @@ merge = false # the human merges
             unreadable,
             [("h".to_string(), vec!["lead-follow-ups-ready"])]
         );
+    }
+
+    /// Members whose open names change between reads, as when feed runs
+    /// while an offer waits.
+    struct Joining {
+        reads: std::cell::RefCell<Vec<Vec<&'static str>>>,
+        feeding: bool,
+    }
+
+    impl Members for Joining {
+        fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
+            let now = self.reads.borrow_mut().remove(0);
+            Ok(now.into_iter().map(String::from).collect())
+        }
+
+        fn hold_feed(&self) -> Result<Held> {
+            match self.feeding {
+                true => bail!("another feed is running"),
+                false => Ok(Held::new(())),
+            }
+        }
+    }
+
+    const OLD_NAME: &str = "repo = \"/src/repo\"\n\n[template.wayfinding]\nparams = [\"id\"]\n\
+         name = \"{herd}-research-{id}\" # ours\nprompt = \"answer {id}\"\n\n\
+         [template.grill]\nparams = []\nprompt = \"g\"\n\n\
+         [template.groom]\nparams = []\nprompt = \"g\"\n\n\
+         [template.grill-batch]\nparams = []\nprompt = \"g\"\n";
+
+    fn renamed_with(paths: &Paths, members: &dyn Members) -> String {
+        let mut input = "y\n".as_bytes();
+        let mut out = vec![];
+        let how = Upgrade {
+            running_leads: &BTreeSet::new(),
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: Some(&mut input),
+            render: &render,
+            local_tracker: &|_| Some(true),
+            members,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
+        };
+        upgrade(paths, Some("h"), how, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_wayfinding_rename_keeps_the_comment_beside_the_name() {
+        let (_dir, paths) = herds(OLD_NAME);
+        let members = Joining {
+            reads: vec![vec!["h-r-1"], vec!["h-r-1"]].into(),
+            feeding: false,
+        };
+
+        renamed_with(&paths, &members);
+
+        assert_eq!(
+            text(&paths),
+            OLD_NAME.replace("{herd}-research-{id}", "{herd}-{id}-research")
+        );
+    }
+
+    #[test]
+    fn a_wayfinding_rename_is_dropped_when_a_member_joins_or_feed_runs_while_it_waits() {
+        for (joined, feeding, why) in [
+            (
+                vec!["h-research-q-01", "h-research-q-02"],
+                false,
+                "Not applied: h-research-q-01, h-research-q-02 still have the old name",
+            ),
+            (vec![], true, "Not applied: another feed is running."),
+        ] {
+            let (_dir, paths) = herds(OLD_NAME);
+            let members = Joining {
+                reads: vec![vec![], joined].into(),
+                feeding,
+            };
+
+            let printed = renamed_with(&paths, &members);
+
+            assert!(printed.contains(why), "{printed}");
+            assert_eq!(text(&paths), OLD_NAME);
+        }
     }
 
     #[test]
@@ -2678,6 +2978,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &|_, _| bail!("no origin"),
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(paths, Some("h"), how, &mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -2826,6 +3129,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         let mut out = vec![];
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
@@ -3027,6 +3333,9 @@ merge = false # the human merges
             terminal: Some(&mut input),
             render: &render,
             local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
         };
         upgrade(&paths, Some("h"), how, &mut out).unwrap();
         let printed = String::from_utf8(out).unwrap();
@@ -3226,7 +3535,7 @@ merge = false # the human merges
 
     fn offers_gh_account(herd: &str) -> bool {
         let (_dir, paths) = herds(herd);
-        let pending = pending(&paths, &|_| Some(false)).unwrap();
+        let pending = pending(&paths, &|_| Some(false), &|_| false).unwrap();
         pending.iter().any(|(_, ids)| ids.contains(&"gh-account"))
     }
 
