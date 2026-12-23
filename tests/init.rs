@@ -9734,6 +9734,43 @@ fn herd_upgrade_adds_the_wayfinding_sections_init_writes_in_the_repos_docs() {
 }
 
 #[test]
+fn herd_upgrade_adds_the_wayfinding_sections_before_a_batch_section_without_the_https_only_note() {
+    let with = [
+        "--tracker",
+        "local",
+        "--with",
+        "groom",
+        "--with",
+        "grill-batch",
+    ];
+    let routed = Fixture::new(&["acme"]);
+    assert_ok(&routed.init(&[&with[..], &["--with", "wayfinding"]].concat()));
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&with));
+    for doc in WAYFINDING_DOCS {
+        let path = fixture.repo().join(doc);
+        let written = fs::read_to_string(&path).unwrap();
+        let before = without_https_only(&written);
+        assert_ne!(before, written, "{doc}");
+        fs::write(&path, before).unwrap();
+    }
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    for doc in WAYFINDING_DOCS {
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(doc)).unwrap(),
+            without_https_only(&repo_file(&routed, doc)),
+            "{doc}\n{shown}"
+        );
+    }
+}
+
+#[test]
 fn herd_upgrade_shows_the_wayfinding_section_for_a_doc_whose_end_was_edited_by_hand() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom"]));
@@ -12708,7 +12745,7 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
             .map(|f| fs::read_to_string(fixture.herds().join(f)).unwrap())
             .collect()
     };
-    let today = read();
+    let today: Vec<String> = read().iter().map(|f| without_https_only(f)).collect();
     fixture.write_herd_fixture("github-before-gh-account.txt");
     let checks_before = fs::read_to_string(&herd_file).unwrap();
 
@@ -12776,6 +12813,66 @@ fn a_rerun_moves_the_account_named_in_prompts_written_before_gh_account() {
     }
     let merged = &herd_toml(&fixture)["template"]["issue"]["merged"];
     assert!(merged.as_str().unwrap().contains("--user bob)"), "{merged}");
+}
+
+const PUSH_AS_ACCOUNT: &str = "credential.helper='!gh auth git-credential' push";
+const HTTPS_ONLY: &str =
+    "push runs as the account over HTTPS only; over SSH, git uses the machine's SSH key.";
+
+/// `text` on one line, without the `#` that starts a comment's lines.
+fn unwrapped(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|word| *word != "#")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` as init wrote it before its pushes said they hold over HTTPS only.
+fn without_https_only(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|line| !line.contains("over HTTPS only;") && !line.contains("over SSH, git uses"))
+        .collect()
+}
+
+#[test]
+fn under_an_ssh_origin_every_push_as_the_account_says_it_holds_over_https_only() {
+    for tracker in [
+        &["--tracker", "github"][..],
+        &["--tracker", "local"],
+        &OTHER,
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.set_origin("git@github.com:acme/widgets.git");
+        let routed = ["--with", "wayfinding", "--with", "grill-batch"];
+
+        assert_ok(&fixture.init(&[tracker, &routed].concat()));
+
+        let written = unwrapped(&(fixture.herd_files() + &fixture.written()));
+        let pushes = written.matches(PUSH_AS_ACCOUNT).count();
+        assert!(pushes >= 4, "{tracker:?}: {pushes} pushes\n{written}");
+        assert_eq!(
+            written.matches(HTTPS_ONLY).count(),
+            pushes,
+            "{tracker:?}: {written}"
+        );
+    }
+}
+
+#[test]
+fn a_rerun_moves_the_account_in_a_herd_written_before_pushes_said_https_only() {
+    let fixture = Fixture::new(&["acme", "bob"]);
+    assert_ok(&fixture.init(&["--tracker", "local", "--with", "grill-batch"]));
+    let herd_file = fixture.herds().join("widgets.toml");
+    let written = fs::read_to_string(&herd_file).unwrap();
+    let before = without_https_only(&written);
+    assert_ne!(before, written);
+    fs::write(&herd_file, before).unwrap();
+
+    assert_ok(&fixture.init(&["--gh-account", "bob"]));
+
+    let comments = herd_comment_text(&fixture);
+    assert!(comments.contains("pushes as bob with"), "{comments}");
+    assert!(!comments.contains("acme with"), "{comments}");
 }
 
 /// `tests/fixtures/init/v0.2.11/` holds what v0.2.11's `init` wrote: that
