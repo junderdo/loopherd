@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{
     Authority, Backed, Backups, Change, Created, EmbeddedAuthority, Emptied, Gates, Handoffs, Held,
-    HerdPrompt, Herds, Locks, Paused, ShepherdRecord, Stored,
+    HerdPrompt, Herds, Locks, NewHerdCheck, Paused, ShepherdRecord, Stored,
 };
 use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
@@ -1029,7 +1029,13 @@ impl Herds for FoldHerds {
         Err(on_the_host("its herd files"))
     }
 
-    fn create(&self, _: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+    fn create(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[(&Path, &str)],
+        _: NewHerdCheck<'_>,
+    ) -> Result<Created> {
         Err(on_the_host("its herd files"))
     }
 

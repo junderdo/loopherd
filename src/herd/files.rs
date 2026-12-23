@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 
 use std::collections::BTreeSet;
 
-use crate::authority::{Backed, Backups, Change, Created, HerdPrompt, Herds, NoConfigDir, Stored};
+use crate::authority::{
+    Backed, Backups, Change, Created, HerdPrompt, Herds, NewHerdCheck, NoConfigDir, Stored,
+};
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
@@ -133,8 +135,18 @@ impl Herds for FileHerds {
         }
     }
 
-    fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created> {
+    fn create(
+        &self,
+        herd: &str,
+        definition: &str,
+        prompts: &[(&Path, &str)],
+        check: NewHerdCheck<'_>,
+    ) -> Result<Created> {
         let definition_file = self.location(herd)?;
+        let dir = self.dir()?;
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let _all = self.definitions_lock()?;
+        check()?;
         let mut written = NewFiles::default();
         let prompts = prompts
             .iter()
@@ -146,7 +158,11 @@ impl Herds for FileHerds {
                 return Err(e);
             }
         }
-        Ok(Created::new(move || written.undo()))
+        let (lock, bound) = (dir.join(".herds.lock"), self.lock_wait);
+        Ok(Created::new(move || {
+            let _all = wait_for(&lock, bound);
+            written.undo();
+        }))
     }
 
     fn create_prompt(&self, file: &Path, text: &str) -> Result<()> {
@@ -244,6 +260,7 @@ impl Herds for FileHerds {
     }
 
     fn delete(&self, stored: &Stored) -> Result<()> {
+        let _all = self.definitions_lock()?;
         stored.delete_resolved(self.dir()?)
     }
 }
@@ -663,6 +680,30 @@ mod tests {
             removed.starts_with(&format!("remove {prompt}: {open}")),
             "{removed}"
         );
+    }
+
+    #[test]
+    fn creating_or_deleting_a_herd_waits_for_the_definitions_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut herds = FileHerds::new(dir.path());
+        herds.lock_wait = std::time::Duration::from_millis(20);
+        let created = herds
+            .create("a", "repo = \"/r\"\n", &[], &|| Ok(()))
+            .unwrap();
+        let stored = herds.stored("a").unwrap().unwrap();
+        let held = herds.definitions_lock().unwrap();
+
+        let create = herds.create("b", "repo = \"/r\"\n", &[], &|| Ok(())).err();
+        let delete = herds.delete(&stored).err();
+
+        for refused in [create, delete] {
+            let refused = format!("{:#}", refused.expect("went ahead without the lock"));
+            assert!(refused.contains(".herds.lock"), "{refused}");
+        }
+        assert_eq!(herds.names().unwrap(), ["a"]);
+        drop(held);
+        created.undo();
+        assert!(herds.names().unwrap().is_empty());
     }
 
     #[test]

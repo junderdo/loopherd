@@ -290,7 +290,10 @@ mod tests {
 
         fn in_dir(dir: tempfile::TempDir) -> Desk {
             let authority = EmbeddedAuthority::at(dir.path());
-            authority.herds().create("alpha", DEFINITION, &[]).unwrap();
+            authority
+                .herds()
+                .create("alpha", DEFINITION, &[], &|| Ok(()))
+                .unwrap();
             Desk {
                 dir,
                 authority,

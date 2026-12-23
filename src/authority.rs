@@ -116,7 +116,15 @@ pub trait Herds: Send + Sync {
     fn update_prompt(&self, file: &Path, change: Change<'_>) -> Result<bool>;
     /// Writes a new herd: each prompt file, then `definition` as `herd`'s,
     /// making any missing folder; refuses a file that exists, writing none.
-    fn create(&self, herd: &str, definition: &str, prompts: &[(&Path, &str)]) -> Result<Created>;
+    /// `check` runs first, under the lock every definition write takes, and
+    /// its error refuses the herd.
+    fn create(
+        &self,
+        herd: &str,
+        definition: &str,
+        prompts: &[(&Path, &str)],
+        check: NewHerdCheck<'_>,
+    ) -> Result<Created>;
     /// Writes `text` as a new prompt file `file`, refusing one that exists.
     fn create_prompt(&self, file: &Path, text: &str) -> Result<()>;
     /// Removes the prompt file `file` under its lock, refusing if it no
@@ -205,6 +213,9 @@ impl Backups {
 /// A rewrite of one herd definition: given its text and where it is, as
 /// messages name it, the new text, or `None` to leave it.
 pub type Change<'a> = Box<dyn FnOnce(&str, &Path) -> Result<Option<String>> + 'a>;
+
+/// What must hold among the other definitions for a new herd to be written.
+pub type NewHerdCheck<'a> = &'a dyn Fn() -> Result<()>;
 
 /// A [`Herds`] read when the environment names no config dir.
 #[derive(Debug)]
@@ -777,7 +788,13 @@ impl Herds for NoHerds {
         Err(self.read_prompt(file).unwrap_err().into())
     }
 
-    fn create(&self, herd: &str, _: &str, _: &[(&Path, &str)]) -> Result<Created> {
+    fn create(
+        &self,
+        herd: &str,
+        _: &str,
+        _: &[(&Path, &str)],
+        _: NewHerdCheck<'_>,
+    ) -> Result<Created> {
         anyhow::bail!("no herds to write {herd}")
     }
 
@@ -1180,14 +1197,19 @@ mod tests {
     }
 
     #[test]
-    fn a_new_herd_is_written_whole_into_the_config_dir_and_undone_whole() {
+    fn a_new_herd_is_written_whole_into_the_config_dir_and_undone_to_its_lock() {
         let (state, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let config = config.path().join("loopherd");
         let authority = EmbeddedAuthority::new(state.path(), Some(&config));
 
         let created = authority
             .herds()
-            .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")])
+            .create(
+                "h",
+                "[queue]\n",
+                &[(Path::new("h-lead.md"), "lead\n")],
+                &|| Ok(()),
+            )
             .unwrap();
 
         let herds = config.join("herds");
@@ -1200,7 +1222,11 @@ mod tests {
             "lead\n"
         );
         created.undo();
-        assert!(!config.exists());
+        let left: Vec<_> = fs::read_dir(&herds)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [".herds.lock"]);
     }
 
     #[test]
@@ -1211,10 +1237,12 @@ mod tests {
         fs::write(herds.join("h.toml"), "mine\n").unwrap();
         let authority = EmbeddedAuthority::new(state.path(), Some(config.path()));
 
-        let refused =
-            authority
-                .herds()
-                .create("h", "[queue]\n", &[(Path::new("h-lead.md"), "lead\n")]);
+        let refused = authority.herds().create(
+            "h",
+            "[queue]\n",
+            &[(Path::new("h-lead.md"), "lead\n")],
+            &|| Ok(()),
+        );
 
         let message = refused.err().unwrap().to_string();
         assert_eq!(message, format!("write {}", herds.join("h.toml").display()));
