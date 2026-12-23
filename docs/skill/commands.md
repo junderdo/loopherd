@@ -12,9 +12,11 @@ refuses.
   (fails), running a binary other than PATH's (warns), herdr unreachable
   on its socket, silent for 5s, or older than 0.9.5 (fails). The loopherd
   herdr plugin missing, disabled, or at another version than loopherd
-  warns only. A newer loopherd release than the running one warns, naming
-  `loopherd update, then herdr plugin update loopherd`; the lookup gives up
-  after 5s, says nothing when it fails, and is skipped with
+  warns only; a plugin pinned to a tag moves by the `herdr plugin install …
+  --ref v<version>` doctor names, never by `herdr plugin update`. A newer
+  loopherd release than the running one warns, naming `loopherd update, then
+  any herdr plugin command it prints`; the lookup gives up after 5s, says
+  nothing when it fails, and is skipped with
   `doctor.release_check = false` in `config.toml`, or when `config.toml`
   can't be read or parsed. A
   `config.toml` or `[notify]` that doesn't load fails; unset lead

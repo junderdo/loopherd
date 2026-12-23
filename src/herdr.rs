@@ -111,6 +111,11 @@ pub struct Plugin {
     pub version: String,
     /// The directory `herdr plugin link` registered; `None` when installed.
     pub linked: Option<PathBuf>,
+    /// The GitHub `owner/repo` it was installed from, as typed.
+    pub repo: Option<String>,
+    /// The ref `herdr plugin install --ref` pinned it to, which
+    /// `herdr plugin update` refetches and never leaves.
+    pub pinned: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -688,6 +693,9 @@ struct PluginJson {
 #[derive(Deserialize)]
 struct PluginSourceJson {
     kind: String,
+    owner: Option<String>,
+    repo: Option<String>,
+    requested_ref: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1268,6 +1276,9 @@ impl Herdr for CliHerdr {
                 enabled: p.enabled,
                 version: p.version,
                 linked: (p.source.kind == "local").then_some(p.plugin_root),
+                repo: (p.source.owner.zip(p.source.repo))
+                    .map(|(owner, repo)| format!("{owner}/{repo}")),
+                pinned: p.source.requested_ref,
             }))
     }
 

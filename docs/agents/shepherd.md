@@ -13,8 +13,9 @@ after `loopherd init` is "Setting up a project" in `loopherd --skill
 Start with `loopherd doctor`, as `loopherd --skill --section shepherd`
 says, and relay any failure to the human with the fix it names. `scripts/install` also runs it
 last, so a failure there is the same report. A `release` warning means a newer
-loopherd is out: recommend the human run `loopherd update`, then `herdr plugin
-update loopherd`, and restart any open `loopherd view`; don't run them yourself.
+loopherd is out: recommend the human run `loopherd update`, then any `herdr
+plugin` command it prints, and restart any open `loopherd view`; don't run them
+yourself.
 When `claude --version` is newer than D173's "Last passed on", run its
 upgrade check ([D173](../decisions/D173.md), end of Why). If the grep prints
 the WARN, the check passed: file an `impl:chore` card to bump "Last passed on"
