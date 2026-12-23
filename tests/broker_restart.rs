@@ -382,6 +382,59 @@ fn broker_restart_with_no_broker_running_starts_one() {
     assert!(world.serving());
 }
 
+/// Owes lead-k's broker a restart for `path`, as a keep of its changed `PATH` does.
+fn owe(world: &World, path: &str) -> std::path::PathBuf {
+    let owed = world.config().join("broker/lead-k.restart-owed");
+    fs::create_dir_all(owed.parent().unwrap()).unwrap();
+    fs::write(&owed, serde_json::json!(path).to_string()).unwrap();
+    owed
+}
+
+fn wait_until_paid(owed: &Path) {
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while owed.exists() {
+        assert!(Instant::now() < given_up, "the restart is still owed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_broker_pays_off_a_restart_owed_for_the_path_its_launch_record_keeps() {
+    let world = World::new();
+    let kept = path_with([world.root.path().join("bin")]);
+    let kept = kept.to_str().unwrap();
+    let owed = owe(&world, kept);
+
+    let _broker = Broker::start_with_path(
+        world.loopherd(None, &[]),
+        &world.config(),
+        "lead-k",
+        "k",
+        kept,
+    );
+
+    wait_until_paid(&owed);
+}
+
+#[test]
+fn broker_restart_clears_a_restart_owed_for_a_path_never_kept() {
+    let world = World::new();
+    let kept = path_with([world.root.path().join("bin")]);
+    let _broker = Broker::start_with_path(
+        world.loopherd(None, &[]),
+        &world.config(),
+        "lead-k",
+        "k",
+        kept.to_str().unwrap(),
+    );
+    let owed = owe(&world, "/never/kept");
+
+    let out = world.run(None, &["broker-restart", "lead-k"]);
+
+    assert!(out.status.success(), "{out:?}");
+    wait_until_paid(&owed);
+}
+
 #[test]
 fn a_broker_starts_and_can_say_why_it_failed_while_the_temp_dir_is_unusable() {
     let world = World::new();
