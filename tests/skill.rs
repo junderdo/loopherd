@@ -971,6 +971,8 @@ fn only_the_humans_shepherd_claims_its_name_at_session_start() {
         "run `loopherd shepherd claim --split <herd>... [--name <name>]` with the herds they \
          name",
         "Exit 5: another shepherd took the name while you started; stop and tell the human",
+        "Exit 6: herdr can't be read, so a shepherd may already run; ask the human before \
+         acting as one",
         "Any other exit is an error it prints; relay it to the human",
     ] {
         assert!(naming.contains(rule), "{rule}\n{naming}");
