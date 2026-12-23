@@ -22,6 +22,11 @@ impl DeadlineStream {
         self.deadline = None;
         self.tcp.set_read_timeout(Some(timeout))
     }
+
+    /// Every read from here shares `deadline`.
+    pub fn end_reads_at(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
 }
 
 impl Read for DeadlineStream {
