@@ -5,6 +5,7 @@ mod brokers;
 mod common;
 mod fakes;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -180,21 +181,44 @@ impl Laptop {
         serde_json::from_slice(&fs::read(self.state().join("ledger.json")).unwrap()).unwrap()
     }
 
-    /// The files under the state dir named for `member`.
-    fn files_of(&self, member: &str) -> Vec<PathBuf> {
-        let mut found = vec![];
-        let mut dirs = vec![self.state()];
+    /// Every file on this machine and its bytes: loopherd's state and config,
+    /// and the home and repo beside them.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut dirs = vec![self.root.path().to_path_buf()];
         while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if entry.file_name().to_string_lossy().starts_with(member) {
-                    found.push(path);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    found.insert(path, bytes);
                 }
             }
         }
         found
+    }
+
+    /// The files written, added or removed since [`Laptop::files`] gave `before`.
+    fn changed_since(&self, before: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+        let now = self.files();
+        let paths = before
+            .keys()
+            .chain(now.keys().filter(|p| !before.contains_key(*p)));
+        paths
+            .filter(|path| before.get(*path) != now.get(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// The files under the state dir named for `member`.
+    fn files_of(&self, member: &str) -> Vec<PathBuf> {
+        let named = |path: &PathBuf| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            path.starts_with(self.state()) && name.starts_with(member)
+        };
+        self.files().into_keys().filter(named).collect()
     }
 
     fn outbox(&self) -> Vec<Value> {
@@ -818,6 +842,14 @@ fn a_joined_machine_runs_the_restart_of_its_own_worker_here() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// What a joined machine says to a `restart` only the herd's host runs.
+fn restart_refusal() -> String {
+    format!(
+        "loopherd restart: `restart` runs on the herd's host; this machine is joined to {URL} \
+         (D277)\n"
+    )
+}
+
 #[test]
 fn a_joined_machine_refuses_to_restart_a_desktop_member_or_itself_outside_its_own_lead() {
     let mut desktop = desktop_member("lead-alpha");
@@ -825,6 +857,13 @@ fn a_joined_machine_refuses_to_restart_a_desktop_member_or_itself_outside_its_ow
     desktop["pr-1"] = desktop_member("pr-1")["pr-1"].take();
     let laptop = Laptop::new(desktop);
     succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let before = laptop.files();
+    for written in ["ledger.json", "authority/outbox/alpha.jsonl"] {
+        assert!(
+            !before[&laptop.state().join(written)].is_empty(),
+            "{written}"
+        );
+    }
 
     for args in [
         ["restart", "lead-alpha"],
@@ -837,14 +876,54 @@ fn a_joined_machine_refuses_to_restart_a_desktop_member_or_itself_outside_its_ow
 
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            format!(
-                "loopherd restart: `restart` runs on the herd's host; this machine is joined \
-                 to {URL} (D277)\n"
-            ),
+            restart_refusal(),
             "{args:?}"
         );
         assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            laptop.changed_since(&before),
+            Vec::<PathBuf>::new(),
+            "{args:?}"
+        );
     }
+}
+
+#[test]
+fn a_joined_machine_refuses_its_shepherds_restart_of_itself_and_changes_nothing() {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    // All an armed restart needs: this test process recorded as the
+    // shepherd's Claude, the prompt hook, and a handoff.
+    let record = json!({
+        "pane": "w1:p-shepherd", "socket": "/run/laptop/herdr.sock", "process": alive(),
+        "session": "s-1", "at": "2026-12-19T09:00:00Z", "used": false,
+    });
+    fs::write(laptop.state().join("shepherd.json"), record.to_string()).unwrap();
+    let claude_dir = laptop.root.path().join("claude").display().to_string();
+    let settings = format!("{claude_dir}/settings.json");
+    let claude = std::process::id().to_string();
+    let in_shepherd = [
+        ("HERDR_PANE_ID", "w1:p-shepherd"),
+        ("CLAUDE_PID", &claude),
+        ("CLAUDE_CONFIG_DIR", &claude_dir),
+    ];
+    let install = ["install-hook", "--settings", &settings];
+    succeeded(&laptop.run_in(&in_shepherd, &install, ""));
+    // It lands in the shepherd's handoffs only from a pane read as the shepherd's.
+    succeeded(&laptop.run_in(&in_shepherd, &["handoff"], "## Next\n"));
+    assert!(
+        laptop
+            .state()
+            .join("handoffs/shepherd/handoff.md")
+            .is_file()
+    );
+    let before = laptop.files();
+
+    let out = laptop.run_in(&in_shepherd, &["restart", "--self"], "");
+
+    assert_eq!(String::from_utf8_lossy(&out.stderr), restart_refusal());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(laptop.changed_since(&before), Vec::<PathBuf>::new());
 }
 
 /// Herdr with an idle `lead-alpha-laptop`, whose `/clear` records session `s2`

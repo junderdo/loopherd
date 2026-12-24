@@ -400,7 +400,9 @@ printed and exits with its code:
   **`loopherd resume <herd>`** or `--all`: one request per herd.
 - **`loopherd herd get <herd> <key>`** prints the value in the host's herd
   file ([D411](decisions/D411.md)). It waits its turn behind a request the
-  host is running, such as a long feed.
+  host is running, such as a long feed, but gives up after 15 seconds,
+  saying the herd's host isn't answering. It never prints this machine's
+  synced copy instead ([D482](decisions/D482.md)).
 
 ```text
 $ loopherd pause alpha --reason lunch
@@ -408,8 +410,8 @@ alpha now paused since 2026-12-17T12:00:00Z — lunch
 ```
 
 A command that loses its connection sends its request again, and the host
-still runs it only once. One that gets no answer in 10 minutes stops
-waiting; the host still runs it, and `watch` shows when it's done.
+still runs it only once. One other than `herd get` that gets no answer in
+10 minutes stops waiting; the host still runs it, and `watch` shows when it's done.
 
 A joined machine runs its own members of the host's herds
 ([D328](decisions/D328.md)): `loopherd add <herd> <template> <param>…` or

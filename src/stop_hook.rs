@@ -15,6 +15,7 @@ use crate::continuation::{follow_recorded, live_for};
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::process::{self, Claim, Procs};
 use crate::report::{Background, Body, Entry, Mailboxes, Stop, Tally, Unknown, member_of_own_pane};
+use crate::restart::CLEAR_LANDED;
 use crate::shepherd_resume::{Place, StopAt};
 
 /// Where the hook runs: `$HERDR_PANE_ID`, `$HERDR_SOCKET_PATH` and the Claude
@@ -189,6 +190,10 @@ fn settle(
     stop.context = check.measured.map(|m| m.tokens);
     stop.limit = check.measured.map(|m| m.limit);
     stop.window = check.window;
+    // Whatever session it stopped in, one a /clear started before is no longer fresh.
+    if let Err(e) = mailboxes.marks().remove(&name, CLEAR_LANDED) {
+        warn(format!("{name}'s last /clear stays noted: {e:#}"));
+    }
     mailboxes.append(&name, &Entry::new(now, Body::Stop(stop)))?;
     Ok(Some(Stopped::Filed(name)))
 }
@@ -649,6 +654,25 @@ mod tests {
         );
         assert_eq!(who.as_deref(), Some("lh-1"));
         assert!(mailbox(dir.path(), "lh-1").contains(r#""session":"sess-a""#));
+    }
+
+    /// A `/branch` the SessionStart hook missed reaches the ledger only here.
+    #[test]
+    fn only_a_recorded_stop_drops_the_mark_of_the_session_a_clear_started() {
+        for (stopped_in, kept) in [("sess-a", false), ("sess-b", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mailboxes = FileMailboxes::at(dir.path());
+            let marks = mailboxes.marks();
+            marks.write("lh-1", CLEAR_LANDED, "sess-a").unwrap();
+            run(
+                &in_session(Some("sess-a")),
+                dir.path(),
+                "w1:p1",
+                Some(SOCKET),
+                &stop_from(stopped_in),
+            );
+            assert_eq!(marks.exists("lh-1", CLEAR_LANDED), kept, "{stopped_in}");
+        }
     }
 
     #[test]

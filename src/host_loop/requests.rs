@@ -586,7 +586,7 @@ impl Done {
         }
     }
 
-    #[cfg(test)]
+    /// The answer to a request refused as `host` isn't connected.
     pub fn not_connected(host: &str) -> Done {
         Done::unreached(&LogError::HostNotConnected(host.into()))
     }
@@ -3541,6 +3541,7 @@ mod tests {
         let mut requests = joined_as_laptop(&host);
         for (n, mut request) in [
             json!({"verb": "restart", "force": true}),
+            json!({"verb": "restart", "force": true, "resume_only": true}),
             json!({"verb": "retire", "close": true, "force": true}),
             json!({"verb": "release", "keep_branch": false, "drop_branch": true}),
         ]
@@ -3562,13 +3563,14 @@ mod tests {
         let answers = codes(&host, "alpha");
         for ((code, said), flag) in answers.iter().zip([
             "refused: restart --force",
+            "refused: restart --force",
             "refused: retire --force",
             "refused: release --drop-branch",
         ]) {
             assert_eq!(*code, 2, "{answers:?}");
             assert!(said.starts_with(flag), "{answers:?}");
         }
-        assert_eq!(answers.len(), 3);
+        assert_eq!(answers.len(), 4);
         let entries = host.desk().authority.ledger().entries().unwrap();
         assert!(!entries["lh-1"].retired);
         assert!(host.herdr.prompts().is_empty());
@@ -3618,6 +3620,45 @@ mod tests {
             assert_eq!(owners, Some(pair[0].1.as_str()), "{answers:?}");
         }
         assert_eq!(answers.len(), 4);
+    }
+
+    #[test]
+    fn a_leads_resume_prompt_only_restart_sent_here_runs_as_one_and_never_offers_it_force() {
+        let host = Host::new();
+        let handoff = host.state().join("handoffs/lh-1/handoff.md");
+        std::fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        std::fs::write(handoff, "at step 3").unwrap();
+        let mut authority = host.desk().authority;
+        let in_old = &mut |r: &mut AgentRecord| {
+            r.socket = host.herdr.socket();
+            r.session_id = Some("old".into());
+            Ok(())
+        };
+        authority.ledger_mut().update("lh-1", in_old).unwrap();
+        for entry in [
+            json!({"at": "2026-12-17T01:00:00Z", "kind": "handoff", "text": "h"}),
+            json!({"at": "2026-12-17T01:01:00Z", "kind": "stop", "session": "old", "crons": 0,
+                   "background": {"shells": 0, "subagents": 0, "other": 0}}),
+        ] {
+            let entry: Entry = serde_json::from_value(entry).unwrap();
+            authority.mailboxes().append("lh-1", &entry).unwrap();
+        }
+        let mut requests = joined_as_laptop(&host);
+        let request = json!({"kind": "request", "verb": "restart", "member": "lh-1",
+                             "force": false, "resume_only": true, "lead": "lead-alpha"});
+        host.send("alpha", "lead-1", to_laptop_as("owner", request));
+
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let answers = codes(&host, "alpha");
+        assert_eq!(answers.len(), 1);
+        // A plain restart would have sent /clear instead.
+        assert!(
+            answers[0].1.starts_with("nothing shows lh-1 was cleared"),
+            "{answers:?}"
+        );
+        assert!(!answers[0].1.contains("--force"), "{answers:?}");
+        assert!(host.herdr.prompts().is_empty());
     }
 
     #[test]

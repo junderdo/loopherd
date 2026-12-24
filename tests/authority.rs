@@ -752,6 +752,47 @@ fn a_joined_laptops_stats_report_from_the_authoritys_log_not_its_own_files() {
     assert_eq!(err, "loopherd stats: no herd gamma\n");
 }
 
+#[test]
+fn a_joined_laptops_stats_and_herd_get_fail_without_local_data_once_serve_stops() {
+    let desktop = desktop_with_a_herd();
+    let laptop = Machine::new();
+    let (served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    // Both kinds of local data a fallback could print: the synced copy and the laptop's own files.
+    status_once(&laptop, "working");
+    let own_herds = laptop.config().join("herds");
+    std::fs::create_dir_all(&own_herds).unwrap();
+    std::fs::write(own_herds.join("alpha.toml"), "repo = \"/laptops\"\n").unwrap();
+    let own = r#"{"pr-9": {"name": "pr-9", "pane_id": "w1:p9", "session_id": "s9",
+        "repo": "/laptop/r", "worktree": null, "workspace": "w1", "prompt": null,
+        "prompt_sent": true, "created": "2026-12-19T00:00:00Z", "herd": "alpha",
+        "host": "laptop"}}"#;
+    std::fs::write(laptop.state().join("ledger.json"), own).unwrap();
+    for args in [&["stats"][..], &["herd", "get", "alpha", "repo"]] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+    }
+
+    drop(served);
+
+    for args in [
+        &["stats"][..],
+        &["stats", "--json"],
+        &["herd", "get", "alpha", "repo"],
+    ] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{args:?}: {err}");
+        let unreachable = format!(
+            "loopherd {}: list the authority's herds: the authority is unreachable: ",
+            args[0]
+        );
+        assert!(err.starts_with(&unreachable), "{args:?}: {err}");
+        for local in ["/r", "/laptops", "lh-1", "pr-9"] {
+            assert!(!err.contains(local), "{args:?}: {err}");
+        }
+    }
+}
+
 /// The desktop's ledger record of `name` once `holds` is true of it, within twenty seconds.
 fn desktop_record_once(desktop: &Machine, name: &str, holds: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
@@ -889,6 +930,22 @@ fn once_connected(machine: &Machine, args: &[&str]) {
     }
 }
 
+/// Returns once `machine` sees each of `herds` on its authority, within ten seconds:
+/// `serve` answers before it has published its herds, and a watch reads only
+/// those published when it starts.
+fn once_published(machine: &Machine, herds: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let (out, err, _) = machine.run_loopherd(&["herds"], "");
+        let published = |herd: &&str| out.lines().any(|l| l.split(' ').next() == Some(*herd));
+        if herds.iter().all(published) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `loopherd status` on `machine` once a line of it satisfies `shows`, within ten seconds.
 fn status_line(machine: &Machine, shows: impl Fn(&str) -> bool) -> String {
     let start = Instant::now();
@@ -942,6 +999,96 @@ fn while_a_laptop_hosting_a_herd_is_away_its_requests_are_refused_and_each_statu
     assert!(since.is_string(), "{json}");
     assert!(paused_while_away);
     assert_eq!(back, "alpha: hosted on alices");
+}
+
+/// Stops or continues `process` without ending it, as `signal` names.
+#[cfg(unix)]
+fn signal(process: &Served, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &process.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill {signal}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_herd_get_says_soon_when_the_herds_host_isnt_answering() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    status_showing(&other, "host", "alices");
+    let get = ["herd", "get", "alpha", "repo"];
+    once_connected(&other, &get);
+
+    signal(&hosting, "-STOP");
+    let started = Instant::now();
+    let (out, err, code) = other.run_loopherd(&get, "");
+    let took = started.elapsed();
+    drop(hosting);
+    status_line(&other, |line| line.contains("on alices, unreachable since"));
+    let stopped = other.run_loopherd(&get, "");
+
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert_eq!(
+        err,
+        "loopherd herd: herd alpha's host isn't answering: nothing from alices in 15s; \
+         start `loopherd host` there if it has stopped, or try again later if it is busy \
+         with a long request, such as a feed\n"
+    );
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert_eq!(
+        stopped,
+        (
+            String::new(),
+            "refused: host alices is not connected\n\
+             herd alpha's host isn't answering; start `loopherd host` on alices\n"
+                .into(),
+            Some(2)
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_joined_herd_get_behind_a_long_feed_on_serve_gives_up_saying_the_host_may_be_busy() {
+    let desktop = desktop_with_a_herd();
+    let feeding = desktop.0.path().join("feeding");
+    let source = format!("touch '{}'; sleep 30", feeding.display());
+    let herd = format!(
+        "repo = \"/\"\n[queue]\nsource = {source:?}\ntemplate = \"pr\"\nmax = 1\n\
+         [template.pr]\nparams = [\"n\"]\nname = \"pr-{{n}}\"\nprompt = \"go\"\n"
+    );
+    std::fs::write(desktop.config().join("herds/alpha.toml"), herd).unwrap();
+    let laptop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    join_from(&laptop, &desktop, &url);
+    let feed = laptop
+        .loopherd(&["feed", "alpha", "--dry-run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _feed = Served(feed);
+    let start = Instant::now();
+    while !feeding.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no feed ran");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "get", "alpha", "repo"], "");
+
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "loopherd herd: herd alpha's host isn't answering: nothing from {url} in 15s; \
+             it may be busy with a long request, such as a feed, so try again later\n"
+        )
+    );
 }
 
 /// A certificate authority that a test's machines can trust, standing in for the public roots.
@@ -1779,6 +1926,7 @@ impl LaptopWithOverdueLeads {
         let (served, url) = serve(&desktop);
         let laptop = Machine::new();
         join_from(&laptop, &desktop, &url);
+        once_published(&laptop, &["alpha", "beta"]);
         std::fs::create_dir_all(laptop.state()).unwrap();
         let start: u64 = fakes::own_start().parse().unwrap();
         let lead = |herd: &str| {

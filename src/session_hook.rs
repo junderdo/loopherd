@@ -106,7 +106,8 @@ pub fn session_hook(
     Ok(Some(member.name.clone()))
 }
 
-fn parse(input: &[u8]) -> Option<(String, String)> {
+/// The source and session of a SessionStart hook's `input`.
+pub fn parse(input: &[u8]) -> Option<(String, String)> {
     let input: Value = serde_json::from_slice(input).ok()?;
     let source = input.get("source")?.as_str()?;
     let session = input.get("session_id")?.as_str()?;
