@@ -3713,6 +3713,11 @@ args = ["--model", "opus"]
                 "template pr: param name is a built-in placeholder",
             ),
             (
+                "repo = \"/r\"\n[template.pr]\nparams = [\"shepherd\"]\nprompt = \"go\"\n"
+                    .to_string(),
+                "template pr: param shepherd is a built-in placeholder",
+            ),
+            (
                 format!("repo = \"/r\"\n{template}branch = \"b\"\nworktree = \"w\"\n"),
                 "template pr: set one of branch and worktree, not both",
             ),
