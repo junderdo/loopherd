@@ -2621,7 +2621,8 @@ max = 3
         std::fs::remove_file(mail.path().join("old/mailbox.jsonl")).unwrap();
         std::fs::create_dir(mail.path().join("old/mailbox.jsonl")).unwrap();
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
-        let terminal = render_at(&app, now, 400, 30);
+        let path = mail.path().join("old/mailbox.jsonl");
+        let terminal = render_fitting(&app, now, 400, 30, &path);
         assert_eq!(
             banner(&terminal),
             "⚑ 1 question · 1 blocked — c question, b blocked"
@@ -2631,7 +2632,6 @@ max = 3
             shown.contains(&"warning: a: no mailbox".to_string()),
             "{shown:#?}"
         );
-        let path = mail.path().join("old/mailbox.jsonl");
         let path = path.display();
         let warning = format!(
             "warning: old: unreadable {path}: isn't a plain file; \
@@ -2647,7 +2647,7 @@ max = 3
         let flat = mail.path().join("old.jsonl");
         std::fs::create_dir(&flat).unwrap();
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
-        let shown = text(&render_at(&app, now, 400, 30));
+        let shown = text(&render_fitting(&app, now, 400, 30, &flat));
         let flat = flat.display();
         let warning = format!(
             "warning: old: unreadable {flat}: isn't a plain file; \
@@ -2669,8 +2669,8 @@ max = 3
         let authority = MemAuthority::new(ledger.clone()).with_mailboxes(mail.path());
         app.apply(serve(request, &herdr, &authority, &dirs(local.path())), now)
             .unwrap();
-        let shown = text(&render_at(&app, now, 400, 30));
         let path = local.path().join("old/mailbox.jsonl");
+        let shown = text(&render_fitting(&app, now, 400, 30, &path));
         let path = path.display();
         let warning = format!(
             "warning: old: unreadable {path}: isn't a plain file; \
@@ -2687,7 +2687,7 @@ max = 3
         let flat = mail.path().join("old.jsonl");
         std::fs::create_dir(&flat).unwrap();
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
-        let shown = text(&render_at(&app, now, 400, 30));
+        let shown = text(&render_fitting(&app, now, 400, 30, &flat));
         let flat = flat.display();
         let warning = format!(
             "warning: old: unreadable {flat}: isn't a plain file; \
@@ -2764,6 +2764,19 @@ max = 3
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f, now)).unwrap();
         terminal
+    }
+
+    /// [`render_at`], widened by twice `path`'s length, so a line naming it up to
+    /// twice never wraps however long the test's temp dir is.
+    fn render_fitting(
+        app: &App,
+        now: Instant,
+        width: u16,
+        height: u16,
+        path: &std::path::Path,
+    ) -> Terminal<TestBackend> {
+        let path = u16::try_from(path.as_os_str().len()).unwrap();
+        render_at(app, now, width + 2 * path, height)
     }
 
     fn lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
@@ -5472,7 +5485,8 @@ max = 3
             t0 + Duration::from_secs(2),
         );
 
-        let terminal = render_at(&app, t0 + Duration::from_secs(182), 120, 24);
+        let later = t0 + Duration::from_secs(182);
+        let terminal = render_fitting(&app, later, 120, 24, worktree.path());
 
         let shown = pane_text(&terminal, "b");
         let worktree = format!("worktree {}", worktree.path().display());
