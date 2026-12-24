@@ -21,6 +21,7 @@ LABELS=(
   "need-human orange"
   "blocked red_dark"
   "herd:loopherd-core yellow"
+  "herd:loopherd-cloud sky"
 )
 
 usage() {
