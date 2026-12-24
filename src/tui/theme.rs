@@ -111,8 +111,8 @@ const CATPPUCCIN: Colors = Colors {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Palette {
     #[default]
-    PurpleOrange,
     Phosphor,
+    PurpleOrange,
     Catppuccin,
     /// The theme herdr's own config names, read when the view turns to it.
     Herdr,
@@ -120,16 +120,16 @@ pub enum Palette {
 
 impl Palette {
     pub const ALL: [Palette; 4] = [
-        Palette::PurpleOrange,
         Palette::Phosphor,
+        Palette::PurpleOrange,
         Palette::Catppuccin,
         Palette::Herdr,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
-            Palette::PurpleOrange => "purple-orange",
             Palette::Phosphor => "phosphor",
+            Palette::PurpleOrange => "purple-orange",
             Palette::Catppuccin => "catppuccin",
             Palette::Herdr => "herdr",
         }
@@ -144,8 +144,8 @@ impl Palette {
     /// Its colors, with `herdr_config` read for [`Palette::Herdr`].
     fn colors(self, herdr_config: Option<&Path>) -> Result<Colors, String> {
         match self {
-            Palette::PurpleOrange => Ok(PURPLE_ORANGE),
             Palette::Phosphor => Ok(PHOSPHOR),
+            Palette::PurpleOrange => Ok(PURPLE_ORANGE),
             Palette::Catppuccin => Ok(CATPPUCCIN),
             Palette::Herdr => herdr::colors(herdr_config),
         }
@@ -186,8 +186,8 @@ impl Theme {
         };
         Theme {
             depth,
-            palette: Palette::PurpleOrange,
-            colors: PURPLE_ORANGE,
+            palette: Palette::Phosphor,
+            colors: PHOSPHOR,
         }
     }
 
@@ -202,10 +202,10 @@ impl Theme {
         let (colors, warning) = match palette.colors(herdr_config) {
             Ok(colors) => (colors, None),
             Err(e) => (
-                PURPLE_ORANGE,
+                PHOSPHOR,
                 Some(format!(
                     "view.theme: {e}; using {}",
-                    Palette::PurpleOrange.name()
+                    Palette::Phosphor.name()
                 )),
             ),
         };
@@ -566,9 +566,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_palette_is_purple_orange_and_next_cycles_through_all_four() {
+    fn the_default_palette_is_phosphor_and_next_cycles_through_all_four() {
         let theme = Theme::from_env(Some("truecolor"), false);
-        assert_eq!(theme.palette(), Palette::PurpleOrange);
+        assert_eq!(theme.palette(), Palette::Phosphor);
+        assert_eq!(theme, theme.in_palette(Palette::Phosphor, None).0);
         let names: Vec<&str> = std::iter::successors(Some(theme.palette()), |p| Some(p.next()))
             .take(5)
             .map(Palette::name)
@@ -576,11 +577,11 @@ mod tests {
         assert_eq!(
             names,
             [
-                "purple-orange",
                 "phosphor",
+                "purple-orange",
                 "catppuccin",
                 "herdr",
-                "purple-orange"
+                "phosphor"
             ]
         );
     }
@@ -592,7 +593,7 @@ mod tests {
         }
         let err = "solarized".parse::<Palette>().unwrap_err();
         assert!(
-            err.contains("purple-orange, phosphor, catppuccin, herdr"),
+            err.contains("phosphor, purple-orange, catppuccin, herdr"),
             "{err}"
         );
     }

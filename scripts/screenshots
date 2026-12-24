@@ -34,7 +34,7 @@ FIXTURES = REPO / "tests/fixtures/screenshots"
 README_IMAGE = REPO / "docs/images/loopherd-view.png"
 SESSION = "loopherd-screenshots"
 # The palettes of src/tui/theme.rs, the default first.
-THEMES = ["purple-orange", "phosphor", "catppuccin", "herdr"]
+THEMES = ["phosphor", "purple-orange", "catppuccin", "herdr"]
 # Each layout's file name stem, and its terminal's columns and rows.
 LAYOUTS = {
     "herdr": ("herdr-shepherd-view", 200, 41),
