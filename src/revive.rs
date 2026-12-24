@@ -229,7 +229,7 @@ pub fn revive(
                         );
                     }
                     // It runs the session recorded, not one an unseen /clear left it in.
-                    if let Err(e) = forget_clear(req, &record.name) {
+                    if let Err(e) = restart::forget_clear(&*req.mailboxes, &record.name) {
                         warnings.push(format!("a timed-out restart's /clear stays noted: {e:#}"));
                     }
                     match ledger.started(&*req.mailboxes, &record.name, SystemTime::now(), true) {
@@ -406,10 +406,6 @@ fn restart_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
         true => restart::take(&req.paths.state, name, "restart"),
         false => restart::take_for_revive(&req.paths.state, name),
     }
-}
-
-fn forget_clear(req: &ReviveRequest, name: &str) -> Result<()> {
-    restart::forget_clear(&req.paths.state, name)
 }
 
 fn restarted(
@@ -3955,14 +3951,14 @@ mod tests {
         hand_off(&req, "w-1", None);
         let alive = herdr().with_live_agent(Some("w-1"), Some("sess-w-1"), "w1:p4");
         restart_unmoved(&alive, &mut ledger, &req, "w-1", false).unwrap_err();
-        let noted = req.paths.state.join("restarts/w-1.cleared");
-        assert!(noted.exists());
+        let noted = || req.mailboxes.marks().exists("w-1", restart::CLEAR_SENT);
+        assert!(noted());
 
         let (out, code) = run(&herdr(), &mut ledger, &req);
 
         assert!(out.starts_with("resumed w-1 "), "{out}");
         assert_eq!(code, 0, "{out}");
-        assert!(!noted.exists());
+        assert!(!noted());
     }
 
     #[test]

@@ -4288,7 +4288,7 @@ fn run_session_hook(authority: Result<impl Authority>) -> Result<i32> {
         );
     }
     let listing = background::Listing::within(background::LIST_TIMEOUT);
-    session_hook::session_hook(
+    let moved = session_hook::session_hook(
         authority.ledger_mut(),
         &process::ProcFs,
         &pane,
@@ -4297,6 +4297,11 @@ fn run_session_hook(authority: Result<impl Authority>) -> Result<i32> {
         &|session, repo| listing.backgrounded(session, repo),
         &mut |warning| eprintln!("loopherd session-hook: {warning}"),
     )?;
+    if let Some(name) = moved
+        && let Err(e) = restart::session_started(authority.mailboxes(), &name, &input)
+    {
+        eprintln!("loopherd session-hook: warning: {e:#}");
+    }
     Ok(0)
 }
 

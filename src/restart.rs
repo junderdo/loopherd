@@ -206,7 +206,7 @@ pub fn restart(
     // Moved aside once the new session is confirmed, so no later restart resumes from it.
     let aside = req.handoffs.set_aside(name, &handoff)?;
     // One left behind is older than the next handoff, so it counts for nothing.
-    let _ = forget_clear(req.state, name);
+    let _ = forget_clear(req.mailboxes, name);
     let read = aside.prev;
     let shell = (current.pane_id != agent.pane_id && current.env_pane_id.is_none())
         .then(|| (req.pane_shell)(&agent.pane_id));
@@ -271,10 +271,11 @@ fn clear(
     let name = req.name;
     let old_live = old.as_deref().map(req.live);
     count_clear(req.state, name)?;
-    // Noted before it's sent, so a restart killed while it waits still leaves it.
-    note_clear(req.state, name, old.as_deref())?;
+    // Marked before it's sent, so a restart killed while it waits still leaves it.
+    let marks = req.mailboxes.marks();
+    marks.write(name, CLEAR_SENT, old.as_deref().unwrap_or_default())?;
     if let Err(e) = herdr.prompt(name, "/clear") {
-        let _ = forget_clear(req.state, name);
+        let _ = forget_clear(req.mailboxes, name);
         return Err(e);
     }
     let new = wait_for_new_session(ledger, name, old.as_deref(), old_live, req);
@@ -288,7 +289,7 @@ fn clear(
                 .contains(CLEAR_DIALOG)
         });
         if shows_dialog {
-            let _ = forget_clear(req.state, name);
+            let _ = forget_clear(req.mailboxes, name);
             bail!(
                 "{e:#}: {name}'s pane {pane} shows Claude's \"{CLEAR_DIALOG}\" dialog, so it was in a subagent's view. \
                  No handoff prompt was sent and the handoff is still at {}. Pick Cancel, switch the pane back to the \
@@ -309,7 +310,8 @@ fn clear(
 
 /// Refuses a `resume_only` restart, unless forced, when nothing shows `req.name`
 /// was cleared since `handoff`: no restart sent a `/clear` it didn't see land,
-/// and the ledger's session is still the one its last stop ran in. Otherwise
+/// and the ledger's session isn't one the SessionStart hook saw a `/clear`
+/// start since its last stop; a `/branch` or `/resume` moves it too. Otherwise
 /// the warning due when the ledger still has the session from before the
 /// `/clear`, as it does without a SessionStart hook.
 fn missed_clear(
@@ -318,7 +320,7 @@ fn missed_clear(
     handoff: &Path,
 ) -> Result<Option<String>> {
     let name = req.name;
-    let noted = noted_clear(req, handoff)?;
+    let noted = sent_clear(req, handoff)?;
     let before = match &noted {
         Some(before) => before.clone(),
         None => match req.mailboxes.since_handoff(name)? {
@@ -330,10 +332,11 @@ fn missed_clear(
         (Some(before), Some(session)) => (req.live)(before) != (req.live)(session),
         _ => false,
     };
-    if moved {
-        return Ok(None);
-    }
-    if noted.is_none() && !req.force {
+    let landed = match (req.mailboxes.marks().read(name, CLEAR_LANDED)?, session) {
+        (Some(landed), Some(session)) => moved && (req.live)(&landed) == (req.live)(session),
+        _ => false,
+    };
+    if noted.is_none() && !landed && !req.force {
         // A lead can't force a restart; its broker refuses --force.
         let hint = match req.guard.for_lead() {
             true => "",
@@ -343,13 +346,13 @@ fn missed_clear(
         };
         return Err(Refusal::NotReady(format!(
             "nothing shows {name} was cleared since its handoff: no restart of it timed out after sending \
-             /clear, and its ledger session hasn't changed since its last stop; run loopherd restart {}, \
-             which clears it first{hint}",
+             /clear, and loopherd's SessionStart hook saw no /clear start its ledger session since its last \
+             stop; run loopherd restart {}, which clears it first{hint}",
             quote(name)
         ))
         .into());
     }
-    Ok(before.and(session).map(|old| {
+    Ok(before.and(session).filter(|_| !moved).map(|old| {
         format!(
             "{name}'s ledger session is still {old}, from before the /clear, so a later revive would resume \
              the old conversation. If loopherd's SessionStart hook isn't installed, run loopherd \
@@ -801,44 +804,46 @@ fn clears(state: &Path, name: &str) -> PathBuf {
     state.join("restarts").join(format!("{name}.clears"))
 }
 
-/// Notes that a `/clear` is about to go to `name`, in session `old`, for a
-/// `resume_only` restart to find if this one never sees it land.
-fn note_clear(state: &Path, name: &str, old: Option<&str>) -> Result<()> {
-    use std::io::Write as _;
-    let path = noted(state, name);
-    // Made anew, so its modified time is this /clear's.
-    forget_clear(state, name)?;
-    crate::lock::open(&path)
-        .and_then(|mut file| writeln!(file, "{}", old.unwrap_or_default()))
-        .with_context(|| format!("note a /clear in {}", path.display()))
-}
+/// The mark holding the session a member had when a restart sent it a `/clear`,
+/// empty if none was recorded, until the restart resumes it.
+pub const CLEAR_SENT: &str = "clear-sent";
+/// The mark holding the session the last `/clear` the SessionStart hook saw started.
+pub const CLEAR_LANDED: &str = "clear-landed";
 
 /// The session `req.name` had when a restart sent it a `/clear` that restart
 /// didn't see land, if one has since `handoff` was written; `Some(None)` when
 /// it had none recorded.
-fn noted_clear(req: &RestartRequest, handoff: &Path) -> Result<Option<Option<String>>> {
-    let path = noted(req.state, req.name);
-    let read = || format!("read {}", path.display());
-    let sent = match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        meta => meta.and_then(|m| m.modified()).with_context(read)?,
+fn sent_clear(req: &RestartRequest, handoff: &Path) -> Result<Option<Option<String>>> {
+    let marks = req.mailboxes.marks();
+    let Some(sent) = marks.stamp(req.name, CLEAR_SENT)? else {
+        return Ok(None);
     };
-    if req.handoffs.written_at(handoff)?.is_some_and(|w| w > sent) {
+    let written = req.handoffs.written_at(handoff)?;
+    if written.is_some_and(|written| written > sent.modified) {
         return Ok(None);
     }
-    let before = std::fs::read_to_string(&path).with_context(read)?;
-    let before = before.trim_end();
-    Ok(Some((!before.is_empty()).then(|| before.to_string())))
+    let before = marks.read(req.name, CLEAR_SENT)?;
+    Ok(before.map(|session| (!session.is_empty()).then_some(session)))
 }
 
-/// Drops the note of a `/clear` sent to `name`, whose session was resumed or
+/// Drops the mark of a `/clear` sent to `name`, whose session was resumed or
 /// handed on since, or which never ran it.
-pub fn forget_clear(state: &Path, name: &str) -> Result<()> {
-    remove(&noted(state, name))
+pub fn forget_clear(mailboxes: &dyn Mailboxes, name: &str) -> Result<()> {
+    mailboxes.marks().remove(name, CLEAR_SENT)
 }
 
-fn noted(state: &Path, name: &str) -> PathBuf {
-    state.join("restarts").join(format!("{name}.cleared"))
+/// Marks what a SessionStart hook's `input`, adopted for `name`, says of its
+/// context: a `/clear` emptied it, while after a `/branch`, a `/resume` or a
+/// new Claude, a `/clear` sent earlier says nothing of the session it shows.
+pub fn session_started(mailboxes: &dyn Mailboxes, name: &str, input: &[u8]) -> Result<()> {
+    let Some((source, session)) = crate::session_hook::parse(input) else {
+        return Ok(());
+    };
+    match source.as_str() {
+        "clear" => mailboxes.marks().write(name, CLEAR_LANDED, &session),
+        "compact" => Ok(()),
+        _ => forget_clear(mailboxes, name),
+    }
 }
 
 const CLEAR_DIALOG: &str = "/clear acts on the main conversation";
@@ -2048,8 +2053,8 @@ mod tests {
     #[test]
     fn resume_prompt_only_refuses_a_member_nothing_shows_was_cleared_unless_forced() {
         let refusal = "nothing shows lh-1 was cleared since its handoff: no restart of it timed out \
-                       after sending /clear, and its ledger session hasn't changed since its last \
-                       stop; run loopherd restart 'lh-1', which clears it first";
+                       after sending /clear, and loopherd's SessionStart hook saw no /clear start its \
+                       ledger session since its last stop; run loopherd restart 'lh-1', which clears it first";
         for (caller, hint) in [
             (
                 None,
@@ -2084,13 +2089,73 @@ mod tests {
         assert_eq!(w.herdr.prompts().len(), 1);
     }
 
+    /// What the SessionStart hook notes as lh-1 moves to `session`.
+    fn session_starts(w: &World, source: &str, session: &str) {
+        let input = format!(r#"{{"source": "{source}", "session_id": "{session}"}}"#);
+        session_started(
+            &FileMailboxes::in_state(w.state.path()),
+            "lh-1",
+            input.as_bytes(),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn resume_prompt_only_takes_a_session_changed_since_the_handoffs_stop_as_cleared() {
+    fn resume_prompt_only_accepts_a_clear_by_hand_the_session_hook_saw() {
         let w = World::new();
         handed_off_in_old(&w);
+        session_starts(&w, "clear", "new");
         let resumed = resume_only(&w, false, "new").unwrap();
-        assert!(resumed.starts_with("resumed lh-1 in session new;"));
+        assert!(
+            resumed.starts_with("resumed lh-1 in session new;"),
+            "{resumed}"
+        );
         assert!(!resumed.contains("warning"), "{resumed}");
+    }
+
+    fn refuses_as_never_cleared(w: &World, session: &str) {
+        let before = w.herdr.prompts().len();
+        let refused = format!("{:#}", resume_only(w, false, session).unwrap_err());
+        assert!(
+            refused.starts_with("nothing shows lh-1 was cleared"),
+            "{refused}"
+        );
+        assert_eq!(w.herdr.prompts().len(), before);
+        assert!(w.state.path().join("handoffs/lh-1/handoff.md").exists());
+    }
+
+    #[test]
+    fn resume_prompt_only_refuses_a_member_branched_by_hand_since_its_handoff() {
+        let w = World::new();
+        // The /clear that began the session it handed off in says nothing of the branch.
+        session_starts(&w, "clear", "old");
+        handed_off_in_old(&w);
+        refuses_as_never_cleared(&w, "old");
+        session_starts(&w, "fork", "branched");
+        refuses_as_never_cleared(&w, "branched");
+    }
+
+    #[test]
+    fn resume_prompt_only_refuses_a_member_resumed_by_hand_since_its_handoff() {
+        let w = World::new();
+        handed_off_in_old(&w);
+        session_starts(&w, "resume", "earlier");
+        refuses_as_never_cleared(&w, "earlier");
+        // Nor does a /clear since undone by resuming the old conversation.
+        session_starts(&w, "clear", "new");
+        session_starts(&w, "resume", "old");
+        refuses_as_never_cleared(&w, "old");
+    }
+
+    #[test]
+    fn a_branch_or_resume_after_a_timed_out_restart_has_resume_prompt_only_refuse() {
+        for (source, session) in [("fork", "branched"), ("resume", "old")] {
+            let w = World::new();
+            handed_off_in_old(&w);
+            w.restart(false, false).0.unwrap_err();
+            session_starts(&w, source, session);
+            refuses_as_never_cleared(&w, session);
+        }
     }
 
     #[test]
@@ -2098,13 +2163,15 @@ mod tests {
         let w = World::new();
         w.handed_off();
         w.restart(false, false).0.unwrap_err();
+        session_starts(&w, "clear", "new");
         let resumed = resume_only(&w, false, "new").unwrap();
         assert!(!resumed.contains("warning"), "{resumed}");
     }
 
     #[test]
     fn a_timed_out_restart_counts_for_neither_a_later_handoff_nor_a_member_resumed_since() {
-        let resumed: &dyn Fn(&World) = &|w| forget_clear(w.state.path(), "lh-1").unwrap();
+        let resumed: &dyn Fn(&World) =
+            &|w| forget_clear(&FileMailboxes::in_state(w.state.path()), "lh-1").unwrap();
         let rewritten: &dyn Fn(&World) = &|w| {
             fs::File::options()
                 .write(true)
