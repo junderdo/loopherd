@@ -481,6 +481,51 @@ fn broker_restart_from_a_leads_pane_is_refused_and_leaves_its_broker_alone() {
     assert!(world.serving());
 }
 
+/// As when Claude Code relaunched the lead without its `--settings`: only the
+/// ledger's claim says the Claude running this loopherd is the lead's.
+#[cfg(unix)] // sh stands in for the lead's Claude
+#[test]
+fn broker_restart_run_by_a_lead_known_only_by_its_claimed_process_is_refused() {
+    let world = World::new();
+    let mut broker = world.broker();
+    let sandbox = world.config().join("sandbox");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::write(
+        sandbox.join("lead-k.lead.json"),
+        r#"{"herd": "k", "args": []}"#,
+    )
+    .unwrap();
+    let mut claude = world
+        .loopherd_at(Path::new("/bin/sh"), None, &["-c"])
+        // Not its last command, which sh would exec in its own place.
+        .args([r#"read line; "$0" broker-restart lead-k; exit $?"#])
+        .arg(env!("CARGO_BIN_EXE_loopherd"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = format!(
+        r#"{{"pid": {}, "start": {}}}"#,
+        claude.id(),
+        start_of(claude.id())
+    );
+    let state = world.root.path().join("state/loopherd");
+    fs::write(state.join("ledger.json"), ledger(false, &process)).unwrap();
+    std::io::Write::write_all(&mut claude.stdin.take().unwrap(), b"go\n").unwrap();
+
+    let refused = claude.wait_with_output().unwrap();
+
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "loopherd broker-restart: refused: broker-restart is the shepherd's or the human's, and \
+         a lead runs this loopherd\n"
+    );
+    assert!(!broker.wait_exited(Duration::from_millis(300)));
+    assert!(world.serving());
+}
+
 #[test]
 fn broker_restart_from_a_dead_leads_pane_runs_for_the_human() {
     let world = World::with_lead_process(dead());

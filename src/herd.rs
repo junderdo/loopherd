@@ -4230,6 +4230,91 @@ args = ["--model", "opus"]
         assert!(!report.contains("warning"), "{report}");
     }
 
+    /// What `herds` prints for a herd `h` of the file `herd`.
+    fn herds_report(herd: &str) -> String {
+        let config = Config::with(&[("h", herd)]);
+        herds(&config.paths(), &config.settings()).unwrap().0
+    }
+
+    #[test]
+    fn herds_says_nothing_of_an_escaped_gh_account() {
+        let report = herds_report(
+            "repo = \"/r\"\n[template.issue]\nparams = []\n\
+             prompt = \"write a literal {{gh_account}}\"\n",
+        );
+
+        assert!(!report.contains("warning"), "{report}");
+    }
+
+    #[test]
+    fn herds_warns_of_a_prompt_file_writing_gh_account_on_a_herd_that_records_none() {
+        let herd = "repo = \"/r\"\n[template.issue]\nparams = []\nprompt_file = \"t.md\"\n";
+        let config = Config::with(&[("h", herd)]);
+        fs::write(config.path().join("herds/t.md"), "push as {gh_account}\n").unwrap();
+
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(
+            report.contains(
+                "warning: template issue's prompt writes {gh_account}, but herd h records no \
+                 gh account"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn herds_says_nothing_of_a_gh_account_that_a_joined_hosts_own_entry_fills() {
+        let herd =
+            "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"push as {gh_account}\"\n";
+        let config = Config::with(&[("h", herd)]);
+        let repo = tempfile::tempdir().unwrap();
+        joined_with_repo(&config, repo.path(), "");
+        let (unfilled, _) = herds(&config.paths(), &config.settings()).unwrap();
+        assert!(unfilled.contains("records no gh account"), "{unfilled}");
+
+        joined_with_repo(&config, repo.path(), "[gh_accounts]\nh = \"lapuser\"\n");
+        let (report, _) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert!(!report.contains("warning"), "{report}");
+    }
+
+    /// A herd whose `issue` and `groom` checks each run gh as the given login.
+    fn herd_checking_as(issue: &str, groom: &str) -> String {
+        format!(
+            "repo = \"/r\"\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+             merged = \"GH_TOKEN=$(gh auth token --user {issue}) gh pr list\"\n\
+             [template.groom]\nparams = []\nprompt = \"go\"\n\
+             done = \"GH_TOKEN=$(gh auth token --user {groom}) gh pr list\"\n"
+        )
+    }
+
+    #[test]
+    fn herds_says_nothing_of_templates_whose_checks_share_one_login_in_any_case() {
+        for groom in ["acme", "Acme"] {
+            let report = herds_report(&herd_checking_as("acme", groom));
+
+            assert!(!report.contains("warning"), "{report}");
+        }
+    }
+
+    #[test]
+    fn a_login_after_one_that_isnt_plain_in_the_same_check_is_recorded_and_counted() {
+        for first in ["$X", "{gh_account}"] {
+            let issue = format!("{first}) true; T=$(gh auth token --user bob");
+            let report = herds_report(&herd_checking_as(&issue, "carol"));
+
+            assert!(
+                report.ends_with(
+                    "\n  gh account: bob\n  warning: templates' checks run gh as different \
+                     logins: issue as bob, groom as carol, so herd h records bob; run every \
+                     template's done and merged as one login"
+                ),
+                "{report}"
+            );
+        }
+    }
+
     /// `config.toml` for a laptop joined to an authority, labelled `laptop`, then `rest`.
     fn joined_laptop(config: &Config, rest: &str) {
         let text = format!("authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n{rest}");

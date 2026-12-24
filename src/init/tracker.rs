@@ -55,6 +55,22 @@ pub struct Labels {
 
 pub const UNMAPPED: &str = "(fill in)";
 
+/// What is wrong with the repo's [`LABELS_DOC`], which editing that doc fixes.
+#[derive(Debug)]
+pub struct LabelsDocError(String);
+
+impl std::fmt::Display for LabelsDocError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LabelsDocError {}
+
+fn labels_doc_error<T>(problem: String) -> Result<T> {
+    Err(LabelsDocError(format!("{LABELS_DOC} {problem}")).into())
+}
+
 impl Labels {
     fn roles(&self) -> [(&'static str, &str); 3] {
         [
@@ -105,22 +121,13 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
     };
     // The built-in snippets put the labels in shell commands.
     if kind != Kind::Other {
-        if let Some((role, cell)) = labels.unmapped.first() {
-            let tracker = match kind {
-                Kind::GitHub => "GitHub",
-                _ => "local",
-            };
-            bail!(
-                "{LABELS_DOC} maps {role} to {cell:?}, which isn't one label, and a {tracker} \
-                 tracker's commands need its label; name one label there"
-            );
-        }
+        refuse_unmapped(kind, &labels)?;
         for (role, label) in labels.roles() {
             if !is_label(label) {
-                bail!(
-                    "{LABELS_DOC} maps {role} to {label:?}; init takes labels of \
-                     letters, digits and - _ . : / only, not starting with -"
-                );
+                return labels_doc_error(format!(
+                    "maps {role} to {label:?}; init takes labels of letters, digits and \
+                     - _ . : / only, not starting with -"
+                ));
             }
         }
     }
@@ -131,11 +138,32 @@ pub fn resolve(repo: &Path, choice: Option<Choice>) -> Result<Tracker> {
     })
 }
 
+/// Refuses a role without one label on a built-in tracker, whose commands need it.
+fn refuse_unmapped(kind: Kind, labels: &Labels) -> Result<(), LabelsDocError> {
+    let tracker = match kind {
+        Kind::GitHub => "GitHub",
+        Kind::Local => "local",
+        Kind::Other => return Ok(()),
+    };
+    match labels.unmapped.first() {
+        Some((role, cell)) => Err(LabelsDocError(format!(
+            "{LABELS_DOC} maps {role} to {cell:?}, which isn't one label, and a {tracker} \
+             tracker's commands need its label; name one label there"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// How to make a task ready in the tracker the repo's tracker doc names, for
-/// a herd that feeds only tasks labelled `herd_label` when there is one.
+/// a herd that feeds only tasks labelled `herd_label` when there is one; the
+/// doc error to fix first, when a built-in tracker's role has no one label.
 pub fn making_ready(repo: &Path, herd_label: Option<&str>) -> Result<String> {
-    let label = read_labels(repo)?.ready_for_agent;
+    let labels = read_labels(repo)?;
     let kind = read(&repo.join(TRACKER_DOC))?.map_or(Kind::Other, |doc| kind_named(&doc));
+    if let Err(e) = refuse_unmapped(kind, &labels) {
+        return Ok(e.to_string());
+    }
+    let label = labels.ready_for_agent;
     Ok(match kind {
         Kind::GitHub => match herd_label {
             Some(herd) => {
@@ -233,10 +261,12 @@ fn read_labels(repo: &Path) -> Result<Labels> {
             _ => continue,
         };
         if label.eq_ignore_ascii_case("blocked") {
-            bail!("{LABELS_DOC} maps {role} to blocked, which is loopherd's own label");
+            return labels_doc_error(format!(
+                "maps {role} to blocked, which is loopherd's own label"
+            ));
         }
         if !mapped.insert(role) {
-            bail!("{LABELS_DOC} maps {role} twice, to {slot} and {label}");
+            return labels_doc_error(format!("maps {role} twice, to {slot} and {label}"));
         }
         match is_one_label(label) {
             true => *slot = label.to_string(),
@@ -255,7 +285,7 @@ fn read_labels(repo: &Path) -> Result<Labels> {
             .iter()
             .find(|(_, other)| other.eq_ignore_ascii_case(label))
         {
-            bail!("{LABELS_DOC} maps {role} and {other} to one label, {label}");
+            return labels_doc_error(format!("maps {role} and {other} to one label, {label}"));
         }
     }
     Ok(labels)
@@ -281,7 +311,9 @@ fn refuse_queue_vocabulary(label: &str) -> Result<()> {
         }
         None => return Ok(()),
     };
-    bail!("{LABELS_DOC} maps ready-for-agent to {label}, but {clash}; pick another label")
+    labels_doc_error(format!(
+        "maps ready-for-agent to {label}, but {clash}; pick another label"
+    ))
 }
 
 /// Safe unquoted in the herd's shell commands and inside its jq strings.

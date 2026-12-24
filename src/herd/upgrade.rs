@@ -1262,6 +1262,14 @@ fn upgrade_herd(
                     Ok(offer) => offer,
                     Err(e) => {
                         writeln!(out, "Not applied: can't render it: {e:#}")?;
+                        // The doc's fault, so a yes would decline the template for good over it.
+                        if e.downcast_ref::<crate::init::LabelsDocError>().is_some() {
+                            writeln!(
+                                out,
+                                "Run loopherd herd upgrade {herd} again once that doc is fixed."
+                            )?;
+                            continue;
+                        }
                         decline(ask(input, out, "Stop offering this?", false)?, backups)?;
                         continue;
                     }
