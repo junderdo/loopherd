@@ -175,7 +175,8 @@ shepherd`.
    nit` when nothing is blocking, else `fail <head sha>: <b> blocking, <m>
    minor, <k> nit`, plus the file's path. Its reply lands in your context
    and the file doesn't, so read the file only to forward findings, to
-   gather minors and nits, or to write a merge question. Gather minors and
+   triage before a round passes, to gather minors and nits, or to write a
+   merge question. Gather minors and
    nits once, at the first of: the PR passes, you write its merge
    question, the human answers its round-limit question with merge as-is,
    or it merges; when the human merges while a review is still running,
@@ -221,9 +222,9 @@ shepherd`.
 
    Triage each finding before it leaves the review file: sort it into
    blocking, follow-up, nit or drop against the bar above, before
-   forwarding a failing round's blocking findings, and at the gathering
-   for minors and nits. A drop is a finding that is wrong, a duplicate,
-   already fixed on the head, or already covered by an open card, and its
+   forwarding a failing round's blocking findings, before deciding a round
+   passes, and at the gathering for any minors and nits not yet triaged.
+   A drop is a finding that is wrong, a duplicate, already fixed on the head, or already covered by an open card, and its
    reason names that ground, plus the card if covered. Every re-sort and
    every drop carries a one-line reason. In rounds after the first, a raise
    must be an unfixed earlier finding the reviewer labelled blocking,
@@ -236,9 +237,12 @@ shepherd`.
    each drop with its reason; there is no separate triage comment. The merge question reuses that
    triage: it lists only the follow-ups, nits and drops the gathering
    sorted, never a review file's own labels. Triage a passing round's
-   minors and nits before deciding it passes: a finding raised to blocking
+   minors and nits, and every earlier round's downgraded or dropped findings,
+   before deciding it passes: a finding raised to blocking
    fails the round, so forward it numbered as a failing round's and start
-   the next round; gather only once nothing is raised. That raise never applies to a finding a `## Pushback` ruling froze. The human reverses a
+   the next round, or past the round limit ask the round-limit question;
+   gather only once nothing is raised. That raise never applies to a finding
+   a `## Pushback` ruling froze. The human reverses a
    triage call by telling the shepherd.
    A finding ruled in a review file's `## Pushback` is never re-sorted or
    dropped on any ground: a rejected one is forwarded as blocking with its
@@ -284,9 +288,9 @@ shepherd`.
    current review file carries it. Every answered round counts toward
    `review_rounds`, a pushback-only one included. After round 3, start no
    other round: ask the human whether to merge as-is, narrow the scope, or
-   change approach, listing the open forwarded blocking findings from the last
-   review file, with each rejected pushback's reason and ruling beside its
-   finding.
+   change approach, listing the open forwarded blocking findings and the last
+   round's confirmed new ones (blocking after your triage), with each
+   rejected pushback's reason and ruling beside its finding.
 5. **After merge** (confirm with `gh pr view <n> --json state`): close out
    the task in the project's tracker, unblock dependents, then `loopherd
    feed <herd>`, which first runs the herd file's `after_merge` (read its
