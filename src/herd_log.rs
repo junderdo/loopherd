@@ -522,24 +522,8 @@ pub mod conformance {
                 .collect();
             racers.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let panics: Vec<_> = (1..=rounds)
-            .flat_map(|round| {
-                let of_round = outcomes.iter().map(move |o| &o[round - 1]);
-                of_round.filter_map(move |o| Some((round, o.as_ref().err()?)))
-            })
-            .collect();
-        if let Some(&(earliest, _)) = panics.first() {
-            // A try that panics holding a lock poisons it, so its round's later
-            // tries panic too; naming every distinct text keeps the root among them.
-            let mut texts: Vec<_> = panics.iter().filter(|(r, _)| *r == earliest).collect();
-            texts.sort_by_key(|(_, text)| *text);
-            texts.dedup_by_key(|(_, text)| *text);
-            let texts: Vec<_> = texts.iter().map(|(_, text)| text.as_str()).collect();
-            panic!(
-                "{} tries panicked, earliest in w{earliest}: {}",
-                panics.len(),
-                texts.join(" | ")
-            );
+        if let Some(report) = panic_report(&outcomes) {
+            panic!("{report}");
         }
         for round in 1..=rounds {
             let seq = round as u64;
@@ -624,6 +608,31 @@ pub mod conformance {
                 .compact(&sent, through)
                 .map_err(|e| self.heard(herd, e))
         }
+    }
+
+    /// What to say of the tries that panicked, if any did: how many, and the
+    /// distinct texts of the earliest round with one. `outcomes` holds each
+    /// racer's tries in round order.
+    pub(super) fn panic_report<T>(outcomes: &[Vec<Result<T, String>>]) -> Option<String> {
+        let rounds = outcomes.iter().map(Vec::len).max()?;
+        let panics: Vec<_> = (1..=rounds)
+            .flat_map(|round| {
+                let of_round = outcomes.iter().filter_map(move |o| o.get(round - 1));
+                of_round.filter_map(move |o| Some((round, o.as_ref().err()?)))
+            })
+            .collect();
+        let &(earliest, _) = panics.first()?;
+        // A try that panics holding a lock poisons it, so its round's later
+        // tries panic too; those texts go last, so the root is read first.
+        let of_earliest = panics.iter().filter(|(round, _)| *round == earliest);
+        let mut texts: Vec<_> = of_earliest.map(|(_, text)| text.as_str()).collect();
+        texts.sort_by_key(|text| (text.contains("PoisonError"), *text));
+        texts.dedup();
+        Some(format!(
+            "{} tries panicked, earliest in w{earliest}: {}",
+            panics.len(),
+            texts.join(" | ")
+        ))
     }
 
     fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -905,7 +914,7 @@ mod tests {
         fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
             let inner = self.inner.lock().unwrap();
             if (herd, write_id) == ("alpha", "w5") && !self.fired.swap(true, Ordering::SeqCst) {
-                panic!("append of w5 blew up");
+                panic!("write of w5 failed");
             }
             inner.append(herd, write_id, body)
         }
@@ -947,7 +956,43 @@ mod tests {
         let message = failure
             .downcast_ref::<String>()
             .expect("a formatted message");
-        assert!(message.contains("earliest in w5:"), "{message}");
-        assert!(message.contains("append of w5 blew up"), "{message}");
+        // The root's text sorts after the poisoned lock's "called `Result::unwrap()` ...".
+        let root_first = "earliest in w5: write of w5 failed | called ";
+        assert!(message.contains(root_first), "{message}");
+    }
+
+    const POISONED: &str = "called `Result::unwrap()` on an `Err` value: PoisonError { .. }";
+
+    /// Each racer's tries in round order, `""` for one that didn't panic.
+    fn outcomes<const N: usize>(racers: &[[&str; N]]) -> Vec<Vec<Result<(), String>>> {
+        let outcome = |text: &&str| match text.is_empty() {
+            true => Ok(()),
+            false => Err(text.to_string()),
+        };
+        let tries = |racer: &[&str; N]| racer.iter().map(outcome).collect();
+        racers.iter().map(tries).collect()
+    }
+
+    #[test]
+    fn a_race_report_lists_the_root_panic_before_the_poisoned_locks() {
+        let racers = outcomes(&[[POISONED], ["write failed"], [POISONED]]);
+        let report = conformance::panic_report(&racers).unwrap();
+        let expected = format!("3 tries panicked, earliest in w1: write failed | {POISONED}");
+        assert_eq!(report, expected);
+    }
+
+    #[test]
+    fn a_race_report_names_the_earliest_round_whichever_racer_panicked_in_it() {
+        let racers = outcomes(&[["", "", "late"], ["", "early", ""], ["", "", "late"]]);
+        let report = conformance::panic_report(&racers).unwrap();
+        assert_eq!(report, "3 tries panicked, earliest in w2: early");
+    }
+
+    #[test]
+    fn a_race_with_no_panics_has_no_report() {
+        assert_eq!(
+            conformance::panic_report(&outcomes(&[["", ""], ["", ""]])),
+            None
+        );
     }
 }
