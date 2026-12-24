@@ -32,8 +32,9 @@ cloned as its main checkout. Then, in order:
    selected row's pane, `s` focuses the shepherd (or, with none, starts one in a pane split left of the view, or
    below it with `view.layout` set to `stacked`), `v` switches the view and
    the shepherd between side by side and stacked, saving it as
-   `view.layout`, and `t` switches between its purple-orange, phosphor and
-   catppuccin themes, remembering the choice as `view.theme` in
+   `view.layout`, and `t` switches between its purple-orange, phosphor,
+   catppuccin and herdr themes (`herdr` follows the theme herdr's own config
+   names), remembering the choice as `view.theme` in
    `config.toml`; `x` shows or hides strays. The detail panel sits beside
    the list while it fits, and under the selected member's table otherwise.
 5. **Start the shepherd.** Press `s` in the view, run in a pane rather

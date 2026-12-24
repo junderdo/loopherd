@@ -40,8 +40,9 @@ one key: `context_window`, `default_context_limit`, `shepherd.context_limit`,
 `shepherd.self_restart`, `shepherd.self_restart_quiet`,
 `herdr_plugin.revive_on_startup`, `doctor.release_check`, `lead_defaults.review_rounds`,
 `lead_defaults.regate_rounds`, `view.theme`, `view.layout` or
-`context_windows.<model>`; change them only when the human says so. A
-broken `config.toml` or herd
+`context_windows.<model>`; change them only when the human says so.
+`view.theme` is `purple-orange`, `phosphor`, `catppuccin` or `herdr` (the
+theme herdr's own config names). A broken `config.toml` or herd
 file falls back to 160000, and the hook leaves a `note` from the member once
 per session naming the file; fix it (`loopherd herds` validates both).
 

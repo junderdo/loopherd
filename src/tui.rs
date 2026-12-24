@@ -120,6 +120,9 @@ pub struct Dirs {
     pub watch_locks: WatchLocks,
     /// config.toml, where a theme picked with `t` is saved.
     pub config: PathBuf,
+    /// The config file herdr reads, which the `herdr` theme follows; `None`
+    /// when the environment names no place for it.
+    pub herdr_config: Option<PathBuf>,
     /// The pane `s` splits a shepherd off; `None` in a popup, which has no pane.
     pub view_pane: Option<ViewPane>,
     /// The view's workspace cwd, which picks the shepherd `s` brings up
@@ -277,10 +280,17 @@ where
 
 /// The app in `config`'s saved palette, noting why when it or the layout
 /// falls back.
-fn opening(options: Options, theme: Theme, config: &std::path::Path) -> App {
+fn opening(
+    options: Options,
+    theme: Theme,
+    config: &std::path::Path,
+    herdr_config: Option<PathBuf>,
+) -> App {
     let (palette, theme_warning) = crate::config::view_theme(config);
+    let (theme, herdr_warning) = theme.in_palette(palette, herdr_config.as_deref());
     let (layout, layout_warning) = crate::config::view_layout(config);
-    let mut app = App::new(options, theme.with_palette(palette));
+    let mut app = App::new(options, theme);
+    app.herdr_config = herdr_config;
     app.message = match (theme_warning, layout_warning) {
         // An unreadable config is both settings' warning; say it once.
         (Some(read), Some(again)) if read == again => Some(format!(
@@ -291,6 +301,7 @@ fn opening(options: Options, theme: Theme, config: &std::path::Path) -> App {
         (theme_warning, layout_warning) => {
             let warnings: Vec<String> = [
                 theme_warning.map(|w| format!("{w}; using {}", palette.name())),
+                herdr_warning,
                 layout_warning.map(|w| format!("{w}; using {}", layout.name())),
             ]
             .into_iter()
@@ -309,6 +320,8 @@ fn save_theme(config: &std::path::Path, palette: Palette) -> Response {
 pub struct App {
     options: Options,
     theme: Theme,
+    /// [`Dirs::herdr_config`].
+    herdr_config: Option<PathBuf>,
     /// The first tick, from which the spinner's frame counts.
     opened: Option<Instant>,
     read: Option<Read>,
@@ -416,6 +429,7 @@ impl App {
         App {
             options,
             theme,
+            herdr_config: None,
             opened: None,
             read: None,
             mail: Mail::default(),
@@ -569,7 +583,9 @@ impl App {
                 return Some(self.request_read(now));
             }
             KeyCode::Char('t') => {
-                self.theme = self.theme.with_palette(self.theme.palette().next());
+                let next = self.theme.palette().next();
+                (self.theme, self.message) =
+                    self.theme.in_palette(next, self.herdr_config.as_deref());
                 return Some(Request::SaveTheme(self.theme.palette()));
             }
             KeyCode::Char('s') if self.summoning => {}
@@ -1601,6 +1617,7 @@ where
     catch_stop_signals()?;
     let tty = exit_on_hangup()?;
     let config = dirs.config.clone();
+    let herdr_config = dirs.herdr_config.clone();
     let reader = spawn_reader(herdr, authority, dirs);
     let watch = watch(subscriber);
     let mut terminal = ratatui::try_init()?;
@@ -1610,7 +1627,7 @@ where
         .and_then(|()| {
             run_loop(
                 &mut terminal,
-                opening(options, theme, &config).noting(note),
+                opening(options, theme, &config, herdr_config).noting(note),
                 &reader,
                 &watch,
                 terminal_event,
@@ -2355,6 +2372,7 @@ max = 3
             herds: plain_herds(),
             watch_locks: WatchLocks::in_dir(mailboxes),
             config: "/nonexistent/config.toml".into(),
+            herdr_config: None,
             view_pane: None,
             cwd: "/repo".into(),
         }
@@ -3806,9 +3824,17 @@ max = 3
         let cases = [
             (Palette::Phosphor, Color::Rgb(0x05, 0xdf, 0x72)),
             (Palette::Catppuccin, Color::Rgb(0xcb, 0xa6, 0xf7)),
+            (Palette::Herdr, Color::Rgb(180, 142, 173)),
             (Palette::PurpleOrange, PURPLE),
         ];
+        let dir = tempfile::tempdir().unwrap();
+        let herdrs = dir.path().join("herdr.toml");
+        app.herdr_config = Some(herdrs.clone());
         for (palette, border) in cases {
+            // Written only now: herdr's config is read when `t` lands on it.
+            if palette == Palette::Herdr {
+                std::fs::write(&herdrs, "[theme]\nname = \"nord\"\n").unwrap();
+            }
             let request = app.press(KeyCode::Char('t'), now);
             assert_eq!(request, Some(Request::SaveTheme(palette)), "{palette:?}");
             assert_eq!(cell(&render(&app, now), (0, 0)).fg, border, "{palette:?}");
@@ -3821,12 +3847,90 @@ max = 3
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[view]\ntheme = \"catppuccin\"\n").unwrap();
-        let mut app = opening(Options::default(), truecolor(), &config);
+        let mut app = opening(Options::default(), truecolor(), &config, None);
         let request = app.tick(now).unwrap();
         app.apply(serve_quiet(request, &herdr, &ledger), now)
             .unwrap();
         let terminal = render(&app, now);
         assert_eq!(cell(&terminal, (0, 0)).fg, Color::Rgb(0xcb, 0xa6, 0xf7));
+    }
+
+    /// The view opened with `view.theme = "herdr"` over a herdr config holding
+    /// `herdr_config`, or none.
+    fn opened_in_herdrs_theme(herdr_config: Option<&str>) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[view]\ntheme = \"herdr\"\n").unwrap();
+        let herdrs = dir.path().join("herdr.toml");
+        if let Some(text) = herdr_config {
+            std::fs::write(&herdrs, text).unwrap();
+        }
+        let app = opening(Options::default(), truecolor(), &config, Some(herdrs));
+        (dir, app)
+    }
+
+    #[test]
+    fn the_herdr_theme_opens_in_the_palette_of_the_theme_herdrs_config_names() {
+        let (_dir, app) = opened_in_herdrs_theme(Some("[theme]\nname = \"tokyo-night\"\n"));
+        assert_eq!(app.message, None);
+        let terminal = render(&app, Instant::now());
+        assert_eq!(cell(&terminal, (0, 0)).fg, Color::Rgb(187, 154, 247));
+    }
+
+    #[test]
+    fn a_custom_accent_in_herdrs_config_overrides_its_themes() {
+        let (_dir, app) = opened_in_herdrs_theme(Some(
+            "[theme]\nname = \"tokyo-night\"\n[theme.custom]\naccent = \"#f5c2e7\"\n",
+        ));
+        let terminal = render(&app, Instant::now());
+        assert_eq!(cell(&terminal, (0, 0)).fg, Color::Rgb(187, 154, 247));
+        assert_eq!(app.theme.title().fg, Some(Color::Rgb(0xf5, 0xc2, 0xe7)));
+    }
+
+    #[test]
+    fn a_herdr_theme_with_no_palette_opens_purple_orange_and_is_named_in_the_notes() {
+        let (dir, app) = opened_in_herdrs_theme(Some("[theme]\nname = \"solarised\"\n"));
+        let terminal = render_tall(&app, Instant::now());
+        assert_eq!(cell(&terminal, (0, 0)).fg, PURPLE);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("view.theme: unknown theme \"solarised\" in herdr's config; using purple-orange")
+        );
+        let shown = lines(&terminal).concat();
+        assert!(shown.contains("unknown theme \"solarised\""), "{shown}");
+        let saved = crate::config::view_theme(&dir.path().join("config.toml"));
+        assert_eq!(saved, (Palette::Herdr, None), "the pick is kept");
+    }
+
+    #[test]
+    fn a_missing_herdr_config_opens_purple_orange_and_is_named_in_the_notes() {
+        let (dir, app) = opened_in_herdrs_theme(None);
+        assert_eq!(app.theme.border().fg, Some(PURPLE));
+        let message = app.message.unwrap();
+        let path = dir.path().join("herdr.toml");
+        assert!(
+            message.starts_with(&format!("view.theme: herdr's config {}: ", path.display())),
+            "{message}"
+        );
+        assert!(message.ends_with("; using purple-orange"), "{message}");
+    }
+
+    #[test]
+    fn t_onto_a_herdr_theme_that_falls_back_says_so_and_still_saves_herdr() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mut app = app(&herdr, &ledger, now);
+        app.theme = app.theme.in_palette(Palette::Catppuccin, None).0;
+        app.herdr_config = Some("/nonexistent/herdr.toml".into());
+        let request = app.press(KeyCode::Char('t'), now);
+        assert_eq!(request, Some(Request::SaveTheme(Palette::Herdr)));
+        app.apply(Response::SavedTheme(Ok(())), now).unwrap();
+        let terminal = render_tall(&app, now);
+        assert_eq!(cell(&terminal, (0, 0)).fg, PURPLE);
+        let shown = lines(&terminal).concat();
+        assert!(shown.contains("/nonexistent/herdr.toml"), "{shown}");
+        app.press(KeyCode::Char('t'), now);
+        assert_eq!(app.theme.palette(), Palette::PurpleOrange);
+        assert_eq!(app.message, None);
     }
 
     #[test]
@@ -3835,7 +3939,7 @@ max = 3
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[view]\ntheme = \"solarized\"\n").unwrap();
-        let mut app = opening(Options::default(), truecolor(), &config);
+        let mut app = opening(Options::default(), truecolor(), &config, None);
         let request = app.tick(now).unwrap();
         app.apply(serve_quiet(request, &herdr, &ledger), now)
             .unwrap();
@@ -3859,7 +3963,7 @@ max = 3
         )
         .unwrap();
 
-        let app = opening(Options::default(), truecolor(), &config);
+        let app = opening(Options::default(), truecolor(), &config, None);
 
         let message = app.message.unwrap();
         assert!(message.contains("using purple-orange"), "{message}");
@@ -3876,7 +3980,7 @@ max = 3
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[view]\nlayout = 3\n").unwrap();
 
-        let message = opening(Options::default(), truecolor(), &config)
+        let message = opening(Options::default(), truecolor(), &config, None)
             .message
             .unwrap();
 

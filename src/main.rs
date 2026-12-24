@@ -222,8 +222,8 @@ enum Command {
     /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
     /// pause of over 30 seconds in its checks, such as a sleep, restarts them,
     /// so a long window may run past the 30-minute give-up), `view.theme`,
-    /// `loopherd view`'s palette: `purple-orange`, `phosphor` or
-    /// `catppuccin`, or `view.layout`, how the view and the
+    /// `loopherd view`'s palette: `purple-orange`, `phosphor`,
+    /// `catppuccin` or `herdr` (the theme herdr's own config names), or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
         #[command(subcommand)]
@@ -2714,6 +2714,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         local_mailboxes: report::local::dir(&state),
         watch_locks: authority.watch_locks(),
         config,
+        herdr_config: herdr_keys::config_path(dirs::env).ok(),
         // A popup with no readable cwd still opens, its `s` taking the default.
         cwd: match &view_pane {
             Some(view) => view.cwd.clone(),
