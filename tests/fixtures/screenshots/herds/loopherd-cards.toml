@@ -1,0 +1,22 @@
+# The staged herd's file: the view reads its slots and lead switches. Nothing
+# feeds it, so its commands never run.
+repo = "~/loopherd"
+
+[queue]
+template = "card"
+source = "true"
+max = 5
+
+[template.card]
+params = ["key", "type", "slug"]
+name = "{key}"
+branch = "{type}/{key}-{slug}"
+done = "false"
+prompt = "Work the card {key}."
+
+[lead]
+prompt = "Run the herd."
+merge = true
+install = true
+new_tasks = true
+blocked_dialogs = true

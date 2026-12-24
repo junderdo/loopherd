@@ -1,0 +1,4 @@
+{"at": "2026-11-24T20:01:00Z", "kind": "start"}
+{"at": "2026-11-24T23:17:20Z", "kind": "done", "text": "https://github.com/junderdo/loopherd/pull/428 — the after-merge hold test's echo now gets a 1s limit and the lock is held for 2.5s, past twice the limit; 10 full cargo test runs in a row pass. The flake was a timed-out echo leaving no log. Only this test changed."}
+{"at": "2026-11-24T23:30:01Z", "kind": "start", "resumed": true}
+{"at": "2026-11-24T23:31:40Z", "kind": "stop", "background": {"shells": 0, "subagents": 0, "other": 0}, "crons": 0, "context": 74000, "limit": 200000}
