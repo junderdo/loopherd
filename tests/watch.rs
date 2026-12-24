@@ -539,7 +539,7 @@ fn an_unreadable_shepherd_record_warns_and_the_hook_still_succeeds() {
 }
 
 #[test]
-fn a_members_clear_is_noted_for_its_restart_and_a_resume_drops_a_clear_only_sent() {
+fn a_members_clear_is_noted_for_its_restart_until_it_resumes_another_session() {
     let sandbox = Sandbox::new();
     let state = sandbox.dir.path().join("state/loopherd");
     let ledger = fs::read_to_string(state.join("ledger.json"))
@@ -556,11 +556,13 @@ fn a_members_clear_is_noted_for_its_restart_and_a_resume_drops_a_clear_only_sent
     assert_eq!(stderr(&cleared), "");
     assert_eq!(fs::read_to_string(&landed).unwrap(), "new");
 
-    fs::write(&sent, "old").unwrap();
-    let resumed = sandbox.session_hook("w1:p1", "", &session_start("resume", "old"));
-    assert_eq!(stderr(&resumed), "");
-    assert!(!sent.exists());
-    assert_eq!(fs::read_to_string(&landed).unwrap(), "new");
+    for (session, stays) in [("new", true), ("old", false)] {
+        fs::write(&sent, "old").unwrap();
+        let resumed = sandbox.session_hook("w1:p1", "", &session_start("resume", session));
+        assert_eq!(stderr(&resumed), "");
+        assert!(!sent.exists());
+        assert_eq!(landed.exists(), stays, "{session}");
+    }
 }
 
 #[test]

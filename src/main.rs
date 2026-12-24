@@ -4298,7 +4298,8 @@ fn run_session_hook(authority: Result<impl Authority>) -> Result<i32> {
         &mut |warning| eprintln!("loopherd session-hook: {warning}"),
     )?;
     if let Some(name) = moved
-        && let Err(e) = restart::session_started(authority.mailboxes(), &name, &input)
+        && let Err(e) =
+            restart::session_started(authority.mailboxes(), &name, &input, &live_session)
     {
         eprintln!("loopherd session-hook: warning: {e:#}");
     }

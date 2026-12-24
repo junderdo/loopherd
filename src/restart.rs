@@ -807,7 +807,8 @@ fn clears(state: &Path, name: &str) -> PathBuf {
 /// The mark holding the session a member had when a restart sent it a `/clear`,
 /// empty if none was recorded, until the restart resumes it.
 pub const CLEAR_SENT: &str = "clear-sent";
-/// The mark holding the session the last `/clear` the SessionStart hook saw started.
+/// The mark holding the session a `/clear` the SessionStart hook saw started,
+/// until the member stops or moves to another.
 pub const CLEAR_LANDED: &str = "clear-landed";
 
 /// The session `req.name` had when a restart sent it a `/clear` that restart
@@ -835,14 +836,31 @@ pub fn forget_clear(mailboxes: &dyn Mailboxes, name: &str) -> Result<()> {
 /// Marks what a SessionStart hook's `input`, adopted for `name`, says of its
 /// context: a `/clear` emptied it, while after a `/branch`, a `/resume` or a
 /// new Claude, a `/clear` sent earlier says nothing of the session it shows.
-pub fn session_started(mailboxes: &dyn Mailboxes, name: &str, input: &[u8]) -> Result<()> {
+/// Only a resume of the session a `/clear` started, as `live` resolves both,
+/// leaves that one marked; once left, resuming it later doesn't clear it.
+pub fn session_started(
+    mailboxes: &dyn Mailboxes,
+    name: &str,
+    input: &[u8],
+    live: &dyn Fn(&str) -> String,
+) -> Result<()> {
     let Some((source, session)) = crate::session_hook::parse(input) else {
         return Ok(());
     };
     match source.as_str() {
         "clear" => mailboxes.marks().write(name, CLEAR_LANDED, &session),
         "compact" => Ok(()),
-        _ => forget_clear(mailboxes, name),
+        _ => {
+            let marks = mailboxes.marks();
+            let same = source == "resume"
+                && marks
+                    .read(name, CLEAR_LANDED)?
+                    .is_some_and(|landed| live(&landed) == live(&session));
+            if !same {
+                marks.remove(name, CLEAR_LANDED)?;
+            }
+            forget_clear(mailboxes, name)
+        }
     }
 }
 
@@ -2096,6 +2114,7 @@ mod tests {
             &FileMailboxes::in_state(w.state.path()),
             "lh-1",
             input.as_bytes(),
+            &|s| s.trim_end_matches("-continued").to_string(),
         )
         .unwrap();
     }
@@ -2145,6 +2164,29 @@ mod tests {
         session_starts(&w, "clear", "new");
         session_starts(&w, "resume", "old");
         refuses_as_never_cleared(&w, "old");
+    }
+
+    #[test]
+    fn resume_prompt_only_refuses_a_member_resumed_into_a_cleared_session_it_had_left() {
+        for (source, left_for) in [("fork", "old"), ("resume", "old"), ("startup", "old")] {
+            let w = World::new();
+            session_starts(&w, "clear", "new");
+            session_starts(&w, source, left_for);
+            handed_off_in_old(&w);
+            session_starts(&w, "resume", "new");
+            refuses_as_never_cleared(&w, "new");
+        }
+    }
+
+    #[test]
+    fn resume_prompt_only_accepts_a_cleared_session_a_revive_resumed() {
+        for resumed in ["new", "new-continued"] {
+            let w = World::new();
+            handed_off_in_old(&w);
+            session_starts(&w, "clear", "new");
+            session_starts(&w, "resume", resumed);
+            resume_only(&w, false, "new").unwrap();
+        }
     }
 
     #[test]
