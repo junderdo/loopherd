@@ -41,7 +41,8 @@ requirements, the extras each installer offers, and updating.
 
 In a repo's main checkout, run `loopherd start`. Each run finds the first
 step not yet done, says what it is, and on a terminal asks before running
-it. Run it again after each step; it picks up wherever you are.
+it. Outside herdr, steps 4 to 6 only print `next: inside herdr, run ...`.
+Run it again after each step; it picks up wherever you are.
 
 1. **Readiness.** It runs `loopherd doctor`'s checks and prints each
    failure with its fix, such as herdr not running, `gh` not logged in or
@@ -56,19 +57,18 @@ it. Run it again after each step; it picks up wherever you are.
 5. **A lead.** If the herd file has a `[lead]` table and no lead runs, it
    offers `loopherd lead <herd>`, or `loopherd revive --name <lead>` for a
    lead that stopped without being retired.
-6. **A ready task.** It says how to mark a task ready in the herd's
-   tracker (a label, or a local issue file), then offers
-   `loopherd feed <herd>`, which starts a member per ready task. If feed
-   would refuse them all, it says why instead.
+6. **A ready task.** With a task ready, it offers `loopherd feed <herd>`,
+   which starts a member per ready task, or says why feed would refuse them
+   all. With none ready, it prints how to make one (a label, a local issue
+   file, or for any other tracker, following its doc) and exits 0; a later
+   run offers feed. A herd with no `[queue]` is pointed at `loopherd add`.
+   One with members and nothing more to feed is reported done.
 
 When several herds run the repo, steps 5 and 6 look at each, the default
-herd first, and stop at the first herd with something to run.
+herd first, and stop at the first herd with something to run. Your first
+pull request comes from step 6's task.
 
-Your first pull request comes from that task.
-
-## From here on
-
-Three commands:
+## From here on, three commands
 
 - `loopherd view`: watch the herds and their members, and bring up the
   shepherd.
