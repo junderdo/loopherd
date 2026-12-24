@@ -8,7 +8,8 @@ mod fakes;
 use fakes::executable;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -27,7 +28,7 @@ esac
 
 /// `scripts/screenshots <args>` with only `stubs`, Python and the shell's
 /// basics on `PATH`, under a home of its own.
-fn screenshots(home: &Path, stubs: &[(&str, String)], args: &[&str]) -> Output {
+fn command(home: &Path, stubs: &[(&str, String)], args: &[&str]) -> Command {
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
     for tool in ["env", "python3", "sh", "sleep", "touch", "rm"] {
@@ -40,13 +41,17 @@ fn screenshots(home: &Path, stubs: &[(&str, String)], args: &[&str]) -> Output {
     for (name, script) in stubs {
         executable(&bin.join(name), script);
     }
-    Command::new(format!("{REPO}/scripts/screenshots"))
+    let mut command = Command::new(format!("{REPO}/scripts/screenshots"));
+    command
         .args(args)
         .env_clear()
         .env("PATH", &bin)
-        .env("HOME", home)
-        .output()
-        .unwrap()
+        .env("HOME", home);
+    command
+}
+
+fn screenshots(home: &Path, stubs: &[(&str, String)], args: &[&str]) -> Output {
+    command(home, stubs, args).output().unwrap()
 }
 
 /// Stubs of every dependency, their calls logged to `calls`, with `herdr` as given.
@@ -117,6 +122,69 @@ fn a_failed_run_stops_its_own_herdr_session_and_tmux_server() {
         let socket = call.split(' ').skip_while(|a| *a != "-S").nth(1).unwrap();
         let root = Path::new(socket).parent().unwrap();
         assert!(!root.exists(), "{} was left behind", root.display());
+    }
+}
+
+/// Waits for the script to have made a call containing `call`.
+fn called(calls: &Path, call: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(calls).is_ok_and(|made| made.contains(call)) {
+        assert!(Instant::now() < deadline, "no `{call}` in {calls:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_signal_during_the_cleanup_does_not_cut_it_short() {
+    use libc::{SIGHUP, SIGINT, SIGTERM};
+    // The signal that ends the run, if the run doesn't fail by itself, and
+    // the one that arrives while tmux's kill-server is still running.
+    for (first, second) in [
+        (Some(SIGHUP), SIGHUP),
+        (Some(SIGTERM), SIGTERM),
+        (Some(SIGINT), SIGINT),
+        (Some(SIGHUP), SIGTERM),
+        (None, SIGINT),
+        (None, SIGHUP),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let calls = home.path().join("calls");
+        let herdr = match first {
+            Some(_) => HERDR.replace("*) echo", "*) exec sleep 30; echo"),
+            None => HERDR.into(),
+        };
+        let mut stubs = stubs(&calls, &herdr);
+        let tmux = &mut stubs
+            .iter_mut()
+            .find(|(name, _)| *name == "tmux")
+            .unwrap()
+            .1;
+        tmux.push_str("sleep 0.5\n");
+        let script = command(home.path(), &stubs, &["--out", "shots"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let send = |signal| unsafe { libc::kill(script.id() as i32, signal) };
+        if let Some(first) = first {
+            called(&calls, "herdr workspace create");
+            send(first);
+        }
+        called(&calls, "kill-server");
+        send(second);
+        let out = script.wait_with_output().unwrap();
+        let case = format!("{first:?} then {second}: {out:?}");
+        assert_eq!(
+            out.status.code(),
+            Some(first.map_or(1, |n| 128 + n)),
+            "{case}"
+        );
+        let made = fs::read_to_string(&calls).unwrap();
+        assert!(made.contains("herdr server stop\n"), "{case}\n{made}");
+        assert!(!home.path().join("calls.up").exists(), "{case}\n{made}");
+        let socket = made.split(' ').skip_while(|a| *a != "-S").nth(1).unwrap();
+        let root = Path::new(socket).parent().unwrap();
+        assert!(!root.exists(), "{case}: {} was left", root.display());
     }
 }
 

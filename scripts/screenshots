@@ -47,6 +47,8 @@ SHEPHERD_SHARE = "0.39"
 WAIT = 10.0
 # Longer than the view's 2s read, so a screen that is still has settled.
 STILL = 2.5
+# What a Ctrl-C, a kill and a closed terminal send.
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 SPINNER = re.compile("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]")
 FONT_PX = 16
@@ -207,11 +209,17 @@ class Stage:
         # The view prints a worktree's path as recorded. Recorded relative to
         # the panes' cwd, through a link named `~`, it is the same every run.
         (self.home / "~").symlink_to(".")
-        self.server = subprocess.Popen(
-            ["herdr", "--session", SESSION, "server"],
-            env=self.env, cwd=self.home, start_new_session=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        # Held back until `server` is set, so stop() knows of any server started.
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
+        try:
+            self.server = subprocess.Popen(
+                ["herdr", "--session", SESSION, "server"],
+                env=self.env, cwd=self.home, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS),
+            )
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)
         until("the herdr server", self.serving)
         self.stage_herd()
 
@@ -529,10 +537,22 @@ def shots(args):
     return wanted
 
 
+def ignore_stops():
+    """Lets nothing cut the cleanup short, here or in the commands it runs."""
+    for number in STOPS:
+        signal.signal(number, signal.SIG_IGN)
+
+
+def stopped(number, _):
+    """Exits through the cleanup. Only the first signal does: closing a terminal sends two."""
+    ignore_stops()
+    sys.exit(128 + number)
+
+
 def main():
+    for number in STOPS:
+        signal.signal(number, stopped)
     args = arguments()
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda n, _: sys.exit(128 + n))
     browser = dependencies()
     # Under /tmp, as a socket's path has to fit in about 100 bytes.
     base = "/tmp" if os.path.isdir("/tmp") else None
@@ -541,13 +561,17 @@ def main():
         stage.refuse_live()
         loopherd = build()
         try:
-            stage.start()
-            for (layout, theme), files in shots(args).items():
-                png = screenshot(browser, stage.capture(layout, theme, loopherd), layout, stage.root)
-                for file in files:
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(png, file)
-                    print(file)
+            try:
+                stage.start()
+                for (layout, theme), files in shots(args).items():
+                    png = screenshot(browser, stage.capture(layout, theme, loopherd), layout, stage.root)
+                    for file in files:
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(png, file)
+                        print(file)
+            finally:
+                # In a `finally` of its own: a signal landing here still reaches stop().
+                ignore_stops()
         finally:
             stage.stop()
 
@@ -559,5 +583,3 @@ if __name__ == "__main__":
         sys.exit(f"screenshots: {e}")
     except subprocess.TimeoutExpired as e:
         sys.exit(f"screenshots: {' '.join(map(str, e.cmd[:4]))} hung")
-    except KeyboardInterrupt:
-        sys.exit(130)
