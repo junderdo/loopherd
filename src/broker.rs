@@ -5044,6 +5044,16 @@ mod tests {
         paths: Paths,
     }
 
+    /// Retires `lead-h` on a panic too, which `thread::scope` otherwise holds until the
+    /// broker thread it joins exits, and that serves until its lead is retired.
+    struct RetireOnDrop<'a>(&'a World);
+
+    impl Drop for RetireOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.retire("lead-h");
+        }
+    }
+
     impl World {
         fn new() -> World {
             let dir = tempfile::tempdir().unwrap();
@@ -8189,13 +8199,6 @@ mod tests {
                     None,
                 )
             });
-            // A failed assertion would otherwise leave the scope waiting on a broker that serves on.
-            struct RetireOnDrop<'a>(&'a World);
-            impl Drop for RetireOnDrop<'_> {
-                fn drop(&mut self) {
-                    self.0.retire("lead-h");
-                }
-            }
             let _retire = RetireOnDrop(&world);
             while !running(&world.paths, "lead-h") {
                 std::thread::sleep(POLL);
@@ -9282,41 +9285,35 @@ mod tests {
                     None,
                 )
             });
+            let _retire = RetireOnDrop(&world);
+            let given_up = Instant::now() + Duration::from_secs(5);
             while !running(&world.paths, "lead-h") {
+                assert!(Instant::now() < given_up, "the broker never started");
                 std::thread::sleep(POLL);
             }
             let client = world.client();
-            // Bounded without panicking: a panic here waits on the serving thread, which
-            // exits only once retired, so a missing note would hang instead of failing.
             let given_up = Instant::now() + Duration::from_secs(10);
-            let noted = |count: usize| {
-                while vanished().len() < count && Instant::now() < given_up {
+            let wait_for_note = |count: usize, at: &str| {
+                while vanished().len() < count {
+                    assert!(Instant::now() < given_up, "no note for the vanish at {at}");
                     std::thread::sleep(POLL);
                 }
-                vanished().len() >= count
             };
 
             for n in 0..4 {
                 if n == 2 {
-                    if !noted(1) {
-                        break;
-                    }
+                    wait_for_note(1, "loopherd");
                     moved.store(true, Ordering::SeqCst);
                 }
                 assert_eq!(client.call(&tell("lh-1", &format!("hi {n}"))).unwrap().2, 0);
             }
-            noted(2);
+            wait_for_note(2, "loopherd-2");
 
             world.retire("lead-h");
             assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
         });
         let vanished = vanished();
-        assert!(!vanished.is_empty(), "no note for the vanish at loopherd");
-        assert_eq!(
-            vanished.len(),
-            2,
-            "no note for the vanish at loopherd-2: {vanished:?}"
-        );
+        assert_eq!(vanished.len(), 2, "{vanished:?}");
         assert!(vanished[1].contains("loopherd-2"), "{vanished:?}");
     }
 
