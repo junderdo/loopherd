@@ -4606,6 +4606,19 @@ max = 3
     }
 
     #[test]
+    fn a_resize_ends_the_wait_for_a_key_at_once() {
+        let mut unread = vec![
+            mouse(MouseEventKind::Moved),
+            Event::Resize(80, 24),
+            Event::Key(key(KeyCode::Char('q'))),
+        ]
+        .into_iter();
+        let ended_by = next_key(&mut |_| Ok(unread.next()), Duration::from_secs(60)).unwrap();
+        assert_eq!(ended_by, None, "the wait went on past the resize");
+        assert_eq!(unread.len(), 1, "the wait ended before the resize");
+    }
+
+    #[test]
     fn a_panic_releases_the_mouse_before_the_earlier_hook_restores_the_terminal() {
         let calls = std::sync::Mutex::new(vec![]);
         releasing_first(
