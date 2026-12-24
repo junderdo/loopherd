@@ -74,13 +74,16 @@ still held, so clear the lock first:
   signal that process, and a second revive fails the same way. Ask the
   human to check, right before ending it, that `ps -o user=,args= -p <n>`
   still shows a `loopherd watch`, end it as that user, then revive again.
+  If it shows a different process, end nothing and run `revive` again.
 - `can't end stale watch pid <n>: refusing to signal: …`, from a revive
   or a dry run's `re-arm would fail`: revive can't see the host's pids,
   as inside a sandbox. Run `loopherd revive --name <lead>` outside it.
 - `not prompted to re-arm: its watch lock names pid <n>, which isn't a
   loopherd watch`: revive never ends that holder. Show the human `ps -o
-  args= -p <n>`; once that process exits, or the human ends it after
-  checking `ps` again right before, revive again.
+  args= -p <n>`, the lock holder's args. Once that process exits, or the
+  human ends it after checking right before that `ps` still shows those
+  args, revive again. If it shows a different process, end nothing and
+  run `revive` again.
 - `its watch lock passed to stale watch pid <n>`, `its watch lock changed
   hands while revive checked`, or `can't judge who took its watch lock`:
   run `loopherd revive --name <lead>` again. It ends a stale watch and
@@ -91,7 +94,8 @@ still held, so clear the lock first:
   `loopherd revive --name <lead>` once more, since a slow exit may finish.
   If it fails the same way, ask the human to check, right before ending
   it, that `ps -o user=,args= -p <n>` still shows a `loopherd watch`, end
-  it with `kill -KILL <n>`, then revive again.
+  it with `kill -KILL <n>`, then revive again. If it shows a different
+  process, end nothing and run `revive` again.
 - `open …/watch-<lead>.lock: …` or `lock …/watch-<lead>.lock: …`: revive
   can't open or lock the lock file. Fix that path (its permissions, or
   what sits there), then revive again.
