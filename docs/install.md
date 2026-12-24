@@ -131,9 +131,10 @@ says so and prints both ways to install the release:
   `$env:LOCALAPPDATA\Programs\loopherd\vX.Y.Z`, run `cmd /c rmdir bin` then
   `cmd /c mklink /J bin vX.Y.Z` in `$env:LOCALAPPDATA\Programs\loopherd`,
   then `loopherd install-hook`. This leaves the install record on the
-  earlier release, so `loopherd update` offers the release again, and
-  skips the refresh of agent types and skills and `loopherd setup`. The
-  one-line install is the route that keeps `loopherd update` working.
+  earlier release, so `loopherd update` offers the release again. The
+  by-hand route also skips the refresh of agent types and skills and
+  `loopherd setup`. The one-line install is the route that keeps
+  `loopherd update` working.
 
 ## From source
 
