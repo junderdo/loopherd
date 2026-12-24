@@ -4140,6 +4140,56 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn herds_warns_of_each_check_writing_gh_account_on_a_herd_that_records_none() {
+        let as_account = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list";
+        for (issue, writes) in [
+            (
+                format!("prompt = \"go\"\ndone = \"{as_account}\"\n"),
+                "template issue's done writes",
+            ),
+            (
+                format!("prompt = \"go\"\nmerged = \"{as_account}\"\n"),
+                "template issue's merged writes",
+            ),
+            (
+                format!(
+                    "prompt = \"as {{gh_account}}\"\ndone = \"{as_account}\"\n\
+                     merged = \"{as_account}\"\n\
+                     [template.chat]\nparams = []\nprompt = \"go\"\ndone = \"{as_account}\"\n"
+                ),
+                "templates chat's done, issue's prompt, done and merged write",
+            ),
+        ] {
+            let report = herds_report(&format!(
+                "repo = \"/r\"\n[template.issue]\nparams = []\n{issue}"
+            ));
+
+            assert!(
+                report.ends_with(&format!(
+                    "\n  warning: {writes} {{gh_account}}, but herd h records no gh account; \
+                     record it as `gh_account = \"<login>\"` in the herd file"
+                )),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn herds_says_nothing_of_a_check_whose_gh_account_is_filled_or_escaped() {
+        for (key, account) in [
+            ("gh_account = \"acme\"\n", "{gh_account}"),
+            ("", "{{gh_account}}"),
+        ] {
+            let report = herds_report(&format!(
+                "repo = \"/r\"\n{key}[template.issue]\nparams = []\nprompt = \"go\"\n\
+                 done = \"echo {account}\"\n"
+            ));
+
+            assert!(!report.contains("warning"), "{report}");
+        }
+    }
+
+    #[test]
     fn herds_warns_of_templates_whose_checks_run_gh_as_different_logins() {
         let herd = format!(
             "repo = \"/r\"\n{ISSUE_AS_SNUEDEV}[template.groom]\nparams = []\nprompt = \"go\"\n\

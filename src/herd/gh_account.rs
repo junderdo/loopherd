@@ -83,6 +83,12 @@ pub fn other_login<'a>(prompt: &'a str, account: &str) -> Option<&'a str> {
     runs_as.chain(assigns).next()
 }
 
+/// Whether `check` runs gh as or assigns `account`, in any case and any form gh takes.
+pub fn check_names(check: &str, account: &str) -> bool {
+    let Logins { runs_as, assigns } = Logins::in_prompt(check);
+    (runs_as.iter().chain(&assigns)).any(|login| login.eq_ignore_ascii_case(account))
+}
+
 /// The token `host`'s gh holds for `account`, which `herd`'s members act as.
 pub fn token(paths: &Paths, account: &str, host: &str, herd: &str) -> Result<String> {
     (paths.gh_token)(account)
@@ -114,8 +120,8 @@ pub struct Fault {
     pub fix: String,
 }
 
-/// `herd`'s faults: prompts writing `{gh_account}` with no account here to
-/// fill it, a `gh_account` that isn't a login, and checks that run gh as a
+/// `herd`'s faults: prompts and checks writing `{gh_account}` with no account
+/// here to fill it, a `gh_account` that isn't a login, and checks that run gh as a
 /// login other than `gh_account` or, without one, than each other.
 pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
     let writing = templates_writing(paths, herd);
@@ -123,8 +129,8 @@ pub fn faults(paths: &Paths, local: &ConfigFile, herd: &str) -> Vec<Fault> {
     let unfilled = unfilled.then(|| Fault {
         check: "gh_account",
         what: format!(
-            "template {}'s prompt writes {PLACEHOLDER}, but herd {herd} records no gh account",
-            writing.join(", ")
+            "{} {PLACEHOLDER}, but herd {herd} records no gh account",
+            each_writes(&writing)
         ),
         fix: RECORD_ONE.to_string(),
     });
@@ -200,22 +206,57 @@ fn each_login(logins: &[(String, String)]) -> String {
     each.join(", ")
 }
 
-/// Whether any of `herd`'s template prompts writes `{gh_account}`.
-pub fn used_by_a_prompt(paths: &Paths, herd: &str) -> bool {
-    !templates_writing(paths, herd).is_empty()
+/// A template and which of its `prompt`, `done` and `merged` write `{gh_account}`.
+type Writing = (String, Vec<&'static str>);
+
+/// `writing` as the subject and verb of a sentence: "template issue's done writes".
+fn each_writes(writing: &[Writing]) -> String {
+    let each: Vec<String> = (writing.iter())
+        .map(|(template, fields)| {
+            let fields = match fields.as_slice() {
+                [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                fields => fields.concat(),
+            };
+            format!("{template}'s {fields}")
+        })
+        .collect();
+    let templates = if each.len() == 1 {
+        "template"
+    } else {
+        "templates"
+    };
+    let fields: usize = writing.iter().map(|(_, fields)| fields.len()).sum();
+    let write = if fields == 1 { "writes" } else { "write" };
+    format!("{templates} {} {write}", each.join(", "))
 }
 
-/// Each of `herd`'s templates whose prompt writes `{gh_account}`, by name.
-fn templates_writing(paths: &Paths, herd: &str) -> Vec<String> {
+/// Whether any of `herd`'s template prompts writes `{gh_account}`.
+pub fn used_by_a_prompt(paths: &Paths, herd: &str) -> bool {
+    (templates_writing(paths, herd).iter()).any(|(_, fields)| fields.contains(&"prompt"))
+}
+
+/// Each of `herd`'s templates that writes `{gh_account}`, by name.
+fn templates_writing(paths: &Paths, herd: &str) -> Vec<Writing> {
     let Ok(file) = load(paths, herd) else {
         return vec![];
     };
-    let writing = file.template.iter().filter(|(_, template)| {
-        read_prompt(&template.prompt, &template.prompt_file, paths)
-            .and_then(|prompt| Template::parse(&prompt.text))
-            .is_ok_and(|prompt| prompt.uses(super::GH_ACCOUNT))
+    let writes = |text: &str| Template::parse(text).is_ok_and(|text| text.uses(super::GH_ACCOUNT));
+    let writing = file.template.iter().map(|(name, template)| {
+        let prompt = read_prompt(&template.prompt, &template.prompt_file, paths).ok();
+        let fields = [
+            ("prompt", prompt.as_ref().map(|prompt| prompt.text.as_str())),
+            ("done", template.done.as_deref()),
+            ("merged", template.merged.as_deref()),
+        ];
+        let fields = fields
+            .into_iter()
+            .filter(|(_, text)| text.is_some_and(writes))
+            .map(|(field, _)| field);
+        (name.clone(), fields.collect())
     });
-    writing.map(|(name, _)| name.clone()).collect()
+    writing
+        .filter(|(_, fields): &Writing| !fields.is_empty())
+        .collect()
 }
 
 /// `herd`'s recorded account and each template whose prompt names it

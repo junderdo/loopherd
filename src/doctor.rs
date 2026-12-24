@@ -9566,6 +9566,29 @@ mod tests {
     }
 
     #[test]
+    fn a_check_writing_gh_account_on_a_herd_that_records_none_is_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"go\"\n\
+                 merged = \"GH_TOKEN=$(gh auth token --user {{gh_account}}) gh pr list\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh_account: template issue's merged writes {gh_account}, but \
+                 herd h records no gh account; fix: record it as `gh_account = \"<login>\"` \
+                 in the herd file"
+            ]
+        );
+    }
+
+    #[test]
     fn an_escaped_gh_account_on_a_herd_that_records_none_is_not_warned_of() {
         let m = machine(&ALL);
         let repo = m.herd("h");
