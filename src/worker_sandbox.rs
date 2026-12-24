@@ -23,6 +23,7 @@ use crate::trust::Trust;
 /// `[worker] sandbox`: whether a herd's workers start sandboxed, and what
 /// happens to one whose sandbox can't start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerSandbox {
     #[default]
