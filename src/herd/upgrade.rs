@@ -2041,6 +2041,16 @@ merge = false # the human merges
     /// Runs an upgrade of h answering `answer`, with the herd file rewritten
     /// to `meanwhile` while the first question waits.
     fn answered_after(paths: &Paths, meanwhile: &str, answer: &'static [u8]) -> Result<()> {
+        rendered_after(paths, meanwhile, answer, &render)
+    }
+
+    /// As `answered_after`, offering what `render` renders.
+    fn rendered_after(
+        paths: &Paths,
+        meanwhile: &str,
+        answer: &'static [u8],
+        render: &dyn Fn(&str, &str) -> Result<NewTemplate>,
+    ) -> Result<()> {
         let file = paths.herds_dir().join("h.toml");
         let mut input = Meanwhile {
             meanwhile: Some(|| fs::write(&file, meanwhile).unwrap()),
@@ -2050,7 +2060,7 @@ merge = false # the human merges
             running_leads: &BTreeSet::new(),
             now: at("2026-11-24T10:00:00Z"),
             terminal: Some(&mut input),
-            render: &render,
+            render,
             local_tracker: &|_| Some(false),
             members: &NoMembers,
             lacks_wayfinding_setup: &|_| false,
@@ -3014,6 +3024,22 @@ merge = false # the human merges
                 "repo = \"/src/repo\"\ndeclined = [\"grill\"]\n"
             )
         );
+    }
+
+    #[test]
+    fn a_decline_refused_when_a_grill_cant_be_rendered_leaves_no_backup() {
+        let (_dir, paths) = herds(GRILLLESS);
+        let repoless = GRILLLESS.replace("repo = \"/src/repo\"\n", "");
+
+        let err =
+            rendered_after(&paths, &repoless, b"y\n", &|_, _| bail!("no origin")).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("missing field `repo`"),
+            "{err:#}"
+        );
+        assert_eq!(text(&paths), repoless);
+        assert_eq!(listing(&paths), ["h.toml"]);
     }
 
     #[test]
