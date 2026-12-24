@@ -208,6 +208,27 @@ pub struct Unrecorded {
     pub clearing: Clearing,
 }
 
+impl Unrecorded {
+    /// Why this reservation of `name` was left, and what to do about it;
+    /// nothing for one that was cleared.
+    fn kept(&self, name: &str) -> Option<String> {
+        let host = &self.host;
+        match &self.clearing {
+            Clearing::Cleared => None,
+            Clearing::Live => Some(format!(
+                "{host} reserved {name} less than 30 minutes ago, so it may be starting it; \
+                 release it after that"
+            )),
+            Clearing::DatedAhead(at) => Some(format!(
+                "{host}'s reservation of {name} is dated {at}, which is still to come, so a \
+                 machine's clock is wrong and {host} may be starting it; check the clocks on this \
+                 machine, {host} and the authority, then release it again; if they are right and \
+                 it isn't running there, `loopherd add` starts it"
+            )),
+        }
+    }
+}
+
 /// What became of a reservation `release` found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clearing {
@@ -1335,22 +1356,15 @@ fn clear_reservations(ctx: &Ctx, name: &str, sink: &mut dyn Sink) -> Result<bool
             "cleared {host}'s reservation of {name} in {herd}: feed may spawn it again"
         ));
     }
+    let mut kept = left.iter().filter_map(|r| r.kept(name));
     if cleared.is_empty()
         && record.is_none()
-        && let Some(Unrecorded { host, clearing, .. }) = left.first()
+        && let Some(why) = kept.next()
     {
-        if let Clearing::DatedAhead(at) = clearing {
-            bail!(
-                "refused: {host}'s reservation of {name} is dated {at}, which is still to come, so \
-                 a machine's clock is wrong and {host} may be starting it; check the clocks on \
-                 this machine, {host} and the authority, then release it again; if they are right \
-                 and it isn't running there, `loopherd add` starts it"
-            );
-        }
-        bail!(
-            "refused: {host} reserved {name} less than 30 minutes ago, so it may be starting it; \
-             release it after that"
-        );
+        bail!("refused: {why}");
+    }
+    for why in kept {
+        sink.err(&format!("warning: {why}"));
     }
     Ok(!cleared.is_empty())
 }
@@ -5653,6 +5667,57 @@ mod tests {
              are right and it isn't running there, `loopherd add` starts it"
         );
         assert_eq!(unknown, "lh-1 is not in the ledger");
+    }
+
+    #[test]
+    fn a_release_that_leaves_a_reservation_of_a_name_released_before_warns_why() {
+        let ahead = Clearing::DatedAhead("2026-12-19T10:00:00Z".into());
+        for (clearing, why) in [
+            (
+                Clearing::Live,
+                "laptop reserved lh-1 less than 30 minutes ago",
+            ),
+            (
+                ahead,
+                "laptop's reservation of lh-1 is dated 2026-12-19T10:00:00Z",
+            ),
+        ] {
+            let world = World::new();
+            world.add(released_on_laptop());
+            let laptop = Sends::reserved_by_laptop(clearing);
+
+            let (code, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+            assert_eq!((code, kept.out), (0, vec!["released lh-1".to_string()]));
+            assert_eq!(kept.err.len(), 1, "{:?}", kept.err);
+            assert!(
+                kept.err[0].starts_with(&format!("warning: {why}")),
+                "{:?}",
+                kept.err
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_that_clears_one_herds_reservation_warns_of_another_it_leaves() {
+        let world = World::new();
+        let mut laptop = Sends::reserved_by_laptop(Clearing::Cleared);
+        laptop.reserved.push(Unrecorded {
+            herd: "g".into(),
+            host: "tower".into(),
+            clearing: Clearing::Live,
+        });
+
+        let (code, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+        assert_eq!((code, kept.out.len()), (0, 1));
+        assert_eq!(
+            kept.err,
+            [
+                "warning: tower reserved lh-1 less than 30 minutes ago, so it may be starting it; \
+              release it after that"
+            ]
+        );
     }
 
     fn released_on_laptop() -> AgentRecord {
