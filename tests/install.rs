@@ -5,6 +5,8 @@
 
 mod common;
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use common::feed_stdin;
 use fakes::{copied, executable};
@@ -137,18 +139,8 @@ impl Sandbox {
             .env("PATH", &self.path)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_STATE_HOME")
-            .env("LOOPHERD_CONFIG_DIR", self.config())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(typed.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+            .env("LOOPHERD_CONFIG_DIR", self.config());
+        let out = terminal::output_typing(&mut cmd, typed);
         assert!(out.status.success(), "{out:?}");
         Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
     }
@@ -1890,24 +1882,28 @@ fn without_escapes(text: &str) -> String {
 
 #[test]
 fn the_splash_fits_the_terminal_on_stdout_even_without_tput() {
-    let sandbox = Sandbox::new(false);
-    executable(&sandbox.fake_bin.join("tput"), "#!/bin/sh\nexit 1\n");
+    // Each splash is seconds of sleeping between frames, so the sizes play at once.
+    std::thread::scope(|scope| {
+        for (cols, rows, wordmark) in [
+            (160, 45, true),
+            (100, 30, true),
+            (50, 30, false),
+            (100, 8, false),
+        ] {
+            scope.spawn(move || {
+                let sandbox = Sandbox::new(false);
+                executable(&sandbox.fake_bin.join("tput"), "#!/bin/sh\nexit 1\n");
+                let Some(out) = sandbox.install_in_pty(cols, rows) else {
+                    eprintln!("skipped: needs util-linux script");
+                    return;
+                };
 
-    for (cols, rows, wordmark) in [
-        (160, 45, true),
-        (100, 30, true),
-        (50, 30, false),
-        (100, 8, false),
-    ] {
-        let Some(out) = sandbox.install_in_pty(cols, rows) else {
-            eprintln!("skipped: needs util-linux script");
-            return;
-        };
-
-        assert_eq!(out.contains('█'), wordmark, "{cols}x{rows}: {out}");
-        let title = without_escapes(&out).contains("  loopherd\r\n");
-        assert_eq!(title, !wordmark, "{cols}x{rows}: {out}");
-    }
+                assert_eq!(out.contains('█'), wordmark, "{cols}x{rows}: {out}");
+                let title = without_escapes(&out).contains("  loopherd\r\n");
+                assert_eq!(title, !wordmark, "{cols}x{rows}: {out}");
+            });
+        }
+    });
 }
 
 #[test]
@@ -2453,27 +2449,32 @@ fn the_splash_waits_without_starting_a_sleep_process() {
     );
 
     // 100 frames of 50ms, or 8 letters of 0.1s: a wait that returns at once plays faster.
-    for (size, at_least) in [
-        ("cols 160 rows 45", Duration::from_millis(4500)),
-        ("cols 40 rows 10", Duration::from_millis(700)),
-    ] {
-        let Some(mut cmd) = pty(&format!(
-            "stty {size}; bash -c 'source {SPLASH}; splash_play'"
-        )) else {
-            eprintln!("skipped: needs util-linux script");
-            return;
-        };
-        let started = Instant::now();
-        let raw =
-            String::from_utf8_lossy(&cmd.env("PATH", &path).output().unwrap().stdout).into_owned();
-        let took = started.elapsed();
+    std::thread::scope(|scope| {
+        for (size, at_least) in [
+            ("cols 160 rows 45", Duration::from_millis(4500)),
+            ("cols 40 rows 10", Duration::from_millis(700)),
+        ] {
+            let path = &path;
+            scope.spawn(move || {
+                let Some(mut cmd) = pty(&format!(
+                    "stty {size}; bash -c 'source {SPLASH}; splash_play'"
+                )) else {
+                    eprintln!("skipped: needs util-linux script");
+                    return;
+                };
+                let started = Instant::now();
+                let raw = String::from_utf8_lossy(&cmd.env("PATH", path).output().unwrap().stdout)
+                    .into_owned();
+                let took = started.elapsed();
 
-        assert!(
-            raw.contains("\x1b[?25h"),
-            "{size}: the splash never finished: {raw:?}"
-        );
-        assert!(took >= at_least, "{size}: the splash took only {took:?}");
-    }
+                assert!(
+                    raw.contains("\x1b[?25h"),
+                    "{size}: the splash never finished: {raw:?}"
+                );
+                assert!(took >= at_least, "{size}: the splash took only {took:?}");
+            });
+        }
+    });
 
     assert_eq!(fs::read_to_string(&sleeps).unwrap_or_default(), "");
 }
