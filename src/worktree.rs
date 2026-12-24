@@ -384,7 +384,7 @@ fn catch_up(
     if let Some(agent) = live_agent(occupant)? {
         return Ok(Some(agent.why_left()));
     }
-    let merge = ["merge", "--quiet", "--ff-only", &theirs];
+    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
     git_at(repo, path, &merge)?;
     Ok(None)
 }
@@ -1651,6 +1651,7 @@ impl Borrowed {
             // only they reach.
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(["-c", "core.fsmonitor=false"])
+            .args(NO_HOOKS)
             .args(NO_SUBMODULES);
         Ok(command)
     }
@@ -2859,7 +2860,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     let left = ensure_gate_clone(repo, &path)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(path.join(".git/index.lock"));
-    let in_gate = |args: &[&str]| clone_git(&path, args);
+    let in_gate = |args: &[&str]| clone_git(&path, &[&NO_HOOKS[..], args].concat());
     let main = repo.to_str().context("repo path is not UTF-8")?;
     // The main checkout's carried protocol.*.allow is for origin; this
     // fetch reads the main checkout itself, by path.
@@ -9470,25 +9471,6 @@ mod windows_tests {
     }
 
     #[test]
-    fn temporary_probe_lh1504() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("probe.ps1");
-        std::fs::write(&script, include_str!("probe_lh1504.ps1")).unwrap();
-        let out = Command::new("pwsh")
-            .args(["-NoProfile", "-File"])
-            .arg(&script)
-            .env("PROBE_DIR", dir.path())
-            .env("HOME", dir.path())
-            .output()
-            .unwrap();
-        panic!(
-            "PROBE\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
     fn hooks_stay_off_with_an_exe_hook_in_a_real_nul_folder() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -9513,17 +9495,15 @@ mod windows_tests {
             "a hook ran with hooks off: {:#}",
             off.unwrap_err()
         );
-        let bare = git(
-            repo,
-            &[&["-c", "core.hooksPath=NUL"][..], &checkout].concat(),
-        );
-        let refused = bare
-            .expect_err("the hook runs from a relative NUL")
-            .to_string();
+        let bare = [&["-c", "core.hooksPath=NUL"][..], &checkout].concat();
         assert!(
-            refused.contains("Invalid argument"),
-            "not whoami's refusal: {refused}"
+            git(repo, &bare).is_err(),
+            "the hook runs from a relative NUL"
         );
+        // A copy of whoami may refuse without a message, so what shows the
+        // failure was the hook's is that it goes when the hook does.
+        std::fs::remove_file(nul.join("post-checkout.exe")).unwrap();
+        git(repo, &bare).unwrap();
     }
 
     #[test]
