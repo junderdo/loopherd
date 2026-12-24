@@ -259,9 +259,9 @@ shepherd`.
    `<scratch>/pr<n>/pushback-<round>.md`. A `done` with an unchanged head
    still starts a round, with an empty fix diff.
 
-   Each round after the first checks the previous round's blocking
-   findings and the diff since that round's head, not the whole PR: hand
-   the reviewer `review-<round - 1>.md`, any `pushback-<round - 1>.md`,
+   Each round after the first checks the previous round's forwarded
+   blocking findings and the diff since that round's head, not the whole
+   PR: hand the reviewer `review-<round - 1>.md`, any `pushback-<round - 1>.md`,
    and `review-<round - 1>-blocking.md`, which holds the ids the pushback
    names, and `git diff <its head sha>..<new head>`, and give it a
    narrower bar:

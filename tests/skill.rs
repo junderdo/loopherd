@@ -444,7 +444,7 @@ const SEND_BACK_ONLY_BLOCKING: [&str; 12] = [
     "in a PR comment holding those",
     "the follow-up minors in a question to the human",
     "Its `<b> blocking` counts only those",
-    "checks the previous round's blocking findings",
+    "checks the previous round's forwarded blocking findings",
     "never hold the merge",
     "one follow-up task per PR",
     "when the member has a next PR in the same card's stack, into that PR's scope",
