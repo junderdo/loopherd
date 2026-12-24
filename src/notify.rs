@@ -1009,19 +1009,23 @@ fn url_without_credentials(word: &str, names: Names) -> Option<String> {
 
 /// `param` of a URL that holds a credential, whole only when its value is plain: a
 /// short word or number under a name that is no key's. Any other may be a credential
-/// (a signature, an authorization code) or, without a `=`, the rest of one with an `&`.
+/// (a signature, an authorization code). One with no value, or a name no parameter has,
+/// may be the rest of one with an `&`.
 fn parameter_without_secret(param: &str) -> String {
     let Some(at) = param.find([':', '=']) else {
         return if param.is_empty() { "" } else { "[redacted]" }.to_string();
     };
     let (name, value) = (&param[..at], &param[at + 1..]);
-    if name.contains('%') || looks_like_a_secret(name) || Names::Hidden.is_token(name) {
-        return "[redacted]".to_string();
-    }
     let is_key = mentions_a_key(name)
         || name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part.eq_ignore_ascii_case("code") || secret_key(part, true).is_some());
+    let odd_name = name.contains(|c: char| c == '%' || c.is_ascii_digit())
+        || looks_like_a_secret(name)
+        || Names::Hidden.is_token(name);
+    if odd_name || (value.is_empty() && !is_key) {
+        return "[redacted]".to_string();
+    }
     let plain = value.len() <= 8 && is_word_or_number(value) && !looks_like_a_secret(value);
     match value.is_empty() || (plain && !is_key) {
         true => param.to_string(),
@@ -1119,7 +1123,7 @@ fn is_plain_name(word: &str) -> bool {
 }
 
 /// Extensions of the files an id names, such as a session's transcript.
-const ID_FILES: [&str; 6] = [".jsonl", ".json", ".log", ".toml", ".patch", ".diff"];
+const ID_FILES: [&str; 6] = ["jsonl", "json", "log", "toml", "patch", "diff"];
 
 /// Whether what looks like a token in `word` is only an [id](is_id), alone or as a
 /// whole part of a path, URL or commit range whose other parts hold nothing that may
@@ -1131,8 +1135,11 @@ fn holds_only_an_id(word: &str) -> bool {
         .split('/')
         .map(|part| part.trim_matches('.'))
         .all(|part| {
-            let file = ID_FILES.iter().find_map(|end| part.strip_suffix(end));
-            is_id(file.unwrap_or(part))
+            let stem = match part.rsplit_once('.') {
+                Some((stem, end)) if ID_FILES.contains(&end) => stem,
+                _ => part,
+            };
+            is_id(stem)
                 || (part
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.+~".contains(c))
@@ -1829,7 +1836,10 @@ mod tests {
                 "user=bob&password=[redacted]&[redacted]&x=1",
             ),
             ("password=&hunter22", "password=&[redacted]"),
-            ("password=hun&hunter22=1", "password=[redacted]&[redacted]"),
+            (
+                "password=hun&ter22=1&hunter=&ter:",
+                "password=[redacted]&[redacted]&[redacted]&[redacted]",
+            ),
             ("token=abc&q=correcthorse", "token=[redacted]&q=[redacted]"),
             (
                 "board=5&token=abc&state=closed",

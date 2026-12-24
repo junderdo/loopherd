@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
 use crate::away::{Away, HostedHerd, Unreached, Wait, wait_body};
-use crate::broker::{ELSEWHERE_WAIT, Elsewhere, Unrecorded};
+use crate::broker::{Clearing, ELSEWHERE_WAIT, Elsewhere, Unrecorded};
 use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
@@ -23,6 +23,8 @@ pub struct Addressed {
     /// The log of the authority this machine serves, if it serves one.
     own_log: Option<PathBuf>,
     joined: bool,
+    /// This machine's clock, by which `release` judges a reservation's age.
+    clock: fn() -> SystemTime,
 }
 
 impl Addressed {
@@ -37,7 +39,13 @@ impl Addressed {
             unreached,
             own_log: None,
             joined: false,
+            clock: SystemTime::now,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_clock(&mut self, clock: fn() -> SystemTime) {
+        self.clock = clock;
     }
 
     /// A machine serving its own authority, whose log is in `own_log`, through
@@ -149,11 +157,11 @@ impl Elsewhere for Addressed {
                 return Ok(vec![]);
             }
             if let Some(log) = serve::JournaledLog::open_unserved(dir, herd_state::fold)? {
-                return clear_in(&log, &self.label, member);
+                return clear_in(&log, &self.label, member, (self.clock)());
             }
         }
         let pairing = (self.pairing)()?;
-        clear_in(&pairing.log, &pairing.device, member)
+        clear_in(&pairing.log, &pairing.device, member, (self.clock)())
             .with_context(|| format!("clear it in {}; {}", pairing.url, self.unreached))
     }
 }
@@ -173,23 +181,37 @@ fn stopped_with_only_own_herds(dir: &Path) -> bool {
 }
 
 /// Ends each herd's reservation of `member` in `log` that is no longer live,
-/// writing as `label`.
-fn clear_in(log: &dyn HerdLog, label: &str, member: &str) -> Result<Vec<Unrecorded>> {
+/// writing as `label`. Its age is judged by the earlier of `now`, this
+/// machine's clock, and the authority's, so neither running fast ends one
+/// just made, and one dated ahead of that is left.
+fn clear_in(
+    log: &dyn HerdLog,
+    label: &str,
+    member: &str,
+    now: SystemTime,
+) -> Result<Vec<Unrecorded>> {
     let mut ids = WriteIds::new(label);
     let mut found = vec![];
-    for herd in log.herds().map_err(|e| anyhow!(e))? {
+    let listing = log.listing().map_err(|e| anyhow!(e))?;
+    let now = listing.now.map_or(now, |authority| authority.min(now));
+    for herd in listing.herds {
         let state = log.snapshot(&herd).map_err(|e| anyhow!(e))?.state;
-        let Some(reserved) = herd_state::reservation(&state, member, SystemTime::now()) else {
+        let Some(reserved) = herd_state::reservation(&state, member, now) else {
             continue;
         };
-        if !reserved.live {
+        let clearing = match (reserved.live, reserved.dated_ahead) {
+            (true, _) => Clearing::Live,
+            (false, true) => Clearing::DatedAhead(reserved.at.into()),
+            (false, false) => Clearing::Cleared,
+        };
+        if clearing == Clearing::Cleared {
             let cleared = herd_state::reservation_cleared(&state, member);
             log.append(&herd, &ids.next_id(), cleared)
                 .map_err(|e| anyhow!(e))?;
         }
         found.push(Unrecorded {
             host: reserved.host.into(),
-            cleared: !reserved.live,
+            clearing,
             herd,
         });
     }
@@ -422,7 +444,10 @@ mod tests {
 
     #[test]
     fn clearing_an_old_reservation_frees_its_name_and_a_live_one_stays() {
-        for (age, cleared) in [(31 * MINUTE, true), (29 * MINUTE, false)] {
+        for (age, clearing) in [
+            (31 * MINUTE, Clearing::Cleared),
+            (29 * MINUTE, Clearing::Live),
+        ] {
             let desk = Desk::new().logged(&[("alpha", reserved_by("laptop", age))]);
 
             let found = desk.desk.clear_reservations("pr-7").unwrap();
@@ -430,12 +455,26 @@ mod tests {
             let expected = Unrecorded {
                 herd: "alpha".into(),
                 host: "laptop".into(),
-                cleared,
+                clearing: clearing.clone(),
             };
             assert_eq!(found, [expected]);
             let granted = desk.reserve().unwrap().0 == Reserved::Granted;
-            assert_eq!(granted, cleared, "{age:?}");
+            assert_eq!(granted, clearing == Clearing::Cleared, "{age:?}");
         }
+    }
+
+    #[test]
+    fn a_machine_whose_clock_is_40_minutes_slow_leaves_a_reservation_just_made() {
+        let mut desk = Desk::new().logged(&[("alpha", reserved_by("laptop", Duration::ZERO))]);
+        desk.desk.set_clock(|| SystemTime::now() - 40 * MINUTE);
+
+        let found = desk.desk.clear_reservations("pr-7").unwrap();
+
+        assert!(
+            matches!(found[0].clearing, Clearing::DatedAhead(_)),
+            "{found:?}"
+        );
+        assert_eq!(desk.reserve().unwrap().0, Reserved::HeldBy("laptop".into()));
     }
 
     #[test]

@@ -52,7 +52,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)) |
+| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
 | `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
@@ -183,8 +183,8 @@ beside the devices:
   device answers a request (D334). Of the other event kinds an operator may
   write `wait.set`, `wait.cleared` and `reservation.cleared`, which their
   own `feed` and `release` do, though a `reservation.cleared` whose `at` is
-  under 30 minutes from the authority's clock is refused with `forbidden`,
-  as that reservation is still live (D476); any other kind, or a body with none, is an
+  under 30 minutes from the authority's clock, or ahead of it, is refused
+  with `forbidden`, as that reservation may still be live (D476, D483); any other kind, or a body with none, is an
   owner's and refused with `forbidden` (D419). An owner's device writes a
   herd's state only as its publisher ([Herd state](#herd-state)).
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
@@ -461,7 +461,9 @@ request's `actor.device`, so a device reserves only for itself.
   is refused too.
 - **Ending.** A reservation ends at its name's `ledger.member_set`, or at a
   `reservation.cleared`, which `loopherd release <member>` appends for one
-  no longer live, run by the shepherd or the human (D417).
+  no longer live, run by the shepherd or the human (D417). It takes the
+  earlier of its own clock and the authority's `now`, and leaves one whose
+  `at` is ahead of that (D483).
 - **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
   and not `"embedded"`), feed reserves each name once its slot and lock
   checks pass and before it takes the card's Git LFS locks. The herd's

@@ -43,9 +43,12 @@ const RESERVATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub struct Reservation<'a> {
     pub member: &'a str,
     pub host: &'a str,
-    at: &'a str,
+    pub at: &'a str,
     /// Whether `host` may still be starting the member.
     pub live: bool,
+    /// Whether `at` is still to come, so a machine's clock is wrong and the
+    /// reservation's age can't be told.
+    pub dated_ahead: bool,
 }
 
 /// `member`'s reservation in `state`, as it stands at `now`.
@@ -62,6 +65,7 @@ pub fn reservation<'a>(
         host,
         at,
         live: is_live(at, now),
+        dated_ahead: is_ahead(at, now),
     })
 }
 
@@ -76,10 +80,18 @@ fn is_live(at: &str, now: SystemTime) -> bool {
     })
 }
 
-/// Whether `body` would end a reservation still live at `now`. The fold ends
-/// only the one whose `at` the body names, so the body alone tells.
-pub fn clears_live_reservation(body: &Value, now: SystemTime) -> bool {
-    body["kind"] == "reservation.cleared" && body["at"].as_str().is_some_and(|at| is_live(at, now))
+fn is_ahead(at: &str, now: SystemTime) -> bool {
+    humantime::parse_rfc3339(at).is_ok_and(|at| at > now)
+}
+
+/// Whether `body` would end a reservation still live at `now`, or dated after
+/// it. The fold ends only the one whose `at` the body names, so the body
+/// alone tells.
+pub fn clears_too_soon(body: &Value, now: SystemTime) -> bool {
+    body["kind"] == "reservation.cleared"
+        && body["at"]
+            .as_str()
+            .is_some_and(|at| is_live(at, now) || is_ahead(at, now))
 }
 
 impl Reservation<'_> {

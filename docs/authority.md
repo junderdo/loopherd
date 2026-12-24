@@ -873,7 +873,9 @@ warning: the authority is down, so names were checked in this machine's own log;
 With `serve` running or not, a name another machine reserved but never
 recorded a member for stays held ([D417](decisions/D417.md)). After 30
 minutes feed's skip line says how to free it: check it isn't running there,
-then run `loopherd release <member>`.
+then run `loopherd release <member>`. If `release` says the reservation's
+date is still to come, a machine's clock is wrong: check them first
+([D483](decisions/D483.md)).
 
 It logs each name it takes, so a `serve` started meanwhile grants that name
 to no other machine. A `serve` that runs but doesn't answer still stops the

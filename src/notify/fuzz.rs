@@ -328,6 +328,7 @@ fn all_shown_words(summary: &str) -> HashMap<&str, usize> {
 /// isn't hidden, and lifting the head's cut too keeps a secret the base shows past its
 /// cut from excusing the head showing it where the base hid it.
 fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> {
+    let base_as_shown = all_shown_words(base_uncut);
     let [head, head_uncut, base_uncut] = [head, head_uncut, base_uncut].map(without_kept_urls);
     let (head, head_uncut, base_uncut) = (&head, &head_uncut, &base_uncut);
     let base = all_shown_words(base_uncut);
@@ -339,7 +340,10 @@ fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> 
         .1
         .into_iter()
         .filter(|start| !KEPT_PARTS.iter().any(|part| part.starts_with(start)))
-        .filter(|start| !base.keys().any(|word| word.starts_with(start)));
+        .filter(|start| {
+            let mut shown = base.keys().chain(base_as_shown.keys());
+            !shown.any(|word| word.starts_with(start))
+        });
     whole.chain(cut).map(String::from).collect()
 }
 
@@ -419,6 +423,8 @@ fn a_url_kept_without_its_credential_is_not_a_leak_but_its_credential_is() {
     assert!(leaks("Open https://x.io/?token=[reda…", kept).is_empty());
     let leaked = "Open https://x.io/?token=abc123 ok";
     assert_eq!(leaks(leaked, leaked), ["abc123"]);
+    let shown_by_both = "Open u:https://x.io/k?b=1";
+    assert!(shown_only_in("Open u:htt…", shown_by_both, shown_by_both).is_empty());
     let beside = "Open https://x.io/k?token=[redacted]&code=s3cr3tc0de ok";
     assert_eq!(leaks(beside, beside), ["s3cr3tc0de"]);
 }
