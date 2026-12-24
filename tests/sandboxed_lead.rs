@@ -534,6 +534,9 @@ const BARE_INSTALL_HINT: &str =
     "if this runs inside a lead's sandbox, run `scripts/install` bare, as its own Bash call";
 
 #[cfg(unix)]
+const BARE_REMOVE_HINT: &str = "if this runs inside a lead's sandbox, run `scripts/install --remove` bare, as its own Bash call";
+
+#[cfg(unix)]
 fn install_hook(home: &Path, settings: &Path) -> Output {
     install_hook_with(home, settings, &[])
 }
@@ -644,11 +647,34 @@ fn install_hook_remove_that_cannot_remove_the_skill_names_scripts_install_remove
     fs::set_permissions(&skill, fs::Permissions::from_mode(0o755)).unwrap();
 
     let err = refused(&out);
-    assert!(
-        err.contains(
-            "if this runs inside a lead's sandbox, run `scripts/install --remove` bare, as its own Bash call"
-        ),
-        "{err}"
-    );
+    assert!(err.contains(BARE_REMOVE_HINT), "{err}");
     assert!(!err.contains(BARE_INSTALL_HINT), "{err}");
+}
+
+// Unix file modes.
+#[cfg(unix)]
+#[test]
+fn install_hook_remove_that_cannot_write_the_settings_names_scripts_install_remove() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("claude");
+    fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    assert!(install_hook(home.path(), &settings).status.success());
+    let installed = fs::read_to_string(&settings).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = install_hook_with(home.path(), &settings, &["--remove"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = refused(&out);
+    assert!(err.contains(BARE_REMOVE_HINT), "{err}");
+    assert!(!err.contains(BARE_INSTALL_HINT), "{err}");
+    assert!(err.contains(&dir.display().to_string()), "{err}");
+    assert!(err.contains("settings.json"), "{err}");
+    // The skill went, so the settings are what refused.
+    assert!(!home.path().join(".agents/skills/loopherd").exists());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), installed);
 }
