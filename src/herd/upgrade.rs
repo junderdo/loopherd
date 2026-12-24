@@ -354,6 +354,13 @@ fn gh_account_prompts(herd: &Herd) -> State {
             edit.account
         ),
     };
+    let record = match checks.is_empty() || records_account(herd.doc) {
+        true => String::new(),
+        false => format!(
+            "\nand gh_account = {:?} above the herd file's first table, to keep {0} as its account",
+            edit.account
+        ),
+    };
     unplaced.extend(checks);
     let by_hand = (!unplaced.is_empty()).then(|| HandEdit {
         reason: format!(
@@ -363,7 +370,7 @@ fn gh_account_prompts(herd: &Herd) -> State {
         ),
         place: unplaced.join(", "),
         snippet: format!(
-            "{{gh_account}}, in place of {} where a command runs gh as it",
+            "{{gh_account}}, in place of {} where a command runs gh as it{record}",
             edit.account
         ),
     });
@@ -430,14 +437,17 @@ fn placeholders_in_checks(doc: &mut DocumentMut, edit: &gh_account::GhAccount) -
             }
         }
     }
-    let recorded = doc
-        .get("gh_account")
-        .and_then(Item::as_str)
-        .is_some_and(crate::init::is_github_name);
-    if placed && !recorded {
+    if placed && !records_account(doc) {
         record_account(doc, &edit.account);
     }
     placed
+}
+
+/// Whether the herd's `gh_account` key holds a valid login, so that no check has to name it.
+fn records_account(doc: &DocumentMut) -> bool {
+    doc.get("gh_account")
+        .and_then(Item::as_str)
+        .is_some_and(crate::init::is_github_name)
 }
 
 /// Sets the herd's `gh_account`, keeping the comments around one already there.
@@ -3805,6 +3815,10 @@ merge = false # the human merges
             r#""GH_TOKEN=$(gh auth token -u acme) gh pr list""#,
             r#""GH_TOKEN=$(gh auth token --user=acme) gh pr list""#,
             r#""gh auth token --user acme && gh auth token --user bob""#,
+            // Quotes nested in a quoted command substitution.
+            r#"'GH_TOKEN="$(gh auth token --user "acme")" gh pr list'"#,
+            r#"'GH_TOKEN="$(gh auth token -u "acme")" gh pr list'"#,
+            r#"'GH_TOKEN="$(gh auth token --user="acme")" gh pr list'"#,
         ] {
             let offer = gh_account_offer_over(done).expect(done);
 
@@ -3816,6 +3830,34 @@ merge = false # the human merges
                      {gh_account}, in place of acme where a command runs gh as it\n"
                 ),
                 "{offer}"
+            );
+            assert!(
+                !offer.contains("gh_account = "),
+                "already recorded: {offer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_edit_to_a_check_says_to_record_the_account_where_no_valid_key_does() {
+        let two_logins = "GH_TOKEN=$(gh auth token --user acme) gh pr list; \
+                          GH_TOKEN=$(gh auth token --user bob) gh pr list";
+        for key in ["", "gh_account = \"acme corp\"\n"] {
+            let (_dir, paths) = herds(&format!(
+                "{BY_INIT}{key}{}done = {two_logins:?}\n",
+                issue_herd("go\n", MERGED_AS_PLACEHOLDER)
+            ));
+
+            let shown = answered(&paths, Some("h"), &"\n".repeat(10), &[]);
+
+            assert!(
+                shown.contains(
+                    "It belongs in [template.issue]'s done:\n  \
+                     {gh_account}, in place of acme where a command runs gh as it\n  \
+                     and gh_account = \"acme\" above the herd file's first table, to keep \
+                     acme as its account\n"
+                ),
+                "{shown}"
             );
         }
     }

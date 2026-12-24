@@ -414,6 +414,14 @@ mod tests {
             "gh auth token -h github.com -u carol",
             "gh auth token --secure-storage --user carol",
             "GH_TOKEN=\"$(gh auth token -u carol)\" git push -u origin HEAD",
+            "GH_TOKEN=\"$(gh auth token --user \"carol\")\" git push",
+            "GH_TOKEN=\"$(gh auth token -u \"carol\")\" git push",
+            "GH_TOKEN=\"$(gh auth token --user=\"carol\")\" git push",
+            "GH_TOKEN=\"$(gh auth token --user 'carol')\" git push",
+            "GH_TOKEN=\"${GH_TOKEN:-$(gh auth token -u \"carol\")}\" git push",
+            "test -n \"$(GH_TOKEN=\"$(gh auth token -u \"carol\")\" gh pr list)\"",
+            "GH_TOKEN=\"$(gh auth token \\\n  --user \"carol\")\" git push",
+            "sh -c \"gh auth token --user \\\"carol\\\"\"",
             "GH_TOKEN=${GH_TOKEN:-$(gh auth token --user carol)} gh pr list",
         ] {
             assert_eq!(other_login(prompt, "acme"), Some("carol"), "{prompt}");
