@@ -1423,6 +1423,10 @@ impl Herdr for PaneStates<'_> {
         None
     }
 
+    fn unasked_socket(&self) -> Option<PathBuf> {
+        None
+    }
+
     fn server(&self, _: Duration) -> Result<herdr::Server> {
         Err(no_herdr_here())
     }

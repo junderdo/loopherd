@@ -141,7 +141,7 @@ pub fn checks(
     if install.long_paths == Some(false) {
         checks.push(long_paths_off());
     }
-    let (herdr_checks, answered, here, retire_from) = herdr_checks(herdr, install);
+    let (herdr_checks, first, here, retire_from) = herdr_checks(herdr, install);
     checks.extend(herdr_checks);
     match setup {
         Ok(setup) => {
@@ -154,8 +154,8 @@ pub fn checks(
             let unretired: Vec<&AgentRecord> = (ledger.iter().flat_map(|l| l.values()))
                 .filter(|r| !r.retired && herd.is_none_or(|h| r.herd.as_deref() == Some(h)))
                 .collect();
-            let listed =
-                (answered && !unretired.is_empty()).then(|| listed_agents(herdr, &unretired));
+            let listed = (first.is_none() && !unretired.is_empty())
+                .then(|| listed_agents(herdr, &unretired));
             let runs = Runs {
                 ledger: ledger.as_ref(),
                 procs,
@@ -176,7 +176,7 @@ pub fn checks(
                 here.as_deref(),
                 RetireFrom {
                     socket: retire_from.as_deref(),
-                    answered,
+                    first,
                 },
                 &BrokersOwn::of(install),
                 procs,
@@ -621,9 +621,9 @@ fn retire_and_rename(paths: &Paths, member: &AgentRecord, from: RetireFrom) -> S
             false => name.to_string(),
         },
     };
-    let first = match from.answered || elsewhere {
-        true => "quit its Claude, ",
-        false => START_HERDR,
+    let first = match from.first {
+        Some(first) if !elsewhere => format!("{first}, then "),
+        _ => "quit its Claude, ".into(),
     };
     format!("{first}run loopherd retire --close {retire} and start it again under another name")
 }
@@ -665,7 +665,10 @@ fn lead_named_member_files(
                     there.display()
                 ),
                 _ => {
-                    let first = if from.answered { first } else { START_HERDR };
+                    let first = match from.first {
+                        Some(herdr_first) => format!("{herdr_first}, then "),
+                        None => first.to_string(),
+                    };
                     format!(
                         "{first}run loopherd retire --close {name}; its member, settings and MCP \
                          files go once its tab is closed"
@@ -2530,15 +2533,15 @@ fn grown_limit_check(
     ))
 }
 
-/// The herdr a fix naming `retire` has it run on: its socket, and whether it
-/// answered, since retire closes no tab on a herdr that is down.
+/// The herdr a fix naming `retire` has it run on: its socket, and what gets it
+/// answering when it didn't, since retire closes no tab on a herdr that doesn't.
 #[derive(Clone, Copy)]
 struct RetireFrom<'a> {
     socket: Option<&'a Path>,
-    answered: bool,
+    first: Option<&'static str>,
 }
 
-const START_HERDR: &str = "start herdr, then ";
+const RESTART_HERDR: &str = "restart herdr's server";
 
 /// Whether `record` is on another herdr than the one at `here`. With herdr's
 /// socket unknown, a recorded one can't be shown to be this herdr's.
@@ -2549,7 +2552,7 @@ fn elsewhere(here: Option<&Path>, record: &crate::ledger::AgentRecord) -> bool {
 /// herdr's agents, each following the session Claude continued `members`' in,
 /// or the failure to list them.
 fn listed_agents(herdr: &dyn Herdr, members: &[&AgentRecord]) -> Result<Vec<Agent>, Check> {
-    let restart = || "restart herdr's server".to_string();
+    let restart = || RESTART_HERDR.to_string();
     let mut agents = match herdr.agents_within(HERDR_TIMEOUT) {
         Ok(Some(agents)) => agents,
         Ok(None) => {
@@ -2818,18 +2821,23 @@ fn running_binary(install: &Install) -> Check {
 /// How long herdr's status probe may take; a wedged server never answers.
 const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The herdr checks, whether its server answered, the socket of a herdr that
-/// is running, answering or not, and the socket `retire` here would compare a
-/// record's against, running or not.
+/// The herdr checks, what gets its server answering (`None` when it answered),
+/// the socket of a herdr that is running, answering or not, and the socket
+/// `retire` here would compare a record's against, running or not.
 fn herdr_checks(
     herdr: &dyn Herdr,
     install: &Install,
-) -> (Vec<Check>, bool, Option<PathBuf>, Option<PathBuf>) {
+) -> (
+    Vec<Check>,
+    Option<&'static str>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+) {
     match herdr.server(HERDR_TIMEOUT) {
         Ok(Server::Running { socket, version }) => {
             let mut checks = running_checks(socket.clone(), version);
             checks.push(plugin_check(herdr));
-            (checks, true, socket.clone(), socket)
+            (checks, None, socket.clone(), socket)
         }
         Ok(Server::NoAnswer { socket }) => {
             let check = unreached(
@@ -2838,7 +2846,7 @@ fn herdr_checks(
                 }),
                 install,
             );
-            (vec![check], false, socket.clone(), socket)
+            (vec![check], Some(RESTART_HERDR), socket.clone(), socket)
         }
         Ok(Server::NotRunning { socket }) => {
             let check = unreached(
@@ -2847,15 +2855,22 @@ fn herdr_checks(
                 }),
                 install,
             );
-            (vec![check], false, None, socket)
+            (vec![check], Some("start herdr"), None, socket)
         }
         Ok(Server::Missing) => (
             vec![unreached(Ok(Server::Missing), install)],
-            false,
+            // Installing the CLI starts no server.
+            Some("install the herdr CLI and start herdr"),
             None,
             herdr.socket(),
         ),
-        not_running => (vec![unreached(not_running, install)], false, None, None),
+        Err(e) => (
+            vec![unreached(Err(e), install)],
+            Some(RESTART_HERDR),
+            None,
+            // Asking again has no time limit, and this herdr just failed.
+            herdr.unasked_socket(),
+        ),
     }
 }
 
@@ -2879,10 +2894,10 @@ fn unreached(server: Result<Server>, install: &Install) -> Check {
                 on(socket),
                 humantime::format_duration(HERDR_TIMEOUT)
             );
-            failure("herdr", detail, "restart herdr's server".into())
+            failure("herdr", detail, RESTART_HERDR.into())
         }
         Ok(Server::Missing) => missing(install),
-        Err(e) => failure("herdr", message(&e), "restart herdr's server".into()),
+        Err(e) => failure("herdr", message(&e), RESTART_HERDR.into()),
     }
 }
 
@@ -7273,6 +7288,38 @@ mod tests {
         );
     }
 
+    /// A herdr on [`FAKE_SOCKET`] in each state that answers nothing, and what
+    /// a fix that needs it has the human do first.
+    fn unanswering_herdrs() -> [(&'static str, FakeHerdr, &'static str); 4] {
+        let with = |server: Option<Server>, fail_server| {
+            let mut herdr = herdr();
+            herdr.server = server;
+            herdr.fail_server = fail_server;
+            herdr.set_unreachable(true);
+            herdr
+        };
+        let socket = || Some(PathBuf::from(FAKE_SOCKET));
+        let restart = "restart herdr's server";
+        [
+            (
+                "not running",
+                with(Some(Server::NotRunning { socket: socket() }), false),
+                "start herdr",
+            ),
+            (
+                "no answer",
+                with(Some(Server::NoAnswer { socket: socket() }), false),
+                restart,
+            ),
+            (
+                "missing",
+                with(Some(Server::Missing), false),
+                "install the herdr CLI and start herdr",
+            ),
+            ("failed", with(None, true), restart),
+        ]
+    }
+
     /// The `sandbox lead-*` warnings doctor gives with `member.json` kept
     /// under `name`, `lead.json` too when `lead`, and `record` in the ledger.
     fn member_file_warnings(name: &str, lead: bool, record: Option<AgentRecord>) -> Vec<String> {
@@ -7375,6 +7422,40 @@ mod tests {
                  settings and MCP files go once its tab is closed"
             ]
         );
+    }
+
+    #[test]
+    fn a_worker_s_kept_record_on_a_herdr_that_did_not_answer_names_that_herdr_s_own_fix_first() {
+        for (state, herdr, first) in unanswering_herdrs() {
+            let worker = member("lead-q", "h", "w1:p1", Some(FAKE_SOCKET));
+            assert_eq!(
+                member_file_warnings_from("lead-q", false, Some(worker), &herdr),
+                [format!(
+                    "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a \
+                     lead's name; fix: {first}, then run loopherd retire --close lead-q; its \
+                     member, settings and MCP files go once its tab is closed"
+                )],
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_s_kept_record_on_another_herdr_names_retiring_it_there_while_this_one_is_down() {
+        for (state, herdr, _) in unanswering_herdrs() {
+            let worker = member("lead-q", "h", "w1:p1", Some("/run/other.sock"));
+            assert_eq!(
+                member_file_warnings_from("lead-q", false, Some(worker), &herdr),
+                [
+                    "warning sandbox lead-q: <kept> is worker lead-q's kept record, under a \
+                     lead's name; fix: quit its Claude if it still runs, then run loopherd \
+                     retire --close lead-q in herdr session /run/other.sock, since only that \
+                     herdr sees its tab close and lets retire remove its member, settings and \
+                     MCP files"
+                ],
+                "{state}"
+            );
+        }
     }
 
     #[test]
@@ -7607,25 +7688,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_named_worker_on_this_herdrs_socket_names_starting_herdr_first_while_it_is_down() {
-        let herdr = herdr();
-        herdr.set_unreachable(true);
-
-        assert_eq!(
-            lead_named_worker_warnings_from(Some(FAKE_SOCKET), &herdr),
-            [
-                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
-                 would resume as lead lead-w from the kept lead-w.lead.json; fix: start herdr, \
-                 then run loopherd retire --close lead-w and start it again under another name",
-                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
-                 would resume as lead lead-x from the kept lead-x.lead.json; fix: start herdr, \
-                 then run loopherd retire --close lead-x, whose sandbox files go once its tab \
-                 is closed, and start it again under another name",
-            ]
-        );
-    }
-
-    #[test]
     fn a_lead_named_worker_on_this_herdr_names_a_plain_retire() {
         assert_eq!(
             lead_named_worker_warnings(Some(FAKE_SOCKET)),
@@ -7643,20 +7705,51 @@ mod tests {
 
     #[test]
     fn a_lead_named_worker_on_another_herdr_names_retiring_it_there() {
-        assert_eq!(
-            lead_named_worker_warnings(Some("/run/other.sock")),
-            [
-                "warning worker lead-w: lead-w is a worker under a lead's name, which revive \
-                 would resume as lead lead-w from the kept lead-w.lead.json; fix: quit its \
-                 Claude, run loopherd retire --close lead-w in herdr session /run/other.sock and \
-                 start it again under another name",
-                "warning worker lead-x: lead-x is a worker under a lead's name, which revive \
-                 would resume as lead lead-x from the kept lead-x.lead.json; fix: quit its \
-                 Claude, run loopherd retire --close lead-x in herdr session /run/other.sock, \
-                 since only that herdr sees its tab close and lets retire remove its sandbox \
-                 files, and start it again under another name",
-            ]
-        );
+        let there = [
+            "warning worker lead-w: lead-w is a worker under a lead's name, which revive would \
+             resume as lead lead-w from the kept lead-w.lead.json; fix: quit its Claude, run \
+             loopherd retire --close lead-w in herdr session /run/other.sock and start it again \
+             under another name",
+            "warning worker lead-x: lead-x is a worker under a lead's name, which revive would \
+             resume as lead lead-x from the kept lead-x.lead.json; fix: quit its Claude, run \
+             loopherd retire --close lead-x in herdr session /run/other.sock, since only that \
+             herdr sees its tab close and lets retire remove its sandbox files, and start it \
+             again under another name",
+        ];
+        let other = Some("/run/other.sock");
+        assert_eq!(lead_named_worker_warnings(other), there);
+        // This herdr being down is no reason to start it.
+        for (state, herdr, _) in unanswering_herdrs() {
+            assert_eq!(
+                lead_named_worker_warnings_from(other, &herdr),
+                there,
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lead_named_worker_on_a_herdr_that_did_not_answer_names_that_herdrs_own_fix_first() {
+        for (state, herdr, first) in unanswering_herdrs() {
+            assert_eq!(
+                lead_named_worker_warnings_from(Some(FAKE_SOCKET), &herdr),
+                [
+                    format!(
+                        "warning worker lead-w: lead-w is a worker under a lead's name, which \
+                         revive would resume as lead lead-w from the kept lead-w.lead.json; fix: \
+                         {first}, then run loopherd retire --close lead-w and start it again \
+                         under another name"
+                    ),
+                    format!(
+                        "warning worker lead-x: lead-x is a worker under a lead's name, which \
+                         revive would resume as lead lead-x from the kept lead-x.lead.json; fix: \
+                         {first}, then run loopherd retire --close lead-x, whose sandbox files \
+                         go once its tab is closed, and start it again under another name"
+                    ),
+                ],
+                "{state}"
+            );
+        }
     }
 
     #[test]
