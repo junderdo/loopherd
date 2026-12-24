@@ -586,7 +586,7 @@ impl Done {
         }
     }
 
-    #[cfg(test)]
+    /// The answer to a request refused as `host` isn't connected.
     pub fn not_connected(host: &str) -> Done {
         Done::unreached(&LogError::HostNotConnected(host.into()))
     }
