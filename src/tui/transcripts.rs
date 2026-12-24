@@ -1,15 +1,19 @@
 //! The members' live transcripts as the view reads them: each refresh reads
 //! only what a transcript gained since the last one, and a first read goes
-//! back from the end only as far as the last turn.
+//! back from the end only as far as the last turn. Refreshes less than a
+//! [`POLL`] apart share one read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
+use super::POLL;
 use crate::context::{Turn, turn_of};
 use crate::continuation::{FileId, MAX_HOPS, Next, file_id, live_for, next_of, transcript_of};
 use crate::ledger::AgentRecord;
@@ -17,13 +21,19 @@ use crate::ledger::AgentRecord;
 /// How much a first read takes at a time, going back from the end.
 const BLOCK: u64 = 64 * 1024;
 
-/// Names the running background session that holds a session, if any (D398).
-type Backgrounded = fn(&str, &Path) -> Option<String>;
+/// Which of some sessions run in the background (D398), from one listing run
+/// in a repo. It can take seconds.
+type Backgrounded = dyn Fn(&BTreeSet<String>, &Path) -> BTreeSet<String> + Send + Sync;
 
 /// Every member's transcript as last read, kept from one refresh to the next.
 pub struct Transcripts {
-    backgrounded: Backgrounded,
+    listings: Listings,
+    clock: Box<dyn Fn() -> Instant>,
+    read_at: Option<Instant>,
     members: BTreeMap<String, Chain>,
+    /// When the next refresh should come at the latest, when the last one held
+    /// its read back or left a listing unanswered.
+    pub due: Option<Instant>,
     pub reads: Reads,
 }
 
@@ -43,6 +53,72 @@ struct Chain {
     links: Vec<Transcript>,
     /// A continuation [`live_for`] refused, so it isn't asked again.
     refused: Option<String>,
+    /// A continuation found, but not followed until a listing answers.
+    unsettled: Option<Transcript>,
+    /// The last turn as last told.
+    turn: Option<Turn>,
+}
+
+/// Asks which sessions run in the background on a thread of its own, one
+/// listing at a time, so a slow one never holds a refresh up.
+struct Listings {
+    backgrounded: Arc<Backgrounded>,
+    asked: Option<Asked>,
+    /// The sessions the last listing was asked about, and those of them in
+    /// the background, for the one read that follows its answer.
+    answer: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    /// What this read would ask the next listing, and the repo to run it in.
+    wanted: Option<(BTreeSet<String>, PathBuf)>,
+}
+
+/// A listing under way.
+struct Asked {
+    sessions: BTreeSet<String>,
+    answer: Receiver<BTreeSet<String>>,
+}
+
+impl Listings {
+    /// Whether `session` runs in the background; `None` until a listing asked
+    /// about it has answered.
+    fn in_background(&mut self, session: &str, repo: &Path) -> Option<bool> {
+        if let Some((sessions, held)) = &self.answer
+            && sessions.contains(session)
+        {
+            return Some(held.contains(session));
+        }
+        let (sessions, _) = self
+            .wanted
+            .get_or_insert_with(|| (BTreeSet::new(), repo.to_path_buf()));
+        sessions.insert(session.to_string());
+        None
+    }
+
+    fn take_answer(&mut self) {
+        let Some(asked) = self.asked.take() else {
+            return;
+        };
+        match asked.answer.try_recv() {
+            Ok(held) => self.answer = Some((asked.sessions, held)),
+            // One that can't tell names nothing, so the moves go ahead (D398).
+            Err(TryRecvError::Disconnected) => {
+                self.answer = Some((asked.sessions, BTreeSet::new()));
+            }
+            Err(TryRecvError::Empty) => self.asked = Some(asked),
+        }
+    }
+
+    /// Asks what the read wanted to know, unless a listing is under way: the
+    /// read after that one's answer wants it again.
+    fn ask(&mut self) {
+        self.answer = None;
+        let Some((sessions, repo)) = self.wanted.take().filter(|_| self.asked.is_none()) else {
+            return;
+        };
+        let (answers, answer) = mpsc::channel();
+        let (backgrounded, about) = (self.backgrounded.clone(), sessions.clone());
+        std::thread::spawn(move || answers.send(backgrounded(&about, &repo)));
+        self.asked = Some(Asked { sessions, answer });
+    }
 }
 
 struct Transcript {
@@ -107,32 +183,56 @@ impl Found {
 }
 
 impl Transcripts {
-    pub fn new(backgrounded: Backgrounded) -> Transcripts {
+    pub fn new(
+        backgrounded: impl Fn(&BTreeSet<String>, &Path) -> BTreeSet<String> + Send + Sync + 'static,
+        clock: impl Fn() -> Instant + 'static,
+    ) -> Transcripts {
         Transcripts {
-            backgrounded,
+            listings: Listings {
+                backgrounded: Arc::new(backgrounded),
+                asked: None,
+                answer: None,
+                wanted: None,
+            },
+            clock: Box::new(clock),
+            read_at: None,
             members: BTreeMap::new(),
+            due: None,
             reads: Reads::default(),
         }
     }
 
     /// The last turn of each of `names`' live transcripts, for those with one;
     /// forgets every other member. `claude_dir` is where a member whose entry
-    /// names no other keeps its sessions.
+    /// names no other keeps its sessions. Within a [`POLL`] of the last read it
+    /// touches no file and gives the turns that one found.
     pub fn turns<'a>(
         &mut self,
         entries: &BTreeMap<String, AgentRecord>,
         names: impl Iterator<Item = &'a str>,
         claude_dir: &Path,
     ) -> BTreeMap<String, Turn> {
+        let recorded = names.filter_map(|name| {
+            let record = entries.get(name)?;
+            Some((name, record, record.session_id.as_ref()?))
+        });
+        let now = (self.clock)();
+        if let Some(next) = self.read_at.map(|at| at + POLL).filter(|next| now < *next) {
+            let mut turns = BTreeMap::new();
+            self.due = None;
+            for (name, _, session) in recorded {
+                self.due = Some(next);
+                let chain = self.members.get(name).filter(|c| &c.recorded == session);
+                let turn = chain.and_then(|chain| chain.turn.clone());
+                turns.extend(turn.map(|turn| (name.to_string(), turn)));
+            }
+            return turns;
+        }
+        self.read_at = Some(now);
+        self.listings.take_answer();
         let mut earlier = std::mem::take(&mut self.members);
         let mut turns = BTreeMap::new();
-        for name in names {
-            let Some(record) = entries.get(name) else {
-                continue;
-            };
-            let Some(session) = &record.session_id else {
-                continue;
-            };
+        for (name, record, session) in recorded {
             let mut chain = earlier
                 .remove(name)
                 .filter(|chain| &chain.recorded == session)
@@ -141,14 +241,17 @@ impl Transcripts {
                     ..Chain::default()
                 });
             let claude_dir = record.claude_config_dir.as_deref().unwrap_or(claude_dir);
-            let turn = self.last_turn(&mut chain, entries, record, claude_dir);
-            turns.extend(turn.map(|turn| (name.to_string(), turn)));
+            chain.turn = self.last_turn(&mut chain, entries, record, claude_dir);
+            turns.extend(chain.turn.clone().map(|turn| (name.to_string(), turn)));
             self.members.insert(name.to_string(), chain);
         }
+        self.listings.ask();
+        self.due = self.listings.asked.is_some().then(|| now + POLL);
         turns
     }
 
-    /// The last turn in the transcript `chain`'s conversation lives on in.
+    /// The last turn in the transcript `chain`'s conversation lives on in; the
+    /// one last told while a listing has yet to say which that is.
     fn last_turn(
         &mut self,
         chain: &mut Chain,
@@ -180,16 +283,28 @@ impl Transcripts {
                 if chain.refused.as_ref() == Some(&next) {
                     break;
                 }
-                let Some(found) = self.find(claude_dir, &next) else {
+                let unsettled = chain.unsettled.take().filter(|t| t.session == next);
+                let Some(found) = unsettled.or_else(|| self.find(claude_dir, &next)) else {
                     break;
                 };
                 let from = &chain.links[at].session;
                 let live = |_: &str| next.clone();
-                if &live_for(entries, record, from, &live, &self.backgrounded) == from {
-                    chain.refused = Some(next);
-                    break;
+                let owned = &live_for(entries, record, from, &live, &|_, _| None) == from;
+                let refused = match owned {
+                    true => Some(true),
+                    false => self.listings.in_background(&next, &record.repo),
+                };
+                match refused {
+                    None => {
+                        chain.unsettled = Some(found);
+                        return chain.turn.clone();
+                    }
+                    Some(true) => {
+                        chain.refused = Some(next);
+                        break;
+                    }
+                    Some(false) => chain.links.push(found),
                 }
-                chain.links.push(found);
             }
             at += 1;
         }
@@ -317,9 +432,13 @@ fn read_at(
 mod tests {
     use std::cell::Cell;
     use std::io::Write;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+    use std::sync::mpsc::Sender;
+    use std::time::Duration;
 
     use super::super::mail::Mail;
-    use super::super::tests::{dirs, entry, serve_whole};
+    use super::super::tests::{dirs, entry, none_backgrounded, serve_whole};
     use super::super::{Dirs, Request, Response, read_turns};
     use super::*;
     use crate::authority::MemAuthority;
@@ -337,8 +456,12 @@ mod tests {
     struct World {
         claude: tempfile::TempDir,
         entries: BTreeMap<String, AgentRecord>,
+        now: Rc<Cell<Instant>>,
         transcripts: Transcripts,
     }
+
+    /// What each listing was asked, and where to send its answer.
+    type Asking = Receiver<(BTreeSet<String>, Sender<BTreeSet<String>>)>;
 
     impl World {
         fn new(members: &[(&str, &str)]) -> World {
@@ -347,10 +470,37 @@ mod tests {
                 member.session_id = Some(session.to_string());
                 (name.to_string(), member)
             });
+            let now = Rc::new(Cell::new(Instant::now()));
+            let clock = now.clone();
             World {
                 claude: tempfile::tempdir().unwrap(),
                 entries: entries.collect(),
-                transcripts: Transcripts::new(|_, _| None),
+                now,
+                transcripts: Transcripts::new(none_backgrounded, move || clock.get()),
+            }
+        }
+
+        /// Has each listing wait for the test to answer it.
+        fn listings_answered_here(&mut self) -> Asking {
+            let (asked, asking) = mpsc::channel();
+            let asked = Mutex::new(asked);
+            let clock = self.now.clone();
+            let listing = move |sessions: &BTreeSet<String>, _: &Path| {
+                let (answer, answered) = mpsc::channel();
+                let asked = asked.lock().unwrap().send((sessions.clone(), answer));
+                asked.map_or_else(|_| BTreeSet::new(), |_| answered.recv().unwrap_or_default())
+            };
+            self.transcripts = Transcripts::new(listing, move || clock.get());
+            asking
+        }
+
+        /// Waits for the listing under way to have answered.
+        fn listed(&mut self) {
+            let listings = &mut self.transcripts.listings;
+            while listings.answer.is_none() {
+                assert!(listings.asked.is_some(), "no listing under way");
+                std::thread::sleep(Duration::from_millis(1));
+                listings.take_answer();
             }
         }
 
@@ -376,8 +526,14 @@ mod tests {
             self.append(session, &turn_records(session, AT, tokens))
         }
 
-        /// The tokens of `name`'s last turn, and what finding it took.
+        /// [`World::read_now`], a [`POLL`] after the last.
         fn read(&mut self, name: &str) -> (Option<u64>, Reads) {
+            self.now.set(self.now.get() + POLL);
+            self.read_now(name)
+        }
+
+        /// The tokens of `name`'s last turn, and what finding it took.
+        fn read_now(&mut self, name: &str) -> (Option<u64>, Reads) {
             let before = self.transcripts.reads;
             let names = self.entries.keys().map(String::as_str);
             let turns = self
@@ -549,6 +705,8 @@ mod tests {
         assert_eq!(w.tokens("a"), Some(70_000));
         w.append("s", &continued_in("t"));
         w.turn("t", 20_000);
+        w.read("a");
+        w.listed();
         assert_eq!(w.tokens("a"), Some(20_000));
         assert_eq!(w.read("a"), (Some(20_000), NOTHING));
         let appended = w.turn("t", 30_000);
@@ -566,29 +724,117 @@ mod tests {
             w.turn(session, tokens);
             w.append(session, &continued_in(next));
         }
+        w.read("a");
+        w.listed();
         assert_eq!(w.tokens("a"), Some(70_000));
     }
 
-    thread_local! {
-        static LISTED: Cell<u32> = const { Cell::new(0) };
+    fn sessions(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_read_within_a_poll_of_the_last_touches_no_file_and_is_due_at_the_next_poll() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.read("a");
+        assert_eq!(w.transcripts.due, None);
+        let next_poll = w.now.get() + POLL;
+
+        w.turn("s", 80_000);
+        for _ in 0..19 {
+            w.now.set(w.now.get() + POLL / 20);
+            assert_eq!(w.read_now("a"), (Some(70_000), NOTHING));
+            assert_eq!(w.transcripts.due, Some(next_poll));
+        }
+
+        w.now.set(next_poll);
+        assert_eq!(w.read_now("a").0, Some(80_000));
+        assert_eq!(w.transcripts.due, None);
+    }
+
+    #[test]
+    fn a_read_held_back_gives_no_turn_of_a_session_since_replaced() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.turn("t", 20_000);
+        w.read("a");
+        w.entries.get_mut("a").unwrap().session_id = Some("t".into());
+        assert_eq!(w.read_now("a"), (None, NOTHING));
+        assert_eq!(w.tokens("a"), Some(20_000));
+    }
+
+    #[test]
+    fn one_listing_at_a_time_covers_every_member_and_each_keeps_its_turn_until_it_answers() {
+        let mut w = World::new(&[("a", "s"), ("b", "u"), ("c", "v")]);
+        let asking = w.listings_answered_here();
+        for session in ["s", "u", "v"] {
+            w.turn(session, 70_000);
+        }
+        w.read("a");
+        assert!(asking.try_recv().is_err(), "nothing to ask yet");
+
+        for (session, next) in [("s", "t"), ("u", "background")] {
+            w.append(session, &continued_in(next));
+            w.turn(next, 20_000);
+        }
+        assert_eq!(w.tokens("a"), Some(70_000));
+        let (asked, answer) = asking.recv().unwrap();
+        assert_eq!(asked, sessions(&["t", "background"]));
+
+        // `v` continues while that listing runs, so the next one is asked of it.
+        w.append("v", &continued_in("x"));
+        w.turn("x", 30_000);
+        for name in ["a", "b", "c"] {
+            assert_eq!(w.tokens(name), Some(70_000));
+            assert_eq!(w.read(name), (Some(70_000), NOTHING), "looked for once");
+            assert_eq!(w.transcripts.due, Some(w.now.get() + POLL));
+        }
+        assert!(asking.try_recv().is_err(), "one listing at a time");
+
+        answer.send(sessions(&["background"])).unwrap();
+        w.listed();
+        assert_eq!(w.tokens("a"), Some(20_000));
+        let (asked, answer) = asking.recv().unwrap();
+        assert_eq!(asked, sessions(&["x"]));
+        answer.send(sessions(&[])).unwrap();
+        w.listed();
+        assert_eq!(w.tokens("c"), Some(30_000));
+        assert_eq!(w.tokens("b"), Some(70_000));
+        assert_eq!(w.transcripts.due, None);
+        assert!(asking.try_recv().is_err(), "nothing left to ask");
+    }
+
+    #[test]
+    fn a_listing_that_fails_lets_the_move_go_ahead() {
+        let mut w = World::new(&[("a", "s")]);
+        let asking = w.listings_answered_here();
+        w.append("s", &continued_in("t"));
+        w.turn("t", 20_000);
+        assert_eq!(w.tokens("a"), None);
+        drop(asking.recv().unwrap());
+        w.listed();
+        assert_eq!(w.tokens("a"), Some(20_000));
     }
 
     #[test]
     fn a_continuation_in_the_background_or_anothers_session_is_not_followed_and_asked_of_once() {
         let mut w = World::new(&[("a", "s"), ("b", "u"), ("c", "theirs")]);
-        w.transcripts = Transcripts::new(|session, _| {
-            LISTED.set(LISTED.get() + 1);
-            (session == "background").then(|| "9dcf060f".into())
-        });
+        let asking = w.listings_answered_here();
         for (session, next) in [("s", "background"), ("u", "theirs")] {
             w.turn(session, 70_000);
             w.append(session, &continued_in(next));
             w.turn(next, 20_000);
         }
+        assert_eq!(w.tokens("b"), Some(70_000));
+        let (asked, answer) = asking.recv().unwrap();
+        assert_eq!(asked, sessions(&["background"]));
+        answer.send(asked).unwrap();
+        w.listed();
         assert_eq!(w.tokens("a"), Some(70_000));
         assert_eq!(w.tokens("b"), Some(70_000));
         assert_eq!(w.read("b"), (Some(70_000), NOTHING));
-        assert_eq!(LISTED.get(), 1);
+        assert!(asking.try_recv().is_err(), "asked of once");
     }
 
     #[test]
@@ -596,6 +842,7 @@ mod tests {
         let mut w = World::new(&[("a", "s")]);
         w.turn("s", 70_000);
         w.read("a");
+        w.now.set(w.now.get() + POLL);
         let none = std::iter::empty();
         w.transcripts.turns(&w.entries, none, w.claude.path());
         assert!(w.transcripts.members.is_empty());
@@ -659,7 +906,14 @@ mod tests {
             read_turns(&mut mail, read, &dirs.herds, transcripts);
             assert!((0..10).all(|i| mail.context_use(&format!("m{i}")).is_some()));
         };
-        let new = || Transcripts::new(|_, _| None);
+        // Each pass comes a poll after the last, so none is held back.
+        let new = || {
+            let now = Cell::new(Instant::now());
+            Transcripts::new(none_backgrounded, move || {
+                now.set(now.get() + POLL);
+                now.get()
+            })
+        };
         let reads_of = |pass: &mut dyn FnMut(&mut Transcripts), t: &mut Transcripts| {
             let before = t.reads.bytes;
             pass(t);

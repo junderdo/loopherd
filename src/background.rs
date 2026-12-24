@@ -2,6 +2,7 @@
 //! any other args refuses to start while they run.
 
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +21,14 @@ pub const SUBAGENT_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 /// `claude agents --json`, run from `repo`, lists one within [`LIST_TIMEOUT`].
 pub fn backgrounded(session: &str, repo: &Path) -> Option<String> {
     held_by(&mut claude_agents(repo), LIST_TIMEOUT, session)
+}
+
+/// Those of `sessions` that run in the background, from one listing run from
+/// `repo` within [`LIST_TIMEOUT`]; none when it can't tell.
+pub fn all_backgrounded(sessions: &BTreeSet<String>, repo: &Path) -> BTreeSet<String> {
+    let listing = Listing::within(LIST_TIMEOUT);
+    let held = |s: &&String| listing.backgrounded(s, repo).is_some();
+    sessions.iter().filter(held).cloned().collect()
 }
 
 /// Runs `claude agents --json` from a repo.

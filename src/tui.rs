@@ -214,6 +214,7 @@ fn read_turns(mail: &mut Mail, read: &Read, herds: &herd::Paths, transcripts: &m
         .filter(|m| m.host.is_none())
         .map(|m| m.name.as_str());
     let turns = transcripts.turns(&read.entries, names, &herds.claude_dir());
+    mail.due = transcripts.due;
     // Members share templates and models, so each limit is read once.
     let mut limits = BTreeMap::new();
     mail.read_turns(turns, &mut |name, model| {
@@ -294,7 +295,7 @@ where
     let (requests, inbox) = mpsc::channel();
     let (outbox, responses) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut transcripts = Transcripts::new(crate::background::backgrounded);
+        let mut transcripts = Transcripts::new(crate::background::all_backgrounded, Instant::now);
         for request in inbox {
             if outbox
                 .send(serve(request, &herdr, &authority, &dirs, &mut transcripts))
@@ -493,7 +494,9 @@ impl App {
     /// A read, when one is due and none is in flight.
     pub fn tick(&mut self, now: Instant) -> Option<Request> {
         self.opened.get_or_insert(now);
-        let due = self.invalidated || self.polled.is_none_or(|at| now >= at + self.poll());
+        let due = self.invalidated
+            || self.mail.due.is_some_and(|due| now >= due)
+            || self.polled.is_none_or(|at| now >= at + self.poll());
         (due && self.reading.is_none()).then(|| self.request_read(now))
     }
 
@@ -1817,6 +1820,7 @@ where
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io::Write;
     use std::time::Duration;
 
@@ -2441,7 +2445,64 @@ max = 3
     }
 
     fn transcripts() -> Transcripts {
-        Transcripts::new(|_, _| None)
+        Transcripts::new(none_backgrounded, Instant::now)
+    }
+
+    pub(super) fn none_backgrounded(_: &BTreeSet<String>, _: &std::path::Path) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// The view as its loop runs it, in `claude`'s dir, on a clock the test
+    /// moves: a tick's request is the only way to a read.
+    struct Loop {
+        herdr: FakeHerdr,
+        authority: MemAuthority,
+        mail: tempfile::TempDir,
+        now: std::rc::Rc<std::cell::Cell<Instant>>,
+        transcripts: Transcripts,
+        app: App,
+    }
+
+    impl Loop {
+        fn new(
+            ledger: &MemLedger,
+            backgrounded: impl Fn(&BTreeSet<String>, &std::path::Path) -> BTreeSet<String>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Loop {
+            let mail = quiet_mail(ledger);
+            let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+            let clock = now.clone();
+            Loop {
+                herdr: herdr(),
+                authority: MemAuthority::new(ledger.clone()).with_mailboxes(mail.path()),
+                mail,
+                now,
+                transcripts: Transcripts::new(backgrounded, move || clock.get()),
+                app: App::new(Options::default(), truecolor()),
+            }
+        }
+
+        /// Whether a tick at `now` read, and the view it leaves.
+        fn step(&mut self, now: Instant) -> (bool, String) {
+            self.now.set(now);
+            let request = self.app.tick(now);
+            let served = request.is_some();
+            if let Some(request) = request {
+                let (herdr, dirs) = (&self.herdr, dirs(self.mail.path()));
+                let response = serve(
+                    request,
+                    herdr,
+                    &self.authority,
+                    &dirs,
+                    &mut self.transcripts,
+                );
+                self.app.apply(response, now).unwrap();
+            }
+            let shown = lines(&render_at(&self.app, now, 120, 30)).concat();
+            (served, shown)
+        }
     }
 
     fn nowhere() -> Dirs {
@@ -5115,9 +5176,15 @@ max = 3
         herdr.agents_gate = Some(gate.into());
         let fake = FakeSubscriber::default();
         let subscriber = fake.clone();
+        // Without sessions, so the first events hold no transcript read back
+        // for a poll of its own.
+        let mut ledger = ledger();
+        for member in ledger.0.values_mut() {
+            member.session_id = None;
+        }
         let (quit, quitting) = mpsc::channel::<()>();
         let looping = std::thread::spawn(move || {
-            let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
+            let reader = spawn_reader(herdr, MemAuthority::new(ledger), nowhere());
             let watch = watch(subscriber);
             let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
             run_loop(
@@ -5894,39 +5961,81 @@ max = 3
     fn ticks_and_draws_between_polls_read_no_transcript() {
         let claude = tempfile::tempdir().unwrap();
         let ledger = ledger_with_transcripts_in(claude.path());
-        let (herdr, t0) = (herdr(), Instant::now());
+        let t0 = Instant::now();
         turn_in(claude.path(), "sess-a", LATER, 125_000);
-        let mail = quiet_mail(&ledger);
-        let (authority, dirs) = (
-            MemAuthority::new(ledger.clone()).with_mailboxes(mail.path()),
-            dirs(mail.path()),
-        );
-        let mut transcripts = transcripts();
-        let mut app = App::new(Options::default(), truecolor());
-        // As the loop runs it: a tick's request is the only way to a read.
-        let mut step = |now: Instant| {
-            let request = app.tick(now);
-            let served = request.is_some();
-            if let Some(request) = request {
-                let response = serve(request, &herdr, &authority, &dirs, &mut transcripts);
-                app.apply(response, now).unwrap();
-            }
-            let shown = lines(&render_at(&app, now, 120, 30)).concat();
-            (served, transcripts.reads, shown)
-        };
-        let (_, first, shown) = step(t0);
+        let mut view = Loop::new(&ledger, none_backgrounded);
+        let (_, shown) = view.step(t0);
+        let first = view.transcripts.reads;
         assert!(shown.contains("50%"), "{shown}");
 
         turn_in(claude.path(), "sess-a", LATER, 225_000);
         for tick in 1..20 {
-            let (served, reads, shown) = step(t0 + TICK * tick);
-            assert_eq!((served, reads), (false, first), "tick {tick}");
+            let (served, shown) = view.step(t0 + TICK * tick);
+            assert_eq!((served, view.transcripts.reads), (false, first), "{tick}");
             assert!(shown.contains("50%"), "{shown}");
         }
 
-        let (served, reads, shown) = step(t0 + POLL);
-        assert!(served && reads.bytes > first.bytes);
+        let (served, shown) = view.step(t0 + POLL);
+        assert!(served && view.transcripts.reads.bytes > first.bytes);
         assert!(shown.contains("90%"), "{shown}");
+    }
+
+    #[test]
+    fn events_between_polls_read_no_transcript_until_the_next_poll_even_while_subscribed() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let t0 = Instant::now();
+        turn_in(claude.path(), "sess-a", LATER, 125_000);
+        let mut view = Loop::new(&ledger, none_backgrounded);
+        view.app.set_live(true);
+        view.step(t0);
+        let first = view.transcripts.reads;
+
+        for tick in 1..20 {
+            turn_in(claude.path(), "sess-a", LATER, 225_000);
+            view.app.invalidate();
+            let (served, shown) = view.step(t0 + TICK * tick);
+            assert_eq!((served, view.transcripts.reads), (true, first), "{tick}");
+            assert!(shown.contains("50%"), "{shown}");
+        }
+
+        // With no event of its own, the poll reads what those held back.
+        let (served, shown) = view.step(t0 + POLL);
+        assert!(served && view.transcripts.reads.bytes > first.bytes);
+        assert!(shown.contains("90%"), "{shown}");
+
+        assert!(!view.step(t0 + POLL * 2).0, "nothing is held back now");
+        assert!(view.step(t0 + POLL + SUBSCRIBED_POLL).0);
+    }
+
+    #[test]
+    fn a_background_listing_that_never_answers_holds_up_no_refresh() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        for (session, next) in [("sess-a", "next-a"), ("sess-c", "next-c")] {
+            let record =
+                format!("{{\"type\":\"continued-in\",\"continuedInSessionId\":\"{next}\"}}\n");
+            turn_in(claude.path(), session, LATER, 225_000);
+            let path = claude.path().join(format!("projects/p/{session}.jsonl"));
+            let mut file = std::fs::File::options().append(true).open(path).unwrap();
+            file.write_all(record.as_bytes()).unwrap();
+            turn_in(claude.path(), next, LATER, 125_000);
+        }
+        let mut view = Loop::new(&ledger, |_, _| {
+            std::thread::sleep(Duration::from_secs(60));
+            BTreeSet::new()
+        });
+        post(view.mail.path(), "a", measured(50_000, 250_000));
+        let (started, t0) = (Instant::now(), Instant::now());
+
+        for poll in 0..3 {
+            let (served, shown) = view.step(t0 + POLL * poll);
+            assert!(served);
+            assert!(shown.contains("20%"), "the stop's reading: {shown}");
+            assert_eq!(shown.matches('%').count(), 1, "{shown}");
+        }
+
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use crate::context::Turn;
 use crate::herd_view::{Member, View};
@@ -21,6 +22,8 @@ pub struct Mail {
     /// The context use and limit of each member whose transcript has a turn
     /// newer than what its mailbox says.
     turns: BTreeMap<String, (u64, u64)>,
+    /// [`Transcripts::due`](super::transcripts::Transcripts::due) after the read.
+    pub due: Option<Instant>,
     /// A line per mailbox that is missing, unreadable or has bad lines; an
     /// unreadable one names the file and its fix.
     pub warnings: Vec<String>,
