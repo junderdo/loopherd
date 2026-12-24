@@ -229,14 +229,36 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
     let mut command = plain_git(&crate::dirs::lasting(crate::dirs::env));
     command.args(&args);
     run_remote(repo, command, &args, remote_timeout()?)?;
-    let checked_out = checkout
-        .iter()
-        .try_for_each(|args| clone_git(path, args).map(drop));
+    let checked_out = first_checkout_hooks(path).and_then(|hooks| {
+        checkout
+            .iter()
+            .try_for_each(|args| clone_git(path, &hooks, args).map(drop))
+    });
     if let Err(e) = checked_out {
         let _ = remove_clone(path);
         return Err(e);
     }
     Ok(())
+}
+
+/// The `core.hooksPath` setting for the first checkout in `clone`, whose work
+/// tree is still empty. Hooks stay on there, for git-lfs to install its
+/// `pre-push` (D248), but only from a folder that already exists: the user's
+/// own, else the clone's `.git/hooks`. A relative one names a folder the
+/// checkout writes, holding what a member pushed.
+fn first_checkout_hooks(clone: &Path) -> Result<String> {
+    let mut command = plain_git(clone);
+    let args = ["config", "--type=path", "--get", "core.hooksPath"];
+    command.args(args);
+    // Fails when it isn't set.
+    let set = output(command, &args).unwrap_or_default();
+    let users = Path::new(set.trim_end_matches(['\r', '\n']));
+    let hooks = match users.has_root() && users.is_dir() {
+        true => users.to_path_buf(),
+        false => std::path::absolute(clone.join(".git/hooks"))?,
+    };
+    let hooks = hooks.to_str().context("hooks path is not UTF-8")?;
+    Ok(format!("core.hooksPath={hooks}"))
 }
 
 /// The main checkout's settings a clone gets, so it reaches origin, and
@@ -384,8 +406,7 @@ fn catch_up(
     if let Some(agent) = live_agent(occupant)? {
         return Ok(Some(agent.why_left()));
     }
-    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
-    git_at(repo, path, &merge)?;
+    git_at(repo, path, &["merge", "--quiet", "--ff-only", &theirs])?;
     Ok(None)
 }
 
@@ -495,13 +516,15 @@ fn plain_git(dir: &Path) -> Command {
 
 /// git in a clone [`make_clone`] has just made, before any member works in
 /// it, or in a gate's, which no member works in: the pinned common dir makes
-/// git ignore a planted `commondir` file.
-fn clone_git(clone: &Path, args: &[&str]) -> Result<String> {
+/// git ignore a planted `commondir` file. `hooks` is the `core.hooksPath`
+/// setting it runs with.
+fn clone_git(clone: &Path, hooks: &str, args: &[&str]) -> Result<String> {
     let mut command = plain_git(clone);
     command
         .env("GIT_DIR", clone.join(".git"))
         .env("GIT_COMMON_DIR", clone.join(".git"))
         .env("GIT_WORK_TREE", clone)
+        .args(["-c", hooks])
         .args(NO_SUBMODULES)
         .args(args);
     output(command, args)
@@ -858,8 +881,12 @@ impl Clearing {
         };
         let lease = format!("--force-with-lease=refs/heads/{branch}:{head}");
         let refspec = format!(":refs/heads/{branch}");
-        // No --no-verify: the repo's pre-push hooks get a say in deletes too.
-        match remote_git(&self.repo, &["push", "--quiet", &lease, "origin", &refspec]) {
+        // Neither NO_HOOKS nor --no-verify: the repo's pre-push hooks get a say
+        // in deletes too (D59).
+        let push = ["push", "--quiet", &lease, "origin", &refspec];
+        let mut command = PinnedGit::new(&self.repo)?.command_with_hooks(&self.repo)?;
+        command.args(push);
+        match run_remote(&self.repo, command, &push, remote_timeout()?) {
             Ok(_) => Ok(RemoteDelete::Deleted),
             Err(e) if lease_refused(&e) => Ok(RemoteDelete::Moved),
             Err(e) if push_refused(&e) => {
@@ -2708,7 +2735,9 @@ fn sparse_cone<'a>(
     ))
 }
 
-/// Turns off the hooks in the shared `.git`, which a lead can write.
+/// Turns hooks off: a member writes its clone's, and a lead or an unsandboxed
+/// member may write those of the shared `.git`. D248 lists the git that runs
+/// without this.
 const NO_HOOKS: [&str; 2] = ["-c", HOOKS_PATH_OFF];
 
 #[cfg(unix)]
@@ -2735,8 +2764,7 @@ const NO_SUBMODULES: [&str; 6] = [
 /// branches origin lists; `None` when it names no commit there. Prunes no
 /// ref, so a branch gone from origin keeps its tracking ref.
 pub fn pushed_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
-    let fetch = [&NO_HOOKS[..], &["fetch", "--quiet", "origin"]].concat();
-    remote_git_retrying_lost_race(repo, &fetch, remote_timeout()?)?;
+    fetch(repo)?;
     let Ok(sha) = git(
         repo,
         &[
@@ -2860,7 +2888,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     let left = ensure_gate_clone(repo, &path)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(path.join(".git/index.lock"));
-    let in_gate = |args: &[&str]| clone_git(&path, &[&NO_HOOKS[..], args].concat());
+    let in_gate = |args: &[&str]| clone_git(&path, HOOKS_PATH_OFF, args);
     let main = repo.to_str().context("repo path is not UTF-8")?;
     // The main checkout's carried protocol.*.allow is for origin; this
     // fetch reads the main checkout itself, by path.
@@ -3540,12 +3568,20 @@ impl PinnedGit {
         })
     }
 
-    /// git run in `dir`, a checkout of the repo, reading config and hooks
-    /// from the repo's own common git dir only. A worktree's `.git` file or
+    /// git run in `dir`, a checkout of the repo, with hooks off and config
+    /// read from the repo's own common git dir only.
+    pub(crate) fn command(&self, dir: &Path) -> Result<Command> {
+        let mut command = self.command_with_hooks(dir)?;
+        command.args(NO_HOOKS);
+        Ok(command)
+    }
+
+    /// [`Self::command`] running the hooks of the repo's own common git dir,
+    /// for a push the repo's hooks get a say in. A worktree's `.git` file or
     /// admin dir can't point it at a config, hence a command, of someone
     /// else's choosing, nor git into a submodule, whose config is the
     /// member's.
-    pub(crate) fn command(&self, dir: &Path) -> Result<Command> {
+    fn command_with_hooks(&self, dir: &Path) -> Result<Command> {
         if self.worktree_config {
             self.refuse_own_config(dir)?;
         }
@@ -9255,17 +9291,25 @@ mod tests {
         assert!(on_origin(root.path(), "feat/x"));
     }
 
-    /// Installs a hook that moves `branch` one commit on when a fetch updates
-    /// a remote-tracking ref, standing in for a push racing `--close`.
+    /// Has origin move `branch` one commit on in `repo` when next asked,
+    /// standing in for a push racing `--close`.
     fn move_branch_on_next_fetch(repo: &Path, branch: &str) {
-        let hook = repo.join(".git/hooks/reference-transaction");
+        let serve = repo.with_file_name("moving-upload-pack");
         let script = format!(
             "#!/bin/sh\n\
-             [ \"$1\" = committed ] && grep -q refs/remotes/ || exit 0\n\
+             (\n\
+             cd '{}' || exit\n\
              moved=$(git -c user.name=t -c user.email=t@t commit-tree '{branch}^{{tree}}' -p '{branch}' -m moved)\n\
-             git update-ref 'refs/heads/{branch}' \"$moved\"\n"
+             git update-ref 'refs/heads/{branch}' \"$moved\"\n\
+             ) >&2\n\
+             exec git-upload-pack \"$@\"\n",
+            repo.display()
         );
-        crate::test_fakes::executable(&hook, script);
+        crate::test_fakes::executable(&serve, script);
+        git_in(
+            repo,
+            &["config", "remote.origin.uploadpack", path_str(&serve)],
+        );
     }
 
     #[test]
@@ -9318,7 +9362,12 @@ mod tests {
     }
 }
 
-/// The commands that pass [`NO_HOOKS`], each against a hook that would run without it.
+/// Each way loopherd runs git with hooks off, against a planted hook that would
+/// run with them on: git in the main checkout and its linked worktrees (the
+/// spawn, catch-up and gate fetches, the catch-up merge, and a detached
+/// worktree's checkouts), in a gate's clone, and in a borrowed clone. Then a new
+/// clone's first checkout, which runs hooks, but none its branch holds. D248
+/// lists the git that runs with hooks on.
 #[cfg(test)]
 mod hooks_off_tests {
     use super::testing::*;
@@ -9366,6 +9415,188 @@ mod hooks_off_tests {
         git_in(&kept, &["reset", "--quiet", "--hard", &behind]);
         git_in(&kept, &["merge", "--quiet", "--ff-only", &answer]);
         assert!(ran.exists(), "the hook runs with hooks on");
+    }
+
+    /// Moves origin's `main` one commit on, so the next fetch updates a ref, and
+    /// returns that commit.
+    fn move_origin_on(root: &Path) -> String {
+        let seed = root.join("seed");
+        commit(&seed, "moved on");
+        let origin = root.join("origin.git");
+        git_in(
+            &seed,
+            &["push", "--quiet", origin.to_str().unwrap(), "HEAD:main"],
+        );
+        head(&seed)
+    }
+
+    /// Checks that what the test ran left `ran`'s `reference-transaction` hook
+    /// in `repo` alone, though it runs for a ref update with hooks on.
+    fn assert_only_runs_with_hooks_on(repo: &Path, ran: &Path) {
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        git_in(repo, &["update-ref", "refs/heads/control", "HEAD"]);
+        assert!(ran.exists(), "the hook runs with hooks on");
+    }
+
+    #[test]
+    fn the_fetch_for_a_new_branch_runs_no_hook_of_the_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let moved = move_origin_on(root.path());
+        let hooks = repo.join(".git/hooks");
+        let ran = plant_hook(root.path(), &hooks, "reference-transaction");
+
+        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert_eq!(head(&clone), moved);
+        assert_only_runs_with_hooks_on(&repo, &ran);
+    }
+
+    #[test]
+    fn the_fetch_to_catch_up_runs_no_hook_of_the_main_checkout() {
+        let clone: fn(&Path) -> PathBuf = |repo| ensure_worktree(repo, "feat/x", None).unwrap();
+        for make in [clone, |repo| linked_worktree(repo, "feat/x")] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let (kept, answer) = behind_origin(root.path(), make(&repo));
+            let hooks = repo.join(".git/hooks");
+            let ran = plant_hook(root.path(), &hooks, "reference-transaction");
+
+            ensure_worktree(&repo, "feat/x", None).unwrap();
+
+            assert_eq!(head(&kept), answer);
+            assert_only_runs_with_hooks_on(&repo, &ran);
+        }
+    }
+
+    #[test]
+    fn looking_for_a_pushed_commit_runs_no_hook_of_the_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let moved = move_origin_on(root.path());
+        let hooks = repo.join(".git/hooks");
+        let ran = plant_hook(root.path(), &hooks, "reference-transaction");
+
+        assert_eq!(pushed_commit(&repo, &moved).unwrap(), Some(moved));
+
+        assert_only_runs_with_hooks_on(&repo, &ran);
+    }
+
+    #[test]
+    fn a_detached_worktree_is_made_and_moved_with_no_hook_of_the_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let ran = plant_hook(root.path(), &repo.join(".git/hooks"), "post-checkout");
+
+        ensure_detached_worktree(&repo, "lead-h").unwrap();
+        let moved = move_origin_on(root.path());
+        let wt = ensure_detached_worktree(&repo, "lead-h").unwrap();
+
+        assert_eq!(head(&wt), moved);
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        git_in(&wt, &["checkout", "--quiet", "--detach"]);
+        assert!(ran.exists(), "the hook runs with hooks on");
+    }
+
+    const CHILD_REPO: &str = "LOOPHERD_TEST_HOOKS_CHILD_REPO";
+
+    /// Runs only as the child of [`spawned_under`], which sets its repo.
+    #[test]
+    fn spawns_a_clone_for_its_parent() {
+        if let Some(repo) = std::env::var_os(CHILD_REPO) {
+            ensure_worktree(Path::new(&repo), "feat/x", None).unwrap();
+        }
+    }
+
+    /// A new clone of `repo` on `feat/x`, made by a process whose global git
+    /// config is `config`.
+    pub(super) fn spawned_under(root: &Path, repo: &Path, config: &str) -> PathBuf {
+        let global = root.join("gitconfig");
+        std::fs::write(&global, config).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("worktree::hooks_off_tests::spawns_a_clone_for_its_parent")
+            .env(CHILD_REPO, repo)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let clone = worktree_path(repo, "feat/x");
+        assert!(clone.exists(), "the child made no clone");
+        clone
+    }
+
+    /// A path as a git config or a shell script spells it on either OS.
+    fn slashed(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
+    /// Pushes a `feat/x` holding a `.githooks/post-checkout`, which touches the
+    /// returned path, and a file whose filter `lfs_like` installs a `pre-push`
+    /// where git looks for hooks, as git-lfs's does. Also returns that filter's
+    /// config.
+    fn push_hook_and_filtered_file(root: &Path, repo: &Path) -> (PathBuf, String) {
+        let ran = plant_hook(root, &repo.join(".githooks"), "post-checkout");
+        std::fs::write(repo.join(".gitattributes"), "*.bin filter=lfs_like\n").unwrap();
+        std::fs::write(repo.join("asset.bin"), "asset\n").unwrap();
+        git_in(repo, &["add", "."]);
+        commit(repo, "a hook");
+        push_head(repo, "feat/x");
+        let smudge = root.join("smudge");
+        std::fs::write(
+            &smudge,
+            "hooks=$(git rev-parse --git-path hooks) && mkdir -p \"$hooks\" &&\n\
+             echo '# lfs_like' >\"$hooks/pre-push\" && cat\n",
+        )
+        .unwrap();
+        let filter = format!(
+            "[filter \"lfs_like\"]\n\tsmudge = sh '{}'\n\trequired = true\n",
+            slashed(&smudge)
+        );
+        (ran, filter)
+    }
+
+    #[test]
+    fn a_first_checkout_runs_no_hook_the_branch_holds_but_keeps_a_filters_own() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (ran, filter) = push_hook_and_filtered_file(root.path(), &repo);
+        let config = format!("{filter}[core]\n\thooksPath = .githooks\n");
+
+        let clone = spawned_under(root.path(), &repo, &config);
+
+        assert!(!ran.exists(), "the branch's hook ran");
+        assert_eq!(
+            std::fs::read_to_string(clone.join(".git/hooks/pre-push")).unwrap(),
+            "# lfs_like\n"
+        );
+        let on = ["-c", "core.hooksPath=.githooks"];
+        git_in(
+            &clone,
+            &[&on[..], &["checkout", "--quiet", "--detach"]].concat(),
+        );
+        assert!(ran.exists(), "the hook runs from a relative hooksPath");
+    }
+
+    #[test]
+    fn a_first_checkout_keeps_the_users_own_absolute_hooks_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (_, filter) = push_hook_and_filtered_file(root.path(), &repo);
+        let hooks = root.path().join("users-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let config = format!("{filter}[core]\n\thooksPath = {}\n", slashed(&hooks));
+
+        spawned_under(root.path(), &repo, &config);
+
+        assert_eq!(
+            std::fs::read_to_string(hooks.join("pre-push")).unwrap(),
+            "# lfs_like\n"
+        );
     }
 
     #[test]
@@ -9445,29 +9676,38 @@ mod windows_tests {
     }
 
     /// Its first checkout keeps hooks on, for git-lfs to install the
-    /// `pre-push` that uploads a member's LFS objects (D248).
+    /// `pre-push` that uploads a member's LFS objects (D248), also under a
+    /// global hooksPath naming a folder in the work tree.
     #[test]
     fn a_new_clone_of_an_lfs_repo_gets_git_lfs_own_hooks() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = repo_with_origin(root.path());
-        std::fs::write(
-            repo.join(".gitattributes"),
-            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
-        )
-        .unwrap();
-        std::fs::write(repo.join("asset.bin"), "a large asset\n").unwrap();
-        git_in(&repo, &["add", "."]);
-        commit(&repo, "asset");
-        push_head(&repo, "main");
+        // The child's global config stands in for the runner's.
+        let lfs = "[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n\
+                   \tsmudge = git-lfs smudge -- %f\n\tclean = git-lfs clean -- %f\n\
+                   \trequired = true\n";
+        for hooks_path in ["", "[core]\n\thooksPath = .githooks\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            std::fs::write(
+                repo.join(".gitattributes"),
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            )
+            .unwrap();
+            std::fs::write(repo.join("asset.bin"), "a large asset\n").unwrap();
+            git_in(&repo, &["add", "."]);
+            commit(&repo, "asset");
+            push_head(&repo, "main");
+            let config = format!("{lfs}{hooks_path}");
 
-        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+            let clone = super::hooks_off_tests::spawned_under(root.path(), &repo, &config);
 
-        assert_eq!(
-            std::fs::read_to_string(clone.join("asset.bin")).unwrap(),
-            "a large asset\n"
-        );
-        let pre_push = std::fs::read_to_string(clone.join(".git/hooks/pre-push")).unwrap();
-        assert!(pre_push.contains("git lfs pre-push"), "{pre_push}");
+            assert_eq!(
+                std::fs::read_to_string(clone.join("asset.bin")).unwrap(),
+                "a large asset\n"
+            );
+            assert!(!clone.join(".githooks").exists());
+            let pre_push = std::fs::read_to_string(clone.join(".git/hooks/pre-push")).unwrap();
+            assert!(pre_push.contains("git lfs pre-push"), "{pre_push}");
+        }
     }
 
     #[test]
