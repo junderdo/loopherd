@@ -367,6 +367,8 @@ pub struct FakeHerdr {
     pub version: String,
     /// Answers `server` in place of a running server at `version`.
     pub server: Option<Server>,
+    /// `server` fails, as when `herdr status server` exits nonzero.
+    pub fail_server: bool,
     /// The loopherd plugin; installed, enabled and at the crate's version by default.
     pub loopherd_plugin: Option<Plugin>,
     /// Sessions Claude continued, each to the one it continued in.
@@ -421,6 +423,7 @@ impl FakeHerdr {
             socket: Some(FAKE_SOCKET.into()),
             version: "0.9.5".into(),
             server: None,
+            fail_server: false,
             loopherd_plugin: Some(Plugin {
                 enabled: true,
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -1631,6 +1634,10 @@ impl Herdr for FakeHerdr {
         Ok(self.loopherd_plugin.clone().filter(|_| id == "loopherd"))
     }
 
+    fn unasked_socket(&self) -> Option<PathBuf> {
+        self.socket.clone()
+    }
+
     fn socket(&self) -> Option<PathBuf> {
         self.called();
         self.socket.clone()
@@ -1638,6 +1645,9 @@ impl Herdr for FakeHerdr {
 
     fn server(&self, _timeout: Duration) -> Result<Server> {
         self.called();
+        if self.fail_server {
+            bail!("herdr status server --json failed: boom");
+        }
         let socket = self.socket.clone();
         Ok(match (&self.server, self.is_down()) {
             (Some(server), _) => server.clone(),
