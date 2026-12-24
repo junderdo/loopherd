@@ -134,8 +134,24 @@ loopherd lead <herd>                        # optional: this machine's own lead
 
 The joined machine needs its own clone of the repo, at the herd's path or
 where its `config.toml`'s `[repos] <herd>` says, and, for someone else's
-machine, their own gh login and tracker credentials. [Hosting a herd's authority](authority.md) covers
-each step, people and roles, and WSL2.
+machine, their own gh login and tracker credentials.
+
+A lead per machine has limits:
+
+- **Credentials guard.** A joined machine's `lead` refuses a herd whose
+  `[lead]` has `merge_guard = "credentials"`
+  ([D369](decisions/D369.md) item 4).
+- **Its own shepherd.** Keep a shepherd's `loopherd watch` over the herd
+  running on that machine, as only it can revive the lead's pane; `doctor`
+  warns there while none does ([D389](decisions/D389.md)).
+- **`join --host`.** The steps above are for a host that runs `serve`
+  itself. When a host instead publishes its herds to another machine's
+  `serve` with `join --host`, their members and lead run only on that host
+  ([Host on a remote authority](authority.md#host-on-a-remote-authority)).
+
+[Hosting a herd's authority](authority.md) covers each step, [a joined
+machine's lead](authority.md#8-read-the-hosts-herds-from-the-joined-machine),
+people and roles, and WSL2.
 
 ## What `init` writes
 
