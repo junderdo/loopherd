@@ -704,11 +704,18 @@ pub fn lineage(procs: &dyn Procs, me: u32) -> Vec<Process> {
 
 /// The first Claude above `lineage`'s first process, which [`lineage`] gives nearest first.
 pub fn nearest_claude(procs: &dyn Procs, lineage: &[Process]) -> Option<Process> {
-    lineage.iter().skip(1).copied().find(|p| {
-        procs
-            .exe(p.pid)
-            .is_some_and(|exe| is_claude(procs, p.pid, &exe))
-    })
+    lineage
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|p| runs_claude(procs, p.pid))
+}
+
+/// Whether `pid` is a Claude, nested or not.
+pub fn runs_claude(procs: &dyn Procs, pid: u32) -> bool {
+    procs
+        .exe(pid)
+        .is_some_and(|exe| is_claude(procs, pid, &exe))
 }
 
 /// The member's recorded process, if it is still that process.

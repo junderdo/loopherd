@@ -15,7 +15,7 @@ use crate::authority::{Authority, EmbeddedAuthority, Paused};
 use crate::broker::FileId;
 use crate::herd::Paths;
 use crate::herd::{MergeGuard, Switches};
-use crate::herdr::{Agent, Herdr, Server};
+use crate::herdr::{Agent, Herdr, PanePids, Server};
 use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
 use crate::pause::Reading;
@@ -1520,7 +1520,7 @@ impl Runs<'_> {
         match self.agents {
             Some(agents) if !elsewhere(self.here, lead) => {
                 match crate::matching::live_agent(lead, agents) {
-                    Some(agent) if self.may_run_unseen(lead, agent) => LeadRun::Sandboxed,
+                    Some(agent) if self.may_run_unclaimed(paths, lead, agent) => LeadRun::Sandboxed,
                     _ => LeadRun::NotSandboxed,
                 }
             }
@@ -1528,14 +1528,30 @@ impl Runs<'_> {
         }
     }
 
-    /// Whether `lead`'s Claude, not live here, may still run in `agent`'s pane.
-    fn may_run_unseen(&self, lead: &AgentRecord, agent: &Agent) -> bool {
-        match self.herdr.shell_pid(&agent.pane_id) {
+    /// Whether a Claude under `lead`'s settings may run in `agent`'s pane,
+    /// though the one `lead` claims, if any, isn't live here.
+    fn may_run_unclaimed(&self, paths: &Paths, lead: &AgentRecord, agent: &Agent) -> bool {
+        match self.herdr.pane_pids_within(&agent.pane_id, HERDR_TIMEOUT) {
             // herdr lists a restored agent before its pane has a runtime to run it in.
             Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => false,
-            Ok(Some(shell)) if lead.process.is_some() => self.procs.start(shell).is_none(),
+            Ok(Some(PanePids {
+                shell: Some(shell),
+                foreground,
+            })) if lead.process.is_some() && self.procs.start(shell).is_some() => foreground
+                .iter()
+                .any(|&pid| self.may_have_settings(paths, &lead.name, pid)),
             _ => true,
         }
+    }
+
+    /// Whether `pid` is a Claude that lead `name`'s settings were passed to,
+    /// or whose command line can't be read. herdr resumes one without them.
+    fn may_have_settings(&self, paths: &Paths, name: &str, pid: u32) -> bool {
+        crate::process::runs_claude(self.procs, pid)
+            && self
+                .procs
+                .cmdline(pid)
+                .is_none_or(|args| crate::sandbox::launched_with_settings(paths, name, &args))
     }
 }
 
@@ -8150,6 +8166,97 @@ mod tests {
         let found = problems(&m, &restored);
         assert!(!found.contains(&exposed), "{found:?}");
         assert!(pin_warned(&found), "{found:?}");
+    }
+
+    /// lead-h with a claim that died, listed by a herdr whose pane for it has
+    /// the shell and Claude [`crate::process::FakeProcs::pane`] runs.
+    fn lead_resumed_unclaimed(m: &mut Machine) -> (AgentRecord, String, FakeHerdr) {
+        let (mut lead, exposed) = pinned_lead(m, Path::new("/srv/elsewhere"));
+        let herdr = herdr();
+        lead.pane_id = herdr.add_tab("w1", "lead-h", m.dir.path(), false);
+        lead.process = Some(crate::ledger::Process {
+            pid: 77,
+            start: 700,
+        });
+        m.ledger(std::slice::from_ref(&lead));
+        herdr.set_shell_pid(&lead.pane_id, Some(20));
+        herdr.set_foreground_pids(&lead.pane_id, &[PANE_CLAUDE.pid]);
+        let herdr = herdr.with_live_agent(Some("lead-h"), None, &lead.pane_id);
+        (lead, exposed, herdr)
+    }
+
+    #[test]
+    fn a_revived_lead_no_claude_has_claimed_yet_is_judged_by_its_pin() {
+        let mut m = machine(&ALL);
+        let (mut lead, exposed, herdr) = lead_resumed_unclaimed(&mut m);
+        // Revive cleared the claim, and its Claude isn't in the foreground yet.
+        lead.process = None;
+        m.ledger(std::slice::from_ref(&lead));
+        herdr.set_foreground_pids(&lead.pane_id, &[20]);
+
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(
+            found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_herdr_wedges_reading_is_judged_by_its_pin() {
+        let mut m = machine(&ALL);
+        let (lead, exposed, mut herdr) = lead_resumed_unclaimed(&mut m);
+        herdr.set_foreground_pids(&lead.pane_id, &[20]);
+        herdr.hang_pane_pids = true;
+
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(
+            found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_claude_not_claimed_yet_is_judged_by_its_command_line() {
+        let mut m = machine(&ALL);
+        let (lead, exposed, herdr) = lead_resumed_unclaimed(&mut m);
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+
+        // Relaunched with the lead's settings, so under their pin.
+        let mut args = vec!["claude", "--resume", "s"];
+        args.extend(lead.claude_args.iter().map(String::as_str));
+        m.procs.set_cmdline(PANE_CLAUDE.pid, &args);
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        // herdr's own resume drops them, so nothing pins its temp dir.
+        m.procs
+            .set_cmdline(PANE_CLAUDE.pid, &["claude", "--resume", "s"]);
+        let found = problems(&m, &herdr);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+
+        // Another process's `--settings` doesn't make it the lead's Claude.
+        m.procs.set_cmdline(20, &args);
+        herdr.set_foreground_pids(&lead.pane_id, &[20]);
+        let found = problems(&m, &herdr);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+    }
+
+    #[test]
+    fn a_resumed_claude_whose_command_line_cant_be_read_is_judged_by_its_pin() {
+        let mut m = machine(&ALL);
+        let (_, exposed, herdr) = lead_resumed_unclaimed(&mut m);
+
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(
+            found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
     }
 
     #[test]
