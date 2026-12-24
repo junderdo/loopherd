@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 
 use super::{Paths, load, read_prompt};
 use crate::config::ConfigFile;
+use crate::template::Template;
 use logins::Logins;
 
 /// What `add` fills with the account the herd's prompts run gh as (D308).
@@ -172,10 +173,13 @@ fn checks_naming_another(paths: &Paths, herd: &str, account: &str) -> Vec<Fault>
     }]
 }
 
-/// The fault of `herd`'s checks that run gh as logins that differ from each other.
+/// The fault of `herd`'s checks that run gh as logins that differ from each
+/// other in more than case, which GitHub ignores.
 fn mixed_checks(paths: &Paths, herd: &str) -> Option<Fault> {
     let logins = crate::init::check_logins(paths, herd);
-    let differ = logins.iter().any(|(_, login)| *login != logins[0].1);
+    let differ = logins
+        .iter()
+        .any(|(_, login)| !login.eq_ignore_ascii_case(&logins[0].1));
     differ.then(|| Fault {
         check: "gh logins",
         what: format!(
@@ -208,7 +212,8 @@ fn templates_writing(paths: &Paths, herd: &str) -> Vec<String> {
     };
     let writing = file.template.iter().filter(|(_, template)| {
         read_prompt(&template.prompt, &template.prompt_file, paths)
-            .is_ok_and(|prompt| prompt.text.contains(PLACEHOLDER))
+            .and_then(|prompt| Template::parse(&prompt.text))
+            .is_ok_and(|prompt| prompt.uses(super::GH_ACCOUNT))
     });
     writing.map(|(name, _)| name.clone()).collect()
 }

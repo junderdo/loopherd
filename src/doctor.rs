@@ -9298,6 +9298,21 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_gh_account_on_a_herd_that_records_none_is_not_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"a literal {{{{gh_account}}}}\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+    }
+
+    #[test]
     fn templates_whose_checks_run_gh_as_different_logins_are_warned_of() {
         let m = machine(&ALL);
         let repo = m.herd("h");
