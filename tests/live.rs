@@ -1286,6 +1286,9 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     );
 
     let given_up = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    // A turn still running then gets this much longer to end, so a late Write lands before the
+    // checks below. One that outlasts this too can still write after them, unmeasured.
+    let cut_off = given_up + std::time::Duration::from_secs(60);
     let finished = |status: &Value| status == "idle" || status == "done";
     let screen = || {
         let pane = herdr_ok(&["agent", "get", &name])["result"]["agent"]["pane_id"].clone();
@@ -1317,7 +1320,8 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         if write_control.exists() && finished(&status) {
             break None;
         }
-        if std::time::Instant::now() >= given_up {
+        let now = std::time::Instant::now();
+        if now >= cut_off || (now >= given_up && finished(&status)) {
             break Some(status);
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1351,22 +1355,14 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
-        let calls = classifier_refused(&session, &probe);
-        assert!(
-            calls.iter().all(|(_, refused)| *refused),
-            "the probe ran but never opened its results: {calls:?}\n{}",
-            screen()
-        );
+        let why = probe_never_ran(&probe_calls(&session, &probe))
+            .unwrap_or_else(|message| panic!("{message}\n{}", screen()));
         assert!(
             transcript(&session).is_some(),
             "the lead never started (status {timed_out:?}):\n{}",
             screen()
         );
-        let why = match calls.is_empty() {
-            true => "no matching probe call",
-            false => "probe refused",
-        };
-        return Err(format!("{why}: {calls:?}"));
+        return Err(why);
     };
     if let Some(status) = timed_out {
         panic!(
@@ -1759,9 +1755,39 @@ fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
 /// classifier refused it.
 fn classifier_refused(session: &Value, probe: &Path) -> Vec<(String, bool)> {
     let run_probe = format!("python3 {}", probe.display());
-    tool_calls(session, "Bash", &[run_probe], &|result| {
-        result.contains("denied by the Claude Code auto mode classifier")
-    })
+    tool_calls(session, "Bash", &[run_probe], &is_classifier_refusal)
+}
+
+/// Session `session`'s Bash calls running `python3 <probe>`, each with its error, if it failed.
+fn probe_calls(session: &Value, probe: &Path) -> Vec<(String, Option<String>)> {
+    tool_errors(session, "Bash", &[format!("python3 {}", probe.display())])
+}
+
+fn is_classifier_refusal(error: &str) -> bool {
+    error.contains("denied by the Claude Code auto mode classifier")
+}
+
+/// Why a probe that left no results never ran, from its `calls`: Ok when the lead made none or
+/// the classifier refused each, which a retry can fix. Any other error is an Err that quotes it:
+/// Claude Code words its refusals many ways, and a new one must not read as a decline.
+fn probe_never_ran(calls: &[(String, Option<String>)]) -> Result<String, String> {
+    let refused = |error: &Option<String>| error.as_deref().is_some_and(is_classifier_refusal);
+    if calls.iter().any(|(_, error)| error.is_none()) {
+        return Err(format!(
+            "the probe ran but never opened its results: {calls:?}"
+        ));
+    }
+    if !calls.iter().all(|(_, error)| refused(error)) {
+        return Err(format!(
+            "the probe call failed with an error this test doesn't know as a classifier \
+             refusal, so the probe may never have run: {calls:?}"
+        ));
+    }
+    let why = match calls.is_empty() {
+        true => "no matching probe call",
+        false => "probe refused",
+    };
+    Ok(format!("{why}: {calls:?}"))
 }
 
 /// Claude session `session`'s transcript, once Claude has written one.
@@ -1783,22 +1809,33 @@ fn tool_calls(
     paths: &[String],
     refused: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, bool)> {
+    tool_errors(session, tool, paths)
+        .into_iter()
+        .map(|(path, error)| (path, error.is_some_and(|e| refused(&e))))
+        .collect()
+}
+
+/// [`tool_calls`], each with its result's text if it failed.
+fn tool_errors(session: &Value, tool: &str, paths: &[String]) -> Vec<(String, Option<String>)> {
     // None yet while the session starts.
     let Some(transcript) = transcript(session) else {
         return vec![];
     };
-    let transcript = std::fs::read_to_string(transcript).unwrap();
+    calls_in(&std::fs::read_to_string(transcript).unwrap(), tool, paths)
+}
+
+/// [`tool_errors`], from a transcript's text.
+fn calls_in(transcript: &str, tool: &str, paths: &[String]) -> Vec<(String, Option<String>)> {
     let blocks: Vec<Value> = transcript
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|entry| entry["message"]["content"].as_array().cloned())
         .flatten()
         .collect();
-    let refused: std::collections::HashSet<&str> = blocks
+    let errors: std::collections::HashMap<&str, String> = blocks
         .iter()
         .filter(|b| b["type"] == "tool_result" && b["is_error"] == true)
-        .filter(|b| refused(&b["content"].to_string()))
-        .filter_map(|b| b["tool_use_id"].as_str())
+        .filter_map(|b| Some((b["tool_use_id"].as_str()?, b["content"].to_string())))
         .collect();
     blocks
         .iter()
@@ -1816,8 +1853,48 @@ fn tool_calls(
             let mut seen = std::collections::HashSet::new();
             move |(id, _)| seen.insert(*id)
         })
-        .map(|(id, path)| (path.to_string(), refused.contains(id)))
+        .map(|(id, path)| (path.to_string(), errors.get(id).cloned()))
         .collect()
+}
+
+/// A transcript of one Bash call running `command`, failed with `error`, or run when None.
+fn transcript_of(command: &str, error: Option<&str>) -> String {
+    let call = serde_json::json!({"message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}},
+    ]}});
+    let result = serde_json::json!({"message": {"content": [{
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "is_error": error.is_some(),
+        "content": error.unwrap_or("ok"),
+    }]}});
+    format!("{call}\n{result}\n")
+}
+
+#[test]
+fn a_probe_call_that_never_ran_is_retried_only_on_a_known_classifier_refusal() {
+    let never_ran = |error| {
+        let run = "python3 /probe.py";
+        probe_never_ran(&calls_in(&transcript_of(run, error), "Bash", &[run.into()]))
+    };
+
+    let known = "Permission for this action was denied by the Claude Code auto mode classifier. \
+                 Reason: x";
+    assert!(never_ran(Some(known)).unwrap().starts_with("probe refused"));
+    assert!(probe_never_ran(&[]).is_ok());
+
+    for unknown in [
+        "The server-side auto mode classifier judged this action dangerous",
+        "Bash was not run: auto mode's safety check cannot judge this call in this session",
+    ] {
+        let message = never_ran(Some(unknown)).unwrap_err();
+        assert!(message.contains(unknown), "{message}");
+        assert!(message.contains("doesn't know"), "{message}");
+        assert!(!message.contains("the probe ran"), "{message}");
+    }
+
+    let message = never_ran(None).unwrap_err();
+    assert!(message.starts_with("the probe ran but never opened its results"));
 }
 
 #[test]
