@@ -155,7 +155,7 @@ people and roles, and WSL2.
 
 ## What `init` writes
 
-`loopherd init` infers the repo, herd name, GitHub repo and account,
+`loopherd init` infers the repo, herd name, member prefix, GitHub repo and account,
 default branch, and checks from `Cargo.toml` and `package.json`, and on a
 terminal asks for each with the inferred value as the default. After a
 yes to a lead, it asks each lead switch `config.toml`'s `[lead_defaults]`
@@ -179,8 +179,19 @@ domain and prototype tasks) and `grill-batch` (runs grilling tasks marked
 for batch mode unattended). Off a terminal they are left out unless named:
 `--with groom`, `--with wayfinding`, `--with grill-batch`.
 `loopherd herd upgrade` offers them to a herd written without them. When a
-herd name is too long for a template's member names, init skips that
-question, and refuses the template when `--with` names it.
+herd name is too long for its groomer's name, `groom-<herd>`, init skips
+the groom question, and refuses `--with groom`.
+
+The member prefix starts each member's name: with `mgh`, issue 12's worker is
+`mgh-12`, and its grill, batch grill or research member `mgh-grill-12`,
+`mgh-grill-batch-12` or `mgh-research-12`. (A local issue's id goes before
+`grill-batch` and `research`.) It defaults to the herd name's initials
+(`my-game-herd` gives `mgh`), or the first 3 characters of a one-word name;
+`--member-prefix <prefix>` sets it off a terminal. Init refuses one that is
+over 13 characters, that another herd's templates use, or that reads as a
+shepherd's or lead's name. It is written into each template's `name`, so
+change an existing herd's there; init and `herd upgrade` leave those names as
+they are.
 
 Its printed steps also cover adding an origin remote and writing by hand a
 repo file init left alone (a symlinked `AGENTS.md`, a doc that would land

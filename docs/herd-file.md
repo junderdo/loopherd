@@ -74,7 +74,8 @@ max = 3
 [template.issue]
 # The words each task line carries, in order.
 params = ["number", "type", "skill", "slug"]
-# The member's name. {herd} and any param are placeholders.
+# The member's name. {herd} and any param are placeholders. `loopherd init`
+# writes a short prefix instead, as in "ma-{number}", asking for it.
 name = "{herd}-{number}"
 # The branch its worktree is cut on, from the repo's default branch. A
 # review-only template sets `worktree = "pr-{number}"` instead, for a

@@ -450,9 +450,9 @@ fn init_writes_a_herd_whose_feed_lists_the_repos_ready_issues() {
     assert_ok(&feed);
     assert_eq!(
         text(&feed.stdout),
-        "would add widgets-7 (template issue)\n\
-         would add widgets-8 (template issue)\n\
-         would add widgets-12 (template issue)\n\
+        "would add wid-7 (template issue)\n\
+         would add wid-8 (template issue)\n\
+         would add wid-12 (template issue)\n\
          widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n"
     );
 }
@@ -1030,8 +1030,8 @@ fn the_queue_reads_labels_whatever_their_case_and_skips_unusable_skill_labels() 
     assert_ok(&feed);
     assert_eq!(
         text(&feed.stdout),
-        "would add widgets-2 (template issue)\n\
-         would add widgets-3 (template issue)\n\
+        "would add wid-2 (template issue)\n\
+         would add wid-3 (template issue)\n\
          widgets: 0 would retire, 2 would add, 0 skipped, 0 errors\n"
     );
     let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
@@ -1074,7 +1074,7 @@ fn a_herd_name_with_a_control_character_is_refused() {
     assert_eq!(
         text(&out.stderr),
         "loopherd init: \"x\\ny\" can't name a herd: it needs a lowercase letter then at most \
-         26 of a-z, 0-9, _ and -, to name its lead and members; pass --herd <name>\n"
+         26 of a-z, 0-9, _ and -, to name its lead; pass --herd <name>\n"
     );
 }
 
@@ -1130,7 +1130,7 @@ fn herd_repo(fixture: &Fixture, herd: &str) -> String {
 }
 
 #[test]
-fn a_repo_dir_that_cant_name_a_lead_and_members_is_refused_before_any_gh_call() {
+fn a_repo_dir_that_cant_name_a_lead_is_refused_before_any_gh_call() {
     for dir in ["MyApp", "foo.github.io", "2048", &"a".repeat(28)] {
         let fixture = Fixture::in_dir(dir, &["acme"]);
 
@@ -1141,7 +1141,7 @@ fn a_repo_dir_that_cant_name_a_lead_and_members_is_refused_before_any_gh_call() 
             &out,
             &format!(
                 "loopherd init: {dir:?} can't name a herd: it needs a lowercase letter then at \
-                 most 26 of a-z, 0-9, _ and -, to name its lead and members; pass --herd <name>\n"
+                 most 26 of a-z, 0-9, _ and -, to name its lead; pass --herd <name>\n"
             ),
         );
         assert_eq!(fixture.gh_calls(), "", "{dir}");
@@ -1594,7 +1594,7 @@ fn a_herd_name_with_an_uppercase_letter_or_a_space_after_the_first_is_refused() 
             &fixture.init(&["--herd", herd]),
             &format!(
                 "loopherd init: {herd:?} can't name a herd: it needs a lowercase letter then at \
-                 most 26 of a-z, 0-9, _ and -, to name its lead and members; pass --herd <name>\n"
+                 most 26 of a-z, 0-9, _ and -, to name its lead; pass --herd <name>\n"
             ),
         );
     }
@@ -1892,8 +1892,8 @@ fn triage_labels_name_the_claimable_filter_the_question_label_and_the_created_la
     assert_ok(&feed);
     assert_eq!(
         text(&feed.stdout),
-        "would add widgets-1 (template issue)\n\
-         would add widgets-5 (template issue)\n\
+        "would add wid-1 (template issue)\n\
+         would add wid-5 (template issue)\n\
          widgets: 0 would retire, 2 would add, 0 skipped, 0 errors\n"
     );
 }
@@ -2158,7 +2158,7 @@ fn a_local_tracker_reads_its_triage_labels_names() {
     assert_ok(&feed);
     assert!(
         text(&feed.stdout).starts_with(
-            "would add widgets-f-01 (template issue)\nwidgets: 0 would retire, 1 would add"
+            "would add wid-f-01 (template issue)\nwidgets: 0 would retire, 1 would add"
         ),
         "{}",
         text(&feed.stdout)
@@ -2469,13 +2469,13 @@ fn a_github_title_in_any_case_after_other_text_or_a_bom_gets_the_github_snippets
 
 impl Fixture {
     /// `loopherd init --check 'cargo test'` on a terminal, typing Enter for the
-    /// repo and herd name, then `input`, then Enter for the rest. `input`
+    /// repo, herd name and member prefix, then `input`, then Enter for the rest. `input`
     /// answers the tracker question, or the GitHub one when a flag skips it.
     #[cfg(unix)]
     fn init_on_terminal(&self, extra: &[&str], input: &str) -> Output {
         let mut args = vec!["--check", "cargo test"];
         args.extend(extra);
-        self.on_terminal(&args, &format!("\n\n{input}\n\n\n\n\n\n\n\n\n\n\n"))
+        self.on_terminal(&args, &format!("\n\n\n{input}\n\n\n\n\n\n\n\n\n\n\n"))
     }
 
     /// `loopherd init <args>` with stdin and stderr on a terminal, typing `input`.
@@ -2787,9 +2787,10 @@ fn on_a_terminal_init_shows_each_inferred_value_takes_edits_and_re_asks_bad_ones
     let typed = [
         "",        // repo
         "gadgets", // herd name
-        "",        // tracker
-        "",        // owner/name
-        "",        // use the suggested checks
+        "Gad", "gad", // member prefix
+        "",    // tracker
+        "",    // owner/name
+        "",    // use the suggested checks
         "0", "4", // max
         "n", // lead
         "900000", "100000", // context_limit
@@ -2823,6 +2824,9 @@ fn on_a_terminal_init_shows_each_inferred_value_takes_edits_and_re_asks_bad_ones
         "gh account (logged in: acme, bot) (acme): ".into(),
         "Default branch (main): ".into(),
         "Herd gadgets:".into(),
+        "Member prefix (gad): ".into(),
+        "\"Gad\" can't be a member prefix: it needs a lowercase letter".into(),
+        "  members gad-<n>".into(),
         "  max     4 workers at once".into(),
         "  lead    no".into(),
         "  limit   100000".into(),
@@ -2867,7 +2871,7 @@ fn on_a_terminal_declining_the_summary_writes_nothing() {
 #[test]
 fn on_a_terminal_without_a_build_file_init_asks_for_checks_until_one_is_given() {
     let fixture = Fixture::new(&["acme"]);
-    let typed = "\n\n\n\n\nmake lint\nmake test\n\n\n\n\n\n\n\n\n\n\n\n";
+    let typed = "\n\n\n\n\n\nmake lint\nmake test\n\n\n\n\n\n\n\n\n\n\n\n";
 
     let out = fixture.on_terminal(&[], typed);
 
@@ -2901,7 +2905,8 @@ fn on_a_terminal_declining_the_suggested_checks_edits_each_then_adds_more() {
         "",
         "",
         "",
-        "",  // repo, herd name, owner/name, tracker
+        "",
+        "",  // repo, herd name, member prefix, owner/name, tracker
         "n", // use the suggested checks
         "",  // keep cargo fmt --check
         "-", // drop clippy
@@ -2972,7 +2977,7 @@ fn on_a_terminal_a_taken_herd_name_or_lead_prompt_is_asked_again() {
     .unwrap();
     fs::write(fixture.herds().join("gadgets-lead.md"), "mine\n").unwrap();
     let typed = [
-        "", "", "gadgets", "", "", "", "y", "n", "", "", "", "", "", "", "",
+        "", "", "gadgets", "", "", "", "", "y", "n", "", "", "", "", "", "", "",
     ];
 
     let out = fixture.on_terminal(&["--check", "cargo test"], &(typed.join("\n") + "\n"));
@@ -3901,7 +3906,7 @@ fn on_a_terminal_a_repo_answer_outside_git_is_asked_again_naming_no_flag() {
 
     let out = fixture.on_terminal(
         &["--check", "cargo test"],
-        &format!("{}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n", outside.display()),
+        &format!("{}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n", outside.display()),
     );
 
     assert_ok(&out);
@@ -4068,7 +4073,7 @@ fn on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason() {
             ("GIT_CONFIG_VALUE_0", &repo),
         ],
         &["--check", "cargo test"],
-        &format!("{}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n", other.display()),
+        &format!("{}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n", other.display()),
     );
 
     assert_ok(&out);
@@ -5185,10 +5190,10 @@ fn a_local_tracker_herd_feeds_the_ready_unblocked_issues_pushed_to_the_default_b
         text(&feed.stdout),
         "source: skipped .scratch/auth/issues/09-audit-log.md: its Blocked by item \
          \"the login form\" names no issue number\n\
-         would add widgets-auth-01 (template issue)\n\
-         would add widgets-auth-05 (template issue)\n\
-         would add widgets-auth-07 (template issue)\n\
-         would add widgets-billing-01 (template issue)\n\
+         would add wid-auth-01 (template issue)\n\
+         would add wid-auth-05 (template issue)\n\
+         would add wid-auth-07 (template issue)\n\
+         would add wid-billing-01 (template issue)\n\
          widgets: 0 would retire, 4 would add, 0 skipped, 0 errors\n"
     );
 }
@@ -5213,7 +5218,7 @@ fn the_local_queue_names_each_issues_id_type_skill_slug_and_path() {
          auth-07 fix diagnosing-bugs two-factor .scratch/auth/issues/07-two-factor.md\n\
          billing-01 docs tdd invoices .scratch/billing/issues/01-invoices.md\n"
     );
-    assert_eq!(fixture.herd_get("template.issue.name"), "{herd}-{id}");
+    assert_eq!(fixture.herd_get("template.issue.name"), "wid-{id}");
     assert_eq!(
         fixture.herd_get("template.issue.branch"),
         "{type}/{id}-{slug}"
@@ -5227,7 +5232,7 @@ fn a_long_feature_name_is_cut_and_hashed_so_the_member_name_fits() {
         ".scratch/a-very-long-feature-name-indeed/issues/03-first.md",
         "Status: ready-for-agent\n",
     )]);
-    assert_ok(&fixture.init(&["--tracker", "local"]));
+    assert_ok(&fixture.init(&["--tracker", "local", "--member-prefix", "widgets"]));
 
     let feed = fixture.loopherd_with(&env, &["feed", "widgets", "--dry-run"]);
 
@@ -5566,7 +5571,7 @@ fn on_a_terminal_a_gh_account_keeps_a_github_origins_local_herd_on_github() {
             "--gh-account",
             "acme",
         ],
-        "\n\n\n\n\n\n\n\n\n\n\n\n",
+        "\n\n\n\n\n\n\n\n\n\n\n\n\n",
     );
 
     assert_ok(&out);
@@ -5588,7 +5593,7 @@ fn on_a_terminal_a_github_origins_local_herd_takes_enter_for_no_github() {
     let out = fixture.on_terminal_with(
         &envs,
         &["--check", "cargo test", "--tracker", "local"],
-        "\n\n\n\n\n\n\n\n\n\n\n\n",
+        "\n\n\n\n\n\n\n\n\n\n\n\n\n",
     );
 
     assert!(
@@ -5776,10 +5781,11 @@ impl Fixture {
         text(&tasks.stdout)
     }
 
-    /// Runs the herd's queue source over `issues` pushed to origin.
+    /// Runs the herd's queue source over `issues` pushed to origin, its
+    /// members named `widgets-<id>`.
     fn local_source(&self, issues: &[(&str, &str)]) -> Output {
         let env = self.push_local_issues(issues);
-        assert_ok(&self.init(&["--tracker", "local"]));
+        assert_ok(&self.init(&["--tracker", "local", "--member-prefix", "widgets"]));
         self.run(
             fakes::snippet_sh()
                 .args(["-c", &self.herd_get("queue.source")])
@@ -7051,7 +7057,7 @@ fn on_a_terminal_a_detached_head_without_origin_head_asks_for_the_default_branch
     let mut args = vec!["--check", "cargo test"];
     args.extend(OTHER);
 
-    let out = fixture.on_terminal(&args, "\n\n\n\n\n\n\nmain\n\n\n\n\n");
+    let out = fixture.on_terminal(&args, "\n\n\n\n\n\n\n\nmain\n\n\n\n\n");
 
     assert_ok(&out);
     let shown = text(&out.stdout);
@@ -7622,7 +7628,8 @@ fn on_a_terminal_answering_no_to_groom_writes_none() {
 
         let typed = [
             "",
-            "",             // repo, herd name
+            "",
+            "",             // repo, herd name, member prefix
             "acme/widgets", // GitHub repo
             "",             // max
             "",             // lead
@@ -8257,7 +8264,7 @@ fn on_a_terminal_each_question_explains_itself_above_its_prompt() {
     )
     .unwrap();
 
-    let out = fixture.on_terminal(&[], &"\n".repeat(15));
+    let out = fixture.on_terminal(&[], &"\n".repeat(16));
 
     assert_ok(&out);
     let shown = text(&out.stdout);
@@ -8276,6 +8283,7 @@ fn on_a_terminal_each_question_explains_itself_above_its_prompt() {
     for (explanation, prompt) in [
         ("The checkout the herd", "Repo ("),
         ("Names the herd's file", "Herd name ("),
+        ("Starts each member's name", "Member prefix ("),
         (
             "Where the herd finds issues",
             "Where does this repo track issues?",
@@ -8575,7 +8583,7 @@ fn the_github_wayfinding_template_resolves_the_issue_with_its_skill_on_a_docs_br
         ]
     );
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-research-{number}"));
+    assert_eq!(template["name"].as_str(), Some("wid-research-{number}"));
     assert_eq!(template["branch"].as_str(), Some("docs/{number}-{slug}"));
     assert_eq!(template["done"], issue["done"]);
     assert_eq!(template["merged"], issue["merged"]);
@@ -8660,12 +8668,9 @@ fn with_wayfinding_herds_shows_both_templates_valid_and_feed_names_each_members_
     );
     assert_ok(&feed);
     let fed = text(&feed.stdout);
+    assert!(fed.contains("would add wid-7 (template issue)"), "{fed}");
     assert!(
-        fed.contains("would add widgets-7 (template issue)"),
-        "{fed}"
-    );
-    assert!(
-        fed.contains("would add widgets-research-13 (template wayfinding)"),
+        fed.contains("would add wid-research-13 (template wayfinding)"),
         "{fed}"
     );
 }
@@ -8721,7 +8726,7 @@ fn the_local_wayfinding_template_names_its_member_by_id_and_resolves_the_issue_f
     let template = wayfinding(&fixture);
     let issue = herd_toml(&fixture)["template"]["issue"].clone();
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-{id}-research"));
+    assert_eq!(template["name"].as_str(), Some("wid-{id}-research"));
     assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
     assert_eq!(template["done"], issue["done"]);
     assert!(!template.contains_key("args"));
@@ -8745,6 +8750,7 @@ fn a_local_herd_too_long_for_a_research_name_skips_its_wayfinding_issues() {
     let env = fixture.push_local_issues(LOCAL_WAYFINDING_ISSUES);
     let herd = "a-herd-of-twenty-two-c";
     assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding", "--herd", herd]));
+    fixture.name_members_by_herd(herd);
     let source = fixture.loopherd(&["herd", "get", herd, "queue.source"]);
     let source: String = toml::from_str::<toml::Table>(&format!("v = {}", text(&source.stdout)))
         .unwrap()["v"]
@@ -8868,7 +8874,7 @@ const WAYFINDING_EXPLANATION: &str = "Routes research, domain and prototype task
 fn on_a_terminal_answering_no_to_wayfinding_writes_the_single_template_queue() {
     let fixture = Fixture::new(&["acme"]);
     let typed = [
-        "", "",  // repo, herd name
+        "", "", "",  // repo, herd name, member prefix
         "",  // tracker
         "",  // owner/name
         "",  // max
@@ -8948,7 +8954,14 @@ fn a_local_wayfinding_issue_in_a_long_feature_takes_a_shorter_cut_id_that_fits_i
             "Status: ready-for-agent\n",
         ),
     ]);
-    assert_ok(&fixture.init(&["--tracker", "local", "--with", "wayfinding"]));
+    assert_ok(&fixture.init(&[
+        "--tracker",
+        "local",
+        "--with",
+        "wayfinding",
+        "--member-prefix",
+        "widgets",
+    ]));
 
     let tasks = fixture.run(
         fakes::snippet_sh()
@@ -8993,11 +9006,11 @@ fn a_local_wayfinding_member_never_takes_a_plain_issues_name() {
     assert_ok(&feed);
     let fed = text(&feed.stdout);
     assert!(
-        fed.contains("would add widgets-research-queue-01 (template issue)"),
+        fed.contains("would add wid-research-queue-01 (template issue)"),
         "{fed}"
     );
     assert!(
-        fed.contains("would add widgets-queue-01-research (template wayfinding)"),
+        fed.contains("would add wid-queue-01-research (template wayfinding)"),
         "{fed}"
     );
 }
@@ -9059,47 +9072,11 @@ fn on_a_terminal_a_herd_name_too_long_for_its_groom_member_name_isnt_offered_gro
     assert!(shown.contains("  groom   no\r\n"), "{shown}");
 }
 
-#[test]
-fn with_wayfinding_a_github_herd_name_too_long_for_a_research_name_is_refused() {
-    let fitting = Fixture::new(&["acme"]);
-    let fixture = Fixture::new(&["acme"]);
-
-    let out = fitting.init(&["--with", "wayfinding", "--herd", "widgets-platform"]);
-    let too_long = fixture.init(&["--with", "wayfinding", "--herd", "widgets-platforms"]);
-
-    assert_ok(&out);
-    assert!(!too_long.status.success());
-    assert!(
-        text(&too_long.stderr).contains(
-            "the herd name widgets-platforms leaves no room for wayfinding members' names"
-        ),
-        "{}",
-        text(&too_long.stderr)
-    );
-    assert!(!fixture.herds().join("widgets-platforms.toml").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn on_a_terminal_a_herd_name_too_long_for_a_research_name_isnt_offered_wayfinding() {
-    let fixture = Fixture::new(&["acme"]);
-
-    let out = fixture.init_on_terminal(&["--herd", "widgets-platforms"], "\n");
-
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(!shown.contains("Add a wayfinding template"), "{shown}");
-    assert!(
-        shown.contains("No wayfinding template: the herd name"),
-        "{shown}"
-    );
-    assert!(shown.contains("  wayfinding no\r\n"), "{shown}");
-}
-
 /// Inits `herd`, then appends a `[template.<name>]` to its herd file, as a
 /// hand edit or an older init that allowed the name would have left it.
 fn init_with_recorded_template(fixture: &Fixture, herd: &str, name: &str) {
     assert_ok(&fixture.init(&["--herd", herd]));
+    fixture.name_members_by_herd(herd);
     let herd_file = fixture.herds().join(format!("{herd}.toml"));
     let mut text = fs::read_to_string(&herd_file).unwrap();
     text.push_str(&format!("\n[template.{name}]\nprompt = \"x\"\n"));
@@ -9148,6 +9125,7 @@ fn diff_notes_on_stderr_why_it_drops_a_groom_template_a_too_long_herd_name_has_n
 fn diff_notes_nothing_for_templates_a_too_long_herd_name_has_no_room_for_but_never_had() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--herd", "widgets-platform-0123456789"]));
+    fixture.name_members_by_herd("widgets-platform-0123456789");
 
     let out = fixture.init(&["--diff", "--herd", "widgets-platform-0123456789"]);
 
@@ -9263,25 +9241,25 @@ fn every_tracker_gets_an_attended_grill_with_the_issue_templates_done_and_merged
         (
             &["--tracker", "github"][..],
             &["number", "slug"][..],
-            "{herd}-grill-{number}",
+            "wid-grill-{number}",
             "docs/{number}-{slug}",
         ),
         (
             &["--tracker", "local"][..],
             &["id", "slug", "path"][..],
-            "{herd}-grill-{id}",
+            "wid-grill-{id}",
             "docs/{id}-{slug}",
         ),
         (
             &["--tracker", "local", "--no-github"][..],
             &["id", "slug", "path"][..],
-            "{herd}-grill-{id}",
+            "wid-grill-{id}",
             "docs/{id}-{slug}",
         ),
         (
             &["--tracker", "other", "--tracker-desc", desc][..],
             &["number", "slug"][..],
-            "{herd}-grill-{number}",
+            "wid-grill-{number}",
             "docs/{number}-{slug}",
         ),
     ] {
@@ -10007,6 +9985,7 @@ impl Fixture {
             ),
         ]);
         assert_ok(&fixture.init(&[&["--tracker", "local"], &EVERY_TEMPLATE[..]].concat()));
+        fixture.name_members_by_herd("widgets");
         let current = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
         fixture.set_wayfinding_name(&current, "{herd}-research-{id}");
         (fixture, current)
@@ -10087,6 +10066,7 @@ fn herd_upgrade_never_renames_a_wayfinding_template_named_by_hand_or_off_a_local
     local.set_wayfinding_name(&current, "{herd}-r-{id}");
     let github = Fixture::new(&["acme"]);
     assert_ok(&github.init(&EVERY_TEMPLATE));
+    github.name_members_by_herd("widgets");
     let herd = github.herd_file().replace(
         "name = \"{herd}-research-{number}\"",
         "name = \"{herd}-research-{id}\"",
@@ -10556,10 +10536,7 @@ fn the_github_grill_batch_template_takes_the_issues_settings_on_a_docs_branch() 
         ]
     );
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(
-        template["name"].as_str(),
-        Some("{herd}-grill-batch-{number}")
-    );
+    assert_eq!(template["name"].as_str(), Some("wid-grill-batch-{number}"));
     assert_eq!(template["branch"].as_str(), Some("docs/{number}-{slug}"));
     assert_eq!(template["merged"], issue["merged"]);
     assert_eq!(template["context_limit"], issue["context_limit"]);
@@ -10742,7 +10719,7 @@ fn with_grill_batch_herds_is_valid_and_feed_names_the_batch_members_template() {
     );
     assert_ok(&feed);
     assert!(
-        text(&feed.stdout).contains("would add widgets-grill-batch-21 (template grill-batch)"),
+        text(&feed.stdout).contains("would add wid-grill-batch-21 (template grill-batch)"),
         "{}",
         text(&feed.stdout)
     );
@@ -10846,7 +10823,7 @@ fn a_local_tracker_takes_grill_batch_named_by_id_on_a_docs_branch() {
     assert_eq!(template["context_limit"].as_integer(), Some(150000));
     let issue = herd_toml(&fixture)["template"]["issue"].clone();
     assert_eq!(template["params"], issue["params"]);
-    assert_eq!(template["name"].as_str(), Some("{herd}-{id}-grill-batch"));
+    assert_eq!(template["name"].as_str(), Some("wid-{id}-grill-batch"));
     assert_eq!(template["branch"].as_str(), Some("docs/{id}-{slug}"));
     assert_eq!(
         template["prompt_file"].as_str(),
@@ -10878,11 +10855,11 @@ fn a_local_grill_batch_member_never_takes_a_plain_issues_name() {
     assert_ok(&feed);
     let fed = text(&feed.stdout);
     assert!(
-        fed.contains("would add widgets-grill-batch-q-01 (template issue)"),
+        fed.contains("would add wid-grill-batch-q-01 (template issue)"),
         "{fed}"
     );
     assert!(
-        fed.contains("would add widgets-q-01-grill-batch (template grill-batch)"),
+        fed.contains("would add wid-q-01-grill-batch (template grill-batch)"),
         "{fed}"
     );
 }
@@ -10988,6 +10965,7 @@ fn a_local_herd_cuts_a_batch_grills_id_to_fit_its_name_and_skips_it_when_none_fi
             "--herd",
             herd,
         ]));
+        fixture.name_members_by_herd(herd);
         fixture.run_source(&env, herd)
     };
 
@@ -11194,40 +11172,46 @@ fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_
         "--with",
         "wayfinding",
     ];
-    let routed = Fixture::new(&["acme"]);
-    assert_ok(&routed.init(&[&local[..], &["--with", "grill-batch"]].concat()));
-    let fixture = Fixture::new(&["acme"]);
-    assert_ok(&fixture.init(&local));
+    for (by_herd, name) in [
+        (false, "wid-{id}-grill-batch"),
+        (true, "{herd}-{id}-grill-batch"),
+    ] {
+        let routed = Fixture::new(&["acme"]);
+        assert_ok(&routed.init(&[&local[..], &["--with", "grill-batch"]].concat()));
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&local));
+        if by_herd {
+            routed.name_members_by_herd("widgets");
+            fixture.name_members_by_herd("widgets");
+        }
 
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
-        return;
-    };
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
 
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(
-        shown.contains("grill-batch — Adds [template.grill-batch]"),
-        "{shown}"
-    );
-    // Upgrade adds a template at the file's end, so the tables and every line,
-    // comments included, are compared, not their order.
-    let herd_file = |fixture: &Fixture| {
-        let root = fixture.root.path().display().to_string();
-        let text = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
-        let mut lines: Vec<_> = text.lines().map(|l| l.replace(&root, "<root>")).collect();
-        lines.sort();
-        (
-            format!("{:?}", herd_toml(fixture)).replace(&root, "<root>"),
-            lines,
-        )
-    };
-    assert_eq!(
-        grill_batch(&fixture)["name"].as_str(),
-        Some("{herd}-{id}-grill-batch")
-    );
-    assert_eq!(herd_file(&fixture), herd_file(&routed), "{shown}");
-    assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
-    assert_ok(&fixture.loopherd(&["herds"]));
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains("grill-batch — Adds [template.grill-batch]"),
+            "{shown}"
+        );
+        // Upgrade adds a template at the file's end, so the tables and every line,
+        // comments included, are compared, not their order.
+        let herd_file = |fixture: &Fixture| {
+            let root = fixture.root.path().display().to_string();
+            let text = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+            let mut lines: Vec<_> = text.lines().map(|l| l.replace(&root, "<root>")).collect();
+            lines.sort();
+            (
+                format!("{:?}", herd_toml(fixture)).replace(&root, "<root>"),
+                lines,
+            )
+        };
+        assert_eq!(grill_batch(&fixture)["name"].as_str(), Some(name));
+        assert_eq!(herd_file(&fixture), herd_file(&routed), "{shown}");
+        assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
+        assert_ok(&fixture.loopherd(&["herds"]));
+    }
 }
 
 #[cfg(unix)]
@@ -11239,7 +11223,7 @@ fn on_a_terminal_a_local_tracker_is_asked_for_grill_batch_and_the_summary_shows_
         fixture.fail_gh();
         let envs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let typed = [
-            "", "", // repo, herd name
+            "", "", "", // repo, herd name, member prefix
             "", // github or not
             "", // max
             "", // lead
@@ -11460,25 +11444,6 @@ fn with_grill_batch_a_local_herd_without_github_relays_with_a_plain_push_and_swi
     }
 }
 
-#[test]
-fn with_grill_batch_a_github_herd_name_too_long_for_a_grill_batch_name_is_refused() {
-    let fitting = Fixture::new(&["acme"]);
-    let fixture = Fixture::new(&["acme"]);
-
-    let out = fitting.init(&["--with", "grill-batch", "--herd", "widgets-batch"]);
-    let too_long = fixture.init(&["--with", "grill-batch", "--herd", "widgets-batchy"]);
-
-    assert_ok(&out);
-    assert!(!too_long.status.success());
-    assert!(
-        text(&too_long.stderr)
-            .contains("the herd name widgets-batchy leaves no room for grill-batch members' names"),
-        "{}",
-        text(&too_long.stderr)
-    );
-    assert!(!fixture.herds().join("widgets-batchy.toml").exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn on_a_terminal_init_asks_for_a_grill_batch_template_and_enter_adds_it() {
@@ -11511,7 +11476,7 @@ fn on_a_terminal_an_existing_grill_batch_prompt_is_asked_again() {
     fs::create_dir_all(fixture.herds()).unwrap();
     fs::write(fixture.herds().join("widgets-grill-batch.md"), "mine\n").unwrap();
     let typed = [
-        "", "",  // repo, herd name
+        "", "", "",  // repo, herd name, member prefix
         "",  // tracker
         "",  // owner/name
         "",  // max
@@ -11551,7 +11516,7 @@ fn on_a_terminal_an_existing_grill_batch_prompt_is_asked_again() {
 fn on_a_terminal_answering_no_to_grill_batch_writes_none() {
     let fixture = Fixture::new(&["acme"]);
     let typed = [
-        "", "",  // repo, herd name
+        "", "", "",  // repo, herd name, member prefix
         "",  // tracker
         "",  // owner/name
         "",  // max
@@ -13159,7 +13124,7 @@ fn on_a_terminal_declining_the_summary_leaves_the_lead_defaults_unset() {
 
     let out = fixture.on_terminal(
         &["--check", "cargo test"],
-        &format!("{}n\n", "\n".repeat(20)),
+        &format!("{}n\n", "\n".repeat(21)),
     );
 
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
@@ -13426,6 +13391,7 @@ fn init_names_the_gh_account_in_prompts_and_checks_as_a_placeholder_and_in_sourc
 fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+    fixture.name_members_by_herd("widgets");
     let herd_file = fixture.herds().join("widgets.toml");
     let files = [
         "widgets.toml",
@@ -13857,4 +13823,406 @@ fn a_herd_v0_2_init_wrote_with_every_template_still_adds_its_groomer_and_live_gr
             );
         }
     }
+}
+
+/// Each `[template.<name>]`'s member name in `herd`'s file.
+fn template_names(fixture: &Fixture, herd: &str) -> Vec<(String, String)> {
+    let text = fs::read_to_string(fixture.herds().join(format!("{herd}.toml"))).unwrap();
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    let mut names: Vec<(String, String)> = table["template"]
+        .as_table()
+        .unwrap()
+        .iter()
+        .map(|(template, t)| (template.clone(), t["name"].as_str().unwrap().into()))
+        .collect();
+    names.sort();
+    names
+}
+
+fn issue_name(fixture: &Fixture, herd: &str) -> String {
+    let names = template_names(fixture, herd);
+    let (_, name) = names.iter().find(|(t, _)| t == "issue").unwrap();
+    name.clone()
+}
+
+#[test]
+fn members_are_named_by_the_herd_names_initials_or_its_first_three_characters() {
+    for (herd, name) in [
+        ("my-game-herd", "mgh-{number}"),
+        ("loopherd-cloud", "lc-{number}"),
+        ("data_sync-2nd", "ds2-{number}"),
+        ("double--dash-", "dd-{number}"),
+        ("widgets", "wid-{number}"),
+        ("ab", "ab-{number}"),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+
+        assert_ok(&fixture.init(&["--herd", herd]));
+
+        assert_eq!(issue_name(&fixture, herd), name, "{herd}");
+        assert_ok(&fixture.loopherd(&["herds"]));
+    }
+}
+
+#[test]
+fn member_prefix_names_every_template_but_the_groomer() {
+    let every = ["--member-prefix", "gm", "--with", "groom"];
+    let routed = ["--with", "wayfinding", "--with", "grill-batch"];
+    for (tracker, expected) in [
+        (
+            TRACKERS[0],
+            [
+                ("grill", "gm-grill-{number}"),
+                ("grill-batch", "gm-grill-batch-{number}"),
+                ("groom", "groom-{herd}"),
+                ("issue", "gm-{number}"),
+                ("wayfinding", "gm-research-{number}"),
+            ],
+        ),
+        // A local id is words, so its role goes last, where no plain id can have it (D359, D461).
+        (
+            TRACKERS[1],
+            [
+                ("grill", "gm-grill-{id}"),
+                ("grill-batch", "gm-{id}-grill-batch"),
+                ("groom", "groom-{herd}"),
+                ("issue", "gm-{id}"),
+                ("wayfinding", "gm-{id}-research"),
+            ],
+        ),
+        (
+            TRACKERS[2],
+            [
+                ("grill", "gm-grill-{number}"),
+                ("grill-batch", "gm-grill-batch-{number}"),
+                ("groom", "groom-{herd}"),
+                ("issue", "gm-{number}"),
+                ("wayfinding", "gm-research-{number}"),
+            ],
+        ),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+
+        assert_ok(&fixture.init(&[tracker, &every, &routed].concat()));
+
+        let names = template_names(&fixture, "widgets");
+        let names: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(t, name)| (t.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(names, expected, "{tracker:?}");
+    }
+}
+
+#[test]
+fn a_long_herd_name_takes_every_routed_template_by_its_short_prefix() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_ok(&fixture.init(&[
+        "--herd",
+        "widgets-platform-0123456789",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ]));
+
+    assert_eq!(
+        template_names(&fixture, "widgets-platform-0123456789"),
+        [
+            ("grill", "wp0-grill-{number}"),
+            ("grill-batch", "wp0-grill-batch-{number}"),
+            ("issue", "wp0-{number}"),
+            ("wayfinding", "wp0-research-{number}"),
+        ]
+        .map(|(t, name)| (t.to_string(), name.to_string()))
+    );
+}
+
+#[test]
+fn a_local_source_cuts_each_id_to_fit_the_member_prefix() {
+    let long = "a-feature-name-of-31-characters";
+    let fixture = Fixture::new(&["acme"]);
+    let path = format!(".scratch/{long}/issues/01-build.md");
+    let short = ".scratch/queue/issues/01-pick.md";
+    fixture.push_local_issues_to_plain_origin(&[
+        (&path, "Status: ready-for-agent\n"),
+        (short, "Status: grilling grill:batch\n"),
+    ]);
+    let local = ["--tracker", "local", "--with", "grill-batch"];
+    assert_ok(&fixture.init(&[&local[..], &["--member-prefix", "thirteen-char"]].concat()));
+
+    let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+
+    let fed = text(&feed.stdout);
+    let added = fed
+        .lines()
+        .find_map(|line| line.strip_prefix("would add ")?.split(' ').next())
+        .unwrap_or_else(|| panic!("{fed}\n{}", text(&feed.stderr)));
+    assert_eq!(added.len(), 32, "{added}");
+    assert!(added.starts_with("thirteen-char-a-feature-"), "{added}");
+    let source = fixture.herd_get("queue.source");
+    assert!(
+        source.contains("the member prefix leaves no room for its grill-batch name"),
+        "{source}"
+    );
+    assert!(!source.contains("the herd name leaves"), "{source}");
+}
+
+/// Runs init with `args` over the herds already there, which must refuse with
+/// `why` and change nothing.
+fn assert_prefix_refused(fixture: &Fixture, args: &[&str], why: &str) {
+    let before = fixture.config_listing();
+
+    let out = fixture.init(args);
+
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert_eq!(
+        text(&out.stderr),
+        format!("loopherd init: {why}; pass another --member-prefix\n"),
+        "{args:?}"
+    );
+    assert_eq!(fixture.config_listing(), before, "{args:?}");
+    assert!(!fixture.repo().join("AGENTS.md").exists(), "{args:?}");
+}
+
+#[test]
+fn a_member_prefix_that_cant_start_a_member_name_is_refused() {
+    let fixture = Fixture::new(&["acme"]);
+    for prefix in ["", "Mgh", "2nd", "-x", "a b", "a.b", "{herd}"] {
+        assert_prefix_refused(
+            &fixture,
+            &[&format!("--member-prefix={prefix}")],
+            &format!(
+                "{prefix:?} can't be a member prefix: it needs a lowercase letter, then only \
+                 a-z, 0-9, _ and -"
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_member_prefix_without_room_for_a_grill_batch_name_is_refused() {
+    let fixture = Fixture::new(&["acme"]);
+
+    assert_prefix_refused(
+        &fixture,
+        &["--member-prefix", "fourteen-chars"],
+        "the member prefix fourteen-chars leaves no room for its longest member name, \
+         fourteen-chars-grill-batch-<number>, in 32 characters; it takes at most 13",
+    );
+    assert_ok(&fixture.init(&["--member-prefix", "thirteen-char", "--with", "grill-batch"]));
+}
+
+#[test]
+fn a_member_prefix_a_shepherd_or_a_lead_is_named_by_is_refused() {
+    let fixture = Fixture::new(&["acme"]);
+    for (prefix, whose) in [
+        ("shepherd", "a shepherd's"),
+        ("shepherd-a", "a shepherd's"),
+        ("lead", "a lead's"),
+        ("lead-widgets", "a lead's"),
+    ] {
+        assert_prefix_refused(
+            &fixture,
+            &["--member-prefix", prefix],
+            &format!(
+                "the member prefix {prefix} is reserved: {prefix}-<n> would read as {whose} name"
+            ),
+        );
+    }
+    assert_ok(&fixture.init(&["--member-prefix", "leader"]));
+}
+
+impl Fixture {
+    /// Rewrites `herd`'s file, one init wrote, to name its members by the herd
+    /// itself, as init did before it asked for a prefix.
+    fn name_members_by_herd(&self, herd: &str) {
+        let path = self.herds().join(format!("{herd}.toml"));
+        let text = fs::read_to_string(&path).unwrap();
+        let prefix = issue_name(self, herd);
+        let (prefix, _) = prefix.split_once("-{").unwrap();
+        let room = |name: &str| format!("awk -v room={} ", 32 - name.len() - 1);
+        let old = text
+            .replace(&format!("name = \"{prefix}-"), "name = \"{herd}-")
+            .replace(&room(prefix), &room(herd))
+            .replace(
+                "the member prefix leaves no room",
+                "the herd name leaves no room",
+            );
+        assert_ne!(old, text);
+        fs::write(&path, old).unwrap();
+    }
+
+    /// Writes the herd file of `herd`, for another repo, with one template of
+    /// `template_name`.
+    fn write_other_herd(&self, herd: &str, template: &str, template_name: &str) {
+        let repo = self.root.path().join("elsewhere");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(self.herds()).unwrap();
+        let repo = toml::Value::from(repo.display().to_string());
+        fs::write(
+            self.herds().join(format!("{herd}.toml")),
+            format!(
+                "repo = {repo}\n[template.{template}]\nparams = [\"n\"]\n\
+                 name = \"{template_name}\"\nbranch = \"b/{{n}}\"\nprompt = \"go\"\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_member_prefix_another_herds_templates_use_is_refused() {
+    for (herd, template, name, prefix, taken) in [
+        ("cards", "issue", "lh-{n}", "lh", "lh-{n}"),
+        ("cards", "issue", "{herd}-{n}", "cards", "cards-{n}"),
+        ("cards", "card", "lh-{n}-x", "lh", "lh-{n}-x"),
+        (
+            "lh",
+            "grill",
+            "{herd}-grill-{n}",
+            "lh-grill",
+            "lh-grill-{n}",
+        ),
+        // Its grills would be named as that herd's issues.
+        ("lh-grill", "issue", "{herd}-{n}", "lh", "lh-grill-{n}"),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.write_other_herd(herd, template, name);
+
+        assert_prefix_refused(
+            &fixture,
+            &["--member-prefix", prefix],
+            &format!(
+                "the member prefix {prefix} is taken: herd {herd}'s [template.{template}] names \
+                 its members {taken}"
+            ),
+        );
+    }
+    // `lh-{herd}` has no param, so it names one member and takes no prefix.
+    for name in ["lh-{herd}", "lhc-{n}", "{n}-lh"] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.write_other_herd("cards", "issue", name);
+        assert_ok(&fixture.init(&["--member-prefix", "lh"]));
+    }
+}
+
+#[test]
+fn a_default_member_prefix_another_herd_uses_is_refused_off_a_terminal() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.write_other_herd("wider", "issue", "wid-{n}");
+
+    assert_prefix_refused(
+        &fixture,
+        &[],
+        "the member prefix wid is taken: herd wider's [template.issue] names its members wid-{n}",
+    );
+}
+
+#[test]
+fn herd_upgrade_names_the_templates_it_adds_as_the_herd_names_its_others() {
+    // Too long to name a routed template's members itself.
+    let herd = "widgets-platform-0123456789";
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--herd", herd, "--member-prefix", "wp"]));
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", herd], &"y\n".repeat(4))
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    assert_eq!(
+        template_names(&fixture, herd),
+        [
+            ("grill", "wp-grill-{number}"),
+            ("grill-batch", "wp-grill-batch-{number}"),
+            ("issue", "wp-{number}"),
+            ("wayfinding", "wp-research-{number}"),
+        ]
+        .map(|(t, name)| (t.to_string(), name.to_string())),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn a_herd_that_names_its_members_by_the_herd_keeps_its_names() {
+    for tracker in TRACKERS {
+        let fixture = Fixture::with_herd(tracker);
+        fixture.name_members_by_herd("widgets");
+        let before = fixture.herd_file();
+
+        let upgrade = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+        let rerun = fixture.init(&[]);
+
+        assert_ok(&upgrade);
+        assert_eq!(text(&upgrade.stdout), "herd widgets is up to date\n");
+        assert_ok(&rerun);
+        assert_eq!(fixture.herd_file(), before, "{tracker:?}");
+        let diff = text(&fixture.init(&["--diff"]).stdout);
+        assert!(!diff.contains("name = "), "{tracker:?}: {diff}");
+        assert!(!diff.contains("room"), "{tracker:?}: {diff}");
+    }
+}
+
+#[test]
+fn diff_renders_the_prefix_the_herd_file_has_unless_given_another() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--member-prefix", "gm"]));
+
+    let same = fixture.init(&["--diff"]);
+    let other = fixture.init(&["--diff", "--member-prefix", "gx"]);
+
+    assert_ok(&same);
+    assert_eq!(text(&same.stdout), "");
+    assert_eq!(other.status.code(), Some(1), "{}", text(&other.stderr));
+    let shown = text(&other.stdout);
+    assert_has(
+        &shown,
+        &["-name = \"gm-{number}\"", "+name = \"gx-{number}\""],
+    );
+}
+
+#[test]
+fn a_rerun_refuses_a_member_prefix() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&[]));
+    let before = fixture.config_listing();
+
+    let out = fixture.init(&["--member-prefix", "gm"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("--member-prefix sets up a new herd"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(fixture.config_listing(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn on_a_terminal_each_refused_member_prefix_is_asked_again() {
+    let fixture = Fixture::new(&["acme"]);
+    fixture.write_other_herd("wider", "issue", "wid-{n}");
+    let typed = "\n\n\nlead\nfourteen-chars\ngm\n".to_string() + &"\n".repeat(14);
+
+    let out = fixture.on_terminal(&["--check", "cargo test"], &typed);
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert_has(
+        &shown,
+        &[
+            "Member prefix (wid): ",
+            "the member prefix wid is taken: herd wider's [template.issue]",
+            "the member prefix lead is reserved",
+            "the member prefix fourteen-chars leaves no room",
+            "  members gm-<n>\r\n",
+        ],
+    );
+    assert!(!shown.contains("--member-prefix"), "{shown}");
+    assert_eq!(issue_name(&fixture, "widgets"), "gm-{number}");
 }

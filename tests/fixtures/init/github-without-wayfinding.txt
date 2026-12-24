@@ -49,7 +49,7 @@ max = 3
 
 [template.issue]
 params = ["number", "type", "skill", "slug"]
-name = "{herd}-{number}"
+name = "wid-{number}"
 branch = "{type}/{number}-{slug}"
 done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
 merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
@@ -96,7 +96,7 @@ question and the options you see on the issue, then
 [template.grill]
 params = ["number", "slug"]
 attended = true
-name = "{herd}-grill-{number}"
+name = "wid-grill-{number}"
 branch = "docs/{number}-{slug}"
 done = "GH_TOKEN=$(gh auth token --user {gh_account}) gh issue view {number} --repo acme/widgets --json state --jq .state | grep -qx CLOSED"
 merged = "GH_TOKEN=$(gh auth token --user {gh_account}) gh pr list --repo acme/widgets --head {branch} --state merged --json number --jq '.[].number' | grep ."
