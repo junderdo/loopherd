@@ -420,6 +420,32 @@ fn a_failing_herdr_status_is_reported_without_install_advice() {
 }
 
 #[test]
+fn a_herdr_whose_status_fails_is_not_asked_again_lest_it_hang() {
+    let s = sandbox_with("exit 64");
+    s.install_hooks();
+    let asked = s.dir.path().join("asked");
+    let log = fakes::sh_path(&asked);
+    executable(
+        &s.bin.join("herdr"),
+        format!(
+            "#!/bin/sh\n[ -e '{log}' ] && echo \"$*\" >> '{log}' && exec sleep 8\n\
+             echo \"$*\" >> '{log}'\necho 'connection reset' >&2\nexit 1\n"
+        ),
+    );
+    let out = s.doctor(&[]);
+    assert_eq!(
+        stdout(&out).lines().next(),
+        Some(
+            "failure herdr: herdr status server --json failed: connection reset; \
+             fix: restart herdr's server"
+        ),
+        "{out:?}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(asked).unwrap(), "status server --json\n");
+}
+
+#[test]
 fn settings_given_doctor_runs_without_home_or_a_config_dir() {
     let s = sandbox(Some("0.9.5"));
     s.install_hooks();

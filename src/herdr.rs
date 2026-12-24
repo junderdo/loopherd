@@ -272,6 +272,9 @@ pub trait Herdr {
     /// When herdr can't be asked, `$HERDR_SOCKET_PATH`, and on Windows where
     /// herdr would put it; `None` when that leaves nothing.
     fn socket(&self) -> Option<PathBuf>;
+    /// What [`Herdr::socket`] gives when herdr can't be asked, without asking
+    /// it: for a caller that must not wait on a herdr that just failed.
+    fn unasked_socket(&self) -> Option<PathBuf>;
     /// The server as `herdr status server` reports it, giving up after `timeout`.
     fn server(&self, timeout: Duration) -> Result<Server>;
     /// The session Claude's `session` lives on in: herdr goes on listing an
@@ -1330,6 +1333,10 @@ impl Herdr for CliHerdr {
         }
     }
 
+    fn unasked_socket(&self) -> Option<PathBuf> {
+        unasked_socket(|name| std::env::var_os(name))
+    }
+
     fn socket(&self) -> Option<PathBuf> {
         socket_from_env().or_else(
             || match self.command(&["status", "server", "--json"]).output() {
@@ -1337,7 +1344,7 @@ impl Herdr for CliHerdr {
                     let status: Value = serde_json::from_slice(&out.stdout).ok()?;
                     status["socket"].as_str().map(PathBuf::from)
                 }
-                _ => unasked_socket(|name| std::env::var_os(name)),
+                _ => self.unasked_socket(),
             },
         )
     }
@@ -1354,7 +1361,7 @@ impl Herdr for CliHerdr {
             Err(e) => return Err(e.context("run herdr status server --json")),
             Ok(None) => {
                 return Ok(Server::NoAnswer {
-                    socket: unasked_socket(|name| std::env::var_os(name)),
+                    socket: self.unasked_socket(),
                 });
             }
             Ok(Some(out)) => out,
