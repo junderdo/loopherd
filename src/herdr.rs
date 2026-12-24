@@ -74,6 +74,13 @@ pub struct ForegroundProcess {
     pub argv: Vec<String>,
 }
 
+/// The pids `pane process-info` gives for a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanePids {
+    pub shell: Option<u32>,
+    pub foreground: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub id: String,
@@ -185,6 +192,9 @@ pub trait Herdr {
     /// Fails with [`events::PaneNotFound`] for a pane herdr hasn't started,
     /// as one restored to resume its agent once a client attaches.
     fn shell_pid(&self, pane_id: &str) -> Result<Option<u32>>;
+    /// The pids of `pane_id`'s shell and foreground, or `None` once `timeout`
+    /// passes, as with a wedged server. Fails as [`Herdr::shell_pid`] does.
+    fn pane_pids_within(&self, pane_id: &str, timeout: Duration) -> Result<Option<PanePids>>;
     /// The processes in `pane_id`'s foreground. Read-only. Fails with
     /// [`events::PaneNotFound`] when herdr has no such pane, or none running yet.
     fn foreground_processes(&self, pane_id: &str) -> Result<Vec<ForegroundProcess>>;
@@ -527,11 +537,7 @@ impl CliHerdr {
     /// [`Self::call_ok`] for a pane, failing with [`events::PaneNotFound`]
     /// when herdr has no such pane, or none running yet.
     fn call_pane(&self, args: &[&str]) -> Result<Value> {
-        match self.call(args)? {
-            Err(e) if e.code == "pane_not_found" => Err(anyhow::Error::new(events::PaneNotFound)
-                .context(format!("herdr {}: {}", args[..2].join(" "), e.message))),
-            reply => ok_reply(args, reply),
-        }
+        pane_reply(args, self.call(args)?)
     }
 
     /// Swaps a pane just split off `target` into its place, focusing the new
@@ -604,6 +610,16 @@ impl CliHerdr {
             );
         };
         ok_reply(args, reply(args, out)?)
+    }
+}
+
+/// [`ok_reply`] for a pane, failing with [`events::PaneNotFound`] when herdr
+/// has no such pane, or none running yet.
+fn pane_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Result<Value> {
+    match reply {
+        Err(e) if e.code == "pane_not_found" => Err(anyhow::Error::new(events::PaneNotFound)
+            .context(format!("herdr {}: {}", args[..2].join(" "), e.message))),
+        reply => ok_reply(args, reply),
     }
 }
 
@@ -853,6 +869,31 @@ impl Herdr for CliHerdr {
         Ok(result["process_info"]["shell_pid"]
             .as_u64()
             .and_then(|p| p.try_into().ok()))
+    }
+
+    fn pane_pids_within(&self, pane_id: &str, timeout: Duration) -> Result<Option<PanePids>> {
+        #[derive(Deserialize)]
+        struct ProcessInfo {
+            shell_pid: Option<u32>,
+            #[serde(default)]
+            foreground_processes: Vec<Process>,
+        }
+        #[derive(Deserialize)]
+        struct Process {
+            pid: u32,
+        }
+        let args = ["pane", "process-info", "--pane", pane_id];
+        let Some(out) = crate::shell::run_within(&mut self.command(&args), timeout)
+            .context("run herdr pane process-info")?
+        else {
+            return Ok(None);
+        };
+        let result = pane_reply(&args, reply(&args, out)?)?;
+        let info: ProcessInfo = parse(&result["process_info"], "pane process-info")?;
+        Ok(Some(PanePids {
+            shell: info.shell_pid,
+            foreground: info.foreground_processes.iter().map(|p| p.pid).collect(),
+        }))
     }
 
     fn foreground_processes(&self, pane_id: &str) -> Result<Vec<ForegroundProcess>> {
@@ -1528,6 +1569,64 @@ mod tests {
             let server = CliHerdr.server(Duration::from_millis(200)).unwrap();
             println!("server={server:?}");
         }
+    }
+
+    const PANE_PIDS_HERDR: &str = "LOOPHERD_TEST_PANE_PIDS_HERDR";
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_herdr_reads_a_panes_pids_within_a_time_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = dir.path().join("herdr");
+        std::fs::write(
+            &herdr,
+            r#"#!/bin/sh
+case "$4" in
+w1:p1) printf '{"result":{"process_info":{"shell_pid":20,"foreground_processes":[{"pid":30},{"pid":31}]}}}' ;;
+w1:p2) printf '{"error":{"code":"pane_not_found","message":"pane w1:p2 not found"}}' >&2; exit 1 ;;
+*) exec sleep 30 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_pane_pids_in_child",
+            ])
+            .env(PANE_PIDS_HERDR, "1")
+            .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<_> = stdout.lines().filter(|l| l.starts_with("pids: ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "pids: Some(PanePids { shell: Some(20), foreground: [30, 31] })",
+                "pids: PaneNotFound=true",
+                "pids: None",
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn print_cli_herdrs_pane_pids_in_child() {
+        if std::env::var_os(PANE_PIDS_HERDR).is_none() {
+            return;
+        }
+        let pids = |pane, secs| CliHerdr.pane_pids_within(pane, Duration::from_secs(secs));
+        println!("pids: {:?}", pids("w1:p1", 10).unwrap());
+        let error = pids("w1:p2", 10).unwrap_err();
+        println!("pids: PaneNotFound={}", error.is::<events::PaneNotFound>());
+        println!("pids: {:?}", pids("w1:p3", 1).unwrap());
     }
 
     const REFUSING_HERDR: &str = "LOOPHERD_TEST_REFUSING_HERDR";

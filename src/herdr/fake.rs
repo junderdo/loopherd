@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use super::events::{Connection, OnPush, PaneNotFound, Pushed, Subscriber, Subscription};
 use super::{
     Agent, AgentStatus, ForegroundProcess, Herdr, Landed, MalformedReply, MoveTo, Moved, NewTab,
-    Pane, Placement, Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
+    Pane, PanePids, Placement, Plugin, Server, Side, StartOutcome, Tab, WaitOutcome, Workspace,
 };
 use super::{AgentBlocked, AgentNotReady};
 
@@ -131,6 +131,8 @@ struct State {
     labels: Vec<(String, String)>,
     /// What `pane process-info` reports by pane, in place of its default.
     foregrounds: Vec<(String, ForegroundProcess)>,
+    /// The foreground's pids by pane; a pane without any has only its shell's.
+    foreground_pids: Vec<(String, Vec<u32>)>,
     label_calls: u32,
     /// Panes whose pending agent `agent list` shows by the name its start gave it.
     starting: Vec<String>,
@@ -320,6 +322,8 @@ pub struct FakeHerdr {
     pub fail_wait: bool,
     pub fail_visible_text: bool,
     pub fail_shell_pid: bool,
+    /// `pane_pids_within` runs out of time, as with a wedged server.
+    pub hang_pane_pids: bool,
     /// `shell_pid` fails for this one pane after answering it this many times.
     pub fail_shell_pid_of: Option<(String, u32)>,
     /// This one pane closes once `shell_pid` has answered it this many times,
@@ -399,6 +403,7 @@ impl FakeHerdr {
             fail_wait: false,
             fail_visible_text: false,
             fail_shell_pid: false,
+            hang_pane_pids: false,
             fail_shell_pid_of: None,
             close_after_shell_pid_reads: None,
             session_after_gets: 0,
@@ -651,6 +656,12 @@ impl FakeHerdr {
         let mut state = self.state.lock().unwrap();
         state.foregrounds.retain(|(p, _)| p != pane_id);
         state.foregrounds.push((pane_id.into(), process));
+    }
+
+    pub fn set_foreground_pids(&self, pane_id: &str, pids: &[u32]) {
+        let mut state = self.state.lock().unwrap();
+        state.foreground_pids.retain(|(p, _)| p != pane_id);
+        state.foreground_pids.push((pane_id.into(), pids.to_vec()));
     }
 
     /// The human's client shows `pane_id`'s tab.
@@ -1068,6 +1079,20 @@ impl Herdr for FakeHerdr {
         Ok(pane
             .ok_or_else(|| anyhow!("pane {pane_id} not found"))?
             .shell_pid)
+    }
+
+    fn pane_pids_within(&self, pane_id: &str, _: Duration) -> Result<Option<PanePids>> {
+        if self.hang_pane_pids {
+            self.called();
+            return Ok(None);
+        }
+        let shell = self.shell_pid(pane_id)?;
+        let state = self.state.lock().unwrap();
+        let set = state.foreground_pids.iter().find(|(p, _)| p == pane_id);
+        Ok(Some(PanePids {
+            shell,
+            foreground: set.map_or_else(|| shell.into_iter().collect(), |(_, pids)| pids.clone()),
+        }))
     }
 
     fn visible_text(&self, pane_id: &str) -> Result<String> {
