@@ -119,7 +119,11 @@ pub fn probe(repo: &Path) -> Result<Sockets, Unavailable> {
     let fix = "run under WSL2, not WSL1, and let bubblewrap make user namespaces \
                (kernel.unprivileged_userns_clone, or an AppArmor profile for bwrap)";
     match tried {
-        Ok(out) if out.status.success() => Ok(socket_filter(seccomp_filters(dir), dir)),
+        Ok(out) if out.status.success() => Ok(socket_filter(
+            seccomp_filters(dir),
+            dir,
+            &std::env::temp_dir(),
+        )),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let last = stderr.lines().last().unwrap_or("no message").trim();
@@ -183,11 +187,12 @@ fn tried(succeeded: bool, stderr: &str) -> Tried {
 }
 
 /// Tries a Unix-socket connect under each of `filters` in turn, with socat,
-/// which the sandbox needs anyway, from `cwd`, until one answers.
-fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path) -> Sockets {
+/// which the sandbox needs anyway, from `cwd`, until one answers. The socket is
+/// made under `tmp`.
+fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path, tmp: &Path) -> Sockets {
     let open = |why: String, fix: String| Sockets::Open(Unavailable { why, fix });
     let tmp_fix = || "set TMPDIR to a writable dir on a local filesystem".to_string();
-    let Ok(dir) = tempfile::tempdir() else {
+    let Ok(dir) = tempfile::tempdir_in(tmp) else {
         return open("no temp dir to try its seccomp filter in".into(), tmp_fix());
     };
     let socket = dir.path().join("probe.sock");
@@ -4197,6 +4202,12 @@ mod tests {
         Filter { program, command }
     }
 
+    /// [`socket_filter`] with its socket under `/tmp`: under a long TMPDIR its
+    /// path wouldn't fit in `sun_path`.
+    fn probe(filters: impl Iterator<Item = Filter>) -> Sockets {
+        socket_filter(filters, Path::new("/"), Path::new("/tmp"))
+    }
+
     #[test]
     fn a_filter_that_blocks_ends_the_probe_before_the_next_is_looked_up() {
         let blocks = fake_filter(
@@ -4208,7 +4219,7 @@ mod tests {
             panic!("looked up the next filter after one blocked")
         }));
 
-        assert_eq!(socket_filter(filters, Path::new("/")), Sockets::Blocked);
+        assert_eq!(probe(filters), Sockets::Blocked);
     }
 
     #[test]
@@ -4219,7 +4230,7 @@ mod tests {
             1,
         );
 
-        let Sockets::Open(open) = socket_filter(std::iter::once(failed), Path::new("/")) else {
+        let Sockets::Open(open) = probe(std::iter::once(failed)) else {
             panic!("a filter that failed its setup blocked");
         };
         assert_eq!(
