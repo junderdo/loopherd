@@ -1473,14 +1473,20 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
          `loopherd tell` it to re-arm if its watch is down.",
         "For a drained lead, the human runs `loopherd restart <name> --force` only when it shows \
          no work since the revive, checked right before forcing: `resume` said its watch isn't \
-         running; `loopherd reports --all <name>` shows its `handoff` before the revive's \
-         `start`, and after that `start` at least one stop and nothing else, each a bare \
-         `finished` (not `error …; finished`), with no report of its own; `loopherd reports \
+         running; `loopherd reports --all <name>` shows that its last `handoff` before the \
+         revive's `start` is its drain handoff, and after that `start` at least one stop and \
+         nothing else, each a bare `finished` (not `error …; finished`), with no report of its \
+         own; `loopherd reports \
          --all --herd <herd> --since '<the revive's start time, as printed>'` shows no worker \
          `start` (its drained herd had no open worker for the revive to resume); its handoff \
          file is still there; and `loopherd status` shows it idle or done. `--since` keeps the \
          whole printed minute, so a `start` printed in the revive's minute may predate it; count \
          it anyway.",
+        "The drain handoff's text doesn't start `for revive:`, and a `done` follows it, as \
+         `<herd> drained` asks. If its Stop hook then asked for the handoff again, the reports \
+         read `handoff`, `done`, `handoff`, and the last one counts. A handoff without that \
+         `done`, such as one written while getting ready for a revive, isn't a drain's, so the \
+         lead fails this check.",
         "These can't see a merge or a `tell` it sent, so read its pane (`loopherd read <name> \
          --lines 1000`, the most `read` shows) for either since the revive, which the revive's \
          prompt marks: the read must hold `You were revived after a restart` and no merge or \
@@ -1492,6 +1498,53 @@ fn a_leads_handoff_before_a_revive_is_reported_for_the_forced_restart_and_not_re
             handoffs.contains(rule),
             "Handoffs misses {rule:?}: {handoffs}"
         );
+    }
+}
+
+/// The skill's own wording is pinned above; these two restate it for the repo.
+#[test]
+fn d207_and_the_runbook_force_only_a_drained_lead_after_a_revive() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let flat = |path: &str| {
+        let text = fs::read_to_string(docs.join(path)).unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for (path, rules) in [
+        (
+            "decisions/D207.md",
+            [
+                "the human forces it (`loopherd restart lead-<herd> --force`) only for a lead that \
+                 shows no work since the revive:",
+                "and its drain handoff and file are there.",
+                "is left, or told to re-arm if its watch is down; so is a lead with no drain handoff. \
+                 - The drain handoff is told from any other in `loopherd reports --all <lead>`: a \
+                 `done` follows it (then a second `handoff` if the Stop hook asked again), and its \
+                 text doesn't start `for revive:`.",
+                "Only a lead that handed off on drained is forced after a revive. A lead outside a \
+                 drain is left, or told to re-arm if its watch is down. A non-lead member is never \
+                 forced: it is told to rewrite its handoff and report `--kind handoff`, after which \
+                 a plain `restart` works.",
+            ],
+        ),
+        (
+            "agents/shepherd.md",
+            [
+                "Ask the human for `--force` on that one only when it shows no work since the \
+                 revive:",
+                "and the drain handoff and its file are there.",
+                "Otherwise the lead is working; leave it, or `loopherd tell` it to re-arm if its \
+                 watch is down",
+                "Never ask for `--force` after a revive on a worker or on a lead outside a drain: \
+                 tell a worker to rewrite its handoff and report `--kind handoff`, then \
+                 plain-restart it; leave such a lead, or tell it to re-arm (`loopherd docs revive`, \
+                 D207).",
+            ],
+        ),
+    ] {
+        let text = flat(path);
+        for rule in rules {
+            assert!(text.contains(rule), "{path} misses {rule:?}");
+        }
     }
 }
 
