@@ -27,7 +27,7 @@ printf '%s\n' "$files" | grep -E '^"?\.scratch/.+/issues/[^/]+\.md"?$' | grep -v
 printf '%s\n' "$files" | grep -E "$issue" | while read -r f; do
   printf '\n\036%s\n' "$f"
   git show "origin/main:$f"
-done | awk -v room=24 -v list=ready '
+done | awk -v room=28 -v list=ready '
   BEGIN {
     types["bug"] = "fix"; types["documentation"] = "docs"
     b36 = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -176,7 +176,7 @@ done | awk -v room=24 -v list=ready '
       if (slug == "") slug = "issue"
       id = ids[f]
       if (length(id) + 1 + length(num[f]) > room) {
-        print "skipped " f ": the herd name leaves no room for its id" > "/dev/stderr"
+        print "skipped " f ": the member prefix leaves no room for its id" > "/dev/stderr"
         continue
       }
       id = id "-" num[f]
@@ -199,7 +199,7 @@ printf '%s\n' "$files" | grep -E '^"?\.scratch/.+/issues/[^/]+\.md"?$' | grep -v
 printf '%s\n' "$files" | grep -E "$issue" | while read -r f; do
   printf '\n\036%s\n' "$f"
   git show "origin/main:$f"
-done | awk -v room=24 -v list=backlog '
+done | awk -v room=28 -v list=backlog '
   BEGIN {
     types["bug"] = "fix"; types["documentation"] = "docs"
     b36 = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -348,7 +348,7 @@ done | awk -v room=24 -v list=backlog '
       if (slug == "") slug = "issue"
       id = ids[f]
       if (length(id) + 1 + length(num[f]) > room) {
-        print "skipped " f ": the herd name leaves no room for its id" > "/dev/stderr"
+        print "skipped " f ": the member prefix leaves no room for its id" > "/dev/stderr"
         continue
       }
       id = id "-" num[f]
@@ -360,7 +360,7 @@ max = 3
 
 [template.issue]
 params = ["id", "type", "skill", "slug", "path"]
-name = "{herd}-{id}"
+name = "wid-{id}"
 branch = "{type}/{id}-{slug}"
 # Done once origin/main has the issue's Status: line resolved, closed or done, and
 # not done while the file is missing there. Braces are doubled, as loopherd
@@ -420,7 +420,7 @@ options you see under `## Comments`, commit and push the branch, then
 [template.grill]
 params = ["id", "slug", "path"]
 attended = true
-name = "{herd}-grill-{id}"
+name = "wid-grill-{id}"
 branch = "docs/{id}-{slug}"
 # Done once origin/main has the issue's Status: line resolved, closed or done, and
 # not done while the file is missing there. Braces are doubled, as loopherd

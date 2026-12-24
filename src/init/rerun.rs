@@ -100,6 +100,7 @@ pub(super) fn rerun(
 /// Refuses the flags for what a re-run never changes.
 fn refuse_fixed_flags(req: &Request) -> Result<()> {
     let fixed = [
+        (req.member_prefix.is_some(), "--member-prefix"),
         (req.tracker.is_some(), "--tracker"),
         (req.github.is_some(), "--repo"),
         (req.no_github, "--no-github"),
@@ -200,6 +201,7 @@ fn settled(
     Some(Herd {
         repo: repo.to_path_buf(),
         name: name.to_string(),
+        member_prefix: recorded.member_prefix.clone(),
         github,
         branch: recorded.branch.clone()?,
         checks: recorded.checks.clone(),

@@ -4089,10 +4089,12 @@ args = ["--model", "opus"]
 
         // The claim check now lowercases the filled account itself, and counts
         // only that account's claims, and a push says it holds over HTTPS only.
+        // Members are now named by a prefix, not the herd.
         let own = r#".comments[] | select(.author.login | ascii_downcase == "acme") | .body"#;
         let now: Vec<String> = (now.iter())
             .map(|p| p.replace(r#"("acme" | ascii_downcase)"#, r#""acme""#))
             .map(|p| p.replace(own, ".comments[].body"))
+            .map(|p| p.replace("wid-", "widgets-"))
             .map(|p| {
                 p.split_inclusive('\n')
                     .filter(|l| {

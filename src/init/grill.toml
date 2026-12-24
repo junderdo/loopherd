@@ -4,7 +4,7 @@
 [template.grill]
 params = @GRILL_PARAMS@
 attended = true
-name = "{herd}-grill-{@GRILL_KEY@}"
+name = "@MEMBER_PREFIX@-grill-{@GRILL_KEY@}"
 branch = "docs/{@GRILL_KEY@}-{slug}"
 @GRILL_CHECKS@
 prompt_file = @GRILL_PROMPT@
