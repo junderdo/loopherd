@@ -102,9 +102,16 @@ while `a.bin` was locked:
 The cause is that `locksCommand` returns from its `--json` branch before it
 checks the error ([command_locks.go]). So D299's point 3 query,
 `git lfs locks --path <p> --json`, can't tell "free" from "couldn't ask".
-Use the text form, where the exit code is right. Its lines are
-`<path>\t<owner>\tID:<id>`. Doctor's `git lfs locks --limit 1` (point 9) is
-right as written, as long as `--json` isn't added.
+Use the text form, where the exit code is right. Doctor's
+`git lfs locks --limit 1` (point 9) is right as written, as long as `--json`
+isn't added.
+
+The text form prints one line per lock, `<path>\t<owner>\tID:<id>`, with
+the path and owner space-padded to the longest in the listing
+([command_locks.go]). Split on tabs and **trim each field**: beside a longer
+path, `a.bin` comes out as `a.bin` plus spaces. `--verify` also puts two
+characters before the path, `O` and a space for your own locks and two spaces
+for others', so strip those two first.
 
 ## Other behavior the ledger card will meet
 
@@ -115,7 +122,16 @@ right as written, as long as `--json` isn't added.
   (`Cannot unlock file with uncommitted changes`). `unlock --id` on a dirty
   file succeeded.
 - **A lock that's already gone**: `unlock --id` gets `404`,
-  `Unable to unlock <id>: Lock not found`, exit 2.
+  `Unable to unlock <id>: Lock not found`, exit 2, the same exit as any
+  other failed unlock. To tell them apart, ask again with
+  `git lfs locks --id <id>` (text form, not run in the probe): from source,
+  exit 0 with no line for that id means the lock is gone, and a nonzero exit
+  means the server couldn't be asked, so keep the ledger entry
+  ([command_locks.go]). `--path <p>` works too if the ids are compared, since
+  someone else may have locked the path since. Don't match the message:
+  GitLab's source has the same `Lock not found`, also a `404`, but passes it
+  through translation ([unlock_file_service.rb]), and its German, French and
+  Japanese catalogs do translate it.
 
 ## `--force`
 
