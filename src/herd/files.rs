@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 
 use crate::authority::{
-    Backed, Backups, Change, Created, HerdPrompt, Herds, NewHerdCheck, NoConfigDir, Stored,
+    Backed, Backups, Change, Created, HerdPrompt, Herds, Moved, NewHerdCheck, NoConfigDir,
+    Renaming, Step, Stored, move_all, move_back,
 };
 use crate::lock::Lock;
 
@@ -261,8 +262,266 @@ impl Herds for FileHerds {
 
     fn delete(&self, stored: &Stored) -> Result<()> {
         let _all = self.definitions_lock()?;
-        stored.delete_resolved(self.dir()?)
+        let dir = self.dir()?;
+        let begun = Unfinished::read(dir).ok().flatten();
+        stored.delete_resolved(dir)?;
+        // A later herd of either name isn't the one that rename left partway.
+        let of = |herd: &str| file_of(dir, herd).is_ok_and(|f| stored.is_at(&f));
+        match begun {
+            Some(begun) if of(&begun.old) || of(&begun.new) => Unfinished::remove(dir),
+            _ => Ok(()),
+        }
     }
+
+    fn renaming(&self, old: &str, new: &str, home: &Path) -> Result<Box<dyn Renaming + '_>> {
+        let dir = self.dir()?;
+        let (from, to) = (self.location(old)?, self.location(new)?);
+        let none = || format!("no herd {old}: no {}", from.display());
+        if self.stored(old)?.is_none() && Unfinished::read(dir)?.is_none() {
+            bail!(none());
+        }
+        let _all = self.definitions_lock()?;
+        let _prompts = self.prompts_lock()?;
+        let resumed = match Unfinished::read(dir)? {
+            Some(begun) if begun.old == old && begun.new == new => Some(begun),
+            Some(begun) => bail!(
+                "refused: renaming {0} to {1} was interrupted; finish it first: \
+                 loopherd herd rename {0} {1}",
+                begun.old,
+                begun.new
+            ),
+            None => None,
+        };
+        // Interrupted late, its definition is already `new`'s.
+        let here = match self.stored(old)? {
+            Some(_) => &from,
+            None if resumed.is_some() => &to,
+            None => bail!(none()),
+        };
+        if resumed.is_none() && self.stored(new)?.is_some() {
+            bail!("refused: {new} already has a herd file, {}", to.display());
+        }
+        // A target symlinked from another config dir is outside this folder's lock.
+        let target = fs::canonicalize(here).with_context(|| format!("read {}", here.display()))?;
+        let _file = lock_beside(&target, self.lock_wait)?;
+        let text = fs::read_to_string(here).with_context(|| format!("read {}", here.display()))?;
+        let is_resumed = resumed.is_some();
+        let (prompts, kept) = match resumed {
+            Some(begun) => (begun.prompts, vec![]),
+            None => prompts_to_rename(dir, home, here, old, new)?,
+        };
+        let edited = refer_to_renamed(&text, dir, home, &prompts)
+            .with_context(|| here.display().to_string())?;
+        let mut pairs = prompts.clone();
+        pairs.push((from, to.clone()));
+        if !is_resumed {
+            move_all(&pairs, Step::Check)?;
+        }
+        Ok(Box::new(FileRenaming {
+            dir,
+            to,
+            pairs,
+            kept,
+            begun: Unfinished {
+                old: old.into(),
+                new: new.into(),
+                prompts,
+            },
+            resumed: is_resumed,
+            original: text,
+            edited,
+            moved: vec![],
+            _locks: [_all, _prompts, _file],
+        }))
+    }
+}
+
+/// The rename begun in a herds folder and not finished, kept there so a
+/// rerun can tell what it moved from what an earlier herd left.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Unfinished {
+    old: String,
+    new: String,
+    prompts: Vec<FromTo>,
+}
+
+impl Unfinished {
+    fn file(dir: &Path) -> PathBuf {
+        dir.join(".renaming.json")
+    }
+
+    /// The one in `dir`; none once neither name has a definition to finish with.
+    fn read(dir: &Path) -> Result<Option<Unfinished>> {
+        let file = Self::file(dir);
+        let text = match fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            text => text.with_context(|| format!("read {}", file.display()))?,
+        };
+        let begun: Unfinished =
+            serde_json::from_slice(&text).with_context(|| format!("parse {}", file.display()))?;
+        let defined = |herd| anyhow::Ok(Stored::at(&file_of(dir, herd)?)?.is_some());
+        let live = defined(&begun.old)? || defined(&begun.new)?;
+        Ok(live.then_some(begun))
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        let file = Self::file(dir);
+        let written = || format!("write {}", file.display());
+        let mut temp = tempfile::NamedTempFile::new_in(dir).with_context(written)?;
+        temp.write_all(&serde_json::to_vec(self)?)
+            .with_context(written)?;
+        temp.persist(&file).with_context(written)?;
+        Ok(())
+    }
+
+    fn remove(dir: &Path) -> Result<()> {
+        let file = Self::file(dir);
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed.with_context(|| format!("remove {}", file.display())),
+        }
+    }
+}
+
+/// A [`FileHerds::renaming`].
+struct FileRenaming<'a> {
+    dir: &'a Path,
+    to: PathBuf,
+    /// The prompt files, then the definition.
+    pairs: Vec<FromTo>,
+    kept: Vec<String>,
+    begun: Unfinished,
+    resumed: bool,
+    original: String,
+    /// The definition with its references following, when any has to.
+    edited: Option<String>,
+    moved: Vec<Moved>,
+    _locks: [Lock; 3],
+}
+
+impl Renaming for FileRenaming<'_> {
+    fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.begun.write(self.dir)
+    }
+
+    fn apply(&mut self) -> Result<Vec<Moved>> {
+        self.moved = move_all(&self.pairs, Step::Move)?;
+        if let Some(text) = &self.edited {
+            replace(&self.to, text)?;
+        }
+        Ok(self.moved.clone())
+    }
+
+    fn undo(&mut self) -> Result<()> {
+        let moved = std::mem::take(&mut self.moved);
+        let text = match self.edited.is_some() && !moved.is_empty() {
+            true => replace(&self.to, &self.original),
+            false => Ok(()),
+        };
+        move_back(&moved).and(text)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Unfinished::remove(self.dir)
+    }
+
+    fn prompts(&self) -> Vec<PathBuf> {
+        let prompts = self.begun.prompts.iter();
+        prompts.map(|(_, to)| to.clone()).collect()
+    }
+
+    fn kept(&self) -> &[String] {
+        &self.kept
+    }
+}
+
+/// Where a file is, and where a rename puts it.
+type FromTo = (PathBuf, PathBuf);
+
+/// Where each prompt file that is `herd_file`'s alone and named for `old`
+/// goes to be named for `new`, and why any other named for `old` stays. One
+/// outside `dir` is another's to name, so it stays without a word.
+fn prompts_to_rename(
+    dir: &Path,
+    home: &Path,
+    herd_file: &Path,
+    old: &str,
+    new: &str,
+) -> Result<(Vec<FromTo>, Vec<String>)> {
+    let within = entry(&dir.join("x"));
+    let mut seen = BTreeSet::from([entry(herd_file)]);
+    let (mut pairs, mut kept) = (vec![], vec![]);
+    let named = prompt_files(dir, home, herd_file)
+        .with_context(|| format!("read {}", herd_file.display()))?;
+    for prompt in named {
+        let Some(renamed) = named_for(&prompt, old, new) else {
+            continue;
+        };
+        let real = entry(&prompt);
+        if !within.parent().is_some_and(|d| real.starts_with(d)) || !seen.insert(real) {
+            continue;
+        }
+        match owned_prompt(dir, home, old, prompt.clone()) {
+            Ok(Some(_)) => pairs.push((prompt.clone(), prompt.with_file_name(renamed))),
+            Ok(None) => {}
+            Err(why) => kept.push(why),
+        }
+    }
+    Ok((pairs, kept))
+}
+
+/// `prompt`'s file name with its leading `old` made `new`: `old-lead.md`,
+/// not `older.md`.
+fn named_for(prompt: &Path, old: &str, new: &str) -> Option<String> {
+    let rest = prompt.file_name()?.to_str()?.strip_prefix(old)?;
+    rest.starts_with(['-', '_', '.'])
+        .then(|| format!("{new}{rest}"))
+}
+
+/// The definition `original` with each `prompt_file` naming the first path
+/// of one of `pairs` naming the second, spelled as it was but for the file's
+/// name; `None` when none does.
+fn refer_to_renamed(
+    original: &str,
+    dir: &Path,
+    home: &Path,
+    pairs: &[FromTo],
+) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = original.parse()?;
+    let mut edited = false;
+    let mut refer = |table: &mut dyn toml_edit::TableLike| {
+        let Some(value) = table.get_mut("prompt_file").and_then(|i| i.as_value_mut()) else {
+            return;
+        };
+        let Some(file) = value.as_str() else { return };
+        let named = entry(&dir.join(super::expand_home(file, home)));
+        let renamed = pairs.iter().find(|(from, _)| entry(from) == named);
+        let spelled = renamed.and_then(|(from, to)| {
+            let (from, to) = (from.file_name()?.to_str()?, to.file_name()?.to_str()?);
+            Some(format!("{}{to}", file.strip_suffix(from)?))
+        });
+        if let Some(spelled) = spelled {
+            let mut new = toml_edit::Value::from(spelled);
+            *new.decor_mut() = value.decor().clone();
+            *value = new;
+            edited = true;
+        }
+    };
+    if let Some(lead) = doc.get_mut("lead").and_then(|i| i.as_table_like_mut()) {
+        refer(lead);
+    }
+    if let Some(templates) = doc.get_mut("template").and_then(|i| i.as_table_like_mut()) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                refer(template);
+            }
+        }
+    }
+    Ok(edited.then(|| crate::line_ending::restore(original, &doc.to_string())))
 }
 
 /// `path` with its directory resolved, so two spellings of one directory

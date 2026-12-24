@@ -158,7 +158,7 @@ fn decide(
     };
     if needed == Switch::HerdEdit {
         return Ok(Some(format!(
-            "loopherd: blocked: {} may not run `loopherd herd set`, `herd unset` or `herd remove`, which could turn its own switches on, raise its review-round limit or delete its herd: {}; ask with `loopherd report --kind question`",
+            "loopherd: blocked: {} may not run `loopherd herd set`, `herd unset`, `herd remove` or `herd rename`, which could turn its own switches on, raise its review-round limit, or delete or rename its herd: {}; ask with `loopherd report --kind question`",
             lead.name,
             needed.humans_part()
         )));
@@ -454,8 +454,11 @@ fn needs_one(command: &[String]) -> Option<Switch> {
                     Some(Switch::RetireLead)
                 }
                 "retire" => forces(Switch::ForceRetire),
-                "herd" => matches!(positional.get(1), Some(&"set" | &"unset" | &"remove"))
-                    .then_some(Switch::HerdEdit),
+                "herd" => matches!(
+                    positional.get(1),
+                    Some(&"set" | &"unset" | &"remove" | &"rename")
+                )
+                .then_some(Switch::HerdEdit),
                 _ => None,
             }
         }
@@ -810,6 +813,7 @@ mod tests {
         "cd /x && loopherd herd unset h queue.max",
         "loopherd herd remove h",
         "loopherd herd remove --dry-run h",
+        "loopherd herd rename h i",
     ];
 
     #[test]
@@ -1195,6 +1199,7 @@ mod tests {
             "loopherd herd set h lead.merge true",
             "loopherd herd unset h lead.merge",
             "loopherd herd remove h",
+            "loopherd herd rename h i",
             "loopherd pause h",
             "loopherd resume h",
             "loopherd setup",
@@ -1446,7 +1451,7 @@ mod tests {
                 run(&leads, all_on(), command).unwrap_or_else(|| panic!("{command} was allowed"));
             assert!(
                 message.contains(
-                    "lead-h may not run `loopherd herd set`, `herd unset` or `herd remove`"
+                    "lead-h may not run `loopherd herd set`, `herd unset`, `herd remove` or `herd rename`"
                 ) && message.contains("the human edits herd files"),
                 "{message}"
             );

@@ -1068,6 +1068,29 @@ fn any_recorded(state: &Path) -> bool {
         .any(|f| f.path().extension().is_some_and(|e| e == "json"))
 }
 
+/// Every lock recorded as `herd`'s, on any origin. Asks no server.
+pub fn recorded_for(state: &Path, herd: &str) -> Result<Vec<Held>> {
+    let dir = state.join("lfs-locks");
+    let files = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        files => files.with_context(|| format!("read {}", dir.display()))?,
+    };
+    let mut held = vec![];
+    for file in files {
+        let path = file
+            .with_context(|| format!("read {}", dir.display()))?
+            .path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let read = || format!("read {}", path.display());
+        let text = std::fs::read_to_string(&path).with_context(read)?;
+        let ledger: LedgerFile = serde_json::from_str(&text).with_context(read)?;
+        held.extend(ledger.locks.into_iter().filter(|h| h.herd == herd));
+    }
+    Ok(held)
+}
+
 /// Whether the ledger records a lock for `record`; when it can't be read,
 /// yes, so a caller reads what it needs to keep the locks safe.
 pub fn holds_any(servers: &dyn LockServers, state: &Path, record: &AgentRecord) -> bool {

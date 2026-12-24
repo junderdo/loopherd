@@ -179,7 +179,7 @@ fn holds_another_run(record: &AgentRecord, herd: &str) -> bool {
 
 /// Fails naming each member that is not retired or that herdr shows open,
 /// with the command that closes it.
-fn refuse_open(
+pub(super) fn refuse_open(
     herdr: &dyn Herdr,
     herd: &str,
     entries: &BTreeMap<String, AgentRecord>,
