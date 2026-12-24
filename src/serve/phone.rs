@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 
 use super::http::Failure;
 use super::socket::Hosts;
-use super::trust::{Holder, Role};
+use super::trust::{Holder, Role, Trust};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
 use crate::host_loop::requests::{Answerer, LastPublishers, Request, Writer, answers};
+use crate::keeper::Roster;
 use crate::shepherd_mail;
 
 /// How long a state or answer asked to wait may hold its connection before answering as it stands.
@@ -47,14 +48,19 @@ pub fn asset(path: &str) -> Option<Asset> {
     Some(Asset { content_type, body })
 }
 
-/// Every herd's view as `role` may see it and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
+/// Every herd's view as `holder` may see it and their version; with `since` equal to the version now, waits up to [`LONG_POLL`] for a log to move.
 pub fn state(
     log: &dyn HerdLog,
     publishers: &LastPublishers,
-    role: Role,
+    trust: &Trust,
+    holder: &Holder,
     since: Option<&str>,
 ) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
+    let roster = match holder.role {
+        Role::Owner => Some(Roster::of(trust).map_err(super::internal)?),
+        Role::Operator => None,
+    };
     let mut cursors = BTreeMap::new();
     let mut herds = vec![];
     for herd in log.herds().map_err(log_failure)? {
@@ -63,8 +69,10 @@ pub fn state(
         if state.is_object() {
             let publisher = publishers.device(log, &herd).map_err(log_failure)?;
             let mut view = herd_view(&herd, &state, publisher.as_deref());
-            if role == Role::Owner {
-                view["shepherd"] = json!(shepherd_of(&state));
+            if let Some(roster) = &roster {
+                let definition = definition_of(&state);
+                view["shepherd"] = json!(definition.as_ref().and_then(shepherd_of));
+                view["keeper"] = keeper_of(definition.as_ref(), roster, holder);
                 view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
                 view["shepherd_replies"] = json!(shepherd_mail::replies(&state));
             }
@@ -77,7 +85,7 @@ pub fn state(
             thread::sleep(POLL);
         }
         if Instant::now() < deadline {
-            return state(log, publishers, role, None);
+            return state(log, publishers, trust, holder, None);
         }
     }
     let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
@@ -102,11 +110,27 @@ fn moved(log: &dyn HerdLog, cursors: &BTreeMap<String, u64>) -> Result<bool, Fai
     Ok(false)
 }
 
-/// The shepherd a herd's definition names; `None` when it has none that can be read, so no shepherd reads it.
-fn shepherd_of(state: &Value) -> Option<String> {
-    let definition = state["herd"]["definition"].as_str()?.parse().ok()?;
-    let key = crate::herd::shepherd_in(&definition)?;
+/// A herd's definition; `None` when it has none that can be read, so no shepherd reads it.
+fn definition_of(state: &Value) -> Option<toml::Table> {
+    state["herd"]["definition"].as_str()?.parse().ok()
+}
+
+fn shepherd_of(definition: &toml::Table) -> Option<String> {
+    let key = crate::herd::shepherd_in(definition)?;
     Some(crate::context::shepherd_named(key.as_deref()))
+}
+
+/// Whose devices may claim the herd's messages, as its runner tells it, and whether that is `holder`'s person.
+fn keeper_of(definition: Option<&toml::Table>, roster: &Roster, holder: &Holder) -> Value {
+    let setting = definition.and_then(|d| d.get("keeper"));
+    match roster.acting_keeper(setting.and_then(toml::Value::as_str)) {
+        Some(keeper) => json!({
+            "id": keeper.id,
+            "name": keeper.name,
+            "mine": holder.person.as_ref() == Some(&keeper.id),
+        }),
+        None => Value::Null,
+    }
 }
 
 /// What the page shows of one herd's fold: no herd file, prompt, mark or gate run, and nothing of a pane but its state.

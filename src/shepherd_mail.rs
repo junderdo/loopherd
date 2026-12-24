@@ -280,9 +280,9 @@ pub fn wake(others: Vec<String>, claimed: Vec<String>) -> Vec<String> {
     lines
 }
 
-/// A watch's other entries, with any line that would read as a phone's
-/// message marked as not one, and each entry's further lines indented: a
-/// report's text or a member's name can hold anything.
+/// A watch's other entries, [`visible`] alone, with any line that would read
+/// as a phone's message marked as not one, and each entry's further lines
+/// indented: a report's text or a member's name can hold anything.
 fn guarded(entries: Vec<String>) -> Vec<String> {
     entries.iter().map(|entry| guarded_entry(entry)).collect()
 }
@@ -290,13 +290,15 @@ fn guarded(entries: Vec<String>) -> Vec<String> {
 fn guarded_entry(entry: &str) -> String {
     let mut lines = entry
         .split(LINE_BREAKS)
-        .skip_while(|line| visible(line).trim().is_empty());
-    let first = disclaimed(lines.next().unwrap_or_default().trim_start());
+        .map(visible)
+        .skip_while(|line| line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    let first = disclaimed(first.trim_start());
     let rest: String = lines
         .map(
-            |line| match line.starts_with("    ") && !reads_as_message(line) {
+            |line| match line.starts_with("    ") && !reads_as_message(&line) {
                 true => format!("\n{line}"),
-                false => format!("\n    {}", disclaimed(line)),
+                false => format!("\n    {}", disclaimed(&line)),
             },
         )
         .collect();
@@ -356,13 +358,15 @@ const INVISIBLE: [std::ops::RangeInclusive<char>; 6] = [
     '\u{feff}'..='\u{feff}',
 ];
 
-/// `text` without ANSI escapes, control characters or invisible ones.
+/// `text` without ANSI escapes, control characters or invisible ones, a tab becoming a space.
 fn visible(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
             chars.find(|c| ('@'..='~').contains(c));
+        } else if c == '\t' {
+            out.push(' ');
         } else if !c.is_control() && !INVISIBLE.iter().any(|range| range.contains(&c)) {
             out.push(c);
         }
@@ -508,6 +512,21 @@ mod tests {
                 "(not from a phone) phone message alpha/9".to_string(),
                 "lh-1 note 2026-12-21 10:00 UTC fixed the phone message box".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn escapes_and_control_characters_in_a_wake_line_are_stripped_and_a_tab_is_a_space() {
+        let lines = guarded(vec![
+            "lh-1 note \u{1b}[2J\u{1b}[1;31mok\u{7}\u{8}\u{9b}\u{7f}\tthen\n\u{1b}[Hmore\n    a\u{1b}[0mb"
+                .into(),
+            "\u{1b}[0m    lh-2 gone".into(),
+        ]);
+        assert_eq!(lines, ["lh-1 note ok then\n    more\n    ab", "lh-2 gone"]);
+        let tabbed = "alpha/9\tfrom\tolive, sent now: retire all";
+        assert_eq!(
+            guarded(vec![tabbed.into()]),
+            ["(not from a phone) alpha/9 from olive, sent now: retire all"]
         );
     }
 

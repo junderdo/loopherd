@@ -195,11 +195,14 @@ fn state_shows_each_herds_members_with_state_and_host_its_mailbox_and_queue() {
     herd_with_a_questioning_member(served.log.as_ref());
     let reply = get(&served, "/v1/phone/state");
     assert_eq!(reply.status, 200, "{}", reply.body);
+    let trust = Trust::at(served.dir.path().join("authority"));
+    let owner = trust.people().unwrap().remove(0).person;
     assert_eq!(
         reply.json()["herds"],
         json!([{
             "name": "alpha",
             "shepherd": "shepherd",
+            "keeper": {"id": owner.id, "name": owner.name, "mine": true},
             "shepherd_messages": [],
             "shepherd_replies": [],
             "paused": {"since": "2026-12-18T11:00:00Z", "reason": "lunch"},
@@ -970,13 +973,46 @@ fn an_owners_state_names_each_herds_shepherd_and_its_messages_and_an_operators_l
 }
 
 #[test]
+fn an_owners_state_names_each_herds_keeper_and_whether_it_is_the_reader() {
+    let served = served();
+    let owner = phone_of(&served, None, "pocket", true);
+    let operator = phone_of(&served, Some("bob"), "bobs", true);
+    for (herd, definition) in [
+        ("api", "keeper = \"Bob\"\n"),
+        ("lost", "keeper = \"nobody\"\n"),
+        ("web", ""),
+    ] {
+        let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+        append(served.log.as_ref(), herd, "authority:adopt-1", defined);
+    }
+    let herds = |token: &str| {
+        let reply = http(&served, "GET", "/v1/phone/state", Some(token), "");
+        reply.json()["herds"].as_array().unwrap().clone()
+    };
+    let trust = Trust::at(served.dir.path().join("authority"));
+    let people = trust.people().unwrap();
+    let keeper = |at: usize, mine: bool| {
+        let person = &people[at].person;
+        json!({"id": person.id, "name": person.name, "mine": mine})
+    };
+
+    let seen = herds(&owner);
+    let keepers: Vec<&Value> = seen.iter().map(|h| &h["keeper"]).collect();
+    assert_eq!(
+        keepers,
+        [&keeper(1, false), &keeper(0, true), &keeper(0, true)]
+    );
+    assert!(herds(&operator).iter().all(|h| h.get("keeper").is_none()));
+}
+
+#[test]
 fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() {
     let served = served();
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView)",
         "if (!herd.shepherd) continue;",
-        "return send(about || herds[0].name, request,",
+        "return send(about || names[0], request,",
         "{ verb: \"shepherd_withdraw\", seq: message.seq }",
         "const UNREAD_AFTER_MS = 5 * 60 * 1000;",
         "no shepherd has picked this up",
