@@ -120,6 +120,18 @@ function load(stored = new Map()) {
     main,
     document,
     render: page.render,
+    /** Submits section `at`'s text box holding `text`; resolves to each request it made and the herd it went to. */
+    send: async (at, text) => {
+      const sent = [];
+      page.send = async (herd, request) => sent.push({ herd, ...request });
+      const box = main.querySelectorAll(".shepherd")[at].querySelector("textarea");
+      box.value = text;
+      box.oninput();
+      box.form.onsubmit({ preventDefault() {} });
+      await new Promise(setImmediate);
+      return sent;
+    },
+    headings: () => main.querySelectorAll(".shepherd").map((section) => section.querySelector("h2").textContent),
     threadOf: page.threadOf,
     box: () => main.querySelector(".shepherd").querySelector("textarea"),
     unread: () => main.querySelector(".unread"),
@@ -131,9 +143,11 @@ function load(stored = new Map()) {
 const at = (minute, second = 0) => `2026-12-21T10:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}Z`;
 const message = (seq, when, text = `m${seq}`) => ({ seq, from: "olive", at: when, about: null, text, state: "waiting" });
 const reply = (seq, when, text = `r${seq}`) => ({ seq, message: 1, from: "shepherd", host: "desk", at: when, text });
-const herd = (name, { messages = [], replies = [] } = {}) => ({
+const olive = { id: "p-olive", name: "olive", mine: true };
+const bob = { id: "p-bob", name: "bob", mine: false };
+const herd = (name, { messages = [], replies = [], keeper = olive } = {}) => ({
   name, paused: null, queue: { templates: [], max: null }, members: [], mailbox: [],
-  shepherd: "shepherd", shepherd_messages: messages, shepherd_replies: replies,
+  shepherd: "shepherd", keeper, shepherd_messages: messages, shepherd_replies: replies,
 });
 
 test("a thread merges its herds' messages and replies by time, then herd, then seq", () => {
@@ -217,4 +231,32 @@ test("a draft outlives updates and page loads, and the box being typed in stays 
   const reloaded = load(stored);
   reloaded.render([herd("alpha")]);
   assert.equal(reloaded.box().value, "feed it");
+});
+
+test("herds naming one shepherd but kept by two people are two sections, the reader's own first", () => {
+  const page = load();
+  page.render([
+    herd("api", { keeper: bob, messages: [message(1, at(1), "to bob's")], replies: [reply(2, at(2), "from bob's")] }),
+    herd("web", { messages: [message(1, at(3), "to mine")] }),
+  ]);
+  assert.deepEqual(page.headings(), ["shepherd", "bob's shepherd"]);
+  assert.deepEqual(page.shown(), ["to mine", "to bob's", "from bob's"]);
+  assert.equal(page.document.title, "(1) loopherd");
+});
+
+test("a message about no herd goes to a herd its section's keeper keeps", async () => {
+  const page = load();
+  page.render([herd("api", { keeper: bob }), herd("web")]);
+  assert.deepEqual(await page.send(0, "pause everything"), [{ herd: "web", verb: "shepherd_tell", text: "pause everything" }]);
+  assert.deepEqual(await page.send(1, "pause yours"), [{ herd: "api", verb: "shepherd_tell", text: "pause yours" }]);
+});
+
+test("each keeper's section holds its own draft", () => {
+  const page = load();
+  page.render([herd("api", { keeper: bob }), herd("web")]);
+  const boxes = () => page.main.querySelectorAll(".shepherd").map((section) => section.querySelector("textarea"));
+  boxes()[1].value = "for bob's";
+  boxes()[1].oninput();
+  page.render([herd("api", { keeper: bob }), herd("web")]);
+  assert.deepEqual(boxes().map((box) => box.value), ["", "for bob's"]);
 });
