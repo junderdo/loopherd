@@ -37,6 +37,10 @@ pub trait Gates: Sync {
     /// `herd`'s runs, oldest first, and a warning for each one that couldn't
     /// be read. A herd that never gated has none.
     fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>);
+    /// Moves `old`'s runs to `new`; refuses when `new` has any.
+    fn rename(&self, old: &str, _new: &str) -> Result<Vec<Moved>> {
+        anyhow::bail!("this store can't rename {old}'s gate runs")
+    }
     /// `herd`'s gate files there are, for a sweep; fails when one can't be checked.
     fn stored(&self, herd: &str) -> Result<Vec<Stored>>;
     /// Deletes one of [`stored`](Gates::stored)'s files.
@@ -150,6 +154,22 @@ pub trait Herds: Send + Sync {
     /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
     /// resolves to a file under the definitions' folder.
     fn delete(&self, stored: &Stored) -> Result<()>;
+    /// Makes `old`'s definition `new`'s, and each prompt file
+    /// [`Herds::own_prompts`] gives whose name starts with `old` one of
+    /// `new`'s, with the definition's references to it. Refuses, changing
+    /// nothing, when anything is where one goes. `home` expands a leading `~`.
+    fn rename(&self, old: &str, _new: &str, _home: &Path) -> Result<Renamed> {
+        anyhow::bail!("this store can't rename {old}")
+    }
+}
+
+/// What a [`Herds::rename`] did.
+pub struct Renamed {
+    /// The definition last.
+    pub moved: Vec<Moved>,
+    /// Why each prompt file named for the herd kept its name.
+    pub kept: Vec<String>,
+    pub undo: Box<dyn FnOnce() -> Result<()>>,
 }
 
 /// A prompt file init writes for a new herd.
@@ -263,6 +283,63 @@ pub trait Handoffs: Sync {
     fn refuse_links(&self, names: &[String]) -> Result<()>;
     /// Removes `name`'s own folder once empty; with `dry_run`, only says it would.
     fn remove_dir(&self, name: &str, dry_run: bool) -> Result<Emptied>;
+    /// Moves `from`'s handoffs, read or not, to `to`; refuses when `to` has any.
+    fn rename(&self, from: &str, _to: &str) -> Result<Vec<Moved>> {
+        anyhow::bail!("this store can't rename {from}'s handoffs")
+    }
+}
+
+/// A record a rename moved, shown as where it was and is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} to {}", self.from.display(), self.to.display())
+    }
+}
+
+/// Moves each file or folder there is from the first path of its pair to
+/// the second, all or none. Refuses, moving none, when anything is where
+/// one goes, whether or not there is one to move.
+pub fn move_all(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<Moved>> {
+    let mut there = vec![];
+    for (from, to) in pairs {
+        if Stored::at(to)?.is_some() {
+            anyhow::bail!("refused: {} already exists", to.display());
+        }
+        if Stored::at(from)?.is_some() {
+            let (from, to) = (from.clone(), to.clone());
+            there.push(Moved { from, to });
+        }
+    }
+    for (done, moved) in there.iter().enumerate() {
+        if let Err(e) = std::fs::rename(&moved.from, &moved.to) {
+            let e = anyhow::Error::new(e).context(format!("move {moved}"));
+            return Err(match move_back(&there[..done]) {
+                Ok(()) => e,
+                Err(left) => e.context(format!("{left:#}")),
+            });
+        }
+    }
+    Ok(there)
+}
+
+/// Undoes [`move_all`], last first; tries each, then fails naming those left.
+pub fn move_back(moved: &[Moved]) -> Result<()> {
+    let mut left = vec![];
+    for moved in moved.iter().rev() {
+        if let Err(e) = std::fs::rename(&moved.to, &moved.from) {
+            left.push(format!("{} not moved back: {e}", moved.to.display()));
+        }
+    }
+    match left.is_empty() {
+        true => Ok(()),
+        false => anyhow::bail!(left.join("; ")),
+    }
 }
 
 /// A record a sweep deletes, shown as where it lives.
@@ -340,6 +417,10 @@ pub trait Paused: Sync {
     fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()>;
     /// Lifts `herd`'s pause; false when it had none.
     fn remove(&self, herd: &str) -> Result<bool>;
+    /// Moves `old`'s pause, readable or not, to `new`; refuses when `new` is paused.
+    fn rename(&self, old: &str, _new: &str) -> Result<Vec<Moved>> {
+        anyhow::bail!("this store can't rename {old}'s pause")
+    }
     /// `herd`'s pause for a sweep, readable or not; fails when it can't be checked.
     fn stored(&self, herd: &str) -> Result<Option<Stored>>;
     /// Deletes what [`stored`](Paused::stored) gave.
@@ -2844,6 +2925,7 @@ fn c() {}
         ("watch.rs", "unrecorded_locks"),
         // The cards and members waiting on an LFS lock, polled on this host.
         ("lock_wait.rs", "of"),
+        ("herd/rename.rs", "left_to_human"),
         // Restart claims, liveness locks kept on this host.
         ("restart.rs", "adopt_claim"),
         ("restart.rs", "take"),

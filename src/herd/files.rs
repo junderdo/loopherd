@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 
 use crate::authority::{
-    Backed, Backups, Change, Created, HerdPrompt, Herds, NewHerdCheck, NoConfigDir, Stored,
+    Backed, Backups, Change, Created, HerdPrompt, Herds, NewHerdCheck, NoConfigDir, Renamed,
+    Stored, move_all, move_back,
 };
 use crate::lock::Lock;
 
@@ -263,6 +264,133 @@ impl Herds for FileHerds {
         let _all = self.definitions_lock()?;
         stored.delete_resolved(self.dir()?)
     }
+
+    fn rename(&self, old: &str, new: &str, home: &Path) -> Result<Renamed> {
+        let dir = self.dir()?.to_path_buf();
+        let (from, to) = (self.location(old)?, self.location(new)?);
+        let _all = self.definitions_lock()?;
+        let _prompts = self.prompts_lock()?;
+        // A target symlinked from another config dir is outside this folder's lock.
+        let target = fs::canonicalize(&from).with_context(|| format!("read {}", from.display()))?;
+        let _file = lock_beside(&target, self.lock_wait)?;
+        let original =
+            fs::read_to_string(&from).with_context(|| format!("read {}", from.display()))?;
+        let (mut pairs, kept) = prompts_to_rename(&dir, home, &from, old, new)?;
+        let text = refer_to_renamed(&original, &dir, home, &pairs)
+            .with_context(|| from.display().to_string())?;
+        pairs.push((from, to.clone()));
+        let moved = move_all(&pairs)?;
+        let edited = text.is_some();
+        if let Some(text) = text
+            && let Err(e) = replace(&to, &text)
+        {
+            return Err(match move_back(&moved) {
+                Ok(()) => e,
+                Err(left) => e.context(format!("{left:#}")),
+            });
+        }
+        let (lock, bound) = (dir.join(".herds.lock"), self.lock_wait);
+        let back = moved.clone();
+        let undo = move || {
+            let _all = wait_for(&lock, bound)?;
+            let text = if edited {
+                replace(&to, &original)
+            } else {
+                Ok(())
+            };
+            text.and(move_back(&back))
+        };
+        Ok(Renamed {
+            moved,
+            kept,
+            undo: Box::new(undo),
+        })
+    }
+}
+
+/// Where a file is, and where a rename puts it.
+type FromTo = (PathBuf, PathBuf);
+
+/// Where each prompt file that is `herd_file`'s alone and named for `old`
+/// goes to be named for `new`, and why any other named for `old` stays. One
+/// outside `dir` is another's to name, so it stays without a word.
+fn prompts_to_rename(
+    dir: &Path,
+    home: &Path,
+    herd_file: &Path,
+    old: &str,
+    new: &str,
+) -> Result<(Vec<FromTo>, Vec<String>)> {
+    let within = entry(&dir.join("x"));
+    let mut seen = BTreeSet::from([entry(herd_file)]);
+    let (mut pairs, mut kept) = (vec![], vec![]);
+    let named = prompt_files(dir, home, herd_file)
+        .with_context(|| format!("read {}", herd_file.display()))?;
+    for prompt in named {
+        let Some(renamed) = named_for(&prompt, old, new) else {
+            continue;
+        };
+        let real = entry(&prompt);
+        if !within.parent().is_some_and(|d| real.starts_with(d)) || !seen.insert(real) {
+            continue;
+        }
+        match owned_prompt(dir, home, old, prompt.clone()) {
+            Ok(Some(_)) => pairs.push((prompt.clone(), prompt.with_file_name(renamed))),
+            Ok(None) => {}
+            Err(why) => kept.push(why),
+        }
+    }
+    Ok((pairs, kept))
+}
+
+/// `prompt`'s file name with its leading `old` made `new`: `old-lead.md`,
+/// not `older.md`.
+fn named_for(prompt: &Path, old: &str, new: &str) -> Option<String> {
+    let rest = prompt.file_name()?.to_str()?.strip_prefix(old)?;
+    rest.starts_with(['-', '_', '.'])
+        .then(|| format!("{new}{rest}"))
+}
+
+/// The definition `original` with each `prompt_file` naming the first path
+/// of one of `pairs` naming the second, spelled as it was but for the file's
+/// name; `None` when none does.
+fn refer_to_renamed(
+    original: &str,
+    dir: &Path,
+    home: &Path,
+    pairs: &[FromTo],
+) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = original.parse()?;
+    let mut edited = false;
+    let mut refer = |table: &mut dyn toml_edit::TableLike| {
+        let Some(value) = table.get_mut("prompt_file").and_then(|i| i.as_value_mut()) else {
+            return;
+        };
+        let Some(file) = value.as_str() else { return };
+        let named = entry(&dir.join(super::expand_home(file, home)));
+        let renamed = pairs.iter().find(|(from, _)| entry(from) == named);
+        let spelled = renamed.and_then(|(from, to)| {
+            let (from, to) = (from.file_name()?.to_str()?, to.file_name()?.to_str()?);
+            Some(format!("{}{to}", file.strip_suffix(from)?))
+        });
+        if let Some(spelled) = spelled {
+            let mut new = toml_edit::Value::from(spelled);
+            *new.decor_mut() = value.decor().clone();
+            *value = new;
+            edited = true;
+        }
+    };
+    if let Some(lead) = doc.get_mut("lead").and_then(|i| i.as_table_like_mut()) {
+        refer(lead);
+    }
+    if let Some(templates) = doc.get_mut("template").and_then(|i| i.as_table_like_mut()) {
+        for (_, template) in templates.iter_mut() {
+            if let Some(template) = template.as_table_like_mut() {
+                refer(template);
+            }
+        }
+    }
+    Ok(edited.then(|| crate::line_ending::restore(original, &doc.to_string())))
 }
 
 /// `path` with its directory resolved, so two spellings of one directory

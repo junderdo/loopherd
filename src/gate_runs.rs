@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Gates, Stored};
+use crate::authority::{Gates, Moved, Stored, move_all};
 use crate::lock::Lock;
 
 /// The live file moves aside to `<herd>.jsonl.1` past this, replacing the one
@@ -126,6 +126,14 @@ impl Gates for FileGates {
             }
         }
         (runs, warnings)
+    }
+
+    /// Leaves `old`'s lock file, which a broker finishing a gate may still hold.
+    fn rename(&self, old: &str, new: &str) -> Result<Vec<Moved>> {
+        move_all(&[
+            (self.rotated(old), self.rotated(new)),
+            (self.live(old), self.live(new)),
+        ])
     }
 
     fn stored(&self, herd: &str) -> Result<Vec<Stored>> {

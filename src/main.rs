@@ -969,6 +969,16 @@ enum HerdAction {
         #[arg(long)]
         keep_history: bool,
     },
+    /// Rename a finished herd, so its next lead resumes under the new name:
+    /// its herd file and the prompt files in the herds dir named for it that
+    /// no other herd file names, its pause, every run of it in the ledger,
+    /// archived ones included, its recorded gate runs, and its lead's mailbox
+    /// and handoffs. Members keep their names. Prints the steps left to you,
+    /// such as relabeling its tasks on the tracker. Refuses, changing
+    /// nothing, while any member (lead included) is not retired or may still
+    /// be open, as `remove` does, when herdr can't be reached, or when the
+    /// new name can't be a herd's or already has a herd file or history.
+    Rename { old: String, new: String },
 }
 
 #[derive(Args)]
@@ -1706,6 +1716,7 @@ fn host_only(command: &Command) -> Option<&'static str> {
             HerdAction::Unset { .. } => "herd unset",
             HerdAction::Upgrade { .. } => "herd upgrade",
             HerdAction::Remove { .. } => "herd remove",
+            HerdAction::Rename { .. } => "herd rename",
             _ => return None,
         },
         _ => return None,
@@ -2125,6 +2136,9 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
         Command::Herd {
             action: HerdAction::Remove { .. },
         } => ("herd remove", HERD_FILE),
+        Command::Herd {
+            action: HerdAction::Rename { .. },
+        } => ("herd rename", HERD_FILE),
         Command::Init(_) => ("init", HERD_FILE),
         Command::Shepherd {
             action: ShepherdAction::Claim { .. },
@@ -2289,6 +2303,14 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 println!("{line}");
             }
             result?;
+        }
+        HerdAction::Rename { old, new } => {
+            let mut authority = authority?;
+            let stores = authority.clone();
+            let ledger = authority.ledger_mut();
+            for line in herd::rename(&paths, &CliHerdr, ledger, &stores, &old, &new)? {
+                println!("{line}");
+            }
         }
     }
     Ok(0)

@@ -266,6 +266,20 @@ refuses.
   never touches. `--dry-run` lists what would go;
   `--keep-history` keeps the ledger entries, mailboxes and gate runs for
   `stats`.
+- **Rename a finished herd** with `loopherd herd rename <old> <new>` once
+  the human says so. Drain it and `loopherd retire --close` every member
+  first, lead last, once it has written its handoff: it refuses, changing
+  nothing, as `herd remove` does, and also when `<new>` has a herd file, a
+  run in the ledger or files left from an earlier herd. It moves the herd
+  file, the prompt files in the herds dir named `<old>-…` that no other herd
+  file names, the pause, the gate runs, every run in the ledger, and the
+  lead's mailbox and handoffs. Workers keep their names. Then do the steps
+  it prints under `left to you:`: relabel the tasks on the tracker, change
+  each line that still names `<old>`, and run any `retire --close
+  lead-<new>` before `loopherd lead <new>`, since after that the old lead's
+  worktree has to be removed by hand. When the old lead left a handoff,
+  `loopherd restart lead-<new> --force` after `loopherd lead <new>` starts
+  the new one on it.
 - **Lead defaults** are `[lead_defaults]` in
   `$LOOPHERD_CONFIG_DIR/config.toml`: each lead's switches wherever its herd
   file's `[lead]` doesn't set one. `loopherd setup`, which

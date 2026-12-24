@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::authority::{Moved, move_all, move_back};
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
 use crate::platform::{Create, open_with_mode};
@@ -264,6 +265,9 @@ pub fn report(
 
 const DIR: &str = "reports";
 
+/// A mailbox's file in its member's own folder.
+const MAILBOX_FILE: &str = "mailbox.jsonl";
+
 /// The time of `name`'s latest report since its latest start, if it is a done
 /// report; an unreadable mailbox says none. A restart after a handoff in the
 /// run spawned at `spawned` doesn't end the search, and the handoff it
@@ -383,6 +387,12 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>;
     /// The small per-member marks kept beside the mailboxes.
     fn marks(&self) -> Box<dyn Marks + '_>;
+    /// Moves `from`'s mailbox to `to`, with how far each reader has read it,
+    /// so nothing read comes back as new; refuses when `to` has one. Leaves
+    /// `from`'s marks.
+    fn rename(&self, from: &str, _to: &str) -> Result<Vec<Moved>> {
+        bail!("this store can't rename {from}'s mailbox")
+    }
     /// Another handle on the same mailboxes, for a holder that outlives this borrow.
     fn shared(&self) -> std::sync::Arc<dyn Mailboxes>;
 }
@@ -473,6 +483,10 @@ impl Mailboxes for FileMailboxes {
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
         unread_wakes(&self.dir, names)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<Vec<Moved>> {
+        rename(&self.dir, from, to)
     }
 
     fn marks(&self) -> Box<dyn Marks + '_> {
@@ -1005,7 +1019,7 @@ pub mod local {
 /// Where `name`'s reports are appended: a directory of its own under `dir`,
 /// so a sandbox can allow one agent's mailbox without the others.
 fn mailbox_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(name).join("mailbox.jsonl")
+    dir.join(name).join(MAILBOX_FILE)
 }
 
 /// Where older releases kept `name`'s mailbox. It no longer grows, and is
@@ -1017,6 +1031,26 @@ fn flat_mailbox_path(dir: &Path, name: &str) -> PathBuf {
 /// Whether `name` has a mailbox in either layout.
 fn has_mailbox(dir: &Path, name: &str) -> bool {
     mailbox_path(dir, name).exists() || flat_mailbox_path(dir, name).exists()
+}
+
+fn rename(dir: &Path, from: &str, to: &str) -> Result<Vec<Moved>> {
+    // Removes only an empty folder, which holds no mailbox to keep.
+    let _ = fs::remove_dir(dir.join(to));
+    let moved = move_all(&[
+        (dir.join(from), dir.join(to)),
+        (flat_mailbox_path(dir, from), flat_mailbox_path(dir, to)),
+    ])?;
+    let cursors = [Cursor::Reports, Cursor::Watch, Cursor::Done];
+    let renamed = cursors.iter().try_for_each(|c| c.rename(dir, from, to));
+    if let Err(e) = renamed {
+        // One not renamed yet has nothing of `to`'s to give back.
+        let back = cursors.iter().try_for_each(|c| c.rename(dir, to, from));
+        return Err(match back.and(move_back(&moved)) {
+            Ok(()) => e,
+            Err(left) => e.context(format!("{left:#}")),
+        });
+    }
+    Ok(moved)
 }
 
 /// The files holding `name`'s mailbox, for messages: those that exist, or
@@ -1607,7 +1641,7 @@ fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Erro
     }
     if !flat.exists() || path.exists() {
         // Agent names hold no `/`, so this key can't be another agent's.
-        let key = format!("{name}/mailbox.jsonl");
+        let key = format!("{name}/{MAILBOX_FILE}");
         found.push(read(&path, key, MailboxFile::Current)?);
     }
     Ok((found, warning))
@@ -1842,6 +1876,26 @@ impl Cursor {
             visit(name, &read, &unread);
         }
         Ok((pending, unreadable))
+    }
+
+    /// Makes how far this reader has read `from`'s mailbox how far it has read `to`'s.
+    fn rename(self, dir: &Path, from: &str, to: &str) -> Result<()> {
+        if !dir.join(self.file()).exists() {
+            return Ok(());
+        }
+        let _lock = self.lock(dir)?;
+        let mut offsets = self.load(dir)?;
+        let mut renamed = false;
+        for key in [String::new(), format!("/{MAILBOX_FILE}")] {
+            if let Some(read) = offsets.0.remove(&format!("{from}{key}")) {
+                offsets.0.insert(format!("{to}{key}"), read);
+                renamed = true;
+            }
+        }
+        match renamed {
+            true => self.save(dir, &offsets),
+            false => Ok(()),
+        }
     }
 
     /// Held across load and save, so concurrent readers never move it back.

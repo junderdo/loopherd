@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{self, Handoffs, NoConfigDir, Paused, Stored};
+use crate::authority::{self, Handoffs, Moved, NoConfigDir, Paused, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 use crate::report::Mailboxes;
@@ -199,6 +199,12 @@ impl Paused for FilePaused {
                 .map(|()| true)
                 .with_context(|| format!("remove {}", file.display())),
         }
+    }
+
+    fn rename(&self, old: &str, new: &str) -> Result<Vec<Moved>> {
+        refuse_non_herd(old)?;
+        refuse_non_herd(new)?;
+        authority::move_all(&[(self.dir.join(old), self.dir.join(new))])
     }
 
     fn stored(&self, herd: &str) -> Result<Option<Stored>> {

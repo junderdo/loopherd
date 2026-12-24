@@ -164,3 +164,58 @@ fn herd_remove_deletes_a_finished_herd_and_its_ledger_entries() {
         "{stderr}"
     );
 }
+
+#[test]
+fn herd_rename_moves_a_finished_herd_so_only_the_new_name_shows() {
+    let config = tempfile::tempdir().unwrap();
+    let herds = config.path().join("herds");
+    fs::create_dir(&herds).unwrap();
+    fs::write(herds.join("old.toml"), "repo = \"/r\"\n").unwrap();
+    let state = config.path().join("state/loopherd");
+    fs::create_dir_all(&state).unwrap();
+    let ledger = serde_json::json!({"a": {
+        "name": "a", "pane_id": "w1:p1", "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+        "created": "2026-11-01T00:00:00Z", "herd": "old", "retired": true,
+    }});
+    fs::write(state.join("ledger.json"), ledger.to_string()).unwrap();
+
+    let (stdout, stderr, code) = out(&herd_with_herdr(
+        config.path(),
+        false,
+        &["rename", "old", "new"],
+    ));
+    assert_eq!((stdout.as_str(), code), ("", Some(1)), "{stderr}");
+    assert!(
+        stderr.starts_with("loopherd herd: refused: can't ask herdr whether a's tab is closed: "),
+        "{stderr}"
+    );
+    assert!(herds.join("old.toml").exists());
+
+    let (stdout, stderr, code) = out(&herd_with_herdr(
+        config.path(),
+        true,
+        &["rename", "old", "new"],
+    ));
+
+    assert_eq!((stderr.as_str(), code), ("", Some(0)), "{stdout}");
+    assert!(
+        stdout.contains("made old's runs new's in 1 ledger entry\nleft to you:\n"),
+        "{stdout}"
+    );
+    for args in [&["herds"][..], &["status", "--all"]] {
+        let shown = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+            .args(args)
+            .env("LOOPHERD_CONFIG_DIR", config.path())
+            .env("XDG_STATE_HOME", config.path().join("state"))
+            .env("PATH", fakes::path_with([config.path().join("bin")]))
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("LOOPHERD_BROKER_OF")
+            .output()
+            .unwrap();
+        let (stdout, stderr, _) = out(&shown);
+        assert!(stdout.contains("new"), "{args:?}: {stdout}{stderr}");
+        assert!(!stdout.contains("old"), "{args:?}: {stdout}{stderr}");
+    }
+}
