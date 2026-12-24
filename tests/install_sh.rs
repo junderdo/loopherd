@@ -505,6 +505,9 @@ fn without_cmp_rerunning_installs_again() {
     assert!(out.status.success(), "{said}");
     assert_ne!(dev_ino(&release.installed()), before);
     assert!(said.contains("installed /"), "{said}");
+    // Only the `command -v cmp` guard keeps the shell from complaining here.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("not found"), "{stderr}");
 }
 
 #[test]
