@@ -71,4 +71,20 @@ mod tests {
         let bufs = [IoSlice::new(b"one"), IoSlice::new(b"two")];
         assert_eq!(stream.write_vectored(&bufs).unwrap(), 6);
     }
+
+    #[test]
+    fn a_read_past_the_deadline_times_out_and_leaves_the_read_timeout_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"late").unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let before = tcp.read_timeout().unwrap();
+        let mut stream = DeadlineStream::new(tcp, Instant::now());
+
+        let late = stream.read(&mut [0; 4]).unwrap_err();
+
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stream.tcp.read_timeout().unwrap(), before);
+    }
 }
