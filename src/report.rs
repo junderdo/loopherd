@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::authority::{Moved, Step, move_all, move_back};
 use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
 use crate::platform::{Create, open_with_mode};
@@ -264,6 +265,9 @@ pub fn report(
 
 const DIR: &str = "reports";
 
+/// A mailbox's file in its member's own folder.
+const MAILBOX_FILE: &str = "mailbox.jsonl";
+
 /// The time of `name`'s latest report since its latest start, if it is a done
 /// report; an unreadable mailbox says none. A restart after a handoff in the
 /// run spawned at `spawned` doesn't end the search, and the handoff it
@@ -346,6 +350,13 @@ pub fn handoff_restart(before: &[Entry], spawned: &str) -> bool {
         })
 }
 
+/// What a [`Mailboxes::rename`] did.
+pub struct MovedMailboxes {
+    pub moved: Vec<Moved>,
+    /// Puts the mailboxes back, and how far each was read.
+    pub undo: Box<dyn FnOnce() -> Result<()>>,
+}
+
 /// The members' mailboxes and the cursors that read them.
 pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     /// Whether `name` has a mailbox in either layout.
@@ -383,6 +394,13 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>;
     /// The small per-member marks kept beside the mailboxes.
     fn marks(&self) -> Box<dyn Marks + '_>;
+    /// Moves the mailbox of each pair's first name to its second, as `step`
+    /// says, with how far each reader has read it, so nothing read comes back
+    /// as new and nothing unread is taken as read; refuses when the second
+    /// has one. Leaves the first's marks.
+    fn rename(&self, _names: &[(String, String)], _step: Step) -> Result<MovedMailboxes> {
+        bail!("this store can't rename a mailbox")
+    }
     /// Another handle on the same mailboxes, for a holder that outlives this borrow.
     fn shared(&self) -> std::sync::Arc<dyn Mailboxes>;
 }
@@ -473,6 +491,10 @@ impl Mailboxes for FileMailboxes {
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
         unread_wakes(&self.dir, names)
+    }
+
+    fn rename(&self, names: &[(String, String)], step: Step) -> Result<MovedMailboxes> {
+        rename(&self.dir, names, step)
     }
 
     fn marks(&self) -> Box<dyn Marks + '_> {
@@ -1005,7 +1027,7 @@ pub mod local {
 /// Where `name`'s reports are appended: a directory of its own under `dir`,
 /// so a sandbox can allow one agent's mailbox without the others.
 fn mailbox_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(name).join("mailbox.jsonl")
+    dir.join(name).join(MAILBOX_FILE)
 }
 
 /// Where older releases kept `name`'s mailbox. It no longer grows, and is
@@ -1017,6 +1039,109 @@ fn flat_mailbox_path(dir: &Path, name: &str) -> PathBuf {
 /// Whether `name` has a mailbox in either layout.
 fn has_mailbox(dir: &Path, name: &str) -> bool {
     mailbox_path(dir, name).exists() || flat_mailbox_path(dir, name).exists()
+}
+
+fn rename(dir: &Path, names: &[(String, String)], step: Step) -> Result<MovedMailboxes> {
+    let mut pairs = vec![];
+    for (from, to) in names {
+        // Removes only an empty folder, which holds no mailbox to keep.
+        let _ = fs::remove_dir(dir.join(to));
+        pairs.push((dir.join(from), dir.join(to)));
+        pairs.push((flat_mailbox_path(dir, from), flat_mailbox_path(dir, to)));
+    }
+    if step == Step::Check {
+        let moved = move_all(&pairs, step)?;
+        return Ok(MovedMailboxes {
+            moved,
+            undo: Box::new(|| Ok(())),
+        });
+    }
+    // Every wait comes before anything moves, and no reader sees it half done.
+    let mut cursors = vec![];
+    for cursor in Cursor::ALL {
+        if dir.join(cursor.file()).exists() {
+            let lock = cursor.lock(dir)?;
+            cursors.push((cursor, lock, cursor.load(dir)?));
+        }
+    }
+    let saved: Vec<_> = cursors
+        .iter()
+        .map(|(cursor, _, offsets)| (*cursor, offsets.of(names)))
+        .collect();
+    let mut rename = || {
+        for (cursor, _, offsets) in &mut cursors {
+            if offsets.forget_removed(dir, names) {
+                cursor.save(dir, offsets)?;
+            }
+        }
+        let moved = move_all(&pairs, step)?;
+        let renamed =
+            cursors
+                .iter_mut()
+                .try_for_each(|(cursor, _, offsets)| match offsets.rename(names) {
+                    true => cursor.save(dir, offsets),
+                    false => Ok(()),
+                });
+        match renamed {
+            Ok(()) => Ok(moved),
+            Err(e) => Err(match move_back(&moved) {
+                Ok(()) => e,
+                Err(left) => e.context(format!("{left:#}")),
+            }),
+        }
+    };
+    let moved = match rename() {
+        Ok(moved) => moved,
+        Err(e) => {
+            drop(cursors);
+            return Err(match restore_offsets(dir, names, &saved) {
+                Ok(()) => e,
+                Err(left) => e.context(format!("{left:#}")),
+            });
+        }
+    };
+    let (dir, names, back) = (dir.to_path_buf(), names.to_vec(), moved.clone());
+    Ok(MovedMailboxes {
+        moved,
+        undo: Box::new(move || {
+            let offsets = restore_offsets(&dir, &names, &saved);
+            move_back(&back).and(offsets)
+        }),
+    })
+}
+
+/// Makes each cursor's offsets of `names`, old and new, `saved`'s again.
+fn restore_offsets(
+    dir: &Path,
+    names: &[(String, String)],
+    saved: &[(Cursor, Offsets)],
+) -> Result<()> {
+    for (cursor, saved) in saved {
+        let _lock = cursor.lock(dir)?;
+        let mut offsets = cursor.load(dir)?;
+        if offsets.of(names).0 == saved.0 {
+            continue;
+        }
+        for key in offset_keys(names) {
+            offsets.0.remove(&key);
+        }
+        offsets.0.extend(saved.0.clone());
+        cursor.save(dir, &offsets)?;
+    }
+    Ok(())
+}
+
+/// The offsets' key for `name`'s flat mailbox, then for the one in its folder.
+fn mailbox_keys(name: &str) -> [String; 2] {
+    [name.to_string(), format!("{name}/{MAILBOX_FILE}")]
+}
+
+/// Every key the offsets of `names`' mailboxes, old and new, can have.
+fn offset_keys(names: &[(String, String)]) -> impl Iterator<Item = String> {
+    names
+        .iter()
+        .flat_map(|(from, to)| [from, to])
+        .flat_map(|name| mailbox_keys(name))
 }
 
 /// The files holding `name`'s mailbox, for messages: those that exist, or
@@ -1607,7 +1732,7 @@ fn segments(dir: &Path, name: &str) -> Result<(Vec<Segment>, Option<anyhow::Erro
     }
     if !flat.exists() || path.exists() {
         // Agent names hold no `/`, so this key can't be another agent's.
-        let key = format!("{name}/mailbox.jsonl");
+        let key = format!("{name}/{MAILBOX_FILE}");
         found.push(read(&path, key, MailboxFile::Current)?);
     }
     Ok((found, warning))
@@ -1764,7 +1889,48 @@ enum Cursor {
 #[derive(Default, Serialize, Deserialize)]
 struct Offsets(BTreeMap<String, usize>);
 
+impl Offsets {
+    /// Those of `names`' mailboxes, old and new.
+    fn of(&self, names: &[(String, String)]) -> Offsets {
+        let held = offset_keys(names).filter_map(|key| self.0.get_key_value(&key));
+        Offsets(held.map(|(key, read)| (key.clone(), *read)).collect())
+    }
+
+    /// Drops each new name's offset into a mailbox no longer there, which
+    /// would pass for how far the one moved there was read. Returns whether
+    /// it dropped any.
+    fn forget_removed(&mut self, dir: &Path, names: &[(String, String)]) -> bool {
+        let before = self.0.len();
+        for (_, to) in names {
+            let paths = [flat_mailbox_path(dir, to), mailbox_path(dir, to)];
+            for (key, path) in mailbox_keys(to).iter().zip(paths) {
+                if !path.exists() {
+                    self.0.remove(key);
+                }
+            }
+        }
+        self.0.len() != before
+    }
+
+    /// Makes how far each old name's mailbox was read how far its new
+    /// name's was. Returns whether it changed any.
+    fn rename(&mut self, names: &[(String, String)]) -> bool {
+        let mut renamed = false;
+        for (from, to) in names {
+            for (from, to) in mailbox_keys(from).iter().zip(mailbox_keys(to)) {
+                if let Some(read) = self.0.remove(from) {
+                    self.0.insert(to, read);
+                    renamed = true;
+                }
+            }
+        }
+        renamed
+    }
+}
+
 impl Cursor {
+    const ALL: [Cursor; 3] = [Cursor::Reports, Cursor::Watch, Cursor::Done];
+
     fn file(self) -> &'static str {
         match self {
             Cursor::Reports => ".cursor",

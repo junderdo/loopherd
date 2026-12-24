@@ -303,6 +303,24 @@ pub trait Ledger {
         herd: &str,
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd>;
+    /// Makes every run of `old`, current or in an entry's `earlier`, `new`'s,
+    /// read fresh under the ledger lock, and renames `lead`'s entry, its
+    /// earlier runs with it, from its first name to its second. Refuses,
+    /// changing nothing, while any entry of `old` is not retired, or when
+    /// `new` has a run, unless `resumed`, when those are the renamed herd's,
+    /// or the lead's new name an entry. Runs `before` while holding the lock,
+    /// once nothing refuses, and saves nothing when it fails. Returns how
+    /// many entries hold a run renamed.
+    fn rename_herd(
+        &mut self,
+        old: &str,
+        _new: &str,
+        _lead: Option<(&str, &str)>,
+        _resumed: bool,
+        _before: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        anyhow::bail!("this ledger can't rename {old}")
+    }
     /// Removes `name`'s entry and its earlier runs; one not there is already removed.
     fn remove(&mut self, name: &str) -> Result<()> {
         anyhow::bail!("this ledger can't remove {name}")
@@ -426,6 +444,56 @@ fn remove_herd_from(
         entries.extend(without_herd(record, herd).map(|r| (name.clone(), r)));
     }
     Ok(removed)
+}
+
+fn rename_herd_in(
+    entries: &mut BTreeMap<String, AgentRecord>,
+    old: &str,
+    new: &str,
+    lead: Option<(&str, &str)>,
+    resumed: bool,
+    before: &mut dyn FnMut() -> Result<()>,
+) -> Result<usize> {
+    let live = live_in_herd(entries, old);
+    if !live.is_empty() {
+        anyhow::bail!("refused: not retired: {}", live.join(", "));
+    }
+    let taken = herd_runs(entries, new);
+    if !resumed && let Some(name) = taken.gone.iter().chain(&taken.trimmed).next() {
+        anyhow::bail!(
+            "refused: {name} still holds a run of an earlier herd {new}; loopherd herd remove {new} clears it"
+        );
+    }
+    let lead = lead.filter(|(from, _)| entries.contains_key(*from));
+    if let Some((_, to)) = lead
+        && entries.contains_key(to)
+    {
+        anyhow::bail!("refused: {to} is already in the ledger");
+    }
+    before()?;
+    let mut held = 0;
+    for record in entries.values_mut() {
+        let mut renamed = false;
+        for run in
+            std::iter::once(&mut record.herd).chain(record.earlier.iter_mut().map(|r| &mut r.herd))
+        {
+            if run.as_deref() == Some(old) {
+                *run = Some(new.into());
+                renamed = true;
+            }
+        }
+        held += usize::from(renamed);
+    }
+    if let Some((from, to)) = lead {
+        let mut record = entries.remove(from).expect("the lead's entry exists");
+        for run in
+            std::iter::once(&mut record.name).chain(record.earlier.iter_mut().map(|r| &mut r.name))
+        {
+            *run = to.into();
+        }
+        entries.insert(to.into(), record);
+    }
+    Ok(held)
 }
 
 /// A JSON file of entries keyed by agent name.
@@ -640,6 +708,23 @@ impl Ledger for FileLedger {
         Ok(removed)
     }
 
+    fn rename_herd(
+        &mut self,
+        old: &str,
+        new: &str,
+        lead: Option<(&str, &str)>,
+        resumed: bool,
+        before: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        let _lock = self.lock()?;
+        let mut entries = self.load()?;
+        let held = rename_herd_in(&mut entries, old, new, lead, resumed, before)?;
+        if held > 0 {
+            self.save(&entries)?;
+        }
+        Ok(held)
+    }
+
     fn remove(&mut self, name: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut entries = self.load()?;
@@ -697,6 +782,17 @@ impl Ledger for MemLedger {
         before: &mut dyn FnMut(&[String]) -> Result<()>,
     ) -> Result<RemovedHerd> {
         remove_herd_from(&mut self.0, herd, before)
+    }
+
+    fn rename_herd(
+        &mut self,
+        old: &str,
+        new: &str,
+        lead: Option<(&str, &str)>,
+        resumed: bool,
+        before: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        rename_herd_in(&mut self.0, old, new, lead, resumed, before)
     }
 
     fn remove(&mut self, name: &str) -> Result<()> {

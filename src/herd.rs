@@ -23,11 +23,13 @@ mod edit;
 mod files;
 pub mod gh_account;
 mod remove;
+mod rename;
 mod upgrade;
 
 pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
 pub use remove::{Records, Removal, remove};
+pub use rename::rename;
 pub use upgrade::{
     Members, NewTemplate, OnApply, RepoEdit, RepoSetup, RoutedQueue, SQUASH_MERGE, Upgrade,
     add_declined, new_features, pending, upgrade,

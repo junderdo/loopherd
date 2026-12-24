@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use crate::authority::{Emptied, Handoffs, Stored};
+use crate::authority::{Emptied, Handoffs, Moved, Step, Stored, move_all};
 use crate::report::{open_plain, plain_file_to_read};
 
 /// The handoffs in a state dir on this machine.
@@ -92,6 +92,18 @@ impl Handoffs for FileHandoffs {
             }
         }
         Ok(Emptied::Removed(stored.to_string()))
+    }
+
+    fn rename(&self, from: &str, to: &str, step: Step) -> Result<Vec<Moved>> {
+        let state = &self.state;
+        // Removes only an empty folder, which holds no handoff to keep.
+        let _ = fs::remove_dir(dir(state, to));
+        let pairs = [
+            (dir(state, from), dir(state, to)),
+            (flat(state, from), flat(state, to)),
+            (flat_prev(state, from), flat_prev(state, to)),
+        ];
+        move_all(&pairs, step)
     }
 }
 

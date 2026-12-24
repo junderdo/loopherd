@@ -478,8 +478,8 @@ change herd files, run only on the host, and refuse here, naming the host:
 loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-The others are `view`, `init` and `herd set`, `unset`, `upgrade` and
-`remove`.
+The others are `view`, `init` and `herd set`, `unset`, `upgrade`, `remove`
+and `rename`.
 
 `read` prints the screen of a member this machine hosts, offline too. A
 member's screen never leaves its host, so for one hosted elsewhere it

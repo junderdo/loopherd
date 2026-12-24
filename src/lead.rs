@@ -1876,12 +1876,13 @@ mod tests {
         "Bash(loopherd update)",
     ];
 
-    const HUMAN_ONLY_COMMANDS: [&str; 16] = [
+    const HUMAN_ONLY_COMMANDS: [&str; 17] = [
         "pause",
         "resume",
         "herd set",
         "herd unset",
         "herd remove",
+        "herd rename",
         "config",
         "setup",
         "lead-defaults",

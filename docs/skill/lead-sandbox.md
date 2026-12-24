@@ -68,7 +68,7 @@ another tool.
 ## Herd files and config
 
 Herd files and loopherd's config are the human's. The hook always
-denies `loopherd herd set`, `unset` and `remove` in your pane, and also
+denies `loopherd herd set`, `unset`, `remove` and `rename` in your pane, and also
 `loopherd lead-defaults --set`, `loopherd config set` and `unset`,
 `loopherd setup`, and `scripts/install --lead-defaults`, `--context` or
 `--revive-on-startup`, whatever your switches, so you can't loosen your
