@@ -3259,7 +3259,7 @@ pub fn start(paths: &Paths, lead: &str) -> Result<bool> {
         paths,
         lead,
         std::env::current_exe(),
-        &|path| path.exists(),
+        &spawnable,
         &mut |exe| spawn(paths, lead, exe).map(|_| ()),
     )
 }
@@ -3279,10 +3279,10 @@ fn start_from(
     })
 }
 
-/// This binary, or once a reinstall has moved a new one over it, the file now at its
-/// path, or `loopherd` on PATH when that is gone too.
+/// This binary, or once a reinstall has moved a new one over it, the executable file now
+/// at its path, or `loopherd` on PATH when there is none.
 pub fn runnable_exe() -> Result<PathBuf> {
-    runnable_from(std::env::current_exe(), &|path| path.exists())
+    runnable_from(std::env::current_exe(), &spawnable)
 }
 
 fn runnable_from(
@@ -3296,11 +3296,30 @@ fn runnable_from(
 }
 
 fn runnable(exe: PathBuf, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
-    match exe.to_string_lossy().strip_suffix(DELETED) {
-        Some(path) if exists(Path::new(path)) => path.into(),
+    match replaced_path(&exe) {
+        Some(path) if exists(path) => path.into(),
         Some(_) => PathBuf::from("loopherd"),
         None => exe,
     }
+}
+
+/// Whether a spawn of the file at `path` can run it: an install caught half done
+/// may leave an empty one.
+fn spawnable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && crate::platform::executable(&m))
+}
+
+/// The path `exe` had before a reinstall renamed over it, or `None` when none did.
+fn replaced_path(exe: &Path) -> Option<&Path> {
+    let path = exe
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(DELETED.as_bytes())?;
+    // SAFETY: the bytes are an OsStr's, cut just before DELETED, which is non-empty UTF-8.
+    Some(Path::new(unsafe {
+        OsStr::from_encoded_bytes_unchecked(path)
+    }))
 }
 
 /// What Linux appends to `current_exe` once a reinstall renamed over the running file.
@@ -3329,10 +3348,7 @@ pub fn origin() -> Option<Origin> {
         return Some(moved);
     }
     let exe = std::env::current_exe().ok()?;
-    let path = match exe.to_string_lossy().strip_suffix(DELETED) {
-        Some(path) => path.into(),
-        None => exe,
-    };
+    let path = replaced_path(&exe).map(Path::to_path_buf).unwrap_or(exe);
     Some(Origin {
         path,
         moved_onto: None,
@@ -5020,6 +5036,84 @@ mod tests {
 
         assert!(started.unwrap());
         assert_eq!(spawned, [PathBuf::from("/repo/target/release/loopherd")]);
+    }
+
+    #[test]
+    fn a_replaced_binary_at_a_non_utf8_path_runs_as_the_reinstalled_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let replaced = PathBuf::from(OsStr::from_bytes(b"/home/\xff/loopherd (deleted)"));
+        let here = PathBuf::from(OsStr::from_bytes(b"/home/\xff/loopherd"));
+
+        assert_eq!(runnable(replaced, &|path| path == here), here);
+    }
+
+    #[test]
+    fn only_an_executable_file_at_a_replaced_binarys_path_runs_in_its_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        crate::test_fakes::executable(&at("installed"), "#!/bin/sh\n");
+        crate::test_fakes::executable(&at("empty"), "");
+        std::fs::create_dir(at("folder")).unwrap();
+        std::fs::write(at("plain"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(at("plain"), PermissionsExt::from_mode(0o644)).unwrap();
+        let runs = |name: &str| runnable(at(&format!("{name} (deleted)")), &spawnable);
+
+        assert_eq!(runs("installed"), at("installed"));
+        for name in ["empty", "folder", "plain", "missing"] {
+            assert_eq!(runs(name), PathBuf::from("loopherd"), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const REPLACED_BY: &str = "LOOPHERD_TEST_REPLACED_BY";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_in_a_process_whose_binary_was_replaced_runs_the_reinstalled_file() {
+        let world = World::new();
+        // Beside the test binary, as a hard link can't cross filesystems.
+        let exe = std::env::current_exe().unwrap();
+        let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let running = bin.path().join("loopherd");
+        std::fs::hard_link(&exe, &running).unwrap();
+        let reinstalled = bin.path().join("reinstalled");
+        crate::test_fakes::executable(&reinstalled, "#!/bin/sh\necho \"$0 $*\" > \"$0.ran\"\n");
+
+        let out = std::process::Command::new(&running)
+            .args([
+                "--exact",
+                "--nocapture",
+                "broker::tests::start_after_replacing_this_binary_in_child",
+            ])
+            .env(REPLACED_BY, &reinstalled)
+            .env("XDG_STATE_HOME", world.dir.path())
+            .env("LOOPHERD_CONFIG_DIR", world.dir.path())
+            // So a wrong fallback finds no installed loopherd to run.
+            .env("PATH", world.dir.path())
+            .output()
+            .unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        let ran = std::fs::read_to_string(bin.path().join("loopherd.ran"));
+        let expected = format!("{} broker lead-h\n", running.display());
+        assert_eq!(ran.ok(), Some(expected), "{out:?}");
+    }
+
+    /// Run by the test above in a process of its own, whose binary it replaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_after_replacing_this_binary_in_child() {
+        let Some(reinstalled) = std::env::var_os(REPLACED_BY) else {
+            return;
+        };
+        let state = std::env::var_os("XDG_STATE_HOME").unwrap();
+        std::fs::rename(reinstalled, std::env::current_exe().unwrap()).unwrap();
+
+        let started = start(&Paths::under(Path::new(&state)), "lead-h");
+
+        // The script takes no lock, so it reads as a broker that exited.
+        println!("{started:?}");
     }
 
     #[test]
