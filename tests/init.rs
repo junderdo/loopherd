@@ -9081,6 +9081,29 @@ fn diff_notes_on_stderr_why_it_drops_a_groom_template_a_too_long_herd_name_has_n
         "{}",
         text(&out.stdout)
     );
+    // The name is too long for these two as well, but the herd never had them.
+    for unrecorded in ["[template.wayfinding]", "[template.grill-batch]"] {
+        assert!(
+            !text(&out.stderr).contains(unrecorded),
+            "{unrecorded}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn diff_notes_nothing_for_templates_a_too_long_herd_name_has_no_room_for_but_never_had() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--herd", "widgets-platform-0123456789"]));
+
+    let out = fixture.init(&["--diff", "--herd", "widgets-platform-0123456789"]);
+
+    assert_ok(&out);
+    assert!(
+        !text(&out.stderr).contains("note:"),
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 #[test]
