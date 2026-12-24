@@ -1,0 +1,36 @@
+[38;2;217;119;87m[1m✻[22m[39m [1mShepherd[22m [38;2;127;132;156m· ~/loopherd[39m
+
+[48;2;49;50;68m[38;2;127;132;156m❯[39m how is the herd doing?                                      [0m
+
+[38;2;166;227;161m●[39m [1mBash[22m(loopherd status)
+[38;2;127;132;156m  ⎿  loopherd-cards · 5/5 slots[39m
+[38;2;127;132;156m     lead done, 3 members done, 2 working[39m
+
+● All 5 slots are full and nothing waits on you.
+  
+  [1mDone[22m     lh-519, lh-542 and lh-545
+  [1mWorking[22m  lh-432 and lh-553
+
+● lh-519's PR is ready to verify: it changes one test, and
+  10 full runs in a row pass. I'm giving it to a reviewer.
+
+[38;2;166;227;161m●[39m [1mBash[22m(loopherd reports lh-519)
+[38;2;127;132;156m  ⎿  done  github.com/junderdo/loopherd/pull/428[39m
+
+[38;2;166;227;161m●[39m [1mreviewer[22m(Review PR 428)
+[38;2;127;132;156m  ⎿  No blocking findings[39m
+
+● PR 428 passes review. The lead has merge on, so it gates
+  and merges it, then feeds the next card into the slot.
+
+[48;2;49;50;68m[38;2;127;132;156m❯[39m good. keep watching                                         [0m
+
+[38;2;166;227;161m●[39m [1mBash[22m(loopherd watch)
+[38;2;127;132;156m  ⎿  Running in the background[39m
+
+● Watching. I'll speak up when a member asks something,
+  stalls, or finishes.
+
+[38;2;127;132;156m──────────────────────────────────────────────────────────────[39m
+[38;2;127;132;156m❯[39m [7m [27m
+[38;2;127;132;156m──────────────────────────────────────────────────────────────[39m
