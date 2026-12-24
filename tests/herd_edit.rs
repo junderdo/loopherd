@@ -234,7 +234,7 @@ fn herd_rename_stopped_while_it_waits_for_the_herds_lock_has_changed_nothing() {
     let pause = r#"{"since":"2026-12-01T00:00:00Z","reason":null}"#;
     fs::write(state.join("paused/old"), pause).unwrap();
     let lock = fs::File::create(herds.join(".herds.lock")).unwrap();
-    lock.lock().unwrap();
+    lock.try_lock().unwrap();
 
     let mut rename = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .args(["herd", "rename", "old", "new"])
