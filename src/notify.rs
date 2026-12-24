@@ -970,12 +970,10 @@ fn url_without_credentials(word: &str, names: Names) -> Option<String> {
         Some((_, host)) => ("[redacted]@", host),
         None => ("", authority),
     };
-    let port = host.split_once(':').map_or("", |(_, port)| port);
     let (path, query) = after.split_at(after.find(['?', '#']).unwrap_or(after.len()));
     let kept = format!("{scheme}://{host}{path}");
     if looks_like_a_secret(scheme)
-        || port.len() > 5
-        || !port.chars().all(|c| c.is_ascii_digit())
+        || !is_host_and_port(host)
         || path.contains("://")
         || path.contains([';', '='])
         || names.find_a_secret(&kept)
@@ -1005,6 +1003,26 @@ fn url_without_credentials(word: &str, names: Names) -> Option<String> {
         url.push_str("[redacted]");
     }
     Some(url)
+}
+
+/// Whether what follows `host`'s name, or its bracketed IPv6 address, is only a port, if
+/// anything: `x.example`, `x.example:8080`, `[::1]:8080`.
+fn is_host_and_port(host: &str) -> bool {
+    let after = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, after)) if address.chars().all(is_ipv6_char) => after,
+            _ => return false,
+        },
+        None => &host[host.find(':').unwrap_or(host.len())..],
+    };
+    after.is_empty()
+        || after
+            .strip_prefix(':')
+            .is_some_and(|port| port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_ipv6_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || c == ':' || c == '.'
 }
 
 /// `param` of a URL that holds a credential, whole only when its value is plain: a
@@ -1068,8 +1086,10 @@ impl Names {
 }
 
 /// Words that, beside [`SECRET_KEYS`], say a text is about a credential.
-const KEY_MENTIONS: [&str; 8] = [
+const KEY_MENTIONS: [&str; 10] = [
     "pwd",
+    "pgpass",
+    "passcode",
     "creds",
     "login",
     "sig",
@@ -1080,13 +1100,26 @@ const KEY_MENTIONS: [&str; 8] = [
 ];
 
 /// Whether `text` names a credential anywhere, in any spelling: `Invalid API keys`,
-/// `Unauthorized`, `curl -u`. `session` alone doesn't count, as Claude's sessions are
-/// named by it.
+/// `Unauthorized`, `DB_PASS`, `curl -u`. `pass`, `pw` and `session` count only right
+/// before `:` or `=`: tests pass, and Claude's sessions are named by `in session <uuid>`.
 fn mentions_a_key(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    SECRET_KEYS.iter().any(|key| lower.contains(key))
+    let normalized = normalized(text);
+    let separated_key = normalized.match_indices([':', '=']).any(|(at, _)| {
+        let left = normalized[..at].trim_end_matches(|c| {
+            c == ' ' || c == '\t' || c == '`' || c == '*' || QUOTES.contains(&c)
+        });
+        let name = left.rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+        name.is_some_and(|name| name == "session" || PASSWORD_SHORTHANDS.contains(&name))
+    });
+    let words = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    separated_key
+        || normalized
+            .split(words)
+            .any(|name| name.ends_with("_pass") || name.ends_with("_pw"))
+        || SECRET_KEYS.iter().any(|key| lower.contains(key))
         || text.split_whitespace().any(|w| w == "-u" || w == "--user")
-        || normalized(text)
+        || normalized
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| {
                 let author = part.starts_with("author") && !part.starts_with("authoriz");
@@ -1798,6 +1831,18 @@ mod tests {
                 "open https://x.example/?next=https://u:pw@y.example/&token=abc now",
                 "open https://x.example/?next=[redacted]&token=[redacted] now",
             ),
+            (
+                "GET https://[::1]:8080/a?token=abc failed",
+                "GET https://[::1]:8080/a?token=[redacted] failed",
+            ),
+            (
+                "GET https://[2001:db8::1]/api/v1?token=abc failed",
+                "GET https://[2001:db8::1]/api/v1?token=[redacted] failed",
+            ),
+            (
+                "GET http://u:pw@[fd7a:115c:a1e0::1]:7777/v1/herds?token=abc failed",
+                "GET http://[redacted]@[fd7a:115c:a1e0::1]:7777/v1/herds?token=[redacted] failed",
+            ),
         ] {
             assert_eq!(without_secrets(text), shown, "{text}");
             assert_eq!(text_sent(text), shown, "{text}");
@@ -1896,6 +1941,16 @@ mod tests {
             "curl -u ID:x-oauth-basic failed",
             "login ID:hunter22",
             "session ID, its cookie expired",
+            "the pass:\nID",
+            "db pw:\nID",
+            "pass = \nID",
+            "{\"pass\":\nID",
+            "session:\nID",
+            "session =\nID",
+            "DB_PASS: ID",
+            "DB_PASS\nID",
+            "PGPASS: ID",
+            "passcode: ID",
         ] {
             for id in [SHA, UUID, "jeffs-macbook-pro-m3-max-3f2a8b1c-0001"] {
                 let shown = without_secrets(&text.replace("ID", id));
@@ -1905,6 +1960,8 @@ mod tests {
         for text in [
             "the author of ID, by monk",
             "authority: wrote ID in session 3",
+            "ID: tests pass",
+            "tests pass at ID\n=== done",
         ] {
             let text = text.replace("ID", SHA);
             assert_eq!(without_secrets(&text), text);
@@ -1958,6 +2015,10 @@ mod tests {
             "https://u:pa,ss@x.example/a?token=abc",
             "https://to,ken@x.example/a?token=abc",
             "https://x.example:hunter22/a?token=abc",
+            "https://[::1]:hunter22/a?token=abc",
+            "https://[::1]hunter22/a?token=abc",
+            "https://[hunter22]/a?token=abc",
+            "https://[::1/a?token=abc",
             "https://x.example/a;pin=1234?token=abc",
             "https://x.example/Zk3v9QxT7b%2FLm2RpW8sYd%2BuT9sWq2?token=abc",
             "https://x.example/a,https://u:pw@y.example/?token=abc",
