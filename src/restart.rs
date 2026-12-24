@@ -261,6 +261,7 @@ fn clear(
 ) -> Result<String> {
     let name = req.name;
     let old_live = old.as_deref().map(req.live);
+    count_clear(req.state, name)?;
     herdr.prompt(name, "/clear")?;
     let new = wait_for_new_session(ledger, name, old.as_deref(), old_live, req);
     if let Err(e) = &new {
@@ -415,6 +416,7 @@ fn poll_then_restart(
     // Room for a running restart to settle before the waiter stops on it.
     let busy_deadline = deadline + 2 * req.settle_timeout;
     let mut saw_busy = false;
+    let clears_before = clears_sent(req.state, name)?;
     let gave_up = |waiting: &str| {
         format!(
             "self-restart gave up after {}: {waiting}. Its handoff is still in place; run loopherd restart {name} once it's finished.",
@@ -425,7 +427,11 @@ fn poll_then_restart(
         if saw_busy {
             // Locked, so the handoff check can't race the other restart's rename.
             match take(req.state, name, "restart")? {
-                Some(_free) if last_held_by_revive(req.state, name) => {
+                // A restart that sent /clear and failed may have come before the revive.
+                Some(_free)
+                    if last_held_by_revive(req.state, name)
+                        && clears_sent(req.state, name)? == clears_before =>
+                {
                     saw_busy = false;
                     continue;
                 }
@@ -699,6 +705,29 @@ fn clear_revive_mark(state: &Path, name: &str) -> Result<()> {
 
 fn revive_mark(state: &Path, name: &str) -> PathBuf {
     state.join("restarts").join(format!("{name}.revive"))
+}
+
+/// Counts a `/clear` about to be sent to `name`, under its restart lock. A
+/// later revive's mark doesn't hide it from a waiter.
+fn count_clear(state: &Path, name: &str) -> Result<()> {
+    let path = clears(state, name);
+    crate::lock::open(&path)
+        .and_then(|file| file.set_len(file.metadata()?.len() + 1))
+        .with_context(|| format!("count a /clear in {}", path.display()))
+}
+
+/// How many `/clear`s restarts have sent `name`: its count file's length.
+fn clears_sent(state: &Path, name: &str) -> Result<u64> {
+    let path = clears(state, name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(count) => Ok(count.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn clears(state: &Path, name: &str) -> PathBuf {
+    state.join("restarts").join(format!("{name}.clears"))
 }
 
 const CLEAR_DIALOG: &str = "/clear acts on the main conversation";
@@ -3646,6 +3675,59 @@ mod tests {
             ),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_revive_after_a_restart_that_sent_clear_and_failed_leaves_the_waiter_stopping_on_it() {
+        let w = World::new();
+        w.handed_off();
+        let running = take(w.state.path(), "lh-1", "restart").unwrap().unwrap();
+        let running = std::cell::Cell::new(Some(running));
+        let restart_fails_then_revive_runs = || {
+            if let Some(running) = running.take() {
+                drop(running);
+                let (timed_out, _) = w.restart(false, false);
+                timed_out.unwrap_err();
+                drop(take_for_revive(w.state.path(), "lh-1").unwrap().unwrap());
+            }
+        };
+        let waited = w.wait_paced(
+            Duration::from_secs(5),
+            false,
+            None,
+            &restart_fails_then_revive_runs,
+            &|| {},
+        );
+        assert_eq!(w.herdr.prompts(), [("lh-1".into(), "/clear".into())]);
+        assert!(matches!(waited.unwrap(), Waited::GaveUp));
+        let notes = w.notes();
+        assert!(
+            notes[0].starts_with(
+                "self-restart stopped: another restart of lh-1 ended without using its handoff"
+            ),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_clear_sent_before_the_waiter_began_doesnt_stop_its_retry_after_a_revive() {
+        let w = World::new();
+        w.handed_off();
+        let (timed_out, _) = w.restart(false, false);
+        timed_out.unwrap_err();
+        let revive = take_for_revive(w.state.path(), "lh-1").unwrap().unwrap();
+        let revive = std::cell::Cell::new(Some(revive));
+        let revive_lets_go = || drop(revive.take());
+        // The waiter's ledger counts the earlier /clear as landed, so its own times out.
+        let waited = w.wait_paced(Duration::from_secs(5), false, None, &revive_lets_go, &|| {});
+        assert!(matches!(waited.unwrap(), Waited::GaveUp));
+        let clears = w
+            .herdr
+            .prompts()
+            .iter()
+            .filter(|(_, t)| t == "/clear")
+            .count();
+        assert_eq!(clears, 2, "the waiter didn't retry: {:?}", w.notes());
     }
 
     #[test]
