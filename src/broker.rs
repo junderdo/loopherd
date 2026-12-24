@@ -883,7 +883,8 @@ pub fn gated_base(out: &str) -> Option<&str> {
         Some(merged)
     })?;
     let (_, base_sha) = merged.split_once(' ')?;
-    base_sha.split_once(':').map(|(base_sha, _)| base_sha)
+    let (base_sha, _) = base_sha.split_once(':')?;
+    is_sha(base_sha).then_some(base_sha)
 }
 
 /// Why `sha`'s changes to `lockable` paths fail the gate: any its member
@@ -12516,6 +12517,85 @@ mod tests {
         let (woken, _) = mailboxes.history(&crate::land::mailbox("lead-h")).unwrap();
         assert_eq!(woken, vec![]);
         broker.join().unwrap();
+    }
+
+    #[test]
+    fn a_land_whose_gate_passes_without_naming_its_base_wakes_the_lead_and_merges_nothing() {
+        let (world, _) = gating_world(&["true"]);
+        edit_herd(&world, |text| format!("{text}merge = true\n"));
+        let head = push_file(&world, "feat/x", "from-pr");
+        let (_held, broker) = answering(
+            &world,
+            vec![Reply::Done {
+                out: format!("gate {head}: pass"),
+                err: String::new(),
+                code: 0,
+            }],
+        );
+        let github = GreenPr {
+            head: head.clone(),
+            base: head.clone(),
+            merged: Mutex::new(vec![]),
+        };
+        let ledger = world.ledger();
+        let mailboxes = crate::report::FileMailboxes::in_state(world.paths.state_dir());
+        let created = ledger.entries().unwrap()["lead-h"].created.clone();
+        let mut lead_side = crate::land::BrokerHerd {
+            paths: &world.paths,
+            ledger: &ledger,
+            mailboxes: &mailboxes,
+            lead: "lead-h",
+            created: &created,
+            herd: "h",
+        };
+
+        let ending = crate::land::land(
+            12,
+            &head,
+            &github,
+            &mut lead_side,
+            &mut Instantly(Duration::ZERO),
+        );
+
+        let why = format!(
+            "PR 12 at {}: its gate passed without naming the base it merged with: \
+             gate {head}: pass; not merged",
+            &head[..12]
+        );
+        assert_eq!(ending, crate::land::Ending::Woke(why.clone()));
+        assert_eq!(*github.merged.lock().unwrap(), Vec::<u64>::new());
+        let (woken, _) = mailboxes.history(&crate::land::mailbox("lead-h")).unwrap();
+        assert_eq!(
+            woken.into_iter().map(|e| e.body).collect::<Vec<_>>(),
+            [Body::report(Kind::Land, &why)]
+        );
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn a_gate_s_answer_names_the_base_commit_it_merged_with_or_none() {
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        const BASE: &str = "b000000000000000000000000000000000000000";
+        let main = checked_line(HEAD, "origin/main", BASE);
+        let parent = checked_line(HEAD, "origin/feat/parent", BASE);
+        let no_sha = format!("gate {HEAD} merged with origin/main");
+        let cases = [
+            (format!("{main}: pass"), Some(BASE)),
+            (format!("warning: left a: b\n{main}: pass"), Some(BASE)),
+            (
+                format!("{main}: failed: `cargo test` exit 101\nerror: x"),
+                Some(BASE),
+            ),
+            (format!("{parent}: pass"), Some(BASE)),
+            (main.clone(), None),
+            (format!("{no_sha}: pass"), None),
+            (format!("{no_sha} : pass"), None),
+            (format!("gate {HEAD}: pass"), None),
+            (String::new(), None),
+        ];
+        for (out, base) in cases {
+            assert_eq!(gated_base(&out), base, "{out:?}");
+        }
     }
 
     #[test]

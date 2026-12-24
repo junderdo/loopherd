@@ -163,6 +163,8 @@ pub enum Gated {
     Passed {
         base: String,
     },
+    /// Passed, but its answer, held here, names no base commit.
+    PassedBaseless(String),
     Failed(String),
     /// The broker refused the gate.
     Unrun(String),
@@ -324,6 +326,9 @@ fn gate(
 ) -> Result<String, Waited> {
     match retried(herd, clock, |h| h.gate(sha, base)) {
         Retried::Done(Gated::Passed { base }) => Ok(base),
+        Retried::Done(Gated::PassedBaseless(out)) => Err(Waited::Woken(format!(
+            "its gate passed without naming the base it merged with: {out}"
+        ))),
         Retried::Done(Gated::Failed(out)) => Err(Waited::Woken(format!("its gate failed: {out}"))),
         Retried::Done(Gated::Unrun(why)) => {
             Err(Waited::Woken(format!("its gate didn't run: {why}")))
@@ -983,9 +988,7 @@ impl Herd for BrokerHerd<'_> {
         Ok(match self.call(&op)? {
             Ok((out, _, 0)) => match crate::broker::gated_base(&out) {
                 Some(base) => Gated::Passed { base: base.into() },
-                None => Gated::Interrupted(format!(
-                    "its broker passed it without naming the base it merged with: {out}"
-                )),
+                None => Gated::PassedBaseless(out.trim().to_string()),
             },
             Ok((out, err, _)) => Gated::Failed([out, err].join("\n").trim().to_string()),
             Err(Declined::Failed(why)) => Gated::Interrupted(why),

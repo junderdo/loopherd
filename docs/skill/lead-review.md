@@ -76,8 +76,10 @@ and what it says decides what's next:
   ran, or a gate interrupted before it decided. After you fix the cause:
   GitHub or the base's tip unreadable, checks unfinished after 6h, workflow
   runs cancelled before any check started, a gate your broker refused to
-  run, no broker to take the gate or the merge question for 6h, a land that
-  couldn't start, or a failed merge.
+  run, a gate that passed without naming its base (the shepherd's `loopherd
+  broker-restart <lead>` puts your broker on the installed loopherd), no
+  broker to take the gate or the merge question for 6h, a land that couldn't
+  start, or a failed merge.
 - **A question your broker refused to file:** ask it yourself, with the
   merge line the wake carries.
 - **No gate:** your herd file sets no `[lead] gate`, so land waited on the
