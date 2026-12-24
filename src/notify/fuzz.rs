@@ -184,6 +184,15 @@ fn seed_and_count() -> (u64, usize) {
     )
 }
 
+/// What `summary` keeps of `PLAIN`'s URL with a credential in its query. A base from
+/// before LH-1638 hid it whole, and it holds nothing secret.
+const KEPT_URL: &str = "https://x.io/?token=";
+
+/// `summary` with each [`KEPT_URL`] and the `[redacted]` after it as a word hidden whole.
+fn without_kept_urls(summary: &str) -> String {
+    summary.replace(&format!("{KEPT_URL}[redacted]"), "[redacted]")
+}
+
 /// Each word `summary` shows whole, without the punctuation a hidden value can leave
 /// glued on, counted; and the words in the token a cut line ends on.
 fn shown_words(summary: &str) -> (HashMap<&str, usize>, Vec<&str>) {
@@ -225,6 +234,8 @@ fn all_shown_words(summary: &str) -> HashMap<&str, usize> {
 /// isn't hidden, and lifting the head's cut too keeps a secret the base shows past its
 /// cut from excusing the head showing it where the base hid it.
 fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> {
+    let [head, head_uncut, base_uncut] = [head, head_uncut, base_uncut].map(without_kept_urls);
+    let (head, head_uncut, base_uncut) = (&head, &head_uncut, &base_uncut);
     let base = all_shown_words(base_uncut);
     let whole = all_shown_words(head_uncut)
         .into_iter()
@@ -233,6 +244,7 @@ fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> 
     let cut = shown_words(head)
         .1
         .into_iter()
+        .filter(|start| !KEPT_URL.starts_with(start))
         .filter(|start| !base.keys().any(|word| word.starts_with(start)));
     whole.chain(cut).map(String::from).collect()
 }
@@ -301,6 +313,18 @@ fn a_word_past_the_bases_cut_is_not_a_leak_but_one_its_rules_hid_is() {
         ),
         ["hunter22", "hun"]
     );
+}
+
+#[test]
+fn a_url_kept_without_its_credential_is_not_a_leak_but_its_credential_is() {
+    let base = "Open [redacted] ok";
+    let leaks = |head, head_uncut| shown_only_in(head, head_uncut, base);
+    let kept = "Open https://x.io/?token=[redacted] ok";
+    assert!(leaks(kept, kept).is_empty());
+    assert!(leaks("Open https://x.io/?tok…", kept).is_empty());
+    assert!(leaks("Open https://x.io/?token=[reda…", kept).is_empty());
+    let leaked = "Open https://x.io/?token=abc123 ok";
+    assert_eq!(leaks(leaked, leaked), ["https://x.io/?token=abc123"]);
 }
 
 #[test]

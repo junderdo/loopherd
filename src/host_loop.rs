@@ -327,11 +327,12 @@ mod tests {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herd::Paths;
-    use crate::herd_log::{InProcessLog, LogError};
+    use crate::herd_log::InProcessLog;
     use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
     use crate::ledger::Process;
     use crate::process::Procs;
     use crate::subagent_view::screens::MAIN_VIEW;
+    use crate::test_fakes::{Half, Panicking};
     use requests::People;
 
     const PANE: &str = "w9:p9";
@@ -426,47 +427,6 @@ mod tests {
             herdr.prompts(),
             [("lh-1".to_string(), "rebase".to_string())]
         );
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Half {
-        Runner,
-        Publisher,
-    }
-
-    /// A log that panics when the given half of the loop asks for its herds.
-    struct Panicking(Half);
-
-    impl HerdLog for Panicking {
-        fn append(
-            &self,
-            herd: &str,
-            _: &str,
-            _: Value,
-        ) -> Result<crate::herd_log::Appended, LogError> {
-            Err(LogError::UnknownHerd(herd.into()))
-        }
-
-        fn read_after(&self, _: &str, _: u64) -> Result<Vec<crate::herd_log::Event>, LogError> {
-            Ok(vec![])
-        }
-
-        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
-            Err(LogError::UnknownHerd(herd.into()))
-        }
-
-        fn herds(&self) -> Result<Vec<String>, LogError> {
-            let asking = match std::thread::current().name() {
-                Some("requests") => Half::Runner,
-                _ => Half::Publisher,
-            };
-            assert!(asking != self.0, "the log broke");
-            Ok(vec![])
-        }
-
-        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
-            Ok(())
-        }
     }
 
     /// Whether a loop whose `half` panics passes the panic on; an error if it's still running after 10 s.

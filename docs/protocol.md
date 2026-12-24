@@ -530,7 +530,9 @@ line per line. Its write ID is `authority:done-<seq>`, or
 A run may print what another program did, such as a failing queue source's
 error, so each word of a `message` that looks like a credential, or is the
 value of a key like `token` or `password`, is replaced by `[redacted]`
-([D423](decisions/D423.md)). This is best effort: a secret in a shape it
+([D423](decisions/D423.md)). A URL loses only its credentials, and a full
+commit SHA, a UUID or a write ID is kept unless a key marks it as a value
+([D483](decisions/D483.md)). This is best effort: a secret in a shape it
 doesn't know gets through, so a source shouldn't print its own. The answers
 to `herd_get`, `reserve` and the `shepherd_` verbs quote no other program and
 are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.

@@ -457,7 +457,8 @@ const MAX_TEXT: usize = 200;
 
 /// The question's first non-blank line, cut to [`MAX_TEXT`] characters, with each word
 /// that looks like a token, carries one (`token=abc`) or is a key's value replaced by
-/// `[redacted]`, and a URL's userinfo hidden. A key with a separator (`password:`,
+/// `[redacted]`. A URL that holds its own credentials keeps the rest
+/// ([`url_without_credentials`]). A key with a separator (`password:`,
 /// `password =`, `--password`) hides its value outright, to the end of its clause; any
 /// other mention of a key hides the next word only if it [looks like a
 /// secret](looks_like_a_secret), so a merge question naming `GITHUB_TOKEN` or "the auth
@@ -473,14 +474,14 @@ pub fn summary(question: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
     let words: Vec<&str> = first.split_whitespace().collect();
-    let (as_written, either) = both_readings(&words, token_shaped);
+    let (as_written, either) = both_readings(&words, Names::Hidden);
     let mut line = String::new();
     let mut room = MAX_TEXT;
     let mut cut = false;
     for (i, word) in words.iter().enumerate() {
         let space = if i == 0 { "" } else { " " };
-        let written = piece(space, word, as_written[i]);
-        let shown = piece(space, word, either[i]);
+        let written = piece(space, word, as_written[i], Names::Hidden);
+        let shown = piece(space, word, either[i], Names::Hidden);
         let length = written.chars().count();
         if length > room {
             match written == shown {
@@ -501,8 +502,8 @@ pub fn summary(question: &str) -> String {
 }
 
 /// `text` whole, spacing and line breaks kept, with what [`summary`] hides hidden
-/// in each line, except that a long name of plain words and numbers, such as the
-/// branch `fix-LH-1294-serve-request-runner`, is shown unless a key makes it a value.
+/// in each line, except the [names and ids](is_name_or_id) that only look like a
+/// token, such as a branch or a commit: those are shown unless a key makes one a value.
 pub fn without_secrets(text: &str) -> String {
     let lines: Vec<String> = text.split('\n').map(line_without_secrets).collect();
     lines.join("\n")
@@ -510,12 +511,12 @@ pub fn without_secrets(text: &str) -> String {
 
 fn line_without_secrets(line: &str) -> String {
     let words: Vec<&str> = line.split_whitespace().collect();
-    let (_, shown) = both_readings(&words, |word| token_shaped(word) && !is_plain_name(word));
+    let (_, shown) = both_readings(&words, Names::Shown);
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     for (word, shown) in words.iter().zip(shown) {
         let (space, from_word) = rest.split_at(rest.len() - rest.trim_start().len());
-        out.push_str(&piece(space, word, shown));
+        out.push_str(&piece(space, word, shown, Names::Shown));
         rest = &from_word[word.len()..];
     }
     out + rest
@@ -523,24 +524,30 @@ fn line_without_secrets(line: &str) -> String {
 
 /// How each of `words` is shown as written, and with what reading its non-ASCII
 /// quotes as ASCII ones hides hidden too.
-fn both_readings(words: &[&str], is_token: fn(&str) -> bool) -> (Vec<Shown>, Vec<Shown>) {
-    let as_written = redacted(words, is_token);
+fn both_readings(words: &[&str], names: Names) -> (Vec<Shown>, Vec<Shown>) {
+    let as_written = redacted(words, names);
     let ascii_quoted: Vec<String> = words.iter().map(|word| ascii_quoted(word)).collect();
     let ascii_quoted: Vec<&str> = ascii_quoted.iter().map(String::as_str).collect();
     let either = as_written
         .iter()
-        .zip(redacted(&ascii_quoted, is_token))
+        .zip(redacted(&ascii_quoted, names))
         .map(|pair| match pair {
-            (Shown::Word, shown) | (&shown, _) => shown,
+            (Shown::Word, shown) => shown,
+            (Shown::OwnSecret, Shown::Redacted(_) | Shown::Glued(_)) => Shown::redacted(),
+            (&shown, _) => shown,
         })
         .collect();
     (as_written, either)
 }
 
 /// The word as it adds to the line, with the `space` before it.
-fn piece(space: &str, word: &str, shown: Shown) -> String {
+fn piece(space: &str, word: &str, shown: Shown, names: Names) -> String {
     match shown {
         Shown::Word => format!("{space}{}", without_userinfo(word)),
+        Shown::OwnSecret => {
+            let url = url_without_credentials(word, names);
+            format!("{space}{}", url.as_deref().unwrap_or("[redacted]"))
+        }
         Shown::Redacted(end) => format!("{space}[redacted]{}", last_chars(word, end)),
         Shown::Glued(end) => last_chars(word, end).to_string(),
     }
@@ -566,11 +573,12 @@ fn last_chars(word: &str, count: usize) -> &str {
 }
 
 /// How each of `words` is shown, by the key and value rules.
-fn redacted(words: &[&str], is_token: fn(&str) -> bool) -> Vec<Shown> {
+fn redacted(words: &[&str], names: Names) -> Vec<Shown> {
     let mut next = Next::Free;
     let mut runs: Vec<RunOn> = Vec::new();
     let mut shown_words = Vec::with_capacity(words.len());
-    for &word in words {
+    for (i, &word) in words.iter().enumerate() {
+        let names_a_session = i > 0 && names.show_the_session(words[i - 1], word);
         let mut starts = None;
         let shown;
         (shown, next) = match next {
@@ -588,7 +596,7 @@ fn redacted(words: &[&str], is_token: fn(&str) -> bool) -> Vec<Shown> {
             }
             Next::Key(key) if is_separator(word) => (Shown::Word, key.value()),
             Next::Key(_) if FILLERS.contains(&normalized(word).as_str()) => (Shown::Word, next),
-            Next::Key(_) | Next::MaybeValue if looks_like_a_secret(word) => {
+            Next::Key(_) | Next::MaybeValue if looks_like_a_secret(word) && !names_a_session => {
                 starts = RunOn::clause_after(word);
                 (Shown::redacted(), Next::after_value(word))
             }
@@ -597,8 +605,8 @@ fn redacted(words: &[&str], is_token: fn(&str) -> bool) -> Vec<Shown> {
                     starts = RunOn::after_pair(word, value);
                     clause_start(value)
                 }
-                Some((false, value)) => (Shown::redacted(), value_then(value)),
-                None if is_token(word) => (Shown::redacted(), key_named_by(word)),
+                Some((false, value)) => (Shown::OwnSecret, value_then(value)),
+                None if names.is_token(word) => (Shown::OwnSecret, key_named_by(word)),
                 None => (Shown::Word, key_named_by(word)),
             },
         };
@@ -607,7 +615,7 @@ fn redacted(words: &[&str], is_token: fn(&str) -> bool) -> Vec<Shown> {
             (None, Shown::Word) if runs.contains(&RunOn::Clause) => {
                 Shown::Glued(clause_end(word).unwrap_or(0))
             }
-            (None, Shown::Word) if !runs.is_empty() => Shown::redacted(),
+            (None, Shown::Word | Shown::OwnSecret) if !runs.is_empty() => Shown::redacted(),
             _ => shown,
         };
         runs = runs.into_iter().filter_map(|run| run.after(word)).collect();
@@ -669,11 +677,14 @@ impl RunOn {
     }
 }
 
-/// A word as [`summary`] shows it: whole, as `[redacted]` followed by its last `n`
-/// chars, or only its last `n` chars glued to the `[redacted]` before it.
+/// A word as [`summary`] shows it: whole, without the secret it holds itself (a URL
+/// [keeps the rest](url_without_credentials), any other word is `[redacted]`), as
+/// `[redacted]` followed by its last `n` chars, or only its last `n` chars glued to
+/// the `[redacted]` before it.
 #[derive(Clone, Copy)]
 enum Shown {
     Word,
+    OwnSecret,
     Redacted(usize),
     Glued(usize),
 }
@@ -928,33 +939,150 @@ fn without_userinfo(word: &str) -> String {
     }
 }
 
-/// A known token prefix, or a long run mixing letters and digits.
-fn token_shaped(word: &str) -> bool {
-    let token_char = |c: char| c.is_ascii_alphanumeric() || "_-+=".contains(c);
-    word.split(|c| !token_char(c)).any(|part| {
-        let prefixed = has_token_prefix(part);
-        let random = part.len() >= 24
-            && part.contains(|c: char| c.is_ascii_digit())
-            && part.contains(|c: char| c.is_ascii_alphabetic());
-        prefixed || random
-    })
+/// The URL in `word` with its userinfo and the value of each query or fragment
+/// parameter that holds a secret or another URL replaced. `None` when a secret may sit
+/// elsewhere in the word, or when an `@` past the authority leaves unclear where a
+/// password ends.
+fn url_without_credentials(word: &str, names: Names) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if authority.contains([':', '@']) && after.contains('@') {
+        return None;
+    }
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, host)) => ("[redacted]@", host),
+        None => ("", authority),
+    };
+    let (path, query) = after.split_at(after.find(['?', '#']).unwrap_or(after.len()));
+    if path.contains("://") || names.find_a_secret(&format!("{scheme}://{host}{path}")) {
+        return None;
+    }
+    let params: Vec<String> = query
+        .split('&')
+        .map(|param| parameter_without_secret(param, names))
+        .collect();
+    Some(format!(
+        "{scheme}://{userinfo}{host}{path}{}",
+        params.join("&")
+    ))
+}
+
+/// `param` cut after its name if it holds a secret or a URL. The first of a query
+/// still has its `?` or `#`, which is always kept.
+fn parameter_without_secret(param: &str, names: Names) -> String {
+    if !param.contains("://") && !names.find_a_secret(param) {
+        return param.to_string();
+    }
+    let name = match param.find([':', '=']) {
+        Some(at) if !names.is_token(&param[..at]) => &param[..=at],
+        _ => &param[..param.len() - param.trim_start_matches(['?', '#']).len()],
+    };
+    format!("{name}[redacted]")
+}
+
+/// Whether the [names and ids](is_name_or_id) that look like a token are shown.
+#[derive(Clone, Copy, PartialEq)]
+enum Names {
+    Hidden,
+    Shown,
+}
+
+impl Names {
+    /// A known token prefix, or a long run mixing letters and digits that isn't a
+    /// name or id to show.
+    fn is_token(self, word: &str) -> bool {
+        let token_char = |c: char| c.is_ascii_alphanumeric() || "_-+=".contains(c);
+        word.split(|c| !token_char(c)).any(|part| {
+            let random = part.len() >= 24
+                && part.contains(|c: char| c.is_ascii_digit())
+                && part.contains(|c: char| c.is_ascii_alphabetic());
+            has_token_prefix(part) || (random && !(self == Names::Shown && is_name_or_id(part)))
+        })
+    }
+
+    /// Whether `text`, in either reading of its quotes, holds a token or a key's value.
+    fn find_a_secret(self, text: &str) -> bool {
+        self.is_token(text)
+            || carried_value(text).is_some()
+            || carried_value(&ascii_quoted(text)).is_some()
+    }
+
+    /// Whether `word` is the UUID in `in session <uuid>`, as a restart's answer names
+    /// it, though `session` is a key. `session: <uuid>` may be a cookie's.
+    fn show_the_session(self, before: &str, word: &str) -> bool {
+        self == Names::Shown
+            && before == "session"
+            && is_uuid(word.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+    }
 }
 
 fn has_token_prefix(part: &str) -> bool {
     TOKEN_PREFIXES.iter().any(|p| part.starts_with(p)) && part.len() >= 12
 }
 
-/// Whether `word` holds no token prefix and, between its punctuation, only whole
-/// words and whole numbers, which a random token all but never does.
-fn is_plain_name(word: &str) -> bool {
-    let separated = |c: char| !(c.is_ascii_alphanumeric() || "_-+=".contains(c));
-    !word.split(separated).any(has_token_prefix)
-        && word
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .all(|part| {
-                part.chars().all(|c| c.is_ascii_digit())
-                    || part.chars().all(|c| c.is_ascii_alphabetic())
+/// Whether `part`, long and mixing letters and digits, is a name or id rather than a
+/// random token: whole words and whole numbers, a full commit SHA, a UUID or a write
+/// ID. A SHA cut to fewer than 24 digits never looks like a token; one of 24 to 39 is
+/// taken for a key, as a Trello API key is 32 hex digits.
+fn is_name_or_id(part: &str) -> bool {
+    part.split(|c: char| !c.is_ascii_alphanumeric())
+        .all(is_word_or_number)
+        || (part.len() == 40 && is_lower_hex(part))
+        || is_uuid(part)
+        || is_write_id(part)
+}
+
+fn is_word_or_number(chunk: &str) -> bool {
+    chunk.chars().all(|c| c.is_ascii_digit()) || chunk.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_lower_hex(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// What a host names its own events by in their write IDs, `<device>-<name>-<n>`.
+const EVENT_NAMES: [&str; 10] = [
+    "adopt",
+    "sync",
+    "done",
+    "pane",
+    "handoff",
+    "reservation",
+    "shepherd-message",
+    "shepherd-withdrawn",
+    "shepherd-claimed",
+    "shepherd-replied",
+];
+
+/// `<device>-<8 hex digits>-<n>`, a request's or an outbox's write ID, or a host's own
+/// `<device>-<name>-<n>`. A device is named by words, numbers and short mixes of both
+/// (`jeffs-mbp-m3`).
+fn is_write_id(part: &str) -> bool {
+    let Some((named, count)) = part.rsplit_once('-') else {
+        return false;
+    };
+    let device = match named.rsplit_once('-') {
+        Some((device, random)) if random.len() == 8 && is_lower_hex(random) => Some(device),
+        _ => EVENT_NAMES
+            .iter()
+            .find_map(|name| named.strip_suffix(name)?.strip_suffix('-')),
+    };
+    !count.is_empty()
+        && count.chars().all(|c| c.is_ascii_digit())
+        && device.is_some_and(|device| {
+            device.split(['-', '_']).all(|chunk| {
+                chunk.chars().all(|c| c.is_ascii_alphanumeric())
+                    && (chunk.len() <= 8 || is_word_or_number(chunk))
             })
+        })
 }
 
 #[cfg(test)]
@@ -1397,7 +1525,8 @@ mod tests {
 
         assert_eq!(
             launched[0].args[1],
-            "Use [redacted] or [redacted] for https://github.com/o/r/pull/107?"
+            "Use [redacted] or https://x.example/hook?token=[redacted] for \
+             https://github.com/o/r/pull/107?"
         );
     }
 
@@ -1450,6 +1579,144 @@ mod tests {
              [redacted] [redacted]\n\
              [redacted]"
         );
+    }
+
+    #[test]
+    fn a_text_without_secrets_keeps_commits_uuids_and_write_ids() {
+        for text in [
+            "merged 60f2deb5a1c94e7d8b3f60f2deb5a1c94e7d03cf into main",
+            "merged 60f2deb, 60f2deb5a1c94e7d8b3f into main",
+            "see https://github.com/o/r2d2/commit/60f2deb5a1c94e7d8b3f60f2deb5a1c94e7d03cf.",
+            "restarted lh-1294 in session 3f2a8b1c-9d4e-4f60-8a7b-1c2d3e4f5a6b; prompted it",
+            "no transcript 3F2A8B1C-9D4E-4F60-8A7B-1C2D3E4F5A6B.jsonl",
+            "write \"laptop-3f2a8b1c-0001\" refused",
+            "write jeffs-macbook-pro-m3-max-3f2a8b1c-0001 refused",
+            "write jeffs-macbook-pro-m3-max-3f2a8b1c-12 refused",
+            "wrote jeffs-macbook-pro-m3-max-sync-4, jeffs-macbook-pro-m3-max-shepherd-claimed-31",
+            "wrote authority:done-1",
+        ] {
+            assert_eq!(without_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn a_secret_shaped_like_an_id_or_named_by_a_key_is_still_redacted() {
+        const SHA: &str = "60f2deb5a1c94e7d8b3f60f2deb5a1c94e7d03cf";
+        const UUID: &str = "3f2a8b1c-9d4e-4f60-8a7b-1c2d3e4f5a6b";
+        for (text, shown) in [
+            (format!("token: {SHA}"), "token: [redacted]"),
+            (format!("TOKEN {SHA} ok"), "TOKEN [redacted] ok"),
+            (format!("the key {SHA} ok"), "the key [redacted] ok"),
+            (format!("sig={SHA} ok"), "[redacted] ok"),
+            (format!("the token {UUID} ok"), "the token [redacted] ok"),
+            (format!("auth {UUID} ok"), "auth [redacted] ok"),
+            (format!("session: {UUID} ok"), "session: [redacted] ok"),
+            (format!("session={UUID} ok"), "[redacted] ok"),
+            (format!("session {SHA} ok"), "session [redacted] ok"),
+            (
+                "api 0123456789abcdef0123456789abcdef ok".into(),
+                "api [redacted] ok",
+            ),
+            (
+                format!("sha256 {SHA}{} ok", &SHA[..24]),
+                "sha256 [redacted] ok",
+            ),
+            (format!("{} ok", SHA.to_uppercase()), "[redacted] ok"),
+            ("xoxb-123456789012-3f2a8b1c-0001 ok".into(), "[redacted] ok"),
+            (
+                "Zk3v9QxT7bLm2RpW8sYd-3f2a8b1c-0001 ok".into(),
+                "[redacted] ok",
+            ),
+            ("a1b2c3d4-e5f6a7b8-frobnicate-1 ok".into(), "[redacted] ok"),
+        ] {
+            assert_eq!(without_secrets(&text), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_credentials_keeps_its_scheme_host_and_path() {
+        for (text, shown) in [
+            (
+                "GET https://api.example/1/cards?key=abc&board=5&token=s3cr3t failed",
+                "GET https://api.example/1/cards?key=[redacted]&board=5&token=[redacted] failed",
+            ),
+            (
+                "GET https://ci:hunter2@x.example/a?token=s3cr3t failed",
+                "GET https://[redacted]@x.example/a?token=[redacted] failed",
+            ),
+            (
+                "clone https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/o/r.git failed",
+                "clone https://[redacted]@github.com/o/r.git failed",
+            ),
+            (
+                "clone https://x-access-token:abc@github.com/o/r.git failed",
+                "clone https://[redacted]@github.com/o/r.git failed",
+            ),
+            (
+                "for url (https://x.example:8080/a?sig=a1b2c3d4e5f6a7b8c9d0e1f2): 401",
+                "for url (https://x.example:8080/a?sig=[redacted] 401",
+            ),
+            (
+                "open https://x.example/cb#access_token=abc&state=1 now",
+                "open https://x.example/cb#access_token=[redacted]&state=1 now",
+            ),
+            (
+                "open https://x.example/cb?a=1#access_token=abc now",
+                "open https://x.example/cb?a=[redacted] now",
+            ),
+            (
+                "open https://x.example/@me?token=abc now",
+                "open https://x.example/@me?token=[redacted] now",
+            ),
+            (
+                "open https://x.example/?next=https://u:pw@y.example/&token=abc now",
+                "open https://x.example/?next=[redacted]&token=[redacted] now",
+            ),
+        ] {
+            assert_eq!(without_secrets(text), shown, "{text}");
+            assert_eq!(text_sent(text), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_url_whose_credentials_cannot_be_told_from_the_rest_is_hidden_whole() {
+        for url in [
+            "https://hooks.example/services/a1b2c3d4e5f6a7b8c9d0e1f2",
+            "https://u:pa/ss@x.example/a?token=abc",
+            "https://u:12?34@x.example/a?token=abc",
+            "https://u:p@x/y@x.example/a?token=abc",
+            "https://x.example/token:abc/a?token=abc",
+            "https://x.example/a,https://u:pw@y.example/?token=abc",
+        ] {
+            let text = format!("GET {url} failed");
+            assert_eq!(without_secrets(&text), "GET [redacted] failed", "{url}");
+            assert_eq!(text_sent(&text), "GET [redacted] failed", "{url}");
+        }
+        for (text, shown) in [
+            (
+                "GET https://x.example/?ghp_abcdefghijklmnop=1 failed",
+                "GET https://x.example/?[redacted] failed",
+            ),
+            (
+                "GET https://x.example/?token:abc=d failed",
+                "GET https://x.example/?token:[redacted] failed",
+            ),
+            (
+                "GET https://x.example/?token=a&password›=b failed",
+                "GET https://x.example/?token=[redacted]&password›=[redacted] failed",
+            ),
+            (
+                "password: https://x.example/?token=abc failed, ok",
+                "password: [redacted], ok",
+            ),
+            (
+                r#"Set "x_token=abc, https://x.example/?token=abc" then"#,
+                "Set [redacted] [redacted] then",
+            ),
+        ] {
+            assert_eq!(without_secrets(text), shown, "{text}");
+            assert_eq!(text_sent(text), shown, "{text}");
+        }
     }
 
     fn text_sent(question_text: &str) -> String {
@@ -1955,7 +2222,7 @@ mod tests {
             ),
             (
                 "Open https://x.io/?token=Bearer then merge #107?",
-                "Open [redacted] then merge #107?",
+                "Open https://x.io/?token=[redacted] then merge #107?",
             ),
             (
                 r#"Set auth="Bearer correct-horse-battery-staple" then merge #107?"#,

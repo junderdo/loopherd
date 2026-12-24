@@ -1,5 +1,6 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -1281,6 +1282,15 @@ fn done_body(seq: u64, request: &Value, done: &Done) -> Value {
     body
 }
 
+/// What a caught `panic` said.
+pub fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+        (Some(why), _) => why,
+        (_, Some(why)) => why,
+        _ => "no reason given",
+    }
+}
+
 /// An event a host verb with no file on this host adds to the log itself,
 /// under the write ID `<name>-<seq>` of its request's `seq`.
 struct Logged {
@@ -1312,11 +1322,7 @@ impl Desk<'_> {
     /// failed, so the requests behind it still run.
     fn run_caught(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         catch_unwind(AssertUnwindSafe(|| self.run(log, herd, body))).unwrap_or_else(|panic| {
-            let why = match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
-                (Some(why), _) => why,
-                (_, Some(why)) => why.as_str(),
-                _ => "no reason given",
-            };
+            let why = panic_message(&*panic);
             let done = Done {
                 code: 1,
                 message: format!(
