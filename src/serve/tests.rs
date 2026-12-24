@@ -2259,18 +2259,27 @@ fn an_operator_clears_a_reservation_only_once_it_is_no_longer_live() {
     };
     reserve("live", 25);
     reserve("lapsed", 31);
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(40 * 60);
+    let ahead = json!({
+        "kind": "reservation", "member": "ahead", "card": "7", "host": "desk",
+        "at": humantime::format_rfc3339_seconds(ahead).to_string(),
+    });
+    log.append("alpha", "authority:reservation-ahead", ahead)
+        .unwrap();
 
     let state = operator.snapshot("alpha").unwrap().state;
     let clear = |member: &str| {
         let body = crate::herd_state::reservation_cleared(&state, member);
         operator.append("alpha", &format!("op-{member}"), body)
     };
-    let (live, lapsed) = (clear("live"), clear("lapsed"));
+    let (live, lapsed, ahead) = (clear("live"), clear("lapsed"), clear("ahead"));
 
     let left = &log.snapshot("alpha").unwrap().state["reservations"];
     assert_eq!(left["live"], state["reservations"]["live"]);
     assert_eq!(left["lapsed"], Value::Null);
+    assert_eq!(left["ahead"], state["reservations"]["ahead"]);
     assert_forbidden(live);
+    assert_forbidden(ahead);
     assert!(lapsed.is_ok(), "{lapsed:?}");
 }
 
@@ -4988,7 +4997,7 @@ fn queue_herd(repo: &Path, source: &str, max: u32) -> String {
 fn two_devices(
     definition: &str,
     laptop_config: &str,
-    drive: impl FnOnce(&TwoDevices),
+    drive: impl FnOnce(&mut TwoDevices),
 ) -> Vec<Value> {
     two_devices_after(definition, laptop_config, |_| {}, drive)
 }
@@ -4998,7 +5007,7 @@ fn two_devices_after(
     definition: &str,
     laptop_config: &str,
     before_serve: impl FnOnce(&crate::addressed::Addressed),
-    drive: impl FnOnce(&TwoDevices),
+    drive: impl FnOnce(&mut TwoDevices),
 ) -> Vec<Value> {
     use std::sync::atomic::AtomicBool;
 
@@ -5051,7 +5060,7 @@ fn two_devices_after(
     let through_pairing = crate::reserver_in(laptop_dir.path().to_path_buf(), state)
         .unwrap()
         .expect("a joined machine reserves");
-    let devices = TwoDevices {
+    let mut devices = TwoDevices {
         desk: desk.clone(),
         laptop_dir,
         desk_herdr: FakeHerdr::new(&[("w1", "app")]),
@@ -5096,7 +5105,7 @@ fn two_devices_after(
         let stopping = stop.clone();
         scope.spawn(move || runner.run(stopping));
         let _stop = StopOnDrop(&stop);
-        drive(&devices);
+        drive(&mut devices);
     });
     served
         .read_after("alpha", 0)
@@ -5225,7 +5234,7 @@ fn a_serve_started_after_the_desk_reserved_without_it_refuses_the_laptop_that_na
 
 #[test]
 fn a_name_the_laptop_reserved_and_never_started_is_fed_once_either_machine_clears_it() {
-    use crate::broker::Elsewhere;
+    use crate::broker::{Clearing, Elsewhere};
 
     let repo = TempDir::new().unwrap();
     let definition = queue_herd(repo.path(), "echo 7", 2);
@@ -5251,8 +5260,41 @@ fn a_name_the_laptop_reserved_and_never_started_is_fed_once_either_machine_clear
             let skipped = format!("skipped pr-7: reserved by laptop since {at} with no member");
             assert!(stuck.1[0].starts_with(&skipped), "{stuck:?}");
             assert!(stuck.1[0].ends_with("`loopherd release pr-7`"), "{stuck:?}");
-            assert!(found[0].cleared, "{found:?}");
+            assert_eq!(found[0].clearing, Clearing::Cleared, "{found:?}");
             assert_eq!(freed.1[0], "added pr-7", "{freed:?}");
+        });
+    }
+}
+
+#[test]
+fn a_laptop_whose_clock_is_40_minutes_off_leaves_a_reservation_the_desk_just_made() {
+    use std::time::SystemTime;
+
+    use crate::broker::{Clearing, Elsewhere};
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    let repo = TempDir::new().unwrap();
+    let definition = queue_herd(repo.path(), "echo 7", 2);
+    let fast: fn() -> SystemTime = || SystemTime::now() + 40 * MINUTE;
+    let slow: fn() -> SystemTime = || SystemTime::now() - 40 * MINUTE;
+
+    for (clock, age, cleared) in [
+        (fast, Duration::ZERO, false),
+        (slow, Duration::ZERO, false),
+        (fast, 31 * MINUTE, true),
+    ] {
+        two_devices(&definition, "", |devices| {
+            devices.through_pairing.set_clock(clock);
+            let at = humantime::format_rfc3339_seconds(SystemTime::now() - age).to_string();
+            let reservation = json!({
+                "kind": "reservation", "member": "pr-7", "card": "7", "host": "desk", "at": at,
+            });
+            devices.log.append("alpha", "w-1", reservation).unwrap();
+
+            let found = devices.through_pairing.clear_reservations("pr-7").unwrap();
+
+            let was_cleared = found[0].clearing == Clearing::Cleared;
+            assert_eq!(was_cleared, cleared, "{age:?} {found:?}");
         });
     }
 }

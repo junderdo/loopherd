@@ -66,7 +66,7 @@ pub struct Holder {
 
 impl Holder {
     /// Refuses a body whose verb or kind this holder's role may not write, or
-    /// an operator's that clears a live reservation (D476), and
+    /// an operator's that clears a live or future-dated reservation (D476), and
     /// stamps a `request` or `request.done` with their `actor`; any other body
     /// is left as sent.
     pub fn stamp(&self, body: &mut serde_json::Value) -> Result<(), String> {
@@ -83,9 +83,10 @@ impl Holder {
             Some("request.done") => {}
             Some("reservation.cleared")
                 if self.role != Role::Owner
-                    && herd_state::clears_live_reservation(body, SystemTime::now()) =>
+                    && herd_state::clears_too_soon(body, SystemTime::now()) =>
             {
-                return Err("an operator may not clear a reservation that is still live".into());
+                return Err("an operator may not clear a reservation that is still live, or dated ahead of \
+                     the authority's clock".into());
             }
             kind => {
                 let kind = kind.unwrap_or_default();
