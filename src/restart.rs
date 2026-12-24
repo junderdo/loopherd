@@ -2033,6 +2033,13 @@ mod tests {
         }
     }
 
+    /// [`as_worker`] started while its herd's sandbox was off, so with no kept record.
+    fn as_unkept_worker(w: &World, worker: &str) -> impl Fn(&mut AgentRecord) {
+        let edit = as_worker(w, worker, false);
+        fs::remove_file(w.paths().config_dir().join("sandbox/lh-1.member.json")).unwrap();
+        edit
+    }
+
     /// A worker running in its sandbox, kept with `args`, in a worktree whose
     /// local settings hold `local`.
     fn as_worker_in_worktree(
@@ -2266,25 +2273,58 @@ mod tests {
     }
 
     #[test]
-    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_restarted() {
+    fn a_credentials_herds_worker_with_its_sandbox_off_is_not_restarted_kept_or_not() {
+        for kept in [false, true] {
+            let w = World::new();
+            w.handed_off();
+            let worker =
+                "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"";
+            let edit: Box<dyn Fn(&mut AgentRecord)> = match kept {
+                true => Box::new(as_worker(&w, worker, false)),
+                false => Box::new(as_unkept_worker(&w, worker)),
+            };
+
+            let (result, _) = w.restart_as(false, true, None, &edit);
+
+            assert_eq!(
+                format!("{:#}", result.unwrap_err()),
+                "sandbox: lh-1 can't start with merge_guard = \"credentials\": its workers must \
+                 run sandboxed, or it could have one merge or force-push as you, and [worker] \
+                 sandbox is \"off\", not \"require\"; run loopherd herd set h worker.sandbox \
+                 '\"require\"', or loopherd herd set h lead.merge_guard '\"hook\"'",
+                "{kept}"
+            );
+            assert!(w.herdr.prompts().is_empty(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn an_unkept_worker_whose_herd_file_is_broken_is_not_restarted() {
         let w = World::new();
         w.handed_off();
-        let worker = as_worker(
+        let worker = as_unkept_worker(
             &w,
-            "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
-            false,
+            "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials",
         );
 
         let (result, _) = w.restart_as(false, true, None, &worker);
 
-        assert_eq!(
-            format!("{:#}", result.unwrap_err()),
-            "sandbox: lh-1 can't start with merge_guard = \"credentials\": its workers must run \
-             sandboxed, or it could have one merge or force-push as you, and [worker] sandbox \
-             is \"off\", not \"require\"; run loopherd herd set h worker.sandbox '\"require\"', \
-             or loopherd herd set h lead.merge_guard '\"hook\"'"
-        );
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with("sandbox: herd: "), "{err}");
+        assert!(err.contains("h.toml"), "{err}");
         assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn an_unkept_worker_whose_herd_is_gone_is_restarted() {
+        let w = World::new();
+        w.handed_off();
+        let worker = as_unkept_worker(&w, "");
+        fs::remove_file(w.paths().herds_dir().join("h.toml")).unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &worker);
+
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

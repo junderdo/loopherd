@@ -2396,6 +2396,62 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_attended_member_with_its_sandbox_off_is_not_revived() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let req = request();
+        let worker = "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"";
+        let mut ledger = ledger([AgentRecord {
+            attended: Some(Default::default()),
+            ..unkept_worker(&req, worker, cwd.path())
+        }]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.starts_with(
+                "failed w1: sandbox: w1 can't start with merge_guard = \"credentials\": "
+            ),
+            "{out}"
+        );
+        assert!(herdr.started().is_empty());
+    }
+
+    #[test]
+    fn an_unkept_worker_whose_herd_file_is_broken_isnt_revived() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let req = request();
+        let worker = "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials";
+        let mut ledger = ledger([unkept_worker(&req, worker, cwd.path())]);
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.starts_with("failed w1: sandbox: herd: "), "{out}");
+        assert!(out.contains("h.toml"), "{out}");
+        assert!(herdr.started().is_empty());
+    }
+
+    #[test]
+    fn an_unkept_worker_whose_herd_is_gone_resumes_as_recorded() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let req = request();
+        let mut ledger = ledger([unkept_worker(&req, "", cwd.path())]);
+        std::fs::remove_file(req.paths.herds_dir().join("h.toml")).unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            herdr.started()[0].args,
+            ["--resume", "sess-w1", "--model", "opus"]
+        );
+    }
+
+    #[test]
     fn an_unkept_workers_recorded_launch_flags_are_dropped_and_written_afresh() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = herdr();
@@ -5782,9 +5838,19 @@ mod tests {
     #[test]
     fn a_credentials_lead_whose_workers_sandbox_is_required_is_not_refused_for_its_workers() {
         for mode in ["require", "prefer"] {
-            let (_, out, _) = revive_credentials_lead(mode, "[worker]\nsandbox = \"require\"\n");
+            let (herdr, out, code) =
+                revive_credentials_lead(mode, "[worker]\nsandbox = \"require\"\n");
 
-            assert!(!out.contains("[worker] sandbox is"), "{mode}: {out}");
+            // Past the check on its workers, it stops at the deploy key this herd lacks.
+            assert_eq!(code, 1, "{mode}: {out}");
+            assert!(
+                out.starts_with(
+                    "failed lead-h: sandbox: lead-h can't start with merge_guard = \
+                     \"credentials\": no deploy key at "
+                ),
+                "{mode}: {out}"
+            );
+            assert!(herdr.started().is_empty(), "{mode}");
         }
     }
 
