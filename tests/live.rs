@@ -3282,23 +3282,27 @@ impl IsolatedServer {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let status = self
             .send_server_stop(deadline)
+            .unwrap()
             .expect("`herdr server stop` still running after 10 s");
         assert!(status.success(), "herdr server stop: {status}");
         assert!(
-            wait_until(&mut self.server, deadline).is_some(),
+            wait_until(&mut self.server, deadline).unwrap().is_some(),
             "herdr server still running 10 s after `server stop`"
         );
     }
 
-    fn send_server_stop(&self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
+    /// Returns its errors rather than panicking, since `drop` calls it too.
+    fn send_server_stop(
+        &self,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
         let mut cli = self
             .herdr()
             .args(["server", "stop"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn()?;
         wait_until(&mut cli, deadline)
     }
 
@@ -3368,6 +3372,19 @@ impl IsolatedServer {
             self.loopherds()
         );
     }
+
+    /// Checks `view` becomes the only loopherd process and stays so for 2 s: the
+    /// startup hook exits after the view opens, so a duplicate it starts late
+    /// shows only then.
+    fn assert_only_view(&self, view: u32) {
+        let pids =
+            |found: Vec<(u32, _)>| -> Vec<u32> { found.into_iter().map(|(pid, _)| pid).collect() };
+        assert_eq!(pids(self.wait_for_loopherds(1)), [view]);
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(pids(self.loopherds()), [view]);
+        }
+    }
 }
 
 impl Drop for IsolatedServer {
@@ -3387,6 +3404,7 @@ impl Drop for IsolatedServer {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         signal_all(libc::SIGKILL);
+        // A panic here during a test's own panic would abort the whole test binary.
         let _ =
             self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
@@ -3398,18 +3416,48 @@ impl Drop for IsolatedServer {
 fn wait_until(
     child: &mut std::process::Child,
     deadline: std::time::Instant,
-) -> Option<std::process::ExitStatus> {
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Ok(None);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+#[test]
+fn an_isolated_servers_drop_kills_it_even_when_server_stop_cannot_spawn() {
+    let child = Command::new("sleep").arg("60").spawn().unwrap();
+    let proc_dir = PathBuf::from(format!("/proc/{}", child.id()));
+    let server = IsolatedServer {
+        home: tempfile::tempdir().unwrap(),
+        // A NUL in the environment fails the spawn.
+        socket: PathBuf::from("\0"),
+        server: child,
+        env: vec![],
+    };
+    assert!(server.herdr().spawn().is_err());
+
+    drop(server);
+
+    assert!(!proc_dir.exists(), "the server outlived its drop");
+}
+
+#[test]
+fn wait_until_returns_a_try_wait_error_instead_of_panicking() {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id() as i32;
+    // SAFETY: waitpid accepts a null status. Reaping the child here leaves try_wait ECHILD.
+    assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+
+    let waited = wait_until(&mut child, std::time::Instant::now());
+
+    assert_eq!(waited.unwrap_err().raw_os_error(), Some(libc::ECHILD));
 }
 
 /// How a test ends the view popup.
@@ -3895,7 +3943,7 @@ fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
 
     server.restart();
 
-    let (_, env) = server.view();
+    let (view, env) = server.view();
     let after = var(&env, "HERDR_PANE_ID").unwrap().to_string();
     assert_ne!(after, before);
     assert_eq!(var(&env, "LOOPHERD_VIEW_BESIDE"), Some("w1:p2"));
@@ -3915,7 +3963,7 @@ fn a_view_open_beside_the_shepherd_is_open_there_again_after_herdr_restarts() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(across(&server), expected);
-    server.wait_for_loopherds(1);
+    server.assert_only_view(view);
 }
 
 #[test]
@@ -3934,19 +3982,8 @@ fn a_view_herdr_stops_keeps_its_record_and_none_outlives_the_reopened_one() {
     server.start_again();
 
     let (after, _) = server.view();
-    let pids: Vec<u32> = server
-        .wait_for_loopherds(1)
-        .into_iter()
-        .map(|(pid, _)| pid)
-        .collect();
     assert_ne!(after, before);
-    assert_eq!(pids, [after]);
-    // The startup hook exits after the view opens, so a duplicate it starts late shows only here.
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let pids: Vec<u32> = server.loopherds().into_iter().map(|(pid, _)| pid).collect();
-        assert_eq!(pids, [after]);
-    }
+    server.assert_only_view(after);
 }
 
 #[test]
