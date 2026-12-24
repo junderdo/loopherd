@@ -1337,12 +1337,6 @@ fn revive_one(
     if let Some(alive) = alive(agents, record) {
         return alive;
     }
-    if let (Some((lead, _)), Some(host)) = (&lead, joined)
-        && let Err(error) =
-            crate::herd::refuse_joined_credentials_guard(&req.paths, &lead.herd, host)
-    {
-        return Outcome::Refused(error);
-    }
     // A pane the human closed before the merge is one they were done with.
     if record.attended.is_some() && req.name.is_none() && last_is_closed(&*req.mailboxes, record) {
         return Outcome::Skipped("attended, and the human closed it".into());
@@ -1354,6 +1348,13 @@ fn revive_one(
         return Outcome::Collision {
             pane_id: holder.pane_id.clone(),
         };
+    }
+    // Only once no agent holds its name: a running lead is left alone, broker and all.
+    if let (Some((lead, _)), Some(host)) = (&lead, joined)
+        && let Err(error) =
+            crate::herd::refuse_joined_credentials_guard(&req.paths, &lead.herd, host)
+    {
+        return Outcome::Refused(error);
     }
     let workspace = match recorded_workspace(herdr, record) {
         Ok(Some(w)) => w,
@@ -5972,6 +5973,32 @@ mod tests {
 
         assert!(out.starts_with("alive lead-h-laptop w1:p4"), "{out}");
         assert_eq!(code, 0, "{out}");
+    }
+
+    #[test]
+    fn a_joined_lead_running_under_another_session_is_a_collision_and_keeps_its_broker() {
+        for session in [Some("other"), None] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr().with_live_agent(Some("lead-h-laptop"), session, "w1:p4");
+            let mut ledger = joined_ledger(lead("lead-h-laptop", cwd.path()));
+            let req = ReviveRequest {
+                broker: |_, lead| anyhow::bail!("asked to start {lead}'s broker"),
+                ..request()
+            };
+            guard_by_credentials(&req);
+
+            let (out, _) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| s.into())
+                .unwrap()
+                .report();
+
+            assert_eq!(
+                out,
+                "warning lead-h-laptop: its broker didn't start: asked to start \
+                 lead-h-laptop's broker\n\
+                 collision lead-h-laptop: the name is held by pane w1:p4 under another session",
+                "{session:?}"
+            );
+        }
     }
 
     #[test]
