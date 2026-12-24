@@ -18,6 +18,8 @@ supported with migrations.
    `docs/setup.md`, `docs/tour.md`, `docs/authority.md`,
    `docs/getting-started.md`, `docs/herd-file.md` and `docs/runbook.md`)
    cover the release's user-facing changes; fix any gap in its own PR first.
+   If `loopherd view` looks different, retake its screenshots
+   ([screenshots.md](screenshots.md)).
 2. Open a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` with
    it: `cargo build` updates it) and in `herdr-plugin/herdr-plugin.toml`
    and `herdr-plugin-windows/herdr-plugin.toml`. Write the release's notes

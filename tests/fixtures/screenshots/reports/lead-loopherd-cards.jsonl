@@ -1,0 +1,3 @@
+{"at": "2026-11-24T20:00:05Z", "kind": "start"}
+{"at": "2026-11-24T23:30:00Z", "kind": "start", "resumed": true}
+{"at": "2026-11-24T23:41:10Z", "kind": "stop", "background": {"shells": 0, "subagents": 0, "other": 0}, "crons": 0, "context": 140000, "limit": 200000}
