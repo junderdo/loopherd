@@ -410,6 +410,12 @@ pub fn forget_marks(mailboxes: &dyn Mailboxes, member: &str) -> Vec<String> {
         "merges",
         "merges.lock",
         "merges.new",
+        crate::restart::CLEAR_SENT,
+        "clear-sent.lock",
+        "clear-sent.new",
+        crate::restart::CLEAR_LANDED,
+        "clear-landed.lock",
+        "clear-landed.new",
     ]
     .iter()
     .filter_map(|kind| mailboxes.marks().remove(member, kind).err())
