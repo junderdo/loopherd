@@ -78,7 +78,7 @@ pub const LARGEST_WINDOW: u64 = 1_000_000;
 pub const MIN_TOKENS: u64 = 10_000;
 /// The limit when a member's own can't be read: [`DEFAULT_LIMIT`] capped at
 /// 80% of [`DEFAULT_WINDOW`].
-const FALLBACK_LIMIT: u64 = if DEFAULT_LIMIT < DEFAULT_WINDOW / 5 * 4 {
+pub const FALLBACK_LIMIT: u64 = if DEFAULT_LIMIT < DEFAULT_WINDOW / 5 * 4 {
     DEFAULT_LIMIT
 } else {
     DEFAULT_WINDOW / 5 * 4
@@ -985,13 +985,15 @@ fn session_of(procs: &dyn Procs, pid: u32, claude_dir: &Path) -> Option<String> 
     is_plain_name(session).then(|| session.to_string())
 }
 
+/// A main-thread assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub tokens: u64,
     pub model: Option<String>,
+    pub at: Option<SystemTime>,
 }
 
-/// The transcript's last main-thread assistant turn with any usage: its
-/// model, and its input, cache-creation and cache-read tokens.
+/// The transcript's last [`turn_of`].
 pub fn last_turn(transcript: &Path) -> Option<Turn> {
     last_turn_in(&fs::read_to_string(transcript).ok()?)
 }
@@ -1000,22 +1002,31 @@ pub fn last_turn_in(text: &str) -> Option<Turn> {
     text.lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|r| r["type"] == "assistant" && r["isSidechain"] != true)
-        .find_map(|r| {
-            let usage = r.pointer("/message/usage")?;
-            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-            let tokens = count("input_tokens")
-                + count("cache_creation_input_tokens")
-                + count("cache_read_input_tokens");
-            // A zero is a placeholder record, not a turn the API answered.
-            (tokens > 0).then(|| Turn {
-                tokens,
-                model: r
-                    .pointer("/message/model")
-                    .and_then(Value::as_str)
-                    .map(Into::into),
-            })
-        })
+        .find_map(|record| turn_of(&record))
+}
+
+/// The main-thread assistant turn a transcript's record holds, if it has any
+/// usage: its model, and its input, cache-creation and cache-read tokens.
+pub fn turn_of(record: &Value) -> Option<Turn> {
+    if record["type"] != "assistant" || record["isSidechain"] == true {
+        return None;
+    }
+    let usage = record.pointer("/message/usage")?;
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let tokens = count("input_tokens")
+        + count("cache_creation_input_tokens")
+        + count("cache_read_input_tokens");
+    // A zero is a placeholder record, not a turn the API answered.
+    (tokens > 0).then(|| Turn {
+        tokens,
+        model: record
+            .pointer("/message/model")
+            .and_then(Value::as_str)
+            .map(Into::into),
+        at: record["timestamp"]
+            .as_str()
+            .and_then(|at| humantime::parse_rfc3339_weak(at).ok()),
+    })
 }
 
 #[cfg(all(test, unix))]

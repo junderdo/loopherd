@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::context::Turn;
 use crate::herd_view::{Member, View};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
@@ -17,6 +18,9 @@ pub struct Mail {
     boxes: BTreeMap<String, Vec<Entry>>,
     /// Why each blocked member is blocked, as far as the read could tell.
     blocks: BTreeMap<String, Why>,
+    /// The context use and limit of each member whose transcript has a turn
+    /// newer than what its mailbox says.
+    turns: BTreeMap<String, (u64, u64)>,
     /// A line per mailbox that is missing, unreadable or has bad lines; an
     /// unreadable one names the file and its fix.
     pub warnings: Vec<String>,
@@ -95,6 +99,31 @@ impl Mail {
         }
     }
 
+    /// Takes each member's last turn in its live transcript, unless a stop
+    /// that measured its context or a fresh `start` came after it. `limit`
+    /// gives the member's under the turn's model.
+    pub fn read_turns(
+        &mut self,
+        turns: BTreeMap<String, Turn>,
+        limit: &mut dyn FnMut(&str, Option<&str>) -> u64,
+    ) {
+        for (name, turn) in turns {
+            let overtaken_at = self
+                .session_edge(&name)
+                .and_then(|entry| match &entry.body {
+                    Body::Stop(stop) => stop.context.zip(stop.limit).map(|_| &entry.at),
+                    Body::Start { resumed } => (!resumed).then_some(&entry.at),
+                    _ => None,
+                });
+            let newest =
+                overtaken_at.is_none_or(|at| turn.at > humantime::parse_rfc3339_weak(at).ok());
+            if newest {
+                let limit = limit(&name, turn.model.as_deref());
+                self.turns.insert(name, (turn.tokens, limit));
+            }
+        }
+    }
+
     pub fn why_blocked(&self, name: &str) -> Option<&Why> {
         self.blocks.get(name)
     }
@@ -124,18 +153,23 @@ impl Mail {
             })
     }
 
-    /// The context use and limit its newest stop recorded, unless a
-    /// `start` since then began a fresh session.
+    /// The context use and limit of its live transcript's last turn, else
+    /// those its newest stop recorded, unless a `start` since then began a
+    /// fresh session.
     pub fn context_use(&self, name: &str) -> Option<(u64, u64)> {
-        let entries = self.boxes.get(name)?;
-        let newest = entries
-            .iter()
-            .rev()
-            .find(|e| matches!(e.body, Body::Stop(_) | Body::Start { .. }))?;
-        match &newest.body {
+        if let Some(turn) = self.turns.get(name) {
+            return Some(*turn);
+        }
+        match &self.session_edge(name)?.body {
             Body::Stop(stop) => stop.context.zip(stop.limit),
             _ => None,
         }
+    }
+
+    /// Its newest stop or `start`.
+    fn session_edge(&self, name: &str) -> Option<&Entry> {
+        let mut entries = self.boxes.get(name)?.iter().rev();
+        entries.find(|e| matches!(e.body, Body::Stop(_) | Body::Start { .. }))
     }
 
     /// The non-retired members' reports and stops, newest first, less
@@ -250,7 +284,7 @@ pub fn waiting(view: &View, mail: &Mail) -> Waiting {
 
 /// Members of the herds, then `ungrouped`, as the view shows them; never
 /// the retired.
-fn active(view: &View) -> impl Iterator<Item = &Member> {
+pub fn active(view: &View) -> impl Iterator<Item = &Member> {
     view.herds
         .iter()
         .flat_map(|h| &h.members)

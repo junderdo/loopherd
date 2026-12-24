@@ -1,5 +1,6 @@
-//! Synthetic transcripts, and the timings of reading them (LH-1397):
-//! `cargo test --release --bin loopherd transcript_bench -- --ignored --nocapture --test-threads 1`.
+//! Synthetic transcripts, and the timings of reading them whole. The view's
+//! own reads of the same transcripts are timed in `tui::transcripts`. Both run with
+//! `cargo test --release --bin loopherd _transcript_reads -- --ignored --nocapture --test-threads 1`.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
@@ -10,7 +11,7 @@ use serde_json::json;
 
 use crate::context::{last_turn, last_turn_in};
 
-const MB: u64 = 1_000_000;
+pub const MB: u64 = 1_000_000;
 /// The transcripts of the ten members a pass reads.
 const TEN_MEMBERS: [u64; 10] = [1, 1, 1, 1, 10, 10, 10, 50, 50, 50];
 const RUNS: usize = 20;
@@ -61,15 +62,9 @@ pub fn turn_records(session: &str, at: &str, tokens: u64) -> String {
 pub fn write_transcript(path: &Path, session: &str, bytes: u64) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut file = BufWriter::new(File::create(path).unwrap());
-    let mut written = 0;
-    while written < bytes {
-        let records = turn_records(
-            session,
-            "2026-12-01T00:00:00.000Z",
-            50_000 + written / 1_000,
-        );
+    let records = turn_records(session, "2026-12-01T00:00:00.000Z", 50_000);
+    for _ in 0..bytes.div_ceil(records.len() as u64) {
         file.write_all(records.as_bytes()).unwrap();
-        written += records.len() as u64;
     }
     file.flush().unwrap();
 }
@@ -86,10 +81,17 @@ impl<R: Read> Read for Counted<R> {
 }
 
 /// The median and the slowest of [`RUNS`] runs, after one to warm the cache.
-fn timed(mut run: impl FnMut()) -> (Duration, Duration) {
+pub fn timed(mut run: impl FnMut()) -> (Duration, Duration) {
+    timed_after(|| {}, &mut run)
+}
+
+/// [`timed`], with an untimed `prepare` before each run.
+pub fn timed_after(mut prepare: impl FnMut(), mut run: impl FnMut()) -> (Duration, Duration) {
+    prepare();
     run();
     let mut times: Vec<Duration> = (0..RUNS)
         .map(|_| {
+            prepare();
             let start = Instant::now();
             run();
             start.elapsed()
@@ -99,11 +101,12 @@ fn timed(mut run: impl FnMut()) -> (Duration, Duration) {
     (times[RUNS / 2], times[RUNS - 1])
 }
 
-fn report(what: &str, (median, slowest): (Duration, Duration), bytes: u64) {
+pub fn report(what: &str, (median, slowest): (Duration, Duration), bytes: u64) {
     println!("{what:<58} median {median:>10.1?}  max {slowest:>10.1?}  {bytes:>11} bytes read");
 }
 
-fn ten_members(dir: &Path) -> Vec<PathBuf> {
+/// The transcripts of ten members under Claude's dir `dir`, `s0` to `s9`.
+pub fn ten_members(dir: &Path) -> Vec<PathBuf> {
     (TEN_MEMBERS.iter().enumerate())
         .map(|(i, mb)| {
             let path = dir.join(format!("projects/p/s{i}.jsonl"));
@@ -115,7 +118,7 @@ fn ten_members(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 #[ignore = "a benchmark, for a release build"]
-fn whole_file_reads() {
+fn whole_transcript_reads() {
     let bytes_of = |path: &Path| {
         let mut reader = Counted(File::open(path).unwrap(), 0);
         let mut text = String::new();

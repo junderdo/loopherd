@@ -1,0 +1,718 @@
+//! The members' live transcripts as the view reads them: each refresh reads
+//! only what a transcript gained since the last one, and a first read goes
+//! back from the end only as far as the last turn.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use crate::context::{Turn, turn_of};
+use crate::continuation::{FileId, MAX_HOPS, Next, file_id, live_for, next_of, transcript_of};
+use crate::ledger::AgentRecord;
+
+/// How much a first read takes at a time, going back from the end.
+const BLOCK: u64 = 64 * 1024;
+
+/// Names the running background session that holds a session, if any (D398).
+type Backgrounded = fn(&str, &Path) -> Option<String>;
+
+/// Every member's transcript as last read, kept from one refresh to the next.
+pub struct Transcripts {
+    backgrounded: Backgrounded,
+    members: BTreeMap<String, Chain>,
+    pub reads: Reads,
+}
+
+/// What the reads so far took.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Reads {
+    pub bytes: u64,
+    /// Searches of Claude's projects for a session's transcript.
+    pub lookups: u64,
+}
+
+/// The transcript of the session a member's ledger entry records, then those
+/// its conversation continued in (D33).
+#[derive(Default)]
+struct Chain {
+    recorded: String,
+    links: Vec<Transcript>,
+    /// A continuation [`live_for`] refused, so it isn't asked again.
+    refused: Option<String>,
+}
+
+struct Transcript {
+    session: String,
+    path: PathBuf,
+    seen: Option<Seen>,
+}
+
+/// A transcript's content when it was `stamp`.
+struct Seen {
+    stamp: Stamp,
+    /// What follows its last newline: a record still being written.
+    partial: Vec<u8>,
+    found: Found,
+}
+
+/// Tells whether a file has changed, and whether it may only have grown.
+#[derive(PartialEq)]
+struct Stamp {
+    id: Option<FileId>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Stamp {
+        Stamp {
+            id: file_id(meta),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn grew_from(&self, earlier: &Stamp) -> bool {
+        self.id == earlier.id && self.len > earlier.len && self.modified >= earlier.modified
+    }
+}
+
+/// The last of each in the lines looked at, which are taken last first.
+#[derive(Default)]
+struct Found {
+    turn: Option<Turn>,
+    next: Option<Next>,
+}
+
+impl Found {
+    fn all(&self) -> bool {
+        self.turn.is_some() && self.next.is_some()
+    }
+
+    fn look_at(&mut self, line: &[u8]) {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if self.next.is_none() {
+            self.next = next_of(&record);
+        }
+        if self.turn.is_none() {
+            self.turn = turn_of(&record);
+        }
+    }
+}
+
+impl Transcripts {
+    pub fn new(backgrounded: Backgrounded) -> Transcripts {
+        Transcripts {
+            backgrounded,
+            members: BTreeMap::new(),
+            reads: Reads::default(),
+        }
+    }
+
+    /// The last turn of each of `names`' live transcripts, for those with one;
+    /// forgets every other member. `claude_dir` is where a member whose entry
+    /// names no other keeps its sessions.
+    pub fn turns<'a>(
+        &mut self,
+        entries: &BTreeMap<String, AgentRecord>,
+        names: impl Iterator<Item = &'a str>,
+        claude_dir: &Path,
+    ) -> BTreeMap<String, Turn> {
+        let mut earlier = std::mem::take(&mut self.members);
+        let mut turns = BTreeMap::new();
+        for name in names {
+            let Some(record) = entries.get(name) else {
+                continue;
+            };
+            let Some(session) = &record.session_id else {
+                continue;
+            };
+            let mut chain = earlier
+                .remove(name)
+                .filter(|chain| &chain.recorded == session)
+                .unwrap_or_else(|| Chain {
+                    recorded: session.clone(),
+                    ..Chain::default()
+                });
+            let claude_dir = record.claude_config_dir.as_deref().unwrap_or(claude_dir);
+            let turn = self.last_turn(&mut chain, entries, record, claude_dir);
+            turns.extend(turn.map(|turn| (name.to_string(), turn)));
+            self.members.insert(name.to_string(), chain);
+        }
+        turns
+    }
+
+    /// The last turn in the transcript `chain`'s conversation lives on in.
+    fn last_turn(
+        &mut self,
+        chain: &mut Chain,
+        entries: &BTreeMap<String, AgentRecord>,
+        record: &AgentRecord,
+        claude_dir: &Path,
+    ) -> Option<Turn> {
+        if chain.links.is_empty() {
+            chain.links.push(self.find(claude_dir, &chain.recorded)?);
+        }
+        let mut at = 0;
+        loop {
+            let link = &mut chain.links[at];
+            if link.refresh(&mut self.reads).is_err() {
+                // Looked for again next time: it may have moved.
+                chain.links.truncate(at);
+                break;
+            }
+            let Some(next) = link.next().filter(|_| at < MAX_HOPS) else {
+                chain.links.truncate(at + 1);
+                break;
+            };
+            if chain.links[..=at].iter().any(|l| l.session == next) {
+                // A cycle is no continuation.
+                return chain.links[0].turn();
+            }
+            if chain.links.get(at + 1).is_none_or(|l| l.session != next) {
+                chain.links.truncate(at + 1);
+                if chain.refused.as_ref() == Some(&next) {
+                    break;
+                }
+                let Some(found) = self.find(claude_dir, &next) else {
+                    break;
+                };
+                let from = &chain.links[at].session;
+                let live = |_: &str| next.clone();
+                if &live_for(entries, record, from, &live, &self.backgrounded) == from {
+                    chain.refused = Some(next);
+                    break;
+                }
+                chain.links.push(found);
+            }
+            at += 1;
+        }
+        chain.links.last()?.turn()
+    }
+
+    fn find(&mut self, claude_dir: &Path, session: &str) -> Option<Transcript> {
+        self.reads.lookups += 1;
+        Some(Transcript {
+            session: session.to_string(),
+            path: transcript_of(claude_dir, session)?,
+            seen: None,
+        })
+    }
+}
+
+impl Transcript {
+    fn turn(&self) -> Option<Turn> {
+        self.seen.as_ref()?.found.turn.clone()
+    }
+
+    /// The session it continued in, when no turn follows the record of it.
+    fn next(&self) -> Option<String> {
+        self.seen.as_ref()?.found.next.clone().flatten()
+    }
+
+    /// Reads what the file gained since the last read, or finds its last turn
+    /// afresh when it did anything but grow; nothing when it is unchanged.
+    fn refresh(&mut self, reads: &mut Reads) -> io::Result<()> {
+        let meta = fs::metadata(&self.path)?;
+        if !meta.is_file() {
+            // Opening a FIFO would hang the refresh.
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let stamp = Stamp::of(&meta);
+        if self.seen.as_ref().is_some_and(|s| s.stamp == stamp) {
+            return Ok(());
+        }
+        let mut file = File::open(&self.path)?;
+        let stamp = Stamp::of(&file.metadata()?);
+        let seen = self.seen.take();
+        self.seen = Some(match seen.filter(|s| stamp.grew_from(&s.stamp)) {
+            Some(seen) => seen.appended(&mut file, stamp, reads)?,
+            None => Seen::from_end(&mut file, stamp, reads)?,
+        });
+        Ok(())
+    }
+}
+
+impl Seen {
+    fn appended(self, file: &mut File, stamp: Stamp, reads: &mut Reads) -> io::Result<Seen> {
+        let mut lines = self.partial;
+        read_at(file, self.stamp.len..stamp.len, &mut lines, reads)?;
+        let mut found = Found::default();
+        for line in lines.rsplit(|b| *b == b'\n') {
+            found.look_at(line);
+            if found.all() {
+                break;
+            }
+        }
+        let complete = (lines.iter().rposition(|b| *b == b'\n')).map_or(0, |end| end + 1);
+        Ok(Seen {
+            stamp,
+            partial: lines.split_off(complete),
+            found: Found {
+                turn: found.turn.or(self.found.turn),
+                next: found.next.or(self.found.next),
+            },
+        })
+    }
+
+    /// Reads back from the end until both the last turn and what the
+    /// conversation did last are found.
+    fn from_end(file: &mut File, stamp: Stamp, reads: &mut Reads) -> io::Result<Seen> {
+        let mut found = Found::default();
+        let mut partial = None;
+        // The blocks of the line being put together, its end first.
+        let mut pieces: Vec<Vec<u8>> = vec![];
+        let mut whole = |pieces: &mut Vec<Vec<u8>>| {
+            let line: Vec<u8> = pieces.drain(..).rev().flatten().collect();
+            found.look_at(&line);
+            partial.get_or_insert(line);
+            found.all()
+        };
+        let mut end = stamp.len;
+        let mut done = false;
+        while end > 0 && !done {
+            let start = end.saturating_sub(BLOCK);
+            let mut block = vec![];
+            read_at(file, start..end, &mut block, reads)?;
+            while let Some(newline) = block.iter().rposition(|b| *b == b'\n') {
+                pieces.push(block.split_off(newline + 1));
+                block.pop();
+                done = whole(&mut pieces);
+                if done {
+                    break;
+                }
+            }
+            pieces.push(block);
+            end = start;
+        }
+        if !done {
+            whole(&mut pieces);
+        }
+        Ok(Seen {
+            stamp,
+            partial: partial.unwrap_or_default(),
+            found,
+        })
+    }
+}
+
+fn read_at(
+    file: &mut File,
+    range: std::ops::Range<u64>,
+    into: &mut Vec<u8>,
+    reads: &mut Reads,
+) -> io::Result<()> {
+    file.seek(SeekFrom::Start(range.start))?;
+    reads.bytes += file.take(range.end - range.start).read_to_end(into)? as u64;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Write;
+
+    use super::super::mail::Mail;
+    use super::super::tests::{dirs, entry, serve_whole};
+    use super::super::{Dirs, Request, Response, read_turns};
+    use super::*;
+    use crate::authority::MemAuthority;
+    use crate::herd_view::Options;
+    use crate::herdr::fake::FakeHerdr;
+    use crate::ledger::{FileLedger, Ledger, MemLedger};
+    use crate::report::{Body, Entry, FileMailboxes, Mailboxes};
+    use crate::transcript_bench::{
+        report, ten_members, timed, timed_after, turn_records, write_transcript,
+    };
+
+    const AT: &str = "2026-12-01T00:00:00.000Z";
+
+    /// Claude's dir, and the members recorded with a session each.
+    struct World {
+        claude: tempfile::TempDir,
+        entries: BTreeMap<String, AgentRecord>,
+        transcripts: Transcripts,
+    }
+
+    impl World {
+        fn new(members: &[(&str, &str)]) -> World {
+            let entries = members.iter().map(|(name, session)| {
+                let mut member = entry(name, None);
+                member.session_id = Some(session.to_string());
+                (name.to_string(), member)
+            });
+            World {
+                claude: tempfile::tempdir().unwrap(),
+                entries: entries.collect(),
+                transcripts: Transcripts::new(|_, _| None),
+            }
+        }
+
+        fn path(&self, session: &str) -> PathBuf {
+            self.claude
+                .path()
+                .join(format!("projects/p/{session}.jsonl"))
+        }
+
+        fn append(&self, session: &str, text: &str) -> u64 {
+            let path = self.path(session);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = File::options()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            text.len() as u64
+        }
+
+        fn turn(&self, session: &str, tokens: u64) -> u64 {
+            self.append(session, &turn_records(session, AT, tokens))
+        }
+
+        /// The tokens of `name`'s last turn, and what finding it took.
+        fn read(&mut self, name: &str) -> (Option<u64>, Reads) {
+            let before = self.transcripts.reads;
+            let names = self.entries.keys().map(String::as_str);
+            let turns = self
+                .transcripts
+                .turns(&self.entries, names, self.claude.path());
+            let after = self.transcripts.reads;
+            let reads = Reads {
+                bytes: after.bytes - before.bytes,
+                lookups: after.lookups - before.lookups,
+            };
+            (turns.get(name).map(|t| t.tokens), reads)
+        }
+
+        fn tokens(&mut self, name: &str) -> Option<u64> {
+            self.read(name).0
+        }
+    }
+
+    const NOTHING: Reads = Reads {
+        bytes: 0,
+        lookups: 0,
+    };
+
+    fn bytes(bytes: u64) -> Reads {
+        Reads { bytes, lookups: 0 }
+    }
+
+    /// A record that is no turn and no continuation, `len` bytes with its newline.
+    fn filler(len: usize) -> String {
+        let empty = r#"{"type":"attachment","text":""}"#.len() + 1;
+        let text = "x".repeat(len - empty);
+        format!("{{\"type\":\"attachment\",\"text\":\"{text}\"}}\n")
+    }
+
+    fn continued_in(next: &str) -> String {
+        format!("{{\"type\":\"continued-in\",\"continuedInSessionId\":\"{next}\"}}\n")
+    }
+
+    #[test]
+    fn an_unchanged_transcript_is_neither_read_nor_looked_for_again() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        let (tokens, first) = w.read("a");
+        assert_eq!((tokens, first.lookups), (Some(70_000), 1));
+        assert_eq!(w.read("a"), (Some(70_000), NOTHING));
+        assert_eq!(w.read("a"), (Some(70_000), NOTHING));
+    }
+
+    #[test]
+    fn only_the_bytes_appended_to_a_transcript_are_read() {
+        let mut w = World::new(&[("a", "s")]);
+        for _ in 0..20 {
+            w.turn("s", 70_000);
+        }
+        w.read("a");
+        let appended = w.turn("s", 80_000);
+        assert_eq!(w.read("a"), (Some(80_000), bytes(appended)));
+        let appended = w.append("s", &filler(10_000));
+        assert_eq!(w.read("a"), (Some(80_000), bytes(appended)));
+    }
+
+    #[test]
+    fn a_record_caught_half_written_is_read_once_it_ends() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        let next = turn_records("s", AT, 80_000);
+        let (start, rest) = next.split_at(next.len() - 100);
+        w.append("s", start);
+        assert_eq!(w.tokens("a"), Some(70_000));
+        assert_eq!(w.read("a"), (Some(70_000), NOTHING));
+        w.append("s", rest);
+        assert_eq!(w.read("a"), (Some(80_000), bytes(100)));
+    }
+
+    #[test]
+    fn a_first_read_of_50_mb_reads_only_the_tail_that_holds_the_last_turn() {
+        let mut w = World::new(&[("a", "s")]);
+        write_transcript(&w.path("s"), "s", 50_000_000);
+        let last = turn_records("s", AT, 123_000);
+        let assistant = last.lines().last().unwrap().to_string() + "\n";
+        let tail = 64 * 1024;
+        w.append("s", &assistant);
+        w.append("s", &filler(tail - assistant.len()));
+        let (tokens, reads) = w.read("a");
+        assert_eq!(tokens, Some(123_000));
+        assert!(reads.bytes <= tail as u64 + BLOCK, "{reads:?}");
+    }
+
+    #[test]
+    fn a_first_read_goes_back_past_long_records_to_the_last_main_thread_turn_with_usage() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 60_000);
+        w.turn("s", 70_000);
+        let turn = turn_records("s", AT, 90_000);
+        w.append(
+            "s",
+            &turn.replace("\"isSidechain\":false", "\"isSidechain\":true"),
+        );
+        w.append(
+            "s",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n",
+        );
+        w.append("s", &filler(3 * BLOCK as usize + 17));
+        w.append("s", &filler(BLOCK as usize));
+        assert_eq!(w.tokens("a"), Some(70_000));
+        assert_eq!(
+            crate::context::last_turn(&w.path("s")).map(|t| t.tokens),
+            Some(70_000)
+        );
+    }
+
+    #[test]
+    fn a_transcript_without_a_turn_yet_gives_none_until_it_has_one() {
+        let mut w = World::new(&[("a", "s")]);
+        assert_eq!(w.tokens("a"), None);
+        w.append("s", &filler(100));
+        assert_eq!(w.tokens("a"), None);
+        let appended = w.turn("s", 70_000);
+        assert_eq!(w.read("a"), (Some(70_000), bytes(appended)));
+    }
+
+    #[test]
+    fn a_transcript_rewritten_shorter_is_read_afresh() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.turn("s", 80_000);
+        assert_eq!(w.tokens("a"), Some(80_000));
+        fs::write(w.path("s"), turn_records("s", AT, 30_000)).unwrap();
+        assert_eq!(w.tokens("a"), Some(30_000));
+    }
+
+    #[test]
+    fn a_changed_session_id_is_looked_for_once_and_a_vanished_transcript_again() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.turn("t", 20_000);
+        w.read("a");
+
+        w.entries.get_mut("a").unwrap().session_id = Some("t".into());
+        let (tokens, reads) = w.read("a");
+        assert_eq!((tokens, reads.lookups), (Some(20_000), 1));
+        assert_eq!(w.read("a"), (Some(20_000), NOTHING));
+
+        let elsewhere = w.claude.path().join("projects/q");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::rename(w.path("t"), elsewhere.join("t.jsonl")).unwrap();
+        assert_eq!(w.tokens("a"), None);
+        assert_eq!(w.tokens("a"), Some(20_000));
+    }
+
+    #[test]
+    fn a_fifo_in_a_transcripts_place_doesnt_hang_the_refresh() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.read("a");
+        fs::remove_file(w.path("s")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(w.path("s"))
+            .status();
+        assert!(made.unwrap().success());
+        assert_eq!(w.tokens("a"), None);
+        assert_eq!(w.tokens("a"), None);
+    }
+
+    #[test]
+    fn a_conversation_continued_in_another_session_is_read_there() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        assert_eq!(w.tokens("a"), Some(70_000));
+        w.append("s", &continued_in("t"));
+        w.turn("t", 20_000);
+        assert_eq!(w.tokens("a"), Some(20_000));
+        assert_eq!(w.read("a"), (Some(20_000), NOTHING));
+        let appended = w.turn("t", 30_000);
+        assert_eq!(w.read("a"), (Some(30_000), bytes(appended)));
+
+        // Resumed, it goes on in its own transcript.
+        w.turn("s", 75_000);
+        assert_eq!(w.tokens("a"), Some(75_000));
+    }
+
+    #[test]
+    fn a_cycle_of_continuations_is_no_continuation() {
+        let mut w = World::new(&[("a", "s")]);
+        for (session, next, tokens) in [("s", "t", 70_000), ("t", "s", 20_000)] {
+            w.turn(session, tokens);
+            w.append(session, &continued_in(next));
+        }
+        assert_eq!(w.tokens("a"), Some(70_000));
+    }
+
+    thread_local! {
+        static LISTED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_continuation_in_the_background_or_anothers_session_is_not_followed_and_asked_of_once() {
+        let mut w = World::new(&[("a", "s"), ("b", "u"), ("c", "theirs")]);
+        w.transcripts = Transcripts::new(|session, _| {
+            LISTED.set(LISTED.get() + 1);
+            (session == "background").then(|| "9dcf060f".into())
+        });
+        for (session, next) in [("s", "background"), ("u", "theirs")] {
+            w.turn(session, 70_000);
+            w.append(session, &continued_in(next));
+            w.turn(next, 20_000);
+        }
+        assert_eq!(w.tokens("a"), Some(70_000));
+        assert_eq!(w.tokens("b"), Some(70_000));
+        assert_eq!(w.read("b"), (Some(70_000), NOTHING));
+        assert_eq!(LISTED.get(), 1);
+    }
+
+    #[test]
+    fn a_member_no_longer_named_is_forgotten() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 70_000);
+        w.read("a");
+        let none = std::iter::empty();
+        w.transcripts.turns(&w.entries, none, w.claude.path());
+        assert!(w.transcripts.members.is_empty());
+    }
+
+    /// Ten members of a herd with a template's own limit, as a refresh reads
+    /// them: their ledger, mailboxes and herd file under `root`, and their
+    /// transcripts in its `claude`.
+    fn ten_members_under(root: &Path) -> MemLedger {
+        ten_members(&root.join("claude"));
+        fs::create_dir_all(root.join("config/herds")).unwrap();
+        let herd =
+            "repo = \"/r\"\n[template.t]\nparams = []\nprompt = \"p\"\ncontext_limit = \"60%\"\n";
+        fs::write(root.join("config/herds/bench.toml"), herd).unwrap();
+        let state = root.join("state/loopherd");
+        fs::create_dir_all(&state).unwrap();
+        let mut ledger = FileLedger::new(state.join("ledger.json"));
+        let mailboxes = FileMailboxes::at(&crate::report::local::dir(&state));
+        for i in 0..10 {
+            let mut member = entry(&format!("m{i}"), Some("bench"));
+            member.session_id = Some(format!("s{i}"));
+            member.template = Some("t".into());
+            member.claude_config_dir = Some(root.join("claude"));
+            let start = Entry::new(SystemTime::now(), Body::Start { resumed: true });
+            mailboxes.append(&member.name, &start).unwrap();
+            ledger.record(member).unwrap();
+        }
+        MemLedger(ledger.entries().unwrap(), vec![])
+    }
+
+    /// 64 KiB of a turn's records with a long tool result after the turn.
+    fn grown_by_64_kib() -> String {
+        let turn = turn_records("s", "2100-01-01T00:00:00.000Z", 123_000);
+        let rest = 64 * 1024 - turn.len();
+        turn + &filler(rest)
+    }
+
+    #[test]
+    #[ignore = "a benchmark, for a release build"]
+    fn view_transcript_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = ten_members_under(root.path());
+        let paths: Vec<PathBuf> = (0..10)
+            .map(|i| root.path().join(format!("claude/projects/p/s{i}.jsonl")))
+            .collect();
+        let dirs = Dirs {
+            herds: crate::herd::Paths::under(&root.path().join("config")),
+            ..dirs(&root.path().join("mail"))
+        };
+        let request = Request::Read(Options::default());
+        let authority = MemAuthority::new(ledger);
+        let Response::Read(_, Ok(read)) =
+            serve_whole(request, &FakeHerdr::new(&[]), authority, &dirs)
+        else {
+            unreachable!()
+        };
+        let read = &read.0;
+        // What the change adds to a refresh: the reads and the limits.
+        let pass = |transcripts: &mut Transcripts| {
+            let mut mail = Mail::default();
+            read_turns(&mut mail, read, &dirs.herds, transcripts);
+            assert!((0..10).all(|i| mail.context_use(&format!("m{i}")).is_some()));
+        };
+        let new = || Transcripts::new(|_, _| None);
+        let reads_of = |pass: &mut dyn FnMut(&mut Transcripts), t: &mut Transcripts| {
+            let before = t.reads.bytes;
+            pass(t);
+            t.reads.bytes - before
+        };
+
+        for (i, mb) in [(0, 1), (4, 10), (7, 50)] {
+            let path = &paths[i];
+            let first = |reads: &mut Reads| {
+                let mut transcript = Transcript {
+                    session: "s".into(),
+                    path: path.clone(),
+                    seen: None,
+                };
+                transcript.refresh(reads).unwrap();
+                assert!(transcript.turn().is_some());
+            };
+            let mut reads = Reads::default();
+            first(&mut reads);
+            let times = timed(|| first(&mut Reads::default()));
+            report(&format!("first read, {mb} MB"), times, reads.bytes);
+        }
+        let times = timed(|| pass(&mut new()));
+        let bytes = reads_of(&mut |t| pass(t), &mut new());
+        report("a pass over 10 members, first reads", times, bytes);
+
+        let mut kept = new();
+        pass(&mut kept);
+        let bytes = reads_of(&mut |t| pass(t), &mut kept);
+        let times = timed(|| pass(&mut kept));
+        report("a pass over 10 members, unchanged", times, bytes);
+
+        let more = grown_by_64_kib();
+        let grow = || {
+            for path in &paths {
+                let mut file = File::options().append(true).open(path).unwrap();
+                file.write_all(more.as_bytes()).unwrap();
+            }
+        };
+        grow();
+        let bytes = reads_of(&mut |t| pass(t), &mut kept);
+        let times = timed_after(grow, || pass(&mut kept));
+        report("a pass over 10 members, each grown 64 KiB", times, bytes);
+    }
+
+    /// Lays out a state, config and Claude dir for a real `loopherd view` of
+    /// ten members, and `more.jsonl` to append to their transcripts, under
+    /// `$LOOPHERD_BENCH_DIR`.
+    #[test]
+    #[ignore = "writes 184 MB where LOOPHERD_BENCH_DIR says"]
+    fn lay_out_ten_members_for_a_view() {
+        let root = PathBuf::from(std::env::var_os("LOOPHERD_BENCH_DIR").unwrap());
+        ten_members_under(&root);
+        fs::write(root.join("more.jsonl"), grown_by_64_kib()).unwrap();
+    }
+}
