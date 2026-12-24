@@ -417,7 +417,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_symlink_planted_at_the_mark_or_its_lock_is_not_written_through() {
-        for planted in [".pane-label-w9:p0", ".pane-label-w9:p0.lock"] {
+        for planted in [".pane-label-w9%3Ap0", ".pane-label-w9%3Ap0.lock"] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("settings.json");
             fs::write(&target, "the human's settings").unwrap();
@@ -434,7 +434,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dangling_symlink_planted_at_the_mark_or_its_lock_creates_nothing() {
-        for planted in [".pane-label-w9:p0", ".pane-label-w9:p0.lock"] {
+        for planted in [".pane-label-w9%3Ap0", ".pane-label-w9%3Ap0.lock"] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("made-by-the-broker");
             std::os::unix::fs::symlink(&target, dir.path().join(planted)).unwrap();
@@ -450,7 +450,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_hard_link_planted_at_the_mark_or_its_lock_is_refused_and_left_whole() {
-        for planted in [".pane-label-w9:p0", ".pane-label-w9:p0.lock"] {
+        for planted in [".pane-label-w9%3Ap0", ".pane-label-w9%3Ap0.lock"] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("settings.json");
             fs::write(&target, "the human's settings").unwrap();
@@ -467,7 +467,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fifo_planted_at_the_mark_or_its_lock_is_refused_without_blocking() {
-        for planted in [".pane-label-w9:p0", ".pane-label-w9:p0.lock"] {
+        for planted in [".pane-label-w9%3Ap0", ".pane-label-w9%3Ap0.lock"] {
             let dir = tempfile::tempdir().unwrap();
             let fifo = std::ffi::CString::new(dir.path().join(planted).to_str().unwrap()).unwrap();
             // SAFETY: mkfifo on a path this test owns.

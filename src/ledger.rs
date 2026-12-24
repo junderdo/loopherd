@@ -1494,8 +1494,8 @@ mod tests {
             None
         );
 
-        assert!(!reports.join(".awaiting-w1:p1").exists());
-        assert!(reports.join(".awaiting-w1:p2").exists());
+        assert!(!reports.join(".awaiting-w1%3Ap1").exists());
+        assert!(reports.join(".awaiting-w1%3Ap2").exists());
     }
 
     #[test]
@@ -1504,8 +1504,8 @@ mod tests {
         let mut ledger = FileLedger::new(dir.path().join("loopherd/ledger.json"));
         let reports = dir.path().join("loopherd/reports");
         crate::awaiting::mark(&report::FileMailboxes::at(&reports), "w1:p1", "lh-1").unwrap();
-        fs::remove_file(reports.join(".awaiting-w1:p1.lock")).unwrap();
-        fs::create_dir(reports.join(".awaiting-w1:p1.lock")).unwrap();
+        fs::remove_file(reports.join(".awaiting-w1%3Ap1.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1%3Ap1.lock")).unwrap();
         let at = humantime::parse_rfc3339("2026-11-02T09:00:00Z").unwrap();
 
         let warning = ledger
