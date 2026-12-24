@@ -23,6 +23,8 @@ const sending = new Set();
 let shownQuestions = new Map();
 const RENDER_AFTER_BLUR_MS = 300;
 let deferred = null;
+// The herds as last told, shown or deferred.
+let latest = [];
 let writes = 0;
 const writer = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -504,10 +506,14 @@ function messageView(message) {
 function shepherdView({ id, title, herds }) {
   const key = shepherdDraftKey(id);
   const picker = aboutPicker(id, herds, key);
-  const submit = (text, write_id) => {
+  // The box being typed in outlives updates, so what its section holds is looked up as it is sent.
+  const submit = async (text, write_id) => {
     const about = picker.value;
+    const names = (shepherdsOf(latest).find((s) => s.id === id)?.herds ?? []).map((herd) => herd.name);
+    if (!names.length) return toast(`not sent: ${title} has no herd here any more`, true);
+    if (about && !names.includes(about)) return toast(`not sent: ${about} is no longer ${title}'s, so pick what it is about again`, true);
     const request = { verb: "shepherd_tell", text, ...(about && { about }) };
-    return send(about || herds[0].name, request, `message ${title}`, write_id);
+    return send(about || names[0], request, `message ${title}`, write_id);
   };
   const form = textForm(key, `Message for ${title}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;
@@ -543,6 +549,7 @@ function replaceAround(kept, twin, live, fresh) {
 }
 
 function render(herds) {
+  latest = herds;
   const typing = document.activeElement?.closest("main textarea, main select")?.form.querySelector("textarea");
   const questions = questionsByDraftKey(herds);
   if (typing && !questions.has(typing.dataset.key)) {

@@ -686,7 +686,8 @@ mark in `devices` and keeps a full token; revoke it and pair it again.
 An owner's page opens with a section for each shepherd its herds name
 ([D409](decisions/D409.md)), yours first. When another person keeps herds,
 their shepherd has its own section, such as `bob's shepherd`, and only it
-gets what you send there. Type a message, pick the herd it is about if
+gets what you send there. If the herd you picked, or a section's last one,
+changes hands while you type, the page says so and doesn't send. Type a message, pick the herd it is about if
 there is one, and tap **Send**. It isn't typed into the shepherd's
 terminal: it waits in the herd's log until that shepherd's `loopherd watch`,
 on the host or on a joined machine of the herd's keeper, claims it and prints

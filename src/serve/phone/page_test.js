@@ -74,6 +74,7 @@ class FakeNode {
     return this.closest("form");
   }
   addEventListener() {}
+  blur() {}
   getBoundingClientRect() {
     return { top: 0 };
   }
@@ -114,6 +115,7 @@ function load(stored = new Map()) {
     scrollBy() {},
     setInterval() {},
     setTimeout() {},
+    clearTimeout() {},
   });
   vm.runInContext(SCRIPT, page);
   return {
@@ -131,6 +133,7 @@ function load(stored = new Map()) {
       await new Promise(setImmediate);
       return sent;
     },
+    toast: () => others.toast.textContent,
     headings: () => main.querySelectorAll(".shepherd").map((section) => section.querySelector("h2").textContent),
     threadOf: page.threadOf,
     box: () => main.querySelector(".shepherd").querySelector("textarea"),
@@ -259,4 +262,35 @@ test("each keeper's section holds its own draft", () => {
   boxes()[1].oninput();
   page.render([herd("api", { keeper: bob }), herd("web")]);
   assert.deepEqual(boxes().map((box) => box.value), ["", "for bob's"]);
+});
+
+/** Olive's page over her `herds`, she typing in her own shepherd's box with `about` picked, when `after` arrives. */
+function typingWhile(herds, about, after) {
+  const page = load();
+  page.render(herds);
+  const box = page.box();
+  box.form.querySelector("select").value = about;
+  page.document.activeElement = box;
+  page.render(after);
+  assert.equal(page.box(), box, "the box being typed in stays");
+  return page;
+}
+
+test("a message about no herd goes to a herd still its section's, though a keeper changed while it was typed", async () => {
+  const page = typingWhile([herd("api"), herd("web")], "", [herd("api", { keeper: bob }), herd("web")]);
+  assert.deepEqual(page.headings(), ["shepherd", "bob's shepherd"]);
+  assert.deepEqual(await page.send(0, "pause everything"), [{ herd: "web", verb: "shepherd_tell", text: "pause everything" }]);
+});
+
+test("a message about a herd that left its section while it was typed isn't sent, and stays in its box", async () => {
+  const page = typingWhile([herd("api"), herd("web")], "api", [herd("api", { keeper: bob }), herd("web")]);
+  assert.deepEqual(await page.send(0, "pause it"), []);
+  assert.match(page.toast(), /api is no longer shepherd's/);
+  assert.equal(page.box().value, "pause it");
+});
+
+test("a message to a shepherd whose last herd left while it was typed isn't sent", async () => {
+  const page = typingWhile([herd("api")], "", [herd("api", { keeper: bob })]);
+  assert.deepEqual(await page.send(0, "pause everything"), []);
+  assert.match(page.toast(), /shepherd has no herd here any more/);
 });

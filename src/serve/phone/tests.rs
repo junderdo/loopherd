@@ -1012,7 +1012,7 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
     for wiring in [
         "shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView)",
         "if (!herd.shepherd) continue;",
-        "return send(about || herds[0].name, request,",
+        "return send(about || names[0], request,",
         "{ verb: \"shepherd_withdraw\", seq: message.seq }",
         "const UNREAD_AFTER_MS = 5 * 60 * 1000;",
         "no shepherd has picked this up",
