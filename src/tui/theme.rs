@@ -1,5 +1,8 @@
 //! `loopherd view`'s palettes, as ratatui styles.
 
+mod herdr;
+
+use std::path::Path;
 use std::str::FromStr;
 
 use ratatui::style::{Color, Modifier, Style};
@@ -16,10 +19,35 @@ enum Depth {
     None,
 }
 
-/// A color in truecolor and its 256-color fallback.
-type Paint = ((u8, u8, u8), u8);
+type Rgb = (u8, u8, u8);
+
+/// A color in truecolor and its 256-color fallback. One of the terminal's own
+/// ANSI colors is the same in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Paint {
+    truecolor: Color,
+    indexed: Color,
+}
+
+const fn paint((r, g, b): Rgb, index: u8) -> Paint {
+    Paint {
+        truecolor: Color::Rgb(r, g, b),
+        indexed: Color::Indexed(index),
+    }
+}
+
+const fn steps([a, b, c, d, e]: [u8; 5]) -> [Color; 5] {
+    [
+        Color::Indexed(a),
+        Color::Indexed(b),
+        Color::Indexed(c),
+        Color::Indexed(d),
+        Color::Indexed(e),
+    ]
+}
 
 /// A palette's colors by role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Colors {
     /// Borders and handoff reports.
     primary: Paint,
@@ -31,52 +59,53 @@ struct Colors {
     muted: Paint,
     /// Idle and done glyphs.
     soft: Paint,
-    /// The selected row's text, dark to read on `accent`.
-    on_accent: Paint,
+    /// The selected row's text, to read on `accent`. `None` reverses `accent`
+    /// instead, where the terminal picks its RGB and no text color is sure to.
+    on_accent: Option<Paint>,
     bright: Paint,
     /// The wordmark runs from `primary` to this in truecolor.
-    wordmark_end: (u8, u8, u8),
+    wordmark_end: Color,
     /// The wordmark's 256-color steps.
-    wordmark_steps: [u8; 5],
+    wordmark_steps: [Color; 5],
 }
 
 /// The install splash's purple and orange.
 const PURPLE_ORANGE: Colors = Colors {
-    primary: ((150, 50, 230), 93),
-    accent: ((255, 154, 31), 208),
-    accent_light: ((255, 192, 77), 214),
-    muted: ((120, 110, 140), 60),
-    soft: ((160, 165, 190), 146),
-    on_accent: ((20, 16, 28), 232),
-    bright: ((255, 255, 255), 231),
-    wordmark_end: (255, 80, 0),
-    wordmark_steps: [93, 134, 169, 203, 202],
+    primary: paint((150, 50, 230), 93),
+    accent: paint((255, 154, 31), 208),
+    accent_light: paint((255, 192, 77), 214),
+    muted: paint((120, 110, 140), 60),
+    soft: paint((160, 165, 190), 146),
+    on_accent: Some(paint((20, 16, 28), 232)),
+    bright: paint((255, 255, 255), 231),
+    wordmark_end: Color::Rgb(255, 80, 0),
+    wordmark_steps: steps([93, 134, 169, 203, 202]),
 };
 
 /// junderdo.dev's green and amber on stone.
 const PHOSPHOR: Colors = Colors {
-    primary: ((0x05, 0xdf, 0x72), 41),
-    accent: ((0xff, 0xd2, 0x30), 221),
-    accent_light: ((0x7b, 0xf1, 0xa8), 121),
-    muted: ((0xa6, 0xa0, 0x9b), 247),
-    soft: ((0xd6, 0xd3, 0xd1), 252),
-    on_accent: ((0x0c, 0x0f, 0x0b), 233),
-    bright: ((255, 255, 255), 231),
-    wordmark_end: (0xff, 0xd2, 0x30),
-    wordmark_steps: [41, 77, 113, 149, 221],
+    primary: paint((0x05, 0xdf, 0x72), 41),
+    accent: paint((0xff, 0xd2, 0x30), 221),
+    accent_light: paint((0x7b, 0xf1, 0xa8), 121),
+    muted: paint((0xa6, 0xa0, 0x9b), 247),
+    soft: paint((0xd6, 0xd3, 0xd1), 252),
+    on_accent: Some(paint((0x0c, 0x0f, 0x0b), 233)),
+    bright: paint((255, 255, 255), 231),
+    wordmark_end: Color::Rgb(0xff, 0xd2, 0x30),
+    wordmark_steps: steps([41, 77, 113, 149, 221]),
 };
 
 /// Catppuccin Mocha, the flavor of herdr's `catppuccin` theme.
 const CATPPUCCIN: Colors = Colors {
-    primary: ((0xcb, 0xa6, 0xf7), 183),
-    accent: ((0xfa, 0xb3, 0x87), 216),
-    accent_light: ((0xf9, 0xe2, 0xaf), 223),
-    muted: ((0x6c, 0x70, 0x86), 243),
-    soft: ((0xa6, 0xad, 0xc8), 146),
-    on_accent: ((0x1e, 0x1e, 0x2e), 234),
-    bright: ((0xcd, 0xd6, 0xf4), 189),
-    wordmark_end: (0xfa, 0xb3, 0x87),
-    wordmark_steps: [183, 182, 181, 217, 216],
+    primary: paint((0xcb, 0xa6, 0xf7), 183),
+    accent: paint((0xfa, 0xb3, 0x87), 216),
+    accent_light: paint((0xf9, 0xe2, 0xaf), 223),
+    muted: paint((0x6c, 0x70, 0x86), 243),
+    soft: paint((0xa6, 0xad, 0xc8), 146),
+    on_accent: Some(paint((0x1e, 0x1e, 0x2e), 234)),
+    bright: paint((0xcd, 0xd6, 0xf4), 189),
+    wordmark_end: Color::Rgb(0xfa, 0xb3, 0x87),
+    wordmark_steps: steps([183, 182, 181, 217, 216]),
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,13 +114,16 @@ pub enum Palette {
     PurpleOrange,
     Phosphor,
     Catppuccin,
+    /// The theme herdr's own config names, read when the view turns to it.
+    Herdr,
 }
 
 impl Palette {
-    pub const ALL: [Palette; 3] = [
+    pub const ALL: [Palette; 4] = [
         Palette::PurpleOrange,
         Palette::Phosphor,
         Palette::Catppuccin,
+        Palette::Herdr,
     ];
 
     pub fn name(self) -> &'static str {
@@ -99,6 +131,7 @@ impl Palette {
             Palette::PurpleOrange => "purple-orange",
             Palette::Phosphor => "phosphor",
             Palette::Catppuccin => "catppuccin",
+            Palette::Herdr => "herdr",
         }
     }
 
@@ -108,11 +141,13 @@ impl Palette {
         Palette::ALL[(at + 1) % Palette::ALL.len()]
     }
 
-    fn colors(self) -> &'static Colors {
+    /// Its colors, with `herdr_config` read for [`Palette::Herdr`].
+    fn colors(self, herdr_config: Option<&Path>) -> Result<Colors, String> {
         match self {
-            Palette::PurpleOrange => &PURPLE_ORANGE,
-            Palette::Phosphor => &PHOSPHOR,
-            Palette::Catppuccin => &CATPPUCCIN,
+            Palette::PurpleOrange => Ok(PURPLE_ORANGE),
+            Palette::Phosphor => Ok(PHOSPHOR),
+            Palette::Catppuccin => Ok(CATPPUCCIN),
+            Palette::Herdr => herdr::colors(herdr_config),
         }
     }
 }
@@ -137,6 +172,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub struct Theme {
     depth: Depth,
     palette: Palette,
+    colors: Colors,
 }
 
 impl Theme {
@@ -150,26 +186,45 @@ impl Theme {
         };
         Theme {
             depth,
-            palette: Palette::default(),
+            palette: Palette::PurpleOrange,
+            colors: PURPLE_ORANGE,
         }
     }
 
-    pub fn with_palette(self, palette: Palette) -> Theme {
-        Theme { palette, ..self }
+    /// This theme in `palette`, with a warning when that is herdr's and
+    /// `herdr_config`, the config file herdr reads, gives no colors for it. It
+    /// then paints as the default palette and stays `palette`.
+    pub fn in_palette(
+        self,
+        palette: Palette,
+        herdr_config: Option<&Path>,
+    ) -> (Theme, Option<String>) {
+        let (colors, warning) = match palette.colors(herdr_config) {
+            Ok(colors) => (colors, None),
+            Err(e) => (
+                PURPLE_ORANGE,
+                Some(format!(
+                    "view.theme: {e}; using {}",
+                    Palette::PurpleOrange.name()
+                )),
+            ),
+        };
+        let theme = Theme {
+            palette,
+            colors,
+            ..self
+        };
+        (theme, warning)
     }
 
     pub fn palette(&self) -> Palette {
         self.palette
     }
 
-    fn colors(&self) -> &'static Colors {
-        self.palette.colors()
-    }
-
-    fn color(&self, ((r, g, b), index): Paint) -> Option<Color> {
+    fn color(&self, paint: Paint) -> Option<Color> {
         match self.depth {
-            Depth::Truecolor => Some(Color::Rgb(r, g, b)),
-            Depth::Indexed => Some(Color::Indexed(index)),
+            Depth::Truecolor => Some(paint.truecolor),
+            Depth::Indexed => Some(paint.indexed),
             Depth::None => None,
         }
     }
@@ -187,18 +242,18 @@ impl Theme {
     }
 
     pub fn border(&self) -> Style {
-        self.fg(self.colors().primary)
+        self.fg(self.colors.primary)
     }
 
     pub fn title(&self) -> Style {
-        self.fg(self.colors().accent).add_modifier(Modifier::BOLD)
+        self.fg(self.colors.accent).add_modifier(Modifier::BOLD)
     }
 
     /// `text` in bold, its letters running from the palette's primary color
     /// like the splash's wordmark.
     pub fn wordmark(&self, text: &str) -> Line<'static> {
-        let colors = self.colors();
-        let (from, to, steps) = (colors.primary.0, colors.wordmark_end, colors.wordmark_steps);
+        let (from, to) = (self.colors.primary.truecolor, self.colors.wordmark_end);
+        let steps = self.colors.wordmark_steps;
         let blend = |a: u8, b: u8, letter: u32, last: u32| {
             (i64::from(a) + (i64::from(b) - i64::from(a)) * i64::from(letter) / i64::from(last))
                 as u8
@@ -209,14 +264,17 @@ impl Theme {
             if c == ' ' {
                 return Span::raw(" ");
             }
-            let fg = match self.depth {
-                Depth::Truecolor => Some(Color::Rgb(
-                    blend(from.0, to.0, letter, last),
-                    blend(from.1, to.1, letter, last),
-                    blend(from.2, to.2, letter, last),
-                )),
-                Depth::Indexed => Some(Color::Indexed(steps[(4 * letter / last) as usize])),
-                Depth::None => None,
+            let fg = match (self.depth, from, to) {
+                (Depth::None, ..) => None,
+                (Depth::Truecolor, Color::Rgb(r, g, b), Color::Rgb(to_r, to_g, to_b)) => {
+                    Some(Color::Rgb(
+                        blend(r, to_r, letter, last),
+                        blend(g, to_g, letter, last),
+                        blend(b, to_b, letter, last),
+                    ))
+                }
+                // ANSI colors can't be blended, so they take the steps too.
+                _ => Some(steps[(4 * letter / last) as usize]),
             };
             letter += 1;
             let style = Style::new().add_modifier(Modifier::BOLD);
@@ -226,31 +284,30 @@ impl Theme {
     }
 
     pub fn heading(&self) -> Style {
-        self.fg(self.colors().muted).add_modifier(Modifier::BOLD)
+        self.fg(self.colors.muted).add_modifier(Modifier::BOLD)
     }
 
-    /// Without color the selection is shown reversed.
+    /// Without color, or with no text color for the accent, the selection is
+    /// shown reversed.
     pub fn selected(&self) -> Style {
-        match (
-            self.color(self.colors().accent),
-            self.color(self.colors().on_accent),
-        ) {
+        let text = self.colors.on_accent.and_then(|paint| self.color(paint));
+        match (self.color(self.colors.accent), text) {
             (Some(bg), Some(fg)) => Style::new().bg(bg).fg(fg),
-            _ => Style::new().add_modifier(Modifier::REVERSED),
+            _ => self.fg(self.colors.accent).add_modifier(Modifier::REVERSED),
         }
     }
 
     /// The splash's nearest sheep: bold and bright.
     pub fn sheep(&self) -> Style {
-        self.fg(self.colors().bright).add_modifier(Modifier::BOLD)
+        self.fg(self.colors.bright).add_modifier(Modifier::BOLD)
     }
 
     pub fn key(&self) -> Style {
-        self.fg(self.colors().accent_light)
+        self.fg(self.colors.accent_light)
     }
 
     pub fn paused(&self) -> Style {
-        self.fg(self.colors().accent_light)
+        self.fg(self.colors.accent_light)
     }
 
     /// A time in status past its first threshold.
@@ -258,7 +315,7 @@ impl Theme {
     pub fn stale(&self) -> Style {
         match self.depth {
             Depth::None => Style::new().add_modifier(Modifier::UNDERLINED),
-            _ => self.fg(self.colors().accent_light),
+            _ => self.fg(self.colors.accent_light),
         }
     }
 
@@ -268,12 +325,12 @@ impl Theme {
     }
 
     pub fn label(&self) -> Style {
-        self.fg(self.colors().muted)
+        self.fg(self.colors.muted)
     }
 
     pub fn toggle(&self, on: bool) -> Style {
         match on {
-            true => self.fg(self.colors().accent),
+            true => self.fg(self.colors.accent),
             false => Style::new().add_modifier(Modifier::DIM),
         }
     }
@@ -282,10 +339,10 @@ impl Theme {
     /// primary, notes muted.
     pub fn report(&self, kind: Kind) -> Style {
         let style = match kind {
-            Kind::Question | Kind::Gate | Kind::Land => self.fg(self.colors().accent),
+            Kind::Question | Kind::Gate | Kind::Land => self.fg(self.colors.accent),
             Kind::Done => self.plain_fg(Color::Green),
-            Kind::Handoff => self.fg(self.colors().primary),
-            Kind::Note => self.fg(self.colors().muted),
+            Kind::Handoff => self.fg(self.colors.primary),
+            Kind::Note => self.fg(self.colors.muted),
         };
         style.add_modifier(Modifier::BOLD)
     }
@@ -299,7 +356,7 @@ impl Theme {
         let style = match percent {
             85.. => self.overdue(),
             60.. => self.stale(),
-            _ => self.fg(self.colors().muted),
+            _ => self.fg(self.colors.muted),
         };
         let cells = "▰".repeat(filled) + &"▱".repeat(6 - filled);
         Span::styled(format!("{cells} {percent}%"), style)
@@ -314,13 +371,10 @@ impl Theme {
             return ("✕", self.plain_fg(Color::Red));
         }
         match member.status {
-            AgentStatus::Working => (
-                SPINNER[frame % SPINNER.len()],
-                self.fg(self.colors().accent),
-            ),
-            _ if member.in_review => ("✓", self.fg(self.colors().soft)),
-            AgentStatus::Idle => ("○", self.fg(self.colors().soft)),
-            AgentStatus::Done => ("✓", self.fg(self.colors().soft)),
+            AgentStatus::Working => (SPINNER[frame % SPINNER.len()], self.fg(self.colors.accent)),
+            _ if member.in_review => ("✓", self.fg(self.colors.soft)),
+            AgentStatus::Idle => ("○", self.fg(self.colors.soft)),
+            AgentStatus::Done => ("✓", self.fg(self.colors.soft)),
             AgentStatus::Blocked => ("⚠", self.plain_fg(Color::Yellow)),
             AgentStatus::Unknown => ("?", Style::new().add_modifier(Modifier::DIM)),
         }
@@ -329,6 +383,7 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
+    use super::herdr::{contrast, xterm_rgb};
     use super::*;
 
     fn fg(style: Style) -> Option<Color> {
@@ -444,7 +499,7 @@ mod tests {
         ];
         for (palette, expected) in cases {
             assert_eq!(
-                roles(truecolor.with_palette(palette)),
+                roles(truecolor.in_palette(palette, None).0),
                 expected,
                 "{palette:?}"
             );
@@ -469,44 +524,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                roles(indexed_theme.with_palette(palette)),
+                roles(indexed_theme.in_palette(palette, None).0),
                 expected,
                 "{palette:?}"
             );
         }
-    }
-
-    /// The xterm RGB of a 256-color index from 16 up.
-    fn xterm_rgb(index: u8) -> (u8, u8, u8) {
-        match index {
-            232.. => {
-                let v = 8 + 10 * (index - 232);
-                (v, v, v)
-            }
-            16.. => {
-                let level = |n: u8| [0, 95, 135, 175, 215, 255][usize::from(n)];
-                let i = index - 16;
-                (level(i / 36), level(i / 6 % 6), level(i % 6))
-            }
-            _ => panic!("ANSI color {index} has no fixed RGB"),
-        }
-    }
-
-    /// WCAG 2 contrast ratio.
-    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-        let luminance = |(r, g, b): (u8, u8, u8)| {
-            let channel = |c: u8| {
-                let c = f64::from(c) / 255.0;
-                if c <= 0.03928 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-        };
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
     fn rgb_of(color: Option<Color>) -> (u8, u8, u8) {
@@ -522,7 +544,8 @@ mod tests {
         for colorterm in [Some("truecolor"), None] {
             for palette in Palette::ALL {
                 let selected = Theme::from_env(colorterm, false)
-                    .with_palette(palette)
+                    .in_palette(palette, None)
+                    .0
                     .selected();
                 let ratio = contrast(rgb_of(selected.fg), rgb_of(selected.bg));
                 assert!(ratio >= 4.5, "{palette:?} {colorterm:?}: {ratio:.2}");
@@ -534,7 +557,7 @@ mod tests {
     fn without_color_every_palette_drops_color_and_reverses_the_selection() {
         let plain = Theme::from_env(Some("truecolor"), true);
         for palette in Palette::ALL {
-            let theme = plain.with_palette(palette);
+            let theme = plain.in_palette(palette, None).0;
             let roles = roles(theme);
             assert_eq!(roles[..5], [None; 5], "{palette:?}");
             assert_eq!(roles[7..], [None; 3], "{palette:?}");
@@ -543,16 +566,22 @@ mod tests {
     }
 
     #[test]
-    fn the_default_palette_is_purple_orange_and_next_cycles_through_all_three() {
+    fn the_default_palette_is_purple_orange_and_next_cycles_through_all_four() {
         let theme = Theme::from_env(Some("truecolor"), false);
         assert_eq!(theme.palette(), Palette::PurpleOrange);
         let names: Vec<&str> = std::iter::successors(Some(theme.palette()), |p| Some(p.next()))
-            .take(4)
+            .take(5)
             .map(Palette::name)
             .collect();
         assert_eq!(
             names,
-            ["purple-orange", "phosphor", "catppuccin", "purple-orange"]
+            [
+                "purple-orange",
+                "phosphor",
+                "catppuccin",
+                "herdr",
+                "purple-orange"
+            ]
         );
     }
 
@@ -562,7 +591,10 @@ mod tests {
             assert_eq!(palette.name().parse::<Palette>().unwrap(), palette);
         }
         let err = "solarized".parse::<Palette>().unwrap_err();
-        assert!(err.contains("purple-orange, phosphor, catppuccin"), "{err}");
+        assert!(
+            err.contains("purple-orange, phosphor, catppuccin, herdr"),
+            "{err}"
+        );
     }
 
     #[test]
