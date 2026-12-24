@@ -1317,6 +1317,10 @@ impl Herdr for PaneStates<'_> {
         Err(no_herdr_here())
     }
 
+    fn pane_pids_within(&self, _: &str, _: Duration) -> Result<Option<herdr::PanePids>> {
+        Err(no_herdr_here())
+    }
+
     fn foreground_processes(&self, _: &str) -> Result<Vec<herdr::ForegroundProcess>> {
         Err(no_herdr_here())
     }
