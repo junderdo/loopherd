@@ -1512,7 +1512,7 @@ mod key_tests {
             (
                 "view.theme",
                 "solarized",
-                "purple-orange, phosphor, catppuccin, herdr",
+                "phosphor, purple-orange, catppuccin, herdr",
             ),
         ] {
             let err = format!("{:#}", set(&path, key, value).unwrap_err());
@@ -1526,16 +1526,16 @@ mod key_tests {
     #[test]
     fn view_theme_round_trips_through_set_get_and_unset() {
         let (_dir, path) = config_with("context_window = 1000000\n");
-        set(&path, "view.theme", "phosphor").unwrap();
+        set(&path, "view.theme", "catppuccin").unwrap();
         assert_eq!(
             get(&path, "view.theme").unwrap().as_deref(),
-            Some("phosphor")
+            Some("catppuccin")
         );
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "context_window = 1000000\n\n[view]\ntheme = \"phosphor\"\n"
+            "context_window = 1000000\n\n[view]\ntheme = \"catppuccin\"\n"
         );
-        assert_eq!(view_theme(&path), (Palette::Phosphor, None));
+        assert_eq!(view_theme(&path), (Palette::Catppuccin, None));
         assert!(unset(&path, "view.theme").unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -1717,26 +1717,26 @@ mod key_tests {
     }
 
     #[test]
-    fn view_theme_is_the_default_when_unset() {
+    fn view_theme_is_phosphor_when_unset() {
         let (_dir, path) = config_with("");
-        assert_eq!(view_theme(&path), (Palette::PurpleOrange, None));
+        assert_eq!(view_theme(&path), (Palette::Phosphor, None));
     }
 
     #[test]
-    fn an_unknown_view_theme_warns_and_falls_back_to_the_default() {
+    fn an_unknown_view_theme_warns_and_falls_back_to_phosphor() {
         let (_dir, path) = config_with("[view]\ntheme = \"solarized\"\n");
         let (palette, warning) = view_theme(&path);
-        assert_eq!(palette, Palette::PurpleOrange);
+        assert_eq!(palette, Palette::Phosphor);
         let warning = warning.unwrap();
         assert!(warning.contains("unknown theme \"solarized\""), "{warning}");
         assert!(warning.contains("purple-orange"), "{warning}");
     }
 
     #[test]
-    fn an_unreadable_config_warns_and_the_view_theme_falls_back() {
+    fn an_unreadable_config_warns_and_the_view_theme_falls_back_to_phosphor() {
         let (_dir, path) = config_with("view = 3\n");
         let (palette, warning) = view_theme(&path);
-        assert_eq!(palette, Palette::PurpleOrange);
+        assert_eq!(palette, Palette::Phosphor);
         assert!(warning.unwrap().contains(&path.display().to_string()));
     }
 }

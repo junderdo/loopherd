@@ -222,7 +222,7 @@ enum Command {
     /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
     /// pause of over 30 seconds in its checks, such as a sleep, restarts them,
     /// so a long window may run past the 30-minute give-up), `view.theme`,
-    /// `loopherd view`'s palette: `purple-orange`, `phosphor`,
+    /// `loopherd view`'s palette: `phosphor` (the default), `purple-orange`,
     /// `catppuccin` or `herdr` (the theme herdr's own config names), or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
