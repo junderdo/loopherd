@@ -9528,12 +9528,19 @@ mod windows_tests {
         let Removal::Kept(reason) = removal else {
             panic!("removed a held clone");
         };
-        let (holders, said) = reason.split_once("; Windows said ").expect(&reason);
+        // Windows may answer the move with a sharing violation or access denied.
+        let holders = match reason.strip_prefix("still in use after 6 tries (") {
+            Some(sharing) => sharing,
+            None => {
+                let (holders, said) = reason.split_once("; Windows said ").expect(&reason);
+                assert!(said.ends_with(" after 6 tries"), "{reason}");
+                holders
+            }
+        };
         assert!(
             holders.contains(&format!("(pid {})", std::process::id())),
             "{reason}"
         );
-        assert!(said.ends_with(" after 6 tries"), "{reason}");
         assert_eq!(current_branch(&wt), "feat/x");
         let siblings = std::fs::read_dir(wt.parent().unwrap()).unwrap().count();
         assert_eq!(siblings, 1, "a removal left something beside the clone");
