@@ -22,12 +22,14 @@ use crate::worker_sandbox::WorkerSandbox;
 mod edit;
 mod files;
 pub mod gh_account;
+mod keys;
 mod remove;
 mod rename;
 mod upgrade;
 
 pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
+pub use keys::help as keys_help;
 pub use remove::{Records, Removal, remove};
 pub use rename::rename;
 pub use upgrade::{
@@ -36,6 +38,7 @@ pub use upgrade::{
 };
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct HerdFile {
     repo: String,
@@ -72,6 +75,7 @@ struct HerdFile {
 
 /// A herd's lead member (D17).
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct LeadFile {
     prompt: Option<String>,
@@ -103,6 +107,7 @@ struct LeadFile {
 
 /// A herd's workers: every member but its lead.
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct WorkerFile {
     #[serde(default)]
@@ -115,6 +120,7 @@ struct WorkerFile {
 
 /// How a lead with `merge` off is kept from merging.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum MergeGuard {
     /// The lead's tool hook refuses its merges, but it holds the human's
@@ -326,6 +332,7 @@ impl SwitchValues {
 
 /// What `loopherd feed` spawns (D14).
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct QueueFile {
     template: Option<String>,
@@ -343,6 +350,7 @@ struct QueueFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct TemplateFile {
     params: Vec<String>,

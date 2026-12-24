@@ -266,3 +266,62 @@ fn herd_rename_stopped_while_it_waits_for_the_herds_lock_has_changed_nothing() {
     assert_eq!(fs::read_to_string(state.join("paused/new")).unwrap(), pause);
     assert!(!state.join("paused/old").exists());
 }
+
+#[test]
+fn herd_set_help_lists_the_keys_by_table_and_get_and_unset_point_at_it() {
+    let config = tempfile::tempdir().unwrap();
+    let help = |action: &str| {
+        let (stdout, stderr, code) = out(&herd(config.path(), &[action, "--help"]));
+        assert_eq!((stderr.as_str(), code), ("", Some(0)), "herd {action}");
+        stdout
+    };
+
+    let set = help("set");
+    let usage = set.find("Usage: ").unwrap();
+    let mut from = usage;
+    for (table, key, kind) in [
+        ("Top level", "repo", "string"),
+        ("[queue]", "queue.max", "integer"),
+        (
+            "[template.<name>]",
+            "template.<name>.params",
+            "array of strings",
+        ),
+        ("[lead]", "lead.prompt_file", "string"),
+        ("[lead] switches", "lead.merge", "boolean"),
+        ("[worker]", "worker.sandbox", "string"),
+    ] {
+        let heading = from
+            + set[from..]
+                .find(&format!("\n{table}:"))
+                .unwrap_or_else(|| panic!("no {table} after the one before it:\n{set}"));
+        let section = set[heading..].trim_start().split("\n\n").next().unwrap();
+        let row = section
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(key))
+            .unwrap_or_else(|| panic!("no {key} under {table}:\n{set}"));
+        let about = row.trim_start()[key.len()..]
+            .trim_start()
+            .strip_prefix(kind);
+        assert!(about.is_some_and(|a| a.trim().len() > 10), "{row}");
+        from = heading + 1;
+    }
+    let switches = set[set.find("\n[lead] switches:").unwrap()..].trim_start();
+    let heading = switches.lines().next().unwrap();
+    assert!(
+        heading.contains("unset falls back to [lead_defaults] in config.toml, then off"),
+        "{heading}"
+    );
+    assert!(
+        set.ends_with("\n\nKeys in full: loopherd docs herd-file\n"),
+        "{set}"
+    );
+
+    for action in ["get", "unset"] {
+        let help = help(action);
+        assert!(
+            help.contains("Keys are those listed by `loopherd herd set --help`."),
+            "{help}"
+        );
+    }
+}

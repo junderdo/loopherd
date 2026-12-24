@@ -237,8 +237,8 @@ refuses.
 - **Change a herd file's values** with `loopherd herd set <herd> <key>
   <value>`, `loopherd herd get <herd> <key>` and `loopherd herd unset <herd>
   <key>`, not by hand-editing TOML. Keys are dotted (`queue.max`,
-  `lead.merge`, `template.card.args`); the value is TOML, so quote strings
-  (`'"x"'`). It keeps the file's comments and layout, creates missing
+  `lead.merge`, `template.card.args`), and `loopherd herd set --help` lists
+  them all; the value is TOML, so quote strings (`'"x"'`). It keeps the file's comments and layout, creates missing
   tables, and refuses, changing nothing, any edit `loopherd herds` would
   call invalid. `herd unset <herd> lead.<switch>` hands the switch back to
   `[lead_defaults]`, not to off. Turn a lead's switches on only when the

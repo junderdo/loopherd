@@ -352,6 +352,17 @@ impl<'de> Deserialize<'de> for Limit {
     }
 }
 
+/// As a herd file writes it, for the test holding `herd set --help` to the structs.
+#[cfg(test)]
+impl Serialize for Limit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Limit::Tokens(tokens) => serializer.serialize_u64(*tokens),
+            Limit::Percent(_) => serializer.collect_str(self),
+        }
+    }
+}
+
 struct LimitVisitor;
 
 impl serde::de::Visitor<'_> for LimitVisitor {
