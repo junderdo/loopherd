@@ -278,8 +278,10 @@ impl Shared {
             ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
                 let published_by = self.published_by(&herds).map_err(internal)?;
-                let listing =
-                    json!({"herds": herds, "self_hosted": true, "published_by": published_by});
+                let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+                let listing = json!({
+                    "herds": herds, "self_hosted": true, "published_by": published_by, "now": now,
+                });
                 http::reply_json(stream, 200, &listing);
                 Ok(None)
             }

@@ -205,8 +205,38 @@ fn wait_for_host(
 pub struct Unrecorded {
     pub herd: String,
     pub host: String,
-    /// Whether it was ended, rather than left while `host` may be starting the member.
-    pub cleared: bool,
+    pub clearing: Clearing,
+}
+
+impl Unrecorded {
+    /// Why this reservation of `name` was left, and what to do about it;
+    /// nothing for one that was cleared.
+    fn kept(&self, name: &str) -> Option<String> {
+        let host = &self.host;
+        match &self.clearing {
+            Clearing::Cleared => None,
+            Clearing::Live => Some(format!(
+                "{host} reserved {name} less than 30 minutes ago, so it may be starting it; \
+                 release it after that"
+            )),
+            Clearing::DatedAhead(at) => Some(format!(
+                "{host}'s reservation of {name} is dated {at}, which is still to come, so a \
+                 machine's clock is wrong and {host} may be starting it; check the clocks on this \
+                 machine, {host} and the authority, then release it again; if they are right and \
+                 it isn't running there, `loopherd add` starts it"
+            )),
+        }
+    }
+}
+
+/// What became of a reservation `release` found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Clearing {
+    Cleared,
+    /// Left, as its host may still be starting the member.
+    Live,
+    /// Left, as it is dated this time, still to come, so its age can't be told.
+    DatedAhead(String),
 }
 
 /// Has the machine that hosts a member run a request for it, through the
@@ -1318,20 +1348,23 @@ fn clear_reservations(ctx: &Ctx, name: &str, sink: &mut dyn Sink) -> Result<bool
             )));
         }
     };
-    let (cleared, live): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| r.cleared);
+    let (cleared, left): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|r| r.clearing == Clearing::Cleared);
     for Unrecorded { herd, host, .. } in &cleared {
         sink.out(&format!(
             "cleared {host}'s reservation of {name} in {herd}: feed may spawn it again"
         ));
     }
+    let mut kept = left.iter().filter_map(|r| r.kept(name));
     if cleared.is_empty()
         && record.is_none()
-        && let Some(Unrecorded { host, .. }) = live.first()
+        && let Some(why) = kept.next()
     {
-        bail!(
-            "refused: {host} reserved {name} less than 30 minutes ago, so it may be starting it; \
-             release it after that"
-        );
+        bail!("refused: {why}");
+    }
+    for why in kept {
+        sink.err(&format!("warning: {why}"));
     }
     Ok(!cleared.is_empty())
 }
@@ -5479,6 +5512,8 @@ mod tests {
         /// Herd h's fold of `hosts` and `waiting`, which recorded waits change.
         fold: Mutex<serde_json::Value>,
         reserved: Vec<Unrecorded>,
+        /// The names it was asked to clear reservations of.
+        clears: Mutex<Vec<String>>,
     }
 
     impl Sends {
@@ -5497,16 +5532,17 @@ mod tests {
                 feeding: Mutex::default(),
                 fold: Mutex::default(),
                 reserved: vec![],
+                clears: Mutex::default(),
             }
         }
 
         /// An authority where laptop reserved a name it recorded no member for.
-        fn reserved_by_laptop(cleared: bool) -> Self {
+        fn reserved_by_laptop(clearing: Clearing) -> Self {
             Sends {
                 reserved: vec![Unrecorded {
                     herd: "h".into(),
                     host: "laptop".into(),
-                    cleared,
+                    clearing,
                 }],
                 ..Sends::answering(0, "released lh-1")
             }
@@ -5583,7 +5619,8 @@ mod tests {
             Ok(())
         }
 
-        fn clear_reservations(&self, _member: &str) -> Result<Vec<Unrecorded>> {
+        fn clear_reservations(&self, member: &str) -> Result<Vec<Unrecorded>> {
+            self.clears.lock().unwrap().push(member.into());
             Ok(self.reserved.clone())
         }
     }
@@ -5591,13 +5628,10 @@ mod tests {
     #[test]
     fn releasing_a_name_only_a_reservation_holds_clears_it_without_asking_its_host() {
         let world = World::new();
-        let mut released = on("laptop", "lh-1");
-        released.retired = true;
-        released.released_at = Some("2026-12-19T10:00:00Z".into());
-        let laptop = Sends::reserved_by_laptop(true);
+        let laptop = Sends::reserved_by_laptop(Clearing::Cleared);
 
         let unrecorded = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
-        world.add(released);
+        world.add(released_on_laptop());
         let fed_before = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
 
         let line = "cleared laptop's reservation of lh-1 in h: feed may spawn it again";
@@ -5615,7 +5649,9 @@ mod tests {
             format!("{:#}", released.err().unwrap())
         };
 
-        let starting = release(&Sends::reserved_by_laptop(false));
+        let starting = release(&Sends::reserved_by_laptop(Clearing::Live));
+        let ahead = Clearing::DatedAhead("2026-12-19T10:00:00Z".into());
+        let dated_ahead = release(&Sends::reserved_by_laptop(ahead));
         let unknown = release(&Sends::answering(0, ""));
 
         assert_eq!(
@@ -5623,14 +5659,117 @@ mod tests {
             "refused: laptop reserved lh-1 less than 30 minutes ago, so it may be starting it; \
              release it after that"
         );
+        assert_eq!(
+            dated_ahead,
+            "refused: laptop's reservation of lh-1 is dated 2026-12-19T10:00:00Z, which is still \
+             to come, so a machine's clock is wrong and laptop may be starting it; check the \
+             clocks on this machine, laptop and the authority, then release it again; if they \
+             are right and it isn't running there, `loopherd add` starts it"
+        );
         assert_eq!(unknown, "lh-1 is not in the ledger");
+    }
+
+    #[test]
+    fn a_release_that_leaves_a_reservation_of_a_name_released_before_warns_why() {
+        let ahead = Clearing::DatedAhead("2026-12-19T10:00:00Z".into());
+        for (clearing, why) in [
+            (
+                Clearing::Live,
+                "laptop reserved lh-1 less than 30 minutes ago",
+            ),
+            (
+                ahead,
+                "laptop's reservation of lh-1 is dated 2026-12-19T10:00:00Z",
+            ),
+        ] {
+            let world = World::new();
+            world.add(released_on_laptop());
+            let laptop = Sends::reserved_by_laptop(clearing);
+
+            let (code, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+            assert_eq!((code, kept.out), (0, vec!["released lh-1".to_string()]));
+            assert_eq!(kept.err.len(), 1, "{:?}", kept.err);
+            assert!(
+                kept.err[0].starts_with(&format!("warning: {why}")),
+                "{:?}",
+                kept.err
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_that_clears_one_herds_reservation_warns_of_another_it_leaves() {
+        let world = World::new();
+        let mut laptop = Sends::reserved_by_laptop(Clearing::Cleared);
+        laptop.reserved.push(Unrecorded {
+            herd: "g".into(),
+            host: "tower".into(),
+            clearing: Clearing::Live,
+        });
+
+        let (code, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
+
+        assert_eq!((code, kept.out.len()), (0, 1));
+        assert_eq!(
+            kept.err,
+            [
+                "warning: tower reserved lh-1 less than 30 minutes ago, so it may be starting it; \
+              release it after that"
+            ]
+        );
+    }
+
+    fn released_on_laptop() -> AgentRecord {
+        let mut released = on("laptop", "lh-1");
+        released.retired = true;
+        released.released_at = Some("2026-12-19T10:00:00Z".into());
+        released
+    }
+
+    #[test]
+    fn a_leads_release_never_clears_another_machines_reservation() {
+        let world = World::new();
+        world.add(released_on_laptop());
+        let laptop = Arc::new(Sends::reserved_by_laptop(Clearing::Cleared));
+        let serving = world.serve_reaching(FakeHerdr::new(&[]), laptop.clone());
+
+        let (out, ..) = world.client().call(&release_op("lh-1", false)).unwrap();
+
+        assert_eq!(out, "released lh-1");
+        assert!(laptop.clears.lock().unwrap().is_empty());
+        world.retire("lead-h");
+        let (served, _) = serving.join().unwrap();
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_release_told_what_to_do_with_the_branch_never_clears_another_machines_reservation() {
+        for (keep_branch, drop_branch) in [(true, false), (false, true)] {
+            let world = World::new();
+            let laptop = Sends::reserved_by_laptop(Clearing::Cleared);
+            let release = Op::Release {
+                name: "lh-1".into(),
+                keep_branch,
+                drop_branch,
+            };
+
+            let unrecorded = reaching(&world, &laptop, &release);
+            world.add(released_on_laptop());
+            let (_, kept) = reaching(&world, &laptop, &release).unwrap();
+
+            let refused = format!("{:#}", unrecorded.err().unwrap());
+            assert_eq!(refused, "lh-1 is not in the ledger");
+            assert_eq!(kept.out, ["released lh-1"]);
+            assert!(laptop.clears.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
     fn a_member_not_yet_released_is_released_as_ever_whatever_its_authority_holds() {
         let world = World::new();
         world.add(on("laptop", "lh-1"));
-        let laptop = Sends::reserved_by_laptop(true);
+        let laptop = Sends::reserved_by_laptop(Clearing::Cleared);
 
         let (_, kept) = reaching(&world, &laptop, &release_op("lh-1", false)).unwrap();
 

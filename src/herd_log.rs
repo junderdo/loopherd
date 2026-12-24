@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -201,6 +202,7 @@ pub trait HerdLog: Send + Sync {
             herds: self.herds()?,
             self_hosted: false,
             published_by: BTreeMap::new(),
+            now: None,
         })
     }
     /// Folds `herd`'s events up to `through` into its stored snapshot and
@@ -217,6 +219,8 @@ pub struct Listing {
     pub self_hosted: bool,
     /// The device publishing each herd that the authority's own machine doesn't, where it says.
     pub published_by: BTreeMap<String, String>,
+    /// The authority's clock as it answered, where it says.
+    pub now: Option<SystemTime>,
 }
 
 /// What a [`Follow`] read next.
