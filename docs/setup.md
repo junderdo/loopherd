@@ -238,11 +238,11 @@ herd file's top-level `gh_account = "<login>"`, else the first `gh auth
 token --user <login>` in a template's `done` or `merged`,
 `[template.issue]`'s first (`loopherd herds` shows it). A herd without one
 can't add a template whose prompt uses it, and a check using it fails for
-that member ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
+that member; `loopherd herds` and doctor warn of both ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
 writes it wherever a prompt or check names the account, records the login
 as `gh_account`, and keeps the login itself only in `[queue]` sources;
 `loopherd herd upgrade` offers that rewrite as `gh-account` to a herd init
-wrote earlier ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
+wrote earlier, naming each prompt or check it leaves for a hand edit ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
 fed or added the member, with their linked GitHub login as `name (@login)`,
 or the host's owner person for one started on the host ([D325](decisions/D325.md)). And
 `{shepherd}`: the herdr name of the herd's shepherd, `shepherd-<name>` for a
