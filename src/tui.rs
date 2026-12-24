@@ -2013,10 +2013,14 @@ mod tests {
     }
 
     fn paused_app(pause: &str, now: Instant) -> App {
+        paused_app_on(&ledger(), pause, now)
+    }
+
+    fn paused_app_on(ledger: &MemLedger, pause: &str, now: Instant) -> App {
         let root = config_dir(&[("prs", "repo = \"/r\"\n")], None);
         std::fs::create_dir(root.path().join("paused")).unwrap();
         std::fs::write(root.path().join("paused/prs"), pause).unwrap();
-        app_in(root.path(), &herdr(), &ledger(), now)
+        app_in(root.path(), &herdr(), ledger, now)
     }
 
     #[test]
@@ -5037,15 +5041,13 @@ max = 3
         );
     }
 
+    /// A pause whose reason makes the title wider than any row.
+    const LONG_PAUSE: &str = r#"{"since": "2026-11-05T09:00:00Z", "reason": "hold every merge until the release branch is cut, tagged, published and announced, then resume the herd"}"#;
+
     #[test]
     fn a_long_pause_reason_widens_the_list_but_never_stacks_the_detail() {
         let now = Instant::now();
-        let reason = "hold every merge until the release branch is cut, tagged, \
-                      published and announced, then resume the herd";
-        let app = paused_app(
-            &format!(r#"{{"since": "2026-11-05T09:00:00Z", "reason": "{reason}"}}"#),
-            now,
-        );
+        let app = paused_app(LONG_PAUSE, now);
 
         // The unpaused threshold holds: 39 columns go through the 6-column branch.
         let beside = render_at(&app, now, 81, 20);
@@ -5063,15 +5065,34 @@ max = 3
         );
     }
 
-    /// The fixture's herds with `a`'s worktree on a 25-column branch, so its
+    #[test]
+    fn a_long_pause_reason_never_stacks_the_detail_of_a_list_cut_to_a_long_branchs_start() {
+        let now = Instant::now();
+        let (ledger, _worktree) = long_branch_ledger();
+        let app = paused_app_on(&ledger, LONG_PAUSE, now);
+
+        // The unpaused threshold holds: 41 columns go through `feat/LH-`.
+        let beside = render_at(&app, now, 83, 20);
+        assert_eq!(pos(&beside, "╭ b ").0, 42, "{:#?}", lines(&beside));
+        let narrow = render_at(&app, now, 82, 20);
+        assert_eq!(pos(&narrow, "╭ b ").0, 1, "stacked: {:#?}", lines(&narrow));
+    }
+
+    /// The fixture's ledger with `a`'s worktree on a 25-column branch, so its
     /// list needs 71 columns whole and 41 to show the columns through
-    /// `feat/LH-`, and `b`'s detail selected.
-    fn on_a_long_branch(now: Instant) -> (App, tempfile::TempDir) {
+    /// `feat/LH-`.
+    fn long_branch_ledger() -> (MemLedger, tempfile::TempDir) {
         let mut ledger = ledger();
         let worktree = on("feat/LH-533-a-long-branch");
         let a = ledger.0.get_mut("a").unwrap();
         a.repo = worktree.path().into();
         a.worktree = Some(worktree.path().into());
+        (ledger, worktree)
+    }
+
+    /// The app over [`long_branch_ledger`], with `b`'s detail selected.
+    fn on_a_long_branch(now: Instant) -> (App, tempfile::TempDir) {
+        let (ledger, worktree) = long_branch_ledger();
         (app(&herdr(), &ledger, now), worktree)
     }
 
