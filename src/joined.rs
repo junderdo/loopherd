@@ -3581,6 +3581,71 @@ mod status_tests {
         assert!(shown[0].contains("\"laptop-3\""), "{shown:?}");
     }
 
+    /// Runs `change` on another thread while this one holds the lock on
+    /// `place`'s refusal, checks that it waits, runs `meanwhile`, then lets it
+    /// go on and finish.
+    fn change_refused_while_locked(
+        place: &Place,
+        change: impl FnOnce() -> Result<()> + Send,
+        meanwhile: impl FnOnce(),
+    ) {
+        let held = place.lock_refused().unwrap();
+        let (starting, started) = mpsc::channel();
+        thread::scope(|scope| {
+            let held = held;
+            let changing = scope.spawn(move || {
+                starting.send(()).unwrap();
+                change()
+            });
+            started.recv().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(!changing.is_finished(), "it didn't wait for the lock");
+            meanwhile();
+            drop(held);
+            changing.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_clear_waits_for_a_save_in_progress_and_leaves_its_newer_refusal() {
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &[1; 32]);
+        let save = |write_id| {
+            place
+                .save_refused("alpha", write_id, &over_quota(write_id))
+                .unwrap()
+        };
+        save("laptop-3");
+        let newer = fs::read_to_string(&place.refused).unwrap();
+        save("laptop-1");
+        let seen = place.load_refused().unwrap();
+
+        change_refused_while_locked(
+            &place,
+            || place.clear_refused(&seen),
+            || write_replacing(&place.refused, &newer).unwrap(),
+        );
+
+        assert_eq!(place.load_refused().unwrap().write_id, "laptop-3");
+    }
+
+    #[test]
+    fn a_save_waits_for_a_clear_in_progress_and_keeps_its_newer_refusal() {
+        let state = TempDir::new().unwrap();
+        let place = Place::new(state.path(), &[1; 32]);
+        place
+            .save_refused("alpha", "laptop-1", &over_quota("laptop-1"))
+            .unwrap();
+
+        change_refused_while_locked(
+            &place,
+            || place.save_refused("alpha", "laptop-3", &over_quota("laptop-3")),
+            || fs::remove_file(&place.refused).unwrap(),
+        );
+
+        assert_eq!(place.load_refused().unwrap().write_id, "laptop-3");
+    }
+
     #[test]
     fn writers_replacing_one_file_at_once_all_succeed_and_leave_one_whole_text() {
         let dir = TempDir::new().unwrap();
