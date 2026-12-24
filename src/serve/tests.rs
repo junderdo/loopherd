@@ -1293,8 +1293,8 @@ fn an_older_binarys_temps_are_left_alone_by_a_first_start() {
 #[test]
 fn temps_a_killed_first_start_left_are_gone_after_the_next() {
     let dir = TempDir::new().unwrap();
-    for name in ["key.pem.a1B2c3.tmp", "cert.pem.a1B2c3.tmp"] {
-        std::fs::write(dir.path().join(name), "half").unwrap();
+    for name in ["key.pem", "cert.pem"] {
+        std::fs::write(dir.path().join(new_temp(name)), "half").unwrap();
     }
     Identity::load_or_create(dir.path()).unwrap();
     assert_eq!(
@@ -1303,20 +1303,70 @@ fn temps_a_killed_first_start_left_are_gone_after_the_next() {
     );
 }
 
+/// A name a first start gives `name`'s temporary file.
+fn new_temp(name: &str) -> String {
+    format!("{name}.new-a1B2c3D4e5F6g7H8.tmp")
+}
+
 #[test]
-fn a_lone_half_beside_the_others_temp_is_called_a_failed_first_start() {
+fn a_first_start_leaves_files_it_did_not_name_alone() {
+    let dir = TempDir::new().unwrap();
+    let backups = ["my-backup", "backup", "new-backup", "new-my-backup-of-it"]
+        .iter()
+        .flat_map(|aside| ["key.pem", "cert.pem"].map(|name| format!("{name}.{aside}.tmp")))
+        .map(|name| dir.path().join(name))
+        .collect::<Vec<_>>();
+    for backup in &backups {
+        std::fs::write(backup, "moved aside").unwrap();
+    }
+    Identity::load_or_create(dir.path()).unwrap();
+    for backup in &backups {
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "moved aside");
+    }
+}
+
+fn refused_start(dir: &Path) -> String {
+    Identity::load_or_create(dir).err().unwrap().to_string()
+}
+
+#[test]
+fn a_lone_half_beside_its_other_halfs_temp_is_called_a_failed_first_start_and_renaming_it_starts() {
     for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
-        for temp in [format!("{lost}.tmp"), format!("{lost}.a1B2c3.tmp")] {
+        for temp in [format!("{lost}.tmp"), new_temp(lost)] {
             let dir = TempDir::new().unwrap();
-            Identity::load_or_create(dir.path()).unwrap();
+            let made = Identity::load_or_create(dir.path()).unwrap().fingerprint;
             std::fs::rename(dir.path().join(lost), dir.path().join(&temp)).unwrap();
-            let refused = Identity::load_or_create(dir.path())
-                .err()
-                .unwrap()
-                .to_string();
+            let refused = refused_start(dir.path());
             assert!(
                 refused.contains(&format!("holds {kept} but not {lost}; {temp} beside it"))
-                    && refused.contains("failed first start"),
+                    && refused.contains("failed first start")
+                    && refused.contains(&format!("rename it to {lost}")),
+                "{refused}"
+            );
+            std::fs::rename(dir.path().join(&temp), dir.path().join(lost)).unwrap();
+            let started = Identity::load_or_create(dir.path()).unwrap();
+            assert_eq!(started.fingerprint, made);
+        }
+    }
+}
+
+#[test]
+fn a_half_lost_after_a_good_start_is_to_be_restored_whatever_stale_temp_is_beside_it() {
+    let other = TempDir::new().unwrap();
+    Identity::load_or_create(other.path()).unwrap();
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        let whole = std::fs::read(other.path().join(lost)).unwrap();
+        for stale in [whole.as_slice(), b"half"] {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join(format!("{lost}.tmp")), stale).unwrap();
+            Identity::load_or_create(dir.path()).unwrap();
+            // As when an older binary made the pair after a start of this one was killed.
+            std::fs::write(dir.path().join(new_temp(lost)), stale).unwrap();
+            std::fs::remove_file(dir.path().join(lost)).unwrap();
+            let refused = refused_start(dir.path());
+            assert!(
+                refused.contains(&format!("holds {kept} but not {lost}; restore it"))
+                    && !refused.contains("failed first start"),
                 "{refused}"
             );
         }
