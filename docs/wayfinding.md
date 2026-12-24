@@ -490,6 +490,7 @@ says; it checks open PRs.
 | [D479](decisions/D479.md) | From LH-1833, refines D468 item 1: every open list of herds fetches `/herds/` again when the list changes, a cost that is accepted; the herd screens' script holds the reader's place itself in every browser, with `overflow-anchor` off, and opens 5 connections at a time. |
 | [D480](decisions/D480.md) | Amends D18: a new decision's number is one past the highest on main and in open PRs, checked again right after opening the PR; on a collision the PR that pushed the number later renumbers at once; a PR is stacked on another only when its decision builds on that one's; D18's renumber at merge stays as the fallback. |
 | [D481](decisions/D481.md) | From LH-1343, extends D335 to a record whose role is from another loopherd version (D99): with an unreadable kept lead record it fails revive even under `--name`, and doctor names it, its fix being `revive --name` from the release that recorded it. |
+| [D482](decisions/D482.md) | From LH-1603, refines D411 item 2. A joined `herd get` waits 15 seconds for the herd's host, not 10 minutes, then fails saying the host isn't answering and to start `loopherd host` there; refused at once for a host that isn't connected, it says the same; it never answers from the synced herd file. |
 
 ## Emerging model
 
