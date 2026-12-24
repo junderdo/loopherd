@@ -460,7 +460,7 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
     let mut child = command
         .spawn()
         .with_context(|| format!("run the installer with {shell}"))?;
-    let (status, said) = wait_teeing_stderr(&mut child)
+    let (status, said) = wait_teeing_stderr(&mut child, std::io::stderr())
         .with_context(|| format!("run the installer with {shell}"))?;
     if !status.success() {
         if refused_by_execution_policy(&said) {
@@ -477,9 +477,9 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
                  unpack it into {root}\\{tag}, run `cmd /c rmdir bin` then \
                  `cmd /c mklink /J bin {tag}` in {root}, then `loopherd install-hook`. \
                  This leaves the install record on the earlier release, so loopherd update \
-                 will offer {tag} again, and skips the refresh of agent types and skills \
-                 and `loopherd setup`; the one-line install is the route that keeps \
-                 loopherd update working"
+                 will offer {tag} again. The by-hand route also skips the refresh of agent \
+                 types and skills and `loopherd setup`; the one-line install is the route \
+                 that keeps loopherd update working"
             );
         }
         // The installer may have recorded the tag before failing, so a plain update would call it current.
@@ -493,42 +493,60 @@ fn install(fetch: &Fetch, base: &str, tag: &str) -> Result<()> {
 
 const WINDOWS_ZIP: &str = "loopherd-x86_64-pc-windows-msvc.zip";
 
-/// Waits for `child`, copying its stderr to ours as it arrives, and returns
+/// Waits for `child`, copying its stderr to `echo` as it arrives, and returns
 /// what it said. A process the installer started, such as git's fsmonitor or an
 /// autostarted herdr server, can hold the pipe open long after it exits.
-fn wait_teeing_stderr(child: &mut Child) -> std::io::Result<(ExitStatus, String)> {
+fn wait_teeing_stderr(
+    child: &mut Child,
+    echo: impl Write + Send + 'static,
+) -> std::io::Result<(ExitStatus, String)> {
     let Some(stderr) = child.stderr.take() else {
         return Ok((child.wait()?, String::new()));
     };
     let (chunks, received) = mpsc::channel();
-    std::thread::spawn(move || tee_to_stderr(stderr, &chunks));
+    let (to_echo, echoing) = mpsc::channel();
+    let (echo_open, echo_done) = mpsc::channel::<()>();
+    std::thread::spawn(move || read_chunks(stderr, &[chunks, to_echo]));
+    // Its own thread, so a blocked `echo` can't hold up the reading.
+    std::thread::spawn(move || {
+        let _open = echo_open;
+        echo_chunks(echo, &echoing);
+    });
     let status = child.wait()?;
     let deadline = Instant::now() + STDERR_AFTER_EXIT;
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut said = Vec::new();
-    while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
+    while let Ok(chunk) = received.recv_timeout(left()) {
         said.extend(chunk);
     }
+    // Nothing is ever sent: this returns once the echo has caught up.
+    let _ = echo_done.recv_timeout(left());
     Ok((status, String::from_utf8_lossy(&said).into_owned()))
 }
 
 const STDERR_AFTER_EXIT: Duration = Duration::from_secs(1);
 
-/// Copies `from` to this process's stderr as it arrives, sending each piece on.
-fn tee_to_stderr(mut from: impl Read, to: &mpsc::Sender<Vec<u8>>) {
+/// Sends each piece of `from` to every one of `to` as it arrives, until none listens.
+fn read_chunks(mut from: impl Read, to: &[mpsc::Sender<Vec<u8>>]) {
     let mut buf = [0; 4096];
     loop {
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let _ = std::io::stderr().write_all(&buf[..n]);
-                if to.send(buf[..n].to_vec()).is_err() {
+                let sent = to.iter().filter(|to| to.send(buf[..n].to_vec()).is_ok());
+                if sent.count() == 0 {
                     break;
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => break,
         }
+    }
+}
+
+fn echo_chunks(mut echo: impl Write, chunks: &mpsc::Receiver<Vec<u8>>) {
+    for chunk in chunks {
+        let _ = echo.write_all(&chunk);
     }
 }
 
@@ -683,17 +701,64 @@ mod tests {
     #[test]
     fn waiting_on_the_installer_stops_reading_stderr_soon_after_it_exits() {
         let mut child = Command::new("sh")
-            .args(["-c", "printf refused >&2; sleep 20 & exit 3"])
+            .args(["-c", "printf refused >&2; sleep 20 >/dev/null & exit 3"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
 
         let started = Instant::now();
-        let (status, said) = wait_teeing_stderr(&mut child).unwrap();
+        let (status, said) = wait_teeing_stderr(&mut child, std::io::sink()).unwrap();
 
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(status.code(), Some(3));
         assert_eq!(said, "refused");
+    }
+
+    /// A stderr that takes nothing, like a stopped pager's, until the sender drops.
+    struct Blocked(mpsc::Receiver<()>);
+
+    impl Write for Blocked {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn waiting_on_the_installer_captures_all_it_said_while_our_stderr_is_blocked() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf 'refused ' >&2; sleep 0.3; printf twice >&2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_unblock, blocked) = mpsc::channel();
+
+        let started = Instant::now();
+        let (_, said) = wait_teeing_stderr(&mut child, Blocked(blocked)).unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(said, "refused twice");
+    }
+
+    #[test]
+    fn waiting_on_the_installer_echoes_all_it_said_before_returning() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf 'refused ' >&2; sleep 0.3; printf twice >&2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let echoed = tempfile::NamedTempFile::new().unwrap();
+
+        wait_teeing_stderr(&mut child, echoed.reopen().unwrap()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(echoed.path()).unwrap(),
+            "refused twice"
+        );
     }
 
     #[test]
@@ -701,7 +766,7 @@ mod tests {
         let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
 
         let started = Instant::now();
-        let (status, said) = wait_teeing_stderr(&mut child).unwrap();
+        let (status, said) = wait_teeing_stderr(&mut child, std::io::sink()).unwrap();
 
         assert!(started.elapsed() < STDERR_AFTER_EXIT);
         assert!(status.success());
