@@ -193,8 +193,8 @@ finding you push back on, all in one PR comment, before your next `done`,
 and say in that `done` how many you fixed and how many you pushed back on."
 Save the member's comment as `<scratch>/pr<n>/pushback-<round>.md`. A `done`
 with an unchanged head still starts a round, with an empty fix diff.
-Each round after the first checks the previous round's blocking findings
-and only the diff since its head: hand the reviewer
+Each round after the first checks the previous round's forwarded blocking
+findings and only the diff since its head: hand the reviewer
 `review-<round - 1>.md`, any `pushback-<round - 1>.md`, and
 `review-<round - 1>-blocking.md`, which holds the ids the pushback names,
 and `git diff <its head sha>..<new head>`, and give it a narrower bar: is each previous forwarded blocking finding fixed, or its
