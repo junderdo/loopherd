@@ -2218,6 +2218,10 @@ const BATCH_PROMPT_SLOTS: [&str; 2] = [
     "mark task {number} (fill in). (fill in)",
     "the shepherd drops (fill in) and runs",
 ];
+const LEAD_SLOTS: [&str; 2] = [
+    "task (fill in) and stops",
+    "the shepherd drops (fill in) and runs `loopherd release <member>`; your next",
+];
 const BATCH_SECTION_SLOTS: [&str; 2] = [
     "marks it `(fill in)` and stops",
     "drops `(fill in)` and runs",
@@ -2247,10 +2251,7 @@ fn another_tracker_writes_fill_in_for_a_prose_triage_label_from_init() {
     assert_no_prose_label(
         "the lead prompt",
         &fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap(),
-        &[
-            "task (fill in) and stops",
-            "the shepherd drops (fill in) and runs",
-        ],
+        &LEAD_SLOTS,
     );
     let loopherd_doc = repo_file(&fixture, "docs/agents/loopherd.md");
     assert!(loopherd_doc.contains("## Batch grills"), "{loopherd_doc}");
@@ -2298,6 +2299,7 @@ fn herd_upgrade_offers_fill_in_for_another_trackers_prose_triage_label() {
         &[ISSUE_SLOT][..],
         &BATCH_TABLE_SLOTS,
         &BATCH_PROMPT_SLOTS,
+        &LEAD_SLOTS,
         &BATCH_SECTION_SLOTS,
     ]
     .concat();
