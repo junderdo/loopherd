@@ -544,7 +544,8 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
   merge for a credentials-guarded herd (D114); its token stays on <herd
   host>`. `land` refuses with the same words when the herd turned guarded
-  after its lead started.
+  after its lead started. So does `revive`, with `refused <lead>: …` and
+  exit 1, when that lead's Claude is gone; one still running is left alone.
 - **Its shepherd.** Only this machine can revive the lead's pane, so this
   machine's shepherd acts on its `handoff` and `no start after handoff`
   lines ([D389](decisions/D389.md)). Keep a shepherd's `loopherd watch`

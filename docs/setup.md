@@ -138,8 +138,8 @@ machine, their own gh login and tracker credentials.
 
 A lead per machine has limits:
 
-- **Credentials guard.** A joined machine's `lead` refuses a herd whose
-  `[lead]` has `merge_guard = "credentials"`
+- **Credentials guard.** A joined machine's `lead`, and `revive` of its
+  lead, refuse a herd whose `[lead]` has `merge_guard = "credentials"`
   ([D369](decisions/D369.md) item 4).
 - **Its own shepherd.** Keep a shepherd's `loopherd watch` over the herd
   running on that machine, as only it can revive the lead's pane; `doctor`
