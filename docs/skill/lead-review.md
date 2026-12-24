@@ -15,6 +15,10 @@ commands, and a temp `XDG_STATE_HOME` and `LOOPHERD_CONFIG_DIR`. It
 builds everything under one directory per PR, `<scratch>/pr<n>/`, where
 `<scratch>` is your session's own temp directory: its detached
 worktrees, build target dirs and any copies, so one removal cleans up.
+When `df <scratch>` shows a `tmpfs`, which big builds fill for every
+program on the machine, its build target dirs go on disk instead, where the
+project's docs say or else in a git-ignored folder of your checkout, one
+per PR; remove that one whenever you remove `<scratch>/pr<n>/`.
 For anything that deletes or closes, have it hunt for safety gaps and
 name the test covering each rule. Put `PR <n>` in
 the subagent's description (`Review PR 630 round 1`): the view ties a
@@ -74,6 +78,7 @@ and what it says decides what's next:
   gates again on a moved base up to `regate_rounds` times, D374), a base
   changed to another branch, checks that went pending again while the gate
   ran, or a gate interrupted before it decided. After you fix the cause:
+  a failed gate that says the disk is full (it isn't the member's to fix),
   GitHub or the base's tip unreadable, checks unfinished after 6h, workflow
   runs cancelled before any check started, a gate your broker refused to
   run, a gate that passed without naming its base (the shepherd's `loopherd

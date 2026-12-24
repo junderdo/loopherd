@@ -64,7 +64,15 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
   A groomer's `done` carries a batch, not a PR: relay it, unreviewed (see
   Triage in `loopherd docs task-life`).
 - **Verify** with a read-only subagent: no `LOOPHERD_LIVE=1`, its worktrees
-  and `CARGO_TARGET_DIR` under one `<scratch>/pr<n>/` (see Verify in `loopherd docs task-life`).
+  under `<scratch>/pr<n>/` (see Verify in `loopherd docs task-life`), and
+  `CARGO_TARGET_DIR` at `<your checkout>/target/review/pr<n>`, an absolute
+  path on disk: `/tmp` is a tmpfs here, and two PRs' builds fill it (D485).
+  Remove both when the PR merges or closes. Temp dirs stay in `/tmp`.
+- **A gate that says the disk is full** isn't the PR's failure. `du -xh
+  --max-depth=4 /tmp | sort -h | tail` finds what fills it, usually a
+  session's scratchpad. Remove what's yours, ask about the rest, then land
+  the same head again. Running the checks by hand, look for `No space left
+  on device` before you blame the PR.
 - **After merge:** move the card to Done, run `scripts/trello unblock`, then
   `loopherd feed loopherd-core`. With the herd file's `after_merge` set (see
   the lead example), feed itself runs the pull, install and unblock once per
