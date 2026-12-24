@@ -2,6 +2,7 @@
 //! herdr, and queues their writes for the authority as host verbs.
 
 mod brokers;
+mod common;
 mod fakes;
 
 use std::fs;
@@ -10,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use brokers::Broker;
+use common::feed_stdin;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -148,7 +150,6 @@ impl Laptop {
     }
 
     fn run_in(&self, env: &[(&str, &str)], args: &[&str], stdin: &str) -> Output {
-        use std::io::Write;
         let mut child = self
             .loopherd()
             .args(args)
@@ -158,12 +159,7 @@ impl Laptop {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        feed_stdin(child.stdin.take().unwrap(), stdin.as_bytes());
         child.wait_with_output().unwrap()
     }
 
@@ -517,6 +513,20 @@ fn a_hook_without_a_pairing_stays_silent_and_a_report_says_why_it_fails() {
         err.contains("client.json; run `loopherd authority join` again"),
         "{err}"
     );
+}
+
+/// More input than a pipe holds, so the write always outlives the hook.
+#[test]
+fn a_hook_that_exits_before_reading_its_stdin_still_gives_its_output() {
+    let laptop = Laptop::new(json!({}));
+    fs::remove_file(laptop.config().join("authority/client.json")).unwrap();
+
+    let input = " ".repeat(1 << 20);
+    let out = laptop.run_in(&[("HERDR_PANE_ID", "w1:p1")], &["stop-hook"], &input);
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
 #[test]
