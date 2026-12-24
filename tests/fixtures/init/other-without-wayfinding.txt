@@ -24,7 +24,7 @@ max = 3
 
 [template.issue]
 params = ["number", "type", "skill", "slug"]
-name = "{herd}-{number}"
+name = "wid-{number}"
 branch = "{type}/{number}-{slug}"
 # Fill in from docs/agents/issue-tracker.md:
 # done, a shell command that exits 0 once task {number} is closed, its braces
@@ -67,7 +67,7 @@ see on it, then `loopherd report --kind question "<the exact question>"`.
 [template.grill]
 params = ["number", "slug"]
 attended = true
-name = "{herd}-grill-{number}"
+name = "wid-grill-{number}"
 branch = "docs/{number}-{slug}"
 # Fill in from docs/agents/issue-tracker.md:
 # done, a shell command that exits 0 once task {number} is closed, its braces

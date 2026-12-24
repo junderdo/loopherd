@@ -154,7 +154,7 @@ done | awk -v room=@ID_ROOM@ -v list=@LIST@ '
       if (slug == "") slug = "issue"
       id = ids[f]
       if (length(id) + 1 + length(num[f]) > room) {
-        print "skipped " f ": the herd name leaves no room for its id" > "/dev/stderr"
+        print "skipped " f ": the @ID_CUT_BY@ leaves no room for its id" > "/dev/stderr"
         continue
       }
       id = id "-" num[f]

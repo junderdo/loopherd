@@ -1,6 +1,6 @@
 [template.issue]
 params = ["id", "type", "skill", "slug", "path"]
-name = "{herd}-{id}"
+name = "@MEMBER_PREFIX@-{id}"
 branch = "{type}/{id}-{slug}"
 @DONE@
 @MERGED@
