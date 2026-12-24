@@ -2765,8 +2765,14 @@ max = 3
         );
     }
 
+    /// Truecolor `purple-orange`, whose colors the constants below name.
     fn truecolor() -> Theme {
-        Theme::from_env(Some("truecolor"), false)
+        purple_orange(Some("truecolor"), false)
+    }
+
+    fn purple_orange(colorterm: Option<&str>, no_color: bool) -> Theme {
+        let theme = Theme::from_env(colorterm, no_color);
+        theme.in_palette(Palette::PurpleOrange, None).0
     }
 
     fn render(app: &App, now: Instant) -> Terminal<TestBackend> {
@@ -2810,6 +2816,8 @@ max = 3
             .collect()
     }
 
+    /// `phosphor`'s border.
+    const GREEN: Color = Color::Rgb(0x05, 0xdf, 0x72);
     const PURPLE: Color = Color::Rgb(150, 50, 230);
     const ORANGE: Color = Color::Rgb(255, 154, 31);
     const LIGHT_ORANGE: Color = Color::Rgb(255, 192, 77);
@@ -3371,7 +3379,7 @@ max = 3
             (Some("truecolor"), true, Color::Reset, Color::Reset),
         ];
         for (colorterm, no_color, first, last) in cases {
-            let theme = Theme::from_env(colorterm, no_color);
+            let theme = purple_orange(colorterm, no_color);
             let terminal = render(&themed(theme, &herdr, &ledger, now), now);
             let case = format!("{colorterm:?} {no_color:?}");
             let (l, d) = (cell(&terminal, (2, 0)), cell(&terminal, (9, 0)));
@@ -3822,9 +3830,9 @@ max = 3
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let mut app = app(&herdr, &ledger, now);
         let cases = [
-            (Palette::Phosphor, Color::Rgb(0x05, 0xdf, 0x72)),
             (Palette::Catppuccin, Color::Rgb(0xcb, 0xa6, 0xf7)),
             (Palette::Herdr, Color::Rgb(180, 142, 173)),
+            (Palette::Phosphor, GREEN),
             (Palette::PurpleOrange, PURPLE),
         ];
         let dir = tempfile::tempdir().unwrap();
@@ -3842,17 +3850,38 @@ max = 3
     }
 
     #[test]
+    fn the_view_opens_in_phosphor_with_no_saved_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        for text in [None, Some("context_window = 1000000\n")] {
+            if let Some(text) = text {
+                std::fs::write(&config, text).unwrap();
+            }
+            let app = opening(Options::default(), truecolor(), &config, None);
+            assert_eq!(app.message, None, "{text:?}");
+            let terminal = render(&app, Instant::now());
+            assert_eq!(cell(&terminal, (0, 0)).fg, GREEN, "{text:?}");
+        }
+    }
+
+    #[test]
     fn the_view_opens_in_the_saved_theme() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
-        std::fs::write(&config, "[view]\ntheme = \"catppuccin\"\n").unwrap();
-        let mut app = opening(Options::default(), truecolor(), &config, None);
-        let request = app.tick(now).unwrap();
-        app.apply(serve_quiet(request, &herdr, &ledger), now)
-            .unwrap();
-        let terminal = render(&app, now);
-        assert_eq!(cell(&terminal, (0, 0)).fg, Color::Rgb(0xcb, 0xa6, 0xf7));
+        let unpainted = Theme::from_env(Some("truecolor"), false);
+        for (saved, border) in [
+            ("purple-orange", PURPLE),
+            ("catppuccin", Color::Rgb(0xcb, 0xa6, 0xf7)),
+        ] {
+            std::fs::write(&config, format!("[view]\ntheme = \"{saved}\"\n")).unwrap();
+            let mut app = opening(Options::default(), unpainted, &config, None);
+            let request = app.tick(now).unwrap();
+            app.apply(serve_quiet(request, &herdr, &ledger), now)
+                .unwrap();
+            let terminal = render(&app, now);
+            assert_eq!(cell(&terminal, (0, 0)).fg, border, "{saved}");
+        }
     }
 
     /// The view opened with `view.theme = "herdr"` over a herdr config holding
@@ -3888,13 +3917,13 @@ max = 3
     }
 
     #[test]
-    fn a_herdr_theme_with_no_palette_opens_purple_orange_and_is_named_in_the_notes() {
+    fn a_herdr_theme_with_no_palette_opens_phosphor_and_is_named_in_the_notes() {
         let (dir, app) = opened_in_herdrs_theme(Some("[theme]\nname = \"solarised\"\n"));
         let terminal = render_tall(&app, Instant::now());
-        assert_eq!(cell(&terminal, (0, 0)).fg, PURPLE);
+        assert_eq!(cell(&terminal, (0, 0)).fg, GREEN);
         assert_eq!(
             app.message.as_deref(),
-            Some("view.theme: unknown theme \"solarised\" in herdr's config; using purple-orange")
+            Some("view.theme: unknown theme \"solarised\" in herdr's config; using phosphor")
         );
         let shown = lines(&terminal).concat();
         assert!(shown.contains("unknown theme \"solarised\""), "{shown}");
@@ -3903,16 +3932,16 @@ max = 3
     }
 
     #[test]
-    fn a_missing_herdr_config_opens_purple_orange_and_is_named_in_the_notes() {
+    fn a_missing_herdr_config_opens_phosphor_and_is_named_in_the_notes() {
         let (dir, app) = opened_in_herdrs_theme(None);
-        assert_eq!(app.theme.border().fg, Some(PURPLE));
+        assert_eq!(app.theme.border().fg, Some(GREEN));
         let message = app.message.unwrap();
         let path = dir.path().join("herdr.toml");
         assert!(
             message.starts_with(&format!("view.theme: herdr's config {}: ", path.display())),
             "{message}"
         );
-        assert!(message.ends_with("; using purple-orange"), "{message}");
+        assert!(message.ends_with("; using phosphor"), "{message}");
     }
 
     #[test]
@@ -3925,16 +3954,16 @@ max = 3
         assert_eq!(request, Some(Request::SaveTheme(Palette::Herdr)));
         app.apply(Response::SavedTheme(Ok(())), now).unwrap();
         let terminal = render_tall(&app, now);
-        assert_eq!(cell(&terminal, (0, 0)).fg, PURPLE);
+        assert_eq!(cell(&terminal, (0, 0)).fg, GREEN);
         let shown = lines(&terminal).concat();
         assert!(shown.contains("/nonexistent/herdr.toml"), "{shown}");
         app.press(KeyCode::Char('t'), now);
-        assert_eq!(app.theme.palette(), Palette::PurpleOrange);
+        assert_eq!(app.theme.palette(), Palette::Phosphor);
         assert_eq!(app.message, None);
     }
 
     #[test]
-    fn an_unknown_saved_theme_opens_purple_orange_and_says_so_in_the_notes() {
+    fn an_unknown_saved_theme_opens_phosphor_and_says_so_in_the_notes() {
         let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
@@ -3944,13 +3973,13 @@ max = 3
         app.apply(serve_quiet(request, &herdr, &ledger), now)
             .unwrap();
         let terminal = render_tall(&app, now);
-        assert_eq!(cell(&terminal, (0, 0)).fg, PURPLE);
+        assert_eq!(cell(&terminal, (0, 0)).fg, GREEN);
         let shown = lines(&terminal).concat();
         assert!(
             shown.contains("view.theme: unknown theme \"solarized\""),
             "{shown}"
         );
-        assert!(shown.contains("using purple-orange"), "{shown}");
+        assert!(shown.contains("using phosphor"), "{shown}");
     }
 
     #[test]
@@ -3966,7 +3995,7 @@ max = 3
         let app = opening(Options::default(), truecolor(), &config, None);
 
         let message = app.message.unwrap();
-        assert!(message.contains("using purple-orange"), "{message}");
+        assert!(message.contains("using phosphor"), "{message}");
         assert!(
             message.contains("view.layout: unknown layout \"diagonal\""),
             "{message}"
@@ -3980,17 +4009,17 @@ max = 3
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[view]\nlayout = 3\n").unwrap();
 
-        let message = opening(Options::default(), truecolor(), &config, None)
-            .message
-            .unwrap();
+        let app = opening(Options::default(), truecolor(), &config, None);
 
+        assert_eq!(app.theme.border().fg, Some(GREEN));
+        let message = app.message.unwrap();
         assert_eq!(
             message.matches(&config.display().to_string()).count(),
             1,
             "{message}"
         );
         assert!(
-            message.ends_with("; using purple-orange and side-by-side"),
+            message.ends_with("; using phosphor and side-by-side"),
             "{message}"
         );
     }
@@ -4050,7 +4079,7 @@ max = 3
             (Some("truecolor"), true, Color::Reset, Color::Reset),
         ];
         for (colorterm, no_color, border, selection) in cases {
-            let theme = Theme::from_env(colorterm, no_color);
+            let theme = purple_orange(colorterm, no_color);
             let terminal = render(&themed(theme, &herdr, &ledger, now), now);
             let case = format!("{colorterm:?} {no_color:?}");
             assert_eq!(cell(&terminal, (0, 0)).symbol(), "╭", "{case}");
@@ -4534,7 +4563,7 @@ max = 3
         assert_eq!(code.unwrap(), 0);
         assert_eq!(
             crate::config::view_theme(&config),
-            (Palette::Phosphor, None)
+            (Palette::Catppuccin, None)
         );
     }
 

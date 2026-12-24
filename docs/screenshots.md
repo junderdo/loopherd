@@ -8,7 +8,7 @@ own and needs no screen and no hand arrangement:
 scripts/screenshots --out /tmp/shots
 ```
 
-For each of the view's themes (`purple-orange`, `phosphor`, `catppuccin`, and
+For each of the view's themes (`phosphor`, the default, `purple-orange`, `catppuccin`, and
 `herdr`, which here follows the staged `herdr.toml`'s `catppuccin`) it writes:
 
 - `herdr-shepherd-view-<theme>.png`: a whole herdr client, with the shepherd's
