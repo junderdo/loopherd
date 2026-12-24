@@ -366,13 +366,27 @@ mod tests {
         ListenerOptions::new().name(name).create_sync().unwrap()
     }
 
+    /// A temp dir under `base` for a test's socket. On Linux its path goes
+    /// through an open descriptor of `base`, so a long `TMPDIR` doesn't push
+    /// the socket's past the 108 bytes of `sun_path`.
+    fn socket_dir(base: &Path) -> tempfile::TempDir {
+        #[cfg(target_os = "linux")]
+        let base = &{
+            use std::os::fd::IntoRawFd;
+            // Left open: the path must outlive the dir and any listener in it.
+            let fd = std::fs::File::open(base).unwrap().into_raw_fd();
+            PathBuf::from(format!("/proc/self/fd/{fd}"))
+        };
+        tempfile::tempdir_in(base).unwrap()
+    }
+
     const STARTED: &str = r#"{"id":"loopherd","result":{"type":"subscription_started"}}"#;
 
     /// A one-connection stand-in for herdr: replies with `lines`, then holds
     /// the connection open until the client closes it. Yields the request line,
     /// then `"closed"` once the client hangs up.
     fn server(lines: &'static [&'static str]) -> (tempfile::TempDir, PathBuf, Receiver<String>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         let (seen, saw) = mpsc::channel();
@@ -404,6 +418,22 @@ mod tests {
 
     fn next(rx: &Receiver<Pushed>) -> Pushed {
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_test_socket_under_a_temp_dir_longer_than_sun_path_is_reachable_and_cleaned_up() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("x".repeat(160));
+        std::fs::create_dir(&base).unwrap();
+        let entries = || std::fs::read_dir(&base).unwrap().count();
+        let dir = socket_dir(&base);
+        let socket = dir.path().join("herdr.sock");
+        let _listener = listen(&socket);
+        connect(&socket).unwrap();
+        assert_eq!(entries(), 1, "the socket's dir isn't under the base");
+        drop(dir);
+        assert_eq!(entries(), 0);
     }
 
     #[test]
@@ -500,7 +530,7 @@ mod tests {
 
     #[test]
     fn an_unanswered_subscribe_times_out_and_closes_rather_than_hanging() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         let (accepted, saw_accept) = mpsc::channel();
@@ -538,7 +568,7 @@ mod tests {
 
     #[test]
     fn a_reply_trickled_without_a_newline_still_times_out_on_time() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         let (held, hold) = mpsc::channel::<()>();
@@ -583,7 +613,7 @@ mod tests {
                 0
             );
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         let (handled, handled_while_waiting) = mpsc::channel();
@@ -615,7 +645,7 @@ mod tests {
     #[test]
     fn a_missing_socket_fails() {
         let (on_push, _rx) = pushes();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let missing = SocketSubscriber::new(Some(dir.path().join("none.sock")))
             .subscribe(&[Subscription::PaneCreated], on_push);
         assert!(missing.is_err());
@@ -639,7 +669,7 @@ mod tests {
 
     #[test]
     fn an_event_pushed_after_a_quiet_spell_arrives_and_stopping_still_ends_the_pushes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         let (closed, hung_up) = mpsc::channel();
@@ -692,7 +722,7 @@ mod tests {
 
     #[test]
     fn herdr_hanging_up_ends_the_pushes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir(&std::env::temp_dir());
         let socket = dir.path().join("herdr.sock");
         let listener = listen(&socket);
         std::thread::spawn(move || {
