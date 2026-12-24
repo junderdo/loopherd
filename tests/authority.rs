@@ -930,6 +930,22 @@ fn once_connected(machine: &Machine, args: &[&str]) {
     }
 }
 
+/// Returns once `machine` sees each of `herds` on its authority, within ten seconds:
+/// `serve` answers before it has published its herds, and a watch reads only
+/// those published when it starts.
+fn once_published(machine: &Machine, herds: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let (out, err, _) = machine.run_loopherd(&["herds"], "");
+        let published = |herd: &&str| out.lines().any(|l| l.split(' ').next() == Some(*herd));
+        if herds.iter().all(published) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `loopherd status` on `machine` once a line of it satisfies `shows`, within ten seconds.
 fn status_line(machine: &Machine, shows: impl Fn(&str) -> bool) -> String {
     let start = Instant::now();
@@ -1910,6 +1926,7 @@ impl LaptopWithOverdueLeads {
         let (served, url) = serve(&desktop);
         let laptop = Machine::new();
         join_from(&laptop, &desktop, &url);
+        once_published(&laptop, &["alpha", "beta"]);
         std::fs::create_dir_all(laptop.state()).unwrap();
         let start: u64 = fakes::own_start().parse().unwrap();
         let lead = |herd: &str| {
