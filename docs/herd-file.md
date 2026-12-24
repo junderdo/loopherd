@@ -165,11 +165,12 @@ new_tasks = false          # create follow-up tasks for minor or out-of-scope fi
 design_escalation = false  # settle a design question a member raises
 blocked_dialogs = false    # answer a member's blocking dialog
 follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_tasks
-# Review rounds on one PR before it asks the human; default 3.
+# Review rounds on one PR before it asks the human. Unset, it comes from
+# [lead_defaults] in config.toml, else is 3.
 review_rounds = 3
 # How many times `loopherd land` gates a PR again when its base moved while
-# its gate ran, before waking the lead; default 2, and 0 merges without
-# checking the base's tip.
+# its gate ran, before waking the lead; 0 merges without checking the base's
+# tip. Unset, it comes from [lead_defaults], else is 2.
 regate_rounds = 2
 # The checks `loopherd gate <sha>` runs on a PR's head merged with its base,
 # outside the lead's sandbox.
@@ -220,9 +221,10 @@ The lead takes `[lead].args`, else the herd's `args`, and may set
 `--model` and `--effort` there ([setup.md](setup.md)). A running member
 keeps the model it started with.
 
-A template with no `name` takes its first param as the member name. Any
-param used in `name`, `branch` or `worktree` must be a plain word
-(`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`).
+A template with no `name` names its members after itself and every param,
+joined by `-`: `issue-12-feat-tdd-fix-login`. Any param used in `name`,
+`branch` or `worktree`, and every param when there is no `name`, must be a
+plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`).
 
 Edit a herd file with `loopherd herd set <herd> <key> <value>` (and
 `herd unset`) rather than by hand where you can: it validates the result.

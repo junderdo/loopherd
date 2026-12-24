@@ -135,7 +135,7 @@ const GROUPS: [Group; 6] = [
             (
                 "name",
                 STRING,
-                "The member's name, such as {herd}-{number}; default its first param",
+                "The member's name, such as {herd}-{number}; default the template's name and every param, joined by -",
             ),
             (
                 "branch",
