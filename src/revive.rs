@@ -138,6 +138,7 @@ pub fn revive(
     if let Some(here) = &req.startup {
         entries.retain(|_, r| r.socket.as_ref() == Some(here));
     }
+    let joined = (ledger.joined()).then(|| ledger.host().unwrap_or_default().to_string());
     let probed = std::cell::RefCell::new(BTreeMap::new());
     for mut record in entries.into_values() {
         let repo = record.repo.clone();
@@ -174,6 +175,7 @@ pub fn revive(
             here.as_deref(),
             &agents,
             &record,
+            joined.as_deref(),
             &mut warnings,
         );
         if let Outcome::Started {
@@ -328,6 +330,7 @@ pub fn revive(
             && !record.retired
             && !req.dry_run
             && !restarting
+            && !matches!(outcome, Outcome::Refused(_))
             && !elsewhere(here.as_deref(), &record)
             && (!req.brokers_only || matches!(outcome, Outcome::Alive { .. }))
             && let Err(e) = match restart {
@@ -365,8 +368,8 @@ pub fn revive(
                 .iter()
                 .map(|w| format!("warning {}: {w}", record.name)),
         );
-        revived.failed |=
-            matches!(outcome, Outcome::Failed { .. }) || outcome.rearm().is_some_and(Rearm::failed);
+        revived.failed |= matches!(outcome, Outcome::Failed { .. } | Outcome::Refused(_))
+            || outcome.rearm().is_some_and(Rearm::failed);
         revived.lines.push(line);
     }
     Ok(revived)
@@ -1061,6 +1064,8 @@ fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Opti
 
 enum Outcome {
     Skipped(String),
+    /// A lead this machine may not run, so its broker isn't started either.
+    Refused(anyhow::Error),
     Alive {
         pane_id: String,
         blocked: bool,
@@ -1128,6 +1133,7 @@ impl Outcome {
         let name = &record.name;
         let (line, placed) = match self {
             Outcome::Skipped(reason) => (format!("skipped {name}: {reason}"), false),
+            Outcome::Refused(error) => (format!("refused {name}: {error:#}"), false),
             Outcome::Alive {
                 pane_id,
                 blocked,
@@ -1280,6 +1286,8 @@ fn alive(agents: &[Agent], record: &AgentRecord) -> Option<Outcome> {
     })
 }
 
+/// `joined` is this machine's host label when it joined another's authority.
+#[allow(clippy::too_many_arguments)]
 fn revive_one(
     herdr: &dyn Herdr,
     req: &ReviveRequest,
@@ -1287,6 +1295,7 @@ fn revive_one(
     here: Option<&Path>,
     agents: &[Agent],
     record: &AgentRecord,
+    joined: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Outcome {
     if record.retired {
@@ -1339,6 +1348,13 @@ fn revive_one(
         return Outcome::Collision {
             pane_id: holder.pane_id.clone(),
         };
+    }
+    // Only once no agent holds its name: a running lead is left alone, broker and all.
+    if let (Some((lead, _)), Some(host)) = (&lead, joined)
+        && let Err(error) =
+            crate::herd::refuse_joined_credentials_guard(&req.paths, &lead.herd, host)
+    {
+        return Outcome::Refused(error);
     }
     let workspace = match recorded_workspace(herdr, record) {
         Ok(Some(w)) => w,
@@ -5877,6 +5893,135 @@ mod tests {
             );
             assert!(herdr.started().is_empty(), "{mode}");
         }
+    }
+
+    /// This machine's ledger of `lead`, as `laptop` joined to the authority on `desk.lan`.
+    fn joined_ledger(lead: AgentRecord) -> crate::ledger::FileLedger {
+        let root = own_reports_dir().join("loopherd");
+        let authority = root.join("config/authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(
+            authority.join("client.json"),
+            r#"{"url": "https://desk.lan:7443", "device": "laptop", "token": "t"}"#,
+        )
+        .unwrap();
+        let mut ledger = crate::ledger::FileLedger::beside(
+            root.join("joined-state/ledger.json"),
+            "laptop".into(),
+            BTreeMap::new(),
+        );
+        ledger.record(lead).unwrap();
+        ledger
+    }
+
+    /// Guards herd `h` by credentials, as after its lead started without the guard.
+    fn guard_by_credentials(req: &ReviveRequest) {
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"\n\
+                 [worker]\nsandbox = \"require\"\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_joined_lead_of_a_credentials_guarded_herd_is_refused_and_nothing_is_revived() {
+        for dry_run in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr();
+            let mut ledger = joined_ledger(lead("lead-h-laptop", cwd.path()));
+            let before = ledger.entries().unwrap();
+            let req = ReviveRequest {
+                dry_run,
+                broker: |_, lead| panic!("started a broker for {lead}"),
+                restart_broker: |_, lead, _| panic!("restarted {lead}'s broker"),
+                ..request()
+            };
+            guard_by_credentials(&req);
+
+            let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| s.into())
+                .unwrap()
+                .report();
+
+            assert_eq!(
+                out,
+                "refused lead-h-laptop: a lead on laptop can't merge for a credentials-guarded \
+                 herd (D114); its token stays on desk.lan"
+            );
+            assert_eq!(code, 1);
+            assert!(herdr.started().is_empty());
+            assert!(herdr.tabs().is_empty());
+            assert_eq!(ledger.entries().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_running_joined_lead_of_a_credentials_guarded_herd_is_left_running() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr =
+            herdr().with_live_agent(Some("lead-h-laptop"), Some("sess-lead-h-laptop"), "w1:p4");
+        let mut ledger = joined_ledger(lead("lead-h-laptop", cwd.path()));
+        let req = request();
+        guard_by_credentials(&req);
+
+        let (out, code) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| s.into())
+            .unwrap()
+            .report();
+
+        assert!(out.starts_with("alive lead-h-laptop w1:p4"), "{out}");
+        assert_eq!(code, 0, "{out}");
+    }
+
+    #[test]
+    fn a_joined_lead_running_under_another_session_is_a_collision_and_keeps_its_broker() {
+        for session in [Some("other"), None] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr().with_live_agent(Some("lead-h-laptop"), session, "w1:p4");
+            let mut ledger = joined_ledger(lead("lead-h-laptop", cwd.path()));
+            let req = ReviveRequest {
+                broker: |_, lead| anyhow::bail!("asked to start {lead}'s broker"),
+                ..request()
+            };
+            guard_by_credentials(&req);
+
+            let (out, _) = revive(&herdr, &herdr_server(), &mut ledger, &req, &|s| s.into())
+                .unwrap()
+                .report();
+
+            assert_eq!(
+                out,
+                "warning lead-h-laptop: its broker didn't start: asked to start \
+                 lead-h-laptop's broker\n\
+                 collision lead-h-laptop: the name is held by pane w1:p4 under another session",
+                "{session:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_herds_hosts_lead_of_a_credentials_guarded_herd_is_revived() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        guard_by_credentials(&req);
+        let url = "https://github.com/acme/widgets.git";
+        std::fs::create_dir_all(own_repo()).unwrap();
+        crate::worktree::testing::git(&own_repo(), &["init", "-q"]).unwrap();
+        crate::worktree::testing::git(&own_repo(), &["remote", "add", "origin", url]).unwrap();
+        let credentials = req.paths.config_dir().join("credentials");
+        std::fs::create_dir_all(&credentials).unwrap();
+        std::fs::write(credentials.join("h.key"), "a private key\n").unwrap();
+        std::fs::write(credentials.join("h.token"), "github_pat_1\n").unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert!(out.starts_with("resumed lead-h w1:p1"), "{out}");
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(herdr.started()[0].args[..2], ["--resume", "sess-lead-h"]);
     }
 
     /// Revives a credentials lead under lead sandbox `mode`, its herd's

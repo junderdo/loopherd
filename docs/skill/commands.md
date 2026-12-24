@@ -374,6 +374,8 @@ refuses.
   way round; run it in the member's own session. Members with no recorded
   socket are revived and take that server's. Neither holds when herdr
   can't name its socket: then nothing is skipped or filled in (D68).
+  On a joined machine it refuses a lead whose herd now sets `merge_guard =
+  "credentials"`, as `lead` does there (`refused <lead>: …`, exit 1).
   It also skips an attended member the human closed (D140). An attended
   member whose shell the human exited without the plugin's hook is
   skipped only when the watch reading that member found its pane already
