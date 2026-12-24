@@ -178,24 +178,24 @@ init` on a terminal. Never run init for one: off a terminal it adds none.
 
 ### Several herds on one tracker
 
-Herds sharing one tracker (one board, or one repo's GitHub issues) split
-it by label (D280):
+Herds sharing one board, or one repo's GitHub issues, split it by label
+(D280):
 
 - **Assignment.** A task belongs to a herd by a `herd:<herd file name>`
   label. One without a `herd:` label belongs to the repo's default herd,
   the herd file that sets `default = true`; at most one per repo does.
 - **Moving.** A task changes herd by relabeling, only while unclaimed
   (still in the backlog, or unassigned on GitHub). A claimed task stays with
-  the herd that claimed it until released.
+  its herd until released.
 - **Filters.** The default herd's `source` matches its own label or none;
   any other herd's matches only its own. A task with two `herd:` labels
   matches no `source` and shows in `backlog` until one is removed.
-- **Claim.** The worker prompt's claim step re-checks that the task is
-  still unclaimed and still matches its herd, and reports a `question`
-  instead of claiming when it doesn't.
+- **Claim.** The worker prompt's claim step must re-check that the task is
+  still unclaimed and still matches its herd, else report a `question`.
+  `loopherd init` writes that only for GitHub issues; on other trackers,
+  or in an older herd file, add it yourself.
 - **Filing.** A task a lead, groomer or worker files carries its herd's
-  label, the default herd's included. One the human files without a label
-  goes to the default herd.
+  label, even the default herd's or an only herd's.
 - **Grooming and unblocking.** Each herd grooms only its own `backlog`;
   the default herd's includes unlabeled tasks, and its groomer may propose
   a `herd:` relabel. Unblocking stays tracker-wide and never touches
@@ -444,11 +444,11 @@ What differs from the shepherd:
   once the human approves. The one exception is a qualifying review
   follow-up with `new_tasks` and `follow_ups_ready` on (see Review
   rounds).
-- **Herd labels.** When herds share your tracker, split by `herd:<name>`
-  labels (D280), every task you file, follow-ups included, carries your
-  herd's `herd:` label, even when yours is the default herd. Your
-  workers' claim re-checks that label. Unblock dependents tracker-wide,
-  whatever their herd.
+- **Herd labels.** On a tracker with `herd:<name>` labels (D280), every
+  task you file, follow-ups included, carries your herd's `herd:` label,
+  even when yours is the default herd or the only one. If your worker
+  prompt's claim step doesn't re-check that label, ask for that change.
+  Unblock dependents tracker-wide, whatever their herd.
 - **Out of work.** On `<herd> out of work`, send one `loopherd report
   --kind question` asking the human what's next: pause the herd, or file
   and approve work. Then end your turn.
