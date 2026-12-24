@@ -1551,6 +1551,51 @@ fn d207_and_the_runbook_force_only_a_drained_lead_after_a_revive() {
 }
 
 #[test]
+fn each_revive_step_that_ends_a_pid_leaves_a_different_process_alone() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    for (path, start, end, steps, rule) in [
+        (
+            "decisions/D285.md",
+            "\nClear the lock, then restart.",
+            "\nThe restart follows once",
+            [
+                "`can't end stale watch pid N: Operation not permitted`",
+                "`stale watch pid N still holds its lock 5s after SIGTERM`",
+                "A holder that isn't a loopherd watch (`NotAWatch`)",
+            ],
+            "a different process, they end nothing and run `revive` again.",
+        ),
+        (
+            "skill/revive.md",
+            "\n## A fault on a waiting lead's watch lock\n",
+            "\nRestart the lead once",
+            [
+                "`can't end stale watch pid <n>: Operation not permitted`",
+                "`stale watch pid <n> still holds its lock 5s after SIGTERM`",
+                "`not prompted to re-arm: its watch lock names pid <n>",
+            ],
+            "If it shows a different process, end nothing and run `revive` again.",
+        ),
+    ] {
+        let list = flat_section(&fs::read_to_string(docs.join(path)).unwrap(), start, end);
+        for step in steps {
+            let text = list
+                .split(" - ")
+                .find(|item| item.starts_with(step))
+                .unwrap_or_else(|| panic!("{path} misses {step:?}: {list}"));
+            assert!(text.contains(rule), "{path}: {text}");
+        }
+    }
+    let d285 = fs::read_to_string(docs.join("decisions/D285.md")).unwrap();
+    let not_a_watch = flat_section(&d285, "(`NotAWatch`)", "\n- ");
+    assert!(
+        not_a_watch.contains("the lock holder revive reported")
+            && not_a_watch.contains("still shows that holder's args"),
+        "{not_a_watch}"
+    );
+}
+
+#[test]
 fn the_skill_gives_d178s_context_window_order() {
     let home = tempfile::tempdir().unwrap();
     let printed = served_skill(home.path());
