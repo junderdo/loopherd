@@ -5932,6 +5932,7 @@ mod tests {
 
     #[test]
     fn the_in_the_way_check_lists_no_file_in_an_ignored_directory_beside_one_origin_now_tracks() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let wt = ensure_detached_clone(&repo, "lead-h").unwrap();
@@ -5943,22 +5944,33 @@ mod tests {
         let clone = Borrowed::new(&repo, &wt).unwrap();
         let listed = std::cell::RefCell::new(String::new());
 
-        let in_the_way = untracked_in_the_way(
-            &wt,
-            &head_of(&repo, "origin/main"),
-            true,
-            |args| {
-                let out = clone.git(args)?;
-                listed.borrow_mut().push_str(&out);
-                Ok(out)
-            },
-            |_| Ok(None),
-        )
-        .unwrap();
+        let check = || {
+            untracked_in_the_way(
+                &wt,
+                &head_of(&repo, "origin/main"),
+                true,
+                |args| {
+                    let out = clone.git(args)?;
+                    listed.borrow_mut().push_str(&out);
+                    Ok(out)
+                },
+                |_| Ok(None),
+            )
+        };
 
-        assert!(in_the_way.is_none());
-        let listed = listed.into_inner();
+        // A walk through git shows in what git lists.
+        assert!(check().unwrap().is_none());
+        let listed = listed.take();
         assert!(!listed.contains("build.o"), "{listed:?}");
+
+        // A walk that reads directories itself fails on one it can't open,
+        // which git would only skip. Root can open it, so that half needs a
+        // non-root user, as CI's is.
+        let beside = wt.join("out/a");
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let sealed = check();
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(sealed.unwrap().is_none());
     }
 
     #[test]
