@@ -931,10 +931,13 @@ impl std::str::FromStr for MessageId {
 #[derive(Subcommand)]
 enum HerdAction {
     /// Print the key's value as TOML; exits 1 if it isn't set.
+    ///
+    /// Keys are those listed by `loopherd herd set --help`.
     Get { herd: String, key: String },
     /// Set the key to a TOML value (`true`, `3`, `"x"`, `["a", "b"]`), creating
     /// missing tables; `shepherd` takes its name unquoted. Refuses, changing
     /// nothing, a file `loopherd herds` would call invalid.
+    #[command(after_long_help = herd::keys_help())]
     Set {
         herd: String,
         key: String,
@@ -942,6 +945,8 @@ enum HerdAction {
     },
     /// Remove the key; succeeds if it isn't set. Refuses, changing nothing, a
     /// file `loopherd herds` would call invalid.
+    ///
+    /// Keys are those listed by `loopherd herd set --help`.
     Unset { herd: String, key: String },
     /// Offer the herd, or every herd, each change newer `loopherd init` writes
     /// that it lacks: its id, why, and a diff, then `Apply? [Y/n]`. A no, or a

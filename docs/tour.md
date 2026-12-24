@@ -12,7 +12,7 @@ walks a repo's setup.
 | `setup` | Ask or set `config.toml`'s machine-wide settings (`--lead-defaults`, `--context`, `--revive-on-startup`, `--again`). |
 | `init` | Write a herd for the current repo (`--with groom\|wayfinding\|grill-batch` adds an optional template without asking); `--diff` shows what it would write now. |
 | `herds` | List herd files, each herd's shepherd and whether it is live, and their templates; exits 1 if any is invalid. |
-| `herd get\|set\|unset <herd> <key>` | Read or edit one value in a herd file, keeping its comments (`queue.max`, `lead.merge`). |
+| `herd get\|set\|unset <herd> <key>` | Read or edit one value in a herd file, keeping its comments (`queue.max`, `lead.merge`); `herd set --help` lists every key. |
 | `herd upgrade [<herd>]` | Offer the herd, or every herd, each change newer `init` writes that it lacks, with a diff and `Apply? [Y/n]`; a no is kept in the herd file's `declined`. Without a terminal it changes nothing and lists each herd's pending ids. |
 | `herd remove <herd>` | Delete a finished herd's file, the prompt files it alone names in the herds dir, and every run of it in the ledger; a name holding another herd's run keeps that run and its files. |
 | `herd rename <old> <new>` | Rename a finished herd: its file and the prompt files named for it, its runs in the ledger, its pause and gate runs, and its lead's mailbox and handoffs, so `lead <new>` continues them. Refuses while a member isn't retired, and prints the steps left to you, such as relabeling its tasks. |

@@ -18,6 +18,7 @@ use crate::worktree::{same_dir, worktree_path};
 
 /// `[lead] sandbox`: what happens to a lead whose sandbox can't start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     /// The lead isn't started.
@@ -29,6 +30,7 @@ pub enum SandboxMode {
 
 /// `[lead] unix_sockets`: the Unix sockets a lead may use besides none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum UnixSockets {
     All,
