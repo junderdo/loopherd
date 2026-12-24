@@ -5,6 +5,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use fakes::executable;
 use std::fs;
@@ -290,18 +292,8 @@ esac
         );
         // Bounded, so a claude stopped on the terminal fails the test, not hangs it.
         let mut cmd = self.command(Path::new("timeout"), &self.path());
-        cmd.args(["-k", "5", "60", "script", "-qec", &shell, "/dev/null"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(answers.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+        cmd.args(["-k", "5", "60", "script", "-qec", &shell, "/dev/null"]);
+        let out = terminal::output_typing(&mut cmd, answers);
         assert!(out.status.success(), "{out:?}");
         Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
     }

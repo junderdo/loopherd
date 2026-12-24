@@ -4,10 +4,11 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use fakes::executable;
 use std::fs;
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -109,19 +110,9 @@ fn run_on_terminal(shell: &str, answers: &str, env: impl Fn(&mut Command)) -> Op
         return None;
     }
     let mut cmd = Command::new("script");
-    cmd.args(["-qec", shell, "/dev/null"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(["-qec", shell, "/dev/null"]);
     env(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(answers.as_bytes())
-        .unwrap();
-    Some(child.wait_with_output().unwrap())
+    Some(terminal::output_typing(&mut cmd, answers))
 }
 
 fn succeeded(out: &Output) -> String {

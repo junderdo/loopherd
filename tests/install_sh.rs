@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use fakes::executable;
 use std::fs;
@@ -744,18 +746,11 @@ impl Release {
             .env(
                 "LOOPHERD_RELEASE_BASE",
                 format!("file://{}", self.base().display()),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            );
         for (key, value) in envs {
             cmd.env(key, value);
         }
-        let mut child = cmd.spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        std::io::Write::write_all(&mut stdin, format!("{typed}\n").as_bytes()).unwrap();
-        drop(stdin);
-        let out = child.wait_with_output().unwrap();
+        let out = terminal::output_typing(&mut cmd, &format!("{typed}\n"));
         assert!(out.status.success(), "{}", text(&out));
         Some(text(&out))
     }

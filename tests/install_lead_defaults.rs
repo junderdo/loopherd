@@ -5,10 +5,11 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use fakes::executable;
 use std::fs;
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -121,19 +122,9 @@ impl Sandbox {
             args.join(" ")
         );
         let mut cmd = Command::new("script");
-        cmd.args(["-qec", &shell, "/dev/null"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(["-qec", &shell, "/dev/null"]);
         self.env(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(answers.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = terminal::output_typing(&mut cmd, answers);
         assert!(out.status.success(), "{out:?}");
         Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
     }

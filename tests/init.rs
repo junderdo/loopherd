@@ -1,6 +1,8 @@
 //! `loopherd init` through the binary, against a temp repo and a fake `gh`.
 
 mod fakes;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use fakes::executable;
 use std::fs;
@@ -310,6 +312,10 @@ impl Fixture {
 
     /// Runs `command` in the repo unless it names its own directory.
     fn run(&self, command: &mut Command) -> Output {
+        self.isolated(command).output().unwrap()
+    }
+
+    fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         if command.get_current_dir().is_none() {
             command.current_dir(self.repo());
         }
@@ -329,8 +335,6 @@ impl Fixture {
             .env_remove("LOOPHERD_BROKER_OF")
             .env_remove("HERDR_WORKSPACE_ID")
             .env_remove("GH_TOKEN")
-            .output()
-            .unwrap()
     }
 
     const CHECKS: [&str; 4] = ["--check", "cargo test", "--check", "cargo fmt --check"];
@@ -2483,8 +2487,6 @@ impl Fixture {
     /// As [`Fixture::on_terminal`], with `envs` set.
     #[cfg(unix)]
     fn on_terminal_with(&self, envs: &[(&str, &str)], args: &[&str], input: &str) -> Output {
-        let typed = self.root.path().join("typed");
-        fs::write(&typed, input).unwrap();
         let mut line = format!("'{}' init", env!("CARGO_BIN_EXE_loopherd"));
         for arg in args {
             line.push_str(&format!(" '{arg}'"));
@@ -2493,9 +2495,8 @@ impl Fixture {
         command
             .args(["-qec", &line, "/dev/null"])
             .env("SHELL", "/bin/sh")
-            .envs(envs.iter().copied())
-            .stdin(fs::File::open(typed).unwrap());
-        self.run(&mut command)
+            .envs(envs.iter().copied());
+        terminal::output_typing(self.isolated(&mut command), input)
     }
 }
 
@@ -9577,20 +9578,15 @@ impl Fixture {
             eprintln!("skipped: needs util-linux script");
             return None;
         }
-        let typed = self.root.path().join("typed");
-        fs::write(&typed, input).unwrap();
         let mut line = format!("'{}'", env!("CARGO_BIN_EXE_loopherd"));
         for arg in args {
             line.push_str(&format!(" '{arg}'"));
         }
-        Some(
-            self.run(
-                Command::new("script")
-                    .args(["-qec", &line, "/dev/null"])
-                    .env("SHELL", "/bin/sh")
-                    .stdin(fs::File::open(typed).unwrap()),
-            ),
-        )
+        let mut command = Command::new("script");
+        command
+            .args(["-qec", &line, "/dev/null"])
+            .env("SHELL", "/bin/sh");
+        Some(terminal::output_typing(self.isolated(&mut command), input))
     }
 
     /// Takes the grill template and its prompt back out of an init'ed herd.

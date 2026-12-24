@@ -1,3 +1,9 @@
 [profile.default]
 # Reports a test still running after each minute; never kills it.
 slow-timeout = "60s"
+
+# These wait out a real 10s timeout and sort last, so on their own they would
+# run after everything else, on an idle machine. Started first, they overlap it.
+[[profile.default.overrides]]
+filter = 'test(/^worktree::tests::catching_up_leaves_a_kept_(clone|worktree)_well_before_a_hung_origin_times_out$/)'
+priority = 100
