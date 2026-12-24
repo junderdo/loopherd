@@ -1180,6 +1180,42 @@ mod tests {
     }
 
     #[test]
+    fn a_prose_triage_label_is_named_as_the_doc_error_before_a_task_is_made_ready() {
+        for (tracker, named) in [("GitHub", "GitHub"), ("Local Markdown", "local")] {
+            for (role, cell) in [
+                ("ready-for-agent", "Ready list"),
+                ("needs-info", "A comment"),
+            ] {
+                let m = machine();
+                trusted_herd(&m, &queue("true"));
+                let docs = m.repo.join("docs/agents");
+                fs::create_dir_all(&docs).unwrap();
+                fs::write(
+                    docs.join("issue-tracker.md"),
+                    format!("# Issue tracker: {tracker}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    docs.join("triage-labels.md"),
+                    format!("| `{role}` | {cell} |\n"),
+                )
+                .unwrap();
+
+                let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+                assert_eq!(run.code, 0, "{}", run.out);
+                let next = format!(
+                    "next: docs/agents/triage-labels.md maps {role} to {cell:?}, which isn't \
+                     one label, and a {named} tracker's commands need its label; name one label \
+                     there, then run `loopherd start` again"
+                );
+                assert!(run.out.contains(&next), "{}", run.out);
+                assert!(!run.out.contains("(fill in)"), "{}", run.out);
+            }
+        }
+    }
+
+    #[test]
     fn an_unset_default_beside_the_repos_default_herd_needs_the_herd_label() {
         let m = machine();
         trust(&m);

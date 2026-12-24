@@ -97,7 +97,7 @@ pub enum Status {
     Failure,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Check {
     pub name: String,
     pub status: Status,
@@ -172,14 +172,13 @@ pub fn checks(
             checks.extend(state_checks(
                 setup,
                 herd,
-                listed,
-                here.as_deref(),
+                listed.as_ref(),
+                &runs,
                 RetireFrom {
                     socket: retire_from.as_deref(),
                     first,
                 },
                 &BrokersOwn::of(install),
-                procs,
             ));
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
@@ -453,35 +452,17 @@ pub(crate) fn lead_sandbox_check(paths: &Paths, lead: &AgentRecord) -> Option<Ch
     ))
 }
 
-/// A lead whose live Claude runs without a flag its launch passed it, as a
-/// Claude Code relaunch of it as a bare `--resume` does. Only a lead whose
-/// claimed Claude runs here, or that herdr lists, is judged.
-fn lead_launch_check(
-    paths: &Paths,
-    procs: &dyn Procs,
-    lead: &AgentRecord,
-    listed: bool,
-) -> Option<Check> {
+/// A lead whose live Claude runs without a flag loopherd passes a lead, as a
+/// Claude Code relaunch of it as a bare `--resume` does.
+fn lead_launch_check(paths: &Paths, runs: &Runs, lead: &AgentRecord) -> Option<Check> {
     let name = &lead.name;
     let check = format!("lead {name} launch");
     let unchecked = format!("{name}'s command line isn't checked");
-    let Some(process) = crate::process::live(procs, lead.process) else {
-        let why = match lead.process {
-            None => "no Claude process is claimed for it".to_string(),
-            Some(p) => format!("its claimed Claude, pid {}, isn't seen from here", p.pid),
-        };
-        return listed.then(|| {
-            warning(
-                &check,
-                format!("{unchecked}: herdr lists it running, but {why}"),
-                format!(
-                    "quit its Claude, then run loopherd revive --name {name}, so its hook claims \
-                     the new one"
-                ),
-            )
-        });
+    let Some(process) = crate::process::live(runs.procs, lead.process) else {
+        let (why, fix) = unjudged_lead(runs, lead)?;
+        return Some(warning(&check, format!("{unchecked}: {why}"), fix));
     };
-    let Some(args) = procs.cmdline(process.pid) else {
+    let Some(args) = runs.procs.cmdline(process.pid) else {
         return Some(warning(
             &check,
             format!(
@@ -510,12 +491,72 @@ fn lead_launch_check(
     Some(failure(
         &check,
         format!(
-            "{name}'s Claude, pid {}, runs without {flags}, which its launch passed it, so \
-             {}",
+            "{name}'s Claude, pid {}, runs without {flags}, so {}",
             process.pid,
             lost.join(" and ")
         ),
         format!("quit its Claude, then run loopherd revive --name {name}"),
+    ))
+}
+
+/// Why the command line of `lead`, with no live claimed Claude, isn't judged,
+/// and the fix; `None` when no Claude of it runs, or it is on another herdr.
+fn unjudged_lead(runs: &Runs, lead: &AgentRecord) -> Option<(String, String)> {
+    let name = &lead.name;
+    // With herdr's socket unknown, any lead may be this herdr's.
+    if runs.here.is_some() && elsewhere(runs.here, lead) {
+        return None;
+    }
+    let Some(agents) = runs.agents else {
+        return Some((
+            "doctor can't tell whether it runs, since herdr's agents can't be listed and no live \
+             Claude is claimed for it"
+                .into(),
+            "once herdr answers, run loopherd doctor from your own shell".into(),
+        ));
+    };
+    if elsewhere(runs.here, lead) {
+        return None;
+    }
+    let agent = crate::matching::live_agent(lead, agents)?;
+    let why = match (runs.pane(agent), lead.process) {
+        (PaneSight::NoRuntime, _) => return None,
+        (PaneSight::Hidden, _) => {
+            return Some((
+                "herdr lists it running, but doctor can't see its Claude from here, as inside a \
+                 lead's sandbox"
+                    .into(),
+                "run loopherd doctor from your own shell".into(),
+            ));
+        }
+        (_, None) => "no Claude process is claimed for it".to_string(),
+        (PaneSight::Unread, Some(p)) => {
+            return Some((
+                format!(
+                    "herdr lists it running, but its claimed Claude, pid {}, isn't seen from \
+                     here, and herdr didn't say what its pane runs",
+                    p.pid
+                ),
+                "run loopherd doctor again from your own shell".into(),
+            ));
+        }
+        (PaneSight::Shown(foreground), Some(p)) => {
+            let runs_claude = |&pid: &u32| crate::process::runs_claude(runs.procs, pid);
+            if !foreground.iter().any(runs_claude) {
+                return None;
+            }
+            format!(
+                "its claimed Claude, pid {}, has ended and another runs in its pane",
+                p.pid
+            )
+        }
+    };
+    Some((
+        format!("herdr lists it running, but {why}"),
+        format!(
+            "quit its Claude, then run loopherd revive --name {name}, so its hook claims the new \
+             one"
+        ),
     ))
 }
 
@@ -1503,6 +1544,19 @@ enum LeadRun {
     NotSandboxed,
 }
 
+/// What this process sees of the pane of an agent herdr lists.
+enum PaneSight {
+    /// herdr lists a restored agent before its pane has a runtime to run it in.
+    NoRuntime,
+    /// Its shell is in this process's sight, so its Claude would be too: the
+    /// pids in its foreground.
+    Shown(Vec<u32>),
+    /// Its shell isn't, as from a sandbox's own pid namespace.
+    Hidden,
+    /// herdr didn't name its shell, or didn't answer in time.
+    Unread,
+}
+
 impl Runs<'_> {
     fn lead(&self, paths: &Paths, name: &str) -> LeadRun {
         let Some(ledger) = self.ledger else {
@@ -1534,16 +1588,26 @@ impl Runs<'_> {
     /// Whether a Claude under `lead`'s settings may run in `agent`'s pane,
     /// though the one `lead` claims, if any, isn't live here.
     fn may_run_unclaimed(&self, paths: &Paths, lead: &AgentRecord, agent: &Agent) -> bool {
-        match self.herdr.pane_pids_within(&agent.pane_id, HERDR_TIMEOUT) {
-            // herdr lists a restored agent before its pane has a runtime to run it in.
-            Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => false,
-            Ok(Some(PanePids {
-                shell: Some(shell),
-                foreground,
-            })) if lead.process.is_some() && self.procs.start(shell).is_some() => foreground
+        match self.pane(agent) {
+            PaneSight::NoRuntime => false,
+            PaneSight::Shown(foreground) if lead.process.is_some() => foreground
                 .iter()
                 .any(|&pid| self.may_have_settings(paths, &lead.name, pid)),
             _ => true,
+        }
+    }
+
+    fn pane(&self, agent: &Agent) -> PaneSight {
+        match self.herdr.pane_pids_within(&agent.pane_id, HERDR_TIMEOUT) {
+            Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => PaneSight::NoRuntime,
+            Ok(Some(PanePids {
+                shell: Some(shell),
+                foreground,
+            })) => match self.procs.start(shell) {
+                Some(_) => PaneSight::Shown(foreground),
+                None => PaneSight::Hidden,
+            },
+            _ => PaneSight::Unread,
         }
     }
 
@@ -2069,17 +2133,18 @@ fn disagreements(
 }
 
 /// The ledger, pause files and mailboxes, each lead's broker against
-/// `binary`, and, when herdr was `listed`, each unretired member's pane on `here`.
+/// `binary`, each lead's launch by what `runs` sees of it, and, when herdr was
+/// `listed`, each unretired member's pane on this herdr.
 /// A fix naming `retire` runs it where `retire_from`'s herdr sees the member.
 fn state_checks(
     setup: &Setup,
     only: Option<&str>,
-    listed: Option<Result<Vec<Agent>, Check>>,
-    here: Option<&Path>,
+    listed: Option<&Result<Vec<Agent>, Check>>,
+    runs: &Runs,
     retire_from: RetireFrom,
     binary: &BrokersOwn,
-    procs: &dyn Procs,
 ) -> Vec<Check> {
+    let here = runs.here;
     let mut checks = pause_checks(&setup.paths, setup.authority.paused(), only);
     let entries = match setup.authority.ledger().entries() {
         Ok(entries) => entries,
@@ -2122,16 +2187,11 @@ fn state_checks(
             .filter(|r| !r.retired)
             .filter_map(|member| grown_limit_check(&setup.paths, mailboxes, member)),
     );
-    let agents = listed.as_ref().and_then(|l| l.as_ref().ok());
     checks.extend(
         members
             .iter()
             .filter(|r| !r.retired && r.is_lead())
-            .filter_map(|lead| {
-                let listed = !elsewhere(here, lead)
-                    && agents.is_some_and(|a| crate::matching::live_agent(lead, a).is_some());
-                lead_launch_check(&setup.paths, procs, lead, listed)
-            }),
+            .filter_map(|lead| lead_launch_check(&setup.paths, runs, lead)),
     );
     checks.extend(
         members
@@ -2571,7 +2631,7 @@ fn listed_agents(herdr: &dyn Herdr, members: &[&AgentRecord]) -> Result<Vec<Agen
 /// Each member on `here`'s herdr whose pane is gone warns; those on another
 /// socket are counted, not checked.
 fn pane_checks(
-    listed: Result<Vec<Agent>, Check>,
+    listed: &Result<Vec<Agent>, Check>,
     here: Option<&Path>,
     members: &[&crate::ledger::AgentRecord],
 ) -> Vec<Check> {
@@ -2580,16 +2640,16 @@ fn pane_checks(
     }
     let agents = match listed {
         Ok(agents) => agents,
-        Err(failed) => return vec![failed],
+        Err(failed) => return vec![failed.clone()],
     };
     let on = here.map_or("herdr's default socket".into(), |s| s.display().to_string());
     let (other, local): (Vec<_>, Vec<_>) =
         members.iter().copied().partition(|r| elsewhere(here, r));
     let mut checks: Vec<Check> = local
         .iter()
-        .filter(|r| crate::matching::live_agent(r, &agents).is_none())
+        .filter(|r| crate::matching::live_agent(r, agents).is_none())
         .map(|r| {
-            let (detail, fix) = match crate::matching::mismatched_session(r, &agents) {
+            let (detail, fix) = match crate::matching::mismatched_session(r, agents) {
                 Some(agent) => {
                     let theirs = agent.session_id.as_deref().unwrap_or_default();
                     (
@@ -5998,9 +6058,9 @@ mod tests {
             launch_problems(&m, &herdr()),
             [format!(
                 "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings \
-                 {}, --strict-mcp-config and --mcp-config {}, which its launch passed it, so \
-                 its settings' denies don't hold and it reaches every MCP server you \
-                 configure; fix: quit its Claude, then run loopherd revive --name lead-h",
+                 {}, --strict-mcp-config and --mcp-config {}, so its settings' denies don't \
+                 hold and it reaches every MCP server you configure; fix: quit its Claude, then \
+                 run loopherd revive --name lead-h",
                 crate::sandbox::settings_file(m.paths(), "lead-h").display(),
                 crate::sandbox::mcp_file(m.paths(), "lead-h").display(),
             )]
@@ -6012,29 +6072,19 @@ mod tests {
         let mut m = machine(&ALL);
         let (lead, args) = launched_lead(&m);
         m.ledger(&[lead]);
-        let live = |args: &[String]| -> Vec<String> {
-            ["claude".to_string()]
-                .into_iter()
-                .chain(args.iter().cloned())
-                .collect()
-        };
-        let set = |m: &mut Machine, args: Vec<String>| {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            m.procs.set_cmdline(30, &args);
-        };
 
-        set(&mut m, live(&args));
+        set_lead_line(&mut m, &args);
         assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
 
         let mut other = args.clone();
         other[1] = "/elsewhere/lead-h.json".into();
-        set(&mut m, live(&other));
+        set_lead_line(&mut m, &other);
         let found = launch_problems(&m, &herdr());
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0].starts_with(&format!(
                 "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings {}, \
-                 which its launch passed it,",
+                 so its settings' denies don't hold;",
                 crate::sandbox::settings_file(m.paths(), "lead-h").display()
             )),
             "{found:?}"
@@ -6072,6 +6122,224 @@ mod tests {
               running, but no Claude process is claimed for it; fix: quit its Claude, then run \
               loopherd revive --name lead-h, so its hook claims the new one"
             ]
+        );
+    }
+
+    /// `m`'s [`launched_lead`] claiming a Claude that isn't seen, pid 77, listed by a
+    /// herdr whose pane for it has shell `shell` and `foreground`.
+    fn unseen_lead(m: &Machine, shell: u32, foreground: &[u32]) -> (AgentRecord, FakeHerdr) {
+        let (mut lead, _) = launched_lead(m);
+        let herdr = herdr();
+        lead.pane_id = herdr.add_tab("w1", "lead-h", m.dir.path(), false);
+        lead.process = Some(crate::ledger::Process {
+            pid: 77,
+            start: 700,
+        });
+        m.ledger(std::slice::from_ref(&lead));
+        herdr.set_shell_pid(&lead.pane_id, Some(shell));
+        herdr.set_foreground_pids(&lead.pane_id, foreground);
+        let herdr = herdr.with_live_agent(Some("lead-h"), None, &lead.pane_id);
+        (lead, herdr)
+    }
+
+    #[test]
+    fn a_lead_herdr_lists_in_a_pane_that_runs_no_claude_gets_no_launch_check() {
+        let m = machine(&ALL);
+        let (lead, herdr) = unseen_lead(&m, 20, &[20]);
+        assert_eq!(launch_problems(&m, &herdr), Vec::<String>::new());
+
+        // After a herdr restart the agent is listed before its pane has a runtime.
+        herdr.resume_pending(&lead.pane_id, None, 0);
+        assert_eq!(launch_problems(&m, &herdr), Vec::<String>::new());
+
+        let mut unclaimed = lead;
+        unclaimed.process = None;
+        m.ledger(&[unclaimed]);
+        assert_eq!(launch_problems(&m, &herdr), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lead_whose_pane_runs_another_claude_than_the_one_claimed_warns_naming_revive() {
+        let m = machine(&ALL);
+        let (_, herdr) = unseen_lead(&m, 20, &[30]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+                 running, but its claimed Claude, pid 77, has ended and another runs in its pane; \
+                 fix: quit its Claude, then run loopherd revive --name lead-h, so its hook claims \
+                 the new one"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_whose_pane_is_hidden_from_doctor_warns_naming_that_and_no_revive() {
+        let m = machine(&ALL);
+        // As inside a lead's sandbox, whose pid namespace shows no pane shell.
+        let (mut lead, herdr) = unseen_lead(&m, 88, &[77]);
+        let hidden = [
+            "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+             running, but doctor can't see its Claude from here, as inside a lead's sandbox; fix: \
+             run loopherd doctor from your own shell",
+        ];
+        assert_eq!(launch_problems(&m, &herdr), hidden);
+
+        lead.process = None;
+        m.ledger(&[lead]);
+        assert_eq!(launch_problems(&m, &herdr), hidden);
+    }
+
+    #[test]
+    fn a_lead_whose_pane_herdr_wont_read_warns_naming_that_and_no_revive() {
+        let m = machine(&ALL);
+        let (_, mut herdr) = unseen_lead(&m, 20, &[20]);
+        herdr.hang_pane_pids = true;
+
+        assert_eq!(
+            launch_problems(&m, &herdr),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+                 running, but its claimed Claude, pid 77, isn't seen from here, and herdr didn't \
+                 say what its pane runs; fix: run loopherd doctor again from your own shell"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lead_with_no_live_claude_warns_it_may_run_while_herdr_cant_be_listed() {
+        let mut m = machine(&ALL);
+        let (mut lead, args) = launched_lead(&m);
+        let mut down = herdr();
+        down.unreachable = true;
+        let unknown = [
+            "warning lead lead-h launch: lead-h's command line isn't checked: doctor can't tell \
+             whether it runs, since herdr's agents can't be listed and no live Claude is claimed \
+             for it; fix: once herdr answers, run loopherd doctor from your own shell",
+        ];
+
+        for process in [
+            None,
+            Some(crate::ledger::Process {
+                pid: 77,
+                start: 700,
+            }),
+        ] {
+            lead.process = process;
+            m.ledger(std::slice::from_ref(&lead));
+            assert_eq!(launch_problems(&m, &down), unknown, "{process:?}");
+        }
+
+        // A live claimed Claude is judged without herdr.
+        lead.process = Some(PANE_CLAUDE);
+        m.ledger(std::slice::from_ref(&lead));
+        set_lead_line(&mut m, &args);
+        assert_eq!(launch_problems(&m, &down), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_wedged_herdr_leaves_only_its_own_leads_in_doubt() {
+        let m = machine(&ALL);
+        let (mut lead, _) = launched_lead(&m);
+        lead.process = None;
+        let mut wedged = herdr();
+        wedged.server = Some(crate::herdr::Server::NoAnswer {
+            socket: Some("/run/here.sock".into()),
+        });
+
+        for (socket, warned) in [("/run/here.sock", 1), ("/run/other.sock", 0)] {
+            lead.socket = Some(socket.into());
+            m.ledger(std::slice::from_ref(&lead));
+            let found = launch_problems(&m, &wedged);
+            assert_eq!(found.len(), warned, "{socket}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_lead_whose_claimed_pid_runs_another_process_isnt_judged_by_its_command_line() {
+        let mut m = machine(&ALL);
+        let (mut lead, _) = launched_lead(&m);
+        lead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 999,
+        });
+        m.ledger(&[lead]);
+        m.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+
+        assert_eq!(launch_problems(&m, &herdr()), Vec::<String>::new());
+        let found = launch_problems(&m, &herdr().with_agent("lead-h"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+                 running, but its claimed Claude, pid 30, isn't seen from here"
+            ),
+            "{found:?}"
+        );
+    }
+
+    /// Sets the command line of lead-h's Claude, pid 30, to `claude` with `args`.
+    fn set_lead_line(m: &mut Machine, args: &[String]) {
+        let args = args.iter().map(String::as_str);
+        let line: Vec<&str> = std::iter::once("claude").chain(args).collect();
+        m.procs.set_cmdline(30, &line);
+    }
+
+    #[test]
+    fn a_live_lead_missing_one_mcp_flag_fails_naming_what_that_flag_loses() {
+        let mut m = machine(&ALL);
+        let (lead, args) = launched_lead(&m);
+        m.ledger(&[lead]);
+        let mcp = args[4].clone();
+        let mut other_file = args.clone();
+        other_file[4] = "/elsewhere/lead-h.mcp.json".into();
+        let not_strict = [&args[..2], &args[3..]].concat();
+        let fails = |lacks: String, lost: &str| {
+            format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without {lacks}, so \
+                 {lost}; fix: quit its Claude, then run loopherd revive --name lead-h"
+            )
+        };
+        let not_loaded = fails(
+            format!("--mcp-config {mcp}"),
+            "its herd's MCP servers aren't loaded",
+        );
+        let every_server = fails(
+            "--strict-mcp-config".into(),
+            "it reaches every MCP server you configure",
+        );
+
+        for (line, expected) in [
+            (&other_file[..], &not_loaded),
+            (&args[..3], &not_loaded),
+            (&not_strict[..], &every_server),
+        ] {
+            set_lead_line(&mut m, line);
+            assert_eq!(
+                launch_problems(&m, &herdr()),
+                std::slice::from_ref(expected),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lead_an_older_loopherd_launched_isnt_told_its_launch_passed_the_mcp_flags() {
+        let mut m = machine(&ALL);
+        let (mut lead, args) = launched_lead(&m);
+        lead.claude_args.truncate(2);
+        m.ledger(&[lead]);
+        set_lead_line(&mut m, &args[..2]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr()),
+            [format!(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without \
+                 --strict-mcp-config and --mcp-config {}, so it reaches every MCP server you \
+                 configure; fix: quit its Claude, then run loopherd revive --name lead-h",
+                args[4]
+            )]
         );
     }
 
@@ -9295,6 +9563,21 @@ mod tests {
                  in the herd file"
             ]
         );
+    }
+
+    #[test]
+    fn an_escaped_gh_account_on_a_herd_that_records_none_is_not_warned_of() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.issue]\nparams = []\nprompt = \"a literal {{{{gh_account}}}}\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
     }
 
     #[test]

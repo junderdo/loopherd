@@ -21,7 +21,7 @@ mod rerun;
 mod tracker;
 
 pub use tracker::Choice as Tracker;
-pub use tracker::making_ready;
+pub use tracker::{LabelsDocError, making_ready};
 
 const HERD: &str = include_str!("init/herd.toml");
 const LEAD_TABLE: &str = include_str!("init/lead-table.toml");
@@ -1938,12 +1938,8 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
 pub(crate) fn recorded_account(paths: &Paths, herd: &str) -> Option<String> {
     let recorded = account_key(paths, herd).filter(|login| is_github_name(login));
     recorded.or_else(|| {
-        checks_issue_first(paths, herd)
-            .into_iter()
-            .find_map(|(_, check)| {
-                let (_, after) = check.split_once(TOKEN_FOR)?;
-                login_starting(after).map(str::to_string)
-            })
+        let first = check_logins(paths, herd).into_iter().next()?;
+        Some(first.1)
     })
 }
 

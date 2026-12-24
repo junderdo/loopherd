@@ -2197,16 +2197,36 @@ const PROSE_NOTES: [&str; 2] = [
 ];
 
 /// `text` with no prose cell of [`PROSE_LABELS`] nor the label init would
-/// default the role to, and with the `(fill in)` that stands for them.
-fn assert_no_prose_label(what: &str, text: &str) {
+/// default the role to, and with `(fill in)` in each of `slots`, the places
+/// its label goes. The other tracker's templates print `(fill in)` elsewhere too.
+fn assert_no_prose_label(what: &str, text: &str, slots: &[&str]) {
     for absent in ["QUESTION:", "Ready list", "needs-info"] {
         assert!(!text.contains(absent), "{absent:?} in {what}:\n{text}");
     }
-    assert!(
-        text.contains("(fill in)"),
-        "no (fill in) in {what}:\n{text}"
-    );
+    for slot in slots {
+        assert!(text.contains(slot), "no {slot:?} in {what}:\n{text}");
+    }
 }
+
+/// Where the needs-info label goes in each text init writes for another tracker.
+const ISSUE_SLOT: &str = "task {number} (fill in) (fill in), comment the question";
+const BATCH_TABLE_SLOTS: [&str; 2] = [
+    "the shepherd drops (fill in) and",
+    "# marked (fill in) while its batch waits",
+];
+const BATCH_PROMPT_SLOTS: [&str; 2] = [
+    "mark task {number} (fill in). (fill in)",
+    "the shepherd drops (fill in) and runs",
+];
+const LEAD_SLOTS: [&str; 2] = [
+    "task (fill in) and stops",
+    "the shepherd drops (fill in) and runs `loopherd release <member>`; your next",
+];
+const BATCH_SECTION_SLOTS: [&str; 2] = [
+    "marks it `(fill in)` and stops",
+    "drops `(fill in)` and runs",
+];
+const GROOM_SLOT: &str = "add or remove (fill in) or blocked.";
 
 #[test]
 fn another_tracker_writes_fill_in_for_a_prose_triage_label_from_init() {
@@ -2219,13 +2239,27 @@ fn another_tracker_writes_fill_in_for_a_prose_triage_label_from_init() {
     for note in PROSE_NOTES {
         assert!(text(&out.stderr).contains(note), "{}", text(&out.stderr));
     }
-    for file in ["widgets.toml", "widgets-grill-batch.md", "widgets-lead.md"] {
-        let written = fs::read_to_string(fixture.herds().join(file)).unwrap();
-        assert_no_prose_label(file, &written);
-    }
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    assert_no_prose_label("widgets.toml", &herd, &BATCH_TABLE_SLOTS);
+    // [template.issue]'s and [template.wayfinding]'s.
+    assert_eq!(herd.matches(ISSUE_SLOT).count(), 2, "{herd}");
+    assert_no_prose_label(
+        "the grill-batch prompt",
+        &grill_batch_prompt(&fixture),
+        &BATCH_PROMPT_SLOTS,
+    );
+    assert_no_prose_label(
+        "the lead prompt",
+        &fs::read_to_string(fixture.herds().join("widgets-lead.md")).unwrap(),
+        &LEAD_SLOTS,
+    );
     let loopherd_doc = repo_file(&fixture, "docs/agents/loopherd.md");
     assert!(loopherd_doc.contains("## Batch grills"), "{loopherd_doc}");
-    assert_no_prose_label("loopherd.md", &loopherd_doc);
+    assert_no_prose_label("loopherd.md", &loopherd_doc, &BATCH_SECTION_SLOTS);
+    assert!(
+        loopherd_doc.contains("mark the task\n`(fill in)`, comment the question"),
+        "{loopherd_doc}"
+    );
 }
 
 #[test]
@@ -2261,12 +2295,24 @@ fn herd_upgrade_offers_fill_in_for_another_trackers_prose_triage_label() {
         .filter(|line| !line.starts_with("note: "))
         .map(|line| format!("{line}\n"))
         .collect();
-    assert_no_prose_label("the offers", &offers);
+    let offered = [
+        &[ISSUE_SLOT][..],
+        &BATCH_TABLE_SLOTS,
+        &BATCH_PROMPT_SLOTS,
+        &LEAD_SLOTS,
+        &BATCH_SECTION_SLOTS,
+    ]
+    .concat();
+    assert_no_prose_label("the offers", &offers, &offered);
+    let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+    assert_no_prose_label("the herd file", &herd, &BATCH_TABLE_SLOTS);
+    assert!(herd.contains(GROOM_SLOT), "{herd}");
+    assert_eq!(herd.matches(ISSUE_SLOT).count(), 2, "{herd}");
     assert_no_prose_label(
-        "the herd file",
-        &fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
+        "the grill-batch prompt",
+        &grill_batch_prompt(&fixture),
+        &BATCH_PROMPT_SLOTS,
     );
-    assert_no_prose_label("the grill-batch prompt", &grill_batch_prompt(&fixture));
 }
 
 #[test]
@@ -2305,12 +2351,18 @@ fn herd_upgrade_on_a_github_tracker_refuses_a_prose_triage_label_and_changes_not
     let docs = || repo_file(&fixture, "docs/agents/loopherd.md");
     let doc_before = docs();
 
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"\n".repeat(8))
+    // A yes to any question it asked would decline the offer for good.
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"y\n".repeat(8))
     else {
         return;
     };
 
     let shown = text(&out.stdout).replace('\r', "");
+    assert!(!shown.contains("Stop offering this?"), "{shown}");
+    assert!(
+        shown.contains("Run loopherd herd upgrade widgets again once that doc is fixed."),
+        "{shown}"
+    );
     assert!(
         shown.contains(
             "docs/agents/triage-labels.md maps needs-info to \"A `QUESTION:` comment on the \

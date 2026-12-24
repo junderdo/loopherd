@@ -2173,16 +2173,25 @@ pub enum Running {
 /// Whether `claude_args`, as the ledger records a lead's launch, pass lead
 /// `name` its sandbox's settings file.
 pub fn launched_with_settings(paths: &Paths, name: &str, claude_args: &[String]) -> bool {
-    let file = settings_file(paths, name).display().to_string();
+    let file = settings_file(paths, name);
     claude_args
         .windows(2)
-        .any(|pair| pair[0] == "--settings" && pair[1] == file)
+        .any(|pair| pair[0] == "--settings" && names_file(paths, &pair[1], &file))
+}
+
+/// Whether `passed`, a launch flag's value, is `file`. Windows takes a path in
+/// any case and with either separator, so a config dir spelled another way
+/// since the launch still names the same file there.
+fn names_file(paths: &Paths, passed: &str, file: &Path) -> bool {
+    let file = file.display().to_string();
+    let folded = |path: &str| path.replace('/', "\\").to_lowercase();
+    passed == file || (paths.native_windows && folded(passed) == folded(&file))
 }
 
 /// The flags loopherd's launch passes lead `name` that `args`, a command line,
 /// lack or pass with another file.
 pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<String> {
-    let mcp = mcp_file(paths, name).display().to_string();
+    let mcp = mcp_file(paths, name);
     let mut missing = vec![];
     if !launched_with_settings(paths, name, args) {
         missing.push(format!(
@@ -2199,8 +2208,8 @@ pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<S
         .enumerate()
         .filter(|(_, a)| *a == "--mcp-config")
         .flat_map(|(at, _)| args[at + 1..].iter().take_while(|a| !a.starts_with('-')));
-    if !mcp_values.any(|value| *value == mcp) {
-        missing.push(format!("--mcp-config {mcp}"));
+    if !mcp_values.any(|value| names_file(paths, value, &mcp)) {
+        missing.push(format!("--mcp-config {}", mcp.display()));
     }
     missing
 }
@@ -3462,6 +3471,32 @@ mod tests {
             None,
             "a reused pid is not the lead's Claude"
         );
+    }
+
+    #[test]
+    fn launch_flags_naming_a_file_in_another_case_or_separator_match_only_on_windows() {
+        let mut paths = Paths::under(Path::new("/Users/U/loopherd"));
+        let respelled = |file: PathBuf| {
+            let file = file.display().to_string();
+            file.replace('/', "\\").to_uppercase()
+        };
+        let args = [
+            "--settings".into(),
+            respelled(settings_file(&paths, "lead-h")),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            respelled(mcp_file(&paths, "lead-h")),
+        ];
+
+        paths.native_windows = true;
+        assert_eq!(
+            missing_launch_flags(&paths, "lead-h", &args),
+            Vec::<String>::new()
+        );
+        assert!(!launched_with_settings(&paths, "lead-g", &args));
+
+        paths.native_windows = false;
+        assert_eq!(missing_launch_flags(&paths, "lead-h", &args).len(), 2);
     }
 
     #[test]
