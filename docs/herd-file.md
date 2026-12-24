@@ -169,6 +169,11 @@ gate = ["npm run lint", "npm test"]
 # sandbox; "prefer" starts it guarded by its hook alone, which native
 # Windows, with no sandbox, needs. Only the human loosens it.
 # sandbox = "require"
+# On macOS every `gh` call in the lead's sandbox fails (`x509: OSStatus
+# -26276`) unless this is true. It lets the sandbox reach macOS's certificate
+# service, which could carry data out past its network checks. Default false;
+# it does nothing on Linux or Windows.
+# weaker_network_isolation = false
 ```
 
 A member's model is whatever its Claude args name, else the human's own

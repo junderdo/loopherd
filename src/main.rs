@@ -4819,6 +4819,7 @@ fn doctor_install(
         sandboxes,
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
+        macos: cfg!(target_os = "macos"),
         #[cfg(windows)]
         long_paths: platform::long_paths_enabled(),
         #[cfg(unix)]
