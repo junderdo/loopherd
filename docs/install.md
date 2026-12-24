@@ -240,11 +240,26 @@ subagent told to stay read-only, so a herd works without them. Members
 may launch any of them as subagents. Members don't run as them; a
 template can still pick `--agent` through its `args`.
 
-**Name clashes.** A file in `~/.claude/agents/` with the same name that
-you wrote, or edited since loopherd installed it, gets a question: keep
-yours, overwrite it after a backup, or install loopherd's as
-`loopherd-<name>`. Nothing is overwritten unasked. Each file loopherd
-installed is recorded with its hash in
+**Name clashes.** Claude Code knows an agent by the `name:` in its
+frontmatter, not by its file name, so two kinds of file in
+`~/.claude/agents/` clash with a type, and each gets a question:
+
+- **The same file name**, such as a `reviewer.md` you wrote, or edited
+  since loopherd installed it: keep yours, overwrite it after a backup, or
+  install loopherd's as `loopherd-<name>`.
+- **Another file declaring the same `name:`**, such as a `my-review.md`
+  with `name: reviewer`, subfolders included: keep yours, or install
+  loopherd's as `loopherd-<name>`. There is no overwrite, since replacing
+  `reviewer.md` would leave the clash in place. If loopherd's own unchanged
+  `reviewer.md` is already there, it is left as is with no question.
+
+Nothing is overwritten unasked. With no terminal to ask on, such as
+`scripts/install --with-agents` run from a script, a clash isn't a failed
+install: the installer keeps your definition, prints a `kept …` line saying
+to rerun it on a terminal to choose, and installs the types that don't
+clash.
+
+Each file loopherd installed is recorded with its hash in
 `$XDG_STATE_HOME/loopherd/agents.sha256`; an update refreshes only those
 still unchanged, and a byte-identical copy you made yourself stays yours
 until you say yes.
