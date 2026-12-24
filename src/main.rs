@@ -3130,9 +3130,8 @@ fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
 fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -> Result<String> {
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
-    let mailboxes = authority.mailboxes();
     let name = authority.shepherd().name();
-    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
+    let mut notify = |text: &str| notify_self_restart(authority, text, &config);
     shepherd_restart::arm(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
@@ -3148,9 +3147,8 @@ fn arm_shepherd_at_stop(
 ) -> Result<()> {
     let config = Paths::of(authority)?.config_dir().join("config.toml");
     let switches = shepherd_switches(&config)?;
-    let mailboxes = authority.mailboxes();
     let name = authority.shepherd().name();
-    let mut notify = |text: &str| notify_self_restart(name, text, &config, mailboxes);
+    let mut notify = |text: &str| notify_self_restart(authority, text, &config);
     shepherd_restart::arm_at_stop(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
@@ -3490,12 +3488,11 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
 
 fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     let state = authority.local_paths().state;
-    let mailboxes = authority.mailboxes();
     let config_file = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
     let name = authority.shepherd().name();
     let recorded = authority.shepherd().place();
     let mut notify = |text: &str| match &config_file {
-        Ok(config_file) => notify_self_restart(name, text, config_file, mailboxes),
+        Ok(config_file) => notify_self_restart(authority, text, config_file),
         Err(e) => eprintln!("loopherd restart-wait: warning: sent no notification: {e:#}"),
     };
     // Before any notify: adopting sets close-on-exec, so no notify-run inherits the claim.
@@ -3543,16 +3540,21 @@ fn run_shepherd_wait(authority: &EmbeddedAuthority, fd: i32) -> Result<i32> {
     Ok(0)
 }
 
-/// Sends `text` as shepherd `name`'s `self_restart` notification.
-fn notify_self_restart(name: &str, text: &str, config: &Path, mailboxes: &dyn report::Mailboxes) {
-    let waiting = notify::Waiting {
+/// Sends `text` as a `self_restart` notification of the shepherd whose
+/// record `shepherd` holds.
+fn notify_self_restart(shepherd: &EmbeddedAuthority, text: &str, config: &Path) {
+    let notice = self_restart_notice(shepherd, text);
+    notify_waiting(&[notice], config, shepherd.mailboxes());
+}
+
+fn self_restart_notice(shepherd: &EmbeddedAuthority, text: &str) -> notify::Waiting {
+    notify::Waiting {
         herd: None,
-        member: name.into(),
+        member: shepherd.shepherd().name().into(),
         kind: notify::Kind::SelfRestart,
         text: text.into(),
         at: Some(humantime::format_rfc3339_nanos(SystemTime::now()).to_string()),
-    };
-    notify_waiting(&[waiting], config, mailboxes);
+    }
 }
 
 fn run_report(
@@ -4442,15 +4444,10 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     let state = authority.local_paths().state.to_path_buf();
     if let Some((shepherd, place)) = own_shepherd(&authority, Some(&pane)) {
         let authority = &shepherd;
-        let name = authority.shepherd().name();
-        let mailboxes = authority.mailboxes();
         let mut notify = |text: &str| match Paths::of(authority) {
-            Ok(paths) => notify_self_restart(
-                name,
-                text,
-                &paths.config_dir().join("config.toml"),
-                mailboxes,
-            ),
+            Ok(paths) => {
+                notify_self_restart(authority, text, &paths.config_dir().join("config.toml"))
+            }
             Err(e) => eprintln!("loopherd prompt-hook: warning: sent no notification: {e:#}"),
         };
         match shepherd_restart::prompted(&state, authority.shepherd(), &place, &input, &mut notify)
@@ -5522,6 +5519,17 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         None => repo_root(&std::env::current_dir().context("repo: current directory")?)
             .context("repo")?,
     };
+    let shepherd = own_pane().and_then(|pane| match CliHerdr.agents() {
+        Ok(agents) => shepherd_claim::named_shepherd(&agents, &pane),
+        Err(e) => {
+            eprintln!(
+                "loopherd spawn: warning: can't tell whether a named shepherd spawns {0}, so {0} \
+                 is recorded as the default shepherd's: {e:#}",
+                args.name
+            );
+            None
+        }
+    });
     let req = SpawnRequest {
         repo,
         name: args.name,
@@ -5532,10 +5540,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
         shell_timeout: SHELL_TIMEOUT,
         claude_args: args.claude_args,
         member_of: None,
-        shepherd: own_pane().and_then(|pane| {
-            let agents = CliHerdr.agents().ok()?;
-            shepherd_claim::named_shepherd(&agents, &pane)
-        }),
+        shepherd,
     };
     let inherited = inherited_workspace(authority.ledger())?;
     let trust = match &req.worktree {
@@ -6009,7 +6014,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_self_from_a_named_shepherds_pane_arms_that_shepherd() {
+    fn restart_self_from_a_named_shepherds_pane_arms_and_notifies_as_that_shepherd() {
         let dir = tempfile::tempdir().unwrap();
         let authority = EmbeddedAuthority::at(dir.path());
         let place = |pane: &str| shepherd_resume::Place {
@@ -6037,6 +6042,12 @@ mod tests {
         assert_eq!(at_pane("w2:p1").as_deref(), Some("shepherd-caelum"));
         assert_eq!(at_pane("w1:p1").as_deref(), Some("shepherd"));
         assert_eq!(at_pane("w3:p1"), None);
+        let notified = |pane: &str| {
+            let shepherd = super::shepherd_at(&authority, &place(pane)).unwrap();
+            super::self_restart_notice(&shepherd, "armed").member
+        };
+        assert_eq!(notified("w2:p1"), "shepherd-caelum");
+        assert_eq!(notified("w1:p1"), "shepherd");
     }
 
     use super::*;
