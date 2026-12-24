@@ -3703,6 +3703,16 @@ mod tests {
     }
 
     #[test]
+    fn revive_marks_the_restart_lock_it_held_with_no_waiter_running() {
+        let (_cwd, herdr, mut ledger) = alive_lead();
+        let req = request();
+
+        run(&herdr, &mut ledger, &req);
+
+        assert!(req.paths.state.join("restarts/lead-h.revive").is_file());
+    }
+
+    #[test]
     fn a_dry_run_leaves_no_revive_mark_on_the_restart_lock() {
         let (_cwd, herdr, mut ledger) = alive_lead();
         let req = ReviveRequest {
