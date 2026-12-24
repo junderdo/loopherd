@@ -384,7 +384,7 @@ fn catch_up(
     if let Some(agent) = live_agent(occupant)? {
         return Ok(Some(agent.why_left()));
     }
-    let merge = [&NO_HOOKS[..], &["merge", "--quiet", "--ff-only", &theirs]].concat();
+    let merge = ["merge", "--quiet", "--ff-only", &theirs];
     git_at(repo, path, &merge)?;
     Ok(None)
 }
@@ -1651,7 +1651,6 @@ impl Borrowed {
             // only they reach.
             .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(["-c", "core.fsmonitor=false"])
-            .args(NO_HOOKS)
             .args(NO_SUBMODULES);
         Ok(command)
     }
@@ -2860,7 +2859,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
     let left = ensure_gate_clone(repo, &path)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(path.join(".git/index.lock"));
-    let in_gate = |args: &[&str]| clone_git(&path, &[&NO_HOOKS[..], args].concat());
+    let in_gate = |args: &[&str]| clone_git(&path, args);
     let main = repo.to_str().context("repo path is not UTF-8")?;
     // The main checkout's carried protocol.*.allow is for origin; this
     // fetch reads the main checkout itself, by path.
@@ -9468,6 +9467,25 @@ mod windows_tests {
         );
         let pre_push = std::fs::read_to_string(clone.join(".git/hooks/pre-push")).unwrap();
         assert!(pre_push.contains("git lfs pre-push"), "{pre_push}");
+    }
+
+    #[test]
+    fn temporary_probe_lh1504() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("probe.ps1");
+        std::fs::write(&script, include_str!("probe_lh1504.ps1")).unwrap();
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-File"])
+            .arg(&script)
+            .env("PROBE_DIR", dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        panic!(
+            "PROBE\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
