@@ -2638,6 +2638,75 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert!(text.contains("  zpr-1  gone  "), "{text}");
     }
 
+    /// `status --json` with herdr showing `lh-42` in its pane on session
+    /// `sess-new`, which the ledger doesn't record.
+    fn mismatched_json(mailboxes: &Path) -> serde_json::Value {
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(Agent {
+                session_id: Some("sess-new".into()),
+                ..agent(Some("lh-42"), "w1:plh-42", AgentStatus::Working)
+            })
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Working));
+        let subagents = Subagents {
+            mailboxes: &FileMailboxes::at(mailboxes),
+            now: humantime::parse_rfc3339("2026-11-25T12:00:00Z").unwrap(),
+        };
+        let out = status(
+            &herdr,
+            &ledger(),
+            &not_paused(),
+            None,
+            Options::default(),
+            Format::Json,
+            Some(&subagents),
+            &WatchLocks::in_dir(mailboxes),
+            &HerdsAway::default(),
+            None,
+        )
+        .unwrap();
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+
+    fn json_member<'a>(members: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        let mut members = members.as_array().unwrap().iter();
+        members.find(|m| m["name"] == name).unwrap()
+    }
+
+    #[test]
+    fn json_flags_a_session_mismatch_and_leaves_the_key_out_without_one() {
+        let mailboxes = tempfile::tempdir().unwrap();
+
+        let json = mismatched_json(mailboxes.path());
+
+        let mismatched = json_member(&json["ungrouped"], "lh-42");
+        assert_eq!(mismatched["session_mismatch"], true);
+        assert_eq!(mismatched["gone"], false);
+        let matched = json_member(&json["herds"][0]["members"], "zpr-1");
+        assert_eq!(matched["gone"], false);
+        assert_eq!(matched.get("session_mismatch"), None);
+    }
+
+    #[test]
+    fn a_session_mismatched_member_lists_no_subagents_of_either_session() {
+        use crate::report::Body::SubagentStart;
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let started = "2026-11-25T11:00:00Z";
+        for (id, session) in [("a1", "sess-lh-42"), ("a2", "sess-new")] {
+            let subagent = subagent(id, "reviewer", session, None);
+            post(m, "lh-42", started, SubagentStart(subagent));
+        }
+        let matched = subagent("b1", "reviewer", "sess-zpr-1", None);
+        post(m, "zpr-1", started, SubagentStart(matched));
+
+        let json = mismatched_json(m);
+
+        let mismatched = json_member(&json["ungrouped"], "lh-42");
+        assert_eq!(mismatched["subagents"], serde_json::json!([]));
+        let matched = json_member(&json["herds"][0]["members"], "zpr-1");
+        assert_eq!(matched["subagents"][0]["id"], "b1");
+    }
+
     #[test]
     fn an_idle_member_is_not_read_for_a_trust_dialog() {
         let mailboxes = tempfile::tempdir().unwrap();

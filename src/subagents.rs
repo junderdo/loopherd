@@ -16,11 +16,13 @@ pub struct Subagents<'a> {
 }
 
 /// Fills each open member's running subagents from its mailbox. A gone
-/// member, or one whose mailbox can't be read, lists none.
+/// member, or one whose mailbox can't be read, lists none. Nor does one whose
+/// session is mismatched: its mailbox has the ledger session's subagents, not
+/// those of the session in its pane, whose starts and stops the hook drops.
 pub fn fill(view: &mut View, ledger: &BTreeMap<String, AgentRecord>, from: &Subagents) {
     let members = view.herds.iter_mut().flat_map(|h| h.members.iter_mut());
     for member in members.chain(view.ungrouped.iter_mut()) {
-        if !member.gone {
+        if !member.gone && !member.session_mismatch {
             fill_member(member, ledger, from);
         }
     }
