@@ -1,0 +1,23 @@
+# The herdr config scripts/screenshots runs its own session with.
+onboarding = false
+
+[theme]
+name = "catppuccin"
+
+[terminal]
+default_shell = "/bin/sh"
+shell_mode = "non_login"
+
+[update]
+version_check = false
+manifest_check = false
+
+[server]
+headless_cols = 200
+headless_rows = 41
+
+[ui]
+window_title = ""
+
+[ui.sound]
+enabled = false

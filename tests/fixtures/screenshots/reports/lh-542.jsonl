@@ -1,0 +1,4 @@
+{"at": "2026-11-24T20:02:00Z", "kind": "start"}
+{"at": "2026-11-24T23:05:00Z", "kind": "done", "text": "https://github.com/junderdo/loopherd/pull/429 — a live test starts a sandboxed lead and checks what it can and can't write."}
+{"at": "2026-11-24T23:30:02Z", "kind": "start", "resumed": true}
+{"at": "2026-11-24T23:33:00Z", "kind": "stop", "background": {"shells": 0, "subagents": 0, "other": 0}, "crons": 0, "context": 190000, "limit": 200000}
