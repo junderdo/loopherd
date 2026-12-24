@@ -28,7 +28,11 @@ pub enum Keeper {
 impl Roster {
     /// The people in `config_dir`'s `authority/devices.json`; none when the machine has never paired.
     pub fn read(config_dir: &Path) -> Result<Roster> {
-        let trust = Trust::at(config_dir.join("authority"));
+        Roster::of(&Trust::at(config_dir.join("authority")))
+    }
+
+    /// The people `trust` holds.
+    pub fn of(trust: &Trust) -> Result<Roster> {
         let people = trust
             .people()?
             .into_iter()

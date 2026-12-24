@@ -1897,7 +1897,7 @@ fn run_shepherd_reply(
     use herd_log::HerdLog;
     let shepherd = match own_lead(authority) {
         Some(_) => None,
-        None => shepherd_here(authority)?,
+        None => shepherd_here(&Session::from_env(), authority)?,
     };
     let Some(shepherd) = shepherd else {
         bail!("refused: replying to a phone message is the shepherd's");
@@ -2045,7 +2045,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         None => None,
     };
     let shepherd = hosting.as_ref().and_then(|hosting| {
-        joined_shepherd(hosting, herds)
+        joined_shepherd(&Session::from_env(), hosting, herds)
             .inspect_err(|e| {
                 eprintln!("loopherd watch: warning: phone messages go unclaimed here: {e:#}")
             })
@@ -4020,10 +4020,11 @@ fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {
 /// The shepherd a joined machine's watch claims phone messages for, and
 /// those of `herds`, every one when empty, whose files name it; `None` in a member's pane.
 fn joined_shepherd(
+    session: &Session,
     hosting: &EmbeddedAuthority,
     herds: &[String],
 ) -> Result<Option<(String, Vec<String>)>> {
-    let Some(name) = shepherd_here(hosting)? else {
+    let Some(name) = shepherd_here(session, hosting)? else {
         return Ok(None);
     };
     let paths = Paths::of(hosting).context("herd")?;
@@ -4036,18 +4037,41 @@ fn joined_shepherd(
     Ok(Some((name, own)))
 }
 
-/// The shepherd this session is, resolved as its watch resolves it; `None` in a member's pane.
-fn shepherd_here(authority: &EmbeddedAuthority) -> Result<Option<String>> {
-    let pane = own_pane();
+/// Where this process runs, which tells whose session it is.
+struct Session<'a> {
+    herdr: &'a dyn Herdr,
+    procs: &'a dyn Procs,
+    pane: Option<String>,
+    lineage: Vec<Process>,
+    socket: Option<PathBuf>,
+    /// `None` when it can't be read, as once it is deleted.
+    cwd: Option<PathBuf>,
+}
+
+impl Session<'_> {
+    fn from_env() -> Session<'static> {
+        Session {
+            herdr: &CliHerdr,
+            procs: &process::ProcFs,
+            pane: own_pane(),
+            lineage: own_lineage(),
+            socket: socket_from_env(),
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+}
+
+/// The shepherd `session` is, resolved as its watch resolves it; `None` in a member's pane.
+fn shepherd_here(session: &Session, authority: &EmbeddedAuthority) -> Result<Option<String>> {
+    let pane = session.pane.as_deref();
     let ledger = authority.ledger();
     let entries = ledger.entries()?;
-    let member = pane.as_deref().and_then(|pane| {
-        let socket = socket_from_env();
+    let member = pane.and_then(|pane| {
         report::member_of_own_pane(
             &entries,
             pane,
-            &own_lineage(),
-            socket.as_deref(),
+            &session.lineage,
+            session.socket.as_deref(),
             ledger.host(),
         )
     });
@@ -4055,14 +4079,14 @@ fn shepherd_here(authority: &EmbeddedAuthority) -> Result<Option<String>> {
         return Ok(None);
     }
     let paths = Paths::of(authority).context("herd")?;
-    let cwd = std::env::current_dir().context("the current directory")?;
+    let cwd = session.cwd.as_deref().context("the current directory")?;
     shepherd_claim::watching(&shepherd_claim::Ground {
         paths: &paths,
-        herdr: &CliHerdr,
-        procs: &process::ProcFs,
+        herdr: session.herdr,
+        procs: session.procs,
         shepherd: authority.shepherd(),
-        pane: pane.as_deref(),
-        cwd: &cwd,
+        pane,
+        cwd,
         sleep: &std::thread::sleep,
     })
     .map(Some)
@@ -6440,6 +6464,71 @@ mod tests {
 
     fn refused_by(kind: std::io::ErrorKind) -> anyhow::Error {
         anyhow::Error::from(std::io::Error::from(kind)).context("write /x/SKILL.md")
+    }
+
+    /// Herds `cards` and `docs` are the default shepherd's, `wise` is
+    /// `shepherd-caelum`'s, `broken`'s file can't be read, and member `lh-1` runs in `w1:p2`.
+    fn joined_herds(root: &Path) -> EmbeddedAuthority {
+        let mut authority = EmbeddedAuthority::at(root);
+        std::fs::create_dir_all(root.join("herds")).unwrap();
+        for (herd, text) in [
+            ("broken", "shepherd = \n"),
+            ("cards", "repo = \"/src/cards\"\n"),
+            ("docs", "repo = \"/src/docs\"\n"),
+            ("wise", "repo = \"/src/wise\"\nshepherd = \"caelum\"\n"),
+        ] {
+            std::fs::write(root.join(format!("herds/{herd}.toml")), text).unwrap();
+        }
+        let member = serde_json::json!({
+            "name": "lh-1", "pane_id": "w1:p2", "session_id": null, "repo": "/src/cards",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-21T10:00:00Z", "herd": "cards",
+        });
+        let member = serde_json::from_value(member).unwrap();
+        authority.ledger_mut().record(member).unwrap();
+        authority
+    }
+
+    /// What [`joined_shepherd`] claims for from `pane`, which herdr calls `agent`, in `watched`.
+    fn claims_for(pane: &str, agent: Option<&str>, watched: &[&str]) -> Option<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = joined_herds(dir.path());
+        let herdr =
+            herdr::fake::FakeHerdr::new(&[("w1", "main")]).with_live_agent(agent, None, pane);
+        let session = Session {
+            herdr: &herdr,
+            procs: &process::FakeProcs::default(),
+            pane: Some(pane.into()),
+            lineage: vec![],
+            socket: None,
+            cwd: Some("/elsewhere".into()),
+        };
+        let watched: Vec<String> = watched.iter().map(|h| h.to_string()).collect();
+        let found = joined_shepherd(&session, &authority, &watched).unwrap();
+        found.map(|(name, herds)| (name, herds.join(" ")))
+    }
+
+    #[test]
+    fn a_joined_machine_claims_only_for_herds_whose_shepherd_key_names_this_shepherd() {
+        let claims = |name: &str, herds: &str| Some((name.to_string(), herds.to_string()));
+        assert_eq!(
+            claims_for("w1:p1", Some("shepherd"), &[]),
+            claims("shepherd", "cards docs")
+        );
+        assert_eq!(
+            claims_for("w1:p1", Some("shepherd-caelum"), &[]),
+            claims("shepherd-caelum", "wise")
+        );
+        assert_eq!(
+            claims_for("w1:p1", Some("shepherd"), &["docs", "wise"]),
+            claims("shepherd", "docs")
+        );
+    }
+
+    #[test]
+    fn a_members_pane_on_a_joined_machine_claims_no_phone_message() {
+        assert_eq!(claims_for("w1:p2", None, &[]), None);
+        assert_eq!(claims_for("w1:p2", Some("shepherd"), &["cards"]), None);
     }
 
     #[test]

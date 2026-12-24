@@ -23,6 +23,8 @@ const sending = new Set();
 let shownQuestions = new Map();
 const RENDER_AFTER_BLUR_MS = 300;
 let deferred = null;
+// The herds as last told, shown or deferred.
+let latest = [];
 let writes = 0;
 const writer = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -207,12 +209,12 @@ function draftKey(herd, member) {
   return `${member.question ? "answer" : "tell"}:${herd}:${member.name}`;
 }
 
-function shepherdDraftKey(shepherd) {
-  return `shepherd:${shepherd}`;
+function shepherdDraftKey(id) {
+  return `shepherd:${id}`;
 }
 
 function shepherdDraftKeys(herds) {
-  return shepherdsOf(herds).map(([shepherd]) => shepherdDraftKey(shepherd));
+  return shepherdsOf(herds).map(({ id }) => shepherdDraftKey(id));
 }
 
 // Only a member's answer box has a question; any other box's is null.
@@ -366,25 +368,29 @@ function herdView(herd) {
   );
 }
 
+// Two people's shepherds may share a name, and each claims only what is sent to a herd its own person keeps (D409). The reader's own come first.
 function shepherdsOf(herds) {
   const shepherds = new Map();
   for (const herd of herds) {
     if (!herd.shepherd) continue;
-    if (!shepherds.has(herd.shepherd)) shepherds.set(herd.shepherd, []);
-    shepherds.get(herd.shepherd).push(herd);
+    const other = herd.keeper && !herd.keeper.mine ? herd.keeper : null;
+    const id = other ? `${herd.shepherd}/${other.id}` : herd.shepherd;
+    const title = other ? `${other.name}'s ${herd.shepherd}` : herd.shepherd;
+    if (!shepherds.has(id)) shepherds.set(id, { id, title, mine: !other, herds: [] });
+    shepherds.get(id).herds.push(herd);
   }
-  return Array.from(shepherds).sort(([a], [b]) => (a < b ? -1 : 1));
+  return Array.from(shepherds.values()).sort((a, b) => b.mine - a.mine || order(a.title, b.title));
 }
 
-function aboutPicker(shepherd, herds, key) {
+function aboutPicker(id, herds, key) {
   const names = herds.map((herd) => herd.name);
   const picker = el("select", { ariaLabel: "About" },
     el("option", { value: "", textContent: "about: no herd in particular" }),
     names.map((name) => el("option", { value: name, textContent: `about: ${name}` })));
-  const picked = saved(ABOUT)[shepherd];
+  const picked = saved(ABOUT)[id];
   picker.value = names.includes(picked) ? picked : "";
   picker.onchange = () => {
-    save(ABOUT, { ...saved(ABOUT), [shepherd]: picker.value });
+    save(ABOUT, { ...saved(ABOUT), [id]: picker.value });
     // The write ID a lost reply was sent under names the message as it was then.
     if (drafts[key]) reviseDraft(key, () => (drafts[key] = { text: drafts[key].text }));
   };
@@ -497,27 +503,31 @@ function messageView(message) {
       message.state === "waiting" ? el("button", { type: "button", textContent: "Withdraw", onclick: withdraw }) : null));
 }
 
-function shepherdView([shepherd, herds]) {
-  const key = shepherdDraftKey(shepherd);
-  const picker = aboutPicker(shepherd, herds, key);
-  const submit = (text, write_id) => {
+function shepherdView({ id, title, herds }) {
+  const key = shepherdDraftKey(id);
+  const picker = aboutPicker(id, herds, key);
+  // The box being typed in outlives updates, so what its section holds is looked up as it is sent.
+  const submit = async (text, write_id) => {
     const about = picker.value;
+    const names = (shepherdsOf(latest).find((s) => s.id === id)?.herds ?? []).map((herd) => herd.name);
+    if (!names.length) return toast(`not sent: ${title} has no herd here any more`, true);
+    if (about && !names.includes(about)) return toast(`not sent: ${about} is no longer ${title}'s, so pick what it is about again`, true);
     const request = { verb: "shepherd_tell", text, ...(about && { about }) };
-    return send(about || herds[0].name, request, `message ${shepherd}`, write_id);
+    return send(about || names[0], request, `message ${title}`, write_id);
   };
-  const form = textForm(key, `Message for ${shepherd}`, "Send", submit, picker);
+  const form = textForm(key, `Message for ${title}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;
   const unread = el("span", { className: "badge unread", hidden: true });
-  unread.dataset.shepherd = shepherd;
+  unread.dataset.shepherd = id;
   return el("section", { className: "shepherd" },
-    el("div", { className: "row" }, el("h2", { textContent: shepherd }), unread),
-    threads.get(shepherd).length ? threadView(shepherd, key) : null,
+    el("div", { className: "row" }, el("h2", { textContent: title }), unread),
+    threads.get(id).length ? threadView(id, key) : null,
     form);
 }
 
-function threadView(shepherd, key) {
-  const box = el("div", { className: "thread" }, threads.get(shepherd).map((entry) => (entry.isReply ? replyView(entry) : messageView(entry))));
-  box.dataset.shepherd = shepherd;
+function threadView(id, key) {
+  const box = el("div", { className: "thread" }, threads.get(id).map((entry) => (entry.isReply ? replyView(entry) : messageView(entry))));
+  box.dataset.shepherd = id;
   const summary = el("summary", {}, el("h3", { textContent: "Messages" }));
   const node = collapsible(key, "messages", summary, box);
   // A closed thread has no height to scroll, so it is placed once the tap has opened it.
@@ -539,6 +549,7 @@ function replaceAround(kept, twin, live, fresh) {
 }
 
 function render(herds) {
+  latest = herds;
   const typing = document.activeElement?.closest("main textarea, main select")?.form.querySelector("textarea");
   const questions = questionsByDraftKey(herds);
   if (typing && !questions.has(typing.dataset.key)) {
@@ -546,7 +557,7 @@ function render(herds) {
     return;
   }
   deferred = null;
-  threads = new Map(shepherdsOf(herds).map(([shepherd, theirs]) => [shepherd, threadOf(theirs)]));
+  threads = new Map(shepherdsOf(herds).map(({ id, herds: theirs }) => [id, threadOf(theirs)]));
   const places = threadPlaces();
   shownQuestions = questions;
   settleDrafts(herds);
