@@ -1754,6 +1754,7 @@ mod tests {
             "reports/watch.lock",
             "reports/watch-shepherd-caelum.lock",
             "reports/watch-shepherd-caelum.fired",
+            "reports/watch.shepherds",
             "reports/.cursor",
             "handoffs/shepherd/handoff.md",
             "handoffs/shepherd.md",

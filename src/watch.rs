@@ -252,7 +252,7 @@ pub fn watch(
     clock: &mut dyn Clock,
     warn: &mut dyn FnMut(&str),
 ) -> Result<Option<Wake>> {
-    let mut reader = reader(ledger, req, warn)?;
+    let mut reader = reader(ledger, mailboxes, req, warn)?;
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
@@ -352,7 +352,7 @@ pub fn watch(
             );
         }
         if let Reader::Shepherd(scope) = &mut reader {
-            scope.refresh(req.herd_files, warn);
+            scope.refresh(req.herd_files, mailboxes, warn);
         }
         let before = last.clone();
         let marks = notify::BlockMarks::read(mailboxes)?;
@@ -2694,7 +2694,12 @@ enum Reader {
 
 /// A lead's when the caller's pane holds one, else the shepherd's. A lead
 /// may only name its own herd.
-fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Result<Reader> {
+fn reader(
+    ledger: &dyn Ledger,
+    mailboxes: &dyn Mailboxes,
+    req: &Request,
+    warn: &mut dyn FnMut(&str),
+) -> Result<Reader> {
     let entries = ledger.entries()?;
     let member = req.own_pane.and_then(|pane| {
         member_of_own_pane(
@@ -2747,7 +2752,7 @@ fn reader(ledger: &dyn Ledger, req: &Request, warn: &mut dyn FnMut(&str)) -> Res
         let name = req
             .shepherd
             .map_or_else(|| Ok(SHEPHERD.into()), |resolve| resolve())?;
-        let scope = Scope::start(name, req.herds, req.herd_files, warn)?;
+        let scope = Scope::start(name, req.herds, req.herd_files, mailboxes, warn)?;
         Ok(Reader::Shepherd(scope))
     };
     let lead = match (member, routed) {
@@ -3477,7 +3482,12 @@ mod tests {
     }
 
     fn default_scope() -> Scope {
-        Scope::start(SHEPHERD.into(), &[], None, &mut |_| {}).unwrap()
+        Scope::start(SHEPHERD.into(), &[], None, &nowhere(), &mut |_| {}).unwrap()
+    }
+
+    /// Mailboxes no watch without herd files reads or writes for its scope.
+    fn nowhere() -> FileMailboxes {
+        FileMailboxes::at(Path::new("/nonexistent"))
     }
 
     fn default_shepherd() -> Reader {
@@ -6621,14 +6631,14 @@ mod tests {
             ..from_pane("w9:p0")
         };
         assert!(matches!(
-            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            reader(&ledger, &nowhere(), &req, &mut |_| {}).unwrap(),
             Reader::Lead { .. }
         ));
 
         ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
 
         assert!(matches!(
-            reader(&ledger, &req, &mut |_| {}).unwrap(),
+            reader(&ledger, &nowhere(), &req, &mut |_| {}).unwrap(),
             Reader::Shepherd(_)
         ));
     }
@@ -10071,8 +10081,7 @@ mod tests {
     fn a_watch_starting_during_a_probe_of_its_lock_still_takes_it() {
         let dir = tempfile::tempdir().unwrap();
         let locks = WatchLocks::in_dir(dir.path());
-        let shepherd =
-            Reader::Shepherd(Scope::start(SHEPHERD.into(), &[], None, &mut |_| {}).unwrap());
+        let shepherd = default_shepherd();
         let lead = Reader::Lead {
             name: "lead-cards".into(),
             herd: "cards".into(),
@@ -12558,6 +12567,38 @@ mod tests {
             send(&self.ledger, &self.reports(), member, Kind::Question, text);
         }
 
+        fn write_herd(&self, herd: &str, text: &str) {
+            fs::write(self.paths.herds_dir().join(format!("{herd}.toml")), text).unwrap();
+        }
+
+        /// What `name`'s watch prints within ten seconds of polling on `clock`, keeping each warning.
+        fn warned_through(
+            &self,
+            name: &str,
+            clock: &mut dyn Clock,
+            warnings: &mut Vec<String>,
+        ) -> Option<Vec<String>> {
+            let resolved = || Ok(name.to_string());
+            let req = Request {
+                timeout: Some(Duration::from_secs(10)),
+                herd_files: Some(&self.paths),
+                shepherd: Some(&resolved),
+                ..ONCE
+            };
+            let dir = self.reports();
+            watch(
+                &self.herdr,
+                &self.ledger,
+                &FileMailboxes::at(&dir),
+                &WatchLocks::in_dir(&dir),
+                &req,
+                clock,
+                &mut |w| warnings.push(w.to_string()),
+            )
+            .unwrap()
+            .map(printed)
+        }
+
         /// One poll of `name`'s watch over `herds`.
         fn watch_as(&self, name: &str, herds: &[String]) -> Result<Option<Wake>> {
             self.watch_from(name, herds, None)
@@ -12817,6 +12858,206 @@ mod tests {
               shepherd-prs's"
             ]
         );
+    }
+
+    #[test]
+    fn a_herd_file_broken_at_a_re_arm_stays_its_last_known_shepherds_alone() {
+        let world = TwoShepherds::new();
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+
+        let default = world.watch_as("shepherd", &[]).unwrap();
+        let prs = world.watch_as("shepherd-prs", &[]).unwrap();
+
+        assert_eq!(default.map(printed), None);
+        assert_eq!(
+            prs.map(printed).unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+    }
+
+    #[test]
+    fn a_herd_file_no_watch_ever_read_is_the_defaults() {
+        let world = TwoShepherds::new();
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+
+        let prs = world.watch_as("shepherd-prs", &[]).unwrap();
+        let default = world.watch_as("shepherd", &[]).unwrap();
+
+        assert_eq!(prs.map(printed), None);
+        assert_eq!(
+            default.map(printed).unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+    }
+
+    #[test]
+    fn a_herd_unkeyed_since_it_was_named_is_the_defaults_once_its_file_breaks() {
+        let world = TwoShepherds::new();
+        assert!(world.watch_as("shepherd-prs", &[]).unwrap().is_none());
+        world.write_herd("prs", "repo = \"/src/prs\"\n");
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+
+        let prs = world.watch_as("shepherd-prs", &[]).unwrap();
+        let default = world.watch_as("shepherd", &[]).unwrap();
+
+        assert_eq!(prs.map(printed), None);
+        assert!(default.is_some());
+    }
+
+    #[test]
+    fn unkeyed_herds_record_no_last_known_shepherds() {
+        let world = TwoShepherds::new();
+        world.write_herd("prs", "repo = \"/src/prs\"\n");
+
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+
+        assert!(!world.reports().join("watch.shepherds").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_at_the_last_known_shepherds_mark_warns_once_and_the_watch_reads_on() {
+        let world = TwoShepherds::new();
+        world.ask("lead-prs", "prs?");
+        let target = world.config.path().join("target");
+        std::os::unix::fs::symlink(&target, world.reports().join("watch.shepherds")).unwrap();
+        let mut warnings = vec![];
+
+        let woke = world.warned_through("shepherd-prs", &mut steps(|_| {}), &mut warnings);
+
+        assert_eq!(
+            woke.unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("watch.shepherds"), "{warnings:?}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_split_moves_its_herd_at_a_live_watchs_next_poll() {
+        let keyed = "shepherd = \"prs\"\nrepo = \"/src/x\"\n";
+        let unkeyed = "repo = \"/src/x\"\n";
+        for (herd, file, loses, gains) in [
+            ("cards", keyed, "shepherd", "shepherd-prs"),
+            ("prs", unkeyed, "shepherd-prs", "shepherd"),
+        ] {
+            let lead = format!("lead-{herd}");
+            let asked = format!("{lead} question 2026-11-01 09:00 UTC mine?");
+            for (name, expected) in [(loses, None), (gains, Some(vec![asked]))] {
+                let world = TwoShepherds::new();
+                let _brokers =
+                    ["lead-cards", "lead-prs"].map(|l| crate::broker::stand_in(&world.paths, l));
+                let mut clock = steps(|poll| match poll {
+                    1 => world.write_herd(herd, file),
+                    2 => world.ask(&lead, "mine?"),
+                    _ => {}
+                });
+
+                let woke = world.warned_through(name, &mut clock, &mut vec![]);
+
+                assert_eq!(woke, expected, "{name} after {herd} moved");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resume_makes_a_named_shepherds_watch_announce_its_claimables_again() {
+        let world = Checked::unled();
+        world.edit_herd(|h| format!("shepherd = \"cards\"\n{h}"));
+        world.touch("tasks", "1\n2\n");
+        let resolved = || Ok("shepherd-cards".to_string());
+        let named = Request {
+            shepherd: Some(&resolved),
+            ..world.shepherd_request()
+        };
+        let dir = world.reports();
+        let once = || {
+            run(
+                &world.herdr,
+                &world.ledger,
+                &dir,
+                &named,
+                &mut steps(|_| {}),
+            )
+        };
+        let said = once().unwrap();
+        assert!(said.iter().any(|l| l.contains("claimable")), "{said:?}");
+        assert_eq!(once(), None);
+
+        forget_claimable(&FileMailboxes::at(&dir), &world.ledger.0, "cards").unwrap();
+
+        assert_eq!(once().unwrap(), said);
+    }
+
+    #[test]
+    fn resumed_and_released_lines_reach_every_shepherds_file_and_no_other_herds_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["watch", "watch-shepherd-prs", "watch-shepherd-caelum"];
+        for file in files.iter().chain(&["watch-lead-prs"]) {
+            fs::write(dir.path().join(format!("{file}.fired")), "head\n").unwrap();
+        }
+        let mailboxes = FileMailboxes::at(dir.path());
+        let leads = ledger(vec![lead("lead-prs", "w8:p0", "prs")]).0;
+
+        forget_claimable(&mailboxes, &leads, "cards").unwrap();
+        forget_member(&mailboxes, &leads, "cards", "lh-2").unwrap();
+
+        let text =
+            |file: &str| fs::read_to_string(dir.path().join(format!("{file}.fired"))).unwrap();
+        for file in files {
+            assert_eq!(
+                text(file),
+                "head\nresumed cards\nreleased: lh-2\n",
+                "{file}"
+            );
+        }
+        assert_eq!(text("watch-lead-prs"), "head\n");
+    }
+
+    #[test]
+    fn a_shepherd_said_what_any_shepherds_file_holds_and_not_what_a_leads_does() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("watch", "shepherd\nlh-1 merged\n"),
+            ("watch-shepherd-prs", "shepherd-prs\nlh-2 merged\n"),
+            ("watch-shepherd-caelum", "shepherd-caelum\nlh-3 merged\n"),
+            ("watch-lead-prs", "lead t\nlh-4 merged\n"),
+        ] {
+            fs::write(dir.path().join(format!("{file}.fired")), text).unwrap();
+        }
+        let mailboxes = FileMailboxes::at(dir.path());
+
+        let said = ["lh-1", "lh-2", "lh-3", "lh-4"]
+            .map(|name| Fired::shepherd_holds(&mailboxes, &format!("{name} merged")).unwrap());
+
+        assert_eq!(said, [true, true, true, false]);
+    }
+
+    #[test]
+    fn an_ongoing_streak_is_said_once_more_by_the_shepherd_a_split_gives_its_herd() {
+        let world = Checked::unled();
+        let resolved = || Ok("shepherd-cards".to_string());
+        let named = Request {
+            shepherd: Some(&resolved),
+            ..world.shepherd_request()
+        };
+        let dir = world.reports();
+        let once = |req: &Request| run(&world.herdr, &world.ledger, &dir, req, &mut steps(|_| {}));
+        assert_eq!(
+            once(&world.shepherd_request()).unwrap(),
+            ["cards out of work"]
+        );
+
+        world.edit_herd(|h| format!("shepherd = \"cards\"\n{h}"));
+
+        assert_eq!(once(&named).unwrap(), ["cards out of work"]);
+        assert_eq!(once(&named), None);
     }
 
     /// What a watch of `served`'s herds with `inbox` prints within `secs` of real polling.

@@ -8,7 +8,11 @@ use std::process::Output;
 const SHIM: &str = r#"#!/bin/sh
 case "$1 $2" in
   "status server") echo "$STATUS" ;;
-  "agent list") echo "{\"result\": {\"agents\": [${AGENTS:-}]}}" ;;
+  "agent list")
+    if [ -n "$AGENTS_FAIL_ONCE" ] && mkdir "$AGENTS_FAIL_ONCE" 2>/dev/null; then
+      echo "agents unread" >&2; exit 1
+    fi
+    echo "{\"result\": {\"agents\": [${AGENTS:-}]}}" ;;
   "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
   "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
   "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
@@ -72,6 +76,45 @@ fn a_spawn_from_a_named_shepherds_pane_records_that_shepherd_on_the_member() {
         serde_json::from_slice(&fs::read(state.path().join("loopherd/ledger.json")).unwrap())
             .unwrap();
     assert_eq!(ledger["a"]["shepherd"], "shepherd-prs", "{ledger}");
+}
+
+#[test]
+fn a_spawn_that_cant_tell_whose_pane_it_is_in_warns_that_the_member_is_the_defaults() {
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    executable(&bin.path().join("herdr"), SHIM);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .args(["spawn", "--name", "a", "--workspace", "ws", "--repo"])
+        .arg(repo.path())
+        .env_clear()
+        .envs(fakes::base_env())
+        .env("PATH", fakes::path_with([bin.path()]))
+        .env("XDG_STATE_HOME", state.path())
+        .env(
+            "STATUS",
+            r#"{"status": "running", "socket": "/run/shim/herdr.sock"}"#,
+        )
+        .env("HERDR_PANE_ID", "w1:p9")
+        .env("AGENTS_FAIL_ONCE", bin.path().join("failed"))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "warning: can't tell whether a named shepherd spawns a, so a is recorded as the \
+             default shepherd's"
+        ),
+        "{stderr}"
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.path().join("loopherd/ledger.json")).unwrap())
+            .unwrap();
+    assert!(ledger["a"].is_object(), "{ledger}");
+    assert!(ledger["a"].get("shepherd").is_none(), "{ledger}");
 }
 
 #[test]
