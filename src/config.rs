@@ -1512,7 +1512,7 @@ mod key_tests {
             (
                 "view.theme",
                 "solarized",
-                "purple-orange, phosphor, catppuccin",
+                "purple-orange, phosphor, catppuccin, herdr",
             ),
         ] {
             let err = format!("{:#}", set(&path, key, value).unwrap_err());
@@ -1705,6 +1705,15 @@ mod key_tests {
             let err = format!("{:#}", set(&path, key, given).unwrap_err());
             assert!(err.contains(says), "{key} {given}: {err}");
         }
+    }
+
+    #[test]
+    fn the_herdr_view_theme_is_kept_as_herdr() {
+        let (_dir, path) = config_with("");
+        set(&path, "view.theme", "herdr").unwrap();
+        assert_eq!(get(&path, "view.theme").unwrap().as_deref(), Some("herdr"));
+        assert_eq!(view_theme(&path), (Palette::Herdr, None));
+        assert!(unset(&path, "view.theme").unwrap());
     }
 
     #[test]
