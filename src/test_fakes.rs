@@ -227,3 +227,49 @@ pub(crate) fn quiet_follows() -> std::sync::Arc<crate::joined::Follows> {
     }
     std::sync::Arc::new(|_: &str, _: u64| Box::new(Quiet) as Box<dyn crate::herd_log::Follow>)
 }
+
+/// The two halves of a host loop.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Half {
+    Runner,
+    Publisher,
+}
+
+/// A log that panics when the given half of the loop asks for its herds.
+pub(crate) struct Panicking(pub Half);
+
+impl crate::herd_log::HerdLog for Panicking {
+    fn append(
+        &self,
+        herd: &str,
+        _: &str,
+        _: serde_json::Value,
+    ) -> std::result::Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        Err(crate::herd_log::LogError::UnknownHerd(herd.into()))
+    }
+
+    fn read_after(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<Vec<crate::herd_log::Event>, crate::herd_log::LogError> {
+        Ok(vec![])
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, crate::herd_log::LogError> {
+        Err(crate::herd_log::LogError::UnknownHerd(herd.into()))
+    }
+
+    fn herds(&self) -> Result<Vec<String>, crate::herd_log::LogError> {
+        let asking = match std::thread::current().name() {
+            Some("requests") => Half::Runner,
+            _ => Half::Publisher,
+        };
+        assert!(asking != self.0, "the log broke");
+        Ok(vec![])
+    }
+
+    fn compact(&self, _: &str, _: u64) -> Result<(), crate::herd_log::LogError> {
+        Ok(())
+    }
+}

@@ -106,6 +106,37 @@ const QUOTE_PAIRS: [(&str, &str); 18] = [
 ];
 const ENDINGS: [&str; 8] = [",", ";", "?", "!", ".", ":", "=", "”"];
 
+/// Parameters of a generated URL: plain, or holding a credential by name, by shape or
+/// only by standing beside another. `SIG` is a random base64 signature, escaped.
+const PARAMETERS: [&str; 16] = [
+    "board=5",
+    "state=1",
+    "b=1",
+    "token=abc123",
+    "password=hunter22",
+    "password=hun&ter22",
+    "password=&hunter22",
+    "password=",
+    "client_secret=s3cr3tval",
+    "code=s3cr3tc0de",
+    "AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE",
+    "Expires=1141889120",
+    "Signature=SIG",
+    "sig=SIG",
+    "skoid=3f2a8b1c-9d4e-4f60-8a7b-1c2d3e4f5a6b",
+    "redirect=https%3A%2F%2Fu%3Ahunter2%40h%2F",
+];
+/// What may stand around a generated URL in its word.
+const AROUND: [(&str, &str); 7] = [
+    ("", ""),
+    ("", ""),
+    ("(", "),"),
+    ("{\"url\":\"", "\",\"pin\":\"hunter22\"}"),
+    ("pin=hunter22,", ""),
+    ("“", "”;hunter22"),
+    ("u:", ""),
+];
+
 /// xorshift64*, so the base and the head draw the same questions from a seed.
 struct Rng(u64);
 
@@ -126,8 +157,26 @@ impl Rng {
     }
 }
 
+fn signature(rng: &mut Rng) -> String {
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let text: String = (0..27).map(|_| BASE64[rng.below(64)] as char).collect();
+    text.replace('+', "%2B").replace('/', "%2F") + "%3D"
+}
+
+fn url(rng: &mut Rng) -> String {
+    let parameters: Vec<String> = (0..1 + rng.below(4))
+        .map(|_| match rng.pick(&PARAMETERS) {
+            signed if signed.contains("SIG") => signed.replace("SIG", &signature(rng)),
+            plain => plain.to_string(),
+        })
+        .collect();
+    let (before, after) = AROUND[rng.below(AROUND.len())];
+    format!("{before}https://x.io/k?{}{after}", parameters.join("&"))
+}
+
 fn word(rng: &mut Rng) -> String {
-    let mut word = match rng.below(11) {
+    let mut word = match rng.below(12) {
+        11 => url(rng),
         0..=2 => rng.pick(&KEYS).to_string(),
         10 => rng.pick(&["a", "b", "x7"]).repeat(5 + rng.below(40)),
         3 => rng.pick(&SEPARATORS).to_string(),
@@ -184,6 +233,60 @@ fn seed_and_count() -> (u64, usize) {
     )
 }
 
+/// The parts of a generated URL that hold nothing secret. A base from before LH-1638
+/// hid a URL with a credential whole; the head may show these of it.
+const KEPT_PARTS: [&str; 21] = [
+    "https",
+    "x",
+    "io",
+    "k",
+    "board",
+    "5",
+    "state",
+    "1",
+    "b",
+    "token",
+    "password",
+    "client",
+    "secret",
+    "code",
+    "AWSAccessKeyId",
+    "Expires",
+    "Signature",
+    "sig",
+    "skoid",
+    "redirect",
+    "url",
+];
+
+/// `summary` with each URL in it as only its parts that aren't [`KEPT_PARTS`], so a
+/// secret shown beside a kept one stands out.
+fn without_kept_urls(summary: &str) -> String {
+    let words: Vec<String> = summary
+        .split_whitespace()
+        .map(|word| {
+            if !word.contains("://") {
+                return word.to_string();
+            }
+            let (word, cut) = match word.strip_suffix('…') {
+                Some(word) => (word, "…"),
+                None => (word, ""),
+            };
+            let word = match word.rfind('[') {
+                Some(at) if !cut.is_empty() && "[redacted]".starts_with(&word[at..]) => &word[..at],
+                _ => word,
+            };
+            let word = word.replace("[redacted]", " ");
+            let parts: Vec<&str> = word
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|part| !part.is_empty() && !KEPT_PARTS.contains(part))
+                .collect();
+            parts.join(" ") + cut
+        })
+        .collect();
+    words.join(" ")
+}
+
 /// Each word `summary` shows whole, without the punctuation a hidden value can leave
 /// glued on, counted; and the words in the token a cut line ends on.
 fn shown_words(summary: &str) -> (HashMap<&str, usize>, Vec<&str>) {
@@ -225,6 +328,9 @@ fn all_shown_words(summary: &str) -> HashMap<&str, usize> {
 /// isn't hidden, and lifting the head's cut too keeps a secret the base shows past its
 /// cut from excusing the head showing it where the base hid it.
 fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> {
+    let base_as_shown = all_shown_words(base_uncut);
+    let [head, head_uncut, base_uncut] = [head, head_uncut, base_uncut].map(without_kept_urls);
+    let (head, head_uncut, base_uncut) = (&head, &head_uncut, &base_uncut);
     let base = all_shown_words(base_uncut);
     let whole = all_shown_words(head_uncut)
         .into_iter()
@@ -233,7 +339,11 @@ fn shown_only_in(head: &str, head_uncut: &str, base_uncut: &str) -> Vec<String> 
     let cut = shown_words(head)
         .1
         .into_iter()
-        .filter(|start| !base.keys().any(|word| word.starts_with(start)));
+        .filter(|start| !KEPT_PARTS.iter().any(|part| part.starts_with(start)))
+        .filter(|start| {
+            let mut shown = base.keys().chain(base_as_shown.keys());
+            !shown.any(|word| word.starts_with(start))
+        });
     whole.chain(cut).map(String::from).collect()
 }
 
@@ -301,6 +411,22 @@ fn a_word_past_the_bases_cut_is_not_a_leak_but_one_its_rules_hid_is() {
         ),
         ["hunter22", "hun"]
     );
+}
+
+#[test]
+fn a_url_kept_without_its_credential_is_not_a_leak_but_its_credential_is() {
+    let base = "Open [redacted] ok";
+    let leaks = |head, head_uncut| shown_only_in(head, head_uncut, base);
+    let kept = "Open https://x.io/?token=[redacted] ok";
+    assert!(leaks(kept, kept).is_empty());
+    assert!(leaks("Open https://x.io/?tok…", kept).is_empty());
+    assert!(leaks("Open https://x.io/?token=[reda…", kept).is_empty());
+    let leaked = "Open https://x.io/?token=abc123 ok";
+    assert_eq!(leaks(leaked, leaked), ["abc123"]);
+    let shown_by_both = "Open u:https://x.io/k?b=1";
+    assert!(shown_only_in("Open u:htt…", shown_by_both, shown_by_both).is_empty());
+    let beside = "Open https://x.io/k?token=[redacted]&code=s3cr3tc0de ok";
+    assert_eq!(leaks(beside, beside), ["s3cr3tc0de"]);
 }
 
 #[test]

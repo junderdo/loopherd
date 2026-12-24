@@ -77,6 +77,9 @@ self-signed certificate and keeps it, owner-only, in the config dir's
 `authority/` folder; later runs reuse it, so the fingerprint stays the
 same. There is no unencrypted mode.
 
+To have it started again when it exits, run it under a supervisor such as
+systemd: [Restart `serve` when it dies](#restart-serve-when-it-dies).
+
 ## 4. Pair: `pair` on the host
 
 ```bash
@@ -887,6 +890,44 @@ set and `serve` isn't running.
   afterwards.
 - A restarted `serve` keeps the same certificate and paired devices, so
   nothing needs pairing again.
+
+### Restart `serve` when it dies
+
+If the part of `serve` that runs requests and publishes the herds hits a bug
+and panics, `serve` exits non-zero rather than go on taking requests nothing
+would run ([D423](decisions/D423.md)). Its last line names the cause:
+
+```text
+loopherd authority: run requests and publish the herds: the host loop panicked: <what went wrong>
+```
+
+`loopherd host` exits the same way. Neither starts itself again, so on a host
+you rely on, run it under a supervisor (systemd, or your system's service
+manager) that restarts it when it exits. With systemd, as
+`~/.config/systemd/user/loopherd-serve.service`:
+
+```ini
+[Unit]
+Description=loopherd authority serve
+
+[Service]
+# A login shell, so serve finds herdr, gh and your queue sources on PATH.
+ExecStart=/bin/bash -lc 'exec loopherd authority serve'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user enable --now loopherd-serve
+journalctl --user -u loopherd-serve
+```
+
+The second command shows why it last exited. A user service stops when you
+log out, unless you run `loginctl enable-linger`. A crash that comes back at
+every start needs a fix, not another restart: report the line.
 
 ## Hosting from WSL2
 

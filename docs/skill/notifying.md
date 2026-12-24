@@ -20,7 +20,7 @@ pane_label = true                 # label the relaying pane in herdr; default fa
 of arguments for spaces), each placeholder (`{herd}`, `{member}`, `{kind}`,
 `{text}`) filled within its own argument, never through a shell. `{text}`
 is the question's first non-blank line, cut to 200 characters with token-like words
-and URL passwords `[redacted]` (best-effort: a secret in an unknown shape
+and a URL's credentials `[redacted]` (best-effort: a secret in an unknown shape
 gets through), `blocked` (`blocked: <reason>` when the permission hook noted one), `no broker`, a merge alert's PR, or a `lock_wait`'s `waiting-lock <path> held by <holder> since <time>`. Each send runs detached
 within 30s; a failing one leaves a `note` in the member's mailbox, once until it next succeeds.
 `loopherd herds` reports a broken table, which sends nothing, and warns of

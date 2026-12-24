@@ -104,6 +104,7 @@ mod worktree;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -5073,11 +5074,20 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
             config.display()
         ));
     }
-    let log: Arc<dyn herd_log::HerdLog> = Arc::new(serve::JournaledLog::open_within(
+    let log = serve::JournaledLog::open_within(
         &serve::log_dir(&paths.state),
         herd_state::fold,
         SERVE_WAIT,
-    )?);
+    )?;
+    serve_log(&paths, listen, Arc::new(log))
+}
+
+/// Serves `log` on `listen` and runs its host loop, until the loop ends in an error.
+fn serve_log(
+    paths: &Paths,
+    listen: Vec<SocketAddr>,
+    log: Arc<dyn herd_log::HerdLog>,
+) -> Result<i32> {
     let authority = EmbeddedAuthority::from_env()?;
     let running = serve::start(serve::Config {
         listen,
@@ -5229,7 +5239,8 @@ const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
 
-/// Runs the host loop for `log` as `label`, on this machine's stores, herdr and credentials, until `stop` is set.
+/// Runs the host loop for `log` as `label`, on this machine's stores, herdr and
+/// credentials, until `stop` is set; an error if the loop panics.
 fn run_host_loop(
     log: &dyn herd_log::HerdLog,
     hosting: Option<Arc<joined::Follows>>,
@@ -5265,8 +5276,12 @@ fn run_host_loop(
         places,
         request_poll,
     };
-    host.run(stop);
-    Ok(())
+    catch_unwind(AssertUnwindSafe(|| host.run(stop))).map_err(|panic| {
+        anyhow!(
+            "the host loop panicked: {}",
+            host_loop::requests::panic_message(&*panic)
+        )
+    })
 }
 
 fn run_docs(topic: Option<String>) -> Result<i32> {
@@ -5969,6 +5984,67 @@ fn inherited_workspace(ledger: &dyn Ledger) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Set in the child of [`serve_exits_with_an_error_naming_what_killed_its_host_loop`].
+    const DYING_SERVE: &str = "LOOPHERD_TEST_DYING_SERVE";
+
+    /// Not a test of its own: in that child, `serve` on a log whose request runner
+    /// panics, exiting as `loopherd` does.
+    #[test]
+    fn dying_serve() {
+        use crate::test_fakes::{Half, Panicking};
+
+        if std::env::var_os(DYING_SERVE).is_none() {
+            return;
+        }
+        let paths = super::Paths::from_env().unwrap();
+        let listen = vec!["127.0.0.1:0".parse().unwrap()];
+        let log = std::sync::Arc::new(Panicking(Half::Runner));
+        let exit = super::finish("authority", super::serve_log(&paths, listen, log));
+        std::process::exit(i32::from(exit != std::process::ExitCode::SUCCESS));
+    }
+
+    #[test]
+    fn serve_exits_with_an_error_naming_what_killed_its_host_loop() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::dying_serve"])
+            .env(DYING_SERVE, "1")
+            .env("LOOPHERD_CONFIG_DIR", root.path().join("config"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("HOME", root.path())
+            .env("CLAUDE_CONFIG_DIR", root.path().join("claude"))
+            .env("HERDR_SOCKET_PATH", root.path().join("no-herdr.sock"))
+            .env("PATH", root.path())
+            .env_remove("HERDR_BIN_PATH")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("LOOPHERD_BROKER_OF")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+
+        assert!(!still_running, "still serving: {said}");
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("serving herd logs on 127.0.0.1:"), "{said}");
+        let last = said.lines().last().unwrap_or_default();
+        assert_eq!(
+            last,
+            "loopherd authority: run requests and publish the herds: \
+             the host loop panicked: the log broke"
+        );
+    }
+
     #[test]
     fn parsing_the_command_line_fits_in_half_the_stack() {
         use clap::Parser;
