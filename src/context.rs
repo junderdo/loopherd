@@ -985,15 +985,18 @@ fn session_of(procs: &dyn Procs, pid: u32, claude_dir: &Path) -> Option<String> 
     is_plain_name(session).then(|| session.to_string())
 }
 
-struct Turn {
-    tokens: u64,
-    model: Option<String>,
+pub struct Turn {
+    pub tokens: u64,
+    pub model: Option<String>,
 }
 
 /// The transcript's last main-thread assistant turn with any usage: its
 /// model, and its input, cache-creation and cache-read tokens.
-fn last_turn(transcript: &Path) -> Option<Turn> {
-    let text = fs::read_to_string(transcript).ok()?;
+pub fn last_turn(transcript: &Path) -> Option<Turn> {
+    last_turn_in(&fs::read_to_string(transcript).ok()?)
+}
+
+pub fn last_turn_in(text: &str) -> Option<Turn> {
     text.lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
