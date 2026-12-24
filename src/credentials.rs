@@ -776,6 +776,8 @@ store --no-file --file=/srv/set-after-clearing
 $HOME/bin/git credential-store --file=/srv/home-git-runs-from-the-working-dir
 \"/usr/bin/git\" credential-store --file=/srv/quoted-git-runs-from-the-working-dir
 ~/bin/git-credential-store --file=/srv/tilde-store-runs-from-the-working-dir
+",
+            "\
 git-credential-store --file=/srv/bare-store-gets-credential-prefixed
 !~/bin/git credential-store --file=/srv/bang-tilde-git
 "
