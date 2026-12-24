@@ -21,7 +21,7 @@ mod rerun;
 mod tracker;
 
 pub use tracker::Choice as Tracker;
-pub use tracker::making_ready;
+pub use tracker::{LabelsDocError, making_ready};
 
 const HERD: &str = include_str!("init/herd.toml");
 const LEAD_TABLE: &str = include_str!("init/lead-table.toml");
