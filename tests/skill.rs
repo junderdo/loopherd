@@ -1319,6 +1319,26 @@ fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
     }
 }
 
+/// Only loopherd's own grill prompt sends a close-out; one `loopherd init`
+/// wrote is told not to.
+#[test]
+fn the_merged_and_all_drained_rows_promise_a_close_out_prompt_only_from_a_grill_that_sends_one() {
+    let home = tempfile::tempdir().unwrap();
+    let printed = served_skill(home.path());
+    for (start, end) in [
+        ("| `<member> merged` |", "| `<grill> merged`"),
+        ("| `all drained` |", "\n\n"),
+    ] {
+        let row = flat_section(&printed, start, end);
+        for text in [
+            "arrives as its grill's close-out prompt when that grill's prompt sends one, and nothing announces it otherwise (a grill `loopherd init` wrote sends none",
+            "so check that grill's PR yourself",
+        ] {
+            assert!(row.contains(text), "{text}: {row}");
+        }
+    }
+}
+
 #[test]
 fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
     let home = tempfile::tempdir().unwrap();
