@@ -30,3 +30,6 @@ together across sessions, built as a layer over herdr's CLI/socket API.
 - **Checks** before calling work done: `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test`. CI runs the
   suite as `cargo nextest run` (`.config/nextest.toml`), one process per test.
+- **Review builds** set `CARGO_TARGET_DIR` to `target/review/pr<n>` in the
+  reviewing lead's or shepherd's checkout (absolute path), never under `/tmp`
+  (D485).

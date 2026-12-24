@@ -161,6 +161,17 @@ fn a_gate_s_commands_run_without_the_broker_s_identity() {
 }
 
 #[test]
+fn a_gate_keeps_its_own_log_out_of_the_temp_dir() {
+    let world = World::new(r#"case "$LOOPHERD_AFTER_MERGE_LOG" in "$TMPDIR"/*) exit 1 ;; esac"#);
+    let temp = tempfile::tempdir().unwrap();
+    let mut loopherd = world.loopherd();
+    loopherd.env("TMPDIR", temp.path());
+    let _broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
+
+    world.assert_gate_passes();
+}
+
+#[test]
 fn a_broker_still_gates_once_the_dir_it_was_started_from_is_deleted() {
     let world = World::new("true");
     let callers = tempfile::tempdir().unwrap();
