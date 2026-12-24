@@ -977,7 +977,8 @@ enum HerdAction {
     /// such as relabeling its tasks on the tracker. Refuses, changing
     /// nothing, while any member (lead included) is not retired or may still
     /// be open, as `remove` does, when herdr can't be reached, or when the
-    /// new name can't be a herd's or already has a herd file or history.
+    /// new name can't be a herd's or already has a herd file or history. If
+    /// it is interrupted, run it again to finish.
     Rename { old: String, new: String },
 }
 

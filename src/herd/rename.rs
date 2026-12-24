@@ -1,14 +1,13 @@
 //! `loopherd herd rename`: give a finished herd a new name, so its next lead
 //! resumes under it.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use super::Paths;
 use super::remove::refuse_open;
-use crate::authority::Authority;
+use crate::authority::{Authority, Step};
 use crate::herdr::Herdr;
 use crate::lead::lead_name;
 use crate::ledger::{AgentRecord, Ledger};
@@ -22,7 +21,8 @@ type Undo<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
 /// line per thing renamed, then the steps left to the human. Refuses,
 /// changing nothing, while any member is not retired or may still be open,
 /// as [`super::remove`] does, or when `new` can't name the herd or already
-/// names one; a failure partway undoes what was done. Never touches
+/// names one; a failure partway undoes what was done, and a rerun finishes
+/// one interrupted partway. Never touches
 /// worktrees, branches, tabs or a task tracker.
 pub fn rename(
     paths: &Paths,
@@ -32,16 +32,8 @@ pub fn rename(
     old: &str,
     new: &str,
 ) -> Result<Vec<String>> {
-    let herds = stores.herds();
     if !herd_log::is_name(new) {
         bail!("refused: {new:?} is not a herd name");
-    }
-    if herds.stored(old)?.is_none() {
-        bail!("no herd {old}: no {}", herds.location(old)?.display());
-    }
-    if herds.stored(new)?.is_some() {
-        let file = herds.location(new)?;
-        bail!("refused: {new} already has a herd file, {}", file.display());
     }
     // A name too long for a lead is fine only for a herd that never could have one.
     let leads = match lead_name(old) {
@@ -50,6 +42,9 @@ pub fn rename(
     };
     // Held to the end, so no feed starts a member of `old` meanwhile.
     let _feed = stores.locks().feed()?;
+    let herds = stores.herds();
+    let mut renaming = herds.renaming(old, new, &paths.home)?;
+    let resumed = renaming.resumed();
     let entries = ledger.entries().context("ledger")?;
     let members: Vec<&AgentRecord> = entries
         .values()
@@ -62,44 +57,82 @@ pub fn rename(
         held.is_none_or(|r| r.may_be_lead() && r.herd.as_deref() == Some(old))
     });
 
-    let mut prompts: Vec<PathBuf> = vec![];
-    let done = RefCell::new((vec![], vec![], Vec::<Undo>::new()));
+    let (paused, gates) = (stores.paused(), stores.gates());
+    let (mailboxes, handoffs) = (stores.mailboxes(), stores.handoffs());
+    let mut boxes = vec![(lfs_lock::mailbox(old), lfs_lock::mailbox(new))];
+    if let Some((from, to)) = &leads {
+        boxes.push((from.clone(), to.clone()));
+        boxes.push((crate::land::mailbox(from), crate::land::mailbox(to)));
+    }
+    let mut moved = vec![];
+    let mut undo: Vec<Undo> = vec![];
+    let mut begun = false;
     let mut move_stores = || {
-        let (moved, kept, undo) = &mut *done.borrow_mut();
-        let (paused, gates) = (stores.paused(), stores.gates());
-        let (mailboxes, handoffs) = (stores.mailboxes(), stores.handoffs());
-        moved.extend(paused.rename(old, new)?);
-        undo.push(Box::new(|| paused.rename(new, old).map(drop)));
-        moved.extend(gates.rename(old, new)?);
-        undo.push(Box::new(|| gates.rename(new, old).map(drop)));
-        let mut boxes = vec![(lfs_lock::mailbox(old), lfs_lock::mailbox(new))];
+        if !resumed {
+            paused.copy(old, new, Step::Check)?;
+            mailboxes.rename(&boxes, Step::Check)?;
+            if let Some((from, to)) = &leads {
+                handoffs.rename(from, to, Step::Check)?;
+            }
+            gates.rename(old, new, Step::Check)?;
+            begun = true;
+            renaming.begin()?;
+        }
+        // `old` stays paused until nothing is left under it, so neither name
+        // is ever a herd that lost its pause.
+        if herds.stored(old)?.is_some()
+            && let Some(copied) = paused.copy(old, new, Step::Move)?
+        {
+            moved.push(copied);
+            undo.push(Box::new(|| paused.remove(new).map(drop)));
+        }
+        // First of the moves, as it waits for the readers.
+        let mail = mailboxes.rename(&boxes, Step::Move)?;
+        moved.extend(mail.moved);
+        undo.push(mail.undo);
         if let Some((from, to)) = &leads {
-            moved.extend(handoffs.rename(from, to)?);
-            undo.push(Box::new(|| handoffs.rename(to, from).map(drop)));
-            boxes.push((from.clone(), to.clone()));
-            boxes.push((crate::land::mailbox(from), crate::land::mailbox(to)));
+            moved.extend(handoffs.rename(from, to, Step::Move)?);
+            undo.push(Box::new(|| handoffs.rename(to, from, Step::Move).map(drop)));
         }
-        for (from, to) in boxes {
-            moved.extend(mailboxes.rename(&from, &to)?);
-            undo.push(Box::new(move || mailboxes.rename(&to, &from).map(drop)));
-        }
-        let renamed = herds.rename(old, new, &paths.home)?;
-        prompts.extend(renamed.moved.iter().map(|m| m.to.clone()));
-        // The herd file, read as one.
-        prompts.pop();
-        moved.extend(renamed.moved);
-        kept.extend(renamed.kept);
-        undo.push(renamed.undo);
+        moved.extend(gates.rename(old, new, Step::Move)?);
+        undo.push(Box::new(|| gates.rename(new, old, Step::Move).map(drop)));
+        moved.extend(renaming.apply()?);
         Ok(())
     };
     let lead = leads
         .as_ref()
         .map(|(from, to)| (from.as_str(), to.as_str()));
     let saved = ledger
-        .rename_herd(old, new, lead, &mut move_stores)
+        .rename_herd(old, new, lead, resumed, &mut move_stores)
         .context("ledger");
-    let (moved, kept, undo) = done.into_inner();
-    let runs = saved.map_err(|e| undone(undo, e))?;
+    let again = format!("run loopherd herd rename {old} {new} again to finish it");
+    let runs = match saved {
+        Ok(runs) => runs,
+        Err(e) if resumed => return Err(e.context(format!("still partly renamed; {again}"))),
+        Err(e) if !begun => return Err(e.context("nothing was renamed")),
+        Err(e) => {
+            // The definition moved last, so it goes back first.
+            let first = renaming.undo().err();
+            let rest = undo.into_iter().rev().filter_map(|undo| undo().err());
+            let mut left: Vec<String> = first
+                .into_iter()
+                .chain(rest)
+                .map(|e| format!("{e:#}"))
+                .collect();
+            if left.is_empty() {
+                left.extend(renaming.finish().err().map(|e| format!("{e:#}")));
+            }
+            return Err(match left.is_empty() {
+                true => e.context("nothing was renamed"),
+                false => e.context(format!("partly renamed: {}; {again}", left.join("; "))),
+            });
+        }
+    };
+    paused
+        .remove(old)
+        .and_then(|_| renaming.finish())
+        .with_context(|| format!("renamed, but not cleaned up; {again}"))?;
+    let (prompts, kept) = (renaming.prompts(), renaming.kept());
 
     let mut out: Vec<String> = moved.iter().map(|m| format!("moved {m}")).collect();
     out.extend(kept.iter().map(|why| format!("kept {why}")));
@@ -107,12 +140,13 @@ pub fn rename(
     out.push(format!(
         "made {old}'s runs {new}'s in {runs} ledger {entry}"
     ));
-    let lead = lead.filter(|(from, _)| entries.contains_key(*from));
-    if let Some((from, to)) = lead {
+    if let Some((from, to)) = lead.filter(|(from, _)| entries.contains_key(*from)) {
         out.push(format!("renamed ledger entry {from} to {to}"));
     }
+    // Interrupted after the ledger was saved, the old lead already has its new name.
     let clone = lead
-        .and_then(|(from, _)| entries[from].worktree.as_deref())
+        .and_then(|(from, to)| entries.get(from).or(entries.get(to).filter(|_| resumed)))
+        .and_then(|lead| lead.worktree.as_deref())
         .filter(|clone| clone.exists());
     out.push("left to you:".into());
     let mut left = left_to_human(paths, old, new, &prompts, clone);
@@ -225,20 +259,6 @@ fn lines_naming(text: &str, herd: &str) -> Option<(&'static str, String)> {
     let lines: Vec<String> = lines.map(|(_, n)| n.to_string()).collect();
     let s = if lines.len() == 1 { "" } else { "s" };
     (!lines.is_empty()).then(|| (s, lines.join(", ")))
-}
-
-/// `err`, after undoing what was done, last first, with what couldn't be.
-fn undone(undo: Vec<Undo>, err: anyhow::Error) -> anyhow::Error {
-    let left: Vec<String> = undo
-        .into_iter()
-        .rev()
-        .filter_map(|undo| undo().err())
-        .map(|e| format!("{e:#}"))
-        .collect();
-    match left.is_empty() {
-        true => err.context("nothing was renamed"),
-        false => err.context(format!("partly renamed: {}", left.join("; "))),
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -475,6 +495,57 @@ mod tests {
         assert_eq!(unread(&after), 0, "read reports came back as new");
     }
 
+    /// What `loopherd reports` would print now, and marks as read.
+    fn unread(s: &Setup) -> usize {
+        let filter = crate::report::Filter {
+            names: &[],
+            herd: None,
+            all: false,
+            since: None,
+            tail: None,
+        };
+        let stores = s.authority();
+        let read = stores.mailboxes().reports(stores.ledger(), &filter);
+        read.unwrap().entries.len()
+    }
+
+    /// Where each reader of the mailboxes keeps how far it has read.
+    const CURSORS: [&str; 3] = [
+        "reports/.cursor",
+        "reports/.watch-cursor",
+        "reports/.done-cursor",
+    ];
+
+    #[test]
+    fn a_removed_herds_read_position_doesnt_hide_the_moved_leads_unread_reports() {
+        let s = finished();
+        // As `herd remove new` leaves it: lead-new's mailbox gone, its offsets not.
+        for cursor in CURSORS {
+            s.write(cursor, r#"{"lead-new":9,"lead-new/mailbox.jsonl":64}"#);
+        }
+
+        s.rename("old", "new").unwrap();
+
+        for cursor in CURSORS {
+            assert_eq!(s.read(cursor), "{}", "{cursor}");
+        }
+        assert_eq!(unread(&s), 1);
+    }
+
+    #[test]
+    fn a_failed_rename_puts_every_read_position_back() {
+        let s = finished();
+        for cursor in CURSORS {
+            s.write(cursor, r#"{"lead-new/mailbox.jsonl":64}"#);
+        }
+        let before = s.files();
+
+        fails_to_save(&s);
+
+        assert_eq!(s.files(), before);
+        assert_eq!(unread(&s), 1);
+    }
+
     #[test]
     fn questions_and_land_words_waiting_for_the_lead_wait_for_the_new_one() {
         let s = finished();
@@ -590,9 +661,12 @@ mod tests {
             old: &str,
             new: &str,
             lead: Option<(&str, &str)>,
+            resumed: bool,
             before: &mut dyn FnMut() -> Result<()>,
         ) -> Result<usize> {
-            self.0.clone().rename_herd(old, new, lead, before)?;
+            self.0
+                .clone()
+                .rename_herd(old, new, lead, resumed, before)?;
             bail!("disk full")
         }
         fn started(
@@ -606,20 +680,284 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_ledger_that_cant_be_saved_puts_every_file_back() {
-        let s = finished();
-        s.write("reports/.cursor", "{\"lead-old/mailbox.jsonl\":5}");
+    /// Renames `old` to `new` with a ledger whose save fails once everything has moved.
+    fn fails_to_save(s: &Setup) {
         let stores = s.authority();
         let entries = stores.ledger().entries().unwrap();
         let mut ledger = FailsToSave(crate::ledger::MemLedger(entries, vec![]));
         let paths = Paths::under(s.dir.path());
+        let err = rename(&paths, &s.herdr, &mut ledger, &stores, "old", "new").unwrap_err();
+        assert_eq!(format!("{err:#}"), "nothing was renamed: ledger: disk full");
+    }
+
+    #[test]
+    fn a_ledger_that_cant_be_saved_puts_every_file_back() {
+        let s = finished();
+        s.write("reports/.cursor", "{\"lead-old/mailbox.jsonl\":5}");
         let before = s.files();
+        fails_to_save(&s);
+        assert_eq!(s.files(), before);
+    }
+
+    /// Where a rename is killed, leaving everything as it was then.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Killed {
+        /// The herd file still `old`'s, some of its records moved.
+        AtTheGateRuns,
+        BeforeTheLedgerIsSaved,
+        AfterTheLedgerIsSaved,
+    }
+
+    /// The files' stores, whose rename is killed at `at`.
+    struct Interrupted {
+        files: EmbeddedAuthority,
+        gates: KilledGates,
+        at: Killed,
+    }
+
+    struct KilledGates(EmbeddedAuthority, Killed);
+
+    impl crate::authority::Gates for KilledGates {
+        fn record(&self, herd: &str, run: &crate::gate_runs::GateRun) -> Result<()> {
+            self.0.gates().record(herd, run)
+        }
+        fn read(&self, herd: &str) -> (Vec<crate::gate_runs::GateRun>, Vec<String>) {
+            self.0.gates().read(herd)
+        }
+        fn rename(&self, old: &str, new: &str, step: Step) -> Result<Vec<crate::authority::Moved>> {
+            assert!(
+                (self.1, step) != (Killed::AtTheGateRuns, Step::Move),
+                "killed"
+            );
+            self.0.gates().rename(old, new, step)
+        }
+        fn stored(&self, herd: &str) -> Result<Vec<crate::authority::Stored>> {
+            self.0.gates().stored(herd)
+        }
+        fn delete(&self, stored: &crate::authority::Stored) -> Result<()> {
+            self.0.gates().delete(stored)
+        }
+    }
+
+    impl Authority for Interrupted {
+        fn ledger(&self) -> &dyn Ledger {
+            self.files.ledger()
+        }
+        fn ledger_mut(&mut self) -> &mut dyn Ledger {
+            self
+        }
+        fn shepherd(&self) -> &dyn crate::authority::ShepherdRecord {
+            self.files.shepherd()
+        }
+        fn mailboxes(&self) -> &dyn crate::report::Mailboxes {
+            self.files.mailboxes()
+        }
+        fn handoffs(&self) -> &dyn crate::authority::Handoffs {
+            self.files.handoffs()
+        }
+        fn paused(&self) -> &dyn crate::authority::Paused {
+            self.files.paused()
+        }
+        fn herds(&self) -> &dyn crate::authority::Herds {
+            self.files.herds()
+        }
+        fn locks(&self) -> &dyn crate::authority::Locks {
+            self.files.locks()
+        }
+        fn gates(&self) -> &dyn crate::authority::Gates {
+            &self.gates
+        }
+    }
+
+    impl Ledger for Interrupted {
+        fn entries(&self) -> Result<std::collections::BTreeMap<String, AgentRecord>> {
+            self.files.ledger().entries()
+        }
+        fn record(&mut self, r: AgentRecord) -> Result<()> {
+            self.files.ledger_mut().record(r)
+        }
+        fn update(
+            &mut self,
+            name: &str,
+            change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            self.files.ledger_mut().update(name, change)
+        }
+        fn remove_herd(
+            &mut self,
+            herd: &str,
+            before: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            self.files.ledger_mut().remove_herd(herd, before)
+        }
+        fn rename_herd(
+            &mut self,
+            old: &str,
+            new: &str,
+            lead: Option<(&str, &str)>,
+            resumed: bool,
+            before: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<usize> {
+            let at = self.at;
+            let ledger = self.files.ledger_mut();
+            let renamed = ledger.rename_herd(old, new, lead, resumed, &mut || {
+                before()?;
+                assert!(at != Killed::BeforeTheLedgerIsSaved, "killed");
+                Ok(())
+            });
+            assert!(at != Killed::AfterTheLedgerIsSaved, "killed");
+            renamed
+        }
+        fn started(
+            &mut self,
+            mailboxes: &dyn crate::report::Mailboxes,
+            name: &str,
+            at: std::time::SystemTime,
+            resumed: bool,
+        ) -> Result<Option<String>> {
+            self.files
+                .ledger_mut()
+                .started(mailboxes, name, at, resumed)
+        }
+    }
+
+    impl Setup {
+        /// Renames `old` to `new`, killed at `at`.
+        fn killed(&self, at: Killed) {
+            let interrupted = || Interrupted {
+                files: self.authority(),
+                gates: KilledGates(self.authority(), at),
+                at,
+            };
+            let (stores, mut ledger) = (interrupted(), interrupted());
+            let paths = Paths::under(self.dir.path());
+            let run = std::panic::AssertUnwindSafe(|| {
+                rename(&paths, &self.herdr, &mut ledger, &stores, "old", "new")
+            });
+            assert!(std::panic::catch_unwind(run).is_err(), "{at:?}");
+        }
+    }
+
+    const KILLS: [Killed; 3] = [
+        Killed::AtTheGateRuns,
+        Killed::BeforeTheLedgerIsSaved,
+        Killed::AfterTheLedgerIsSaved,
+    ];
+
+    #[test]
+    fn a_paused_herd_stays_paused_under_whichever_name_has_its_file_when_killed_partway() {
+        for at in KILLS {
+            let s = finished();
+            s.killed(at);
+
+            let stores = s.authority();
+            let names = stores.herds().names().unwrap();
+            let named: Vec<_> = names.iter().filter(|h| *h != "live").collect();
+            assert_eq!(named.len(), 1, "{at:?}: {named:?}");
+            let pause = stores.paused().read(named[0]).pause();
+            assert!(pause.is_some(), "{at:?}: {} isn't paused", named[0]);
+        }
+    }
+
+    #[test]
+    fn a_rerun_finishes_a_rename_killed_partway() {
+        let whole = |s: &Setup| {
+            s.write(
+                "reports/.cursor",
+                r#"{"lead-old/mailbox.jsonl":5,"lead-new":9}"#,
+            );
+        };
+        let expected = finished();
+        whole(&expected);
+        expected.rename("old", "new").unwrap();
+        let root = |s: &Setup| s.dir.path().display().to_string();
+        for at in KILLS {
+            let s = finished();
+            whole(&s);
+            s.killed(at);
+
+            s.rename("old", "new")
+                .unwrap_or_else(|e| panic!("{at:?}: {e:#}"));
+
+            assert_eq!(s.files(), expected.files(), "{at:?} in {}", root(&s));
+        }
+    }
+
+    #[test]
+    fn a_rerun_that_fails_leaves_the_rename_to_finish_and_says_how() {
+        let s = finished();
+        s.killed(Killed::BeforeTheLedgerIsSaved);
+        let stores = s.authority();
+        let entries = stores.ledger().entries().unwrap();
+        let mut ledger = FailsToSave(crate::ledger::MemLedger(entries, vec![]));
+        let paths = Paths::under(s.dir.path());
 
         let err = rename(&paths, &s.herdr, &mut ledger, &stores, "old", "new").unwrap_err();
 
-        assert_eq!(format!("{err:#}"), "nothing was renamed: ledger: disk full");
-        assert_eq!(s.files(), before);
+        assert_eq!(
+            format!("{err:#}"),
+            "still partly renamed; run loopherd herd rename old new again to finish it: \
+             ledger: disk full"
+        );
+        s.rename("old", "new").unwrap();
+        assert_eq!(s.read("handoffs/lead-new/handoff.md"), "carry on\n");
+    }
+
+    #[test]
+    fn a_rerun_still_says_where_the_old_leads_worktree_is() {
+        for at in KILLS {
+            let mut s = finished();
+            let clone = s.path("worktrees/lead-old");
+            fs::create_dir_all(&clone).unwrap();
+            let mut lead = Setup::run("lead-old", "old", true);
+            lead["worktree"] = serde_json::json!(clone);
+            s.member(lead);
+            s.killed(at);
+
+            let out = s.rename("old", "new").unwrap().join("\n");
+
+            assert!(out.contains(&clone.display().to_string()), "{at:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_rename_is_finished_before_any_other() {
+        for at in KILLS {
+            let mut s = finished();
+            s.member(Setup::run("b", "live", true));
+            s.killed(at);
+            for (old, new) in [("new", "old"), ("old", "third"), ("live", "third")] {
+                let before = s.files();
+                let err = format!("{:#}", s.rename(old, new).unwrap_err());
+                assert_eq!(
+                    err,
+                    "refused: renaming old to new was interrupted; finish it first: \
+                     loopherd herd rename old new",
+                    "{at:?}"
+                );
+                assert_eq!(s.files(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_partly_renamed_herd_forgets_the_rename() {
+        for (at, holds) in [
+            (Killed::AtTheGateRuns, "old"),
+            (Killed::BeforeTheLedgerIsSaved, "new"),
+        ] {
+            let s = finished();
+            s.killed(at);
+            let stores = s.authority();
+            let file = stores.herds().stored(holds).unwrap().unwrap();
+            stores.herds().delete(&file).unwrap();
+
+            // A herd made since under the other names is no part of it.
+            s.write("herds/new.toml", "repo = \"/r\"\n");
+            s.write("herds/third.toml", "repo = \"/r\"\n");
+            s.rename("third", "fourth").unwrap();
+            assert!(s.path("herds/new.toml").exists(), "{at:?}");
+        }
     }
 
     #[test]
@@ -665,11 +1003,11 @@ mod tests {
         let root = s.dir.path().display();
         let expected = format!(
             "moved {root}/paused/old to {root}/paused/new\n\
-                 moved {root}/gates/old.jsonl.1 to {root}/gates/new.jsonl.1\n\
-                 moved {root}/gates/old.jsonl to {root}/gates/new.jsonl\n\
-                 moved {root}/handoffs/lead-old to {root}/handoffs/lead-new\n\
                  moved {root}/reports/lead-old to {root}/reports/lead-new\n\
                  moved {root}/reports/lead-old.jsonl to {root}/reports/lead-new.jsonl\n\
+                 moved {root}/handoffs/lead-old to {root}/handoffs/lead-new\n\
+                 moved {root}/gates/old.jsonl.1 to {root}/gates/new.jsonl.1\n\
+                 moved {root}/gates/old.jsonl to {root}/gates/new.jsonl\n\
                  moved {root}/herds/old-lead.md to {root}/herds/new-lead.md\n\
                  moved {root}/herds/old.toml to {root}/herds/new.toml\n\
                  made old's runs new's in 3 ledger entries\n\

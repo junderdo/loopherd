@@ -273,7 +273,8 @@ refuses.
   run in the ledger or files left from an earlier herd. It moves the herd
   file, the prompt files in the herds dir named `<old>-…` that no other herd
   file names, the pause, the gate runs, every run in the ledger, and the
-  lead's mailbox and handoffs. Workers keep their names. Then do the steps
+  lead's mailbox and handoffs. Workers keep their names. If it is
+  interrupted, run it again to finish. Then do the steps
   it prints under `left to you:`: relabel the tasks on the tracker, change
   each line that still names `<old>`, and run any `retire --close
   lead-<new>` before `loopherd lead <new>`, since after that the old lead's

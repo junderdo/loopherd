@@ -37,8 +37,8 @@ pub trait Gates: Sync {
     /// `herd`'s runs, oldest first, and a warning for each one that couldn't
     /// be read. A herd that never gated has none.
     fn read(&self, herd: &str) -> (Vec<GateRun>, Vec<String>);
-    /// Moves `old`'s runs to `new`; refuses when `new` has any.
-    fn rename(&self, old: &str, _new: &str) -> Result<Vec<Moved>> {
+    /// Moves `old`'s runs to `new`, as `step` says; refuses when `new` has any.
+    fn rename(&self, old: &str, _new: &str, _step: Step) -> Result<Vec<Moved>> {
         anyhow::bail!("this store can't rename {old}'s gate runs")
     }
     /// `herd`'s gate files there are, for a sweep; fails when one can't be checked.
@@ -154,22 +154,35 @@ pub trait Herds: Send + Sync {
     /// [`Herds::own_prompts`] gave; refuses one that neither sits in nor
     /// resolves to a file under the definitions' folder.
     fn delete(&self, stored: &Stored) -> Result<()>;
-    /// Makes `old`'s definition `new`'s, and each prompt file
+    /// Readies `old`'s definition to become `new`'s, and each prompt file
     /// [`Herds::own_prompts`] gives whose name starts with `old` one of
-    /// `new`'s, with the definition's references to it. Refuses, changing
-    /// nothing, when anything is where one goes. `home` expands a leading `~`.
-    fn rename(&self, old: &str, _new: &str, _home: &Path) -> Result<Renamed> {
+    /// `new`'s, holding every lock that takes, or takes up the same rename
+    /// where it was interrupted. Refuses when `old` has no definition, when
+    /// anything is where one goes, or while another rename is unfinished.
+    /// Changes nothing. `home` expands a leading `~`.
+    fn renaming(&self, old: &str, _new: &str, _home: &Path) -> Result<Box<dyn Renaming + '_>> {
         anyhow::bail!("this store can't rename {old}")
     }
 }
 
-/// What a [`Herds::rename`] did.
-pub struct Renamed {
-    /// The definition last.
-    pub moved: Vec<Moved>,
+/// A herd's rename as [`Herds::renaming`] readied it, holding the
+/// definitions' locks until dropped.
+pub trait Renaming {
+    /// Whether an earlier run of this rename was interrupted.
+    fn resumed(&self) -> bool;
+    /// Records that the rename has begun, so a run after an interruption resumes it.
+    fn begin(&mut self) -> Result<()>;
+    /// Moves the prompt files, then the definition, and makes the
+    /// definition's references to them follow. Returns what it moved.
+    fn apply(&mut self) -> Result<Vec<Moved>>;
+    /// Puts back what [`Renaming::apply`] did, all or part.
+    fn undo(&mut self) -> Result<()>;
+    /// Forgets that the rename began, once all of it is done or undone.
+    fn finish(&mut self) -> Result<()>;
+    /// The prompt files renamed, where they go.
+    fn prompts(&self) -> Vec<PathBuf>;
     /// Why each prompt file named for the herd kept its name.
-    pub kept: Vec<String>,
-    pub undo: Box<dyn FnOnce() -> Result<()>>,
+    fn kept(&self) -> &[String];
 }
 
 /// A prompt file init writes for a new herd.
@@ -283,8 +296,9 @@ pub trait Handoffs: Sync {
     fn refuse_links(&self, names: &[String]) -> Result<()>;
     /// Removes `name`'s own folder once empty; with `dry_run`, only says it would.
     fn remove_dir(&self, name: &str, dry_run: bool) -> Result<Emptied>;
-    /// Moves `from`'s handoffs, read or not, to `to`; refuses when `to` has any.
-    fn rename(&self, from: &str, _to: &str) -> Result<Vec<Moved>> {
+    /// Moves `from`'s handoffs, read or not, to `to`, as `step` says; refuses
+    /// when `to` has any.
+    fn rename(&self, from: &str, _to: &str, _step: Step) -> Result<Vec<Moved>> {
         anyhow::bail!("this store can't rename {from}'s handoffs")
     }
 }
@@ -302,19 +316,33 @@ impl std::fmt::Display for Moved {
     }
 }
 
+/// Which half of a rename a store is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Move nothing; refuse when anything is where a record goes.
+    Check,
+    /// Move what is still to move. What only its new place holds was moved
+    /// by a rename interrupted since, whose own check found that place empty.
+    Move,
+}
+
 /// Moves each file or folder there is from the first path of its pair to
-/// the second, all or none. Refuses, moving none, when anything is where
-/// one goes, whether or not there is one to move.
-pub fn move_all(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<Moved>> {
+/// the second, all or none, as `step` says. Refuses, moving none, when both
+/// are there.
+pub fn move_all(pairs: &[(PathBuf, PathBuf)], step: Step) -> Result<Vec<Moved>> {
     let mut there = vec![];
     for (from, to) in pairs {
-        if Stored::at(to)?.is_some() {
+        let here = Stored::at(from)?.is_some();
+        if (here || step == Step::Check) && Stored::at(to)?.is_some() {
             anyhow::bail!("refused: {} already exists", to.display());
         }
-        if Stored::at(from)?.is_some() {
+        if here {
             let (from, to) = (from.clone(), to.clone());
             there.push(Moved { from, to });
         }
+    }
+    if step == Step::Check {
+        return Ok(there);
     }
     for (done, moved) in there.iter().enumerate() {
         if let Err(e) = std::fs::rename(&moved.from, &moved.to) {
@@ -369,6 +397,11 @@ impl Stored {
         std::fs::remove_file(&self.0).with_context(|| format!("remove {self}"))
     }
 
+    /// Whether this is what is at `path`.
+    pub fn is_at(&self, path: &Path) -> bool {
+        self.0 == path
+    }
+
     /// Whether the file is still there, itself and not a symlink's target.
     pub fn exists(&self) -> Result<bool> {
         Ok(Stored::at(&self.0)?.is_some())
@@ -417,9 +450,11 @@ pub trait Paused: Sync {
     fn write(&self, herd: &str, since: &str, reason: Option<&str>) -> Result<()>;
     /// Lifts `herd`'s pause; false when it had none.
     fn remove(&self, herd: &str) -> Result<bool>;
-    /// Moves `old`'s pause, readable or not, to `new`; refuses when `new` is paused.
-    fn rename(&self, old: &str, _new: &str) -> Result<Vec<Moved>> {
-        anyhow::bail!("this store can't rename {old}'s pause")
+    /// Pauses `new` as `old` is, readable or not, if it is, leaving `old`
+    /// paused, for a rename to lift once no herd is `old`. With
+    /// [`Step::Check`], only refuses when `new` is paused.
+    fn copy(&self, old: &str, _new: &str, _step: Step) -> Result<Option<Moved>> {
+        anyhow::bail!("this store can't copy {old}'s pause")
     }
     /// `herd`'s pause for a sweep, readable or not; fails when it can't be checked.
     fn stored(&self, herd: &str) -> Result<Option<Stored>>;

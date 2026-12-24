@@ -307,14 +307,16 @@ pub trait Ledger {
     /// read fresh under the ledger lock, and renames `lead`'s entry, its
     /// earlier runs with it, from its first name to its second. Refuses,
     /// changing nothing, while any entry of `old` is not retired, or when
-    /// `new` has a run or the lead's new name an entry. Runs `before` while
-    /// holding the lock, once nothing refuses, and saves nothing when it
-    /// fails. Returns how many entries hold a run renamed.
+    /// `new` has a run, unless `resumed`, when those are the renamed herd's,
+    /// or the lead's new name an entry. Runs `before` while holding the lock,
+    /// once nothing refuses, and saves nothing when it fails. Returns how
+    /// many entries hold a run renamed.
     fn rename_herd(
         &mut self,
         old: &str,
         _new: &str,
         _lead: Option<(&str, &str)>,
+        _resumed: bool,
         _before: &mut dyn FnMut() -> Result<()>,
     ) -> Result<usize> {
         anyhow::bail!("this ledger can't rename {old}")
@@ -449,6 +451,7 @@ fn rename_herd_in(
     old: &str,
     new: &str,
     lead: Option<(&str, &str)>,
+    resumed: bool,
     before: &mut dyn FnMut() -> Result<()>,
 ) -> Result<usize> {
     let live = live_in_herd(entries, old);
@@ -456,7 +459,7 @@ fn rename_herd_in(
         anyhow::bail!("refused: not retired: {}", live.join(", "));
     }
     let taken = herd_runs(entries, new);
-    if let Some(name) = taken.gone.iter().chain(&taken.trimmed).next() {
+    if !resumed && let Some(name) = taken.gone.iter().chain(&taken.trimmed).next() {
         anyhow::bail!(
             "refused: {name} still holds a run of an earlier herd {new}; loopherd herd remove {new} clears it"
         );
@@ -710,11 +713,12 @@ impl Ledger for FileLedger {
         old: &str,
         new: &str,
         lead: Option<(&str, &str)>,
+        resumed: bool,
         before: &mut dyn FnMut() -> Result<()>,
     ) -> Result<usize> {
         let _lock = self.lock()?;
         let mut entries = self.load()?;
-        let held = rename_herd_in(&mut entries, old, new, lead, before)?;
+        let held = rename_herd_in(&mut entries, old, new, lead, resumed, before)?;
         if held > 0 {
             self.save(&entries)?;
         }
@@ -785,9 +789,10 @@ impl Ledger for MemLedger {
         old: &str,
         new: &str,
         lead: Option<(&str, &str)>,
+        resumed: bool,
         before: &mut dyn FnMut() -> Result<()>,
     ) -> Result<usize> {
-        rename_herd_in(&mut self.0, old, new, lead, before)
+        rename_herd_in(&mut self.0, old, new, lead, resumed, before)
     }
 
     fn remove(&mut self, name: &str) -> Result<()> {

@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 
 use crate::authority::{
-    Backed, Backups, Change, Created, HerdPrompt, Herds, NewHerdCheck, NoConfigDir, Renamed,
-    Stored, move_all, move_back,
+    Backed, Backups, Change, Created, HerdPrompt, Herds, Moved, NewHerdCheck, NoConfigDir,
+    Renaming, Step, Stored, move_all, move_back,
 };
 use crate::lock::Lock;
 
@@ -262,49 +262,180 @@ impl Herds for FileHerds {
 
     fn delete(&self, stored: &Stored) -> Result<()> {
         let _all = self.definitions_lock()?;
-        stored.delete_resolved(self.dir()?)
+        let dir = self.dir()?;
+        let begun = Unfinished::read(dir).ok().flatten();
+        stored.delete_resolved(dir)?;
+        // A later herd of either name isn't the one that rename left partway.
+        let of = |herd: &str| file_of(dir, herd).is_ok_and(|f| stored.is_at(&f));
+        match begun {
+            Some(begun) if of(&begun.old) || of(&begun.new) => Unfinished::remove(dir),
+            _ => Ok(()),
+        }
     }
 
-    fn rename(&self, old: &str, new: &str, home: &Path) -> Result<Renamed> {
-        let dir = self.dir()?.to_path_buf();
+    fn renaming(&self, old: &str, new: &str, home: &Path) -> Result<Box<dyn Renaming + '_>> {
+        let dir = self.dir()?;
         let (from, to) = (self.location(old)?, self.location(new)?);
+        let none = || format!("no herd {old}: no {}", from.display());
+        if self.stored(old)?.is_none() && Unfinished::read(dir)?.is_none() {
+            bail!(none());
+        }
         let _all = self.definitions_lock()?;
         let _prompts = self.prompts_lock()?;
-        // A target symlinked from another config dir is outside this folder's lock.
-        let target = fs::canonicalize(&from).with_context(|| format!("read {}", from.display()))?;
-        let _file = lock_beside(&target, self.lock_wait)?;
-        let original =
-            fs::read_to_string(&from).with_context(|| format!("read {}", from.display()))?;
-        let (mut pairs, kept) = prompts_to_rename(&dir, home, &from, old, new)?;
-        let text = refer_to_renamed(&original, &dir, home, &pairs)
-            .with_context(|| from.display().to_string())?;
-        pairs.push((from, to.clone()));
-        let moved = move_all(&pairs)?;
-        let edited = text.is_some();
-        if let Some(text) = text
-            && let Err(e) = replace(&to, &text)
-        {
-            return Err(match move_back(&moved) {
-                Ok(()) => e,
-                Err(left) => e.context(format!("{left:#}")),
-            });
-        }
-        let (lock, bound) = (dir.join(".herds.lock"), self.lock_wait);
-        let back = moved.clone();
-        let undo = move || {
-            let _all = wait_for(&lock, bound)?;
-            let text = if edited {
-                replace(&to, &original)
-            } else {
-                Ok(())
-            };
-            text.and(move_back(&back))
+        let resumed = match Unfinished::read(dir)? {
+            Some(begun) if begun.old == old && begun.new == new => Some(begun),
+            Some(begun) => bail!(
+                "refused: renaming {0} to {1} was interrupted; finish it first: \
+                 loopherd herd rename {0} {1}",
+                begun.old,
+                begun.new
+            ),
+            None => None,
         };
-        Ok(Renamed {
-            moved,
+        // Interrupted late, its definition is already `new`'s.
+        let here = match self.stored(old)? {
+            Some(_) => &from,
+            None if resumed.is_some() => &to,
+            None => bail!(none()),
+        };
+        if resumed.is_none() && self.stored(new)?.is_some() {
+            bail!("refused: {new} already has a herd file, {}", to.display());
+        }
+        // A target symlinked from another config dir is outside this folder's lock.
+        let target = fs::canonicalize(here).with_context(|| format!("read {}", here.display()))?;
+        let _file = lock_beside(&target, self.lock_wait)?;
+        let text = fs::read_to_string(here).with_context(|| format!("read {}", here.display()))?;
+        let is_resumed = resumed.is_some();
+        let (prompts, kept) = match resumed {
+            Some(begun) => (begun.prompts, vec![]),
+            None => prompts_to_rename(dir, home, here, old, new)?,
+        };
+        let edited = refer_to_renamed(&text, dir, home, &prompts)
+            .with_context(|| here.display().to_string())?;
+        let mut pairs = prompts.clone();
+        pairs.push((from, to.clone()));
+        if !is_resumed {
+            move_all(&pairs, Step::Check)?;
+        }
+        Ok(Box::new(FileRenaming {
+            dir,
+            to,
+            pairs,
             kept,
-            undo: Box::new(undo),
-        })
+            begun: Unfinished {
+                old: old.into(),
+                new: new.into(),
+                prompts,
+            },
+            resumed: is_resumed,
+            original: text,
+            edited,
+            moved: vec![],
+            _locks: [_all, _prompts, _file],
+        }))
+    }
+}
+
+/// The rename begun in a herds folder and not finished, kept there so a
+/// rerun can tell what it moved from what an earlier herd left.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Unfinished {
+    old: String,
+    new: String,
+    prompts: Vec<FromTo>,
+}
+
+impl Unfinished {
+    fn file(dir: &Path) -> PathBuf {
+        dir.join(".renaming.json")
+    }
+
+    /// The one in `dir`; none once neither name has a definition to finish with.
+    fn read(dir: &Path) -> Result<Option<Unfinished>> {
+        let file = Self::file(dir);
+        let text = match fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            text => text.with_context(|| format!("read {}", file.display()))?,
+        };
+        let begun: Unfinished =
+            serde_json::from_slice(&text).with_context(|| format!("parse {}", file.display()))?;
+        let defined = |herd| anyhow::Ok(Stored::at(&file_of(dir, herd)?)?.is_some());
+        let live = defined(&begun.old)? || defined(&begun.new)?;
+        Ok(live.then_some(begun))
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        let file = Self::file(dir);
+        let written = || format!("write {}", file.display());
+        let mut temp = tempfile::NamedTempFile::new_in(dir).with_context(written)?;
+        temp.write_all(&serde_json::to_vec(self)?)
+            .with_context(written)?;
+        temp.persist(&file).with_context(written)?;
+        Ok(())
+    }
+
+    fn remove(dir: &Path) -> Result<()> {
+        let file = Self::file(dir);
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed.with_context(|| format!("remove {}", file.display())),
+        }
+    }
+}
+
+/// A [`FileHerds::renaming`].
+struct FileRenaming<'a> {
+    dir: &'a Path,
+    to: PathBuf,
+    /// The prompt files, then the definition.
+    pairs: Vec<FromTo>,
+    kept: Vec<String>,
+    begun: Unfinished,
+    resumed: bool,
+    original: String,
+    /// The definition with its references following, when any has to.
+    edited: Option<String>,
+    moved: Vec<Moved>,
+    _locks: [Lock; 3],
+}
+
+impl Renaming for FileRenaming<'_> {
+    fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.begun.write(self.dir)
+    }
+
+    fn apply(&mut self) -> Result<Vec<Moved>> {
+        self.moved = move_all(&self.pairs, Step::Move)?;
+        if let Some(text) = &self.edited {
+            replace(&self.to, text)?;
+        }
+        Ok(self.moved.clone())
+    }
+
+    fn undo(&mut self) -> Result<()> {
+        let moved = std::mem::take(&mut self.moved);
+        let text = match self.edited.is_some() && !moved.is_empty() {
+            true => replace(&self.to, &self.original),
+            false => Ok(()),
+        };
+        move_back(&moved).and(text)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Unfinished::remove(self.dir)
+    }
+
+    fn prompts(&self) -> Vec<PathBuf> {
+        let prompts = self.begun.prompts.iter();
+        prompts.map(|(_, to)| to.clone()).collect()
+    }
+
+    fn kept(&self) -> &[String] {
+        &self.kept
     }
 }
 

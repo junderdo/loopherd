@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{self, Handoffs, Moved, NoConfigDir, Paused, Stored};
+use crate::authority::{self, Handoffs, Moved, NoConfigDir, Paused, Step, Stored};
 use crate::herd::{self, Paths};
 use crate::ledger::Ledger;
 use crate::report::Mailboxes;
@@ -201,10 +201,24 @@ impl Paused for FilePaused {
         }
     }
 
-    fn rename(&self, old: &str, new: &str) -> Result<Vec<Moved>> {
+    fn copy(&self, old: &str, new: &str, step: Step) -> Result<Option<Moved>> {
         refuse_non_herd(old)?;
         refuse_non_herd(new)?;
-        authority::move_all(&[(self.dir.join(old), self.dir.join(new))])
+        let (from, to) = (self.dir.join(old), self.dir.join(new));
+        if step == Step::Check {
+            if Stored::at(&to)?.is_some() {
+                bail!("refused: {} already exists", to.display());
+            }
+            return Ok(None);
+        }
+        match std::fs::read(&from) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => {
+                let pause = read.with_context(|| format!("read {}", from.display()))?;
+                write_whole(&self.dir, new, &pause)?;
+            }
+        }
+        Ok(Some(Moved { from, to }))
     }
 
     fn stored(&self, herd: &str) -> Result<Option<Stored>> {
@@ -435,11 +449,16 @@ fn resolve(paths: &Paths, herds: Herds, lines: &mut Vec<String>) -> Result<Vec<S
 
 /// Writes to a temp file and renames it, so a reader never sees half a pause.
 fn write(dir: &Path, herd: &str, record: &Record) -> Result<()> {
+    let text = serde_json::to_string(record)? + "\n";
+    write_whole(dir, herd, text.as_bytes())
+}
+
+/// Makes `herd`'s pause file hold `pause`, whole or not at all.
+fn write_whole(dir: &Path, herd: &str, pause: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let file = dir.join(herd);
     let temp = dir.join(format!(".{herd}.{}.tmp", std::process::id()));
-    std::fs::write(&temp, serde_json::to_string(record)? + "\n")
-        .with_context(|| format!("write {}", temp.display()))?;
+    std::fs::write(&temp, pause).with_context(|| format!("write {}", temp.display()))?;
     std::fs::rename(&temp, &file)
         .inspect_err(|_| _ = std::fs::remove_file(&temp))
         .with_context(|| format!("write {}", file.display()))
