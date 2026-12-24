@@ -297,13 +297,19 @@ impl Shared {
                 let mut state = phone::state(
                     self.log.as_ref(),
                     &self.hosts.publishers,
-                    holder.role,
+                    &self.trust,
+                    &holder,
                     since.as_deref(),
                 )?;
                 let (_, now) = self.authorize(head)?;
                 if now.role != holder.role {
-                    state =
-                        phone::state(self.log.as_ref(), &self.hosts.publishers, now.role, None)?;
+                    state = phone::state(
+                        self.log.as_ref(),
+                        &self.hosts.publishers,
+                        &self.trust,
+                        &now,
+                        None,
+                    )?;
                 }
                 http::reply_json(stream, 200, &state);
                 Ok(None)

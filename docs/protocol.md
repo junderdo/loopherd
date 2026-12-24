@@ -859,9 +859,11 @@ and never opens the log socket (D332).
   left out. `queue` is the herd file's settings; the tasks waiting to be fed
   aren't in the log (D332). An owner's reply also has each herd's
   `shepherd`, the name its file gives (`null` when it has no file that can
-  be read), and its `shepherd_messages` and `shepherd_replies`, as the fold keeps
-  them; an operator's leaves all three out. The page merges them into one
-  thread per shepherd and shows its latest 50 entries. With `?since=<version>` equal to the current version, the
+  be read), its `keeper`, `{"id": …, "name": …, "mine": …}`, the person whose
+  devices may claim its messages, `mine` when that is the phone's own person,
+  and its `shepherd_messages` and `shepherd_replies`, as the fold keeps
+  them; an operator's leaves all four out. The page merges them into one
+  thread per keeper and shepherd and shows its latest 50 entries. With `?since=<version>` equal to the current version, the
   server holds the reply until a herd's log moves or 25 seconds pass.
 - **`POST /v1/phone/herds/<herd>/requests`** takes
   `{"write_id": …, "request": {"verb": …, …}}` and appends the request

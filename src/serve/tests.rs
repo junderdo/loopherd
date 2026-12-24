@@ -393,16 +393,21 @@ fn the_case_twin_refusal_says_so() {
     );
 }
 
-fn journal_files(dir: &Path) -> Vec<String> {
+fn file_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| {
-            let extension = Path::new(name).extension();
-            extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
-        })
         .collect();
     names.sort();
+    names
+}
+
+fn journal_files(dir: &Path) -> Vec<String> {
+    let mut names = file_names(dir);
+    names.retain(|name| {
+        let extension = Path::new(name).extension();
+        extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
+    });
     names
 }
 
@@ -1244,12 +1249,10 @@ fn a_failing_log_answers_500_internal() {
 fn the_identity_is_written_whole_under_its_own_names() {
     let dir = TempDir::new().unwrap();
     Identity::load_or_create(dir.path()).unwrap();
-    let mut names: Vec<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["cert.pem", "identity.lock", "key.pem"]);
+    assert_eq!(
+        file_names(dir.path()),
+        ["cert.pem", "identity.lock", "key.pem"]
+    );
 }
 
 #[test]
@@ -1275,15 +1278,99 @@ fn first_starts_at_once_make_one_matching_pair() {
 }
 
 #[test]
-fn a_lone_key_beside_a_certificate_temp_is_called_a_failed_first_start() {
+fn an_older_binarys_temps_are_left_alone_by_a_first_start() {
     let dir = TempDir::new().unwrap();
+    let theirs = ["key.pem.tmp", "cert.pem.tmp"].map(|name| dir.path().join(name));
+    for temp in &theirs {
+        std::fs::write(temp, "theirs").unwrap();
+    }
     Identity::load_or_create(dir.path()).unwrap();
-    std::fs::rename(dir.path().join("cert.pem"), dir.path().join("cert.pem.tmp")).unwrap();
-    let refused = Identity::load_or_create(dir.path())
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(refused.contains("failed first start"), "{refused}");
+    for temp in &theirs {
+        assert_eq!(std::fs::read_to_string(temp).unwrap(), "theirs");
+    }
+}
+
+#[test]
+fn temps_a_killed_first_start_left_are_gone_after_the_next() {
+    let dir = TempDir::new().unwrap();
+    for name in ["key.pem", "cert.pem"] {
+        std::fs::write(dir.path().join(new_temp(name)), "half").unwrap();
+    }
+    Identity::load_or_create(dir.path()).unwrap();
+    assert_eq!(
+        file_names(dir.path()),
+        ["cert.pem", "identity.lock", "key.pem"]
+    );
+}
+
+/// A name a first start gives `name`'s temporary file.
+fn new_temp(name: &str) -> String {
+    format!("{name}.new-a1B2c3D4e5F6g7H8.tmp")
+}
+
+#[test]
+fn a_first_start_leaves_files_it_did_not_name_alone() {
+    let dir = TempDir::new().unwrap();
+    let backups = ["my-backup", "backup", "new-backup", "new-my-backup-of-it"]
+        .iter()
+        .flat_map(|aside| ["key.pem", "cert.pem"].map(|name| format!("{name}.{aside}.tmp")))
+        .map(|name| dir.path().join(name))
+        .collect::<Vec<_>>();
+    for backup in &backups {
+        std::fs::write(backup, "moved aside").unwrap();
+    }
+    Identity::load_or_create(dir.path()).unwrap();
+    for backup in &backups {
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "moved aside");
+    }
+}
+
+fn refused_start(dir: &Path) -> String {
+    Identity::load_or_create(dir).err().unwrap().to_string()
+}
+
+#[test]
+fn a_lone_half_beside_its_other_halfs_temp_is_called_a_failed_first_start_and_renaming_it_starts() {
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        for temp in [format!("{lost}.tmp"), new_temp(lost)] {
+            let dir = TempDir::new().unwrap();
+            let made = Identity::load_or_create(dir.path()).unwrap().fingerprint;
+            std::fs::rename(dir.path().join(lost), dir.path().join(&temp)).unwrap();
+            let refused = refused_start(dir.path());
+            assert!(
+                refused.contains(&format!("holds {kept} but not {lost}; {temp} beside it"))
+                    && refused.contains("failed first start")
+                    && refused.contains(&format!("rename it to {lost}")),
+                "{refused}"
+            );
+            std::fs::rename(dir.path().join(&temp), dir.path().join(lost)).unwrap();
+            let started = Identity::load_or_create(dir.path()).unwrap();
+            assert_eq!(started.fingerprint, made);
+        }
+    }
+}
+
+#[test]
+fn a_half_lost_after_a_good_start_is_to_be_restored_whatever_stale_temp_is_beside_it() {
+    let other = TempDir::new().unwrap();
+    Identity::load_or_create(other.path()).unwrap();
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        let whole = std::fs::read(other.path().join(lost)).unwrap();
+        for stale in [whole.as_slice(), b"half"] {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join(format!("{lost}.tmp")), stale).unwrap();
+            Identity::load_or_create(dir.path()).unwrap();
+            // As when an older binary made the pair after a start of this one was killed.
+            std::fs::write(dir.path().join(new_temp(lost)), stale).unwrap();
+            std::fs::remove_file(dir.path().join(lost)).unwrap();
+            let refused = refused_start(dir.path());
+            assert!(
+                refused.contains(&format!("holds {kept} but not {lost}; restore it"))
+                    && !refused.contains("failed first start"),
+                "{refused}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1298,7 +1385,8 @@ fn a_lone_certificate_or_key_refuses_start_and_is_left_as_it_was() {
             .unwrap()
             .to_string();
         assert!(
-            refused.contains(kept) && refused.contains(lost),
+            refused.contains(&format!("holds {kept} but not {lost}; restore it"))
+                && !refused.contains("failed first start"),
             "{refused}"
         );
         assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), before);
@@ -1762,6 +1850,29 @@ fn a_pairing_body_in_one_slow_tls_record_is_dropped_at_the_request_deadline() {
             .map(|byte| vec![byte])
             .collect()
     });
+}
+
+#[test]
+fn a_log_socket_takes_a_write_and_echoes_it_after_the_request_deadline() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    log.append("alpha", "a1", json!(1)).unwrap();
+    let timeout = Duration::from_millis(500);
+    let running = serve_with_request_timeout(dir.path(), log, TOKEN, timeout);
+    let mut socket = caught_up_socket(&running);
+    std::thread::sleep(timeout);
+
+    let write = json!({"type": "write", "write_id": "w1", "body": 2});
+    let ack = frame_after(&mut socket, write);
+    let echo: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+
+    assert_eq!(
+        [ack, echo],
+        [
+            json!({"type": "ack", "write_id": "w1", "seq": 2, "duplicate": false}),
+            json!({"type": "event", "seq": 2, "write_id": "w1", "body": 2}),
+        ]
+    );
 }
 
 #[test]
