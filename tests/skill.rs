@@ -1161,20 +1161,22 @@ fn the_lead_and_shepherd_state_the_herd_label_rules() {
     let home = tempfile::tempdir().unwrap();
     let lead = skill_section(home.path(), "lead");
     for rule in [
-        "every task you file, follow-ups included, carries your herd's `herd:` label, even when yours is the default herd",
-        "Your workers' claim re-checks that label",
+        "On a tracker with `herd:<name>` labels (D280), every task you file, follow-ups included, carries your herd's `herd:` label, even when yours is the default herd or the only one",
+        "If your worker prompt's claim step doesn't re-check that label, ask for that change",
         "Unblock dependents tracker-wide",
     ] {
         assert!(lead.contains(rule), "Lead misses {rule:?}: {lead}");
     }
+    assert!(!lead.contains("When herds share your tracker"), "{lead}");
     let shepherd = skill_section(home.path(), "shepherd");
     for rule in [
         "A task belongs to a herd by a `herd:<herd file name>` label",
         "the herd file that sets `default = true`",
         "A task changes herd by relabeling, only while unclaimed",
         "A task with two `herd:` labels matches no `source` and shows in `backlog`",
-        "re-checks that the task is still unclaimed and still matches its herd",
-        "A task a lead, groomer or worker files carries its herd's label",
+        "The worker prompt's claim step must re-check that the task is still unclaimed and still matches its herd, else report a `question`",
+        "`loopherd init` writes that only for GitHub issues; on other trackers, or in an older herd file, add it yourself",
+        "A task a lead, groomer or worker files carries its herd's label, even the default herd's or an only herd's",
         "its groomer may propose a `herd:` relabel",
         "Unblocking stays tracker-wide",
     ] {
