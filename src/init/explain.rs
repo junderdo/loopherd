@@ -9,8 +9,12 @@ The checkout the herd's members branch from and push to.
 Change it to set up a herd for a repo other than the one you're in.";
 
 pub const HERD_NAME: &str = "\
-Names the herd's file, its lead (lead-<name>) and its members (<name>-<n>).
+Names the herd's file, its lead (lead-<name>) and its groomer (groom-<name>).
 Change it when another herd has this name or you want a shorter one.";
+
+pub const MEMBER_PREFIX: &str = "\
+Starts each member's name, as in <prefix>-<n> or <prefix>-grill-<n>.
+Change it when another herd uses it or another short name fits better.";
 
 pub const TRACKER: &str = "\
 Where the herd finds issues to work: GitHub, markdown files in the repo, or
@@ -101,6 +105,7 @@ mod tests {
         for text in [
             REPO,
             HERD_NAME,
+            MEMBER_PREFIX,
             TRACKER,
             github(Kind::GitHub),
             github(Kind::Local),

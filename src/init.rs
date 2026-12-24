@@ -13,10 +13,12 @@ use crate::authority::HerdPrompt;
 use crate::context::Limit;
 use crate::herd::{self, MergeGuard, Paths, gh_account};
 use crate::worktree::{checkout_root, same_dir};
+use member_prefix::MemberPrefix;
 
 mod agents;
 mod ask;
 mod explain;
+pub(crate) mod member_prefix;
 mod rerun;
 mod tracker;
 
@@ -108,7 +110,7 @@ const LOCAL_CUT: &str = r#"      # A @TEMPLATE@ member name is "-@SUFFIX@" longe
         id = id_of(f)
         room += @CUT@
         if (length(id) + 1 + length(num[f]) > room - @CUT@) {
-          print "skipped " f ": the herd name leaves no room for its @SUFFIX@ name" > "/dev/stderr"
+          print "skipped " f ": the @ID_CUT_BY@ leaves no room for its @SUFFIX@ name" > "/dev/stderr"
           continue
         }
         id = id "-" num[f]
@@ -384,6 +386,8 @@ const NO_MERGED_NOTE: &str =
 pub struct Request<'a> {
     pub dir: &'a Path,
     pub herd: Option<&'a str>,
+    /// What each member's name starts with; the herd name's initials when unset.
+    pub member_prefix: Option<&'a str>,
     /// Empty to take the ones suggested by the repo's build files.
     pub checks: &'a [String],
     pub gh_account: Option<&'a str>,
@@ -495,6 +499,7 @@ struct GitHub {
 struct Herd {
     repo: PathBuf,
     name: String,
+    member_prefix: MemberPrefix,
     github: Option<GitHub>,
     tracker: tracker::Tracker,
     branch: String,
@@ -709,15 +714,29 @@ fn settle(
             Ok(name)
         },
     )?;
+    let recorded = match mode {
+        Mode::Diff => Recorded::read(paths, &name),
+        Mode::Write => None,
+    };
+    let member_prefix = match (&recorded, req.member_prefix) {
+        (Some(recorded), None) => recorded.member_prefix.clone(),
+        (_, given) => ask.value(
+            "Member prefix",
+            explain::MEMBER_PREFIX,
+            given,
+            Some(&member_prefix::default(&name)),
+            "",
+            |prefix| match member_prefix::parse(paths, &name, prefix) {
+                Err(e) if !ask.terminal => bail!("{e:#}; pass another --member-prefix"),
+                parsed => parsed,
+            },
+        )?,
+    };
     let batch_file = grill_batch_file(paths, &name);
     if mode == Mode::Write && req.with.contains(&Template::GrillBatch) {
         refuse_grill_batch_prompt(paths, &batch_file)?;
     }
     let herd_file = paths.definitions.location(&name)?;
-    let recorded = match mode {
-        Mode::Diff => Recorded::read(paths, &name),
-        Mode::Write => None,
-    };
     let choice = match req.tracker {
         None if mode == Mode::Diff
             && tracker::read(&repo.join(tracker::TRACKER_DOC))?.is_none() =>
@@ -984,47 +1003,32 @@ fn settle(
             ask.terminal || recorded.as_ref().is_some_and(|r| r.groom),
         )?;
     // A local source cuts each id to fit; elsewhere the name must hold a 6-digit number.
-    let research_name_fits =
-        tracker.kind == tracker::Kind::Local || name.len() + "-research-".len() + 6 <= 32;
-    let no_room = format!(
-        "the herd name {name} leaves no room for wayfinding members' names, \
-         {name}-research-<number>, in 32 characters; a herd with wayfinding takes a name \
-         of at most 16"
-    );
+    let no_room = |template, role| match tracker.kind {
+        tracker::Kind::Local => None,
+        _ => member_prefix.no_room(&name, template, role),
+    };
+    let no_wayfinding = no_room("wayfinding", "research");
     let with_wayfinding = req.with.contains(&Template::Wayfinding);
-    if with_wayfinding && !research_name_fits {
-        bail!("{no_room}");
+    if let Some(why) = &no_wayfinding {
+        if with_wayfinding {
+            bail!("{why}");
+        }
+        if recorded.as_ref().is_some_and(|r| r.wayfinding) {
+            dropped.push(("wayfinding", why.clone()));
+        }
     }
-    if ask.terminal && !research_name_fits {
-        eprintln!("No wayfinding template: {no_room}.");
-    }
-    if !research_name_fits && recorded.as_ref().is_some_and(|r| r.wayfinding) {
-        dropped.push(("wayfinding", no_room));
-    }
-    let wayfinding = research_name_fits
+    let wayfinding = no_wayfinding.is_none()
         && ask.yes(
             "Add a wayfinding template, for research, domain and prototype tasks?",
             explain::WAYFINDING,
             with_wayfinding.then_some(true),
             ask.terminal || recorded.as_ref().is_some_and(|r| r.wayfinding),
         )?;
-    // A local source cuts each id to fit, as it does for wayfinding.
-    let no_grill_batch = match tracker.kind {
-        tracker::Kind::Local => None,
-        _ if name.len() + "-grill-batch-".len() + 6 > 32 => Some(format!(
-            "the herd name {name} leaves no room for grill-batch members' names, \
-             {name}-grill-batch-<number>, in 32 characters; a herd with grill-batch takes a \
-             name of at most 13"
-        )),
-        _ => None,
-    };
+    let no_grill_batch = no_room("grill-batch", "grill-batch");
     let with_grill_batch = req.with.contains(&Template::GrillBatch);
     if let Some(why) = &no_grill_batch {
         if with_grill_batch {
             bail!("no grill-batch template: {why}");
-        }
-        if ask.terminal {
-            eprintln!("No grill-batch template: {why}.");
         }
         if recorded.as_ref().is_some_and(|r| r.grill_batch) {
             dropped.push(("grill-batch", why.clone()));
@@ -1140,6 +1144,7 @@ fn settle(
     Ok(Herd {
         repo,
         name,
+        member_prefix,
         github,
         tracker,
         branch,
@@ -1358,7 +1363,7 @@ fn parse_branch(branch: &str) -> Result<String> {
     Ok(branch.to_string())
 }
 
-/// The lead and members are lead-<herd> and <herd>-<n>, both [a-z][a-z0-9_-]{0,31}.
+/// The lead is lead-<herd>, which must match [a-z][a-z0-9_-]{0,31}.
 fn herd_name(name: &str) -> Result<String> {
     let mut chars = name.chars();
     let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -1367,7 +1372,7 @@ fn herd_name(name: &str) -> Result<String> {
     if !valid {
         bail!(
             "{name:?} can't name a herd: it needs a lowercase letter then at most 26 of \
-             a-z, 0-9, _ and -, to name its lead and members; pass --herd <name>"
+             a-z, 0-9, _ and -, to name its lead; pass --herd <name>"
         );
     }
     Ok(name.to_string())
@@ -1516,11 +1521,12 @@ fn summary(herd: &Herd) -> String {
         None => NO_MERGED_NOTE,
     };
     format!(
-        "\nHerd {name}:\n  repo    {repo}\n  {branch}\n  \
+        "\nHerd {name}:\n  repo    {repo}\n  members {prefix}-<n>\n  {branch}\n  \
          max     {max} workers at once\n  lead    {lead}\n  limit   {limit}\n  checks  {checks}\n  \
          groom   {groom}\n  wayfinding {wayfinding}\n  grill-batch {grill_batch}\n  \
          also    grill (attended)\n{also}{no_merged}",
         name = herd.name,
+        prefix = herd.member_prefix.of(&herd.name),
         repo = herd.repo.display(),
         max = herd.max,
         lead = match (herd.lead, herd.merge_guard) {
@@ -1582,8 +1588,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         "git fetch -q origin {branch} 2>/dev/null || git fetch -q origin {branch} || exit\n"
     );
     let git_ref = format!("origin/{branch}");
-    // Leaves room for "<herd>-" in a member name of at most 32 characters.
-    let id_room = (32 - name.len() - 1).to_string();
+    let id_room = herd.member_prefix.id_room(name).to_string();
     let (slug, account) = match github {
         Some(github) => (github.slug.as_str(), github.account.as_str()),
         None => ("", ""),
@@ -1676,6 +1681,8 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         ("FETCH", &fetch),
         ("REF", &git_ref),
         ("ID_ROOM", &id_room),
+        ("ID_CUT_BY", herd.member_prefix.cut_by()),
+        ("MEMBER_PREFIX", &herd.member_prefix.text),
         ("TASK", &task),
         ("FILL_IN", FILL_IN),
         ("HANDED_IN", github_text("PR link", "branch")),
@@ -1802,7 +1809,7 @@ fn rendered(paths: &Paths, herd: &Herd) -> Result<Rendered> {
         false => String::new(),
     };
     let local_print = match routed {
-        true => local_routed_print(herd.wayfinding, herd.grill_batch),
+        true => local_routed_print(herd),
         false => LOCAL_PRINT.to_string(),
     };
     let local_claimable = match herd.grill_batch {
@@ -2092,6 +2099,7 @@ fn settle_existing(paths: &Paths, herd: &str, with: &[Template]) -> Result<Herd>
     let req = Request {
         dir: &repo,
         herd: Some(herd),
+        member_prefix: None,
         // No template's prompt names checks, so a herd without readable ones still renders.
         checks: &["true".to_string()],
         gh_account: account.as_deref(),
@@ -2877,7 +2885,8 @@ fn check_lines(checks: &[&str]) -> String {
 
 /// The local source's routing: grill-batch ahead of the wayfinding words, each
 /// routed template's id cut by its longer member name.
-fn local_routed_print(wayfinding: bool, grill_batch: bool) -> String {
+fn local_routed_print(herd: &Herd) -> String {
+    let (wayfinding, grill_batch) = (herd.wayfinding, herd.grill_batch);
     let mut routes = vec![];
     routes.extend(grill_batch.then_some(LOCAL_GRILL_BATCH_ROUTE));
     if wayfinding {
@@ -2895,7 +2904,12 @@ fn local_routed_print(wayfinding: bool, grill_batch: bool) -> String {
     for (_, template, suffix, cut) in cuts.iter().filter(|(on, ..)| *on) {
         text.push_str(&fill(
             LOCAL_CUT,
-            &[("TEMPLATE", template), ("SUFFIX", suffix), ("CUT", cut)],
+            &[
+                ("TEMPLATE", template),
+                ("SUFFIX", suffix),
+                ("CUT", cut),
+                ("ID_CUT_BY", herd.member_prefix.cut_by()),
+            ],
         ));
     }
     text.push_str(LOCAL_ROUTED_TAIL);
@@ -3003,10 +3017,11 @@ fn grill_batch(
             LOCAL_BATCH_WAIT,
         ),
     };
+    let prefix = &herd.member_prefix.text;
     let member_name = match herd.tracker.kind {
         // A plain local id ends in its issue's number, so no plain name ends in -grill-batch.
-        tracker::Kind::Local => "{herd}-{id}-grill-batch",
-        tracker::Kind::GitHub | tracker::Kind::Other => "{herd}-grill-batch-{number}",
+        tracker::Kind::Local => format!("{prefix}-{{id}}-grill-batch"),
+        tracker::Kind::GitHub | tracker::Kind::Other => format!("{prefix}-grill-batch-{{number}}"),
     };
     let done = fill(done, values);
     let checks = check_lines(&[&done, value(values, "MERGED")]);
@@ -3031,7 +3046,7 @@ fn grill_batch(
         values,
         &[
             ("GRILL_KEY", key),
-            ("GRILL_BATCH_NAME", member_name),
+            ("GRILL_BATCH_NAME", &member_name),
             ("BATCH_PARAMS", params),
             ("BATCH_CHECKS", &checks),
             ("BATCH_PROMPT", &prompt_file),
@@ -3068,17 +3083,24 @@ fn wayfinding(issue: &str, kind: tracker::Kind, values: &[(&str, &str)]) -> Stri
         tracker::Kind::Local => LOCAL_WAYFINDING,
         tracker::Kind::Other => OTHER_WAYFINDING,
     };
+    let prefix = value(values, "MEMBER_PREFIX");
     let (issue_name, name) = match kind {
         // A plain local id ends in its issue's number, so no plain name ends in -research.
-        tracker::Kind::Local => ("name = \"{herd}-{id}\"", "name = \"{herd}-{id}-research\""),
-        _ => ("name = \"{herd}-", "name = \"{herd}-research-"),
+        tracker::Kind::Local => (
+            format!("name = \"{prefix}-{{id}}\""),
+            format!("name = \"{prefix}-{{id}}-research\""),
+        ),
+        _ => (
+            format!("name = \"{prefix}-"),
+            format!("name = \"{prefix}-research-"),
+        ),
     };
     let (settings, _) = issue
         .split_once("prompt = '''")
         .expect("the issue template has a prompt");
     let settings = settings
         .replacen("[template.issue]", "[template.wayfinding]", 1)
-        .replacen(issue_name, name, 1)
+        .replacen(&issue_name, &name, 1)
         .replacen("branch = \"{type}/", "branch = \"docs/", 1);
     format!("{settings}{}", fill(prompt, values))
 }
@@ -3638,6 +3660,7 @@ pub fn feed_label(paths: &Paths, herd: &str) -> Option<String> {
 
 /// The answers an earlier init left in its herd file, for `--diff` to render with.
 struct Recorded {
+    member_prefix: MemberPrefix,
     lead: bool,
     merge_guard: Option<MergeGuard>,
     max: Option<u64>,
@@ -3703,7 +3726,16 @@ impl Recorded {
         let account = (herd.get("gh_account").and_then(toml::Value::as_str))
             .map(String::from)
             .or(literal);
+        let source = (herd.get("queue"))
+            .and_then(|q| q.get("source"))
+            .and_then(toml::Value::as_str);
         Some(Recorded {
+            member_prefix: MemberPrefix::recorded(
+                issue
+                    .and_then(|t| t.get("name"))
+                    .and_then(toml::Value::as_str),
+                source,
+            ),
             checks_reworded: checks.len() != items.len(),
             account,
             branch,

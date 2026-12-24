@@ -474,7 +474,7 @@ fn after_user(old: &toml_edit::Value, edit: &gh_account::GhAccount) -> Option<to
     (new.as_str() == Some(edited.as_str())).then_some(new)
 }
 
-/// A local source cuts each id to fit; elsewhere `<herd>-grill-batch-<number>`
+/// A local source cuts each id to fit; elsewhere `<prefix>-grill-batch-<number>`
 /// must. Not for a herd whose tracker can't be read, which init couldn't render it for.
 fn grill_batch(herd: &Herd) -> State {
     match local_tracker(herd) {
@@ -502,7 +502,7 @@ fn grill_batch_non_answers(herd: &Herd) -> State {
     table_prompt(herd, &["template", "grill-batch"], edit)
 }
 
-/// A local source cuts each id to fit; elsewhere `<herd>-research-<number>` must.
+/// A local source cuts each id to fit; elsewhere `<prefix>-research-<number>` must.
 fn wayfinding(herd: &Herd) -> State {
     match local_tracker(herd) {
         Some(true) => template(herd, "wayfinding"),
@@ -633,9 +633,14 @@ fn local_tracker(herd: &Herd) -> Option<bool> {
     (herd.local_tracker)(&expand_home(repo, &herd.paths.home))
 }
 
-/// Whether `<herd>-<role>-<number>` takes a member name for a 6-digit task number.
+/// Whether `<prefix>-<role>-<number>`, with the prefix `herd`'s members have,
+/// takes a member name for a 6-digit task number.
 fn member_name_fits(herd: &Herd, role: &str) -> bool {
-    crate::spawn::validate_name(&format!("{}-{role}-000000", herd.name)).is_ok()
+    let issue_name = table_at(herd.doc, &["template", "issue"])
+        .and_then(|t| t.get("name"))
+        .and_then(Item::as_str);
+    let prefix = crate::init::member_prefix::in_use(herd.name, issue_name);
+    crate::spawn::validate_name(&format!("{prefix}-{role}-000000")).is_ok()
 }
 
 /// Not for a herd whose groomer, groom-<herd>, can't take a member name.

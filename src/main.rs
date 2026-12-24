@@ -1089,6 +1089,11 @@ struct InitArgs {
     /// Defaults to the repo's directory name.
     #[arg(long)]
     herd: Option<String>,
+    /// What each member's name starts with, as in <PREFIX>-<n>: at most 13
+    /// characters. Defaults to the herd name's initials (my-game-herd gives
+    /// mgh), or its first 3 characters when it is one word.
+    #[arg(long, value_name = "PREFIX")]
+    member_prefix: Option<String>,
     /// A command workers run before calling their work done; repeatable.
     /// Suggested from Cargo.toml and package.json when not given.
     #[arg(long = "check", value_name = "CMD", num_args = 1..)]
@@ -5856,6 +5861,7 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
     let req = init::Request {
         dir: &dir,
         herd: args.herd.as_deref(),
+        member_prefix: args.member_prefix.as_deref(),
         checks: &args.checks,
         gh_account: args.gh_account.as_deref(),
         github: args.repo.as_deref(),
