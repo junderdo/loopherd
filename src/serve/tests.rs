@@ -1765,6 +1765,29 @@ fn a_pairing_body_in_one_slow_tls_record_is_dropped_at_the_request_deadline() {
 }
 
 #[test]
+fn a_log_socket_takes_a_write_and_echoes_it_after_the_request_deadline() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(bodies));
+    log.append("alpha", "a1", json!(1)).unwrap();
+    let timeout = Duration::from_millis(500);
+    let running = serve_with_request_timeout(dir.path(), log, TOKEN, timeout);
+    let mut socket = caught_up_socket(&running);
+    std::thread::sleep(timeout);
+
+    let write = json!({"type": "write", "write_id": "w1", "body": 2});
+    let ack = frame_after(&mut socket, write);
+    let echo: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+
+    assert_eq!(
+        [ack, echo],
+        [
+            json!({"type": "ack", "write_id": "w1", "seq": 2, "duplicate": false}),
+            json!({"type": "event", "seq": 2, "write_id": "w1", "body": 2}),
+        ]
+    );
+}
+
+#[test]
 fn an_open_socket_closes_when_the_devices_file_cannot_be_read() {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
