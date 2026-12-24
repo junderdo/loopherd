@@ -9318,6 +9318,77 @@ mod tests {
     }
 }
 
+/// The commands that pass [`NO_HOOKS`], each against a hook that would run without it.
+#[cfg(test)]
+mod hooks_off_tests {
+    use super::testing::*;
+    use super::*;
+
+    /// Plants `hook` in `hooks`; it touches the returned path when it runs.
+    fn plant_hook(root: &Path, hooks: &Path, hook: &str) -> PathBuf {
+        let ran = root.join("hook-ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", ran.display());
+        std::fs::create_dir_all(hooks).unwrap();
+        #[cfg(unix)]
+        crate::test_fakes::executable(&hooks.join(hook), script);
+        #[cfg(windows)]
+        std::fs::write(hooks.join(hook), script).unwrap();
+        ran
+    }
+
+    #[test]
+    fn a_gate_runs_no_hook_left_in_its_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let sha = head(&repo);
+        let gate = merge_with_base(&repo, "gate", &sha, None).unwrap().path;
+        let ran = plant_hook(root.path(), &gate.join(".git/hooks"), "post-checkout");
+
+        merge_with_base(&repo, "gate", &sha, None).unwrap();
+
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        git_in(&gate, &["checkout", "--quiet", "--detach", &sha]);
+        assert!(ran.exists(), "the hook runs with hooks on");
+    }
+
+    #[test]
+    fn catching_up_a_linked_worktree_runs_no_hook_of_the_main_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let (kept, answer) = behind_origin(root.path(), linked_worktree(&repo, "feat/x"));
+        let behind = head(&kept);
+        let ran = plant_hook(root.path(), &repo.join(".git/hooks"), "post-merge");
+
+        ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert_eq!(head(&kept), answer);
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        git_in(&kept, &["reset", "--quiet", "--hard", &behind]);
+        git_in(&kept, &["merge", "--quiet", "--ff-only", &answer]);
+        assert!(ran.exists(), "the hook runs with hooks on");
+    }
+
+    #[test]
+    fn git_in_a_borrowed_clone_runs_no_hook() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let borrowed = Borrowed::new(&repo, &clone).unwrap();
+        let hooks = borrowed.dir.path().join("hooks");
+        let ran = plant_hook(root.path(), &hooks, "post-checkout");
+        let checkout = ["checkout", "--quiet", "--detach"];
+
+        borrowed.git(&checkout).unwrap();
+
+        assert!(!ran.exists(), "a hook ran with hooks off");
+        let on = format!("core.hooksPath={}", hooks.display());
+        borrowed
+            .git(&[&["-c", on.as_str()][..], &checkout].concat())
+            .unwrap();
+        assert!(ran.exists(), "the hook runs with hooks on");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::testing::{git, *};
@@ -9373,6 +9444,32 @@ mod windows_tests {
         assert!(ran.exists());
     }
 
+    /// Its first checkout keeps hooks on, for git-lfs to install the
+    /// `pre-push` that uploads a member's LFS objects (D248).
+    #[test]
+    fn a_new_clone_of_an_lfs_repo_gets_git_lfs_own_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("asset.bin"), "a large asset\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        commit(&repo, "asset");
+        push_head(&repo, "main");
+
+        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(clone.join("asset.bin")).unwrap(),
+            "a large asset\n"
+        );
+        let pre_push = std::fs::read_to_string(clone.join(".git/hooks/pre-push")).unwrap();
+        assert!(pre_push.contains("git lfs pre-push"), "{pre_push}");
+    }
+
     #[test]
     fn hooks_stay_off_with_an_exe_hook_in_a_real_nul_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -9398,14 +9495,15 @@ mod windows_tests {
             "a hook ran with hooks off: {:#}",
             off.unwrap_err()
         );
+        let bare = [&["-c", "core.hooksPath=NUL"][..], &checkout].concat();
         assert!(
-            git(
-                repo,
-                &[&["-c", "core.hooksPath=NUL"][..], &checkout].concat()
-            )
-            .is_err(),
+            git(repo, &bare).is_err(),
             "the hook runs from a relative NUL"
         );
+        // A copy of whoami may refuse without a message, so what shows the
+        // failure was the hook's is that it goes when the hook does.
+        std::fs::remove_file(nul.join("post-checkout.exe")).unwrap();
+        git(repo, &bare).unwrap();
     }
 
     #[test]
