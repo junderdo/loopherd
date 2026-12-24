@@ -2849,6 +2849,7 @@ fn c() {}
         ("restart.rs", "take"),
         ("restart.rs", "revive_mark"),
         ("restart.rs", "clears"),
+        ("restart.rs", "noted"),
         // The view panes open on this host, for revive to reopen.
         ("view_pane/restore.rs", "views_dir"),
         // Those views' panes, which revive must not resume a member in.
@@ -2875,6 +2876,8 @@ fn c() {}
         // The restart claims revive holds while it prompts a lead.
         ("revive.rs", "restart_lock"),
         ("revive.rs", "waiter_lock"),
+        // The note of a timed-out restart's /clear, kept beside those claims.
+        ("revive.rs", "forget_clear"),
         // A lead's watch lock, which its status reads, and the dir it is in.
         ("broker.rs", "status"),
         ("watch.rs", "in_state"),

@@ -228,6 +228,10 @@ pub fn revive(
                                 .into(),
                         );
                     }
+                    // It runs the session recorded, not one an unseen /clear left it in.
+                    if let Err(e) = forget_clear(req, &record.name) {
+                        warnings.push(format!("a timed-out restart's /clear stays noted: {e:#}"));
+                    }
                     match ledger.started(&*req.mailboxes, &record.name, SystemTime::now(), true) {
                         Ok(uncleared) => warnings.extend(uncleared),
                         Err(e) => warnings.push(format!("no start entry in its mailbox: {e:#}")),
@@ -402,6 +406,10 @@ fn restart_lock(req: &ReviveRequest, name: &str) -> Result<Option<Lock>> {
         true => restart::take(&req.paths.state, name, "restart"),
         false => restart::take_for_revive(&req.paths.state, name),
     }
+}
+
+fn forget_clear(req: &ReviveRequest, name: &str) -> Result<()> {
+    restart::forget_clear(&req.paths.state, name)
 }
 
 fn restarted(
@@ -3934,6 +3942,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn after_a_timed_out_restart_a_member_revive_resumed_is_not_taken_as_cleared() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut member = record("w-1", cwd.path());
+        member.pane_id = "w1:p4".into();
+        member.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
+        let mut ledger = ledger([member]);
+        let req = request();
+        hand_off(&req, "w-1", None);
+        let alive = herdr().with_live_agent(Some("w-1"), Some("sess-w-1"), "w1:p4");
+        restart_unmoved(&alive, &mut ledger, &req, "w-1", false).unwrap_err();
+        let noted = req.paths.state.join("restarts/w-1.cleared");
+        assert!(noted.exists());
+
+        let (out, code) = run(&herdr(), &mut ledger, &req);
+
+        assert!(out.starts_with("resumed w-1 "), "{out}");
+        assert_eq!(code, 0, "{out}");
+        assert!(!noted.exists());
     }
 
     #[test]

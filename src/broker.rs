@@ -5913,7 +5913,7 @@ mod tests {
         let restart = Op::Restart {
             name: "lh-1".into(),
             force: false,
-            resume_only: false,
+            resume_only: true,
         };
         for op in [release_op("lh-1", false), restart] {
             world.client().call(&op).unwrap();
@@ -5942,7 +5942,7 @@ mod tests {
                 requests::Request::Restart {
                     member: "lh-1".into(),
                     force: false,
-                    resume_only: false,
+                    resume_only: true,
                     lead,
                 },
             ]
@@ -6269,6 +6269,11 @@ mod tests {
                     force: false,
                     resume_only: false,
                 },
+                Op::Restart {
+                    name: target.into(),
+                    force: false,
+                    resume_only: true,
+                },
                 Op::Read {
                     name: target.into(),
                     lines: 40,
@@ -6296,17 +6301,19 @@ mod tests {
             }
         }
         world.add(member("lh-1", Some("h")));
-        let forced = Op::Restart {
-            name: "lh-1".into(),
-            force: true,
-            resume_only: false,
-        };
-        assert_eq!(
-            format!("{:#}", world.client().call(&forced).unwrap_err()),
-            "lead-h's broker refused restart: restart --force skips the checks that a member is \
-             finished since its handoff, so the human forces a restart; restart it once its stop \
-             reads finished"
-        );
+        for resume_only in [false, true] {
+            let forced = Op::Restart {
+                name: "lh-1".into(),
+                force: true,
+                resume_only,
+            };
+            assert_eq!(
+                format!("{:#}", world.client().call(&forced).unwrap_err()),
+                "lead-h's broker refused restart: restart --force skips the checks that a member is \
+                 finished since its handoff, so the human forces a restart; restart it once its stop \
+                 reads finished"
+            );
+        }
 
         world.retire("lead-h");
         let (_, herdr) = serving.join().unwrap();
@@ -6352,6 +6359,11 @@ mod tests {
                 name: "grill-1".into(),
                 force: false,
                 resume_only: false,
+            },
+            Op::Restart {
+                name: "grill-1".into(),
+                force: false,
+                resume_only: true,
             },
             retire_op("grill-1", true, false),
             release_op("grill-1", false),

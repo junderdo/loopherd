@@ -478,7 +478,8 @@ enum Command {
         own: bool,
         /// Skip the /clear and send only the handoff prompt, setting the handoff
         /// aside and recording the start, for a pane a timed-out restart left
-        /// showing a cleared session.
+        /// showing a cleared session. Refuses, without --force, when nothing
+        /// shows a /clear came first.
         #[arg(long, conflicts_with = "own")]
         resume_prompt_only: bool,
     },
