@@ -75,6 +75,9 @@ installs, or finds nothing new, it runs the installed binary's
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
 
+After an update, restart `loopherd authority serve` and `loopherd host` on
+each machine that runs them, or the old binary keeps running.
+
 ## Windows
 
 In PowerShell, with [Git for Windows](https://git-scm.com/downloads/win)
