@@ -1,5 +1,5 @@
 //! The prefix init names a herd's members with, `<prefix>-<key>`: asked once
-//! and written into each template's `name` (D486).
+//! and written into each template's `name` (D487).
 
 use anyhow::{Result, bail};
 
