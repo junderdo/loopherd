@@ -30,23 +30,29 @@ that handed off on `<herd> drained` may then be forced:
   re-arm if its watch is down.
 - For a drained lead, the human runs `loopherd restart <name> --force`
   only when it shows no work since the revive, checked right before
-  forcing: `resume` said its watch isn't running; `loopherd reports --all
-  <name>` shows its `handoff` before the revive's `start`, and after that
-  `start` at least one stop and nothing else, each a bare `finished` (not
-  `error …; finished`), with no report of its own; `loopherd reports
-  --all --herd <herd> --since '<the revive's start time, as printed>'`
-  shows no worker `start` (its drained herd had no open worker for the
-  revive to resume); its handoff file is still there; and `loopherd
-  status` shows it idle or done. `--since` keeps the whole printed
-  minute, so a `start` printed in the revive's minute may predate it;
-  count it anyway. These can't see a merge or a `tell` it sent, so read
-  its pane (`loopherd read <name> --lines 1000`, the most `read` shows)
-  for either since the revive, which the revive's prompt marks: the read
-  must hold `You were revived after a restart` and no merge or `tell`
-  after its first occurrence; a read without that text doesn't reach the
-  revive, so leave the lead. A drained lead that fails any of these is
-  working on its old context: leave it, or `loopherd tell` it to re-arm
-  if its watch is down.
+  forcing: `resume` said its watch isn't running; `loopherd reports
+  --all <name>` shows that its last `handoff` before the revive's
+  `start` is its drain handoff, and after that `start` at least one stop
+  and nothing else, each a bare `finished` (not `error …; finished`),
+  with no report of its own; `loopherd reports --all --herd <herd>
+  --since '<the revive's start time, as printed>'` shows no worker
+  `start` (its drained herd had no open worker for the revive to
+  resume); its handoff file is still there; and `loopherd status` shows
+  it idle or done. `--since` keeps the whole printed minute, so a
+  `start` printed in the revive's minute may predate it; count it
+  anyway. The drain handoff's text doesn't start `for revive:`, and a
+  `done` follows it, as `<herd> drained` asks. If its Stop hook then
+  asked for the handoff again, the reports read `handoff`, `done`,
+  `handoff`, and the last one counts. A handoff without that `done`,
+  such as one written while getting ready for a revive, isn't a drain's,
+  so the lead fails this check. These can't see a merge or a `tell` it
+  sent, so read its pane (`loopherd read <name> --lines 1000`, the most
+  `read` shows) for either since the revive, which the revive's prompt
+  marks: the read must hold `You were revived after a restart` and no
+  merge or `tell` after its first occurrence; a read without that text
+  doesn't reach the revive, so leave the lead. A drained lead that fails
+  any of these is working on its old context: leave it, or `loopherd
+  tell` it to re-arm if its watch is down.
 
 With the plugin's startup
 revive on, this follows every herdr restart without anyone running
