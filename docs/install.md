@@ -317,8 +317,9 @@ To run a herd's members on another machine, install loopherd there the same
 way, with herdr and Claude Code, then pair it with the herd's authority:
 
 ```bash
-# on the herd's host, with `loopherd authority serve` running
-loopherd authority pair
+# on the herd's host
+loopherd authority serve       # keep running; needs [authority] listen in config.toml
+loopherd authority pair        # in another terminal: prints the join command
 
 # on the new machine: the command pair printed, then the code it asks for
 loopherd authority join https://<host>:<port> --pin <sha256>
@@ -326,6 +327,8 @@ loopherd host                  # keep running while this machine has members
 loopherd doctor                # its authority check says the host answers
 ```
 
+`serve` refuses to start without an address: [set where it
+listens](authority.md#2-set-where-it-listens) first, or pass `--listen`.
 `join` refuses while the new machine has live members of its own herds.
 [Hosting a herd's authority](authority.md) covers the host's `serve`, the
 other person's credentials, and WSL2's networking.

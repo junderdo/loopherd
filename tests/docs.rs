@@ -154,10 +154,12 @@ fn install_hook_beside_a_settings_file_updates_references_keeping_the_humans_and
     assert!(again.contains("already up to date"), "{again}");
 }
 
+/// The subcommands a `--help` lists, none for a command without any.
 fn subcommands(help: &str) -> Vec<String> {
-    help.split_once("Commands:\n")
-        .unwrap()
-        .1
+    let Some((_, listed)) = help.split_once("Commands:\n") else {
+        return Vec::new();
+    };
+    listed
         .lines()
         .take_while(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
@@ -166,26 +168,93 @@ fn subcommands(help: &str) -> Vec<String> {
         .collect()
 }
 
+/// The long flags a `--help` lists as options, not those its prose mentions.
 fn long_flags(help: &str) -> Vec<String> {
-    help.split_whitespace()
-        .filter(|word| word.starts_with("--") && *word != "--help")
-        .map(|word| word.trim_end_matches(',').to_string())
+    help.lines()
+        .filter_map(|line| line.split_whitespace().find(|word| !is_short_flag(word)))
+        .filter(|word| word.starts_with("--") && *word != "--help" && *word != "--version")
+        .map(str::to_string)
         .collect()
+}
+
+fn is_short_flag(word: &str) -> bool {
+    word.len() == 3 && word.starts_with('-') && word.ends_with(',')
+}
+
+/// Every command under `command`, nested ones included, with its flags.
+fn commands_under(home: &Path, command: &str) -> Vec<(String, Vec<String>)> {
+    let mut args: Vec<&str> = command.split(' ').collect();
+    args.push("--help");
+    subcommands(&stdout(&loopherd(home, &args)))
+        .into_iter()
+        .flat_map(|name| {
+            let nested = format!("{command} {name}");
+            let mut args: Vec<&str> = nested.split(' ').collect();
+            args.push("--help");
+            let flags = long_flags(&stdout(&loopherd(home, &args)));
+            let mut all = vec![(nested.clone(), flags)];
+            all.extend(commands_under(home, &nested));
+            all
+        })
+        .collect()
+}
+
+/// Whether `text` holds `name` whole: `--host` isn't in `--hostname`.
+fn names(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        !text[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// The table row whose first cell has `command` at the start of a code span.
+fn row<'a>(tour: &'a str, command: &str) -> Option<&'a str> {
+    tour.lines()
+        .filter(|line| line.starts_with("| "))
+        .find(|line| {
+            let cell = line[2..].split(" | ").next().unwrap();
+            names(cell, &format!("`{command}"))
+        })
+}
+
+/// What the tour misses: a row for each command (the hooks Claude and herdr
+/// run are named under `## Hooks` instead), and each authority flag in its
+/// own command's row.
+fn tour_gaps(tour: &str, commands: &[String], authority: &[(String, Vec<String>)]) -> Vec<String> {
+    let hooks = tour.split_once("## Hooks").map_or("", |(_, hooks)| hooks);
+    let mut gaps = Vec::new();
+    for command in commands {
+        let found = match command.ends_with("-hook") && command != "install-hook" {
+            true => names(hooks, &format!("`{command}")),
+            false => row(tour, command).is_some(),
+        };
+        if !found {
+            gaps.push(command.clone());
+        }
+    }
+    for (command, flags) in authority {
+        let Some(row) = row(tour, command) else {
+            gaps.push(command.clone());
+            continue;
+        };
+        for flag in flags.iter().filter(|flag| !names(row, flag)) {
+            gaps.push(format!("{command} {flag}"));
+        }
+    }
+    gaps
 }
 
 #[test]
 fn the_authority_doc_names_every_authority_command_and_flag() {
     let home = tempfile::tempdir().unwrap();
     let doc = stdout(&loopherd(home.path(), &["docs", "authority"]));
-    let commands = subcommands(&stdout(&loopherd(home.path(), &["authority", "--help"])));
+    let commands = commands_under(home.path(), "authority");
     assert!(commands.len() >= 5, "{commands:?}");
-    for command in commands {
-        let usage = format!("loopherd authority {command}");
-        assert!(doc.contains(&usage), "the authority doc misses `{usage}`");
-        let help = stdout(&loopherd(home.path(), &["authority", &command, "--help"]));
-        for flag in long_flags(&help) {
+    for (command, flags) in commands {
+        let usage = format!("loopherd {command}");
+        assert!(names(&doc, &usage), "the authority doc misses `{usage}`");
+        for flag in flags {
             assert!(
-                doc.contains(&flag),
+                names(&doc, &flag),
                 "the authority doc misses {command}'s {flag}"
             );
         }
@@ -193,30 +262,41 @@ fn the_authority_doc_names_every_authority_command_and_flag() {
 }
 
 #[test]
-fn the_tour_names_every_command_and_every_authority_command_and_flag() {
+fn the_tour_has_a_row_for_every_command_and_each_authority_flag_in_its_own() {
     let home = tempfile::tempdir().unwrap();
     let tour = stdout(&loopherd(home.path(), &["docs", "tour"]));
     let commands = subcommands(&stdout(&loopherd(home.path(), &["--help"])));
     assert!(commands.len() >= 40, "{commands:?}");
-    for command in commands {
-        assert!(
-            tour.contains(&format!("`{command}")),
-            "the tour misses `{command}`"
+    let authority = commands_under(home.path(), "authority");
+    let set = authority
+        .iter()
+        .find(|(command, _)| command == "authority people set");
+    assert_eq!(set.unwrap().1, ["--role", "--github"]);
+    assert_eq!(tour_gaps(&tour, &commands, &authority), [""; 0]);
+
+    // Without its own mention or row, each of these is a gap, wherever else
+    // the tour names it.
+    for (command, flag) in [
+        ("authority join", "--host"),
+        ("authority join", "--pin"),
+        ("authority people set", "--role"),
+    ] {
+        let own = row(&tour, command).unwrap();
+        let without = tour.replace(own, &own.replace(flag, "--gone"));
+        assert_eq!(
+            tour_gaps(&without, &commands, &authority),
+            [format!("{command} {flag}")]
         );
     }
-    let help = stdout(&loopherd(home.path(), &["authority", "--help"]));
-    for command in subcommands(&help) {
-        assert!(
-            tour.contains(&format!("`authority {command}")),
-            "the tour misses `authority {command}`"
-        );
-        let help = stdout(&loopherd(home.path(), &["authority", &command, "--help"]));
-        for flag in long_flags(&help) {
-            assert!(
-                tour.contains(&flag),
-                "the tour misses authority {command}'s {flag}"
-            );
+    for command in [
+        "pr", "lead", "herd", "retire", "release", "prompt", "gate", "report",
+    ] {
+        let mut without = tour.clone();
+        while let Some(own) = row(&without, command).map(str::to_string) {
+            without = without.replace(&own, "");
         }
+        let gaps = tour_gaps(&without, &commands, &authority);
+        assert!(gaps.contains(&command.to_string()), "{command}: {gaps:?}");
     }
 }
 
