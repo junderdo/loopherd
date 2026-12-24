@@ -2868,7 +2868,8 @@ fn herdr_checks(
             vec![unreached(Err(e), install)],
             Some(RESTART_HERDR),
             None,
-            herdr.socket(),
+            // Asking again has no time limit, and this herdr just failed.
+            herdr.unasked_socket(),
         ),
     }
 }

@@ -1634,6 +1634,10 @@ impl Herdr for FakeHerdr {
         Ok(self.loopherd_plugin.clone().filter(|_| id == "loopherd"))
     }
 
+    fn unasked_socket(&self) -> Option<PathBuf> {
+        self.socket.clone()
+    }
+
     fn socket(&self) -> Option<PathBuf> {
         self.called();
         self.socket.clone()
