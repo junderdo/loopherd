@@ -863,13 +863,18 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
         true => unlocked_edits(ctx, &repo, &merged, &sha, &lead.herd, member.as_deref()).or_else(
             // A gate checks another checkout; a loopherd it runs isn't a request this broker serves.
             || {
-                crate::feed::run_commands(
+                // Logged on the clone's disk: a full temp dir would lose the output that says so.
+                let failure = crate::feed::run_commands(
                     &commands,
                     &merged.path,
+                    &merged.path.join(".git"),
                     &[BROKER_ENV],
                     GATE_COMMAND_TIMEOUT,
-                )
-                .map(|(why, tail)| format!("{why}{tail}"))
+                )?;
+                let disks = [std::env::temp_dir(), merged.path.clone()]
+                    .map(|dir| (crate::platform::free_space(&dir), dir));
+                let full = full_disk(failure.out_of_space, &disks).unwrap_or_default();
+                Some(format!("{}{full}{}", failure.why, failure.tail))
             },
         ),
     };
@@ -899,6 +904,29 @@ fn gate(ctx: &mut Ctx, rev: &str, base: Option<&str>, sink: &mut dyn Sink) -> Re
             Ok(1)
         }
     }
+}
+
+/// Free space below which a failed gate's disk counts as full, whatever its output says.
+const FULL_BELOW: u64 = 64 << 20;
+
+/// What a failed gate says when a disk it used was full: its output said so,
+/// or one of `disks`, each a dir and the bytes free there, has almost none left.
+fn full_disk(said: bool, disks: &[(Option<u64>, PathBuf)]) -> Option<String> {
+    let full = said
+        || disks
+            .iter()
+            .any(|(free, _)| free.is_some_and(|free| free < FULL_BELOW));
+    let free: Vec<String> = disks
+        .iter()
+        .filter_map(|(free, dir)| Some(format!("{} MiB in {}", (*free)? >> 20, dir.display())))
+        .collect();
+    full.then(|| {
+        format!(
+            "; the disk is full, so this may not be the commit's fault: \
+             free some space and gate it again (free now: {})",
+            free.join(", ")
+        )
+    })
 }
 
 fn checked_line(sha: &str, base: &str, base_sha: &str) -> String {
@@ -13150,6 +13178,50 @@ mod tests {
         );
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_gate_that_ran_out_of_disk_says_so_even_when_its_output_s_tail_does_not() {
+        let command = "echo 'write: No space left on device'; seq 40; exit 101";
+        let (world, repo) = gating_world(&[command]);
+        let pr = push_file(&world, "feat/x", "from-pr");
+        let serving = world.serve(FakeHerdr::new(&[]));
+
+        let (out, _, code) = world.client().call(&gate(&pr)).unwrap();
+
+        assert_eq!(code, 1);
+        let (first, tail) = out.split_once('\n').unwrap();
+        assert!(
+            first.contains(&format!(
+                ": failed: `{command}` exit 101; the disk is full, so this may not be \
+                 the commit's fault: free some space and gate it again (free now: "
+            )),
+            "{out}"
+        );
+        let clone = crate::worktree::worktree_path(&repo, "loopherd-gate-lead-h");
+        for dir in [std::env::temp_dir(), clone] {
+            assert!(
+                first.contains(&format!(" MiB in {}", dir.display())),
+                "{out}"
+            );
+        }
+        assert!(!tail.contains("No space left"), "{out}");
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_failed_gate_blames_a_disk_only_when_its_output_does_or_one_has_almost_no_room() {
+        let disks = |tmp: Option<u64>| [(tmp, "/tmp".into()), (Some(5 << 30), "/repos/g".into())];
+
+        assert_eq!(full_disk(false, &disks(Some(1 << 30))), None);
+        assert_eq!(full_disk(false, &disks(None)), None);
+        let full = full_disk(false, &disks(Some(3 << 20))).unwrap();
+        assert!(
+            full.ends_with("(free now: 3 MiB in /tmp, 5120 MiB in /repos/g)"),
+            "{full}"
+        );
+        assert!(full_disk(true, &disks(Some(1 << 30))).is_some());
     }
 
     #[test]

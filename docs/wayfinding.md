@@ -493,6 +493,7 @@ says; it checks open PRs.
 | [D482](decisions/D482.md) | From LH-1603, refines D411 item 2. A joined `herd get` waits 15 seconds for the herd's host, not 10 minutes, then fails saying the host isn't answering and to start `loopherd host` there; refused at once for a host that isn't connected, it says the same; it never answers from the synced herd file. |
 | [D483](decisions/D483.md) | From LH-1618, amends D417 item 4 and D476 item 1: `release` judges a reservation's age by the earlier of its own clock and the authority's, which `serve` sends as `now` in `GET /v1/herds`, and never clears one dated ahead of that; a host's clock 30 minutes behind every clock `release` reads is an accepted gap. |
 | [D484](decisions/D484.md) | From LH-1638, refines D423: a request's answer keeps a full commit SHA, a UUID and loopherd's write IDs unless its text mentions a credential, and still redacts 24 to 39 hex digits; a URL with a credential keeps its scheme, host, path and plain parameters, in notifications too; `serve` and `loopherd host` exit with code 1 naming the panic when their host loop dies, for a supervisor to restart. |
+| [D485](decisions/D485.md) | From LH-1599. Amends D149. Gate builds stay in the gate's clone, and a review's `CARGO_TARGET_DIR` is `target/review/pr<n>` in the reviewing lead's or shepherd's checkout, not `/tmp`. A failed gate says when the disk is full, from its whole output or the free space left, and keeps its log in its clone's `.git`. |
 
 ## Emerging model
 

@@ -1724,11 +1724,12 @@ pub fn run_after_merge(
         let (line, text) = match run_commands(
             &pending.commands,
             &pending.repo,
+            &std::env::temp_dir(),
             &[],
             req.after_merge_timeout,
         ) {
             None => ("ok".to_string(), "after_merge ok".to_string()),
-            Some((why, tail)) => {
+            Some(Failure { why, tail, .. }) => {
                 if fed.code == 0 {
                     fed.code = 1;
                 }
@@ -1756,23 +1757,42 @@ pub fn run_after_merge(
 const TAIL_LINES: usize = 20;
 const TAIL_BYTES: usize = 4000;
 
+/// How the first of [`run_commands`]'s commands to fail failed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Failure {
+    /// The command and its exit.
+    pub why: String,
+    /// The last lines of its output, as [`tail`] gives them.
+    pub tail: String,
+    /// Whether its output, all of it, says it ran out of disk space.
+    pub out_of_space: bool,
+}
+
 /// Runs `commands` in order in `repo`, without the environment variables
-/// `unset`, stopping at the first failure, which it returns as the command
-/// and its exit, and the last lines of its output.
+/// `unset`, stopping at the first failure. Their output goes to a log in
+/// `logs`, deleted at the end.
 pub(crate) fn run_commands(
     commands: &[String],
     repo: &Path,
+    logs: &Path,
     unset: &[&str],
     timeout: Duration,
-) -> Option<(String, String)> {
+) -> Option<Failure> {
     // A file rather than a pipe, so a command killed at the timeout still leaves its output.
     let log = match tempfile::Builder::new()
         .prefix("loopherd-after-merge-")
         .suffix(".log")
-        .tempfile()
+        .tempfile_in(logs)
     {
         Ok(log) => log,
-        Err(e) => return Some((format!("could not create its log: {e}"), String::new())),
+        Err(e) => {
+            let why = format!("could not create its log: {e}");
+            return Some(Failure {
+                out_of_space: says_out_of_space(why.as_bytes()),
+                why,
+                tail: String::new(),
+            });
+        }
     };
     for command in commands {
         let script = format!("exec >\"$LOOPHERD_AFTER_MERGE_LOG\" 2>&1\n{command}");
@@ -1794,12 +1814,29 @@ pub(crate) fn run_commands(
             Err(e) => format!("could not run in {}: {e:#}", repo.display()),
         };
         let end = read_end(log.path()).unwrap_or_default();
-        return Some((
-            format!("`{command}` {why}"),
-            tail(&String::from_utf8_lossy(&end)),
-        ));
+        return Some(Failure {
+            why: format!("`{command}` {why}"),
+            tail: tail(&String::from_utf8_lossy(&end)),
+            out_of_space: std::fs::File::open(log.path())
+                .is_ok_and(|log| says_out_of_space(std::io::BufReader::new(log))),
+        });
     }
     None
+}
+
+/// Whether a line of `output` holds the system's message for a full disk or
+/// a used-up disk quota.
+fn says_out_of_space(mut output: impl std::io::BufRead) -> bool {
+    const MESSAGES: [&str; 2] = ["No space left on device", "Disk quota exceeded"];
+    let mut line = vec![];
+    while output.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if MESSAGES.iter().any(|message| text.contains(message)) {
+            return true;
+        }
+        line.clear();
+    }
+    false
 }
 
 /// The file's last `2 * TAIL_BYTES` bytes: enough for [`tail`], whose cut
@@ -2002,15 +2039,24 @@ mod shell_tests {
         let repo = tempfile::tempdir().unwrap();
         let commands = ["true".to_string(), "echo out; echo err >&2; exit 4".into()];
 
-        let failed = run_commands(&commands, repo.path(), &[], Duration::from_secs(20));
+        let logs = tempfile::tempdir().unwrap();
+        let failed = run_commands(
+            &commands,
+            repo.path(),
+            logs.path(),
+            &[],
+            Duration::from_secs(20),
+        );
 
         assert_eq!(
             failed,
-            Some((
-                "`echo out; echo err >&2; exit 4` exit 4".to_string(),
-                "\nout\nerr".to_string()
-            ))
+            Some(Failure {
+                why: "`echo out; echo err >&2; exit 4` exit 4".into(),
+                tail: "\nout\nerr".into(),
+                out_of_space: false,
+            })
         );
+        assert_eq!(std::fs::read_dir(logs.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -169,6 +169,10 @@ shepherd`.
    builds under one directory per PR, `<scratch>/pr<n>/`, where `<scratch>`
    is your session's own temp directory: its detached worktrees, its build
    target dirs and any copies (mutation runs), so one removal cleans up.
+   When `df <scratch>` shows a `tmpfs`, which big builds fill for every
+   program on the machine, its build target dirs go on disk instead, where
+   the project's docs say or else in a git-ignored folder of your checkout,
+   one per PR; remove that one whenever you remove `<scratch>/pr<n>/`.
    Have it write its findings to `<scratch>/pr<n>/review-<round>.md`,
    each with severity (blocking, minor or nit), failure scenario and
    file:line, and return only one line: `pass <head sha>: <m> minor, <k>

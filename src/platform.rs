@@ -148,6 +148,30 @@ pub fn can_write(path: &Path) -> io::Result<()> {
     tempfile::tempfile_in(path).map(drop)
 }
 
+/// The bytes this user can still write to the disk holding `path`; `None`
+/// when it can't be read, and on Windows, where nothing asks yet.
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs is plain data, for which all zeroes is a valid value.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: statvfs reads a C string and fills a struct, both the call borrows.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        // The field types differ between Linux and macOS.
+        #[allow(clippy::unnecessary_cast)]
+        return Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64));
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Creates `dir` and any missing parents, each owner-only (0700).
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
