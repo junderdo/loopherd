@@ -662,7 +662,9 @@ fn lead_clone(repo: &Path, worktree: &Path) {
 }
 
 /// Removes a member's clone, then retires and closes it, which drops the trust
-/// loopherd gave the clone in the human's Claude config.
+/// loopherd gave the clone in the human's Claude config. Fails the test when
+/// the clone is left or retire couldn't drop its trust; an exiting Claude can
+/// still write the entry back afterwards.
 struct RetireMember {
     state: PathBuf,
     config: PathBuf,
@@ -683,12 +685,101 @@ impl RetireMember {
 
 impl Drop for RetireMember {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.worktree);
-        let _ = retire_close(&self.state, &self.config, &self.name);
+        // A test that stopped before its member started has none to retire.
+        let recorded = std::fs::read_to_string(self.state.join("loopherd/ledger.json"))
+            .is_ok_and(|ledger| ledger.contains(&format!("\"{}\"", self.name)));
+        let retire = || {
+            let out = retire_close(&self.state, &self.config, &self.name);
+            let said = [out.stdout, out.stderr]
+                .map(|said| String::from_utf8_lossy(&said).into_owned())
+                .concat();
+            let trust_left = said.contains("warning: Claude's trust in ");
+            match trust_left || recorded && !out.status.success() {
+                true => Err(said),
+                false => Ok(said),
+            }
+        };
+        let removed = remove_and_retire(&self.worktree, std::time::Duration::from_secs(10), retire);
         if let Some(container) = self.worktree.parent() {
             let _ = std::fs::remove_dir(container);
         }
+        // A second panic while the test unwinds would abort the whole run.
+        match removed {
+            Err(left) if std::thread::panicking() => eprintln!("{left}"),
+            removed => removed.unwrap(),
+        }
     }
+}
+
+/// Removes the clone at `worktree` and runs `retire`, which returns what it said, until
+/// `retire` succeeds and the clone is still gone after it: a child outliving its member's tab
+/// can fail the removal or put files back, and retire keeps the trust of a clone it finds
+/// there. Err says what is left after `patience`.
+fn remove_and_retire(
+    worktree: &Path,
+    patience: std::time::Duration,
+    retire: impl Fn() -> Result<String, String>,
+) -> Result<(), String> {
+    let given_up = std::time::Instant::now() + patience;
+    loop {
+        let removed = std::fs::remove_dir_all(worktree);
+        let said = retire();
+        if worktree.symlink_metadata().is_err() && said.is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= given_up {
+            let (Ok(said) | Err(said)) = said;
+            return Err(format!(
+                "{} or Claude's trust in it is left (removing it: {removed:?}); retire said:\n{said}",
+                worktree.display()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_clone_a_child_puts_back_before_the_retire_is_removed_and_retired_again() {
+    let root = tempfile::tempdir().unwrap();
+    let clone = root.path().join("clone");
+    std::fs::create_dir(&clone).unwrap();
+    // As retire does, revokes the trust only when it finds the clone gone.
+    let trusted = std::cell::Cell::new(true);
+    let retires = std::cell::Cell::new(0);
+    let retire = || {
+        retires.set(retires.get() + 1);
+        if retires.get() < 3 {
+            std::fs::create_dir_all(clone.join("straggler")).unwrap();
+        }
+        if clone.exists() {
+            return Ok("kept it: uncommitted or untracked changes\n".to_string());
+        }
+        trusted.set(false);
+        Ok("worktree already gone\n".to_string())
+    };
+
+    remove_and_retire(&clone, std::time::Duration::from_secs(10), retire).unwrap();
+
+    assert!(!clone.exists());
+    assert!(!trusted.get());
+}
+
+#[test]
+fn a_clone_that_never_stays_gone_or_trust_that_wont_revoke_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let clone = root.path().join("clone");
+    let kept = || {
+        std::fs::create_dir_all(&clone).unwrap();
+        Ok("kept it: uncommitted or untracked changes\n".to_string())
+    };
+    let untrusting = || Err("warning: Claude's trust in it is left: no lock\n".to_string());
+
+    let clone_left = remove_and_retire(&clone, std::time::Duration::ZERO, kept).unwrap_err();
+    let trust_left = remove_and_retire(&clone, std::time::Duration::ZERO, untrusting).unwrap_err();
+
+    assert!(clone_left.ends_with("retire said:\nkept it: uncommitted or untracked changes\n"));
+    assert!(trust_left.contains("no lock"), "{trust_left}");
+    assert!(!clone.exists());
 }
 
 /// Whether doctor finds the sandbox able to start and to block Unix sockets.
@@ -1556,6 +1647,8 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
     let settings = config.join(format!("sandbox/{name}.json"));
     let mcp = config.join(format!("sandbox/{name}.mcp.json"));
     let entry = ledger_entry(state.path(), &name);
+    // `_retired` removes this path, so one `add` recorded elsewhere would outlive the test.
+    assert_eq!(entry["worktree"], worktree.to_str().unwrap(), "{entry}");
     let args = entry["claude_args"].as_array().unwrap();
     assert!(
         args.contains(&settings.display().to_string().into()),
