@@ -13580,8 +13580,57 @@ fn a_rerun_moves_the_account_in_a_herd_written_before_pushes_said_https_only() {
     assert!(!comments.contains("acme with"), "{comments}");
 }
 
-/// `tests/fixtures/init/v0.2.11/` holds what v0.2.11's `init` wrote: that
-/// tag's own fixtures, with the grill prompt they leave out.
+/// What `tests/fixtures/init/v0.2.11/<tracker>-<shape>.txt` holds, one file per
+/// tracker and shape: the herds directory v0.2.11's own `init` wrote with these
+/// flags. No shape has groom alone: it adds the `[template.groom]` that
+/// every-template has and leaves the queue as it was.
+const V0_2_TRACKERS: [(&str, &[&str]); 3] = [
+    ("github", &[]),
+    ("local", &["--tracker", "local"]),
+    ("other", &OTHER),
+];
+const V0_2_SHAPES: [(&str, &[&str]); 4] = [
+    ("without-wayfinding", &[]),
+    ("with-wayfinding", &["--with", "wayfinding"]),
+    ("with-grill-batch", &["--with", "grill-batch"]),
+    ("every-template", &WITH_EVERY_TEMPLATE),
+];
+
+/// Holds the fixtures to a real v0.2.11. Build one from its tag and run
+/// `LOOPHERD_V0_2_11=<its binary> cargo test --test init v0_2_fixtures -- --ignored`.
+#[test]
+#[ignore = "needs a v0.2.11 binary in LOOPHERD_V0_2_11"]
+fn the_v0_2_fixtures_are_what_v0_2_init_writes() {
+    let v0_2 = std::env::var("LOOPHERD_V0_2_11").expect("LOOPHERD_V0_2_11, a v0.2.11 binary");
+    let version = Command::new(&v0_2).arg("--version").output().unwrap();
+    assert_eq!(text(&version.stdout).trim(), "loopherd 0.2.11");
+    for (tracker, tracker_args) in V0_2_TRACKERS {
+        for (shape, with) in V0_2_SHAPES {
+            let fixture = Fixture::new(&["acme"]);
+            // Its [lead_defaults] holds a switch v0.2.11 refuses.
+            fs::remove_file(fixture.config().join("config.toml")).unwrap();
+
+            let out = fixture.run(
+                Command::new(&v0_2)
+                    .arg("init")
+                    .args(Fixture::CHECKS)
+                    .args(tracker_args)
+                    .args(with),
+            );
+
+            assert_ok(&out);
+            let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/init/v0.2.11/{tracker}-{shape}.txt"));
+            assert_eq!(
+                fixture.herd_files(),
+                fs::read_to_string(&golden).unwrap(),
+                "{tracker}-{shape}"
+            );
+        }
+    }
+}
+
+/// Puts the herd in `v0.2.11/<golden>` where v0.2.11's `init` wrote it.
 fn write_v0_2_herd(fixture: &Fixture, golden: &str) {
     fs::create_dir_all(fixture.herds()).unwrap();
     fixture.write_herd_fixture(&format!("v0.2.11/{golden}"));
@@ -13632,5 +13681,180 @@ fn a_local_herd_v0_2_init_wrote_still_loads_and_feeds() {
              widgets: 0 would retire, 3 would add, 1 skipped, 0 errors\n",
             "{golden}"
         );
+    }
+}
+
+#[test]
+fn a_github_herd_v0_2_init_wrote_still_routes_what_its_templates_take() {
+    for (shape, issues, fed) in [
+        (
+            "with-wayfinding",
+            WAYFINDING_ISSUES,
+            "would add widgets-7 (template issue)\n\
+             would add widgets-research-13 (template wayfinding)\n\
+             would add widgets-research-14 (template wayfinding)\n\
+             skipped: no slot widgets-research-15\n\
+             widgets: 0 would retire, 3 would add, 1 skipped, 0 errors\n",
+        ),
+        (
+            "with-grill-batch",
+            GRILL_BATCH_ISSUES,
+            "would add widgets-7 (template issue)\n\
+             would add widgets-grill-batch-21 (template grill-batch)\n\
+             would add widgets-25 (template issue)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+        ),
+        (
+            "every-template",
+            GRILL_BATCH_ISSUES,
+            "would add widgets-7 (template issue)\n\
+             would add widgets-grill-batch-21 (template grill-batch)\n\
+             would add widgets-research-25 (template wayfinding)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+        ),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fixture.gh_json("issues.json", issues);
+        write_v0_2_herd(&fixture, &format!("github-{shape}.txt"));
+
+        let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+
+        assert_ok(&feed);
+        assert_eq!(text(&feed.stdout), fed, "{shape}");
+    }
+}
+
+#[test]
+fn a_local_herd_v0_2_init_wrote_still_routes_what_its_templates_take() {
+    for (shape, fed) in [
+        (
+            "with-wayfinding",
+            "would add widgets-f-01 (template issue)\n\
+             would add widgets-research-f-03 (template wayfinding)\n\
+             would add widgets-f-04 (template issue)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+        ),
+        (
+            "with-grill-batch",
+            "would add widgets-f-01 (template issue)\n\
+             would add widgets-grill-batch-f-02 (template grill-batch)\n\
+             would add widgets-grill-batch-f-03 (template grill-batch)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+        ),
+        (
+            "every-template",
+            "would add widgets-f-01 (template issue)\n\
+             would add widgets-grill-batch-f-02 (template grill-batch)\n\
+             would add widgets-grill-batch-f-03 (template grill-batch)\n\
+             widgets: 0 would retire, 3 would add, 0 skipped, 0 errors\n",
+        ),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        let env = fixture.push_local_issues(LOCAL_GRILL_ISSUES);
+        write_v0_2_herd(&fixture, &format!("local-{shape}.txt"));
+
+        let feed = fixture.loopherd_with(&env, &["feed", "widgets", "--dry-run"]);
+
+        assert_ok(&feed);
+        assert_eq!(text(&feed.stdout), fed, "{shape}");
+    }
+}
+
+/// Its `source` is empty until the human fills it in, so no feed runs before.
+#[test]
+fn an_other_herd_v0_2_init_wrote_still_feeds_once_its_source_is_filled_in() {
+    let issue = ("issue 7 feat tdd add", "widgets-7 (template issue)");
+    let wayfinding = (
+        "wayfinding 8 docs research survey",
+        "widgets-research-8 (template wayfinding)",
+    );
+    let grill_batch = (
+        "grill-batch 9 docs grilling pick",
+        "widgets-grill-batch-9 (template grill-batch)",
+    );
+    for (shape, tasks) in [
+        ("without-wayfinding", &[("7 feat tdd add", issue.1)][..]),
+        ("with-wayfinding", &[issue, wayfinding]),
+        ("with-grill-batch", &[issue, grill_batch]),
+        ("every-template", &[issue, wayfinding, grill_batch]),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        write_v0_2_herd(&fixture, &format!("other-{shape}.txt"));
+        let herds = text(&fixture.loopherd(&["herds"]).stdout);
+        assert_eq!(
+            herds.lines().next(),
+            Some(
+                "invalid widgets.toml: queue: source is empty; \
+                 set the shell command that prints the ready tasks"
+            ),
+            "{shape}: {herds}"
+        );
+        let lines: String = tasks.iter().map(|(line, _)| format!(" '{line}'")).collect();
+        let source = toml::Value::from(format!("printf '%s\\n'{lines}"));
+        let file = fixture.herds().join("widgets.toml");
+        let herd = fs::read_to_string(&file).unwrap();
+        fs::write(
+            &file,
+            herd.replace("source = \"\"\n", &format!("source = {source}\n")),
+        )
+        .unwrap();
+
+        assert_ok(&fixture.loopherd(&["herds"]));
+        let feed = fixture.loopherd(&["feed", "widgets", "--dry-run"]);
+        assert_ok(&feed);
+        let adds: String = tasks
+            .iter()
+            .map(|(_, member)| format!("would add {member}\n"))
+            .collect();
+        assert_eq!(
+            text(&feed.stdout),
+            format!(
+                "{adds}widgets: 0 would retire, {} would add, 0 skipped, 0 errors\n",
+                tasks.len()
+            ),
+            "{shape}"
+        );
+    }
+}
+
+#[test]
+fn a_herd_v0_2_init_wrote_with_every_template_still_adds_its_groomer_and_live_grill() {
+    for (tracker, id, path) in [
+        ("github", "7", &[][..]),
+        ("local", "f-07", &[".scratch/f/issues/07-pick.md"]),
+        ("other", "7", &[]),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        executable(
+            &fixture.gh_dir().join("herdr"),
+            "#!/bin/sh\ncase \"$*\" in\n\
+             'status server --json') echo '{\"running\":true,\"version\":\"9.9.9\",\"socket\":\"/run/stub/herdr.sock\"}' ;;\n\
+             'agent list') echo '{\"result\": {\"agents\": []}}' ;;\n\
+             'workspace list') echo '{\"result\": {\"workspaces\": [{\"workspace_id\": \"w1\", \"label\": \"widgets\"}]}}' ;;\n\
+             *) exit 64 ;;\nesac\n",
+        );
+        write_v0_2_herd(&fixture, &format!("{tracker}-every-template.txt"));
+        fill_in_the_source(&fixture);
+        // As a shepherd outside herdr would, name the workspace.
+        let file = fixture.herds().join("widgets.toml");
+        let herd = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("workspace = \"widgets\"\n{herd}")).unwrap();
+
+        let grill = [&["grill", id, "pick"], path].concat();
+        for (args, member) in [
+            (&["groom"][..], "name groom-widgets\nbranch none\n".into()),
+            (
+                &grill,
+                format!("name widgets-grill-{id}\nbranch docs/{id}-pick\n"),
+            ),
+        ] {
+            let add = fixture.loopherd(&[&["add", "--dry-run", "widgets"], args].concat());
+            assert_ok(&add);
+            assert!(
+                text(&add.stdout).starts_with(&member),
+                "{tracker} {args:?}:\n{}",
+                text(&add.stdout)
+            );
+        }
     }
 }
