@@ -393,16 +393,21 @@ fn the_case_twin_refusal_says_so() {
     );
 }
 
-fn journal_files(dir: &Path) -> Vec<String> {
+fn file_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| {
-            let extension = Path::new(name).extension();
-            extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
-        })
         .collect();
     names.sort();
+    names
+}
+
+fn journal_files(dir: &Path) -> Vec<String> {
+    let mut names = file_names(dir);
+    names.retain(|name| {
+        let extension = Path::new(name).extension();
+        extension.is_some_and(|ext| ext == "journal" || ext == "jsonl")
+    });
     names
 }
 
@@ -1244,12 +1249,10 @@ fn a_failing_log_answers_500_internal() {
 fn the_identity_is_written_whole_under_its_own_names() {
     let dir = TempDir::new().unwrap();
     Identity::load_or_create(dir.path()).unwrap();
-    let mut names: Vec<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["cert.pem", "identity.lock", "key.pem"]);
+    assert_eq!(
+        file_names(dir.path()),
+        ["cert.pem", "identity.lock", "key.pem"]
+    );
 }
 
 #[test]
@@ -1275,15 +1278,49 @@ fn first_starts_at_once_make_one_matching_pair() {
 }
 
 #[test]
-fn a_lone_key_beside_a_certificate_temp_is_called_a_failed_first_start() {
+fn an_older_binarys_temps_are_left_alone_by_a_first_start() {
     let dir = TempDir::new().unwrap();
+    let theirs = ["key.pem.tmp", "cert.pem.tmp"].map(|name| dir.path().join(name));
+    for temp in &theirs {
+        std::fs::write(temp, "theirs").unwrap();
+    }
     Identity::load_or_create(dir.path()).unwrap();
-    std::fs::rename(dir.path().join("cert.pem"), dir.path().join("cert.pem.tmp")).unwrap();
-    let refused = Identity::load_or_create(dir.path())
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(refused.contains("failed first start"), "{refused}");
+    for temp in &theirs {
+        assert_eq!(std::fs::read_to_string(temp).unwrap(), "theirs");
+    }
+}
+
+#[test]
+fn temps_a_killed_first_start_left_are_gone_after_the_next() {
+    let dir = TempDir::new().unwrap();
+    for name in ["key.pem.a1B2c3.tmp", "cert.pem.a1B2c3.tmp"] {
+        std::fs::write(dir.path().join(name), "half").unwrap();
+    }
+    Identity::load_or_create(dir.path()).unwrap();
+    assert_eq!(
+        file_names(dir.path()),
+        ["cert.pem", "identity.lock", "key.pem"]
+    );
+}
+
+#[test]
+fn a_lone_half_beside_the_others_temp_is_called_a_failed_first_start() {
+    for (kept, lost) in [("cert.pem", "key.pem"), ("key.pem", "cert.pem")] {
+        for temp in [format!("{lost}.tmp"), format!("{lost}.a1B2c3.tmp")] {
+            let dir = TempDir::new().unwrap();
+            Identity::load_or_create(dir.path()).unwrap();
+            std::fs::rename(dir.path().join(lost), dir.path().join(&temp)).unwrap();
+            let refused = Identity::load_or_create(dir.path())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                refused.contains(&format!("holds {kept} but not {lost}; {temp} beside it"))
+                    && refused.contains("failed first start"),
+                "{refused}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1298,7 +1335,8 @@ fn a_lone_certificate_or_key_refuses_start_and_is_left_as_it_was() {
             .unwrap()
             .to_string();
         assert!(
-            refused.contains(kept) && refused.contains(lost),
+            refused.contains(&format!("holds {kept} but not {lost}; restore it"))
+                && !refused.contains("failed first start"),
             "{refused}"
         );
         assert_eq!(std::fs::read(dir.path().join(kept)).unwrap(), before);
