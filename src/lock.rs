@@ -414,9 +414,6 @@ mod os {
     pub fn probe_shared(file: &File) -> io::Result<bool> {
         match file.try_lock_shared() {
             Ok(()) => {
-                if std::env::var_os("TMP_LH_1633_SLOW").is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
                 unlock(file);
                 Ok(false)
             }
@@ -493,9 +490,6 @@ mod os {
             let flags = LOCKFILE_FAIL_IMMEDIATELY;
             // SAFETY: as in `try_lock_byte`.
             if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
-                if std::env::var_os("TMP_LH_1633_SLOW").is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
                 unlock_byte(file, byte);
                 continue;
             }
