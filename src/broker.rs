@@ -12969,7 +12969,8 @@ mod tests {
     struct GreenPr {
         head: String,
         base: String,
-        merged: Mutex<Vec<u64>>,
+        /// Each merged PR, with the method it merged by.
+        merged: Mutex<Vec<(u64, String)>>,
     }
 
     impl crate::land::Github for GreenPr {
@@ -12997,8 +12998,8 @@ mod tests {
             Ok(self.base.clone())
         }
 
-        fn merge(&self, pr: u64, _: &str) -> Result<()> {
-            self.merged.lock().unwrap().push(pr);
+        fn merge(&self, pr: u64, _: &str, method: &str) -> Result<()> {
+            self.merged.lock().unwrap().push((pr, method.into()));
             Ok(())
         }
     }
@@ -13106,6 +13107,51 @@ mod tests {
     }
 
     #[test]
+    fn a_land_with_merge_on_merges_by_the_method_its_herd_file_keeps() {
+        for (declined, method) in [("[]", "--squash"), ("[\"squash-merge\"]", "--merge")] {
+            let (world, _) = gating_world(&["true"]);
+            edit_herd(&world, |text| {
+                format!("declined = {declined}\n{text}merge = true\n")
+            });
+            let head = push_file(&world, "feat/x", "from-pr");
+            let (_held, broker) = answering(
+                &world,
+                vec![Reply::Done {
+                    out: format!("gate {head} merged with origin/main {head}: pass"),
+                    err: String::new(),
+                    code: 0,
+                }],
+            );
+            let github = GreenPr {
+                head: head.clone(),
+                base: head.clone(),
+                merged: Mutex::new(vec![]),
+            };
+            let ledger = world.ledger();
+            let mut lead_side = crate::land::BrokerHerd {
+                paths: &world.paths,
+                ledger: &ledger,
+                mailboxes: &crate::report::FileMailboxes::in_state(world.paths.state_dir()),
+                lead: "lead-h",
+                created: &ledger.entries().unwrap()["lead-h"].created,
+                herd: "h",
+            };
+
+            let ending = crate::land::land(
+                12,
+                &head,
+                &github,
+                &mut lead_side,
+                &mut Instantly(Duration::ZERO),
+            );
+
+            assert_eq!(ending, crate::land::Ending::Merged, "{declined}");
+            assert_eq!(*github.merged.lock().unwrap(), [(12, method.to_string())]);
+            broker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn a_land_whose_gate_passes_without_naming_its_base_wakes_the_lead_and_merges_nothing() {
         let (world, _) = gating_world(&["true"]);
         edit_herd(&world, |text| format!("{text}merge = true\n"));
@@ -13149,7 +13195,7 @@ mod tests {
             &head[..12]
         );
         assert_eq!(ending, crate::land::Ending::Woke(why.clone()));
-        assert_eq!(*github.merged.lock().unwrap(), Vec::<u64>::new());
+        assert_eq!(*github.merged.lock().unwrap(), []);
         let (woken, _) = mailboxes.history(&crate::land::mailbox("lead-h")).unwrap();
         assert_eq!(
             woken.into_iter().map(|e| e.body).collect::<Vec<_>>(),

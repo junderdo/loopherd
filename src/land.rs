@@ -1,7 +1,7 @@
 //! `loopherd land <pr> <sha>` (D270): a detached waiter, started by a lead's
 //! broker, that waits for every check reported on the PR's head, gates the
-//! head through the broker's Gate lane, then squash-merges pinned to it, or
-//! with `[lead] merge` off asks the human to. It wakes the lead with a `land`
+//! head through the broker's Gate lane, then merges pinned to it by the
+//! herd's method, or with `[lead] merge` off asks the human to. It wakes the lead with a `land`
 //! report when the land needs it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,7 +144,8 @@ pub trait Github {
     fn runs(&self, sha: &str) -> Result<Runs>;
     /// The commit `branch` is at now.
     fn tip(&self, branch: &str) -> Result<String>;
-    fn merge(&self, pr: u64, sha: &str) -> Result<()>;
+    /// Merges `pr` pinned to `sha`, by [`Herd::merge_method`]'s `method`.
+    fn merge(&self, pr: u64, sha: &str, method: &str) -> Result<()>;
 }
 
 /// The members whose branch a PR is from; each field holds only when it does
@@ -178,6 +179,8 @@ pub trait Herd {
     fn retired(&self) -> bool;
     /// `[lead] merge`, else `[lead_defaults]`; off when unreadable.
     fn merges(&self) -> bool;
+    /// The `gh pr merge` flag for the method the herd's repo takes.
+    fn merge_method(&self) -> &'static str;
     /// Whether the herd sets a `[lead] gate`.
     fn gates(&self) -> bool;
     /// How many times a land gates again when its base's tip moved while
@@ -271,7 +274,7 @@ pub fn land(
             Retried::GaveUp(e) => wake(herd, format!("no broker took its merge question: {e:#}")),
         };
     }
-    if let Err(e) = github.merge(pr, sha) {
+    if let Err(e) = github.merge(pr, sha, herd.merge_method()) {
         return wake(herd, format!("the merge failed: {e:#}"));
     }
     if !owner.is_some_and(|o| o.merged_check) {
@@ -612,9 +615,9 @@ impl Github for GhCli {
         parse_ref(&self.api(&format!("git/ref/heads/{}", path_escaped(branch)))?)
     }
 
-    fn merge(&self, pr: u64, sha: &str) -> Result<()> {
+    fn merge(&self, pr: u64, sha: &str, method: &str) -> Result<()> {
         let pr = pr.to_string();
-        let args = ["pr", "merge", &pr, "--squash", "--match-head-commit", sha];
+        let args = ["pr", "merge", &pr, method, "--match-head-commit", sha];
         self.gh(&args).map(drop)
     }
 }
@@ -907,6 +910,13 @@ impl Herd for BrokerHerd<'_> {
         crate::herd::lead_switches(self.paths, self.herd).is_ok_and(|s| s.merge)
     }
 
+    fn merge_method(&self) -> &'static str {
+        match crate::herd::declines_squash_merges(self.paths, self.herd) {
+            true => "--merge",
+            false => "--squash",
+        }
+    }
+
     fn gates(&self) -> bool {
         crate::herd::lead_gate(self.paths, self.herd).is_ok_and(|gate| !gate.is_empty())
     }
@@ -964,10 +974,7 @@ impl Herd for BrokerHerd<'_> {
             .and_then(|repo| crate::github::github_com_origin(&repo))
             .map(|origin| origin.slug);
         let repo = slug.map_or(String::new(), |slug| format!(" --repo {slug}"));
-        let method = match crate::herd::declines_squash_merges(self.paths, self.herd) {
-            true => "--merge",
-            false => "--squash",
-        };
+        let method = self.merge_method();
         let merge = format!("gh pr merge {pr}{repo} {method}");
         let pinned = format!("--match-head-commit {sha}");
         if crate::herd::guards_by_credentials(self.paths, self.herd).unwrap_or(false) {
@@ -1090,7 +1097,7 @@ mod tests {
             next(&self.tips).context("gh api: HTTP 502")
         }
 
-        fn merge(&self, pr: u64, sha: &str) -> Result<()> {
+        fn merge(&self, pr: u64, sha: &str, _: &str) -> Result<()> {
             if self.merge_fails {
                 bail!("gh pr merge: Head branch was modified");
             }
@@ -1146,6 +1153,10 @@ mod tests {
 
         fn merges(&self) -> bool {
             self.merges
+        }
+
+        fn merge_method(&self) -> &'static str {
+            "--squash"
         }
 
         fn gates(&self) -> bool {
@@ -2040,13 +2051,28 @@ mod tests {
             )
         };
 
-        gh.merge(12, "abc").unwrap();
+        gh.merge(12, "abc", "--squash").unwrap();
         gh.api("pulls/12").unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dir.path().join("tokens")).unwrap(),
             "lapuser-token\nlapuser-token\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_runs_gh_with_the_method_given_pinned_to_the_head() {
+        for method in ["--squash", "--merge"] {
+            let dir = tempfile::tempdir().unwrap();
+
+            (fake_gh(dir.path(), "").merge(12, "abc", method)).unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("args")).unwrap(),
+                format!("pr merge 12 {method} --match-head-commit abc -R o/r\n")
+            );
+        }
     }
 
     #[cfg(unix)]
