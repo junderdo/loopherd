@@ -1398,7 +1398,16 @@ fn folder_skip(folder: &Path) -> Option<LeadSkip> {
     };
     if error.kind() != std::io::ErrorKind::NotFound {
         return Some(LeadSkip::Unproven(format!(
-            "cwd {shown} can't be read: {error}; make it readable"
+            "cwd {shown} can't be read: {error}; make it a readable folder again"
+        )));
+    }
+    // The stat followed a link here to a target that's missing.
+    if folder.symlink_metadata().is_ok() {
+        let target = std::fs::read_link(folder).unwrap_or_default();
+        return Some(LeadSkip::Unproven(format!(
+            "cwd {shown} links to {}, which is gone; if that is on a disk that isn't mounted, \
+             mount it",
+            target.display()
         )));
     }
     let parent = folder.parent().unwrap_or(folder);

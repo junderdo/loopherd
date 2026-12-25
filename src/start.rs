@@ -1297,6 +1297,15 @@ mod tests {
 
         fs::write(lead_folder(&m), "").unwrap();
         assert_told_unasked(&m, &lead, "isn't a folder");
+
+        // Moved to a disk that isn't mounted, and linked back.
+        fs::remove_file(lead_folder(&m)).unwrap();
+        std::os::unix::fs::symlink(folders.join("unmounted/lead-h"), lead_folder(&m)).unwrap();
+        assert_told_unasked(&m, &lead, "links to");
+
+        fs::remove_dir_all(&folders).unwrap();
+        fs::write(&folders, "").unwrap();
+        assert_told_unasked(&m, &lead, "make it a readable folder again");
     }
 
     #[test]
