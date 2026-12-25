@@ -1494,6 +1494,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dirty_tree_is_refused_saying_to_clean_it_up_or_keep_the_branch() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        std::fs::write(wt.join("notes"), "draft").unwrap();
+
+        let err = s.release("zpr-1", Fate::Drop).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "refused: {} has uncommitted or untracked changes; \
+                 clean it up, or pass --keep-branch to start from it",
+                wt.display()
+            )
+        );
+        assert!(wt.join("notes").exists());
+        assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
     fn a_failed_local_step_leaves_origin_and_the_ledger_untouched() {
         let mut s = Setup::new();
         let wt = s.retired_on_linked("zpr-1", "feat/zpr-1");
