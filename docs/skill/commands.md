@@ -377,9 +377,13 @@ refuses.
   recorded on the herdr server it reaches, printing `skipped <name>:
   recorded on <socket>` for the rest and still exiting 0, so a revive in
   the dev session never starts the live session's members, and the other
-  way round; run it in the member's own session. Members with no recorded
-  socket are revived and take that server's. Neither holds when herdr
-  can't name its socket: then nothing is skipped or filled in (D68).
+  way round; run it in the member's own session. A member with no
+  recorded socket is revived and takes that server's only where its
+  workspace's label matches the recorded one. Otherwise it is skipped, and
+  once the human confirms that workspace is the member's, `loopherd revive
+  --name <member> --same-workspace` resumes it there. When herdr can't name
+  its socket, only members whose label matches are revived, and no socket is
+  filled in (D68, D303).
   On a joined machine it refuses a lead whose herd now sets `merge_guard =
   "credentials"`, as `lead` does there (`refused <lead>: …`, exit 1).
   It also skips an attended member the human closed (D140). An attended

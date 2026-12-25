@@ -332,6 +332,11 @@ enum Command {
         /// noting what it did to each lead whose watch isn't running.
         #[arg(long, conflicts_with = "name")]
         startup: bool,
+        /// Resume an entry that revive skipped because no herdr socket is
+        /// recorded to show the workspace is its own, once you have checked it
+        /// is. Records this herdr's socket and the workspace's label on it.
+        #[arg(long, requires = "name")]
+        same_workspace: bool,
     },
     /// List the shepherds, then ledger members by herd, with herdr's live
     /// status; read-only.
@@ -1347,9 +1352,10 @@ fn run() -> ExitCode {
             dry_run,
             name,
             startup,
+            same_workspace,
         } => (
             "revive",
-            state().and_then(|mut a| run_revive(&mut a, dry_run, name, startup)),
+            state().and_then(|mut a| run_revive(&mut a, dry_run, name, startup, same_workspace)),
         ),
         Command::Prompt { name, force } => (
             "prompt",
@@ -2505,6 +2511,7 @@ fn run_revive(
     dry_run: bool,
     name: Option<String>,
     startup: bool,
+    same_workspace: bool,
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::of(authority)?;
@@ -2562,6 +2569,7 @@ fn run_revive(
             broker::restart_broker(paths, lead, &exe, within, &mut Printed)
         },
         brokers_only,
+        same_workspace,
         terminate: process::terminate,
         signalable: process::signalable,
         backgrounded: background::backgrounded,

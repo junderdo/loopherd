@@ -4344,6 +4344,9 @@ fn marks_starts(lock: &Path) -> bool {
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
 /// it saw empty in small pieces, and a clear landing between them cut the record.
+/// Linux finds a file's page before it checks the size, so a record written
+/// between the two reads as zeros where the page held nothing. A record holds
+/// no NUL, so it ends at the first.
 fn read_at_once(lock: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(lock).ok()?;
@@ -4360,7 +4363,8 @@ fn read_at_once(lock: &Path) -> Option<Vec<u8>> {
             bytes.resize(len * 2, 0);
         }
     }
-    bytes.truncate(len);
+    let held = bytes[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    bytes.truncate(held);
     Some(bytes)
 }
 
@@ -5025,6 +5029,20 @@ pub mod testing {
 #[cfg(test)]
 mod record_tests {
     use super::*;
+
+    // The kernel's zeros can't be raced for on demand, so the file holds them.
+    #[test]
+    fn a_read_the_kernel_zero_filled_sees_only_what_the_record_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lead-h.lock");
+        let read = |held: &[u8]| {
+            std::fs::write(&lock, held).unwrap();
+            read_at_once(&lock).unwrap()
+        };
+
+        assert_eq!(read(&[0; 84]), b"");
+        assert_eq!(read(b"300\nmarks\n\0\0\0"), b"300\nmarks\n");
+    }
 
     #[test]
     fn a_read_racing_a_broker_writing_its_first_record_and_clearing_it_sees_all_or_none() {
