@@ -28,6 +28,7 @@ scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d)
 log=$work/install.log
 rc=$work/rc
+setup_rc=$work/setup-rc
 
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
@@ -93,7 +94,8 @@ esac
 EOF
 chmod +x "$stubs/herdr" "$stubs/claude"
 export PATH="$stubs:$PATH"
-export LOOPHERD_RELEASE_BASE=$base
+export LOOPHERD_RELEASE_BASE=$base LOOPHERD_SETUP_RC=$setup_rc
+[[ $os != windows ]] || LOOPHERD_SETUP_RC=$(cygpath -m "$setup_rc")
 
 press_enter() {
   while printf '\r'; do sleep 1; done 2>/dev/null
@@ -148,8 +150,11 @@ version=$("$bin" --version </dev/null 2>&1) || version="$bin --version failed: $
 check "loopherd --version names $tag (it said: $version)" test "$version" = "loopherd ${tag#v}"
 check "the Stop hook is in $settings" hook_in_settings Stop stop-hook
 check "the SessionStart hook is in $settings" hook_in_settings SessionStart session-hook
-# A failed setup leaves the installer exiting 0, so only its message tells.
-check "loopherd setup succeeds" not_printed "install: setup failed;"
+# A failed setup leaves the installer exiting 0. Its message alone can't be trusted
+# to show that: a pty's redraws can split it. So the code the installer wrote decides.
+check "loopherd setup exits 0 (it gave: $(cat "$setup_rc" 2>/dev/null || echo nothing))" \
+  test "$(cat "$setup_rc" 2>/dev/null)" = 0
+check "the installer doesn't say setup failed" not_printed "install: setup failed;"
 check "the summary is printed" printed "install: summary"
 check "the summary ends naming loopherd start" printed "install: next: loopherd start"
 if [[ $mode == pty ]]; then
