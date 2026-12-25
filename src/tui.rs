@@ -4800,19 +4800,20 @@ max = 3
 
     #[test]
     fn wheel_turns_through_the_loop_move_the_selected_row() {
-        let row_after = |turns: &[MouseEventKind]| {
-            selected(&loop_until_q(turns.iter().copied().map(mouse).collect()))
+        // Each run of the loop has its own clock, so only the pane is compared:
+        // the rest of the row holds a spinner frame.
+        let pane_after = |turns: &[MouseEventKind]| {
+            let row = selected(&loop_until_q(turns.iter().copied().map(mouse).collect()));
+            let (_, pane) = row.rsplit_once('/').expect("a row ending in its pane");
+            pane.to_string()
         };
         let (down, up) = (MouseEventKind::ScrollDown, MouseEventKind::ScrollUp);
-        let first = row_after(&[]);
-        let second = row_after(&[down]);
-        let third = row_after(&[down, down]);
 
-        assert!(first.contains("w1:pb"), "{first}");
-        assert!(second.contains("w1:pa"), "{second}");
-        assert!(third.contains("w1:pc"), "{third}");
-        assert_eq!(row_after(&[down, down, up]), second);
-        assert_eq!(row_after(&[down, up]), first);
+        assert_eq!(pane_after(&[]), "w1:pb");
+        assert_eq!(pane_after(&[down]), "w1:pa");
+        assert_eq!(pane_after(&[down, down]), "w1:pc");
+        assert_eq!(pane_after(&[down, down, up]), "w1:pa");
+        assert_eq!(pane_after(&[down, up]), "w1:pb");
     }
 
     #[test]
