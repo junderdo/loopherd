@@ -138,9 +138,9 @@ its prose to the repo.
    Fill `[queue] backlog` too, or drop it (see A task's life). Keep `merged` if
    init wrote one (the GitHub PR check); without it, the lead feeds after
    each merge.
-4. Adjust the worker prompt and the checks it lists to how the repo builds,
-   tests and reviews; for a herd with a lead, its prompt file too.
-   `references/herd-file.md` explains each key.
+4. Adjust the worker prompt, its checks and any lead's prompt to the
+   repo's build, tests and reviews. `references/herd-file.md` explains
+   each key and the lead prompt's placeholders.
 5. Edit only what init wrote: the herd file (with `loopherd herd set`), the
    lead's and grill's prompt files beside it, and the repo files init listed. Leave the
    rest of the repo and other herds alone.

@@ -45,8 +45,9 @@ cloned as its main checkout. Then, in order:
    `s` then finds it:
 
    ```text
-   You're the shepherd for the <herd> herd in this repo. Read
-   `loopherd --skill --section shepherd` and follow it: feed the herd,
+   You're the shepherd for the <herd> herd in this repo. Run
+   `loopherd --skill`, then its Shepherd section,
+   `loopherd --skill --section shepherd`, and follow them: feed the herd,
    watch it, verify members' work, and clean up after merges.
    ```
 

@@ -1187,6 +1187,27 @@ pub(crate) mod tests {
         for file in ["`references/herd-file.md`", "`references/runbook.md`"] {
             assert!(setup.contains(file), "no {file} in {setup}");
         }
+        let setup = setup.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            setup.contains(
+                "`references/herd-file.md` explains each key and the lead prompt's placeholders."
+            ),
+            "{setup}"
+        );
+    }
+
+    #[test]
+    fn the_setup_docs_first_shepherd_prompt_reads_the_router_then_the_core() {
+        let setup = include_str!("../docs/setup.md");
+        let (_, prompt) = setup.split_once("You're the shepherd for the").unwrap();
+        let (prompt, _) = prompt.split_once("```").unwrap();
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            prompt.contains(
+                "Run `loopherd --skill`, then its Shepherd section, `loopherd --skill --section shepherd`"
+            ),
+            "{prompt}"
+        );
     }
 
     #[test]
