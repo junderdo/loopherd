@@ -415,7 +415,7 @@ stores and credentials, and appends a `request.done` answering it.
 | `release` | `member`; `keep_branch`, `drop_branch`, booleans; `lead`, optional | `loopherd release <member>`, with `--keep-branch` and `--drop-branch` as given |
 | `restart` | `member`; `force`, a boolean; `resume_only`, a boolean, optional; `lead`, optional | `loopherd restart <member>`, with `--force` as given, and `--resume-prompt-only` for `resume_only` |
 | `note` | `member`; `created`, optional; `text` | appends a note of `text` to `member`'s mailbox |
-| `reap` | `member`; `created`, optional; `outcome`, `merged` or `closed` | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks |
+| `reap` | `member`; `created`, optional; `outcome`, `merged` or `closed`; `spawned`, optional, `true` when the feed that sent it started a worker | retires `member` as feed does one it found finished: as `outcome`, closing its tab, then freeing its Git LFS locks; unless `spawned`, asks about a failed unlock left in a herd with no open worker |
 | `reserve` | `member`; `card`, the task feed would start it for | reserves `member`'s name for the sending device, logging a `reservation` |
 | `shepherd_tell` | `text`, at most 4,000 characters; `about`, a herd, optional | logs a `shepherd.message` for the herd's shepherd |
 | `shepherd_withdraw` | `seq`, a message's | logs a `shepherd.withdrawn` while that message waits |

@@ -147,6 +147,8 @@ pub enum Request {
         /// As a `Note`'s.
         created: Option<String>,
         outcome: Outcome,
+        /// The feed that sent it started a worker, which this host may not have read of yet.
+        spawned: bool,
     },
     Reserve {
         member: String,
@@ -368,8 +370,12 @@ impl Request {
                 member,
                 created,
                 outcome,
+                spawned,
             } => {
                 body["member"] = json!(member);
+                if *spawned {
+                    body["spawned"] = json!(true);
+                }
                 if let Some(created) = created {
                     body["created"] = json!(created);
                 }
@@ -523,6 +529,7 @@ impl Request {
                         ));
                     }
                 },
+                spawned: needed::<Option<bool>>(body, "spawned", "true or false")?.unwrap_or(false),
             }),
             Some("reserve") => Ok(Request::Reserve {
                 member: text("member")?,
@@ -1693,8 +1700,13 @@ impl Desk<'_> {
                 self.authority.mailboxes().append(&member, &entry)?;
                 return Ok(0);
             }
-            (Request::Reap { outcome, .. }, Some(record)) => {
-                return Ok(self.reap(&record, outcome, kept));
+            (
+                Request::Reap {
+                    outcome, spawned, ..
+                },
+                Some(record),
+            ) => {
+                return Ok(self.reap(&record, outcome, spawned, kept));
             }
             (request, _) => request,
         };
@@ -1756,8 +1768,10 @@ impl Desk<'_> {
     }
 
     /// Retires `record`, which feed on the herd's host found finished as
-    /// `outcome`, as that feed retires its own members.
-    fn reap(&self, record: &AgentRecord, outcome: Outcome, kept: &mut Kept) -> i32 {
+    /// `outcome`, as that feed retires its own members. Unless the feed
+    /// `spawned` a worker, asks about the failed unlocks left if this was the
+    /// herd's last: the feed retries only its own host's.
+    fn reap(&self, record: &AgentRecord, outcome: Outcome, spawned: bool, kept: &mut Kept) -> i32 {
         let mut authority = self.authority.clone();
         let a = &self.authority;
         let reaping = crate::feed::Reaping {
@@ -1783,14 +1797,16 @@ impl Desk<'_> {
             }
         };
         out.extend(freed);
-        out.extend(crate::lfs_lock::ask_if_drained(
-            self.lfs,
-            &self.paths.state,
-            a.mailboxes(),
-            &*ledger,
-            &record.repo,
-            record.herd.as_deref().unwrap_or_default(),
-        ));
+        if !spawned {
+            out.extend(crate::lfs_lock::ask_if_drained(
+                self.lfs,
+                &self.paths.state,
+                a.mailboxes(),
+                &*ledger,
+                &record.repo,
+                record.herd.as_deref().unwrap_or_default(),
+            ));
+        }
         kept.0.push(out.join("; "));
         code
     }
@@ -3796,6 +3812,117 @@ mod tests {
         json!({"kind": "request", "verb": "reap", "member": member, "outcome": "merged"})
     }
 
+    #[test]
+    fn a_reaped_last_workers_failed_unlock_is_asked_about_unless_the_feed_that_sent_it_spawned() {
+        use crate::lfs_lock::{Taker, fake::FakeLfs};
+        for (spawned, asks) in [
+            (json!(null), true),
+            (json!(false), true),
+            (json!(true), false),
+        ] {
+            let host = Host::new();
+            let mut requests = joined_as_laptop(&host);
+            let server = FakeLfs::new("o");
+            let me = server.as_user("me");
+            let taker = Taker {
+                herd: "alpha",
+                member: "lh-1",
+            };
+            let path = ["a.psd".to_string()];
+            crate::lfs_lock::take_all(&me, &host.paths.state, &path, taker, SystemTime::now())
+                .unwrap();
+            server.fail_unlock("L1");
+            let mut request = reap_of("lh-1");
+            request["spawned"] = spawned.clone();
+            host.send("alpha", "desk-1", to_laptop_as("owner", request));
+            let desk = Desk {
+                lfs: &me,
+                ..remote_desk(&host)
+            };
+
+            assert!(requests.pass(&*host.log, &desk).is_empty());
+
+            let answered = codes(&host, "alpha");
+            assert_eq!(answered[0].0, 0, "{answered:?}");
+            assert!(answered[0].1.contains("unlock a.psd (L1) failed"));
+            assert_eq!(
+                answered[0].1.contains("question: alpha has no open worker"),
+                asks,
+                "{spawned}: {answered:?}"
+            );
+            let locks = crate::lfs_lock::mailbox("alpha");
+            let (asked, _) = desk.authority.mailboxes().history(&locks).unwrap();
+            assert_eq!(asked.len(), usize::from(asks), "{spawned}: {asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_last_worker_sent_away_from_another_machine_asks_at_once_about_its_failed_unlock() {
+        use crate::lfs_lock::{Taker, fake::FakeLfs};
+        let retire = json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": false, "force": true});
+        let release = json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": true, "drop_branch": false});
+        for (request, retired) in [(retire, false), (release, true)] {
+            for lead in [None, Some("lead-gamma")] {
+                let host = Host::new();
+                let mut requests = joined_as_laptop(&host);
+                // Outside the state directory, which a lead can write.
+                let root = tempfile::tempdir().unwrap();
+                let repo = root.path().join("app");
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+                let definition = format!("repo = {:?}\n", repo.to_str().unwrap());
+                host.desk()
+                    .authority
+                    .herds()
+                    .create("gamma", &definition, &[], &|| Ok(()))
+                    .unwrap();
+                let mut pr_7 = member("pr-7", "gamma");
+                pr_7.host = Some("laptop".into());
+                pr_7.retired = retired;
+                pr_7.repo = repo;
+                host.desk().authority.ledger_mut().record(pr_7).unwrap();
+                let server = FakeLfs::new("o");
+                let me = server.as_user("me");
+                let taker = Taker {
+                    herd: "gamma",
+                    member: "pr-7",
+                };
+                let path = ["a.psd".to_string()];
+                crate::lfs_lock::take_all(&me, &host.paths.state, &path, taker, SystemTime::now())
+                    .unwrap();
+                server.fail_unlock("L1");
+                let mut request = request.clone();
+                if let Some(lead) = lead {
+                    // A lead's `--force` is refused.
+                    request["lead"] = json!(lead);
+                    request["force"] = json!(false);
+                }
+                // Due already, as the member's own repo is no checkout to read unmerged work from.
+                let due = crate::lfs_lock::Leaving::Merged;
+                crate::lfs_lock::free(&me, &host.paths.state, taker, due).unwrap();
+                host.send("gamma", "desk-1", to_laptop_as("owner", request));
+                // pr-7 has left it, its tab closed.
+                let herdr = FakeHerdr::new(&[("w9", "desk")]);
+                let desk = Desk {
+                    herdr: &herdr,
+                    lfs: &me,
+                    ..remote_desk(&host)
+                };
+
+                assert!(requests.pass(&*host.log, &desk).is_empty());
+
+                let answered = codes(&host, "gamma");
+                assert_eq!(answered[0].0, 0, "{answered:?}");
+                assert!(
+                    answered[0].1.contains("question: gamma has no open worker"),
+                    "{lead:?}: {answered:?}"
+                );
+                let locks = crate::lfs_lock::mailbox("gamma");
+                let (asked, _) = desk.authority.mailboxes().history(&locks).unwrap();
+                assert_eq!(asked.len(), 1, "{lead:?}: {asked:?}");
+            }
+        }
+    }
+
     fn untouched(host: &Host, member: &str) {
         let desk = host.desk();
         assert!(!desk.authority.ledger().entries().unwrap()[member].retired);
@@ -5483,11 +5610,13 @@ mod tests {
                 member: "pr-7".into(),
                 created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Merged,
+                spawned: false,
             },
             Request::Reap {
                 member: "pr-7".into(),
                 created: Some("2026-12-17T00:00:00Z".into()),
                 outcome: Outcome::Closed,
+                spawned: true,
             },
         ]
         .map(|request| {
@@ -5514,7 +5643,7 @@ mod tests {
                 json!({"kind": "request", "verb": "restart", "member": "pr-7", "force": false, "resume_only": true, "lead": "lead-h"}),
                 json!({"kind": "request", "verb": "note", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "text": "after_merge ok"}),
                 json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "merged"}),
-                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "closed"}),
+                json!({"kind": "request", "verb": "reap", "member": "pr-7", "created": "2026-12-17T00:00:00Z", "outcome": "closed", "spawned": true}),
             ]
         );
     }
