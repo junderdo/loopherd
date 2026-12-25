@@ -63,10 +63,11 @@ head sha>` with the head your reviewer verified, then end your turn
 (D270). It answers at once; a
 waiter your broker starts waits for every check on that head, Windows
 included, runs your gate on it merged with its PR's base, sockets and
-all, then squash-merges pinned to the sha with `merge` on, or with
-`merge` off files the merge question for you. With `merge` on, success
-brings the usual `<member> merged` line. It wakes you with a `land` line,
-and what it says decides what's next:
+all, then merges pinned to the sha with `merge` on (`--squash`, or `--merge`
+for a herd that declines `squash-merge`), or with `merge` off files the
+merge question for you. With `merge` on, success brings the usual
+`<member> merged` line. It wakes you with a `land` line, and what it says
+decides what's next:
 
 - **Back to the member:** a failed check or workflow run, a failed gate, or a
   conflict. Land the fixed PR's new head after its next round passes.
