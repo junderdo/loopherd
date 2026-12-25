@@ -13,6 +13,7 @@ use toml_edit::{DocumentMut, Item, RawString, Table, TableLike, Value};
 use crate::context::{self, Limit, check_limit, check_tokens};
 use crate::herd::{self, SwitchValues};
 use crate::line_ending;
+use crate::replace;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -750,8 +751,7 @@ fn edit(config: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> R
             .set_permissions(meta.permissions())
             .with_context(written)?;
     }
-    temp.persist(config).with_context(written)?;
-    Ok(())
+    replace::persist(temp.into_temp_path(), config).with_context(written)
 }
 
 /// The file at the end of `path`'s symlinks, existing or not: renaming over
@@ -994,7 +994,7 @@ mod tests {
     fn setting_lead_defaults_waits_out_a_brief_reader_of_the_file() {
         let (_dir, path) = config_with(Some("context_window = 1000000\n"));
 
-        crate::replace::while_briefly_read(&path, || set_lead_defaults(&path, "merge")).unwrap();
+        replace::while_briefly_read(&path, || set_lead_defaults(&path, "merge")).unwrap();
 
         assert_eq!(lead_defaults(&path).unwrap().unwrap().merge, Some(true));
     }

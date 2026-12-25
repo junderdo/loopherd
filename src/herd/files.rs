@@ -655,8 +655,7 @@ fn replace(file: &Path, text: &str) -> Result<()> {
     temp.as_file()
         .set_permissions(permissions)
         .with_context(written)?;
-    temp.persist(&file).with_context(written)?;
-    Ok(())
+    crate::replace::persist(temp.into_temp_path(), &file).with_context(written)
 }
 
 /// Waits for the lock on `file`'s hidden `.<name>.lock` beside it.
