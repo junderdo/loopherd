@@ -3,6 +3,10 @@
 //! token is `LOOPHERD_CLOUD_TOKEN`, each check on herd names of its own.
 //! Skipped unless both are set:
 //! `LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<token> cargo test --test cloud_conformance`.
+//! The check that answers are stamped also needs `LOOPHERD_CLOUD_DEVICE`, the
+//! name of that device, which must be an owner's, and
+//! `LOOPHERD_CLOUD_OPERATOR_TOKEN`, an operator's device's token; it fails
+//! without them rather than leave a non-stamping authority uncaught.
 //!
 //! The authority's certificate must chain to a root this machine trusts, and
 //! its herds must fold as the suite's fold does, collecting every body in
@@ -61,14 +65,38 @@ fn cloud_is_set() -> bool {
 
 fn cloud_log() -> Box<dyn HerdLog> {
     let (url, token) = cloud().unwrap();
+    fresh_herds(Box::new(cloud_as(&url, token)))
+}
+
+fn cloud_as(url: &str, token: String) -> RemoteLog {
     assert!(
         url.starts_with("https://"),
         "LOOPHERD_CLOUD_URL {url:?} isn't https://"
     );
-    let address = Address::of_url(&url).unwrap();
-    fresh_herds(Box::new(
-        RemoteLog::new(address, Certificate::Public, token).unwrap(),
-    ))
+    let address = Address::of_url(url).unwrap();
+    RemoteLog::new(address, Certificate::Public, token).unwrap()
 }
 
 herd_log::herd_log_conformance!(wire: |_fold| cloud_log(), if cloud_is_set());
+
+#[test]
+fn an_answer_is_stamped_as_its_holders_and_refused_from_an_operator() {
+    if !cloud_is_set() {
+        return;
+    }
+    let (url, token) = cloud().unwrap();
+    let also = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| {
+            panic!(
+                "set {name} too: this check needs the name of LOOPHERD_CLOUD_TOKEN's device, \
+                 an owner's, in LOOPHERD_CLOUD_DEVICE and the token of an operator's device in \
+                 LOOPHERD_CLOUD_OPERATOR_TOKEN"
+            )
+        })
+    };
+    herd_log::conformance::an_answer_is_stamped_as_its_holders_and_refused_from_an_operator(
+        &cloud_as(&url, token),
+        &also("LOOPHERD_CLOUD_DEVICE"),
+        &cloud_as(&url, also("LOOPHERD_CLOUD_OPERATOR_TOKEN")),
+    );
+}

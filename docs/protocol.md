@@ -324,9 +324,11 @@ holds an event it published.
   device name it paired as.
 - **Whose herds.** A writer publishes the herds defined on its machine, and
   every other herd with a log, so a herd removed there is published as
-  removed, except another writer's: one whose log holds another writer's
-  `adopt-<n>` or `sync-<n>` events and none of its own. `serve` neither
-  mirrors such a herd nor runs its requests.
+  removed, except another writer's. A herd is the writer's whose `adopt-<n>`
+  or `sync-<n>` events its log holds last, and the authority's when it holds
+  none: nobody has published it, or compaction dropped them all. Readers
+  count answers by the same rule ([Requests](#requests)). A writer neither
+  mirrors another's herd nor runs its requests.
 - **Mailboxes** only grow. A rewritten one is sent from its first changed
   entry, at that `index`; one that only shrank has no event and stays as
   folded.
@@ -575,13 +577,17 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   written on the desktop and runs as its owner person.
 - **Only the host answers.** A `request.done` counts only from the herd's
   publisher, the writer whose `adopt-<n>` or `sync-<n>` events its log
-  holds last: with an `authority:` write ID for a herd the authority
-  publishes, or with the publisher's device as the `actor.device` its
-  authority stamped on it (above). Another device's answer, an owner's
-  included, answers nothing and cancels nothing (D334).
+  holds last, or the authority when it holds none: with an `authority:`
+  write ID for a herd the authority publishes, or with the publisher's device
+  as the `actor.device` its authority stamped on it (above). Another device's answer, an owner's
+  included, answers nothing and cancels nothing (D334). A host that takes a
+  herd over counts its earlier hosts' answers too: one from the herd's
+  publisher when the request was sent, or when the answer was. So it runs
+  only the requests no host answered.
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
-  unanswered request, and the answers not yet sent), so a restart neither
+  unanswered request, the herd's publisher as of that cursor, and the answers
+  not yet sent), so a restart neither
   skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
   starts no new request and lets the running one finish and be answered;
   only a crash during a run may run it again. An answer the authority refuses for good, such as
@@ -975,7 +981,13 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. The
+The test is skipped unless both are set, and fails if only one is. One more
+check asserts that the authority stamps an owner's `request.done` with its
+device's `actor` and refuses an operator's, without which a host's answers
+count for nothing (D334). It needs two more variables, and fails when the
+first two are set without them: `LOOPHERD_CLOUD_DEVICE`, the name of
+`LOOPHERD_CLOUD_TOKEN`'s device, an owner's, and
+`LOOPHERD_CLOUD_OPERATOR_TOKEN`, the token of an operator's device. The
 suite's fold collects every body in order. Each check gives its herd names a random suffix, so
 checks and runs share one authority without meeting. `serve`'s tests run
 the same checks the same way against one in-process `serve`.

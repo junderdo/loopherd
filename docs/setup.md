@@ -124,6 +124,20 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   the name `claude mcp add --scope user` gave them, in `[lead]
   mcp_servers`. Those run outside the sandbox.
 
+## Git hooks
+
+The git loopherd itself runs in a herd's main checkout and its linked
+worktrees has hooks off, as does its git in a member's or gate's clone after
+its first checkout. That first checkout keeps hooks on for git-lfs,
+but runs none from a folder it writes: a relative `core.hooksPath`, or an
+absolute one that leads into the clone, gives way to the clone's own
+`.git/hooks` (a path written with `..` isn't fully covered). Any other
+absolute one stays. Hooks still run on the push with which `release` deletes
+origin's branch, on the git `loopherd update` runs in a source checkout,
+`--check` included, and in the commands a herd file names, such as
+`after_merge`
+([D248](decisions/D248.md)).
+
 ## A herd across machines
 
 A herd can run members on more than one machine. One machine, the herd's
