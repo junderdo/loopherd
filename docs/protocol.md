@@ -580,10 +580,14 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   holds last, or the authority when it holds none: with an `authority:`
   write ID for a herd the authority publishes, or with the publisher's device
   as the `actor.device` its authority stamped on it (above). Another device's answer, an owner's
-  included, answers nothing and cancels nothing (D334).
+  included, answers nothing and cancels nothing (D334). A host that takes a
+  herd over counts its earlier hosts' answers too: one from the herd's
+  publisher when the request was sent, or when the answer was. So it runs
+  only the requests no host answered.
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
-  unanswered request, and the answers not yet sent), so a restart neither
+  unanswered request, the herd's publisher as of that cursor, and the answers
+  not yet sent), so a restart neither
   skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
   starts no new request and lets the running one finish and be answered;
   only a crash during a run may run it again. An answer the authority refuses for good, such as

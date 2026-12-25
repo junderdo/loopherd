@@ -671,9 +671,17 @@ pub struct Requests {
     /// Once set, no request is started; the one running finishes and is answered.
     stop: Arc<AtomicBool>,
     read: BTreeMap<String, u64>,
-    waiting: BTreeMap<String, BTreeMap<u64, Value>>,
+    /// Who published each herd as of `read`, whose answers count beside this writer's own.
+    publisher: BTreeMap<String, Writer>,
+    waiting: BTreeMap<String, BTreeMap<u64, Asked>>,
     /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
+}
+
+/// A request waiting to run, and who published its herd when it was sent.
+struct Asked {
+    body: Value,
+    publisher: Writer,
 }
 
 /// A herd's place in its log as [`Requests::new`] keeps it: every request
@@ -681,6 +689,10 @@ pub struct Requests {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Place {
     cursor: u64,
+    /// Who published the herd as of `cursor`; `None` in a joined machine's
+    /// place, which needs none, and in one an earlier loopherd kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher: Option<Writer>,
     unsent: BTreeMap<u64, Value>,
 }
 
@@ -696,6 +708,7 @@ impl Requests {
             store,
             stop: Arc::default(),
             read: BTreeMap::new(),
+            publisher: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
         }
@@ -753,7 +766,7 @@ impl Requests {
     /// Runs `herd`'s waiting requests; returns why each answer refused for good was dropped.
     fn herd(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         if !self.read.contains_key(herd) {
-            self.load(herd)?;
+            self.load(log, herd)?;
         }
         let caught_up = self.catch_up(log, desk, herd);
         self.save(herd)?;
@@ -768,8 +781,9 @@ impl Requests {
         self.read_new(log, herd, label.as_deref())?;
         let mut dropped = self.send_unsent(log, herd)?;
         while !self.stop.load(Ordering::SeqCst)
-            && let Some((seq, body)) = self.waiting.entry(herd.into()).or_default().pop_first()
+            && let Some((seq, asked)) = self.waiting.entry(herd.into()).or_default().pop_first()
         {
+            let body = asked.body;
             let verb = body["verb"].as_str().unwrap_or_default();
             let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
                 true => desk.run_caught(log, herd, &body),
@@ -810,7 +824,10 @@ impl Requests {
     }
 
     /// Reads `herd`'s new events, keeping as waiting each request this runner
-    /// runs: one addressed to `label`, or to no host when it runs those.
+    /// runs: one addressed to `label`, or to no host when it runs those. An
+    /// answer of this writer's own ends the wait, as does, for a request
+    /// addressed to no host, one from the herd's publisher when the request
+    /// was sent or when it was answered: another host may have run the herd meanwhile.
     fn read_new(&mut self, log: &dyn HerdLog, herd: &str, label: Option<&str>) -> Result<()> {
         let cursor = self.read.get(herd).copied().unwrap_or(0);
         let events = match log.read_after(herd, cursor) {
@@ -820,15 +837,31 @@ impl Requests {
         .map_err(|e| anyhow!(e))?;
         let waiting = self.waiting.entry(herd.into()).or_default();
         let unsent = self.unsent.entry(herd.into()).or_default();
+        let publisher = (self.publisher.entry(herd.into())).or_insert(Writer::Authority);
         for event in events {
+            if let Some(publishing) = Writer::publishing(&event.write_id) {
+                *publisher = publishing;
+            }
             let ours = match addressee(&event.body) {
                 Some(host) => Some(host) == label,
                 None => self.unaddressed,
             };
-            if let Some(request) = answered(&event, &Answerer::Publisher(self.writer.clone())) {
-                waiting.remove(&request);
+            if event.body["kind"] == "request.done"
+                && let Some(seq) = event.body["request"].as_u64()
+                && let Some(asked) = waiting.get(&seq)
+            {
+                let by =
+                    |writer: &Writer| answers(&event, seq, &Answerer::Publisher(writer.clone()));
+                let unaddressed = addressee(&asked.body).is_none();
+                if by(&self.writer) || unaddressed && (by(&asked.publisher) || by(publisher)) {
+                    waiting.remove(&seq);
+                }
             } else if event.body["kind"] == "request" && ours && !unsent.contains_key(&event.seq) {
-                waiting.insert(event.seq, event.body);
+                let asked = Asked {
+                    body: event.body,
+                    publisher: publisher.clone(),
+                };
+                waiting.insert(event.seq, asked);
             }
             self.read.insert(herd.into(), event.seq);
         }
@@ -857,7 +890,7 @@ impl Requests {
         Some(self.store.as_ref()?.join(format!("{herd}.json")))
     }
 
-    fn load(&mut self, herd: &str) -> Result<()> {
+    fn load(&mut self, log: &dyn HerdLog, herd: &str) -> Result<()> {
         let place = match self.place_file(herd) {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(&path)
@@ -866,6 +899,13 @@ impl Requests {
             }
             _ => Place::default(),
         };
+        let publisher = match place.publisher {
+            None if self.unaddressed && place.cursor > 0 => {
+                last_publisher_through(log, herd, place.cursor).map_err(|e| anyhow!(e))?
+            }
+            kept => kept,
+        };
+        (self.publisher).insert(herd.into(), publisher.unwrap_or(Writer::Authority));
         self.read.insert(herd.into(), place.cursor);
         self.unsent.insert(herd.into(), place.unsent);
         Ok(())
@@ -876,9 +916,14 @@ impl Requests {
             return Ok(());
         };
         let read = self.read.get(herd).copied().unwrap_or(0);
-        let first_waiting = self.waiting.get(herd).and_then(|w| w.keys().next());
+        let first_waiting = (self.waiting.get(herd)).and_then(|w| w.first_key_value());
+        let publisher = match first_waiting {
+            Some((_, asked)) => Some(&asked.publisher),
+            None => self.publisher.get(herd),
+        };
         let place = Place {
-            cursor: first_waiting.map_or(read, |seq| seq - 1),
+            cursor: first_waiting.map_or(read, |(seq, _)| seq - 1),
+            publisher: publisher.filter(|_| self.unaddressed).cloned(),
             unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
@@ -1134,12 +1179,21 @@ pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
 
 /// The last writer whose published events `herd`'s log holds, `None` when it holds none.
 pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
+    last_publisher_through(log, herd, u64::MAX)
+}
+
+/// As [`last_publisher`], as of the event `through`.
+fn last_publisher_through(
+    log: &dyn HerdLog,
+    herd: &str,
+    through: u64,
+) -> Result<Option<Writer>, LogError> {
     let events = match log.read_after(herd, 0) {
         Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
         Err(LogError::UnknownHerd(_)) => Ok(vec![]),
         read => read,
     }?;
-    let mut newest_first = events.iter().rev();
+    let mut newest_first = events.iter().rev().filter(|e| e.seq <= through);
     Ok(newest_first.find_map(|e| Writer::publishing(&e.write_id)))
 }
 
@@ -4414,6 +4468,153 @@ mod tests {
         );
         host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.dones("gamma"), []);
+    }
+
+    fn defines(host: &Host, herd: &str) {
+        let definition = format!("repo = {:?}\n", host.state().join("repo").to_str().unwrap());
+        let authority = EmbeddedAuthority::at(host.state());
+        (authority.herds().create(herd, &definition, &[], &|| Ok(()))).unwrap();
+    }
+
+    fn undefines(host: &Host, herd: &str) {
+        std::fs::remove_file(host.state().join(format!("herds/{herd}.toml"))).unwrap();
+    }
+
+    /// Publishes `alpha` as `write_id`'s writer, who defines it or, with `removed`, no longer does.
+    fn publishes_alpha(host: &Host, write_id: &str, removed: bool) {
+        let body = match removed {
+            true => json!({"kind": "herd.removed"}),
+            false => json!({"kind": "herd.defined", "definition": write_id, "prompts": {}}),
+        };
+        host.send("alpha", write_id, body);
+    }
+
+    fn prompted(host: &Host) -> Vec<String> {
+        host.herdr.prompts().into_iter().map(|(_, p)| p).collect()
+    }
+
+    #[test]
+    fn a_herd_handed_back_runs_only_the_requests_its_other_host_left_unanswered() {
+        for (writer, restarted) in [
+            (Writer::Authority, false),
+            (Writer::Authority, true),
+            (Writer::Device("desktop".into()), false),
+            (Writer::Device("desktop".into()), true),
+        ] {
+            let case = format!("{writer:?}, restarted: {restarted}");
+            let host = Host::new();
+            let remote = Remote::over(&host);
+            let (log, desk, store): (&dyn HerdLog, _, _) = match writer {
+                Writer::Authority => (&*host.log, host.desk(), None),
+                Writer::Device(_) => (
+                    &remote,
+                    remote_desk(&host),
+                    Some(host.state().join("authority/host")),
+                ),
+            };
+            let runner = || Requests::new(writer.clone(), store.clone());
+            let mut requests = runner();
+            publishes_alpha(&host, &writer.id("adopt-1"), false);
+            host.send("alpha", "phone-1", tell("before"));
+            assert!(requests.pass(log, &desk).is_empty(), "{case}");
+
+            undefines(&host, "alpha");
+            publishes_alpha(&host, &writer.id("sync-4"), true);
+            publishes_alpha(&host, "laptop-sync-5", false);
+            host.send("alpha", "phone-2", tell("answered"));
+            host.send("alpha", "laptop-done-6", answered_by("laptop", 6));
+            host.send("alpha", "phone-3", tell("unanswered"));
+            host.send("alpha", "phone-done-8", answered_by("phone", 8));
+            assert!(requests.pass(log, &desk).is_empty(), "{case}");
+            assert_eq!(prompted(&host), ["before"], "{case}");
+
+            if restarted {
+                requests = runner();
+            }
+            publishes_alpha(&host, "laptop-sync-10", true);
+            defines(&host, "alpha");
+            publishes_alpha(&host, &writer.id("sync-11"), false);
+            for _ in 0..2 {
+                assert!(requests.pass(log, &desk).is_empty(), "{case}");
+            }
+            assert_eq!(prompted(&host), ["before", "unanswered"], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_host_taking_a_herd_over_counts_its_last_hosts_answers_a_late_one_too() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        host.send("alpha", "phone-1", tell("answered"));
+        host.send("alpha", "laptop-done-2", answered_by("laptop", 2));
+        host.send("alpha", "phone-2", tell("answered late"));
+        publishes_alpha(&host, "desktop-sync-5", false);
+        host.send("alpha", "laptop-done-4", answered_by("laptop", 4));
+        host.send("alpha", "phone-3", tell("new"));
+        host.send("alpha", "laptop-done-7", answered_by("laptop", 7));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), ["new"]);
+    }
+
+    #[test]
+    fn a_restart_counts_answers_from_the_publisher_at_the_place_it_reads_on_from() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        host.send("alpha", "phone-1", tell("first"));
+        host.send("alpha", "phone-2", tell("second"));
+        host.send("alpha", "phone-3", tell("answered"));
+        host.send("alpha", "laptop-done-4", answered_by("laptop", 4));
+        publishes_alpha(&host, "desktop-sync-6", false);
+        remote.refuse_answers(Some("connection reset"));
+        assert_eq!(hosting(&host).pass(&remote, &remote_desk(&host)).len(), 1);
+        assert_eq!(prompted(&host), ["first"]);
+
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_place_an_earlier_loopherd_kept_names_no_publisher_so_the_log_is_read_for_it() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "desktop-adopt-1", false);
+        publishes_alpha(&host, "laptop-sync-2", false);
+        host.send("alpha", "phone-1", tell("answered"));
+        host.send("alpha", "laptop-done-3", answered_by("laptop", 3));
+        publishes_alpha(&host, "desktop-sync-5", false);
+        let places = host.state().join("authority/host");
+        std::fs::create_dir_all(&places).unwrap();
+        std::fs::write(places.join("alpha.json"), r#"{"cursor":2,"unsent":{}}"#).unwrap();
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_request_naming_another_one_waiting_is_a_request_still() {
+        let host = Host::new();
+        host.send("alpha", "phone-1", tell("first"));
+        let mut naming = tell("second");
+        naming["request"] = json!(1);
+        host.send("alpha", "phone-2", naming);
+        host.pass(&mut Requests::new(Writer::Authority, None));
+        assert_eq!(prompted(&host), ["first", "second"]);
+    }
+
+    #[test]
+    fn the_publishers_answer_to_a_request_addressed_to_this_machine_cancels_nothing() {
+        let host = Host::new();
+        std::fs::write(host.state().join("config.toml"), "host = \"desktop\"\n").unwrap();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        let mut addressed = tell("mine");
+        addressed["host"] = json!("desktop");
+        host.send("alpha", "phone-1", addressed);
+        host.send("alpha", "laptop-done-2", answered_by("laptop", 2));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), ["mine"]);
     }
 
     fn publishes(log: &InProcessLog, write_id: &str) {
