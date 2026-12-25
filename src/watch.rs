@@ -709,14 +709,11 @@ pub fn watch(
                 seen_live: &seen_live,
                 before: &before,
             };
-            lines.extend(drained(
-                ledger,
-                &flight,
-                req,
-                &reader,
-                &members,
-                &led_members,
-            )?);
+            let drained = drained(ledger, &flight, req, &reader, &members, &led_members)?;
+            // After the ledger's read, so a worker it shows gone has its failed unlock seen.
+            if drained.is_some() && !question_to_come(ledger, req, &reader)? {
+                lines.extend(drained);
+            }
         }
         if let (Some(notify_own), Some(merges), Some(checks)) = (
             req.notify_own,
@@ -875,6 +872,32 @@ fn tag_actor(
         Some(keeper) => format!("{line} (keeper: {keeper})"),
         None => line,
     }
+}
+
+/// Whether a later round of this watch may ask about a failed unlock not yet
+/// asked about, in its lead's herd or, for the shepherd, any it reads with no
+/// open lead. No watch would, once `drained` ends this one.
+fn question_to_come(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result<bool> {
+    let Some(paths) = req.herd_files else {
+        return Ok(false);
+    };
+    let to_come = |herd: &str| {
+        // As a round does, takes an unreadable lock ledger for one with nothing to ask.
+        crate::lfs_lock::has_stranded(&paths.state, herd).unwrap_or(false)
+            && herd::repo(paths, herd).map_or(true, |repo| {
+                crate::lfs_lock::may_ask(req.lfs, &paths.state, &repo, herd)
+            })
+    };
+    let scope = match reader {
+        Reader::Lead { herd, .. } => return Ok(to_come(herd)),
+        Reader::Shepherd(scope) => scope,
+    };
+    let entries = ledger.entries()?;
+    // An unreadable folder of herd files is warned of by the round.
+    let herds = paths.definitions.names().unwrap_or_default();
+    Ok((herds.iter())
+        .filter(|herd| scope.herd(herd) && !open(&entries, herd, |e| e.may_be_lead()))
+        .any(|herd| to_come(herd)))
 }
 
 /// The line ending a watch over herds paused with nothing left in flight:
@@ -9548,6 +9571,107 @@ mod tests {
                 "lead {lead}, paused {paused}: {woke:?}"
             );
         }
+    }
+
+    impl Checked {
+        /// A second herd, led and paused, with its idle lead and no worker.
+        /// Hold its broker's lock, returned, for as long as the watch runs.
+        fn with_a_drained_herd(&mut self) -> Lock {
+            let repo = self.config.path().join("other");
+            fs::create_dir(&repo).unwrap();
+            let file = self.paths.herds_dir().join("other.toml");
+            fs::write(file, format!("repo = {:?}\n", repo.display().to_string())).unwrap();
+            self.add(lead("lead-other", "w9:p7", "other"), AgentStatus::Idle);
+            let paused = crate::pause::FilePaused::new(&self.paths.paused);
+            let other = crate::pause::Herds::One("other");
+            crate::pause::pause(&self.paths, &paused, other, None, SystemTime::now()).unwrap();
+            crate::broker::stand_in(&self.paths, "lead-other")
+        }
+
+        /// What one watch prints first when, two polls after its first round,
+        /// lh-1 is retired with a failed unlock and the herd then paused.
+        fn stranded_between_rounds(
+            &self,
+            me: &crate::lfs_lock::fake::FakeUser,
+            server: &FakeLfs,
+            req: &Request,
+        ) -> Vec<String> {
+            use crate::lfs_lock::{Leaving, Taker};
+            let taker = Taker {
+                herd: "cards",
+                member: "lh-1",
+            };
+            let path = ["a.psd".to_string()];
+            let state = &self.paths.state;
+            crate::lfs_lock::take_all(me, state, &path, taker, SystemTime::now()).unwrap();
+            server.fail_unlock("L1");
+            let file = FileLedger::new(self.config.path().join("ledger.json"));
+            for record in self.ledger.0.values() {
+                file.clone().record(record.clone()).unwrap();
+            }
+            let mut retire = steps(|poll| {
+                if poll == 2 {
+                    let now = SystemTime::now();
+                    let retired = crate::ledger::Outcome::Retired;
+                    let lh_1 =
+                        &crate::retire::retire(&mut file.clone(), "lh-1", now, retired).unwrap();
+                    let mailboxes = FileMailboxes::at(&self.reports());
+                    crate::lfs_lock::free_leaving(me, state, &mailboxes, lh_1, Leaving::Merged);
+                    self.pause();
+                }
+            });
+            run(&self.herdr, &file, &self.reports(), req, &mut retire).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_running_watch_says_no_drained_before_it_asks_about_a_failed_unlock() {
+        let asked = |woke: &[String]| {
+            matches!(woke, [line] if line.starts_with("locks+cards question ")
+                && line.contains("cards has no open worker"))
+        };
+        for lead in [true, false] {
+            let mut world = Checked::new();
+            world.herdr.set_status("lead-cards", AgentStatus::Idle);
+            world.herdr.set_status("lh-1", AgentStatus::Idle);
+            let _broker = world.with_a_drained_herd();
+            if !lead {
+                world.retire("lead-cards");
+            }
+            let server = FakeLfs::new("o");
+            let me = server.as_user("me");
+            let paths = world.paths.clone();
+            let paused = crate::pause::FilePaused::new(&paths.paused);
+            let locks = paths.locks();
+            let req = Request {
+                herd_files: Some(&paths),
+                paused: &paused,
+                locks: &locks,
+                lfs: &me,
+                check_timeout: || Ok(Duration::from_secs(5)),
+                timeout: Some(CHECK_EVERY * 3),
+                poll: Duration::from_secs(2),
+                ..if lead { from_pane("w9:p0") } else { ONCE }
+            };
+
+            let woke = world.stranded_between_rounds(&me, &server, &req);
+
+            assert!(asked(&woke), "lead {lead}: {woke:?}");
+            assert_eq!(world.lock_questions(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_unlock_the_watch_cant_ask_about_holds_off_no_drained() {
+        // Taken while the herd's repo had another origin, whose ledger no round reads now.
+        let mut world = Checked::drained();
+        world.stranded(&FakeLfs::new("before"));
+        let server = FakeLfs::new("o");
+
+        assert_eq!(
+            world.once_on(&server.as_user("me"), true).unwrap(),
+            ["cards drained"]
+        );
     }
 
     #[test]

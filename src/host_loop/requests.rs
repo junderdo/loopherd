@@ -3856,6 +3856,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_last_worker_sent_away_from_another_machine_asks_at_once_about_its_failed_unlock() {
+        use crate::lfs_lock::{Taker, fake::FakeLfs};
+        let retire = json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": false, "force": true});
+        let release = json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": true, "drop_branch": false});
+        for (request, retired) in [(retire, false), (release, true)] {
+            for lead in [None, Some("lead-gamma")] {
+                let host = Host::new();
+                let mut requests = joined_as_laptop(&host);
+                // Outside the state directory, which a lead can write.
+                let root = tempfile::tempdir().unwrap();
+                let repo = root.path().join("app");
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+                let definition = format!("repo = {:?}\n", repo.to_str().unwrap());
+                host.desk()
+                    .authority
+                    .herds()
+                    .create("gamma", &definition, &[], &|| Ok(()))
+                    .unwrap();
+                let mut pr_7 = member("pr-7", "gamma");
+                pr_7.host = Some("laptop".into());
+                pr_7.retired = retired;
+                pr_7.repo = repo;
+                host.desk().authority.ledger_mut().record(pr_7).unwrap();
+                let server = FakeLfs::new("o");
+                let me = server.as_user("me");
+                let taker = Taker {
+                    herd: "gamma",
+                    member: "pr-7",
+                };
+                let path = ["a.psd".to_string()];
+                crate::lfs_lock::take_all(&me, &host.paths.state, &path, taker, SystemTime::now())
+                    .unwrap();
+                server.fail_unlock("L1");
+                let mut request = request.clone();
+                if let Some(lead) = lead {
+                    // A lead's `--force` is refused.
+                    request["lead"] = json!(lead);
+                    request["force"] = json!(false);
+                }
+                // Due already, as the member's own repo is no checkout to read unmerged work from.
+                let due = crate::lfs_lock::Leaving::Merged;
+                crate::lfs_lock::free(&me, &host.paths.state, taker, due).unwrap();
+                host.send("gamma", "desk-1", to_laptop_as("owner", request));
+                // pr-7 has left it, its tab closed.
+                let herdr = FakeHerdr::new(&[("w9", "desk")]);
+                let desk = Desk {
+                    herdr: &herdr,
+                    lfs: &me,
+                    ..remote_desk(&host)
+                };
+
+                assert!(requests.pass(&*host.log, &desk).is_empty());
+
+                let answered = codes(&host, "gamma");
+                assert_eq!(answered[0].0, 0, "{answered:?}");
+                assert!(
+                    answered[0].1.contains("question: gamma has no open worker"),
+                    "{lead:?}: {answered:?}"
+                );
+                let locks = crate::lfs_lock::mailbox("gamma");
+                let (asked, _) = desk.authority.mailboxes().history(&locks).unwrap();
+                assert_eq!(asked.len(), 1, "{lead:?}: {asked:?}");
+            }
+        }
+    }
+
     fn untouched(host: &Host, member: &str) {
         let desk = host.desk();
         assert!(!desk.authority.ledger().entries().unwrap()[member].retired);

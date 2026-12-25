@@ -1215,6 +1215,16 @@ pub fn has_stranded(state: &Path, herd: &str) -> Result<bool> {
     Ok(recorded_for(state, herd)?.iter().any(Held::stranded))
 }
 
+/// Whether [`ask_if_drained`] could still ask, in `repo`, about a lock of
+/// `herd`: one taken under another origin or git user it never reads. When
+/// `repo`'s own can't be read, yes, as a later try may. Asks no server.
+pub fn may_ask(servers: &dyn LockServers, state: &Path, repo: &Path, herd: &str) -> bool {
+    let theirs = |h: &Held| h.herd == herd && h.stranded();
+    LockLedger::of(state, &*servers.at(repo))
+        .and_then(|ledger| ledger.read())
+        .map_or(true, |held| held.iter().any(theirs))
+}
+
 /// Asks the human, once each, about the locks of `herd` whose unlock failed
 /// when it has no open worker left: with none, no later feed round may come
 /// to retry them. Call it only once the feed that may follow has spawned

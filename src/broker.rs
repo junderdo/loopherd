@@ -1340,17 +1340,17 @@ fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> 
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
     let mut lines =
         crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving);
-    lines.extend(ask_for_lead_elsewhere(ctx, record));
+    lines.extend(ask_unless_later(ctx, record));
     lines
 }
 
 /// Asks about the failed unlocks `record`'s leaving may have left in a herd
-/// with no open worker, when a lead on another machine sent it away: neither
-/// that lead's feeds nor its watch read this host's locks. Otherwise a feed
-/// may follow and spawn, so the asking is left to it or, if none comes, to
-/// the herd's watch.
-fn ask_for_lead_elsewhere(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
-    if !ctx.caller.lead.as_ref().is_some_and(|lead| lead.elsewhere) {
+/// with no open worker, unless the asking can be [left](asked_later) to a
+/// feed that may follow and spawn or, if none comes, to the herd's watch.
+fn ask_unless_later(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    let herd = record.herd.as_deref().unwrap_or_default();
+    // An unreadable ledger is warned of as the question is asked.
+    if asked_later(ctx, herd).unwrap_or(false) {
         return vec![];
     }
     crate::lfs_lock::ask_if_drained(
@@ -1359,8 +1359,28 @@ fn ask_for_lead_elsewhere(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec
         ctx.mailboxes,
         &*ctx.ledger,
         &record.repo,
-        record.herd.as_deref().unwrap_or_default(),
+        herd,
     )
+}
+
+/// Whether a feed or watch on this machine, whose LFS locks no other reads,
+/// may still ask about `herd`'s failed unlocks. None does for whoever asked
+/// from another machine, nor where only others run the herd's lead or feeds;
+/// and a paused herd gets no feed to wait for, while its watch may be ending.
+fn asked_later(ctx: &Ctx, herd: &str) -> Result<bool> {
+    if ctx.caller.requester.is_some() || ctx.paused.read(herd).pause().is_some() {
+        return Ok(false);
+    }
+    let entries = ctx.ledger.entries()?;
+    let here = ctx.ledger.host();
+    let mut leads = (entries.values())
+        .filter(|r| !r.retired && r.is_lead() && r.herd.as_deref() == Some(herd))
+        .peekable();
+    if leads.peek().is_none() {
+        // A joined machine feeds only through its own lead.
+        return Ok(!ctx.ledger.joined());
+    }
+    Ok(leads.any(|lead| lead.hosted_elsewhere(here).is_none()))
 }
 
 /// Frees `name` where only a reservation holds it, before a request could go
@@ -1452,7 +1472,7 @@ fn release(
             &record,
             leaving,
         ));
-        lines.extend(ask_for_lead_elsewhere(ctx, &record));
+        lines.extend(ask_unless_later(ctx, &record));
     }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
@@ -5601,9 +5621,7 @@ mod tests {
     ) -> Result<(i32, Kept)> {
         let mut kept = Kept::default();
         let ledger = &mut world.ledger();
-        let code = run_on(
-            ledger, herdr, world, client, None, op, lfs, elsewhere, &mut kept,
-        )?;
+        let code = run_on(ledger, herdr, world, client, op, lfs, elsewhere, &mut kept)?;
         Ok((code, kept))
     }
 
@@ -5614,7 +5632,6 @@ mod tests {
         herdr: &FakeHerdr,
         world: &World,
         client: Option<&Client>,
-        lead: Option<ForLead>,
         op: &Op,
         lfs: &dyn crate::lfs_lock::LockServers,
         elsewhere: Option<&dyn Elsewhere>,
@@ -5639,7 +5656,7 @@ mod tests {
                 lineage: vec![],
                 workspace: None,
                 process: me(),
-                lead,
+                lead: None,
                 requester: None,
             },
             live: same_session,
@@ -6069,7 +6086,6 @@ mod tests {
                 &mut ledger,
                 &FakeHerdr::new(&[]),
                 &world,
-                None,
                 None,
                 &feed_op(),
                 &crate::lfs_lock::GitLfs,
@@ -6946,15 +6962,14 @@ mod tests {
                 .1
         }
 
-        /// Like `run`, asked by `lead`.
-        fn run_for(&self, lead: Option<ForLead>, op: &Op) -> Kept {
+        /// Like `run`, on `ledger`.
+        fn run_beside(&self, ledger: &mut FileLedger, op: &Op) -> Kept {
             let mut kept = Kept::default();
             run_on(
-                &mut self.world.ledger(),
+                ledger,
                 &FakeHerdr::new(&[]),
                 &self.world,
                 None,
-                lead,
                 op,
                 &self.server.as_user("me"),
                 None,
@@ -7037,23 +7052,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_lead_elsewhere_is_asked_at_once_about_the_failed_unlock_its_last_worker_here_leaves() {
-        for (op, retired) in last_worker_leaves() {
+    /// Whether each op in [`last_worker_leaves`] asks at once, run on what
+    /// `ledger` makes of `h`'s own once `set_up`.
+    fn asks_as_the_last_worker_leaves(
+        set_up: impl Fn(&World),
+        ledger: impl Fn(&World) -> FileLedger,
+    ) -> Vec<bool> {
+        let asks = |(op, retired): (Op, bool)| {
             let locked = Locked::new("notes.txt", retired);
             locked.server.fail_unlock("L1");
-            let lead = ForLead {
-                name: "lead-h".into(),
-                herd: "h".into(),
-                elsewhere: true,
-            };
+            set_up(&locked.world);
 
-            let kept = locked.run_for(Some(lead), &op);
+            let kept = locked.run_beside(&mut ledger(&locked.world), &op);
 
             let questions = locked.questions();
-            assert_eq!(questions.len(), 1, "{:?} {:?}", kept.out, kept.err);
-            assert!(questions[0].contains("art/a.psd (L1)"), "{questions:?}");
+            let said = (kept.out.iter()).any(|l| l.starts_with("question: h has no open worker"));
+            assert_eq!(questions.len(), usize::from(said), "{:?}", kept.out);
+            assert!(questions.iter().all(|q| q.contains("art/a.psd (L1)")));
+            said
+        };
+        last_worker_leaves().into_iter().map(asks).collect()
+    }
+
+    #[test]
+    fn a_paused_herds_last_workers_failed_unlock_is_asked_about_at_once() {
+        let pause = |world: &World| {
+            crate::pause::pause(
+                &world.paths,
+                &crate::pause::FilePaused::new(&world.paths.paused),
+                crate::pause::Herds::One("h"),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        };
+        assert_eq!(
+            asks_as_the_last_worker_leaves(pause, World::ledger),
+            [true; 3]
+        );
+    }
+
+    #[test]
+    fn a_failed_unlock_is_asked_about_at_once_where_no_feed_or_watch_reads_this_machines_locks() {
+        let unled = |world: &World| world.retire("lead-h");
+        let led = |_: &World| {};
+        let lead_there = || {
+            let mut lead = on("desktop", "lead-h-desktop");
+            lead.role = Some(Role::Lead);
+            lead
+        };
+        let shared = |world: &World| {
+            world.ledger().record(lead_there()).unwrap();
+            world.ledger()
+        };
+        let joined = |others: Vec<AgentRecord>| {
+            move |world: &World| {
+                let others = others.iter().map(|r| (r.name.clone(), r.clone()));
+                let path = world.dir.path().join("ledger.json");
+                FileLedger::beside(path, "laptop".into(), others.collect())
+            }
+        };
+
+        assert_eq!(asks_as_the_last_worker_leaves(unled, shared), [true; 3]);
+        for others in [vec![], vec![lead_there()]] {
+            let asks = asks_as_the_last_worker_leaves(unled, joined(others.clone()));
+            assert_eq!(asks, [true; 3], "{others:?}");
+            let asks = asks_as_the_last_worker_leaves(led, joined(others.clone()));
+            assert_eq!(asks, [false; 3], "{others:?}");
         }
+        assert_eq!(asks_as_the_last_worker_leaves(led, shared), [false; 3]);
+        assert_eq!(
+            asks_as_the_last_worker_leaves(unled, World::ledger),
+            [false; 3]
+        );
     }
 
     #[test]
