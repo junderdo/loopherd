@@ -16,7 +16,7 @@ use crate::authority::Authority;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
 use crate::herdr::Agent;
-use crate::joined::{Synced, write_replacing};
+use crate::joined::{Synced, write_replacing, write_replacing_flushed};
 use crate::lock::{self, Lock};
 
 /// `$STATE/authority/outbox/`: per herd, `<herd>.jsonl` holds the queued
@@ -234,7 +234,7 @@ impl Outbox {
         let path = self.dir.join(format!("{herd}.jsonl"));
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         if let Some(left) = text.strip_prefix(&lines[..done].concat()) {
-            write_replacing(&path, left)?;
+            write_replacing_flushed(&path, left)?;
             sent.trimmed(done);
         }
         Ok(())
@@ -1352,6 +1352,52 @@ mod tests {
     }
 
     #[test]
+    fn a_request_compacted_once_read_past_is_awaited_until_its_host_answers_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        log.compact("alpha", 2).unwrap();
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+
+        let said = outbox.send(&log, NOW);
+
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(outbox.refused(), said);
+    }
+
+    #[test]
+    fn a_refusal_after_a_compaction_past_what_was_read_is_listed_only_once_a_restart_resends_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        let unrelated = json!({"kind": "pane.state", "member": "lh-1", "state": "idle"});
+        log.inner
+            .append("alpha", "authority:sync-1", unrelated)
+            .unwrap();
+        log.compact("alpha", 3).unwrap();
+        outbox.send(&log, NOW);
+        let awaited_once_compacted = cursor(root.path()).awaiting.len();
+        answer(&log, 1, 2);
+        answer(&log, 2, 0);
+
+        let answered_late = outbox.send(&log, NOW);
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+        let resent: Vec<u64> = cursor(root.path()).awaiting.into_keys().collect();
+        answer(&log, resent[0], 2);
+        let answered_again = outbox.send(&log, NOW);
+
+        assert_eq!(awaited_once_compacted, 0);
+        assert!(answered_late.is_empty(), "{answered_late:?}");
+        assert_eq!(answered_again.len(), 1, "{answered_again:?}");
+        assert!(answered_again[0].contains("member_set"));
+        assert_eq!(outbox.refused(), answered_again);
+    }
+
+    #[test]
     fn a_refusal_compaction_left_in_the_log_is_listed_though_its_request_is_gone() {
         let root = tempfile::tempdir().unwrap();
         let outbox = two_queued(root.path());
@@ -1395,6 +1441,19 @@ mod tests {
         assert_eq!(once_answered, []);
         assert!(said.is_empty(), "{said:?}");
         assert_eq!(log.tried_ids().len(), 3);
+    }
+
+    #[test]
+    fn a_write_never_answered_holds_back_the_trim_of_the_answered_ones_behind_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        outbox.send(&log, NOW);
+        answer(&log, 2, 0);
+
+        outbox.send(&log, NOW);
+
+        assert_eq!(queued_verbs(root.path()).len(), 2);
     }
 
     #[test]

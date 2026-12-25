@@ -831,15 +831,29 @@ fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
 /// Writes `text` to `path` through a `.new` file of its own beside it, so a
 /// reader never sees half of it and writers at once don't take each other's.
 pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
+    replace(staged(path, text)?, path)
+}
+
+/// As [`write_replacing`], with `text` on disk before it replaces `path`, so
+/// a power loss leaves the old file or the new one, never an empty one.
+pub fn write_replacing_flushed(path: &Path, text: &str) -> Result<()> {
     let staged = staged(path, text)?;
+    let flushed = staged.as_file().sync_all();
+    flushed.with_context(|| format!("flush {}", staged.path().display()))?;
+    replace(staged, path)
+}
+
+/// Moves `staged` over `path`, closed first, since Windows can't replace a
+/// file with one still open.
+fn replace(staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let staged = staged.into_temp_path();
     retry_denied(REPLACE_DENIED_WAIT, || fs::rename(&staged, path))
         .with_context(|| format!("replace {}", path.display()))
 }
 
-/// `text` whole in a file beside `path`, closed, since Windows can't replace
-/// a file with one still open. Its name starts with a dot, as no herd's does,
-/// so one a killed save leaves is never read as a herd.
-fn staged(path: &Path, text: &str) -> Result<tempfile::TempPath> {
+/// `text` whole in a file beside `path`. Its name starts with a dot, as no
+/// herd's does, so one a killed save leaves is never read as a herd.
+fn staged(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut prefix = std::ffi::OsString::from(".");
@@ -852,7 +866,7 @@ fn staged(path: &Path, text: &str) -> Result<tempfile::TempPath> {
         .with_context(|| format!("create a file beside {}", path.display()))?;
     temp.write_all(text.as_bytes())
         .with_context(|| format!("write {}", temp.path().display()))?;
-    Ok(temp.into_temp_path())
+    Ok(temp)
 }
 
 impl Authority for JoinedAuthority {
@@ -1974,6 +1988,7 @@ mod tests {
         let text = serde_json::to_string(&synced).unwrap();
         let left = staged(&place.cursor("alpha"), &text)
             .unwrap()
+            .into_temp_path()
             .keep()
             .unwrap();
 

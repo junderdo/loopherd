@@ -545,7 +545,7 @@ impl Op {
             // Its settle timeout, with room for herdr and the member's view.
             Op::Restart { .. } => Duration::from_secs(300),
             Op::Retire { .. } | Op::Release { .. } => origin_wait(remote),
-            Op::Gate { .. } => GATE_WITHIN + origin_wait(remote),
+            Op::Gate { .. } => longest_wait(remote),
             // Each member may take its ready timeout, then after_merge its own.
             Op::Feed { .. } => FEED_WITHIN,
             Op::Add {
@@ -1046,6 +1046,11 @@ fn is_sha(rev: &str) -> bool {
 /// and a fetch may retry once or `remote set-head` join them, so twice that.
 fn origin_wait(remote: Duration) -> Duration {
     remote * 18 + Duration::from_secs(300)
+}
+
+/// How long a lead waits on a gate, the longest it waits on any operation.
+fn longest_wait(remote: Duration) -> Duration {
+    GATE_WITHIN + origin_wait(remote)
 }
 
 /// Lead `lead`'s own unretired record, in this herdr; by name, since a stale
@@ -1711,8 +1716,8 @@ pub fn serve<A: Authority + Clone + Send>(
         },
     };
     // Its lead sizes waits on origin by the broker's git timeout, not its own, and trusts
-    // a missing start mark only from a broker that writes them. A plain write is safe:
-    // the lead's sandbox can't write config/broker to plant a link.
+    // a missing start mark or a withdrawal mark only with a broker that heeds them. A plain
+    // write is safe: the lead's sandbox can't write config/broker to plant a link.
     let remote =
         crate::worktree::remote_timeout().map_or(String::new(), |r| r.as_secs().to_string());
     let running = Binary::running();
@@ -1736,7 +1741,7 @@ pub fn serve<A: Authority + Clone + Send>(
     });
     let mut record = LockRecord {
         path: lock_file(paths, lead),
-        text: format!("{remote}\n{MARKS}\n{binary}"),
+        text: format!("{remote}\n{MARKS}\n{WITHDRAWALS}\n{binary}"),
     };
     record.write();
     // Before its pid: a restart that reads the pid then owes itself again, after this clears it.
@@ -2159,7 +2164,7 @@ struct Broker<'a> {
 
 impl Broker<'_> {
     /// Request `name` as a job for its lane, or `None` once it is answered
-    /// here: refused unread, or because the lead is retired. A request whose
+    /// here: refused unread, or because the lead is retired or gave up on it. A request whose
     /// name can't name a reply, or that has a reply already, is only removed;
     /// one that can't be opened yet is left for a later round.
     fn job(
@@ -2175,6 +2180,14 @@ impl Broker<'_> {
         };
         // Answered already, but its removal failed, as a reader without delete sharing makes it on Windows.
         if replies.join(format!("{id}.json")).exists() {
+            requests.remove(name);
+            return None;
+        }
+        // One marked started may have partly run, so its lane answers it instead.
+        if withdrawal_mark(replies, id).exists() && !replies.join(format!("{id}.started")).exists()
+        {
+            let why = "its lead gave up waiting before it was started, so it never ran";
+            write_reply(replies, id, &Reply::Busy(why.into()));
             requests.remove(name);
             return None;
         }
@@ -2263,7 +2276,8 @@ impl Broker<'_> {
             return true;
         }
         // The lead withdraws, then looks for the mark, so marking first leaves no gap.
-        if !requests.has(name) {
+        // One it couldn't remove is answered by the next round's `job`.
+        if !requests.has(name) || withdrawal_mark(replies, id).exists() {
             let _ = std::fs::remove_file(&started);
             return true;
         }
@@ -2555,10 +2569,10 @@ impl Dir {
         let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
             Ok(file) => file,
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-                // Unread, so its op's own wait is unknown; a gate's is the longest any op has.
+                // Unread, so its op's own wait is unknown.
                 let remote =
                     crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
-                let longest = GATE_WITHIN + origin_wait(remote);
+                let longest = longest_wait(remote);
                 let past_every_wait = (name.strip_suffix(".json").and_then(requested_at))
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age > longest);
@@ -3128,7 +3142,6 @@ impl Client {
             .unwrap_or_else(|| op.answer_within(broker_remote_timeout(&self.lock)));
         let given_up = Instant::now() + answer_within;
         let note = held_note(&self.replies, id);
-        let request = self.requests.join(format!("{id}.json"));
         let mark = self.replies.join(format!("{id}.started"));
         let check = match op {
             Op::Report { .. } => {
@@ -3192,7 +3205,7 @@ impl Client {
                 }
                 // Withdrawn before the last look for the mark, as below: a broker revived since
                 // the lock was looked at may have marked it.
-                let withdrawal = std::fs::remove_file(&request);
+                let withdrawal = self.withdraw(id);
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
@@ -3204,7 +3217,7 @@ impl Client {
                         op.command()
                     ));
                 }
-                if let Some(e) = kept(withdrawal) {
+                if let Err(e) = withdrawal {
                     return may_run(format!(
                         "{lead}'s broker stopped before answering {}, and it couldn't be withdrawn \
                          ({e}), so the next broker may still run it; {check}",
@@ -3219,7 +3232,7 @@ impl Client {
             }
             if Instant::now() >= given_up {
                 // Withdrawn before looking for the mark, so a broker that hasn't marked it won't run it.
-                let withdrawal = std::fs::remove_file(&request);
+                let withdrawal = self.withdraw(id);
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
@@ -3232,7 +3245,7 @@ impl Client {
                         op.command(),
                     ));
                 }
-                if let Some(e) = kept(withdrawal) {
+                if let Err(e) = withdrawal {
                     let _ = std::fs::remove_file(&note);
                     return may_run(format!(
                         "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
@@ -3254,14 +3267,22 @@ impl Client {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
 
-/// Why a request is still there after its `withdrawal`, as one held open without delete sharing
-/// stays on Windows, so a broker may yet run it.
-fn kept(withdrawal: std::io::Result<()>) -> Option<std::io::Error> {
-    withdrawal
-        .err()
-        .filter(|e| e.kind() != std::io::ErrorKind::NotFound)
+    /// Withdraws request `id`, so no broker that hasn't started it runs it. One that can't be
+    /// removed, as one held open without delete sharing on Windows, gets a withdrawal mark
+    /// instead; fails when a broker may yet run it, the mark unwritten or the broker too old for it.
+    fn withdraw(&self, id: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.requests.join(format!("{id}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                let marked = std::fs::write(withdrawal_mark(&self.replies, id), "");
+                match marked.is_ok() && lock_says(&self.lock, WITHDRAWALS) {
+                    true => Ok(()),
+                    false => Err(e),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4221,6 +4242,8 @@ fn broker_remote_timeout(lock: &Path) -> Duration {
 
 /// What a broker's lock holds once it marks each request it starts; an older one doesn't.
 const MARKS: &str = "marks";
+/// What a broker's lock holds when it never starts a request with a [`withdrawal_mark`].
+const WITHDRAWALS: &str = "withdrawals";
 
 const VERSION: &str = "version ";
 const BINARY: &str = "binary ";
@@ -4371,8 +4394,12 @@ pub fn failed_install(read: ReadRecord) -> Option<FileId> {
 }
 
 fn marks_starts(lock: &Path) -> bool {
+    lock_says(lock, MARKS)
+}
+
+fn lock_says(lock: &Path, what: &str) -> bool {
     read_ascii_lines(|| read_at_once(lock))
-        .is_some_and(|text| text.lines().any(|line| line == MARKS))
+        .is_some_and(|text| text.lines().any(|line| line == what))
 }
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
@@ -4503,45 +4530,81 @@ fn take_lock_at(
     }
 }
 
-/// Removes replies, start marks and held notes past [`REPLY_KEPT`], but not the mark
-/// of a request still in flight, nor the reply of one still `listed`, which keeps it from running again.
+/// Removes replies, marks and held notes past [`REPLY_KEPT`], but not the marks of a request
+/// still in flight or `listed`, nor the reply of one still `listed`, which keep it from running again.
 fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
     let Ok(entries) = std::fs::read_dir(replies) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
-        let running = entry
+        let marks_kept = entry
             .file_name()
             .to_str()
-            .and_then(|name| name.strip_suffix(".started"))
+            .and_then(|name| {
+                name.strip_suffix(".started")
+                    .or_else(|| name.strip_suffix(".withdrawn"))
+            })
             .map(|id| format!("{id}.json"))
-            // A listed request keeps its mark, so a dead broker's request is never run again.
+            // So a request a dead broker started, or its client gave up on, is never run later.
             .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
         let old = past_kept(entry.metadata());
         let answers_listed = listed.iter().any(|name| entry.file_name() == name.as_str());
-        if old && !running && !answers_listed {
+        if old && !marks_kept && !answers_listed {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
 fn past_kept(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    older_than(REPLY_KEPT, meta)
+}
+
+fn older_than(limit: Duration, meta: std::io::Result<std::fs::Metadata>) -> bool {
     meta.and_then(|m| m.modified())
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > REPLY_KEPT)
+        .is_some_and(|age| age > limit)
 }
 
-/// The requests `lead`'s broker answered over [`REPLY_KEPT`] ago that are still
-/// there, as one stays whose removal keeps failing, oldest first.
-pub fn stuck_requests(paths: &Paths, lead: &str) -> Vec<PathBuf> {
+/// Requests a broker took up long ago that are still there, as one stays whose
+/// removal keeps failing; each oldest first.
+#[derive(Debug, Default)]
+pub struct Stuck {
+    /// Answered over [`REPLY_KEPT`] ago.
+    pub answered: Vec<PathBuf>,
+    /// Marked started longer ago than their lead waits for an answer, with no
+    /// reply, as when writing the reply failed too.
+    pub unanswered: Vec<PathBuf>,
+    /// Where the broker writes its replies.
+    pub replies: PathBuf,
+}
+
+pub fn stuck_requests(paths: &Paths, lead: &str) -> Stuck {
     let replies = replies_dir(paths, lead);
-    let mut stuck: Vec<_> = files(&requests_dir(paths, lead), ".json")
-        .into_iter()
-        .filter(|(id, _)| past_kept(std::fs::metadata(replies.join(format!("{id}.json")))))
-        .map(|(_, path)| path)
-        .collect();
-    stuck.sort();
+    let remote = broker_remote_timeout(&lock_file(paths, lead));
+    let mut stuck = Stuck::default();
+    for (id, path) in files(&requests_dir(paths, lead), ".json") {
+        let reply = std::fs::metadata(replies.join(format!("{id}.json")));
+        if reply.is_ok() {
+            if past_kept(reply) {
+                stuck.answered.push(path);
+            }
+            continue;
+        }
+        // One still running, as a gate may be for hours, has only its mark too.
+        let waited = read_small::<Request>(&path)
+            .map_or_else(|| longest_wait(remote), |r| r.op.answer_within(remote))
+            .max(REPLY_KEPT);
+        if older_than(
+            waited,
+            std::fs::metadata(replies.join(format!("{id}.started"))),
+        ) {
+            stuck.unanswered.push(path);
+        }
+    }
+    stuck.answered.sort();
+    stuck.unanswered.sort();
+    stuck.replies = replies;
     stuck
 }
 
@@ -4610,6 +4673,11 @@ impl HeldNotes {
 /// Why a lane last left request `id` queued: the ledger read that failed.
 fn held_note(replies: &Path, id: &str) -> PathBuf {
     replies.join(format!("{id}.held"))
+}
+
+/// Left by a client that gave up on request `id` but couldn't remove it, so it is never started.
+fn withdrawal_mark(replies: &Path, id: &str) -> PathBuf {
+    replies.join(format!("{id}.withdrawn"))
 }
 
 fn write_reply(replies: &Path, id: &str, reply: &Reply) {
@@ -7611,7 +7679,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&lock)
                 .unwrap()
-                .starts_with(&format!("{}\nmarks\n", own.as_secs()))
+                .starts_with(&format!("{}\nmarks\nwithdrawals\n", own.as_secs()))
         );
         assert_eq!(recorded, own);
         world.retire("lead-h");
@@ -8289,8 +8357,9 @@ mod tests {
     }
 
     /// The error of a tell that times out after 500ms on a request the client can't withdraw,
-    /// under a lock recording `record`; `started` marks it started first. `None` as root.
-    fn unwithdrawable_tell(record: &str, started: bool) -> Option<String> {
+    /// under a lock recording `record`; `started` marks it started first. The world comes back
+    /// with that request still in it and removable again. `None` as root.
+    fn unwithdrawable_tell(record: &str, started: bool) -> Option<(World, String)> {
         use std::os::unix::fs::PermissionsExt;
         if is_root() {
             return None;
@@ -8336,12 +8405,12 @@ mod tests {
         let left = std::fs::read_dir(&requests).unwrap().count();
         mode(0o755);
         assert_eq!(left, 1);
-        Some(format!("{err:#}"))
+        Some((world, format!("{err:#}")))
     }
 
     #[test]
     fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
-        let Some(err) = unwithdrawable_tell("300\nmarks\n", false) else {
+        let Some((_, err)) = unwithdrawable_tell("300\nmarks\n", false) else {
             return;
         };
 
@@ -8358,8 +8427,81 @@ mod tests {
     }
 
     #[test]
+    fn a_request_its_client_couldnt_withdraw_is_never_run_once_it_can_be_removed() {
+        let Some((world, err)) = unwithdrawable_tell("300\nmarks\nwithdrawals\n", false) else {
+            return;
+        };
+        let request = format!("{}.json", only_request(&world));
+        world.add(member("lh-1", Some("h")));
+
+        let serving = world.serve(telling_herdr());
+        wait_for("the broker never removed the request", || {
+            !requests_dir(&world.paths, "lead-h").join(&request).exists()
+        });
+
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty(), "{:?}", herdr.prompts());
+        assert_eq!(
+            err,
+            "lead-h's broker didn't start tell within 500ms, so it was not started and is \
+             withdrawn: the broker is busy with an earlier request; ask again later"
+        );
+    }
+
+    #[test]
+    fn a_request_given_up_on_while_its_lane_was_busy_is_never_run() {
+        let (world, herdr, entered, release) = slow_feed();
+        let serving = world.serve(herdr);
+        hand_over(&world, "0-001", &feed("h"));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the feed never reached start_claude");
+        hand_over(&world, "0-002", &feed("h"));
+        wait_until_queued(&world, "0-002");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::write(replies.join("0-002.withdrawn"), "").unwrap();
+
+        drop(release);
+        let answer = answer_to(&world, "0-002");
+
+        assert!(
+            matches!(&answer, Reply::Busy(why) if why.contains("so it never ran")),
+            "{answer:?}"
+        );
+        assert!(!replies.join("0-002.started").exists());
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_request_a_dead_broker_started_and_its_client_gave_up_on_is_not_said_to_have_never_run() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        std::fs::write(replies.join("0-001.started"), "").unwrap();
+        std::fs::write(replies.join("0-001.withdrawn"), "").unwrap();
+
+        let serving = world.serve(telling_herdr());
+        let answer = answer_to(&world, "0-001");
+
+        assert!(
+            matches!(&answer, Reply::Failed(why) if why.contains("may have partly run")),
+            "{answer:?}"
+        );
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn a_started_request_that_cant_be_withdrawn_may_still_be_running() {
-        let Some(err) = unwithdrawable_tell("300\nmarks\n", true) else {
+        let Some((_, err)) = unwithdrawable_tell("300\nmarks\n", true) else {
             return;
         };
 
@@ -8373,7 +8515,7 @@ mod tests {
     #[test]
     fn a_request_that_cant_be_withdrawn_from_a_broker_that_writes_no_start_marks_may_still_be_running()
      {
-        let Some(err) = unwithdrawable_tell("300", false) else {
+        let Some((_, err)) = unwithdrawable_tell("300", false) else {
             return;
         };
 
@@ -9239,6 +9381,30 @@ mod tests {
         assert!(herdr.prompts().is_empty());
     }
 
+    /// Linux only: its `/proc` has a folder that opens and then fails to list on demand.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_readdir_that_fails_is_an_error_not_an_empty_folder() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        // Lists a process's network files, and fails with EINVAL once that process is gone.
+        let net = std::fs::File::open(format!("/proc/{}/net", child.id())).unwrap();
+        let folder = Dir(net.into());
+
+        let while_alive = folder.names();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let once_gone = folder.names();
+
+        assert!(while_alive.is_ok_and(|names| !names.is_empty()));
+        assert_eq!(
+            once_gone.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EINVAL))
+        );
+    }
+
     #[test]
     fn a_request_a_dead_broker_marked_started_is_answered_failed_and_not_run_again() {
         let world = World::new();
@@ -9282,6 +9448,21 @@ mod tests {
 
         assert!(replies.path().join("0-001.started").exists());
         assert!(!replies.path().join("0-002.started").exists());
+    }
+
+    #[test]
+    fn an_old_withdrawal_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.withdrawn", "0-002.withdrawn"] {
+            let mark = std::fs::File::create(replies.path().join(name)).unwrap();
+            mark.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.withdrawn").exists());
+        assert!(!replies.path().join("0-002.withdrawn").exists());
     }
 
     #[test]
@@ -14365,7 +14546,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn a_tell_held_open_past_the_clients_wait_may_still_run() {
+    fn a_tell_held_open_past_the_clients_wait_is_marked_withdrawn_and_an_older_broker_may_run_it() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
         let _lock = take_lock(&paths, "lead-h").unwrap().unwrap();
@@ -14375,7 +14556,9 @@ mod windows_tests {
             ..Client::for_lead(&paths, "lead-h")
         };
         let requests = requests_dir(&paths, "lead-h");
+        let replies = replies_dir(&paths, "lead-h");
         std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
         let holding = std::thread::spawn(move || {
             let given_up = Instant::now() + Duration::from_secs(10);
             loop {
@@ -14398,6 +14581,7 @@ mod windows_tests {
         let err = format!("{:#}", client.call(&tell_op()).unwrap_err());
         drop(holding.join().unwrap());
 
+        assert_eq!(files(&replies, ".withdrawn").len(), 1);
         assert!(
             err.starts_with(
                 "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
@@ -14412,6 +14596,142 @@ mod windows_tests {
 
     fn tell_op() -> Op {
         serde_json::from_str::<Request>(TELL).unwrap().op
+    }
+
+    const POLL: Duration = Duration::from_millis(10);
+
+    /// Serves `lead-h` on a thread, with a herdr whose `lh-1` takes a tell.
+    fn serve_telling(
+        paths: &Paths,
+        ledger: &crate::ledger::FileLedger,
+    ) -> std::thread::JoinHandle<(Result<Served>, crate::herdr::fake::FakeHerdr)> {
+        use crate::authority::{MemAuthority, MemGates, MemLocks, MemPaused, MemShepherd};
+        const NO_PRS: crate::github::fake::FakePrs =
+            crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+        let (paths, ledger) = (paths.clone(), ledger.clone());
+        std::thread::spawn(move || {
+            let herdr = crate::herdr::fake::FakeHerdr::new(&[]).with_agent("lh-1");
+            herdr.set_screen("w9:p9", crate::subagent_view::screens::MAIN_VIEW);
+            let pid = std::process::id();
+            let start = crate::process::ProcFs.start(pid).unwrap();
+            let mailboxes = crate::report::local::dir(paths.state_dir());
+            let host = Host {
+                herdr: &herdr,
+                procs: &crate::process::ProcFs,
+                claude_dir: None,
+                process: Process { pid, start },
+                live: |session| session.into(),
+                backgrounded: |_, _| None,
+                spawn_waiter: |_, _| Ok(()),
+                prs: &NO_PRS,
+                lfs: &crate::lfs_lock::GitLfs,
+                shepherd: &MemShepherd::default(),
+                handoffs: &crate::authority::NoHandoffs,
+                paused: &MemPaused::default(),
+                locks: &MemLocks::default(),
+                gates: &MemGates::default(),
+                follow: None,
+                leash: None,
+                path: None,
+                elsewhere: None,
+                reserve: None,
+            };
+            let authority = MemAuthority::new(ledger).with_mailboxes(&mailboxes);
+            let served = serve(&host, &authority, &paths, "lead-h", POLL, None);
+            (served, herdr)
+        })
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let given_up = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < given_up, "{what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn a_request_held_without_delete_sharing_through_a_retire_and_a_restart_runs_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let kept = sandbox::lead_file(&paths, "lead-h");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, r#"{"herd":"h","args":[]}"#).unwrap();
+        let mut ledger = crate::ledger::FileLedger::new(root.path().join("ledger.json"));
+        for (name, role) in [("lead-h", Some("lead")), ("lh-1", None)] {
+            let record = serde_json::json!({
+                "name": name, "pane_id": format!("p-{name}"), "session_id": null, "repo": "/r",
+                "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+                "created": "2026-11-01T00:00:00Z", "herd": "h", "role": role,
+            });
+            ledger
+                .record(serde_json::from_value(record).unwrap())
+                .unwrap();
+        }
+        let retired = |retired: bool| {
+            ledger
+                .clone()
+                .update("lead-h", &mut |r| {
+                    r.retired = retired;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let request = requests_dir(&paths, "lead-h").join("0-001.json");
+        std::fs::create_dir_all(request.parent().unwrap()).unwrap();
+        std::fs::write(&request, TELL).unwrap();
+        // The broker can read the request, but not remove it.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&request)
+            .unwrap();
+        let reply = replies_dir(&paths, "lead-h").join("0-001.json");
+
+        let first = serve_telling(&paths, &ledger);
+        wait_for("the request was never answered", || {
+            reply.exists() || first.is_finished()
+        });
+        let answer = std::fs::read_to_string(&reply);
+        retired(true);
+        let (served, ran_first) = first.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        let answer = answer.unwrap();
+        assert!(request.exists());
+        // Past keeping, so only the request still listed keeps it.
+        std::fs::File::options()
+            .write(true)
+            .open(&reply)
+            .unwrap()
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        retired(false);
+        let second = serve_telling(&paths, &ledger);
+        wait_for("the second broker never started", || {
+            running(&paths, "lead-h") || second.is_finished()
+        });
+        std::thread::sleep(POLL * 20);
+        let kept = std::fs::read_to_string(&reply);
+        let still_there = request.exists();
+        drop(held);
+        wait_for("the broker never removed the request", || !request.exists());
+        retired(true);
+        let (served, ran_second) = second.join().unwrap();
+
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(still_there);
+        assert_eq!(kept.unwrap(), answer);
+        assert!(
+            matches!(
+                serde_json::from_str(&answer),
+                Ok(Reply::Done { code: 0, .. })
+            ),
+            "{answer}"
+        );
+        assert_eq!(ran_first.prompts().len(), 1);
+        assert!(ran_second.prompts().is_empty());
     }
 
     #[test]
