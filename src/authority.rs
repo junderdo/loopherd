@@ -2129,6 +2129,7 @@ fn retire(dir: &Path, name: &str) {
         "gate_runs.rs",
         "serve/journal.rs",
         "host_loop/outbox.rs",
+        "transcript_bench.rs",
     ];
 
     #[test]

@@ -89,6 +89,8 @@ mod template;
 #[cfg(test)]
 mod test_fakes;
 mod tool_hook;
+#[cfg(all(test, unix))]
+mod transcript_bench;
 mod trust;
 mod tui;
 mod update;

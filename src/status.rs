@@ -42,6 +42,8 @@ pub struct Output {
 #[derive(Debug)]
 pub struct Read {
     pub view: View,
+    /// The ledger's entries `view` was made from.
+    pub entries: BTreeMap<String, AgentRecord>,
     /// Why every status is unknown, when it is, and pauses that couldn't be read; one per line.
     pub problem: Option<String>,
     /// 2 when herdr is unreachable, 3 when its `agent list` reply is malformed.
@@ -152,6 +154,7 @@ fn read_with(
     }
     Ok(Read {
         view,
+        entries,
         problem: (!problems.is_empty()).then(|| problems.join("\n")),
         code,
     })
@@ -332,6 +335,7 @@ fn status_of(
         mut view,
         mut problem,
         code,
+        ..
     } = read_with(
         herdr,
         ledger,
