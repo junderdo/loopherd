@@ -23,7 +23,7 @@ use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
 use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
-use crate::requester::Requester;
+use crate::requester::{Asker, Requester};
 use crate::serve::{Person, Role, Trust};
 use crate::shepherd_mail::{self, State};
 
@@ -1899,24 +1899,19 @@ impl Desk<'_> {
         let device = body["actor"]["device"].as_str().map(str::to_string);
         if body["actor"].is_null() {
             return Ok(Actor {
-                requester: Requester::host(self.paths.config_dir()),
+                requester: Asker::host(self.paths.config_dir()),
                 role: Role::Owner,
                 device,
             });
         }
         let Some(id) = id.filter(|_| self.people == People::Local) else {
             let role = serde_json::from_value(body["actor"]["role"].clone());
-            let config_dir = self.paths.config_dir();
-            let roster = id.and_then(|_| crate::keeper::Roster::remote(config_dir));
-            let sender = id.and_then(|id| roster.as_ref()?.person(id));
+            let config_dir = self.paths.config_dir().to_path_buf();
+            let id = id.map(str::to_string);
             return Ok(Actor {
-                requester: match sender {
-                    Some(person) => Requester::of(person),
-                    None => Requester {
-                        person: None,
-                        ..Requester::host(config_dir)
-                    },
-                },
+                requester: Asker::lazily(move || {
+                    Requester::through_remote(&config_dir, id.as_deref())
+                }),
                 role: role.unwrap_or(Role::Operator),
                 device,
             });
@@ -1927,7 +1922,7 @@ impl Desk<'_> {
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow!("no person has ID {id}, which sent the request"))?;
         Ok(Actor {
-            requester: Requester::of(person),
+            requester: Requester::of(person).into(),
             role: person.role,
             device,
         })
@@ -2043,7 +2038,7 @@ impl Desk<'_> {
             let setting = crate::herd::keeper(self.paths, herd)?;
             let roster = crate::keeper::Roster::read(self.paths.config_dir())?;
             let keeper = roster.acting_keeper(setting.as_deref());
-            if keeper.map(|p| &p.id) == actor.requester.person.as_ref() {
+            if keeper.map(|p| &p.id) == actor.requester.get().person.as_ref() {
                 return Ok(Ok(()));
             }
             let keeper = keeper.map_or("its keeper", |p| &p.name);
@@ -2074,7 +2069,7 @@ impl Desk<'_> {
                     )));
                 }
                 let body = json!({
-                    "kind": shepherd_mail::SENT, "from": actor.requester.name, "at": at,
+                    "kind": shepherd_mail::SENT, "from": actor.requester.get().name, "at": at,
                     "about": about, "text": text,
                 });
                 let name = "shepherd-message";
@@ -2184,7 +2179,7 @@ impl Desk<'_> {
     fn op(
         &self,
         op: &broker::Op,
-        requester: Option<Requester>,
+        requester: Option<Asker>,
         reserve: Option<&dyn crate::feed::Reserve>,
         kept: &mut Kept,
     ) -> Result<i32> {
@@ -2196,7 +2191,7 @@ impl Desk<'_> {
         &self,
         lead: Option<ForLead>,
         op: &broker::Op,
-        requester: Option<Requester>,
+        requester: Option<Asker>,
         reserve: Option<&dyn crate::feed::Reserve>,
         kept: &mut Kept,
     ) -> Result<i32> {
@@ -2271,7 +2266,8 @@ impl crate::feed::Reserve for Arbiter<'_> {
 
 /// The person who sent a request, as the host's trust knows them now.
 struct Actor {
-    requester: Requester,
+    /// Looked up only by a request that names them, as it may wait on a remote authority.
+    requester: Asker,
     role: Role,
     /// The device its authority stamped on the request, if any.
     device: Option<String>,
@@ -2285,8 +2281,10 @@ impl Actor {
             Some(started_by) => Some(started_by.person.as_str()),
             None => owner(people).map(|p| p.id.as_str()),
         };
-        self.role == Role::Owner
-            || (self.requester.person.is_some() && self.requester.person.as_deref() == started_by)
+        self.role == Role::Owner || {
+            let sender = self.requester.get().person.as_deref();
+            sender.is_some() && sender == started_by
+        }
     }
 }
 
@@ -3486,6 +3484,63 @@ mod tests {
             host.herdr.prompts().last().unwrap().1,
             "review 7 for bob (@bob-gh)"
         );
+    }
+
+    #[test]
+    fn a_request_reads_a_remote_authoritys_people_once_if_it_names_its_sender_else_never() {
+        let host = Host::new();
+        requested_queue(&host);
+        attended_by(&host, "p-dana", "dana");
+        // An addressed add refuses a repo in the state dir, as `gamma`'s is.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"desk\"\n[template.pr]\nparams = [\"number\"]\nprompt = \"review {{number}} for {{requested_by}}\"\n",
+            repo.path().to_str().unwrap()
+        );
+        let herds = host.desk().authority;
+        (herds.herds().create("delta", &definition, &[], &|| Ok(()))).unwrap();
+        let mut addressed = joined_as_laptop(&host);
+        let remote = crate::test_fakes::HangsUp::hosting(host.paths.config_dir());
+        let mut unaddressed = Requests::new(Writer::Device("desktop".into()), None);
+        let mut sent = 0;
+        let mut reads_of = |requests: &mut Requests, herd: &str, mut request: Value| {
+            sent += 1;
+            request["kind"] = json!("request");
+            host.send(herd, &format!("phone-{sent}"), request);
+            let (before, answered) = (remote.reads(), host.dones(herd).len());
+            let failed = requests.pass(&*host.log, &remote_desk(&host));
+            assert!(failed.is_empty(), "{failed:?}");
+            let dones = host.dones(herd);
+            assert_eq!(dones.len(), answered + 1, "{dones:?}");
+            let done = &dones[answered].1;
+            assert_eq!(done["code"], 0, "{done}");
+            remote.reads() - before
+        };
+        let by_an_owner = |mut request: Value| {
+            request["actor"] = json!({"person": "p-bob", "device": "phone", "role": "owner"});
+            request
+        };
+        let feed = |dry_run: bool| json!({"verb": "feed", "dry_run": dry_run, "ready_timeout": 5});
+        let get = json!({"verb": HERD_GET, "key": "queue.max"});
+        let add = json!({
+            "verb": "add", "template": "pr", "params": ["8"], "dry_run": false, "ready_timeout": 5,
+        });
+
+        for (herd, request, reads) in [
+            ("alpha", tell_grill(), 0),
+            ("gamma", json!({"verb": "pause"}), 0),
+            ("gamma", json!({"verb": "resume"}), 0),
+            ("gamma", get, 0),
+            ("gamma", feed(true), 0),
+            ("gamma", feed(false), 1),
+        ] {
+            let said = request.to_string();
+            let request = by_an_owner(request);
+            assert_eq!(reads_of(&mut unaddressed, herd, request), reads, "{said}");
+        }
+        let add = to_laptop_as("owner", add);
+        assert_eq!(reads_of(&mut addressed, "delta", add), 1);
     }
 
     #[test]

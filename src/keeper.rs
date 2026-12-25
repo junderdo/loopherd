@@ -33,8 +33,13 @@ impl Roster {
     pub fn read(config_dir: &Path) -> Result<Roster> {
         match Roster::remote(config_dir) {
             Some(roster) => Ok(roster),
-            None => Roster::of(&Trust::at(config_dir.join("authority"))),
+            None => Roster::local(config_dir),
         }
+    }
+
+    /// The people in `config_dir`'s own `authority/devices.json`.
+    pub fn local(config_dir: &Path) -> Result<Roster> {
+        Roster::of(&Trust::at(config_dir.join("authority")))
     }
 
     /// The people of the remote authority `config_dir` hosts its herds on, if it hosts them on
@@ -134,6 +139,8 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use std::time::SystemTime;
+
+    use serde_json::json;
 
     use super::*;
     use crate::test_fakes::{RemoteAuthority, cloud_people};
@@ -287,6 +294,27 @@ mod tests {
         assert_eq!(keeper(&dir, "dana"), Keeper::Here);
         assert_eq!(keeper(&dir, "alice"), Keeper::Elsewhere("alice".into()));
         assert_eq!(Roster::read(dir.path()).unwrap().keeper(None), Keeper::Here);
+    }
+
+    #[test]
+    fn a_login_a_removed_person_had_names_the_current_person_with_it() {
+        let person = |id: &str, name: &str| json!({"id": id, "name": name, "role": "operator"});
+        let mut left = person("p-2", "bob");
+        left["removed_at"] = json!("2026-12-17T20:00:00Z");
+        let mut gone = person("p-4", "carol");
+        gone["removed_at"] = json!("2026-12-17T20:00:00Z");
+        let owner = json!({"id": "p-1", "name": "alice", "role": "owner"});
+        let people = json!([owner, left, person("p-3", "bob"), gone]);
+        let dir = tempfile::tempdir().unwrap();
+        let _remote = RemoteAuthority::hosting(dir.path(), people, "p-1");
+
+        for named in ["bob", "Bob", "p-3"] {
+            assert_eq!(keeper(&dir, named), Keeper::Elsewhere("bob".into()));
+        }
+        assert_eq!(keeper(&dir, "p-2"), Keeper::Removed("bob".into()));
+        assert_eq!(keeper(&dir, "carol"), Keeper::Removed("carol".into()));
+        let roster = Roster::read(dir.path()).unwrap();
+        assert_eq!(roster.acting_keeper(Some("bob")).unwrap().id, "p-3");
     }
 
     #[test]

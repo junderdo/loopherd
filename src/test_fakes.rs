@@ -76,14 +76,7 @@ impl RemoteAuthority {
             defines: Box::new(|_| Ok(false)),
         })
         .unwrap();
-        let url = format!("https://{}", running.addrs()[0]);
-        let pin = crate::serve::hex(&running.fingerprint());
-        let client = serde_json::json!({
-            "url": url, "device": "desk", "token": "tok-desk", "pin": pin,
-        });
-        std::fs::create_dir_all(config.join("authority")).unwrap();
-        std::fs::write(config.join("authority/client.json"), client.to_string()).unwrap();
-        crate::config::set_hosted_authority(&config.join("config.toml"), &url).unwrap();
+        host_on(config, running.addrs()[0], running.fingerprint());
         RemoteAuthority {
             running: Some(running),
             ..remote
@@ -109,6 +102,43 @@ impl RemoteAuthority {
     /// Stops it answering, as an outage does.
     pub(crate) fn stop(&mut self) {
         self.running = None;
+    }
+}
+
+/// Pairs the machine configured in `config` with the authority at `addr`, to host its herds on.
+fn host_on(config: &Path, addr: std::net::SocketAddr, fingerprint: [u8; 32]) {
+    let url = format!("https://{addr}");
+    let pin = crate::serve::hex(&fingerprint);
+    let client = serde_json::json!({
+        "url": url, "device": "desk", "token": "tok-desk", "pin": pin,
+    });
+    std::fs::create_dir_all(config.join("authority")).unwrap();
+    std::fs::write(config.join("authority/client.json"), client.to_string()).unwrap();
+    crate::config::set_hosted_authority(&config.join("config.toml"), &url).unwrap();
+}
+
+/// A remote authority that hangs up on every read of its people, and counts them.
+pub(crate) struct HangsUp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl HangsUp {
+    /// One that the machine configured in `config` hosts its herds on.
+    pub(crate) fn hosting(config: &Path) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        host_on(config, listener.local_addr().unwrap(), [0; 32]);
+        let reads = HangsUp(Default::default());
+        let count = reads.0.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // Before the hang-up that ends the read, so its reader sees it counted.
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        reads
+    }
+
+    pub(crate) fn reads(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

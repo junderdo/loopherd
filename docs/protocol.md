@@ -220,7 +220,9 @@ opens only `/v1/phone/`, is refused as on every other path.
   login, and `removed_at`, an RFC 3339 time, are left out or `null` when
   there is none. Nothing else is listed, such as devices.
 - `id` is the ID stamped as `actor.person`, and never changes. `name` may: a
-  cloud authority gives each person's current GitHub login as theirs.
+  cloud authority gives each person's current GitHub login as theirs. A
+  removed person and a current one may have the same name, as someone invited
+  back does; a `keeper` naming it is the current one.
 - `you` is the ID of the person whose device asked. The host's own commands
   act as that person, since an authority may have several owners. Without it
   they act as the first owner not removed.
@@ -230,10 +232,12 @@ opens only `/v1/phone/`, is refused as on every other path.
 
 A host on a remote authority (`[authority] url`) resolves a herd's `keeper`
 and `{requested_by}` from this list, and counts its people for `doctor`. It
-reads the list when a command needs it, waiting at most 5 s to connect and
-5 s for each read. It keeps the last one, with the URL it came from, in the
-config dir's `authority/people.json` for when the authority can't be read.
-`join` deletes that file, since another account may answer at the same URL.
+reads the list when a command needs it, at most once per command, watch or
+request, waiting at most 5 s to connect to each address and 5 s for each
+read. It keeps the last one, with the URL it came from, in the config dir's
+`authority/people.json` for when the authority can't be read or its answer
+isn't such a list. `join` deletes that file, since another account may answer
+at the same URL.
 
 ## Events
 

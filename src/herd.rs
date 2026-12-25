@@ -13,7 +13,7 @@ use crate::authority::{Created, Herds};
 use crate::config::ConfigFile;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
-use crate::requester::Requester;
+use crate::requester::Asker;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
 use crate::template::Template;
@@ -580,7 +580,7 @@ pub struct AddRequest {
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: Probe,
     /// Whose request this is; `None` is the host's own person.
-    pub requester: Option<Requester>,
+    pub requester: Option<Asker>,
 }
 
 #[derive(Debug)]
@@ -996,8 +996,40 @@ impl MemberCheck {
     }
 }
 
-/// The spawn request for `req`, from the named herd file alone.
+/// What an [`AddRequest`] would spawn, before anyone looked up who asked for it: enough to
+/// check or count it. [`Planned::asked_by`] makes the request to spawn.
+pub struct Planned(SpawnRequest);
+
+impl std::ops::Deref for Planned {
+    type Target = SpawnRequest;
+
+    fn deref(&self) -> &SpawnRequest {
+        &self.0
+    }
+}
+
+impl Planned {
+    pub fn asked_by(&self, asker: &Asker) -> SpawnRequest {
+        let mut request = self.0.clone();
+        if let Some(member) = &mut request.member_of {
+            let requester = asker.get();
+            let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
+            member.values.push(requested_by);
+            member.started_by = requester.started_by();
+        }
+        request
+    }
+}
+
+/// The spawn request for `req`, from the named herd file and who asked.
 pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
+    let planned = planned(paths, req)?;
+    let asker = (req.requester.clone()).unwrap_or_else(|| Asker::host(paths.config_dir()));
+    Ok(planned.asked_by(&asker))
+}
+
+/// What `req` would spawn, from the named herd file alone.
+pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
     let herd = load(paths, &req.herd).context("herd")?;
     let template = herd.template.get(&req.template).with_context(|| {
         let known: Vec<&str> = herd.template.keys().map(String::as_str).collect();
@@ -1091,8 +1123,6 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
             host(),
         );
     }
-    let requester = (req.requester.clone()).unwrap_or_else(|| Requester::host(paths.config_dir()));
-    let requested_by = (REQUESTED_BY.to_string(), requester.placeholder());
     let shepherd = (
         SHEPHERD.to_string(),
         crate::context::shepherd_named(herd.shepherd.as_deref()),
@@ -1113,7 +1143,7 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
         (None, None) => None,
     };
 
-    Ok(SpawnRequest {
+    Ok(Planned(SpawnRequest {
         repo,
         name,
         worktree: checkout,
@@ -1131,15 +1161,15 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
             template: Some(req.template.clone()),
             params,
             values: (shepherd_pane.into_iter().chain(gh_account))
-                .chain([requested_by, shepherd])
+                .chain([shepherd])
                 .collect(),
             role: None,
             no_slot: !template.slot || attended.is_some(),
             fold: template.fold,
             attended,
-            started_by: requester.started_by(),
+            started_by: None,
         }),
-    })
+    }))
 }
 
 const USAGE: &str = "usage: loopherd add <herd> <template> <param>…";
@@ -3963,11 +3993,14 @@ args = ["--model", "opus"]
     fn a_requested_add_records_its_requester_and_names_them_with_their_login_in_the_prompt() {
         let config = Config::with(&[("h", REQUESTED_HERD)]);
         let req = AddRequest {
-            requester: Some(Requester {
-                person: Some("p-alice".into()),
-                name: "alice".into(),
-                github: Some("alice-gh".into()),
-            }),
+            requester: Some(
+                crate::requester::Requester {
+                    person: Some("p-alice".into()),
+                    name: "alice".into(),
+                    github: Some("alice-gh".into()),
+                }
+                .into(),
+            ),
             ..request("h", "card", &[])
         };
 
@@ -4022,6 +4055,18 @@ args = ["--model", "opus"]
                 name: "dana".into()
             })
         );
+    }
+
+    #[test]
+    fn an_add_reads_a_remote_authoritys_people_once_and_planning_one_never() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let remote = crate::test_fakes::HangsUp::hosting(config.paths().config_dir());
+
+        planned(&config.paths(), &request("h", "card", &[])).unwrap();
+        assert_eq!(remote.reads(), 0);
+
+        add_ok(&config, &request("h", "card", &[]));
+        assert_eq!(remote.reads(), 1);
     }
 
     #[test]

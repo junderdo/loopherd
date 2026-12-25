@@ -96,16 +96,23 @@ fn read(config_dir: &Path, url: &str) -> Result<Option<Kept>> {
     );
     let address = Address::of_url(url)?.waiting_at_most(WAIT);
     let log = RemoteLog::new(address, certificate, client.token)?;
-    let Some(mut listing) = log.people()? else {
-        return Ok(None);
-    };
-    for person in listing["people"].as_array_mut().into_iter().flatten() {
-        as_known_role(&mut person["role"]);
+    let listing = log.people()?;
+    listing.map(|listing| listed(url, listing)).transpose()
+}
+
+/// The people in `listing`, the answer of the authority at `url`, whatever its shape.
+fn listed(url: &str, mut listing: Value) -> Result<Kept> {
+    let fields = (listing.as_object_mut()).context("its list of people isn't an object")?;
+    fields.insert("url".into(), json!(url));
+    let people = fields.get_mut("people").and_then(Value::as_array_mut);
+    for person in people
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        as_known_role(person.entry("role").or_insert(Value::Null));
     }
-    listing["url"] = json!(url);
-    serde_json::from_value(listing)
-        .map(Some)
-        .context("read its list of people")
+    serde_json::from_value(listing).context("read its list of people")
 }
 
 /// Reads a role this version doesn't know as an operator's, as a request's stamped one is.

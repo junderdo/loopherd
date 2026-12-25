@@ -1915,15 +1915,57 @@ fn a_host_on_an_authority_without_a_people_list_resolves_keepers_from_its_own_pe
     trust(host.path())
         .issue(SystemTime::now(), Some("bob"))
         .unwrap();
-    let client = json!({"url": url, "device": "desk", "token": TOKEN, "pin": super::hex(&pin)});
-    std::fs::write(
-        host.path().join("authority/client.json"),
-        client.to_string(),
-    )
-    .unwrap();
-    crate::config::set_hosted_authority(&host.path().join("config.toml"), &url).unwrap();
+    host_on(&host, pin, &url);
 
     assert_eq!(keeper_bob(&host), Keeper::Elsewhere("bob".into()));
+}
+
+/// Pairs the machine configured in `host` with the authority at `url`, to host its herds on.
+fn host_on(host: &TempDir, pin: [u8; 32], url: &str) {
+    let client = json!({"url": url, "device": "desk", "token": TOKEN, "pin": super::hex(&pin)});
+    let authority = host.path().join("authority");
+    std::fs::create_dir_all(&authority).unwrap();
+    std::fs::write(authority.join("client.json"), client.to_string()).unwrap();
+    crate::config::set_hosted_authority(&host.path().join("config.toml"), url).unwrap();
+}
+
+#[test]
+fn a_people_list_of_the_wrong_shape_leaves_the_kept_one_or_the_hosts_own_people() {
+    let malformed = [
+        json!([]),
+        json!(["https://elsewhere", [], null]),
+        json!("x"),
+        json!(3),
+        json!(null),
+        json!({}),
+        json!({"people": null}),
+        json!({"people": {"id": "p-bob"}}),
+        json!({"people": ["bob"]}),
+        json!({"people": [["bob"]]}),
+        json!({"people": [{"name": "bob"}]}),
+        json!({"people": [{"id": 3, "name": "bob", "role": "owner"}]}),
+        json!({"people": [], "you": 3}),
+    ];
+    for body in malformed {
+        for kept in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let host = TempDir::new().unwrap();
+            let (pin, url) = refusing_at(dir.path(), "200 OK", body.clone());
+            host_on(&host, pin, &url);
+            if kept {
+                let bob = json!({"id": "p-bob", "name": "bob", "role": "operator"});
+                let list = json!({"url": url, "people": [bob], "you": null});
+                std::fs::write(host.path().join("authority/people.json"), list.to_string())
+                    .unwrap();
+            }
+
+            let expected = match kept {
+                true => Keeper::Elsewhere("bob".into()),
+                false => Keeper::Unknown("bob".into()),
+            };
+            assert_eq!(keeper_bob(&host), expected, "{body}, kept: {kept}");
+        }
+    }
 }
 
 #[test]

@@ -612,12 +612,24 @@ fn position_named(people: &[Person], name: &str) -> Option<usize> {
     })
 }
 
-/// The person a herd's `keeper` names, by ID or by name ignoring case.
+/// The person a herd's `keeper` names, by ID or by name ignoring case. A name goes to someone
+/// not removed first: on a remote authority, a person invited back has their old name and a new ID.
 pub fn person_by_name_or_id<'a>(people: &'a [Person], named: &str) -> Option<&'a Person> {
+    let by_name = |removed: bool| {
+        let among = || {
+            people
+                .iter()
+                .filter(move |p| p.removed_at.is_some() == removed)
+        };
+        among()
+            .find(|p| p.name == named)
+            .or_else(|| among().find(|p| p.name.eq_ignore_ascii_case(named)))
+    };
     people
         .iter()
         .find(|p| p.id == named)
-        .or_else(|| position_named(people, named).map(|at| &people[at]))
+        .or_else(|| by_name(false))
+        .or_else(|| by_name(true))
 }
 
 /// The event kinds an operator's own commands write besides requests (D419):

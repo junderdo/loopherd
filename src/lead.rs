@@ -46,6 +46,9 @@ pub fn lead(
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
     // Spawn's refusals, before the worktree and the launch files they would leave.
     crate::spawn::preview(herdr, &spawn_req, inherited_workspace)?;
+    if let Some(lead) = &mut spawn_req.member_of {
+        lead.started_by = crate::requester::Requester::host(paths.config_dir()).started_by();
+    }
     let kept = sandbox::Lead {
         herd: req.herd.clone(),
         args: spawn_req.claude_args.clone(),
@@ -297,7 +300,7 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
             attended: None,
             no_slot: false,
             fold: false,
-            started_by: crate::requester::Requester::host(paths.config_dir()).started_by(),
+            started_by: None,
         }),
     })
 }
@@ -601,6 +604,29 @@ mod tests {
             );
         }
         assert_eq!(testing::git_processes(), before);
+    }
+
+    #[test]
+    fn a_lead_reads_a_remote_authoritys_people_once_and_its_dry_run_never() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let paths = setup.paths();
+        let remote = crate::test_fakes::HangsUp::hosting(paths.config_dir());
+        let mut ledger = MemLedger::default();
+
+        dry_run(&herdr(), &ledger, &paths, &request(&[]), Some("w1")).unwrap();
+        assert_eq!(remote.reads(), 0);
+
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        lead(
+            &herdr(),
+            &mut ledger,
+            &mailboxes,
+            &paths,
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+        assert_eq!(remote.reads(), 1);
     }
 
     /// Herd `g`, whose repo is herd `h`'s lead's clone, with a `.git` file
