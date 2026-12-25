@@ -959,14 +959,26 @@ impl Herd for BrokerHerd<'_> {
             return Ok(None);
         };
         let leads = crate::ledger::leads_elsewhere(entries.values(), self.herd, here);
-        let lander = match leads.get(host) {
-            Some(lead) => format!("{lead} lands"),
-            None if self.ledger.joined() => "the herd's host's lead lands".into(),
+        // On a host with no lead of its own, the herd's host's lands and reaps.
+        let herds_host_lead = || {
+            let main = crate::lead::lead_name(self.herd).ok()?;
+            leads.values().copied().find(|lead| *lead == main)
+        };
+        let lander = match leads.get(host).copied() {
+            Some(lead) => Some(lead),
+            None if self.ledger.joined() => herds_host_lead(),
             None => return Ok(None),
         };
-        Ok(Some(format!(
-            "it is from {name} on {host}, whose PRs {lander}, so after_merge runs where it merged"
-        )))
+        Ok(Some(match lander {
+            Some(lead) => format!(
+                "it is from {name} on {host}, whose PRs {lead} lands, so after_merge runs where \
+                 it merged"
+            ),
+            None => format!(
+                "it is from {name} on {host}, whose PRs the herd's host's lead lands, but the \
+                 herd's host has none now"
+            ),
+        }))
     }
 
     fn merge_ask(&self, pr: u64, sha: &str) -> String {
@@ -1879,8 +1891,8 @@ mod tests {
         assert_eq!(
             why_landed_elsewhere(&ledger, "feat/desk-1").as_deref(),
             Some(
-                "it is from desk-1 on desk, whose PRs the herd's host's lead lands, so \
-                 after_merge runs where it merged"
+                "it is from desk-1 on desk, whose PRs the herd's host's lead lands, but the herd's \
+                 host has none now"
             )
         );
         assert_eq!(
@@ -1888,6 +1900,39 @@ mod tests {
             Some(
                 "it is from tow-1 on tower, whose PRs lead-h-tower lands, so after_merge \
                  runs where it merged"
+            )
+        );
+    }
+
+    #[test]
+    fn a_joined_lead_leaves_a_leadless_hosts_pr_to_the_herds_hosts_lead_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let lead = |retired| AgentRecord {
+            retired,
+            ..on(Some("desk"), "lead-h", Some(crate::ledger::Role::Lead))
+        };
+        let why = |retired| {
+            let others = records(vec![lead(retired), on(Some("tower"), "tow-1", None)]);
+            let ledger = crate::ledger::FileLedger::beside(
+                dir.path().join("ledger.json"),
+                "laptop".into(),
+                others,
+            );
+            why_landed_elsewhere(&ledger, "feat/tow-1")
+        };
+
+        assert_eq!(
+            why(false).as_deref(),
+            Some(
+                "it is from tow-1 on tower, whose PRs lead-h lands, so after_merge runs \
+                 where it merged"
+            )
+        );
+        assert_eq!(
+            why(true).as_deref(),
+            Some(
+                "it is from tow-1 on tower, whose PRs the herd's host's lead lands, but the \
+                 herd's host has none now"
             )
         );
     }
