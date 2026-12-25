@@ -1289,6 +1289,139 @@ fn alive(agents: &[Agent], record: &AgentRecord) -> Option<Outcome> {
     })
 }
 
+const NO_SESSION: &str = "no session ID recorded";
+
+/// Why revive has no workspace to resume an entry in.
+enum NoWorkspace {
+    Gone(String),
+    /// One has its ID, but nothing recorded shows it's the same workspace.
+    Unproven(String),
+    Unread(anyhow::Error),
+}
+
+/// `record`'s workspace, when it is shown to be the one recorded or
+/// `same_workspace` vouches for it. `here` is the socket of the herdr asked.
+fn workspace_to_resume_in(
+    herdr: &dyn Herdr,
+    here: Option<&Path>,
+    record: &AgentRecord,
+    same_workspace: bool,
+) -> Result<Workspace, NoWorkspace> {
+    let workspace = match recorded_workspace(herdr, record) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            let gone = format!("workspace {} gone", shown_workspace(record));
+            return Err(NoWorkspace::Gone(gone));
+        }
+        Err(error) => return Err(NoWorkspace::Unread(error)),
+    };
+    if record.workspace_label.as_ref() == Some(&workspace.label) {
+        return Ok(workspace);
+    }
+    let now = format!("workspace {} is labeled {}", workspace.id, workspace.label);
+    let not =
+        (record.workspace_label.as_ref()).map_or(String::new(), |label| format!(", not {label}"));
+    // Unless both sockets are known, the ID may be another herdr's, such as the dev session's w1.
+    if here.is_none() {
+        return Err(NoWorkspace::Unproven(format!(
+            "{now}{not}, and herdr didn't say which socket it serves \
+             to show it's the same workspace; set HERDR_SOCKET_PATH and revive it again"
+        )));
+    }
+    if record.socket.is_none() && !same_workspace {
+        let name = &record.name;
+        let (missing, relabel) = match &record.workspace_label {
+            Some(label) => ("no herdr socket", format!("label it {label} again, or ")),
+            None => ("no label or herdr socket", String::new()),
+        };
+        return Err(NoWorkspace::Unproven(format!(
+            "{now}{not}, and {missing} is recorded to show it's the same workspace; \
+             if it is, {relabel}run loopherd revive --name {name} --same-workspace"
+        )));
+    }
+    Ok(workspace)
+}
+
+/// Why `revive --name` would skip a stopped lead.
+pub(crate) enum LeadSkip {
+    /// What it would resume is shown to be gone.
+    Lost(String),
+    /// It might still resume, or run on another herdr; this says how to find out.
+    Unproven(String),
+}
+
+/// Why `revive --name` would skip `lead`, an unretired lead that isn't
+/// running on this machine's herdr. `None` when it would resume it, or fail
+/// and say why.
+pub(crate) fn lead_skip(herdr: &dyn Herdr, paths: &Paths, lead: &AgentRecord) -> Option<LeadSkip> {
+    let (_, worktree) = kept_lead(paths, lead, Some(&lead.name), false).ok()??;
+    if let Some(skip) = folder_skip(&worktree) {
+        return Some(skip);
+    }
+    // With no socket recorded, what's missing here may be on the herdr it ran on.
+    let missing = |why: String, or: String| match lead.socket {
+        Some(_) => LeadSkip::Lost(why),
+        None => LeadSkip::Unproven(format!(
+            "{why}, and no herdr socket is recorded to show it ran on this herdr; \
+             if it ran on another, run loopherd start there{or}"
+        )),
+    };
+    if lead.session_id.is_none() {
+        return Some(missing(NO_SESSION.into(), String::new()));
+    }
+    match workspace_to_resume_in(herdr, herdr.socket().as_deref(), lead, false) {
+        Err(NoWorkspace::Gone(why)) => {
+            let relabel = (lead.workspace_label.as_ref())
+                .filter(|_| lead.workspace.is_empty())
+                .map_or(String::new(), |label| {
+                    format!(", or label its workspace {label} again")
+                });
+            Some(missing(why, relabel))
+        }
+        Err(NoWorkspace::Unproven(why)) => Some(LeadSkip::Unproven(why)),
+        Err(NoWorkspace::Unread(_)) | Ok(_) => None,
+    }
+}
+
+/// Why a lead can't resume in `folder`, which is lost only when it is shown
+/// to be missing: an empty or missing parent may be a disk that isn't mounted.
+fn folder_skip(folder: &Path) -> Option<LeadSkip> {
+    let shown = folder.display();
+    let error = match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => return None,
+        Ok(_) => {
+            return Some(LeadSkip::Unproven(format!(
+                "cwd {shown} isn't a folder; put the lead's folder back"
+            )));
+        }
+        Err(error) => error,
+    };
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Some(LeadSkip::Unproven(format!(
+            "cwd {shown} can't be read: {error}; make it a readable folder again"
+        )));
+    }
+    // The stat followed a link here to a target that's missing.
+    if folder.symlink_metadata().is_ok() {
+        let target = std::fs::read_link(folder).unwrap_or_default();
+        return Some(LeadSkip::Unproven(format!(
+            "cwd {shown} links to {}, which is gone; if that is on a disk that isn't mounted, \
+             mount it",
+            target.display()
+        )));
+    }
+    let parent = folder.parent().unwrap_or(folder);
+    let has_others = std::fs::read_dir(parent).is_ok_and(|mut dir| dir.next().is_some());
+    Some(match has_others {
+        true => LeadSkip::Lost(format!("cwd {shown} is gone")),
+        false => LeadSkip::Unproven(format!(
+            "cwd {shown} is gone, and nothing can be seen in {}; if that is on a disk that \
+             isn't mounted, mount it",
+            parent.display()
+        )),
+    })
+}
+
 /// `joined` is this machine's host label when it joined another's authority.
 #[allow(clippy::too_many_arguments)]
 fn revive_one(
@@ -1359,47 +1492,25 @@ fn revive_one(
     {
         return Outcome::Refused(error);
     }
-    let workspace = match recorded_workspace(herdr, record) {
-        Ok(Some(w)) => w,
-        Ok(None) => {
-            return Outcome::Skipped(format!("workspace {} gone", shown_workspace(record)));
-        }
-        Err(error) => {
+    let workspace = match workspace_to_resume_in(herdr, here, record, req.same_workspace) {
+        Ok(workspace) => workspace,
+        Err(NoWorkspace::Gone(why) | NoWorkspace::Unproven(why)) => return Outcome::Skipped(why),
+        Err(NoWorkspace::Unread(error)) => {
             return Outcome::Failed {
                 step: "workspace",
                 error,
             };
         }
     };
-    if record.workspace_label.as_ref() != Some(&workspace.label) {
-        let now = format!("workspace {} is labeled {}", workspace.id, workspace.label);
-        let not = (record.workspace_label.as_ref())
-            .map_or(String::new(), |label| format!(", not {label}"));
-        // Unless both sockets are known, the ID may be another herdr's, such as the dev session's w1.
-        if here.is_none() {
-            return Outcome::Skipped(format!(
-                "{now}{not}, and herdr didn't say which socket it serves \
-                 to show it's the same workspace; set HERDR_SOCKET_PATH and revive it again"
-            ));
-        }
-        if record.socket.is_none() && !req.same_workspace {
-            let name = &record.name;
-            let (missing, relabel) = match &record.workspace_label {
-                Some(label) => ("no herdr socket", format!("label it {label} again, or ")),
-                None => ("no label or herdr socket", String::new()),
-            };
-            return Outcome::Skipped(format!(
-                "{now}{not}, and {missing} is recorded to show it's the same workspace; \
-                 if it is, {relabel}run loopherd revive --name {name} --same-workspace"
-            ));
-        }
-        // A relabel and an ID reused after a restart look alike; say which workspace it chose.
-        if let Some(label) = &record.workspace_label {
-            warnings.push(format!("{now} now, not {label}; resuming there"));
-        }
+    // A relabel and an ID reused after a restart look alike; say which workspace it chose.
+    if let Some(label) = (record.workspace_label.as_ref()).filter(|l| **l != workspace.label) {
+        warnings.push(format!(
+            "workspace {} is labeled {} now, not {label}; resuming there",
+            workspace.id, workspace.label
+        ));
     }
     let Some(session) = &record.session_id else {
-        return Outcome::Skipped("no session ID recorded".into());
+        return Outcome::Skipped(NO_SESSION.into());
     };
     // Claude refuses to resume it with args and exits, which herdr waits out as a startup timeout.
     if let Some(short) = (req.backgrounded)(session, &record.repo) {
@@ -6706,10 +6817,66 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 1, "{out}");
-        assert!(
-            out.contains("warning lead-h: its broker wasn't restarted onto its PATH"),
-            "{out}"
-        );
+        assert!(out.contains(&refused_by_an_unrecorded_hold()), "{out}");
+    }
+
+    /// Revive's warning when `lead-h`'s restart lock is held and names no restart (D497).
+    fn refused_by_an_unrecorded_hold() -> String {
+        format!(
+            "warning lead-h: its broker wasn't restarted onto its PATH, which a later revive \
+             retries: another loopherd broker-restart lead-h is running, or a process (a \
+             sandboxed lead's loopherd, say) holds {} locked",
+            own_paths()
+                .config_dir()
+                .join("broker/lead-h.restart")
+                .display()
+        )
+    }
+
+    #[test]
+    fn a_restart_slow_to_record_its_pid_neither_warns_nor_fails() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        broker::testing::owe_restart(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            restart_broker: |paths, lead, within| {
+                let _restarting = broker::testing::hold_restart_unrecorded(paths, lead);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        broker::testing::record_restart(paths, lead);
+                    });
+                    broker::testing::restart_broker(paths, lead, within)
+                })
+            },
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("warning"), "{out}");
+    }
+
+    #[test]
+    fn a_restart_that_never_records_its_pid_is_still_a_failure() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        broker::testing::owe_restart(&own_paths(), "lead-h");
+        let restarting = broker::testing::hold_restart_unrecorded(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            restart_broker: broker::testing::restart_broker,
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains(&refused_by_an_unrecorded_hold()), "{out}");
+        drop(restarting);
+        assert!(broker::restart_owed(&own_paths(), "lead-h"));
     }
 
     /// A ledger whose update panics, as a revive killed just after relaunching a member.
