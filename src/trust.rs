@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::herd::Paths;
 use crate::lock::{BRIEF, Lock};
+use crate::replace;
 
 /// How many times [`Trust::grant`] writes the entry before giving up on a
 /// Claude that keeps rewriting the file without it.
@@ -716,9 +717,8 @@ fn write_json(file: &Path, value: &Value) -> Result<()> {
         std::fs::set_permissions(temp.path(), meta.permissions())
             .with_context(|| format!("copy {}'s permissions", file.display()))?;
     }
-    temp.persist(&target)
-        .with_context(|| format!("replace {}", file.display()))?;
-    Ok(())
+    replace::persist(temp.into_temp_path(), &target)
+        .with_context(|| format!("replace {}", file.display()))
 }
 
 #[cfg(all(test, unix))]
@@ -1561,6 +1561,21 @@ mod tests {
 #[cfg(test)]
 mod windows_keys {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_grant_waits_out_a_brief_reader_of_claudes_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let file = root.path().join("claude.json");
+        std::fs::write(&file, "{}").unwrap();
+        let trust = Trust::under(root.path());
+
+        replace::while_briefly_read(&file, || trust.grant(&dir)).unwrap();
+
+        assert_eq!(trust.trusts(&dir).unwrap(), Trusted::Yes);
+    }
 
     #[cfg(windows)]
     #[test]
