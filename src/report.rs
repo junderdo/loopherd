@@ -536,7 +536,9 @@ pub trait Marks {
     /// Takes the mark's lock as [`Marks::hold`] does, or `None` at once if
     /// another holder has it, without looking that holder up.
     fn try_hold(&self, member: &str, kind: &str) -> Result<Option<Held>>;
-    /// The store marks named `.<prefix><name>`, as each `name`.
+    /// The store marks named `.<prefix><name>` that hold text, as each
+    /// `name`, sorted. An empty one is what an earlier version left on Windows,
+    /// where `.awaiting-w2:p8` is a stream of an empty `.awaiting-w2`.
     fn named(&self, prefix: &str) -> Result<Vec<String>>;
     /// Appends `text`, making the mark if there is none. Refuses what
     /// [`Held`]'s writes refuse.
@@ -569,7 +571,8 @@ impl MarkListing {
     }
 }
 
-/// The marks as `<member>.<kind>` files in the mailboxes' directory.
+/// The marks as `<member>.<kind>` files in the mailboxes' directory, their
+/// names as [`mark_file`] spells them.
 struct FileMarks<'a> {
     dir: &'a Path,
 }
@@ -581,9 +584,71 @@ pub struct Stamp {
     pub modified: SystemTime,
 }
 
+/// What Windows refuses in a file name or, as `:`, reads as another stream of
+/// the file before it, and the `%` that escapes them.
+const ESCAPED: &str = "<>:\"/\\|?*%";
+
+/// The file name of the mark `<member>.<kind>`, percent-encoded alike on every
+/// platform, as a kind may hold a pane id such as `w1:p1`.
+fn mark_file(member: &str, kind: &str) -> String {
+    let mut name = String::new();
+    for c in format!("{member}.{kind}").chars() {
+        match c.is_ascii_control() || ESCAPED.contains(c) {
+            true => name += &format!("%{:02X}", u32::from(c)),
+            false => name.push(c),
+        }
+    }
+    name
+}
+
+/// The `<member>.<kind>` that [`mark_file`] spelled as `file`. An earlier
+/// version's unescaped name comes back as it is.
+fn mark_named(file: &str) -> String {
+    let mut parts = file.split('%');
+    let mut name = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let byte = (part.get(..2)).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match byte.filter(u8::is_ascii) {
+            Some(byte) => {
+                name.push(byte.into());
+                name += &part[2..];
+            }
+            None => {
+                name.push('%');
+                name += part;
+            }
+        }
+    }
+    name
+}
+
 impl FileMarks<'_> {
     fn path(&self, member: &str, kind: &str) -> PathBuf {
-        self.dir.join(format!("{member}.{kind}"))
+        self.dir.join(mark_file(member, kind))
+    }
+
+    /// Where a version before [`mark_file`] kept the mark, if elsewhere. Only
+    /// marks keyed by a pane id differ, and they change only under
+    /// [`Marks::hold`], which moves one here to its new name. On Windows that
+    /// name is a stream, which can't be renamed or listed, so none is looked for.
+    fn earlier_path(&self, member: &str, kind: &str) -> Option<PathBuf> {
+        let name = format!("{member}.{kind}");
+        let elsewhere = cfg!(unix) && name != mark_file(member, kind) && !name.contains('/');
+        elsewhere.then(|| self.dir.join(name))
+    }
+
+    /// Moves a mark at its earlier path to its new one, replacing any there:
+    /// only an earlier version still running can have written it since.
+    fn adopt_earlier(&self, member: &str, kind: &str) -> Result<()> {
+        let Some(earlier) = self.earlier_path(member, kind) else {
+            return Ok(());
+        };
+        match fs::rename(&earlier, self.path(member, kind)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("rename {}", earlier.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn create_dir(&self) -> Result<()> {
@@ -635,7 +700,9 @@ impl Marks for FileMarks<'_> {
     }
 
     fn exists(&self, member: &str, kind: &str) -> bool {
-        self.path(member, kind).exists()
+        // The earlier path first, or a holder moving it between the two looks hides it.
+        (self.earlier_path(member, kind)).is_some_and(|earlier| earlier.exists())
+            || self.path(member, kind).exists()
     }
 
     fn stamp(&self, member: &str, kind: &str) -> Result<Option<Stamp>> {
@@ -660,7 +727,7 @@ impl Marks for FileMarks<'_> {
         let mut marks = vec![];
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = mark_named(&entry.file_name().to_string_lossy());
             let Some(member) = name.strip_suffix(kind).and_then(|n| n.strip_suffix('.')) else {
                 continue;
             };
@@ -680,13 +747,20 @@ impl Marks for FileMarks<'_> {
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
             if entry.file_type().is_ok_and(|t| t.is_file()) {
-                files.insert(entry.file_name().to_string_lossy().into_owned());
+                files.insert(mark_named(&entry.file_name().to_string_lossy()));
             }
         }
         Ok(MarkListing(files))
     }
 
     fn read(&self, member: &str, kind: &str) -> Result<Option<String>> {
+        // The earlier path first, as in `exists`, and as what is there after a
+        // hold is newer.
+        if let Some(earlier) = self.earlier_path(member, kind)
+            && let Some(text) = read_regular(&earlier)?
+        {
+            return Ok(Some(text));
+        }
         read_regular(&self.path(member, kind))
     }
 
@@ -721,7 +795,11 @@ impl Marks for FileMarks<'_> {
         let lock = self.path(member, &format!("{kind}.lock"));
         let file = open_regular(&lock)?;
         let taken = Lock::try_take(file).with_context(|| format!("lock {}", lock.display()))?;
-        Ok(taken.map(|lock| Held {
+        let Some(lock) = taken else {
+            return Ok(None);
+        };
+        self.adopt_earlier(member, kind)?;
+        Ok(Some(Held {
             path: self.path(member, kind),
             new: self.path(member, &format!("{kind}.new")),
             _lock: lock,
@@ -737,11 +815,20 @@ impl Marks for FileMarks<'_> {
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", self.dir.display()))?;
             let file = entry.file_name();
-            let name = (file.to_str())
-                .and_then(|n| n.strip_prefix('.')?.strip_prefix(prefix))
+            let file = file.to_str().map(mark_named).unwrap_or_default();
+            let name = (file.strip_prefix('.'))
+                .and_then(|n| n.strip_prefix(prefix))
                 .filter(|n| !n.ends_with(".lock") && !n.ends_with(".new"));
-            names.extend(name.map(str::to_string));
+            if let Some(name) = name {
+                // By path, as Windows' directory entries can lag a file's size.
+                if fs::metadata(entry.path()).is_ok_and(|m| m.len() > 0) {
+                    names.push(name.to_string());
+                }
+            }
         }
+        // A mark can be there under its earlier name too.
+        names.sort();
+        names.dedup();
         Ok(names)
     }
 
@@ -2065,6 +2152,102 @@ mod portable_tests {
         assert_eq!(again, first);
         assert_ne!(rewritten, first);
         assert_eq!(removed, None);
+    }
+
+    #[test]
+    fn a_mark_keyed_by_a_pane_id_is_named_without_characters_ntfs_reserves() {
+        for kind in [
+            "awaiting-w1:p1",
+            "pane-label-w1:p1",
+            "awaiting-<>:\"/\\|?*%\n1",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mailboxes = FileMailboxes::at(dir.path());
+            let marks = mailboxes.marks();
+
+            marks.write("", kind, "lead-h").unwrap();
+
+            let files: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(files.len(), 2, "the mark and its lock: {files:?}");
+            for file in files {
+                let reserved = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
+                assert!(!file.contains(reserved), "{file}");
+            }
+            assert_eq!(marks.kinds("").unwrap(), [kind]);
+        }
+    }
+
+    #[test]
+    fn a_mark_keyed_by_a_pane_id_is_named_by_that_id_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = FileMailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+
+        marks.write("", "awaiting-w1:p1", "lead-h").unwrap();
+
+        assert_eq!(marks.named("awaiting-").unwrap(), ["w1:p1"]);
+        assert!(marks.exists("", "awaiting-w1:p1"));
+        let read = marks.read("", "awaiting-w1:p1").unwrap();
+        assert_eq!(read.as_deref(), Some("lead-h"));
+
+        let held = marks.hold("", "awaiting-w1:p1", crate::lock::BRIEF);
+        held.unwrap().remove().unwrap();
+
+        assert_eq!(marks.named("awaiting-").unwrap(), [""; 0]);
+        assert!(!marks.exists("", "awaiting-w1:p1"));
+    }
+
+    /// What an earlier version's failed mark for `w2:p8` left on Windows: an
+    /// empty `.awaiting-w2` with the lock and staged mark as its streams.
+    #[test]
+    fn an_empty_stub_an_earlier_version_left_is_no_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".awaiting-w2"), "").unwrap();
+        #[cfg(windows)]
+        for stream in [".awaiting-w2:p8.lock", ".awaiting-w2:p8.new"] {
+            fs::write(dir.path().join(stream), "lead-h").unwrap();
+        }
+        let mailboxes = FileMailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+
+        assert_eq!(marks.named("awaiting-").unwrap(), [""; 0]);
+
+        marks.write("", "awaiting-w2:p8", "lead-h").unwrap();
+        assert_eq!(marks.named("awaiting-").unwrap(), ["w2:p8"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_mark_under_an_earlier_version_s_name_is_read_and_renamed_once_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = dir.path().join(".awaiting-w1:p1");
+        fs::write(&earlier, "lead-h").unwrap();
+        let mailboxes = FileMailboxes::at(dir.path());
+        let marks = mailboxes.marks();
+
+        assert!(marks.exists("", "awaiting-w1:p1"));
+        let read = marks.read("", "awaiting-w1:p1").unwrap();
+        assert_eq!(read.as_deref(), Some("lead-h"));
+        assert_eq!(marks.named("awaiting-").unwrap(), ["w1:p1"]);
+
+        let held = marks.hold("", "awaiting-w1:p1", crate::lock::BRIEF);
+        let held = held.unwrap();
+        assert_eq!(held.read().unwrap().as_deref(), Some("lead-h"));
+        assert!(!earlier.exists());
+        // One still running after the update marks the pane again.
+        fs::write(&earlier, "lead-o").unwrap();
+        assert_eq!(marks.named("awaiting-").unwrap(), ["w1:p1"]);
+        drop(held);
+
+        let held = marks.hold("", "awaiting-w1:p1", crate::lock::BRIEF);
+        let held = held.unwrap();
+        assert_eq!(held.read().unwrap().as_deref(), Some("lead-o"));
+        held.remove().unwrap();
+        assert!(!marks.exists("", "awaiting-w1:p1"));
+        assert_eq!(marks.named("awaiting-").unwrap(), [""; 0]);
     }
 
     #[test]

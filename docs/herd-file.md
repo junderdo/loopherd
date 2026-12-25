@@ -185,6 +185,11 @@ gate = ["npm run lint", "npm test"]
 # "all" lets its sandbox use every Unix socket, your ssh agent's and herdr's
 # included; unset, none (D105).
 # unix_sockets = "all"
+# On macOS every `gh` call in the lead's sandbox fails (`x509: OSStatus
+# -26276`) unless this is true. It lets the sandbox reach macOS's certificate
+# service, which could carry data out past its network checks. Default false;
+# it does nothing on Linux or Windows.
+# weaker_network_isolation = false
 # The MCP servers it gets, by name, from your own Claude config; default none.
 # mcp_servers = ["docs"]
 # Its Claude args, in place of the herd's `args`.

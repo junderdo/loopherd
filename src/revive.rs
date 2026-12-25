@@ -3166,8 +3166,8 @@ mod tests {
         ledger.record(record("a", cwd.path())).unwrap();
         let reports = state.path().join("reports");
         crate::awaiting::mark(&FileMailboxes::at(&reports), "w1:p7", "a").unwrap();
-        fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
-        fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
+        fs::remove_file(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
 
         let req = ReviveRequest {
             mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),
@@ -5818,6 +5818,34 @@ mod tests {
             revived.sockets_unblocked.as_deref(),
             Some("Claude Code finds no seccomp filter")
         );
+    }
+
+    #[test]
+    fn a_lead_whose_herd_turned_weaker_network_isolation_on_is_revived_with_it_and_a_warning() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nweaker_network_isolation = true\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("lead-h's sandbox lets it reach macOS's certificate service"),
+            "{out}"
+        );
+        let file = sandbox::settings_file(&req.paths, "lead-h");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(written["sandbox"]["enableWeakerNetworkIsolation"], true);
     }
 
     #[test]

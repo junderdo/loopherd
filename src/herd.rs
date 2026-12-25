@@ -100,6 +100,9 @@ struct LeadFile {
     #[serde(default)]
     mcp_servers: Vec<String>,
     unix_sockets: Option<UnixSockets>,
+    /// Lets the lead's sandbox reach macOS's certificate service, which `gh` needs there.
+    #[serde(default)]
+    weaker_network_isolation: bool,
     /// Commands `loopherd gate` runs, in its broker, on a commit merged with the base.
     #[serde(default)]
     gate: Vec<String>,
@@ -1372,6 +1375,15 @@ pub fn lead_unix_sockets(paths: &Paths, herd: &str) -> Result<Option<UnixSockets
     Ok(lead.unix_sockets)
 }
 
+/// Whether a herd's `[lead]` opens macOS's certificate service to its lead.
+pub fn lead_weaker_network_isolation(paths: &Paths, herd: &str) -> Result<bool> {
+    let file = load(paths, herd).context("herd")?;
+    let lead = file
+        .lead
+        .with_context(|| format!("herd: {herd} has no [lead]"))?;
+    Ok(lead.weaker_network_isolation)
+}
+
 /// The commands a herd's `[lead]` gates a merge with; empty when it sets none.
 pub fn lead_gate(paths: &Paths, herd: &str) -> Result<Vec<String>> {
     let file = load(paths, herd).context("herd")?;
@@ -2192,6 +2204,10 @@ fn describe(
             match lead.unix_sockets {
                 Some(UnixSockets::All) => "  unix_sockets: all".into(),
                 None => "  unix_sockets: none".into(),
+            },
+            match lead.weaker_network_isolation {
+                true => "  weaker_network_isolation: on".into(),
+                false => "  weaker_network_isolation: off".into(),
             },
             match lead.gate.is_empty() {
                 true => "  gate: none".into(),
@@ -6825,6 +6841,33 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn herds_shows_each_leads_weaker_network_isolation_and_takes_it_beside_credentials() {
+        let lead = |lines: &str| format!("{LEAD_HERD}[lead]\nprompt = \"go\"\n{lines}\n");
+        let on = "weaker_network_isolation = true";
+        let credentials = lead(&format!(
+            "merge_guard = \"credentials\"\n{on}\n[worker]\nsandbox = \"require\""
+        ));
+        let config = Config::with(&[
+            ("creds", &credentials),
+            ("off", &lead("weaker_network_isolation = false")),
+            ("on", &lead(on)),
+            ("unset", &lead("")),
+            ("word", &lead("weaker_network_isolation = \"all\"")),
+        ]);
+
+        let (report, code) = herds(&config.paths(), &config.settings()).unwrap();
+
+        assert_eq!(code, 1, "{report}");
+        let shown: Vec<&str> = report
+            .lines()
+            .filter_map(|line| line.strip_prefix("  weaker_network_isolation: "))
+            .collect();
+        assert_eq!(shown, ["on", "off", "on", "off"], "{report}");
+        assert_eq!(report.matches("invalid").count(), 2, "{report}");
+        assert!(report.contains("invalid word.toml"), "{report}");
+    }
+
+    #[test]
     fn herds_shows_each_herds_worker_sandbox_and_refuses_unknown_values() {
         let herd = |worker: &str| format!("{LEAD_HERD}[worker]\n{worker}\n");
         let config = Config::with(&[
@@ -7117,6 +7160,7 @@ args = ["--model", "opus"]
              \x20 regate_rounds: 2 (built-in)\n\
              \x20 mcp_servers: none\n\
              \x20 unix_sockets: none\n\
+             \x20 weaker_network_isolation: off\n\
              \x20 gate: none\n\
              invalid b.toml: lead: prompt: unknown placeholder {pane}\n\
              \x20 shepherd shepherd, not live"

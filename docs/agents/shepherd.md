@@ -403,7 +403,9 @@ as `(lead, sockets open)`; `restart` applies the same rule. A `credentials`
 lead is refused under both. Under `unix_sockets = "all"` the socket check
 is skipped: the lead isn't refused or flagged for open sockets, though
 `require` still refuses it when the sandbox can't start at all. Installing
-the package is the human's. What still gets past the sandbox: workers run
+the package is the human's. On macOS a lead's `gh` fails
+(`x509: OSStatus -26276`) unless its herd sets `[lead] weaker_network_isolation = true`, which
+doctor names and only the human sets (D488). What still gets past the sandbox: workers run
 unsandboxed unless `[worker] sandbox` turns theirs on (LH-284); a
 `credentials` lead starts only with `[worker] sandbox = "require"` (D131), and most of the state dir is writable (LH-298). A lead's
 `tell`, `read`, `status`, `feed`, `add`, `prompt`, `restart`, `retire`,
