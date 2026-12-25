@@ -320,6 +320,10 @@ pub struct FakeHerdr {
     /// target lands unswapped.
     pub unnamed_plugin_panes: bool,
     pub fail_wait: bool,
+    /// A dialog opens just after a `wait` sees its status, leaving the agent blocked.
+    pub dialog_after_wait: bool,
+    /// Every `agent` call fails, as a timeout does.
+    pub fail_agent_get: bool,
     pub fail_visible_text: bool,
     pub fail_shell_pid: bool,
     /// `pane_pids_within` runs out of time, as with a wedged server.
@@ -403,6 +407,8 @@ impl FakeHerdr {
             fail_process_info_of: None,
             unnamed_plugin_panes: false,
             fail_wait: false,
+            dialog_after_wait: false,
+            fail_agent_get: false,
             fail_visible_text: false,
             fail_shell_pid: false,
             hang_pane_pids: false,
@@ -939,7 +945,7 @@ impl Herdr for FakeHerdr {
 
     fn agent(&self, name: &str) -> Result<Agent> {
         self.called();
-        if self.state.lock().unwrap().agent_unreadable {
+        if self.fail_agent_get || self.state.lock().unwrap().agent_unreadable {
             bail!("herdr agent get {name} failed");
         }
         let mut agent = self.find(name)?;
@@ -1398,6 +1404,9 @@ impl Herdr for FakeHerdr {
         }
         let status = self.find(name)?.status;
         Ok(if until.contains(&status) {
+            if self.dialog_after_wait {
+                self.set_status(name, AgentStatus::Blocked);
+            }
             WaitOutcome::Reached
         } else {
             WaitOutcome::TimedOut
