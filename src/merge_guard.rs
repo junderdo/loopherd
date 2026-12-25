@@ -122,7 +122,9 @@ pub fn setup(paths: &Paths, herd: &str) -> Result<Vec<String>> {
     if credentials::ssh_missing(paths, herd).is_some() {
         lines.push(include_step(paths));
     }
-    lines.push(token_steps(&slug, herd, &files.token));
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
+    let account = herd::gh_account::on_this_host(paths, &local, herd);
+    lines.push(token_steps(&slug, herd, account.as_deref(), &files.token));
     Ok(lines)
 }
 
@@ -233,11 +235,21 @@ fn include_step(paths: &Paths) -> String {
     )
 }
 
-fn token_steps(slug: &str, herd: &str, token: &Path) -> String {
+fn token_steps(slug: &str, herd: &str, account: Option<&str>, token: &Path) -> String {
     let owner = slug.split('/').next().unwrap_or(slug);
+    let (open, whose) = match account {
+        Some(account) => (
+            format!("Signed in to GitHub as {account}, the herd's gh account, open"),
+            format!(
+                "\n   A token made under another user posts its members' claims as that user, and the \
+                 herd's claim check counts only {account}'s."
+            ),
+        ),
+        None => ("Open".to_string(), String::new()),
+    };
     format!(
         "\nLast, the lead's token, which GitHub makes only in the web UI:\n\
-         1. Open https://github.com/settings/personal-access-tokens/new\n\
+         1. {open} https://github.com/settings/personal-access-tokens/new{whose}\n\
          2. Name it loopherd lead-{herd}, resource owner {owner}, expiration No expiration.\n\
          3. Repository access: Only select repositories, {slug}.\n\
          4. Permissions: Pull requests: Read and write, Contents: Read-only, \
@@ -261,7 +273,7 @@ mod tests {
 
     #[test]
     fn the_token_steps_grant_the_reads_land_needs_on_a_private_repo() {
-        let steps = token_steps("o/r", "h", Path::new("/c/h.token"));
+        let steps = token_steps("o/r", "h", None, Path::new("/c/h.token"));
 
         assert!(
             steps.contains(
@@ -271,6 +283,32 @@ mod tests {
             "{steps}"
         );
         assert!(!steps.contains("can't read check results"), "{steps}");
+    }
+
+    #[test]
+    fn the_token_steps_name_the_herds_account_to_sign_in_as() {
+        let steps = |account| token_steps("o/r", "h", account, Path::new("/c/h.token"));
+
+        let named = steps(Some("acme"));
+        assert!(
+            named.contains(
+                "1. Signed in to GitHub as acme, the herd's gh account, open \
+                 https://github.com/settings/personal-access-tokens/new\n"
+            ),
+            "{named}"
+        );
+        assert!(
+            named
+                .contains("A token made under another user posts its members' claims as that user"),
+            "{named}"
+        );
+        let unnamed = steps(None);
+        assert!(
+            unnamed.contains(
+                "1. Open https://github.com/settings/personal-access-tokens/new\n2. Name it"
+            ),
+            "{unnamed}"
+        );
     }
 
     #[test]

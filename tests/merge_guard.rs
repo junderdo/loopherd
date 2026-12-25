@@ -38,7 +38,7 @@ impl Setup {
         );
         fs::create_dir_all(root.join("config/herds")).unwrap();
         let herd = format!(
-            "repo = {:?}\n[template.t]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \"go\"\n{lead}\n",
+            "repo = {:?}\ngh_account = \"carol\"\n[template.t]\nparams = []\nprompt = \"go\"\n[lead]\nprompt = \"go\"\n{lead}\n",
             repo.display().to_string()
         );
         fs::write(root.join("config/herds/h.toml"), herd).unwrap();
@@ -207,7 +207,9 @@ fn makes_the_key_and_its_ssh_host_adds_it_creates_both_rulesets_and_says_how_to_
         "added it to acme/widgets as a write deploy key".to_string(),
         "created ruleset loopherd: default branch".to_string(),
         "created ruleset loopherd: no force-push".to_string(),
-        "https://github.com/settings/personal-access-tokens/new".to_string(),
+        "1. Signed in to GitHub as carol, the herd's gh account, open \
+         https://github.com/settings/personal-access-tokens/new"
+            .to_string(),
         "Pull requests: Read and write".to_string(),
         "Contents: Read-only".to_string(),
         format!("(umask 077 && cat > {})", token.display()),
