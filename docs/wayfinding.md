@@ -506,6 +506,7 @@ says; it checks open PRs.
 | [D495](decisions/D495.md) | From LH-1687, keeps D431's `land` refusal and amends D369 item 4: `after_merge` runs on the machine that reaps the member, also for a merge by hand; a joined lead still can't land for a host with no lead, and `land` says when the herd's host has none either; a dead, unretired lead holds its host's members' landing until it is revived or retired, or a person merges by hand. |
 | [D496](decisions/D496.md) | From LH-1702, builds D446 item 13 and amends D323, D334 and D367. `GET /v1/people` lists an authority's people to any paired device but a phone, with `you`, the person asking, whom a host's own commands act as. A machine with `[authority] url` resolves `keeper`, `{requested_by}` and doctor's shared-authority warning from it, keeps the last list for an outage, and falls back to its own people with none; the list never decides what a request may do. Cloud herds name a keeper by ID |
 | [D497](decisions/D497.md) | From LH-1706, keeps D333's rule: a `<lead>.restart` lock held with no live process recorded still makes revive warn and exit 1, as a restart yet to record its pid can't be told from a sandboxed lead's hold; one that records itself within about a second counts as running. |
+| [D498](decisions/D498.md) | From LH-1720, amends D72: a watch prints `<herd> failing  task "<task>": name: …` once for each listed task whose member name breaks the name rule, with no `recovered` line, and `out of work` ends `but for <n> tasks feed refuses` while such tasks are listed. |
 
 ## Emerging model
 

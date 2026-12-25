@@ -25,7 +25,12 @@ hand what its note says; or `<herd> failing  source "<command>": <stderr
 line>` (also `failing  backlog …`, and `failing  <member> done …` for a
 member's `done` or `merged` check): fix the cause, or tell the shepherd
 with a `loopherd report --kind question`, since feeding stops until it
-passes; `<herd> recovered  <what>` says it passes again. `<herd> lead
+passes; `<herd> recovered  <what>` says it passes again. `<herd> failing
+task "<task>": name: …` stops only that task: its member name breaks the
+name rule, so feed refuses it until the task's id or its template's `name`
+is fixed. No `recovered` follows. An `<herd> out of work  but for <n> tasks
+feed refuses` counts such tasks: name them and their errors, which `loopherd
+feed <herd> --dry-run` prints, in the question you send. `<herd> lead
 saturated  waiting on lead: <n>, oldest <m>m` means your members
 `in review` (slot-holding, not attended) reached `[queue] max_waiting`
 (or, unset, every slot-holding member that isn't gone waits on you):

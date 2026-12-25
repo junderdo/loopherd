@@ -927,8 +927,11 @@ fn unclaimed(
 pub struct Listed {
     pub names: BTreeSet<String>,
     /// Whether a task's member name couldn't be resolved, as when the herd
-    /// file can't be read for a moment, so `names` may lack a listed one.
+    /// file can't be read for a moment, or breaks the name rule, so `names`
+    /// may lack a listed one.
     pub unresolved: bool,
+    /// Each task whose member name breaks the name rule, with feed's error for it.
+    pub misnamed: BTreeMap<String, String>,
 }
 
 /// The member each task in `tasks` would start. A task the queue itself
@@ -943,7 +946,12 @@ pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> Listed {
             Ok(request) => {
                 listed.names.insert(request.name.clone());
             }
-            Err(_) => listed.unresolved = true,
+            Err(e) => {
+                listed.unresolved = true;
+                if e.is::<BadName>() {
+                    listed.misnamed.insert(task.into(), format!("{e:#}"));
+                }
+            }
         }
     }
     listed
@@ -2056,8 +2064,18 @@ fn task_request(
             requester: None,
         },
     )?;
-    validate_name(&request.name).context("name")?;
+    validate_name(&request.name).context(BadName)?;
     Ok(request)
+}
+
+/// Marks the error for a task whose member name breaks the name rule.
+#[derive(Debug)]
+struct BadName;
+
+impl std::fmt::Display for BadName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("name")
+    }
 }
 
 /// The source's stdout and stderr; fails if it exits non-zero or outruns
