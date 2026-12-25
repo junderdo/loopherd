@@ -115,8 +115,15 @@ jobs:
           if ($env:SHARD -eq 'init') {
             cargo nextest run --locked --no-fail-fast --test init
           } else {
-            $tests = Get-ChildItem tests -Filter *.rs | Where-Object BaseName -ne init | ForEach-Object { '--test'; $_.BaseName }
-            cargo nextest run --locked --no-fail-fast --bins @tests
+            # Cargo's own target list, so no test target is left out of both shards.
+            $metadata = cargo metadata --locked --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+            $targets = ($metadata | ConvertFrom-Json).packages.targets
+            $select = @('--bins')
+            # Cargo refuses --lib without a lib target. Doctests run on no OS: nextest has no --doc.
+            if ($targets | Where-Object kind -contains lib) { $select += '--lib' }
+            $select += $targets | Where-Object { $_.kind -contains 'test' -and $_.name -ne 'init' } | ForEach-Object { '--test'; $_.name }
+            cargo nextest run --locked --no-fail-fast @select
           }
       # Not cargo run: without the Windows dev-dependency's windows-sys features it
       # rebuilds the dependencies and overwrites the binary the live step's tests use.
