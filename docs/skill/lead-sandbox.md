@@ -53,7 +53,10 @@ yours, where you can't write; use `loopherd add` instead. Every host is
 reachable, and gh and git use the human's credentials as before, except
 any behind a Unix socket (a keyring, an ssh agent, Git Credential Manager
 through WSL2 interop), which the sandbox closes and the first failing call
-shows (D105); ask the human. The
+shows (D105); ask the human. On macOS every gh call fails with
+`x509: OSStatus -26276` unless your herd sets
+`[lead] weaker_network_isolation = true`, which only the human does (D488);
+git over https still works. The
 sandbox gives you no Unix sockets (Seatbelt on macOS; on Linux and WSL2,
 Claude Code's seccomp filter, where present), so `herdr`, an ssh agent and WSL2's Windows programs fail
 inside it (`Operation not permitted`), unless your herd sets

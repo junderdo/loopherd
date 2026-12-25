@@ -42,6 +42,8 @@ pub struct Install {
     pub wsl_interop: bool,
     /// This is native Windows, where Claude Code has no sandbox to probe.
     pub native_windows: bool,
+    /// This is macOS, where a lead's sandbox keeps `gh` from checking certificates.
+    pub macos: bool,
     /// Whether Windows lets programs use paths over `MAX_PATH`
     /// (`LongPathsEnabled`); `None` off Windows, or when unreadable.
     pub long_paths: Option<bool>,
@@ -167,7 +169,10 @@ pub fn checks(
             checks.extend(upgrade_checks(&setup.paths, herd));
             match install.native_windows {
                 true => checks.extend(worktree_root_checks(&setup.paths, herd)),
-                false => checks.extend(unix_socket_checks(install, &setup.paths, herd)),
+                false => {
+                    checks.extend(unix_socket_checks(install, &setup.paths, herd));
+                    checks.extend(weaker_network_checks(install, &setup.paths, herd));
+                }
             }
             checks.extend(state_checks(
                 setup,
@@ -1464,6 +1469,41 @@ fn unix_socket_checks(install: &Install, paths: &Paths, only: Option<&str>) -> V
                 crate::sandbox::sockets_open_warning(&lead, &herd) + interop,
                 format!("loopherd herd unset {herd} lead.unix_sockets"),
             ))
+        })
+        .collect()
+}
+
+/// Each herd whose `[lead] weaker_network_isolation` opens macOS's certificate
+/// service to its lead, and on macOS each whose lead's `gh` fails without it.
+fn weaker_network_checks(install: &Install, paths: &Paths, only: Option<&str>) -> Vec<Check> {
+    let herds = match only {
+        Some(herd) => vec![herd.to_string()],
+        None => paths.definitions.names().unwrap_or_default(),
+    };
+    herds
+        .into_iter()
+        .filter_map(|herd| {
+            // A herd with no lead, or an invalid file, has nothing to open.
+            let on = crate::herd::lead_weaker_network_isolation(paths, &herd).ok()?;
+            let lead = crate::lead::lead_name(&herd).ok()?;
+            match on {
+                true => Some(warning(
+                    &format!("herd {herd} weaker_network_isolation"),
+                    crate::sandbox::weaker_network_warning(&lead, &herd),
+                    format!("loopherd herd unset {herd} lead.weaker_network_isolation"),
+                )),
+                false if install.macos => Some(warning(
+                    &format!("herd {herd} gh"),
+                    format!(
+                        "{lead}'s sandbox blocks macOS's certificate service, so its gh calls \
+                         fail with x509: OSStatus -26276 and it can't check, review or merge \
+                         PRs; the fix opens that service to it, which could carry data out past \
+                         its network checks"
+                    ),
+                    format!("loopherd herd set {herd} lead.weaker_network_isolation true"),
+                )),
+                false => None,
+            }
         })
         .collect()
 }
@@ -3870,6 +3910,7 @@ mod tests {
                 sandboxes: everywhere(Ok(Sockets::Blocked)),
                 wsl_interop: false,
                 native_windows: false,
+                macos: false,
                 long_paths: None,
                 git_bash: None,
                 herdr_lookalikes: Box::new(Vec::new),
@@ -5691,7 +5732,10 @@ mod tests {
     fn on_native_windows_prefer_leads_fold_into_the_no_sandbox_fact_without_warnings() {
         let mut m = machine(&ALL);
         on_windows(&mut m);
-        windows_lead(&m, "sandbox = \"prefer\"\nunix_sockets = \"all\"");
+        windows_lead(
+            &m,
+            "sandbox = \"prefer\"\nunix_sockets = \"all\"\nweaker_network_isolation = true",
+        );
 
         let (out, _) = run(&m, &herdr());
 
@@ -8167,6 +8211,56 @@ mod tests {
                  Windows programs outside its sandbox{fix}"
             )]
         );
+    }
+
+    #[test]
+    fn on_macos_a_lead_whose_gh_the_sandbox_breaks_is_warned_of_with_the_key_that_allows_it() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        let herd = |lead: &str| m.herd_file("h", &format!("repo = {repo:?}\n{lead}"));
+        let lead = "[lead]\nprompt = \"go\"\nmerge = true\n";
+
+        herd(lead);
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        m.install.macos = true;
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                "warning herd h gh: lead-h's sandbox blocks macOS's certificate service, so its \
+                 gh calls fail with x509: OSStatus -26276 and it can't check, review or merge \
+                 PRs; the fix opens that service to it, which could carry data out past its \
+                 network checks; fix: loopherd herd set h lead.weaker_network_isolation true"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_herd_whose_lead_may_reach_the_certificate_service_is_warned_of_on_every_os() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n\
+                 weaker_network_isolation = true\n",
+                repo.to_str().unwrap()
+            ),
+        );
+
+        for macos in [false, true] {
+            m.install.macos = macos;
+            assert_eq!(
+                problems(&m, &herdr()),
+                [
+                    "warning herd h weaker_network_isolation: lead-h's sandbox lets it reach \
+                     macOS's certificate service, com.apple.trustd.agent, as herd h's [lead] \
+                     weaker_network_isolation = true says, which could carry data out past its \
+                     network checks; fix: loopherd herd unset h lead.weaker_network_isolation"
+                ],
+                "macos {macos}"
+            );
+        }
     }
 
     /// Writes the human's `~/.claude/settings.json`, returning its path.

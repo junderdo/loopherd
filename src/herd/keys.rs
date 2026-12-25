@@ -254,6 +254,11 @@ const GROUPS: [Group; 6] = [
                 "\"all\" opens every Unix socket to its sandbox; unset, none",
             ),
             (
+                "weaker_network_isolation",
+                BOOLEAN,
+                "Opens macOS's certificate service to its sandbox, which gh needs there; default false",
+            ),
+            (
                 "mcp_servers",
                 STRINGS,
                 "MCP servers from your own Claude config it gets, by name; default none",
@@ -403,6 +408,7 @@ mod tests {
                 sandbox: SandboxMode::Prefer,
                 mcp_servers: list(),
                 unix_sockets: Some(UnixSockets::All),
+                weaker_network_isolation: true,
                 gate: list(),
             }),
             worker: Some(WorkerFile {
