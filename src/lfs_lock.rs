@@ -274,8 +274,12 @@ pub struct ServerLock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Locked {
     Taken(ServerLock),
-    /// The server's `409`: the path already has this lock, whoever took it.
-    Held(ServerLock),
+    /// Locking failed with `why`, and the path now has this lock, whoever
+    /// took it: this very call may have, before it failed.
+    Held {
+        lock: ServerLock,
+        why: String,
+    },
 }
 
 /// One repo's LFS lock API, as one git user.
@@ -410,12 +414,11 @@ impl LockServer for GitLfsAt {
         if output.status.success() {
             return Ok(Locked::Taken(taken_lock(&output.stdout, &user)?));
         }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let why = format!("git lfs lock {path}: {}", stderr.trim());
         match self.list(path)?.into_iter().next() {
-            Some(existing) => Ok(Locked::Held(existing)),
-            None => bail!(
-                "git lfs lock {path}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            Some(lock) => Ok(Locked::Held { lock, why }),
+            None => bail!(why),
         }
     }
 
@@ -680,8 +683,10 @@ pub enum Taking {
 /// call took are released by id.
 ///
 /// Held elsewhere is a path the ledger records for another member, or one
-/// the server lists or refuses that the ledger doesn't record, whatever its
-/// owner's name.
+/// the server lists that the ledger doesn't record, whatever its owner's
+/// name. A path that gets its lock only as locking it fails is held
+/// elsewhere when that lock is another git user's; one that may be this git
+/// user's is a failure naming its id, as the failed call may have taken it.
 pub fn take_all(
     server: &dyn LockServer,
     state: &Path,
@@ -770,7 +775,12 @@ fn take_one(
     }
     let lock = match server.lock(path) {
         Ok(Locked::Taken(lock)) => lock,
-        Ok(Locked::Held(existing)) => return Ok(unrecorded(&existing)),
+        Ok(Locked::Held { lock, why }) => {
+            return match maybe_granted(server, path, &lock) {
+                Some(named) => Err(anyhow!(why).context(named)),
+                None => Ok(unrecorded(&lock)),
+            };
+        }
         Err(e) => return Err(naming_any_grant(server, path, e)),
     };
     let entry = Held {
@@ -807,16 +817,23 @@ fn naming_any_grant(server: &dyn LockServer, path: &str, error: anyhow::Error) -
             ));
         }
     };
-    let Some(lock) = granted else {
-        return error;
-    };
+    match granted.and_then(|lock| maybe_granted(server, path, &lock)) {
+        Some(named) => error.context(named),
+        None => error,
+    }
+}
+
+/// What to say of `lock`, on `path` since locking it failed, when it is this
+/// git user's or its owner can't be checked; `None` when it is another's.
+fn maybe_granted(server: &dyn LockServer, path: &str, lock: &ServerLock) -> Option<String> {
     let owner = match server.ours() {
         Ok(ours) if ours.iter().any(|l| l.id == lock.id) => "this git user's".to_string(),
-        Ok(_) => return error,
+        Ok(_) => return None,
         Err(e) => format!("{}'s, perhaps this git user's ({e:#})", lock.owner),
     };
-    error.context(format!(
-        "{path} now has lock {id}, {owner}, with no ledger entry: unless another machine          took it, free it with `git lfs unlock --id {id}`",
+    Some(format!(
+        "{path} now has lock {id}, {owner}, with no ledger entry: unless another machine \
+         took it, free it with `git lfs unlock --id {id}`",
         id = lock.id
     ))
 }
@@ -1407,6 +1424,7 @@ pub mod fake {
         failing_lists: BTreeSet<String>,
         failing_locks: BTreeSet<String>,
         unanswered_locks: BTreeSet<String>,
+        nonzero_locks: BTreeSet<String>,
         no_ours: bool,
         no_lfs: bool,
         unreachable: bool,
@@ -1473,6 +1491,13 @@ pub mod fake {
             state.unanswered_locks.insert(path.to_string());
         }
 
+        /// Locking `path` is granted, but `git lfs lock` then exits non-zero,
+        /// so the path's lock is read back by listing it.
+        pub fn grant_then_exit_nonzero(&self, path: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.nonzero_locks.insert(path.to_string());
+        }
+
         pub fn fail_ours(&self) {
             self.state.lock().unwrap().no_ours = true;
         }
@@ -1526,7 +1551,10 @@ pub mod fake {
                     bail!("500: lock {path} failed");
                 }
                 if let Some(existing) = state.locks.iter().find(|l| l.path == path) {
-                    return Ok(Locked::Held(existing.clone()));
+                    return Ok(Locked::Held {
+                        lock: existing.clone(),
+                        why: format!("git lfs lock {path}: exit 2"),
+                    });
                 }
                 state.next += 1;
                 let lock = ServerLock {
@@ -1544,6 +1572,13 @@ pub mod fake {
             let state = self.server.state.lock().unwrap();
             if state.unanswered_locks.contains(path) {
                 bail!("git lfs lock {path} timed out");
+            }
+            if state.nonzero_locks.contains(path) {
+                let listed = state.locks.iter().find(|l| l.path == path);
+                return Ok(Locked::Held {
+                    lock: listed.unwrap().clone(),
+                    why: format!("git lfs lock {path}: exit 2"),
+                });
             }
             Ok(Locked::Taken(state.locks.last().unwrap().clone()))
         }
@@ -1939,10 +1974,64 @@ mod tests {
 
         let error = take_error(&me, state.path(), &["a.psd", "b.psd"]);
 
-        assert!(error.contains("git lfs unlock --id L2"), "{error}");
-        assert!(error.contains("lock b.psd timed out"), "{error}");
+        assert_eq!(
+            error,
+            "b.psd now has lock L2, this git user's, with no ledger entry: unless another \
+             machine took it, free it with `git lfs unlock --id L2`: git lfs lock b.psd timed out"
+        );
         assert_eq!(holders(&server), [("b.psd".into(), "me".into())]);
         assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_lock_granted_before_a_nonzero_exit_is_named_by_id_and_the_rest_released() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_then_exit_nonzero("b.psd");
+        let me = server.as_user("me");
+
+        let error = take_error(&me, state.path(), &["a.psd", "b.psd"]);
+
+        assert_eq!(
+            error,
+            "b.psd now has lock L2, this git user's, with no ledger entry: unless another \
+             machine took it, free it with `git lfs unlock --id L2`: git lfs lock b.psd: exit 2"
+        );
+        assert_eq!(holders(&server), [("b.psd".into(), "me".into())]);
+        assert_eq!(ledger(state.path(), &me), []);
+    }
+
+    #[test]
+    fn a_lock_another_user_got_before_a_nonzero_exit_is_held_elsewhere() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_then_exit_nonzero("a.psd");
+        let raced = server.clone();
+        server.on_lock(move || {
+            raced.lose("L1");
+            raced.on_lock(|| {});
+            let _ = raced.as_user("them").lock("a.psd");
+        });
+
+        let taking = take(&server.as_user("me"), state.path(), &["a.psd"], "h", "m");
+
+        let Taking::Refused(refusal) = taking else {
+            panic!("{taking:?}");
+        };
+        assert_eq!(refusal.holder, "them");
+    }
+
+    #[test]
+    fn a_lock_whose_owner_cant_be_checked_after_a_nonzero_exit_is_still_named() {
+        let state = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        server.grant_then_exit_nonzero("a.psd");
+        server.fail_ours();
+
+        let error = take_error(&server.as_user("me"), state.path(), &["a.psd"]);
+
+        assert!(error.contains("unlock --id L1"), "{error}");
+        assert!(error.contains("500: verify failed"), "{error}");
     }
 
     #[test]
