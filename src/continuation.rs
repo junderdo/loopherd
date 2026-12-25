@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::ledger::{AgentRecord, Ledger};
 
 /// More hops than any real chain, so a runaway one still ends.
-const MAX_HOPS: usize = 32;
+pub const MAX_HOPS: usize = 32;
 
 /// The session `session` lives on in, found among Claude's transcripts under
 /// `claude_dir`; `session` itself when its transcript isn't there.
@@ -148,19 +148,19 @@ const TAIL_LEN: usize = 256;
 
 /// The last `continued-in`, `user` or `assistant` record: the session it
 /// continued in, or none for a turn or an unusable record.
-type Next = Option<String>;
+pub type Next = Option<String>;
 
 /// The device and inode a path names, so a file renamed over it is told apart.
-type FileId = (u64, u64);
+pub type FileId = (u64, u64);
 
 #[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> Option<FileId> {
+pub fn file_id(meta: &fs::Metadata) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_id(_: &fs::Metadata) -> Option<FileId> {
+pub fn file_id(_: &fs::Metadata) -> Option<FileId> {
     None
 }
 
@@ -239,23 +239,25 @@ fn read_from(path: &Path, offset: u64) -> Option<Vec<u8>> {
 
 fn last_record(bytes: &[u8]) -> Option<Next> {
     let text = String::from_utf8_lossy(bytes);
-    let last = text
-        .lines()
+    text.lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|r| {
-            matches!(
-                r["type"].as_str(),
-                Some("continued-in" | "user" | "assistant")
-            )
-        })?;
-    Some(
-        (last["type"] == "continued-in")
-            .then(|| last["continuedInSessionId"].as_str())
-            .flatten()
-            .filter(|s| is_plain_name(s))
-            .map(str::to_string),
-    )
+        .find_map(|record| next_of(&record))
+}
+
+/// What a transcript's record says of where the conversation goes next;
+/// `None` for one that is neither a continuation nor a turn.
+pub fn next_of(record: &Value) -> Option<Next> {
+    match record["type"].as_str()? {
+        "continued-in" => Some(
+            record["continuedInSessionId"]
+                .as_str()
+                .filter(|s| is_plain_name(s))
+                .map(str::to_string),
+        ),
+        "user" | "assistant" => Some(None),
+        _ => None,
+    }
 }
 
 pub fn is_plain_name(session: &str) -> bool {

@@ -37,7 +37,9 @@ refuses.
   a sandbox hiding Claude's credentials warns instead. A herd with a
   github.com repo whose account (or, naming none, any account) has no gh
   login fails; gh gets 20s. A herd checkout Claude doesn't trust, itself
-  or through a trusted parent folder, warns, naming `claude` there once.
+  or through a trusted parent folder, warns, naming `claude` there once;
+  on Windows, one trusted only under another spelling gets the exact key
+  Claude must hold.
   `<herd>` limits the herd, repo, state, gh, trust and tracker checks to
   that herd.
   It prints only problems and info lines, each with its fix, then `doctor: <n> ok, <n>
@@ -227,7 +229,12 @@ refuses.
   same rule.
   Under `unix_sockets = "all"` the socket check is skipped: the lead isn't
   refused or flagged for open sockets, though `require` still refuses
-  it when the sandbox can't start at all. What still gets past the sandbox:
+  it when the sandbox can't start at all. On macOS a lead's `gh` fails with
+  `x509: OSStatus -26276` unless its herd's
+  `[lead] weaker_network_isolation = true` (D488; `loopherd herds` shows it), which could let data out through
+  macOS's certificate service; `lead`, `revive` and doctor warn of it, doctor
+  on macOS names the failure without it, and only the human sets it. What
+  still gets past the sandbox:
   workers run unsandboxed unless the herd's `[worker] sandbox` turns
   theirs on, so a lead can have one act for it (a `credentials` lead
   starts only with `[worker] sandbox = "require"`, and its workers are
@@ -237,8 +244,8 @@ refuses.
 - **Change a herd file's values** with `loopherd herd set <herd> <key>
   <value>`, `loopherd herd get <herd> <key>` and `loopherd herd unset <herd>
   <key>`, not by hand-editing TOML. Keys are dotted (`queue.max`,
-  `lead.merge`, `template.card.args`); the value is TOML, so quote strings
-  (`'"x"'`). It keeps the file's comments and layout, creates missing
+  `lead.merge`, `template.card.args`), and `loopherd herd set --help` lists
+  them all; the value is TOML, so quote strings (`'"x"'`). It keeps the file's comments and layout, creates missing
   tables, and refuses, changing nothing, any edit `loopherd herds` would
   call invalid. `herd unset <herd> lead.<switch>` hands the switch back to
   `[lead_defaults]`, not to off. Turn a lead's switches on only when the
@@ -372,9 +379,13 @@ refuses.
   recorded on the herdr server it reaches, printing `skipped <name>:
   recorded on <socket>` for the rest and still exiting 0, so a revive in
   the dev session never starts the live session's members, and the other
-  way round; run it in the member's own session. Members with no recorded
-  socket are revived and take that server's. Neither holds when herdr
-  can't name its socket: then nothing is skipped or filled in (D68).
+  way round; run it in the member's own session. A member with no
+  recorded socket is revived and takes that server's only where its
+  workspace's label matches the recorded one. Otherwise it is skipped, and
+  once the human confirms that workspace is the member's, `loopherd revive
+  --name <member> --same-workspace` resumes it there. When herdr can't name
+  its socket, only members whose label matches are revived, and no socket is
+  filled in (D68, D303).
   On a joined machine it refuses a lead whose herd now sets `merge_guard =
   "credentials"`, as `lead` does there (`refused <lead>: …`, exit 1).
   It also skips an attended member the human closed (D140). An attended

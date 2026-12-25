@@ -32,8 +32,8 @@ cloned as its main checkout. Then, in order:
    selected row's pane, `s` focuses the shepherd (or, with none, starts one in a pane split left of the view, or
    below it with `view.layout` set to `stacked`), `v` switches the view and
    the shepherd between side by side and stacked, saving it as
-   `view.layout`, and `t` switches between its purple-orange, phosphor,
-   catppuccin and herdr themes (`herdr` follows the theme herdr's own config
+   `view.layout`, and `t` switches between its phosphor (the
+   default), purple-orange, catppuccin and herdr themes (`herdr` follows the theme herdr's own config
    names), remembering the choice as `view.theme` in
    `config.toml`; `x` shows or hides strays. The detail panel sits beside
    the list while it fits, and under the selected member's table otherwise.
@@ -83,6 +83,17 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   Under `unix_sockets = "all"` the socket check is skipped: the lead isn't
   refused or flagged for open sockets, though `require` still refuses it
   when the sandbox can't start at all.
+- **`gh` on macOS.** Every `gh` call a sandboxed lead makes there fails with
+  `x509: OSStatus -26276`, so it can't check, review or merge PRs: the
+  sandbox blocks the macOS service Go programs check certificates with. To
+  allow it, run
+  `loopherd herd set <herd> lead.weaker_network_isolation true`, then quit a
+  running lead's Claude and run `loopherd revive --name <lead>`. It is off by
+  default because, by Claude Code's docs, it opens a
+  way to send data out through that service; `loopherd lead`, `revive` and
+  `loopherd doctor` warn while it is on, and doctor on macOS names the
+  `gh` failure while it is off. It does nothing on Linux or Windows
+  ([D488](decisions/D488.md)).
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
   one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,
@@ -238,11 +249,11 @@ herd file's top-level `gh_account = "<login>"`, else the first `gh auth
 token --user <login>` in a template's `done` or `merged`,
 `[template.issue]`'s first (`loopherd herds` shows it). A herd without one
 can't add a template whose prompt uses it, and a check using it fails for
-that member ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
+that member; `loopherd herds` and doctor warn of both ([D308](decisions/D308.md), [D388](decisions/D388.md)). `init`
 writes it wherever a prompt or check names the account, records the login
 as `gh_account`, and keeps the login itself only in `[queue]` sources;
 `loopherd herd upgrade` offers that rewrite as `gh-account` to a herd init
-wrote earlier ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
+wrote earlier, naming each prompt or check it leaves for a hand edit ([D350](decisions/D350.md)). And `{requested_by}`: the person whose request
 fed or added the member, with their linked GitHub login as `name (@login)`,
 or the host's owner person for one started on the host ([D325](decisions/D325.md)). And
 `{shepherd}`: the herdr name of the herd's shepherd, `shepherd-<name>` for a

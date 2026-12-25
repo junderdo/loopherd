@@ -153,7 +153,7 @@ fn a_finished_background_task_or_subagent_neither_answers_a_lead_nor_clears_its_
     let awaiting = world
         .root
         .path()
-        .join("state/loopherd/reports/.awaiting-w1:p0");
+        .join("state/loopherd/reports/.awaiting-w1%3Ap0");
     assert!(awaiting.exists());
 
     for input in [TASK_DONE, SUBAGENT_DONE, HANDBACK, SYSTEM_NOTIFICATION] {

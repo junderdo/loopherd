@@ -1538,6 +1538,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weaker_network_isolation_reaches_a_leads_settings_only_when_its_herd_sets_it() {
+        for (line, set, warned) in [
+            ("", None, false),
+            ("weaker_network_isolation = false", None, false),
+            ("weaker_network_isolation = true", Some(true), true),
+        ] {
+            let setup = Setup::with_lead(&format!("{PROMPT}\n{line}"));
+            let herdr = herdr();
+
+            let (_, _, warnings) = lead(
+                &herdr,
+                &mut MemLedger::default(),
+                &FileMailboxes::in_state(setup.paths().state_dir()),
+                &setup.paths(),
+                &request(&[]),
+                Some("w1"),
+            )
+            .unwrap();
+
+            let (_, settings) = started_settings(&herdr);
+            assert_eq!(
+                settings["sandbox"]
+                    .get("enableWeakerNetworkIsolation")
+                    .map(|v| v.as_bool().unwrap()),
+                set,
+                "{line}"
+            );
+            let warning = "lead-h's sandbox lets it reach macOS's certificate service, \
+                           com.apple.trustd.agent, as herd h's [lead] weaker_network_isolation = \
+                           true says, which could carry data out past its network checks";
+            let expected: &[&str] = if warned { &[warning] } else { &[] };
+            assert_eq!(warnings, expected, "{line}");
+        }
+    }
+
     /// Starts lead-h and checks that neither its Bash nor its file tools may
     /// write `path` in the state dir: Bash because no `allowWrite` entry holds
     /// it, or because a `denyWrite` entry names it, which then exists so the
@@ -3366,6 +3402,32 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_lead_may_have_weaker_network_isolation_with_its_warning() {
+        let setup = Setup::with_lead(&credentials("weaker_network_isolation = true"));
+        origin_on_github(&setup, "https://github.com/acme/widgets.git");
+        store_credentials(&setup, true, Some("github_pat_1"));
+        let herdr = herdr();
+
+        let (_, _, warnings) = lead(
+            &herdr,
+            &mut MemLedger::default(),
+            &FileMailboxes::in_state(setup.paths().state_dir()),
+            &setup.paths(),
+            &request(&[]),
+            Some("w1"),
+        )
+        .unwrap();
+
+        let (_, settings) = started_settings(&herdr);
+        assert_eq!(settings["sandbox"]["enableWeakerNetworkIsolation"], true);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("weaker_network_isolation = true"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn a_credentials_lead_whose_workers_sandbox_isnt_required_isnt_started_under_either_mode() {
         for worker in [
             "",
@@ -3661,6 +3723,37 @@ mod tests {
             started.as_ref().is_ok_and(|(_, _, w)| w.is_empty()),
             "{started:?}"
         );
+    }
+
+    #[test]
+    fn a_humans_own_weaker_network_isolation_counts_only_while_the_herds_is_off() {
+        let start = |lines: &str| {
+            let setup = Setup::with_lead(&format!("prompt = \"go\"\n{lines}"));
+            let paths = home_with_settings(
+                &setup,
+                r#"{"sandbox": {"enableWeakerNetworkIsolation": true}}"#,
+            );
+            lead(
+                &herdr(),
+                &mut MemLedger::default(),
+                &FileMailboxes::in_state(paths.state_dir()),
+                &paths,
+                &request(&[]),
+                Some("w1"),
+            )
+            .map(|(_, _, warnings)| warnings)
+        };
+        let finding = "sandbox.enableWeakerNetworkIsolation weakens it";
+
+        let refused = format!("{:#}", start("").unwrap_err());
+        assert!(refused.contains(finding), "{refused}");
+        let warned = start("sandbox = \"prefer\"").unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains(finding), "{warned:?}");
+
+        let opened = start("weaker_network_isolation = true").unwrap();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(!opened[0].contains(finding), "{opened:?}");
     }
 
     #[test]
@@ -4244,6 +4337,17 @@ mod tests {
 
         assert!(!out.contains("Unix socket"), "{out}");
         assert_eq!(ledger.0["lead-h"].sockets_unblocked, None);
+    }
+
+    #[test]
+    fn on_windows_weaker_network_isolation_is_ignored() {
+        let setup = Setup::with_lead(
+            "prompt = \"go\"\nsandbox = \"prefer\"\nweaker_network_isolation = true",
+        );
+
+        let out = lead_on_windows(&setup, &herdr(), &mut MemLedger::default()).unwrap();
+
+        assert!(!out.contains("weaker_network_isolation"), "{out}");
     }
 
     #[test]

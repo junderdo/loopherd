@@ -99,7 +99,7 @@ impl<'a> Value<'a> {
         };
         value
             .split(',')
-            .map(|login| login.trim_matches(['.', ':', '"', '\'']))
+            .map(|login| login.trim_matches(['.', ':', '"', '\'', '\\']))
             .filter(move |login| is_login(login) && !(maybe_prose && PROSE.contains(login)))
     }
 }
@@ -165,7 +165,8 @@ fn commands(text: &str) -> Vec<Vec<&str>> {
 }
 
 /// How much of `text` its first word takes. A quote opens at the word's start
-/// or after `=`, so an apostrophe opens none, and closes on the same line.
+/// or after `=`, so an apostrophe opens none, and closes on the same line
+/// unless it holds a command substitution that spans lines.
 fn word_length(text: &str) -> usize {
     let mut length = 0;
     let mut may_open = true;
@@ -176,8 +177,7 @@ fn word_length(text: &str) -> usize {
         }
         length += c.len_utf8();
         if may_open && QUOTES.contains(&c) {
-            let line = text[length..].lines().next().unwrap_or_default();
-            length += line.find(c).map_or(0, |close| close + c.len_utf8());
+            length += closing(&text[length..], c).map_or(0, |close| close + c.len_utf8());
         }
         may_open = c == '=';
     }
@@ -188,7 +188,51 @@ fn word_length(text: &str) -> usize {
 fn quoted_in(word: &str) -> Option<&str> {
     let (_, after) = word.split_once(QUOTES)?;
     let quote = word[..word.len() - after.len()].chars().next_back()?;
-    Some(after.split_once(quote)?.0)
+    Some(&after[..closing(after, quote)?])
+}
+
+/// Where the `quote` that `text` starts inside of closes, past any quotes in
+/// a `$(…)` it holds. One whose nesting doesn't close ends at the next `quote` on its line.
+fn closing(text: &str, quote: char) -> Option<usize> {
+    let nested = (quote == '"').then(|| double_quoted(text)).flatten();
+    nested.or_else(|| text.lines().next()?.find(quote))
+}
+
+/// The length of what a double quote opened, up to the one that closes it;
+/// none when the line ends first, outside a `$(…)`.
+fn double_quoted(text: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        at += match rest.chars().next()? {
+            '"' => return Some(at),
+            '\n' => return None,
+            '\\' => escaped(rest)?,
+            '$' if rest.starts_with("$(") => 2 + substitution(&rest[2..])? + 1,
+            c => c.len_utf8(),
+        };
+    }
+}
+
+/// The length of what a `$(` opened, up to the `)` that closes it.
+fn substitution(text: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        at += match rest.chars().next()? {
+            ')' => return Some(at),
+            '(' => 1 + substitution(&rest[1..])? + 1,
+            '\'' => 1 + rest[1..].find('\'')? + 1,
+            '"' => 1 + double_quoted(&rest[1..])? + 1,
+            '\\' => escaped(rest)?,
+            c => c.len_utf8(),
+        };
+    }
+}
+
+/// The length of the backslash `text` starts with and the character it escapes.
+fn escaped(text: &str) -> Option<usize> {
+    Some(1 + text[1..].chars().next()?.len_utf8())
 }
 
 /// `word` runs gh, by its name or its path.

@@ -18,6 +18,7 @@ use crate::worktree::{same_dir, worktree_path};
 
 /// `[lead] sandbox`: what happens to a lead whose sandbox can't start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     /// The lead isn't started.
@@ -29,6 +30,7 @@ pub enum SandboxMode {
 
 /// `[lead] unix_sockets`: the Unix sockets a lead may use besides none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum UnixSockets {
     All,
@@ -875,7 +877,8 @@ pub fn launch_files(paths: &Paths, name: &str) -> [PathBuf; 3] {
 pub enum Launch {
     Sandboxed {
         settings: PathBuf,
-        /// What loosens it: the human's own settings under `prefer`, or its herd's `unix_sockets`.
+        /// What loosens it: the human's own settings under `prefer`, or its herd's
+        /// `unix_sockets` or `weaker_network_isolation`.
         warnings: Vec<String>,
         /// Why it can't block Unix sockets, started so under `prefer`.
         sockets_unblocked: Option<String>,
@@ -947,6 +950,14 @@ pub fn sockets_open_warning(name: &str, herd: &str) -> String {
         "{name}'s sandbox lets it use any Unix socket, as herd {herd}'s [lead] unix_sockets = \
          \"all\" says, which reopens the herdr socket, your ssh agent and WSL2's Windows \
          interop to it"
+    )
+}
+
+pub fn weaker_network_warning(name: &str, herd: &str) -> String {
+    format!(
+        "{name}'s sandbox lets it reach macOS's certificate service, com.apple.trustd.agent, as \
+         herd {herd}'s [lead] weaker_network_isolation = true says, which could carry data out \
+         past its network checks"
     )
 }
 
@@ -1262,6 +1273,9 @@ fn start(
         .collect();
     if sockets_open(paths, &lead.herd)? {
         warnings.push(sockets_open_warning(name, &lead.herd));
+    }
+    if herd::lead_weaker_network_isolation(paths, &lead.herd)? {
+        warnings.push(weaker_network_warning(name, &lead.herd));
     }
     if let Some((why, fix)) = &sockets_unblocked {
         warnings.push(format!("{}; {fix}", sockets_unblocked_warning(name, why)));
@@ -2620,6 +2634,10 @@ fn settings_on(
             "denyRead": unreadable(paths).iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         },
     });
+    // Written only when on, so the human's own is still judged when off (D100).
+    if herd::lead_weaker_network_isolation(paths, herd)? {
+        sandbox["enableWeakerNetworkIsolation"] = json!(true);
+    }
     // loopherd's own commands that write past the sandbox run in the lead's broker (D98).
     // A sandboxed watch would hold the sandbox's .git/config.lock placeholder for its whole run (D104).
     let mut excluded: Vec<&str> = vec!["loopherd watch", "loopherd watch *"];

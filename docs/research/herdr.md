@@ -27,6 +27,15 @@ Checked 2026-11-17 against herdr 0.9.5 in a throwaway session
   restart can name a pane in a new, unrelated workspace afterwards. A new
   tab's default label is its number (`1`), not a name.
 
+### Workspace labels
+
+Checked 2026-12-24 against herdr 0.9.5 in the dev session:
+
+- A workspace created without `--label` is labeled after its pane's folder,
+  and follows it: `cd` from `aa` to `bb` relabeled it `bb`.
+- After `herdr workspace rename <id> <label>` the label stays: neither a `cd`
+  in the pane nor focusing a new tab in another folder changed it.
+
 ## Agent model
 
 - Detects 24 agent kinds (claude, codex, gemini, …) by process name plus

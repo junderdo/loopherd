@@ -1619,6 +1619,44 @@ fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
 }
 
 #[test]
+fn a_machine_hosting_its_herds_on_an_authority_refuses_a_plain_join_before_asking_for_a_code() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let same = format!("https://{}", running.addrs()[0]);
+    for (hosted_on, unspent_on) in [
+        (same.as_str(), "phone"),
+        ("https://other.lan:7443", "tablet"),
+    ] {
+        let desktop = TempDir::new().unwrap();
+        let config = desktop.path().join("config.toml");
+        let client = desktop.path().join("authority/client.json");
+        let config_before = format!("[authority]\nurl = \"{hosted_on}\"\n");
+        let client_before =
+            json!({"url": hosted_on, "device": "laptop-2", "token": "t"}).to_string();
+        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+        std::fs::write(&config, &config_before).unwrap();
+        std::fs::write(&client, &client_before).unwrap();
+        let code = trust(dir.path())
+            .issue(SystemTime::now(), None)
+            .unwrap()
+            .code;
+
+        let (joined, said) = joining(&running, desktop.path(), &[], &format!("{code}\n"));
+
+        let refusal = format!("{:#}", joined.unwrap_err());
+        assert!(
+            refusal.contains(&format!("hosts its herds on {hosted_on}")),
+            "{refusal}"
+        );
+        assert!(refusal.contains("--host"), "{refusal}");
+        assert_eq!(said, "");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), config_before);
+        assert_eq!(std::fs::read_to_string(&client).unwrap(), client_before);
+        pair(&running, &code, unspent_on).unwrap();
+    }
+}
+
+#[test]
 fn a_rejoin_under_another_device_refuses_naming_the_members_that_carry_the_old_one() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -3100,6 +3138,18 @@ fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_o
     );
 }
 
+#[test]
+fn serve_passes_the_conformance_check_on_whose_answers_it_stamps_and_refuses() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "phone");
+    crate::herd_log::conformance::an_answer_is_stamped_as_its_holders_and_refused_from_an_operator(
+        &client(&running, TOKEN),
+        "laptop",
+        &client(&running, &phone),
+    );
+}
+
 /// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
 /// carries, through the client, on herd names of its own, against one
 /// authority that all of them share. The race runs only above, on reused
@@ -3425,7 +3475,7 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
     let mut hosting = laptop.follow_as_host("alpha", 0);
     while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
     let at = "2026-12-21T10:00:00Z";
-    for (id, body) in [
+    let sent = [
         (
             "tablet-1",
             json!({"kind": "request", "verb": "pane_state", "member": "tab-1", "state": "blocked"}),
@@ -3434,9 +3484,11 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
             "tablet-2",
             json!({"kind": "request", "verb": "handoff_written", "member": "tab-1", "written_at": at}),
         ),
-    ] {
-        tablet.append("alpha", id, body).unwrap();
-    }
+    ];
+    let [pane, handoff] = sent.map(|(id, body)| match tablet.append("alpha", id, body) {
+        Ok(Appended::New(seq)) => seq,
+        other => panic!("{id}: {other:?}"),
+    });
 
     let dropped = Requests::new(Writer::Device("laptop".into()), None).pass(&laptop, &desk);
 
@@ -3453,6 +3505,16 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
     let state = log.snapshot("alpha").unwrap().state;
     assert_eq!(state["panes"]["tab-1"], "blocked");
     assert_eq!(state["handoffs"]["tab-1"], json!({"written_at": at}));
+    let written_as = |kind: &str| -> Vec<String> {
+        let events = log.read_after("alpha", 0).unwrap().into_iter();
+        let of_kind = events.filter(|e| e.body["kind"] == kind);
+        of_kind.map(|e| e.write_id).collect()
+    };
+    assert_eq!(written_as("pane.state"), [format!("laptop-pane-{pane}")]);
+    assert_eq!(
+        written_as("handoff.written"),
+        [format!("laptop-handoff-{handoff}")]
+    );
 }
 
 #[test]

@@ -170,9 +170,10 @@ asks before running it. Run it again after each step:
 4. **A shepherd**: `loopherd view` opens in a new herdr tab with the
    shepherd beside it.
 5. **A lead**: `loopherd lead <herd>`, if the herd has one.
-6. **A ready task**: it says how to mark a task ready in the herd's
-   tracker, then offers `loopherd feed <herd>`, which starts a member per
-   ready task.
+6. **A ready task**: with a task ready, it offers `loopherd feed <herd>`,
+   which starts a member per ready task. With none ready and no members
+   yet, it only says how to mark a task ready in the herd's tracker; once
+   one is, the next run offers feed.
 
 Your first pull request comes from that task.
 [docs/getting-started.md](docs/getting-started.md) (also `loopherd docs

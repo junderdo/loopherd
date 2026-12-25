@@ -15,7 +15,14 @@ one worker per issue on its own branch, with a lead. Replace `my-app`,
 ```toml
 # The main checkout. Members get worktrees beside it.
 repo = "~/src/my-app"
-# Passed to claude for every member, before a template's own args.
+# Whether the repo's tasks with no `herd:` label are this herd's. Optional;
+# default false, and at most one herd file per repo sets it (D280).
+default = true
+# The label of the herdr workspace members' tabs open in. Optional; unset,
+# the current one.
+# workspace = "my-app"
+# Passed to claude for every member, before a template's own args; `[lead]
+# args` replace them for the lead.
 args = ["--permission-mode", "auto"]
 # Shell commands `loopherd feed` runs in `repo` once per member after its
 # work merges, outside any sandbox. Optional.
@@ -38,6 +45,9 @@ lock_wait_timeout = 24
 # with where a machine's [gh_accounts] names none. Optional; unset, the
 # first `gh auth token --user <login>` in a template's check (D308, D388).
 # gh_account = "alice"
+# Ids of the changes `loopherd herd upgrade` no longer offers this herd,
+# which it adds when you turn one down.
+# declined = ["squash-merge"]
 
 # What `loopherd feed` starts.
 [queue]
@@ -125,6 +135,8 @@ then `loopherd report --kind question "<the exact question>"`.
 # args = ["--model", "sonnet"]   # after the herd's args
 # attended = true                # the human sits in the member's pane; only `add` starts one
 # slot = false                   # its members hold no `max` slot
+# context_limit = "65%"          # past this a member hands off: tokens, or a share of its
+#                                # window; unset, config.toml's default_context_limit
 # fold = true                    # `stats` folds a member's released lives,
 #                                # such as batch grill rounds, into one run
 # A command printing a task's card, run in `repo` before feed starts its
@@ -153,11 +165,12 @@ new_tasks = false          # create follow-up tasks for minor or out-of-scope fi
 design_escalation = false  # settle a design question a member raises
 blocked_dialogs = false    # answer a member's blocking dialog
 follow_ups_ready = false   # file a qualifying follow-up ready to claim; needs new_tasks
-# Review rounds on one PR before it asks the human; default 3.
+# Review rounds on one PR before it asks the human. Unset, it comes from
+# [lead_defaults] in config.toml, else is 3.
 review_rounds = 3
 # How many times `loopherd land` gates a PR again when its base moved while
-# its gate ran, before waking the lead; default 2, and 0 merges without
-# checking the base's tip.
+# its gate ran, before waking the lead; 0 merges without checking the base's
+# tip. Unset, it comes from [lead_defaults], else is 2.
 regate_rounds = 2
 # The checks `loopherd gate <sha>` runs on a PR's head merged with its base,
 # outside the lead's sandbox.
@@ -169,6 +182,29 @@ gate = ["npm run lint", "npm test"]
 # sandbox; "prefer" starts it guarded by its hook alone, which native
 # Windows, with no sandbox, needs. Only the human loosens it.
 # sandbox = "require"
+# "all" lets its sandbox use every Unix socket, your ssh agent's and herdr's
+# included; unset, none (D105).
+# unix_sockets = "all"
+# On macOS every `gh` call in the lead's sandbox fails (`x509: OSStatus
+# -26276`) unless this is true. It lets the sandbox reach macOS's certificate
+# service, which could carry data out past its network checks. Default false;
+# it does nothing on Linux or Windows.
+# weaker_network_isolation = false
+# The MCP servers it gets, by name, from your own Claude config; default none.
+# mcp_servers = ["docs"]
+# Its Claude args, in place of the herd's `args`.
+# args = ["--model", "opus"]
+# Past this it hands off, as a template's `context_limit`.
+# context_limit = "65%"
+
+# Every member but the lead. Optional.
+[worker]
+# "off" (default) runs workers unsandboxed. With no sandbox to run in,
+# "require" refuses to start a worker and "prefer" starts it unsandboxed.
+sandbox = "off"
+# As the lead's, for a sandboxed worker.
+# unix_sockets = "all"
+# mcp_servers = ["docs"]
 ```
 
 A member's model is whatever its Claude args name, else the human's own
@@ -190,12 +226,14 @@ The lead takes `[lead].args`, else the herd's `args`, and may set
 `--model` and `--effort` there ([setup.md](setup.md)). A running member
 keeps the model it started with.
 
-A template with no `name` takes its first param as the member name. Any
-param used in `name`, `branch` or `worktree` must be a plain word
-(`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`).
+A template with no `name` names its members after itself and every param,
+joined by `-`: `issue-12-feat-tdd-fix-login`. Any param used in `name`,
+`branch` or `worktree`, and every param when there is no `name`, must be a
+plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`).
 
 Edit a herd file with `loopherd herd set <herd> <key> <value>` (and
 `herd unset`) rather than by hand where you can: it validates the result.
+`loopherd herd set --help` lists every key with its type.
 `loopherd herds` reports each file valid or not, and `loopherd feed <herd>
 --dry-run` shows what the queue would start.
 

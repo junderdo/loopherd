@@ -89,6 +89,8 @@ mod template;
 #[cfg(test)]
 mod test_fakes;
 mod tool_hook;
+#[cfg(all(test, unix))]
+mod transcript_bench;
 mod trust;
 mod tui;
 mod update;
@@ -222,7 +224,7 @@ enum Command {
     /// the minutes the self-restart waits for no prompt (1 to 25, default 5; a
     /// pause of over 30 seconds in its checks, such as a sleep, restarts them,
     /// so a long window may run past the 30-minute give-up), `view.theme`,
-    /// `loopherd view`'s palette: `purple-orange`, `phosphor`,
+    /// `loopherd view`'s palette: `phosphor` (the default), `purple-orange`,
     /// `catppuccin` or `herdr` (the theme herdr's own config names), or `view.layout`, how the view and the
     /// shepherd share a tab: `side-by-side` (the default) or `stacked`.
     Config {
@@ -330,6 +332,11 @@ enum Command {
         /// noting what it did to each lead whose watch isn't running.
         #[arg(long, conflicts_with = "name")]
         startup: bool,
+        /// Resume an entry that revive skipped because no herdr socket is
+        /// recorded to show the workspace is its own, once you have checked it
+        /// is. Records this herdr's socket and the workspace's label on it.
+        #[arg(long, requires = "name")]
+        same_workspace: bool,
     },
     /// List the shepherds, then ledger members by herd, with herdr's live
     /// status; read-only.
@@ -931,10 +938,13 @@ impl std::str::FromStr for MessageId {
 #[derive(Subcommand)]
 enum HerdAction {
     /// Print the key's value as TOML; exits 1 if it isn't set.
+    ///
+    /// Keys are those listed by `loopherd herd set --help`.
     Get { herd: String, key: String },
     /// Set the key to a TOML value (`true`, `3`, `"x"`, `["a", "b"]`), creating
     /// missing tables; `shepherd` takes its name unquoted. Refuses, changing
     /// nothing, a file `loopherd herds` would call invalid.
+    #[command(after_long_help = herd::keys_help())]
     Set {
         herd: String,
         key: String,
@@ -942,6 +952,8 @@ enum HerdAction {
     },
     /// Remove the key; succeeds if it isn't set. Refuses, changing nothing, a
     /// file `loopherd herds` would call invalid.
+    ///
+    /// Keys are those listed by `loopherd herd set --help`.
     Unset { herd: String, key: String },
     /// Offer the herd, or every herd, each change newer `loopherd init` writes
     /// that it lacks: its id, why, and a diff, then `Apply? [Y/n]`. A no, or a
@@ -1340,9 +1352,10 @@ fn run() -> ExitCode {
             dry_run,
             name,
             startup,
+            same_workspace,
         } => (
             "revive",
-            state().and_then(|mut a| run_revive(&mut a, dry_run, name, startup)),
+            state().and_then(|mut a| run_revive(&mut a, dry_run, name, startup, same_workspace)),
         ),
         Command::Prompt { name, force } => (
             "prompt",
@@ -2498,6 +2511,7 @@ fn run_revive(
     dry_run: bool,
     name: Option<String>,
     startup: bool,
+    same_workspace: bool,
 ) -> Result<i32> {
     let refusal = "refused: revive is the shepherd's or the human's, and a lead runs this loopherd";
     let paths = Paths::of(authority)?;
@@ -2555,6 +2569,7 @@ fn run_revive(
             broker::restart_broker(paths, lead, &exe, within, &mut Printed)
         },
         brokers_only,
+        same_workspace,
         terminate: process::terminate,
         signalable: process::signalable,
         backgrounded: background::backgrounded,
@@ -4819,6 +4834,7 @@ fn doctor_install(
         sandboxes,
         wsl_interop: sandbox::wsl_interop(),
         native_windows: cfg!(windows),
+        macos: cfg!(target_os = "macos"),
         #[cfg(windows)]
         long_paths: platform::long_paths_enabled(),
         #[cfg(unix)]

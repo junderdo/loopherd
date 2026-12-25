@@ -68,6 +68,9 @@ pub struct ReviveRequest {
     pub restart_broker: RestartBroker,
     /// Only start the brokers of alive leads: resume, prompt and note nothing.
     pub brokers_only: bool,
+    /// The human vouches that the workspace under the entry's recorded ID is
+    /// its own, so an entry with no recorded socket resumes there whatever its label.
+    pub same_workspace: bool,
     /// Sends SIGTERM to a lead's stale watch.
     pub terminate: fn(u32) -> Result<()>,
     /// The check `terminate` runs before it signals, so a dry run can report a refusal.
@@ -1368,31 +1371,32 @@ fn revive_one(
             };
         }
     };
-    // With no socket, the ID may be another herdr's, such as the dev session's w1.
-    if record.socket.is_none() && record.workspace_label.is_none() {
-        return Outcome::Skipped(format!(
-            "workspace {} is labeled {}, \
-             and no label or herdr socket is recorded to show it's the same workspace; \
-             record its socket in the ledger to resume there",
-            workspace.id, workspace.label
-        ));
-    }
-    // A relabel and an ID reused after a restart look alike; say which workspace it chose.
-    if let Some(label) = &record.workspace_label
-        && *label != workspace.label
-    {
-        if record.socket.is_none() {
+    if record.workspace_label.as_ref() != Some(&workspace.label) {
+        let now = format!("workspace {} is labeled {}", workspace.id, workspace.label);
+        let not = (record.workspace_label.as_ref())
+            .map_or(String::new(), |label| format!(", not {label}"));
+        // Unless both sockets are known, the ID may be another herdr's, such as the dev session's w1.
+        if here.is_none() {
             return Outcome::Skipped(format!(
-                "workspace {} is labeled {}, not {label}, \
-                 and no herdr socket is recorded to show it's the same workspace; \
-                 label it {label} again to resume there",
-                workspace.id, workspace.label
+                "{now}{not}, and herdr didn't say which socket it serves \
+                 to show it's the same workspace; set HERDR_SOCKET_PATH and revive it again"
             ));
         }
-        warnings.push(format!(
-            "workspace {} is labeled {} now, not {label}; resuming there",
-            workspace.id, workspace.label
-        ));
+        if record.socket.is_none() && !req.same_workspace {
+            let name = &record.name;
+            let (missing, relabel) = match &record.workspace_label {
+                Some(label) => ("no herdr socket", format!("label it {label} again, or ")),
+                None => ("no label or herdr socket", String::new()),
+            };
+            return Outcome::Skipped(format!(
+                "{now}{not}, and {missing} is recorded to show it's the same workspace; \
+                 if it is, {relabel}run loopherd revive --name {name} --same-workspace"
+            ));
+        }
+        // A relabel and an ID reused after a restart look alike; say which workspace it chose.
+        if let Some(label) = &record.workspace_label {
+            warnings.push(format!("{now} now, not {label}; resuming there"));
+        }
     }
     let Some(session) = &record.session_id else {
         return Outcome::Skipped("no session ID recorded".into());
@@ -1655,6 +1659,7 @@ mod tests {
             broker: |_, _| Ok(false),
             restart_broker: |_, _, _| Ok(()),
             brokers_only: false,
+            same_workspace: false,
             terminate: terminate_watch,
             signalable: || Ok(()),
             backgrounded: |_, _| None,
@@ -3089,7 +3094,7 @@ mod tests {
             out,
             "skipped a: workspace w1 is labeled loopherd-dev, \
              and no label or herdr socket is recorded to show it's the same workspace; \
-             record its socket in the ledger to resume there"
+             if it is, run loopherd revive --name a --same-workspace"
         );
         assert_eq!(code, 0);
         assert!(herdr.started().is_empty());
@@ -3107,12 +3112,129 @@ mod tests {
             out,
             "skipped a: workspace w1 is labeled loopherd-dev, not loopherd, \
              and no herdr socket is recorded to show it's the same workspace; \
-             label it loopherd again to resume there"
+             if it is, label it loopherd again, \
+             or run loopherd revive --name a --same-workspace"
         );
         assert_eq!(code, 0);
         assert!(herdr.tabs().is_empty());
         assert!(herdr.started().is_empty());
         assert_eq!(ledger.0, before);
+    }
+
+    fn same_workspace(name: &str) -> ReviveRequest {
+        ReviveRequest {
+            name: Some(name.into()),
+            same_workspace: true,
+            ..request()
+        }
+    }
+
+    #[test]
+    fn same_workspace_resumes_an_entry_with_no_socket_and_records_the_socket_and_label() {
+        for label in [None, Some("loopherd".to_string())] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = FakeHerdr::new(&[("w1", "renamed")]);
+            let mut ledger = ledger([AgentRecord {
+                workspace_label: label.clone(),
+                ..record("a", cwd.path())
+            }]);
+
+            let (out, code) = run(&herdr, &mut ledger, &same_workspace("a"));
+
+            assert!(out.ends_with("resumed a w1:p1"), "{label:?}: {out}");
+            assert_eq!(code, 0, "{label:?}");
+            let a = &ledger.0["a"];
+            assert_eq!(
+                a.socket.as_deref(),
+                Some(Path::new(crate::herdr::fake::FAKE_SOCKET)),
+                "{label:?}"
+            );
+            assert_eq!(a.workspace_label.as_deref(), Some("renamed"), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn same_workspace_still_skips_an_entry_recorded_on_another_servers_socket() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+        let mut ledger = ledger([on_socket(record("a", cwd.path()), Some("/run/live.sock"))]);
+        let before = ledger.0.clone();
+
+        let (out, code) = run(&herdr, &mut ledger, &same_workspace("a"));
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("skipped a: recorded on /run/live.sock", 0)
+        );
+        assert!(herdr.started().is_empty());
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn an_entry_with_no_socket_moved_to_another_workspace_comes_back_with_same_workspace() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let moved = serde_json::json!({"data": {
+            "previous_pane_id": "w1:p1", "previous_tab_id": "w1:t1", "previous_workspace_id": "w1",
+            "pane": {"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2"},
+        }});
+        crate::pane_event::event_hook(
+            &mut ledger,
+            &*request().mailboxes,
+            "pane.moved",
+            &moved.to_string(),
+            None,
+            SystemTime::now(),
+            &|_| Ok(Some(OLD_PROCESS)),
+        )
+        .unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd"), ("w2", "other")]);
+
+        let (out, _) = run(&herdr, &mut ledger, &request());
+        assert_eq!(
+            out,
+            "skipped a: workspace w2 is labeled other, \
+             and no label or herdr socket is recorded to show it's the same workspace; \
+             if it is, run loopherd revive --name a --same-workspace"
+        );
+
+        let (out, _) = run(&herdr, &mut ledger, &same_workspace("a"));
+        assert_eq!(out, "resumed a w2:p1");
+        assert_eq!(ledger.0["a"].workspace, "w2");
+        assert_eq!(ledger.0["a"].workspace_label.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_revive_that_learns_no_socket_skips_a_workspace_its_label_doesn_t_show_is_the_same() {
+        for (socket, label, not) in [
+            (Some("/run/live.sock"), Some("loopherd"), ", not loopherd"),
+            (Some("/run/live.sock"), None, ""),
+            (None, Some("loopherd"), ", not loopherd"),
+            (None, None, ""),
+        ] {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut herdr = FakeHerdr::new(&[("w1", "loopherd-dev")]);
+            herdr.socket = None;
+            let mut ledger = ledger([AgentRecord {
+                workspace_label: label.map(str::to_string),
+                ..on_socket(record("a", cwd.path()), socket)
+            }]);
+            let before = ledger.0.clone();
+            for req in [request(), same_workspace("a")] {
+                let (out, code) = run(&herdr, &mut ledger, &req);
+                assert_eq!(
+                    out,
+                    format!(
+                        "skipped a: workspace w1 is labeled loopherd-dev{not}, \
+                         and herdr didn't say which socket it serves to show it's the same \
+                         workspace; set HERDR_SOCKET_PATH and revive it again"
+                    )
+                );
+                assert_eq!(code, 0);
+                assert!(herdr.started().is_empty());
+                assert_eq!(ledger.0, before);
+            }
+        }
     }
 
     #[test]
@@ -3166,8 +3288,8 @@ mod tests {
         ledger.record(record("a", cwd.path())).unwrap();
         let reports = state.path().join("reports");
         crate::awaiting::mark(&FileMailboxes::at(&reports), "w1:p7", "a").unwrap();
-        fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
-        fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
+        fs::remove_file(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
 
         let req = ReviveRequest {
             mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),
@@ -5818,6 +5940,34 @@ mod tests {
             revived.sockets_unblocked.as_deref(),
             Some("Claude Code finds no seccomp filter")
         );
+    }
+
+    #[test]
+    fn a_lead_whose_herd_turned_weaker_network_isolation_on_is_revived_with_it_and_a_warning() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nweaker_network_isolation = true\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("lead-h's sandbox lets it reach macOS's certificate service"),
+            "{out}"
+        );
+        let file = sandbox::settings_file(&req.paths, "lead-h");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(written["sandbox"]["enableWeakerNetworkIsolation"], true);
     }
 
     #[test]
