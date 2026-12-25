@@ -37,7 +37,9 @@ refuses.
   a sandbox hiding Claude's credentials warns instead. A herd with a
   github.com repo whose account (or, naming none, any account) has no gh
   login fails; gh gets 20s. A herd checkout Claude doesn't trust, itself
-  or through a trusted parent folder, warns, naming `claude` there once.
+  or through a trusted parent folder, warns, naming `claude` there once;
+  on Windows, one trusted only under another spelling gets the exact key
+  Claude must hold.
   `<herd>` limits the herd, repo, state, gh, trust and tracker checks to
   that herd.
   It prints only problems and info lines, each with its fix, then `doctor: <n> ok, <n>

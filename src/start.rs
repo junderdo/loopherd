@@ -14,6 +14,7 @@ use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, Role};
 use crate::process::Procs;
 use crate::shepherd_pane::Live;
+use crate::trust::Trusted;
 use crate::view_pane::Layout;
 
 /// What `start` reads to find the next step.
@@ -170,17 +171,8 @@ pub fn run(
             return Ok(1);
         }
     };
-    if trusted != crate::trust::Trusted::Yes {
-        say.line(
-            &format!("Claude doesn't trust {repo} yet, so a member started there would stop at its trust dialog."),
-            &[Term::Member],
-        )?;
-        say.line(
-            &format!(
-                "next: run `claude` in {repo} once and accept, then run `loopherd start` again"
-            ),
-            &[],
-        )?;
+    if trusted != Trusted::Yes {
+        say_untrusted(&mut say, ground.repo, &trusted)?;
         return Ok(0);
     }
     if live_shepherd(ground)? == Live::Gone {
@@ -199,6 +191,28 @@ pub fn run(
         Some((herd, why)) if working.is_empty() => say_idle(&mut say, ground, herd, why),
         _ => done(&mut say, &working),
     }
+}
+
+fn say_untrusted(say: &mut Say, repo: &Path, trusted: &Trusted) -> Result<()> {
+    let repo = repo.display();
+    let (why, accept) = match trusted {
+        Trusted::Misspelled(misspelling) => (
+            format!(": {}", misspelling.detail()),
+            format!("{};", misspelling.fix()),
+        ),
+        _ => (
+            String::new(),
+            format!("run `claude` in {repo} once and accept,"),
+        ),
+    };
+    say.line(
+        &format!("Claude doesn't trust {repo} yet, so a member started there would stop at its trust dialog{why}."),
+        &[Term::Member],
+    )?;
+    say.line(
+        &format!("next: {accept} then run `loopherd start` again"),
+        &[],
+    )
 }
 
 /// Where one herd of the repo stands, past the steps its herds share.
@@ -737,6 +751,42 @@ mod tests {
             run.out
         );
         assert!(run.asked.is_empty() && run.acts.is_empty());
+    }
+
+    #[test]
+    fn a_misspelled_trust_is_named_with_the_exact_key_claude_must_hold() {
+        let m = machine();
+        let repo = fs::canonicalize(&m.repo).unwrap();
+        let key = repo.to_str().unwrap();
+        let cwd = key.replace('/', r"\");
+        let config = serde_json::json!({"projects": { &cwd: {"hasTrustDialogAccepted": true} }});
+        fs::create_dir_all(m.paths.claude_json.parent().unwrap()).unwrap();
+        fs::write(&m.paths.claude_json, config.to_string()).unwrap();
+        let trust = crate::trust::Trust::of(&m.paths).with_windows_keys();
+        let mut out = vec![];
+        let mut say = Say {
+            out: &mut out,
+            glossed: BTreeSet::new(),
+        };
+
+        say_untrusted(&mut say, &repo, &trust.trusts(&repo).unwrap()).unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "Claude doesn't trust {key} yet, so a member started there would stop at its \
+                 trust dialog: it is trusted only as {cwd:?}, a spelling Claude doesn't look up.\n"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(&format!(
+                "next: from PowerShell or cmd, not VS Code, run `claude` in {cwd}, spelled \
+                 exactly so, and accept: Claude must hold the key {key:?}; then run `loopherd \
+                 start` again\n"
+            )),
+            "{out}"
+        );
     }
 
     fn trust(m: &Machine) {

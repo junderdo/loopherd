@@ -67,9 +67,37 @@ impl Keys {
 pub enum Trusted {
     Yes,
     No,
-    /// Accepted only under this other spelling of the dir or a parent,
-    /// which Claude doesn't look up.
-    Misspelled(String),
+    Misspelled(Misspelling),
+}
+
+/// A dir accepted only under another spelling of it or a parent, which
+/// Claude doesn't look up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misspelling {
+    /// The accepted spelling.
+    held: String,
+    /// The dir's own exact key, which Claude looks up first.
+    key: String,
+}
+
+impl Misspelling {
+    pub fn detail(&self) -> String {
+        format!(
+            "it is trusted only as {:?}, a spelling Claude doesn't look up",
+            self.held
+        )
+    }
+
+    /// How to have Claude write the exact key. Claude keys a dir as its cwd is
+    /// spelled, and VS Code opens it as `c:\…`, so only a shell's cwd will do.
+    pub fn fix(&self) -> String {
+        format!(
+            "from PowerShell or cmd, not VS Code, run `claude` in {}, spelled exactly so, and \
+             accept: Claude must hold the key {:?}",
+            self.key.replace('/', r"\"),
+            self.key
+        )
+    }
 }
 
 /// A dir loopherd trusted, and the `.claude.json` that trust went into.
@@ -171,6 +199,15 @@ impl Trust {
             home: None,
             settle: Duration::ZERO,
             keys: Keys::HOST,
+        }
+    }
+
+    /// This trust reading and writing keys as Windows' Claude does, on any host.
+    #[cfg(test)]
+    pub fn with_windows_keys(self) -> Trust {
+        Trust {
+            keys: Keys::Windows,
+            ..self
         }
     }
 
@@ -605,7 +642,9 @@ fn accepted(config: &Value, key: &str) -> bool {
 }
 
 /// Claude's lookup of `dir`'s trust: the exact key of it or a parent other
-/// than `home`. When that finds none, names an accepted other spelling.
+/// than `home`. When that finds none, names an accepted other spelling, on
+/// Windows in any case of the whole path: broader than [`entry_keys`], whose
+/// matches get deleted.
 fn lookup(config: &Value, dir: &str, home: Option<&str>, keys: Keys) -> Trusted {
     let home = home.map(|home| keys.comparable(home));
     let looked_up: Vec<&str> = (Path::new(dir).ancestors())
@@ -618,10 +657,19 @@ fn lookup(config: &Value, dir: &str, home: Option<&str>, keys: Keys) -> Trusted 
     let Some(projects) = config["projects"].as_object() else {
         return Trusted::No;
     };
+    let same = |k: &str, dir: &str| match keys {
+        Keys::Posix => k == dir,
+        Keys::Windows => windows_key(k).eq_ignore_ascii_case(&windows_key(dir)),
+    };
     (looked_up.iter())
-        .flat_map(|dir| entry_keys(projects, dir, keys))
+        .flat_map(|dir| projects.keys().filter(move |k| same(k, dir)))
         .find(|spelling| accepted(config, spelling))
-        .map_or(Trusted::No, Trusted::Misspelled)
+        .map_or(Trusted::No, |held| {
+            Trusted::Misspelled(Misspelling {
+                held: held.clone(),
+                key: dir.to_string(),
+            })
+        })
 }
 
 /// `value[key]` as an object, made one when missing.
@@ -1543,15 +1591,15 @@ mod windows_keys {
         std::fs::write(&file, claudes.to_string()).unwrap();
         assert_eq!(
             trust.trusts(&dir).unwrap(),
-            Trusted::Misspelled(backslashed)
+            Trusted::Misspelled(Misspelling {
+                held: backslashed,
+                key: keys[0].clone(),
+            })
         );
     }
 
     fn windows_trust(root: &Path) -> Trust {
-        Trust {
-            keys: Keys::Windows,
-            ..Trust::under(root)
-        }
+        Trust::under(root).with_windows_keys()
     }
 
     /// A dir under `root`, and the exact key Claude reads for it.
@@ -1637,10 +1685,19 @@ mod windows_keys {
 
         assert_eq!(windows(&accepted("C:/Users/me/repo")), Trusted::Yes);
         assert_eq!(windows(&accepted("C:/Users/me")), Trusted::Yes);
-        for other in [r"C:\Users\me\repo", "c:/Users/me/repo", r"c:\Users\me"] {
+        for other in [
+            r"C:\Users\me\repo",
+            "c:/Users/me/repo",
+            r"c:\Users\me",
+            "C:/users/me/repo",
+            r"c:\USERS\Me",
+        ] {
             assert_eq!(
                 windows(&accepted(other)),
-                Trusted::Misspelled(other.to_string()),
+                Trusted::Misspelled(Misspelling {
+                    held: other.to_string(),
+                    key: "C:/Users/me/repo".to_string(),
+                }),
                 "{other}"
             );
         }
@@ -1654,6 +1711,51 @@ mod windows_keys {
             ),
             Trusted::No
         );
+    }
+
+    #[test]
+    fn a_windows_home_trusted_in_another_case_isnt_named_for_a_dir_below_it() {
+        let config =
+            serde_json::json!({"projects": {"C:/users/ME": {"hasTrustDialogAccepted": true}}});
+        assert_eq!(
+            lookup(
+                &config,
+                "C:/Users/me/repo",
+                Some("C:/Users/me"),
+                Keys::Windows
+            ),
+            Trusted::No
+        );
+    }
+
+    #[test]
+    fn a_posix_lookup_names_no_other_case() {
+        let config = serde_json::json!({"projects": {"/w/Repo": {"hasTrustDialogAccepted": true}}});
+        assert_eq!(lookup(&config, "/w/repo", None, Keys::Posix), Trusted::No);
+    }
+
+    #[test]
+    fn a_windows_revoke_and_sweep_keep_an_entry_differing_in_the_rest_of_the_paths_case() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, key) = windows_clone(root.path());
+        let trust = windows_trust(root.path());
+        let humans = key.replace("/clone", "/CLONE");
+        let both = serde_json::json!({
+            &key: {"hasTrustDialogAccepted": true},
+            &humans: {"hasTrustDialogAccepted": true},
+        });
+        let kept = serde_json::json!({ &humans: {"hasTrustDialogAccepted": true} });
+
+        trust.grant(&dir).unwrap();
+        write_projects(root.path(), both.clone());
+        trust.revoke(&dir).unwrap();
+        assert_eq!(projects(root.path()), kept);
+
+        trust.grant(&dir).unwrap();
+        write_projects(root.path(), both);
+        std::fs::remove_dir(&dir).unwrap();
+        trust.forget_gone().unwrap();
+        assert_eq!(projects(root.path()), kept);
     }
 
     #[test]
