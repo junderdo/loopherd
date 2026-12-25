@@ -99,10 +99,10 @@ impl Unset {
     pub fn fix(self) -> String {
         match self {
             Unset::State if cfg!(windows) => format!("set {} or XDG_STATE_HOME", self.var()),
-            Unset::Config if cfg!(windows) => {
+            Unset::Config => {
                 format!("set {}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR", self.var())
             }
-            _ => format!("set {}", self.var()),
+            Unset::Home | Unset::State => format!("set {}", self.var()),
         }
     }
 }
@@ -225,11 +225,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn on_unix_every_unset_dir_says_to_set_home() {
+    fn on_unix_every_unset_dir_names_home_and_config_its_overrides() {
         for unset in [Unset::Home, Unset::State, Unset::Config] {
             assert_eq!(unset.to_string(), "HOME is not set");
-            assert_eq!(unset.fix(), "set HOME");
         }
+        assert_eq!(Unset::Home.fix(), "set HOME");
+        assert_eq!(Unset::State.fix(), "set HOME");
+        assert_eq!(
+            Unset::Config.fix(),
+            "set HOME, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR"
+        );
     }
 
     #[cfg(windows)]
