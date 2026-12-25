@@ -831,18 +831,40 @@ fn a_question_is_sent_to_herdrs_toast_on_the_watched_socket_and_to_the_command()
 fn a_slow_command_does_not_hold_up_the_watch_and_a_failing_one_is_noted() {
     let sandbox = Sandbox::new();
     sandbox.install_hook();
-    let slow = sandbox.script("slow", "/bin/sleep 5");
+    // Runs until released, which only happens once the watch has returned. It
+    // gives up well inside notify's 30s limit, so a watch that waits for it
+    // finds it has given up.
+    let release = sandbox.path("release");
+    let ended = sandbox.path("slow.out");
+    let slow = sandbox.script(
+        "slow",
+        &format!(
+            "give_up=$(($(/bin/date +%s) + 20))\n\
+             end='gave up'\n\
+             while [ \"$(/bin/date +%s)\" -lt \"$give_up\" ]; do\n\
+             if [ -e '{}' ]; then end=released; break; fi\n\
+             /bin/sleep 0.1\n\
+             done\n\
+             printf %s \"$end\" > '{}.tmp' && /bin/mv '{1}.tmp' '{1}'",
+            sh_path(&release),
+            sh_path(&ended)
+        ),
+    );
     sandbox.notifying(
         &format!("herdr = false\ncommand = '{}'\n", sh_path(&slow)),
         "2026-11-02T09:01:00Z",
         "Which way?",
     );
-    let started = Instant::now();
 
     let watched = sandbox.notify_watch();
+    fs::write(&release, "").unwrap();
 
     assert_eq!(watched.status.code(), Some(0), "{}", stderr(&watched));
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(
+        eventually(&ended, |t| !t.is_empty()),
+        "released",
+        "the watch waited for its slow command"
+    );
 
     let failing = sandbox.script("failing", "echo refused >&2; exit 7");
     sandbox.notifying(
