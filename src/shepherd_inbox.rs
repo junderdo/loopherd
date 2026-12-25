@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::herd_log::{Followed, HerdLog};
-use crate::host_loop::requests::{self, Request, WriteIds};
+use crate::herd_log::{Appended, Followed, HerdLog, LogError};
+use crate::host_loop::requests::{self, Request, Unanswered, WriteIds};
 use crate::joined::{Follows, write_replacing};
 use crate::lock::{self, Lock};
 use crate::shepherd_mail::{self, Message, State};
@@ -51,7 +51,7 @@ struct Claims {
     file: PathBuf,
     /// Keeps another watch of this shepherd's here from printing the same claims.
     held: Arc<Lock>,
-    unprinted: Vec<Claim>,
+    unprinted: Arc<Mutex<Vec<Claim>>>,
     refused: HashSet<(String, u64)>,
     next_try: Option<Instant>,
 }
@@ -63,8 +63,16 @@ struct Claim {
     herd: String,
     message: Message,
     write_id: String,
+    /// The `seq`s of the requests it was sent as before, each compacted away
+    /// unheard; one may still be granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<u64>,
     #[serde(skip)]
     granted: bool,
+    /// Printed and so left out of the file, but still known here, since its
+    /// herd's follow may be behind and have it waiting.
+    #[serde(skip)]
+    printed: bool,
 }
 
 /// Messages this machine was granted, to print; a later watch prints them
@@ -76,13 +84,20 @@ pub struct Claimed {
 
 pub struct Printed {
     file: PathBuf,
-    left: Vec<Claim>,
+    /// The shepherd's claims as they are when saved: one may be sent anew
+    /// after these messages were granted.
+    unprinted: Arc<Mutex<Vec<Claim>>>,
+    messages: Vec<(String, u64)>,
     _held: Arc<Lock>,
 }
 
 impl Printed {
     pub fn save(&self) -> Result<()> {
-        store(&self.file, &self.left)
+        let mut unprinted = self.unprinted.lock().unwrap();
+        for claim in unprinted.iter_mut() {
+            claim.printed |= self.messages.contains(&claim.key());
+        }
+        store(&self.file, &unprinted)
     }
 }
 
@@ -118,7 +133,7 @@ impl Inbox {
         };
         let new = self.unclaimed(claims, herds);
         let due = claims.next_try.is_none_or(|at| Instant::now() >= at);
-        let unanswered = claims.unprinted.iter().any(|c| !c.granted);
+        let unanswered = (claims.unprinted.lock().unwrap().iter()).any(|c| !c.granted);
         if new.is_empty() && !(due && unanswered) {
             return Ok(None);
         }
@@ -129,9 +144,10 @@ impl Inbox {
 
     fn unclaimed(&self, claims: &Claims, herds: &[String]) -> Vec<(String, Message)> {
         let waiting = self.waiting.lock().unwrap();
+        let unprinted = claims.unprinted.lock().unwrap();
         let known = |herd: &str, seq: u64| {
             claims.refused.contains(&(herd.to_string(), seq))
-                || (claims.unprinted.iter()).any(|c| c.herd == herd && c.message.seq == seq)
+                || (unprinted.iter()).any(|c| c.herd == herd && c.message.seq == seq)
         };
         herds
             .iter()
@@ -208,7 +224,7 @@ impl Claims {
             shepherd: shepherd.to_string(),
             file,
             held: Arc::new(held),
-            unprinted,
+            unprinted: Arc::new(Mutex::new(unprinted)),
             refused: HashSet::new(),
             next_try: None,
         }))
@@ -220,23 +236,30 @@ impl Claims {
             return Ok(());
         }
         let mut ids = WriteIds::new(device);
-        self.unprinted
-            .extend(new.into_iter().map(|(herd, message)| Claim {
-                herd,
-                message,
-                write_id: ids.next_id(),
-                granted: false,
-            }));
-        store(&self.file, &self.unprinted)
+        let new = new.into_iter().map(|(herd, message)| Claim {
+            herd,
+            message,
+            write_id: ids.next_id(),
+            earlier: vec![],
+            granted: false,
+            printed: false,
+        });
+        // Ahead of the ones already asked about in vain, so those can't hold these up.
+        let mut unprinted = self.unprinted.lock().unwrap();
+        unprinted.splice(0..0, new);
+        store(&self.file, &unprinted)
     }
 
-    /// Asks for each claim not granted yet, returning the ones granted now,
-    /// each after what came before it in the thread of `herds`, the shepherd's.
+    /// Asks for each claim not granted yet, returning the ones granted now in
+    /// the order they were sent, each after what came before it in the thread
+    /// of `herds`, the shepherd's. A claim that can't be settled ends the
+    /// round, which waits out only one answer, and goes last in the next.
     fn ask(&mut self, connection: &Connection, herds: &[String]) -> Result<Option<Claimed>> {
         let mut granted = vec![];
         let mut dropped = vec![];
-        let mut failed = None;
-        for claim in self.unprinted.iter_mut().filter(|c| !c.granted) {
+        let mut unsettled = None;
+        let mut unprinted = self.unprinted.lock().unwrap();
+        for claim in unprinted.iter_mut().filter(|c| !c.granted) {
             let request = Request::ShepherdClaim {
                 message: claim.message.seq,
                 shepherd: self.shepherd.clone(),
@@ -250,26 +273,45 @@ impl Claims {
                 None,
                 ANSWER_WAIT,
             );
-            match answer {
-                Ok(done) if done.code == 0 => {
+            let ours = match answer {
+                Ok(done) if done.code == 0 => Ok(true),
+                Ok(_) if claim.earlier.is_empty() => Ok(false),
+                Ok(_) => (connection.log.snapshot(&claim.herd))
+                    .map(|snapshot| claim.granted_in(&snapshot.state, None))
+                    .map_err(Into::into),
+                Err(e) if e.is::<Unanswered>() => claim.settle(connection, &request, e),
+                Err(e) => Err(e),
+            };
+            match ours {
+                Ok(true) => {
                     claim.granted = true;
                     granted.push((claim.herd.clone(), claim.message.clone()));
                 }
-                Ok(_) => dropped.push((claim.herd.clone(), claim.message.seq)),
+                Ok(false) => dropped.push(claim.key()),
                 Err(e) => {
-                    failed = Some(e);
+                    unsettled = Some((claim.key(), e));
                     break;
                 }
             }
         }
         self.next_try = Some(Instant::now() + RETRY);
-        if !dropped.is_empty() {
-            self.unprinted
-                .retain(|c| !dropped.contains(&(c.herd.clone(), c.message.seq)));
-            self.refused.extend(dropped);
-            store(&self.file, &self.unprinted)?;
-        }
+        let changed = !dropped.is_empty() || unsettled.is_some();
+        unprinted.retain(|c| !dropped.contains(&c.key()));
+        self.refused.extend(dropped);
+        let failed = unsettled.map(|(key, e)| {
+            unprinted.sort_by_key(|c| c.key() == key);
+            e
+        });
+        let stored = match changed {
+            true => store(&self.file, &unprinted),
+            false => Ok(()),
+        };
+        granted.sort_by(|(a_herd, a), (b_herd, b)| {
+            (&a.at, a_herd, a.seq).cmp(&(&b.at, b_herd, b.seq))
+        });
+        // A failed write mustn't lose the lines granted; saving them as printed writes again.
         if granted.is_empty() {
+            stored?;
             return failed.map_or(Ok(None), Err);
         }
         let states = thread(connection, herds);
@@ -281,13 +323,64 @@ impl Claims {
                 lines
             })
             .collect();
-        let left = self.unprinted.iter().filter(|c| !c.granted);
+        let granted = unprinted.iter().filter(|c| c.granted);
         let printed = Printed {
             file: self.file.clone(),
-            left: left.cloned().collect(),
+            messages: granted.map(Claim::key).collect(),
+            unprinted: self.unprinted.clone(),
             _held: self.held.clone(),
         };
         Ok(Some(Claimed { lines, printed }))
+    }
+}
+
+impl Claim {
+    fn key(&self) -> (String, u64) {
+        (self.herd.clone(), self.message.seq)
+    }
+
+    /// Whether this claim, sent as `request` and left `unanswered`, was
+    /// granted, as its herd's snapshot tells. Fails with `unanswered` while
+    /// the answer may still come. A claim whose answer compaction may have
+    /// dropped while its message still waits is sent anew from now on: the
+    /// host answers in order, so once it answers that one it has run this one
+    /// or never will.
+    fn settle(
+        &mut self,
+        connection: &Connection,
+        request: &Request,
+        unanswered: anyhow::Error,
+    ) -> Result<bool> {
+        let log = &*connection.log;
+        let (Appended::New(seq) | Appended::Duplicate(seq)) =
+            log.append(&self.herd, &self.write_id, request.body())?;
+        // Whether the request itself is gone, which its host may never have run.
+        // Read before the snapshot, which then holds whatever a dropped answer granted.
+        let compacted = matches!(
+            log.read_after(&self.herd, seq.saturating_sub(1)),
+            Err(LogError::CursorCompacted { .. })
+        );
+        let state = log.snapshot(&self.herd)?.state;
+        if self.granted_in(&state, Some(seq)) {
+            return Ok(true);
+        }
+        if !compacted {
+            return Err(unanswered);
+        }
+        let mut messages = shepherd_mail::messages(&state).into_iter();
+        if messages.any(|m| m.seq == self.message.seq && m.state == State::Waiting) {
+            self.earlier.push(seq);
+            self.write_id = WriteIds::new(&connection.device).next_id();
+            return Err(unanswered);
+        }
+        Ok(false)
+    }
+
+    /// Whether `state`, its herd's fold, has its message granted to the
+    /// request it was sent as at `latest`, or to one of those before.
+    fn granted_in(&self, state: &Value, latest: Option<u64>) -> bool {
+        let granted = shepherd_mail::granted_claim(state, self.message.seq);
+        granted.is_some_and(|by| latest == Some(by) || self.earlier.contains(&by))
     }
 }
 
@@ -305,8 +398,10 @@ fn claims_file(dir: &Path, shepherd: &str) -> PathBuf {
     dir.join(format!("{shepherd}.json"))
 }
 
+/// Writes the claims not printed yet of `claims` to `file`.
 fn store(file: &Path, claims: &[Claim]) -> Result<()> {
-    write_replacing(file, &serde_json::to_string(claims)?)
+    let unprinted: Vec<&Claim> = claims.iter().filter(|c| !c.printed).collect();
+    write_replacing(file, &serde_json::to_string(&unprinted)?)
 }
 
 /// An authority in this process, whose runner answers claims while a test's closure runs.
@@ -320,7 +415,7 @@ pub(crate) mod fake {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herd::Paths;
-    use crate::herd_log::{Appended, Event, Follow, InProcessLog, LogError, Snapshot};
+    use crate::herd_log::{Event, InProcessLog, Snapshot};
     use crate::herdr::fake::FakeHerdr;
     use crate::host_loop::requests::{People, Requests, Writer};
 
@@ -383,11 +478,7 @@ pub(crate) mod fake {
         pub fn follows(&self) -> Arc<Follows> {
             let log = self.log.clone();
             Arc::new(move |herd: &str, cursor: u64| {
-                Box::new(Polling {
-                    log: log.clone(),
-                    herd: herd.to_string(),
-                    cursor,
-                }) as Box<dyn Follow>
+                crate::test_fakes::restarting_follow(log.clone(), herd, cursor)
             })
         }
 
@@ -458,32 +549,6 @@ pub(crate) mod fake {
         }
         fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
             self.log.compact(herd, through)
-        }
-    }
-
-    struct Polling {
-        log: Arc<InProcessLog>,
-        herd: String,
-        cursor: u64,
-    }
-
-    impl Follow for Polling {
-        fn next(&mut self) -> Result<Followed, LogError> {
-            let next = self
-                .log
-                .read_after(&self.herd, self.cursor)?
-                .into_iter()
-                .next();
-            Ok(match next {
-                Some(event) => {
-                    self.cursor = event.seq;
-                    Followed::Event(event)
-                }
-                None => {
-                    std::thread::sleep(Duration::from_millis(5));
-                    Followed::CaughtUp(self.cursor)
-                }
-            })
         }
     }
 }
@@ -610,5 +675,212 @@ mod tests {
         let served = Served::new();
         assert!(claimed(&served.inbox("desk"), "shepherd", &["alpha"], true).is_empty());
         assert!(!served.dir.path().join("claims").exists());
+    }
+
+    /// Keeps a claim of `alpha`'s `message` as `device`'s watch does once it
+    /// has sent it, unanswered; returns its request's `seq`.
+    fn sent_unheard(served: &Served, device: &str, message: u64) -> u64 {
+        let inbox = served.inbox(device);
+        let claim = Claim {
+            herd: "alpha".into(),
+            message: served.message("alpha", message),
+            write_id: format!("{device}-unheard-1"),
+            earlier: vec![],
+            granted: false,
+            printed: false,
+        };
+        std::fs::create_dir_all(&inbox.dir).unwrap();
+        store(
+            &claims_file(&inbox.dir, "shepherd"),
+            std::slice::from_ref(&claim),
+        )
+        .unwrap();
+        let request = Request::ShepherdClaim {
+            message,
+            shepherd: "shepherd".into(),
+        };
+        let log = (inbox.connect)().unwrap().log;
+        log.append("alpha", &claim.write_id, request.body())
+            .unwrap();
+        served.log.snapshot("alpha").unwrap().cursor
+    }
+
+    /// Has the host answer request `seq` of `alpha`'s, then drops the whole log.
+    fn answered_and_compacted(served: &Served, seq: u64) {
+        served.answering(|| {
+            let answers = |e: &crate::herd_log::Event| e.body["request"] == seq;
+            let until = Instant::now() + Duration::from_secs(10);
+            while !(served.log.read_after("alpha", seq).unwrap().iter()).any(answers) {
+                assert!(Instant::now() < until, "request {seq} is never answered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let head = served.log.snapshot("alpha").unwrap().cursor;
+        served.log.compact("alpha", head).unwrap();
+    }
+
+    /// What `inbox` claims of `herds` until `enough` of the lines so far, or
+    /// for 20 seconds, whatever fails meanwhile.
+    fn claimed_until(
+        inbox: &Inbox,
+        herds: &[&str],
+        enough: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let herds: Vec<String> = herds.iter().map(|h| h.to_string()).collect();
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut lines = vec![];
+        while !enough(&lines) && Instant::now() < until {
+            if let Ok(Some(claimed)) = inbox.claim("shepherd", &herds) {
+                lines.extend(claimed.lines);
+                claimed.printed.save().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lines
+    }
+
+    /// What `device`'s next watch prints of `alpha` until it keeps no claim.
+    fn settled(served: &Served, device: &str) -> Vec<String> {
+        let inbox = served.inbox(device);
+        let file = claims_file(&inbox.dir, "shepherd");
+        let kept = || std::fs::read_to_string(&file).unwrap();
+        let lines = claimed_until(&inbox, &["alpha"], |_| kept() == "[]");
+        assert_eq!(kept(), "[]", "a claim is still kept");
+        lines
+    }
+
+    #[test]
+    fn a_granted_claim_whose_answer_was_compacted_away_is_printed_once() {
+        let served = Served::new();
+        let seq = served.sent("alpha", "feed it");
+        let request = sent_unheard(&served, "desk", seq);
+        answered_and_compacted(&served, request);
+
+        served.answering(|| {
+            assert_eq!(settled(&served, "desk"), [line("alpha", seq, "feed it")]);
+            let later = claimed(&served.inbox("desk"), "shepherd", &["alpha"], true);
+            assert_eq!(later, Vec::<String>::new());
+        });
+    }
+
+    #[test]
+    fn a_refused_claim_whose_answer_was_compacted_away_is_dropped_even_if_this_machine_read_it() {
+        for reader in ["laptop", "desk"] {
+            let served = Served::new();
+            let seq = served.sent("alpha", "feed it");
+            let first =
+                served.answering(|| claimed(&served.inbox(reader), "shepherd", &["alpha"], true));
+            assert_eq!(first, [line("alpha", seq, "feed it")]);
+            let request = sent_unheard(&served, "desk", seq);
+            answered_and_compacted(&served, request);
+
+            let lines = served.answering(|| settled(&served, "desk"));
+
+            assert_eq!(lines, Vec::<String>::new(), "read on {reader}");
+        }
+    }
+
+    /// Compacts a claim's request away unrun, and `later` events after it;
+    /// checks the claim is printed once the host is back.
+    fn compacted_unrun(later: u64) {
+        let served = Served::new();
+        let seq = served.sent("alpha", "feed it");
+        let request = sent_unheard(&served, "desk", seq);
+        for n in 0..later {
+            let note = serde_json::json!({"kind": "note"});
+            let id = format!("desk-note-{n}");
+            served.log.append("alpha", &id, note).unwrap();
+        }
+        served.log.compact("alpha", request + later).unwrap();
+
+        let lines = served.answering(|| settled(&served, "desk"));
+
+        assert_eq!(lines, [line("alpha", seq, "feed it")]);
+    }
+
+    #[test]
+    fn a_claim_compacted_away_before_the_host_ran_it_is_sent_anew_and_printed() {
+        compacted_unrun(1);
+    }
+
+    #[test]
+    fn a_claim_that_is_the_last_event_compacted_is_sent_anew_and_printed() {
+        compacted_unrun(0);
+    }
+
+    #[test]
+    fn saving_what_was_printed_keeps_a_claim_sent_anew_since_it_was_granted() {
+        let served = Served::new();
+        let bobs = serde_json::json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        (served.log.append("omega", "bobs-adopt-1", bobs)).unwrap();
+        served.sent("omega", "still waits");
+        served.sent("alpha", "feed it");
+        let desk = served.inbox("desk");
+        let herds = ["alpha".to_string(), "omega".to_string()];
+        let until = Instant::now() + Duration::from_secs(20);
+        let kept = || -> Vec<Claim> {
+            let text = std::fs::read_to_string(claims_file(&desk.dir, "shepherd"));
+            text.map_or(vec![], |text| serde_json::from_str(&text).unwrap())
+        };
+        let sent_anew = || kept().into_iter().find(|c| !c.earlier.is_empty());
+        let (mut granted, mut compacted) = (None, false);
+        served.answering(|| {
+            while sent_anew().is_none() {
+                assert!(Instant::now() < until, "no claim is sent anew");
+                if let Ok(Some(claimed)) = desk.claim("shepherd", &herds) {
+                    granted = Some(claimed);
+                }
+                let asked = kept().len() == 2;
+                if granted.is_some() && asked && !compacted {
+                    let head = served.log.snapshot("omega").unwrap().cursor;
+                    served.log.compact("omega", head).unwrap();
+                    compacted = true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let anew = sent_anew().unwrap();
+
+        granted.unwrap().printed.save().unwrap();
+
+        let left: Vec<_> = kept()
+            .into_iter()
+            .map(|c| (c.herd, c.write_id, c.earlier))
+            .collect();
+        assert_eq!(left, [(anew.herd, anew.write_id, anew.earlier)]);
+    }
+
+    #[test]
+    fn a_claim_sent_anew_is_printed_when_the_first_was_granted_after_all() {
+        let served = Served::new();
+        let seq = served.sent("alpha", "feed it");
+        let request = sent_unheard(&served, "desk", seq);
+        answered_and_compacted(&served, request);
+        let file = claims_file(&served.inbox("desk").dir, "shepherd");
+        let kept = std::fs::read_to_string(&file).unwrap();
+        let mut kept: Vec<Claim> = serde_json::from_str(&kept).unwrap();
+        kept[0].earlier = vec![request];
+        kept[0].write_id = "desk-anew-1".into();
+        store(&file, &kept).unwrap();
+
+        let lines = served.answering(|| settled(&served, "desk"));
+
+        assert_eq!(lines, [line("alpha", seq, "feed it")]);
+    }
+
+    #[test]
+    fn a_claim_no_host_answers_holds_up_none_behind_it() {
+        let served = Served::new();
+        let bobs = serde_json::json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        (served.log.append("omega", "bobs-adopt-1", bobs)).unwrap();
+        served.sent("omega", "never read");
+        let seq = served.sent("alpha", "feed it");
+
+        let lines = served.answering(|| {
+            let desk = served.inbox("desk");
+            claimed_until(&desk, &["omega", "alpha"], |lines| !lines.is_empty())
+        });
+
+        assert_eq!(lines, [line("alpha", seq, "feed it")]);
     }
 }

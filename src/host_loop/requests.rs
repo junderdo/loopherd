@@ -5801,6 +5801,12 @@ mod tests {
             .collect()
     }
 
+    /// The `seq` of `alpha`'s event written as `write_id`.
+    fn sent_as(host: &Host, write_id: &str) -> u64 {
+        let mut events = host.log.read_after("alpha", 0).unwrap().into_iter();
+        events.find(|e| e.write_id == write_id).unwrap().seq
+    }
+
     fn message_seqs(host: &Host) -> Vec<u64> {
         let seq = |m: &Value| m["seq"].as_u64().unwrap();
         messages(host).iter().map(seq).collect()
@@ -5932,7 +5938,7 @@ mod tests {
         assert_eq!(
             messages(&host),
             [
-                json!({"seq": seq, "from": "olive", "about": null, "text": "feed it", "state": "read", "host": "laptop"})
+                json!({"seq": seq, "from": "olive", "about": null, "text": "feed it", "state": "read", "host": "laptop", "claim": sent_as(&host, "claim-4")})
             ]
         );
     }
@@ -5998,7 +6004,7 @@ mod tests {
         assert_eq!(
             messages(&host),
             [
-                json!({"seq": seq, "from": "olive", "about": null, "text": "what needs me?", "state": "replied", "host": "laptop"})
+                json!({"seq": seq, "from": "olive", "about": null, "text": "what needs me?", "state": "replied", "host": "laptop", "claim": sent_as(&host, "c-1")})
             ]
         );
         let state = host.log.snapshot("alpha").unwrap().state;

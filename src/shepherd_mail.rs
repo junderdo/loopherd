@@ -95,6 +95,13 @@ pub fn messages(state: &Value) -> Vec<Message> {
     listed(&state[MESSAGES])
 }
 
+/// The `seq` of the `shepherd_claim` request that `message` was granted to;
+/// `None` while it is granted to none, or once `state` no longer keeps it.
+pub fn granted_claim(state: &Value, message: u64) -> Option<u64> {
+    let kept = state[MESSAGES].as_array()?;
+    kept.iter().find(|m| m["seq"] == message)?["claim"].as_u64()
+}
+
 /// The replies `state`, a herd's fold, keeps, oldest first.
 pub fn replies(state: &Value) -> Vec<Reply> {
     listed(&state[REPLIES])
@@ -146,6 +153,9 @@ pub fn fold(state: &mut Value, event: &Event) {
         CLAIMED => settle(state, body, |m| {
             m["state"] = json!("read");
             m["host"] = body["host"].clone();
+            // The runner names the event after the request it granted.
+            let request = event.write_id.rsplit_once('-');
+            m["claim"] = json!(request.and_then(|(_, seq)| seq.parse::<u64>().ok()));
         }),
         WITHDRAWN => settle(state, body, |m| m["state"] = json!("withdrawn")),
         REPLIED => {
