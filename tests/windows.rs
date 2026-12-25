@@ -564,7 +564,7 @@ fn output_within(mut command: Command, limit: Duration) -> Output {
     }
 }
 
-const RESTART_HERDR: &str = "restart herdr's server: one already running keeps its old Path";
+const RESTART_HERDR: &str = "restart herdr's server from a terminal opened after the install";
 
 fn programs(profile: &Path) -> std::path::PathBuf {
     profile.join("AppData/Local/Programs/loopherd")
