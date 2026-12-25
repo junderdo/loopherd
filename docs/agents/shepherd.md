@@ -237,8 +237,11 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
   tells the human in its pane to have you retire it. Run `loopherd retire
   --force --close grill-<n>`; the card stays in Backlog for feed's route.
   Until you retire it, each feed prints `skipped: grill-batch-<n>'s worktree
-  <path> is in use by grill-<n>`: that's expected, not a fault to chase, and
-  the next feed after the retire starts `grill-batch-<n>`.
+  <path> is in use by grill-<n>`: that's expected, not a fault to chase.
+  The retire is what starts the batch grill: until then the herd's watch
+  leaves `grill-batch-<n>` out of `claimable`, and within about 60s of the
+  retire it prints `grill-batch-<n> claimable`, on which the lead (you, for
+  an unled herd) feeds.
 - **Batch**, always unattended: a `grill:batch` card in Backlog is claimable, and
   the herd's routed queue
   ([examples/loopherd-cards-routed.toml](../examples/loopherd-cards-routed.toml))

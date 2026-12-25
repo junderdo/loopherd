@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 
 use crate::away::HerdsAway;
-use crate::feed::{claimable_count, run_in_repo, run_source};
+use crate::feed::{claimable, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{
     Herd, HostWait, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
@@ -225,8 +225,9 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
         let Some(backlog) = &queue.backlog else {
             continue;
         };
-        let claimable = run_source(&queue, queues.timeout)
-            .and_then(|(tasks, _)| claimable_count(ledger, queues.paths, &queue, &name, &tasks));
+        let claimable = run_source(&queue, queues.timeout).and_then(|(tasks, _)| {
+            claimable(ledger, queues.paths, &queue, &name, &[], &tasks).map(|c| c.count)
+        });
         let unready = run_in_repo(backlog, &queue.repo, queues.timeout)
             .map(|(tasks, _)| tasks.lines().filter(|l| !l.trim().is_empty()).count());
         let tasks = QueueTasks(Some(Tasks {

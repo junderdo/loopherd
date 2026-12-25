@@ -483,18 +483,33 @@ fn worktree_in_use(
     req: &SpawnRequest,
     retiring: &[String],
 ) -> Result<Option<(PathBuf, String)>> {
-    // A worktree that can't be planned fails the spawn itself, which says why.
-    let Ok(Some(worktree)) = req.planned_worktree() else {
-        return Ok(None);
-    };
+    Ok(user_of_worktree(&worktree_users(ledger, retiring)?, req))
+}
+
+/// Each worktree an open member here uses, with the member's name, but those
+/// of `retiring`.
+fn worktree_users(ledger: &dyn Ledger, retiring: &[String]) -> Result<Vec<(PathBuf, String)>> {
     let entries = ledger.entries().context("ledger")?;
-    let user = entries.into_values().find(|member| {
-        !member.retired
-            && !retiring.contains(&member.name)
-            && member.hosted_elsewhere(ledger.host()).is_none()
-            && (member.worktree.as_deref()).is_some_and(|used| same_dir(used, &worktree))
-    });
-    Ok(user.map(|member| (worktree, member.name)))
+    Ok(entries
+        .into_values()
+        .filter(|member| {
+            !member.retired
+                && !retiring.contains(&member.name)
+                && member.hosted_elsewhere(ledger.host()).is_none()
+        })
+        .filter_map(|member| Some((member.worktree?, member.name)))
+        .collect())
+}
+
+/// The worktree `req` would start in and which of `users` is in it, if any.
+fn user_of_worktree(users: &[(PathBuf, String)], req: &SpawnRequest) -> Option<(PathBuf, String)> {
+    if users.is_empty() {
+        return None;
+    }
+    // A worktree that can't be planned fails the spawn itself, which says why.
+    let worktree = req.planned_worktree().ok()??;
+    let (_, user) = users.iter().find(|(used, _)| same_dir(used, &worktree))?;
+    Some((worktree, user.clone()))
 }
 
 /// Asks about the failed unlocks this feed leaves in a herd with no open worker.
@@ -792,25 +807,45 @@ fn pending(queue: &Queue, members: Vec<AgentRecord>) -> Option<Pending> {
     })
 }
 
-/// The names feed would spawn now from `tasks`, the source's output, as
-/// `feed --dry-run` plans them before its worker sandbox refusals: tasks
-/// with no member, while slots are free under `max`, `freed` being the
-/// members whose done check passes. A task feed would error on is skipped.
+/// What feed would do with a source's tasks that have no member, as
+/// `feed --dry-run` plans them before its worker sandbox refusals. A task
+/// feed would error on is left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Claimable {
+    /// The names it would spawn now, while slots are free.
+    pub names: Vec<String>,
+    /// How many it would spawn with no cap on slots.
+    pub count: usize,
+    /// The names it skips while an open member is in their worktree.
+    pub held: Vec<String>,
+}
+
+/// What feed would do with `tasks`, the source's output, `retiring` being
+/// the members it would retire first, as their done check passes.
 pub fn claimable(
     ledger: &dyn Ledger,
     paths: &Paths,
     queue: &Queue,
     herd: &str,
-    freed: usize,
+    retiring: &[String],
     tasks: &str,
-) -> Result<Vec<String>> {
+) -> Result<Claimable> {
+    let entries = ledger.entries().context("ledger")?;
+    let freed = (retiring.iter())
+        .filter(|name| entries.get(*name).is_some_and(holds_slot))
+        .count();
     let free = queue
         .max
         .saturating_sub(members(ledger, herd)?.saturating_sub(freed));
-    unclaimed(ledger, paths, queue, herd, tasks, free, &mut |_| Ok(false))
+    let any = usize::MAX;
+    let allowed = &mut |_: &SpawnRequest| Ok(false);
+    let (mut names, held) = unclaimed(ledger, paths, queue, herd, tasks, any, retiring, allowed)?;
+    let count = names.len();
+    names.truncate(free);
+    Ok(Claimable { names, count, held })
 }
 
-/// What [`claimable`] names, split by feed's worker sandbox refusals.
+/// The names of [`Claimable`], split by feed's worker sandbox refusals.
 #[derive(Debug, Default)]
 pub struct Startable {
     pub names: Vec<String>,
@@ -832,30 +867,21 @@ pub fn startable(
     let probed = std::cell::OnceCell::new();
     let probe = || probed.get_or_init(|| probe(&queue.repo)).clone();
     let mut refusals = vec![];
-    let names = unclaimed(ledger, paths, queue, herd, tasks, free, &mut |request| {
+    let mut refused = |request: &SpawnRequest| {
         let refusal = crate::worker_sandbox::refusal(paths, request, &probe)?;
         let refused = refusal.is_some();
         refusals.extend(refusal);
         Ok(refused)
-    })?;
+    };
+    let (names, _) = unclaimed(ledger, paths, queue, herd, tasks, free, &[], &mut refused)?;
     Ok(Startable { names, refusals })
 }
 
-/// How many tasks [`claimable`] would name with no cap on slots.
-pub fn claimable_count(
-    ledger: &dyn Ledger,
-    paths: &Paths,
-    queue: &Queue,
-    herd: &str,
-    tasks: &str,
-) -> Result<usize> {
-    let any = usize::MAX;
-    Ok(unclaimed(ledger, paths, queue, herd, tasks, any, &mut |_| Ok(false))?.len())
-}
-
 /// Up to `limit` names of tasks in `tasks` with no member and no wait on a
-/// lock, leaving out those `refused` says yes to. Unreadable lock waits count
-/// as none; a watch warns of them.
+/// lock, leaving out those `refused` says yes to; then the names left out as
+/// an open member not of `retiring` is in their worktree. Unreadable lock
+/// waits count as none; a watch warns of them.
+#[allow(clippy::too_many_arguments)]
 fn unclaimed(
     ledger: &dyn Ledger,
     paths: &Paths,
@@ -863,12 +889,14 @@ fn unclaimed(
     herd: &str,
     tasks: &str,
     limit: usize,
+    retiring: &[String],
     refused: &mut dyn FnMut(&SpawnRequest) -> Result<bool>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut taken = taken(ledger.entries().context("ledger")?);
     let waits = crate::lock_wait::LockWaits::of(paths, herd).all();
     taken.extend(waits.unwrap_or_default().into_iter().map(|w| w.name));
-    let mut names = vec![];
+    let users = worktree_users(ledger, retiring)?;
+    let (mut names, mut held) = (vec![], vec![]);
     for task in tasks.lines().map(str::trim) {
         if names.len() == limit {
             break;
@@ -879,11 +907,16 @@ fn unclaimed(
         let Ok(request) = planned(paths, queue, herd, task) else {
             continue;
         };
-        if taken.insert(request.name.clone()) && !refused(&request)? {
+        if !taken.insert(request.name.clone()) {
+            continue;
+        }
+        if user_of_worktree(&users, &request).is_some() {
+            held.push(request.name);
+        } else if !refused(&request)? {
             names.push(request.name);
         }
     }
-    Ok(names)
+    Ok((names, held))
 }
 
 /// The members the source's tasks would start, running or not.
@@ -2598,7 +2631,9 @@ mod tests {
         let paths = setup.paths();
         let queue = crate::herd::queue(&paths, "prs").unwrap();
 
-        let names = claimable(&ledger, &paths, &queue, "prs", 0, "1\n2\n").unwrap();
+        let names = claimable(&ledger, &paths, &queue, "prs", &[], "1\n2\n")
+            .unwrap()
+            .names;
 
         assert_eq!(names, ["zpr-1"]);
     }
@@ -2661,9 +2696,16 @@ mod tests {
         let paths = setup.paths();
         let queue = crate::herd::queue(&paths, "prs").unwrap();
 
-        let names = claimable(&MemLedger::default(), &paths, &queue, "prs", 0, "LH-1\n2\n");
+        let names = claimable(
+            &MemLedger::default(),
+            &paths,
+            &queue,
+            "prs",
+            &[],
+            "LH-1\n2\n",
+        );
 
-        assert_eq!(names.unwrap(), ["zpr-2"]);
+        assert_eq!(names.unwrap().names, ["zpr-2"]);
     }
 
     #[test]
@@ -3060,11 +3102,10 @@ mod tests {
         let queue = queue(&paths, "prs").unwrap();
         locking.feed(&herdr(), &mut MemLedger::default(), &me);
 
-        let names = claimable(&ledger, &paths, &queue, "prs", 0, "1\n2\n").unwrap();
-        let count = claimable_count(&ledger, &paths, &queue, "prs", "1\n2\n").unwrap();
+        let found = claimable(&ledger, &paths, &queue, "prs", &[], "1\n2\n").unwrap();
 
-        assert_eq!(names, ["zpr-2"]);
-        assert_eq!(count, 1);
+        assert_eq!(found.names, ["zpr-2"]);
+        assert_eq!(found.count, 1);
     }
 
     #[test]
@@ -5934,7 +5975,9 @@ mod tests {
         let mut ledger = ledger(&[grill]);
         let queue = crate::herd::queue(&setup.paths(), "prs").unwrap();
 
-        let names = claimable(&ledger, &setup.paths(), &queue, "prs", 0, "1\n").unwrap();
+        let names = claimable(&ledger, &setup.paths(), &queue, "prs", &[], "1\n")
+            .unwrap()
+            .names;
         let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
 
         assert_eq!(names, ["zpr-1"]);
@@ -5956,7 +5999,9 @@ mod tests {
         let mut ledger = ledger(&[groom]);
         let queue = crate::herd::queue(&setup.paths(), "prs").unwrap();
 
-        let names = claimable(&ledger, &setup.paths(), &queue, "prs", 0, "1\n").unwrap();
+        let names = claimable(&ledger, &setup.paths(), &queue, "prs", &[], "1\n")
+            .unwrap()
+            .names;
         let fed = setup.feed(&herdr, &mut ledger, false).unwrap();
 
         assert_eq!(names, ["zpr-1"]);
@@ -6224,7 +6269,9 @@ mod tests {
         let queue = crate::herd::queue(&paths, "prs").unwrap();
 
         let (tasks, _) = run_source(&queue, Duration::from_secs(1)).unwrap();
-        let names = claimable(&MemLedger::default(), &paths, &queue, "prs", 0, &tasks).unwrap();
+        let names = claimable(&MemLedger::default(), &paths, &queue, "prs", &[], &tasks)
+            .unwrap()
+            .names;
 
         assert_eq!(names, ["research-1", "lh-2"]);
     }

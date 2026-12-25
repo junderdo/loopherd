@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::{Locks, Paused, ShepherdRecord};
 use crate::context::{SHEPHERD, ShepherdLine};
 use crate::feed::{
-    Listed, MergeState, claimable, claimable_count, listed_prs, run_check, run_in_repo,
-    run_merged_check, run_source,
+    Claimable, Listed, MergeState, claimable, listed_prs, run_check, run_in_repo, run_merged_check,
+    run_source,
 };
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
@@ -1199,7 +1199,7 @@ impl HerdRound<'_> {
         let mut events = vec![];
         let mut failing = vec![];
         let mut passing = vec![];
-        let mut freed = 0;
+        let mut retiring = vec![];
         let mut low = None;
         let mut out = None;
         for worker in workers {
@@ -1241,7 +1241,9 @@ impl HerdRound<'_> {
                     matches!(merges, Some(MergeState::Due(_) | MergeState::Unread(_)))
                 }
             };
-            freed += usize::from(holds_slot(&worker) && done == Some(Ok(true)) && !kept);
+            if done == Some(Ok(true)) && !kept {
+                retiring.push(worker.name.clone());
+            }
             // An attended member's stops wake nothing, so its merge must, done or not.
             let announced = due || worker.attended.is_some();
             if merged == Some(Ok(true)) && (announced || matches!(done, None | Some(Ok(false)))) {
@@ -1305,15 +1307,23 @@ impl HerdRound<'_> {
                     let read = crate::feed::listed(self.paths, &queue, herd, &tasks);
                     let all_known = !read.unresolved;
                     listed = Some(read);
-                    let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
-                    let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
+                    let Claimable {
+                        names,
+                        count: claimable,
+                        held,
+                    } = claimable(ledger, self.paths, &queue, herd, &retiring, &tasks)?;
+                    // Said again once its worktree is free, as feed skips it until then.
+                    for name in &held {
+                        fired.end(&self.claimable_key(name));
+                    }
+                    let no_task = claimable == 0 && held.is_empty();
                     no_feed_due = claimable == 0 && all_known;
                     // Read again: a feed may have opened a worker while the source ran.
                     let entries = ledger.entries()?;
                     let no_worker = !open(&entries, herd, holds_slot);
                     if queue.backlog.is_none() {
                         low = self.running_low(fired, &entries, claimable, 0, queue.low_at);
-                        out = fired.out_of_work(herd, &entries, claimable == 0 && no_worker);
+                        out = fired.out_of_work(herd, &entries, no_task && no_worker);
                     }
                     if let Some(backlog) = &queue.backlog
                         && let Some(timeout) = budget.left()
@@ -1333,7 +1343,7 @@ impl HerdRound<'_> {
                                 out = fired.out_of_work(
                                     herd,
                                     &entries,
-                                    claimable == 0 && unready == 0 && no_worker,
+                                    no_task && unready == 0 && no_worker,
                                 );
                             }
                             Err(_) if budget.cut(timeout) => {}
@@ -8017,6 +8027,74 @@ mod tests {
 
         world.touch("researched-2", "");
         assert_eq!(world.once("w9:p0").unwrap(), ["research-2 merged"]);
+    }
+
+    impl Checked {
+        /// Its card 2 is a batch grill's, in whose worktree the attended grill-2 is open.
+        fn with_a_grill_in_the_batch_cards_worktree() -> Checked {
+            let mut world = Checked::new();
+            let repo = crate::worktree::testing::repo_with_origin(world.repo.path());
+            fs::write(repo.join("tasks"), "grill-batch 2\n").unwrap();
+            world.edit_herd(|herd| {
+                herd.replace(
+                    &format!("repo = {:?}\n", world.repo.path().display().to_string()),
+                    &format!("repo = {:?}\n", repo.display().to_string()),
+                )
+                .replace(
+                    "[queue]\ntemplate = \"card\"",
+                    "[template.grill]\nparams = [\"n\"]\nattended = true\nprompt = \"go\"\n\
+                     done = \"test -f grilled-{n}\"\n\
+                     [template.grill-batch]\nparams = [\"n\"]\nname = \"grill-batch-{n}\"\n\
+                     worktree = \"docs/{n}\"\nprompt = \"go\"\n\
+                     [queue]\ntemplates = [\"card\", \"grill-batch\"]",
+                )
+            });
+            let grill = AgentRecord {
+                template: Some("grill".into()),
+                params: Some([("n".to_string(), "2".to_string())].into()),
+                attended: Some(Default::default()),
+                worktree: Some(crate::worktree::planned_worktree(&repo, "docs/2").unwrap()),
+                ..member("grill-2", "w9:p2", Some("cards"))
+            };
+            world.add(grill, AgentStatus::Working);
+            world
+        }
+    }
+
+    #[test]
+    fn a_batch_card_whose_worktree_a_grill_is_in_is_claimable_once_the_grill_retires() {
+        let mut world = Checked::with_a_grill_in_the_batch_cards_worktree();
+        assert_eq!(world.once("w9:p0"), None, "woke on a card feed skips");
+
+        world.retire("grill-2");
+        assert_eq!(world.once("w9:p0").unwrap(), ["grill-batch-2 claimable"]);
+        assert_eq!(world.once("w9:p0"), None, "woke twice on one card");
+    }
+
+    #[test]
+    fn a_herd_whose_only_card_waits_for_a_grill_to_leave_its_worktree_is_not_out_of_work() {
+        let mut world = Checked::with_a_grill_in_the_batch_cards_worktree();
+        world.retire("lh-1");
+        assert_eq!(world.once("w9:p0"), None);
+    }
+
+    #[test]
+    fn a_card_said_claimable_before_a_grill_took_its_worktree_is_said_again_once_it_retires() {
+        let mut world = Checked::with_a_grill_in_the_batch_cards_worktree();
+        world.retire("grill-2");
+        assert_eq!(world.once("w9:p0").unwrap(), ["grill-batch-2 claimable"]);
+
+        world.ledger.0.get_mut("grill-2").unwrap().retired = false;
+        assert_eq!(world.once("w9:p0"), None);
+        world.retire("grill-2");
+        assert_eq!(world.once("w9:p0").unwrap(), ["grill-batch-2 claimable"]);
+    }
+
+    #[test]
+    fn a_card_is_claimable_while_the_grill_in_its_worktree_is_done_as_feed_retires_it_first() {
+        let world = Checked::with_a_grill_in_the_batch_cards_worktree();
+        world.touch("proj/proj/grilled-2", "");
+        assert_eq!(world.once("w9:p0").unwrap(), ["grill-batch-2 claimable"]);
     }
 
     #[test]

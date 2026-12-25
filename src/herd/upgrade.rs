@@ -237,7 +237,7 @@ static MIGRATIONS: [Migration; 17] = [
         state: wayfinding_setup,
     },
     Migration {
-        id: "grill-batch",
+        id: GRILL_BATCH_STEP,
         explanation: "Adds [template.grill-batch] and routes the queue's grilling tasks marked grill:batch\n\
                       to it; its worker answers the grill itself and posts one batch for the human.",
         lead_reads_at_start: false,
@@ -273,7 +273,7 @@ static MIGRATIONS: [Migration; 17] = [
         state: |herd| table_prompt(herd, &["template", "grill"], &GRILL_FOCUS_SHEPHERD),
     },
     Migration {
-        id: "grill-leaves-batch",
+        id: GRILL_LEAVES_BATCH_STEP,
         explanation: "Has the attended grill leave a task marked grill:batch for the queue's grill-batch\n\
                       template, and start interactively instead of offering batch from the start.",
         lead_reads_at_start: false,
@@ -601,6 +601,8 @@ fn ordered_wayfinding(source: &Value) -> Option<Value> {
     Some(new)
 }
 
+const GRILL_BATCH_STEP: &str = "grill-batch";
+const GRILL_LEAVES_BATCH_STEP: &str = "grill-leaves-batch";
 const WAYFINDING_NAME: &str = "wayfinding-name";
 /// The name init gave a local wayfinding template before D359, and gives it now.
 const OLD_LOCAL_WAYFINDING_NAME: &str = "{herd}-research-{id}";
@@ -1202,7 +1204,14 @@ fn upgrade_herd(
         writeln!(out, "  run: loopherd herd upgrade {herd}")?;
         return Ok(());
     };
-    for migration in pending {
+    // A yes to grill-batch leaves the grill's prompt to reword, not pending until then.
+    let adds_batch = pending.iter().any(|m| m.id == GRILL_BATCH_STEP);
+    let declined = load(paths, herd)?.declined;
+    let follows = |m: &Migration| {
+        adds_batch && m.id == GRILL_LEAVES_BATCH_STEP && !declined.iter().any(|id| id == m.id)
+    };
+    let steps = (MIGRATIONS.iter()).filter(|m| pending.iter().any(|p| p.id == m.id) || follows(m));
+    for migration in steps {
         // Read again: an earlier answer may have written the file.
         let doc: DocumentMut = paths
             .definitions
@@ -1750,6 +1759,15 @@ merge = false # the human merges
                          source = \"routed list\"\nmax = 2\n",
                     ),
                 }),
+                elsewhere: vec![],
+                on_apply: None,
+            },
+            "grill-batch" => NewTemplate {
+                table:
+                    "[template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n"
+                        .into(),
+                prompt: None,
+                queue: None,
                 elsewhere: vec![],
                 on_apply: None,
             },
@@ -2753,6 +2771,52 @@ merge = false # the human merges
             answered(&paths, Some("h"), "", &[]),
             "herd h is up to date\n"
         );
+    }
+
+    /// A herd whose grill offers batch in its pane, with no grill-batch template.
+    fn batchless() -> String {
+        let batch =
+            "[template.grill-batch]\nparams = [\"number\"]\nprompt = \"batch {number}\"\n\n";
+        assert!(LED.contains(batch));
+        LED.replace(batch, "").replace(
+            "prompt = \"grill {number}\"",
+            &format!(
+                "prompt = '''\n{}.\n\n{} \"batch\".\n'''",
+                crate::init::GRILL_CLAIM_FIRST,
+                crate::init::GRILL_MODE
+            ),
+        )
+    }
+
+    #[test]
+    fn a_yes_to_grill_batch_offers_the_grills_rewording_in_the_same_run() {
+        let (_dir, paths) = herds(&batchless());
+
+        let printed = answered(&paths, Some("h"), "n\ny\ny\n", &[]);
+
+        assert!(printed.contains("grill-leaves-batch — "), "{printed}");
+        let now = text(&paths);
+        assert!(now.contains("[template.grill-batch]"), "{now}");
+        assert!(now.contains(crate::init::GRILL_BATCH_CHECK), "{now}");
+        assert!(now.contains(crate::init::GRILL_INTERACTIVE_MODE), "{now}");
+        assert_eq!(
+            answered(&paths, Some("h"), "", &[]),
+            "herd h is up to date\n"
+        );
+    }
+
+    #[test]
+    fn the_grills_rewording_is_not_offered_after_a_no_to_grill_batch_or_once_declined() {
+        let declined = format!("declined = [\"grill-leaves-batch\"]\n{}", batchless());
+        for (herd, answers) in [(batchless(), "n\nn\n"), (declined, "n\ny\n")] {
+            let (_dir, paths) = herds(&herd);
+
+            let printed = answered(&paths, Some("h"), answers, &[]);
+
+            assert!(printed.contains("grill-batch — "), "{printed}");
+            assert!(!printed.contains("grill-leaves-batch — "), "{printed}");
+            assert!(!text(&paths).contains(crate::init::GRILL_BATCH_CHECK));
+        }
     }
 
     #[test]

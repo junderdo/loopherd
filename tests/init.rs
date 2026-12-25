@@ -9667,7 +9667,8 @@ fn herd_upgrade_gives_a_herd_without_a_grill_the_one_init_writes_today() {
         )
         .unwrap();
 
-        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n\n\n")
+        // Yes to grill and groom, and no to grill-batch, which would reword the grill's prompt.
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\nn\n")
         else {
             return;
         };
@@ -11256,7 +11257,8 @@ fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_
             fixture.name_members_by_herd("widgets");
         }
 
-        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n")
+        else {
             return;
         };
 
@@ -11281,6 +11283,7 @@ fn herd_upgrade_gives_a_local_herd_without_grill_batch_the_herd_file_and_prompt_
         assert_eq!(grill_batch(&fixture)["name"].as_str(), Some(name));
         assert_eq!(herd_file(&fixture), herd_file(&routed), "{shown}");
         assert_eq!(grill_batch_prompt(&fixture), grill_batch_prompt(&routed));
+        assert_eq!(grill_prompt(&fixture), grill_prompt(&routed), "{shown}");
         assert_ok(&fixture.loopherd(&["herds"]));
     }
 }
@@ -11944,7 +11947,7 @@ fn herd_upgrade_names_what_grill_batch_needs_beyond_the_herd_file() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
 
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n") else {
         return;
     };
 
