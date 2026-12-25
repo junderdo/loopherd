@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::{Locks, Paused, ShepherdRecord};
 use crate::context::{SHEPHERD, ShepherdLine};
 use crate::feed::{
-    MergeState, claimable, claimable_count, listed_prs, run_check, run_in_repo, run_merged_check,
-    run_source,
+    Listed, MergeState, claimable, claimable_count, listed_prs, run_check, run_in_repo,
+    run_merged_check, run_source,
 };
 use crate::github::Merges;
 use crate::herd::{self, MemberCheck, MemberChecks, Paths, holds_slot, lead_checks};
@@ -1129,9 +1129,10 @@ impl HerdRound<'_> {
     /// The round's events, fired before or not. A check, the source or the
     /// backlog failing starts a streak, one `failing` event, and its next pass
     /// a `recovered` one; one that runs out of the round's [`CHECK_EVERY`] is
-    /// no event. A paused herd has no claimable events (D23). An attended
-    /// member's `merged` already fired, or in the other watch's fired file as
-    /// `other_said` reads it, is no event.
+    /// no event, except a source run past it for a question that is
+    /// [due](HerdRound::question_due). A paused herd has no claimable events
+    /// (D23). An attended member's `merged` already fired, or in the other
+    /// watch's fired file as `other_said` reads it, is no event.
     fn run(
         &self,
         ledger: &dyn Ledger,
@@ -1151,7 +1152,7 @@ impl HerdRound<'_> {
             return Ok(vec![]);
         };
         let waiting = self.poll_locks(ledger, fired, warned, warn);
-        let mut listed = queue.is_none().then(BTreeSet::new);
+        let mut listed = queue.is_none().then(Listed::default);
         let budget = self.budget;
         // Feed keeps a worker hosted elsewhere, and its slot; its own host checks it.
         let workers = ledger.entries()?.into_values().filter(|e| {
@@ -1252,7 +1253,13 @@ impl HerdRound<'_> {
         let paused = reading.pause().is_some();
         // After the pause, so a resume during the member checks counts now.
         fired.reload();
-        if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
+        // A herd whose checks use up every round would never ask it otherwise.
+        let due = !paused && (waiting.as_ref()).is_ok_and(|w| self.question_due(w, fired));
+        let time = match due {
+            true => Some(budget.each.min(CHECK_EVERY)),
+            false => budget.left(),
+        };
+        if let (false, Some(queue), Some(timeout)) = (paused, queue, time) {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
                     passing.push(("source".into(), "source".into()));
@@ -1305,7 +1312,7 @@ impl HerdRound<'_> {
                         }));
                     }
                 }
-                Err(_) if budget.cut(timeout) => {}
+                Err(_) if !due && budget.cut(timeout) => {}
                 Err(e) => failing.push((
                     "source".into(),
                     "source".into(),
@@ -1415,14 +1422,30 @@ impl HerdRound<'_> {
         waits.all()
     }
 
+    /// Whether a card in `waiting` is past the herd's `lock_wait_timeout` and
+    /// not yet asked about, which takes the source to say it is still wanted.
+    fn question_due(&self, waiting: &[Wait], fired: &Fired) -> bool {
+        let mut cards = waiting.iter().filter(|w| w.retry.is_none()).peekable();
+        if cards.peek().is_none() {
+            return false;
+        }
+        // An unreadable timeout is warned of as the events are made.
+        let (timeout, _) = herd::lock_wait_timeout(self.paths, self.herd);
+        cards.any(|wait| {
+            wait.waited(self.lock_poll.now) >= timeout
+                && !fired.keys.contains(&lock_question_key(wait))
+        })
+    }
+
     /// Each of `waiting`'s `waiting-lock` event, and its question once past
     /// the herd's `lock_wait_timeout`. A card's wait is dropped when it isn't
-    /// among `listed`, the cards the source named this round; when the source
-    /// wasn't read, `None`, the wait stays and its question holds.
+    /// among `listed`, the cards the source named this round. When the source
+    /// wasn't read, `None`, or a name on it couldn't be resolved, a wait not
+    /// known to be listed stays and its question holds.
     fn lock_events(
         &self,
         waiting: Vec<Wait>,
-        listed: Option<&BTreeSet<String>>,
+        listed: Option<&Listed>,
         fired: &mut Fired,
         warned: &mut RoundWarned,
         warn: &mut dyn FnMut(&str),
@@ -1437,14 +1460,15 @@ impl HerdRound<'_> {
         let mut events = vec![];
         for wait in waiting {
             let is_card = wait.retry.is_none();
-            if is_card && listed.is_some_and(|names| !names.contains(&wait.name)) {
+            let is_listed = listed.is_some_and(|l| l.names.contains(&wait.name));
+            let all_known = listed.is_some_and(|l| !l.unresolved);
+            if is_card && !is_listed && all_known {
                 waits.drop_wait(&wait)?;
                 fired.end(&self.claimable_key(&wait.name));
                 continue;
             }
             events.push(waiting_lock(herd, &wait));
-            let still_wanted = !is_card || listed.is_some();
-            if still_wanted && wait.waited(self.lock_poll.now) >= timeout {
+            if (!is_card || is_listed) && wait.waited(self.lock_poll.now) >= timeout {
                 events.push(lock_question(herd, &wait, timeout));
             }
         }
@@ -2039,6 +2063,11 @@ fn waiting_lock(herd: &str, wait: &Wait) -> Event {
     }
 }
 
+/// The key of `wait`'s [`lock_question`], one per wait.
+fn lock_question_key(wait: &Wait) -> String {
+    format!("{} lock question since {}", wait.name, wait.started)
+}
+
 /// The question a wait past `timeout` puts to the human, asked once per wait.
 fn lock_question(herd: &str, wait: &Wait, timeout: Duration) -> Event {
     let hours = timeout.as_secs() / 3600;
@@ -2049,7 +2078,7 @@ fn lock_question(herd: &str, wait: &Wait, timeout: Duration) -> Event {
     );
     let name = &wait.name;
     Event {
-        key: format!("{name} lock question since {}", wait.started),
+        key: lock_question_key(wait),
         line: format!("{name} question  {text}"),
         covers: None,
         waiting: Some(Waiting {
@@ -12615,6 +12644,150 @@ mod tests {
         assert!(!asked(failing));
         assert_eq!(kept, ["lh-2"]);
         assert!(asked(listed));
+    }
+
+    #[test]
+    fn a_listed_card_whose_member_name_cant_be_resolved_keeps_its_wait() {
+        let world = Checked::new();
+        world.touch("tasks", "2\n");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        let notifier = lock_notifier(&world);
+        world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:00:00Z");
+        let file = world.paths.herds_dir().join("cards.toml");
+        let good = fs::read_to_string(&file).unwrap();
+        // The source breaks the herd file after the round loaded it.
+        world.edit_herd(|h| h.replace("cat tasks", "cat tasks; echo [ > broken; cp broken $HERD"));
+        // Forward slashes, as a Windows path's backslashes would be TOML escapes.
+        let path = file.display().to_string().replace('\\', "/");
+        world.edit_herd(|h| h.replace("$HERD", &format!("'{path}'")));
+
+        let unresolved = world.lead_with_locks_at(&server, &notifier, "2026-11-01T09:01:00Z");
+        let broken = fs::read_to_string(&file).unwrap();
+        fs::write(&file, good).unwrap();
+        let resolved = world.lead_with_locks_at(&server, &notifier, "2026-11-02T09:00:00Z");
+
+        assert_eq!(broken, "[\n");
+        assert_eq!(unresolved, None);
+        assert_eq!(world.lock_waits(), ["lh-2"]);
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert!(resolved[0].starts_with("lh-2 question  waited 24h"));
+    }
+
+    impl Checked {
+        /// A lead's round at `at` whose time budget its member checks used up:
+        /// the lines it hasn't said before, which it then marks as said.
+        fn spent_round_at(&self, server: &FakeLfs, at: &str) -> Vec<String> {
+            let me = server.as_user("me");
+            let mailboxes = FileMailboxes::at(&self.reports());
+            let mut fired = Fired::load(&mailboxes, "lead-cards", "2026-11-01T00:00:00Z");
+            let budget = Budget {
+                deadline: Instant::now(),
+                each: Duration::from_secs(5),
+            };
+            let round = HerdRound {
+                herd: "cards",
+                shared: false,
+                paths: &self.paths,
+                paused: &self.paused,
+                locks: &self.locks,
+                procs: &crate::process::ProcFs,
+                budget: &budget,
+                lock_poll: LockPoll {
+                    herdr: &self.herdr,
+                    lfs: &me,
+                    lockable: &crate::lfs_lock::LockableRepos::default(),
+                    now: humantime::parse_rfc3339(at).unwrap(),
+                },
+            };
+            let mut warned = RoundWarned::default();
+            let events = round
+                .run(
+                    &self.ledger,
+                    &mut fired,
+                    &mut warned,
+                    &|_| Ok(false),
+                    &mut |_| {},
+                )
+                .unwrap();
+            let new: Vec<Event> = (events.into_iter())
+                .filter(|e| !fired.keys.contains(&e.key))
+                .collect();
+            fired.add(new.iter().map(|e| e.key.clone()).collect());
+            new.into_iter().map(|e| e.line).collect()
+        }
+
+        /// How many times a source that [`Checked::count_source`] counts ran.
+        fn source_runs(&self) -> usize {
+            let runs = fs::read_to_string(self.repo.path().join("runs"));
+            runs.unwrap_or_default().lines().count()
+        }
+
+        fn count_source(&self) {
+            self.edit_herd(|h| h.replace("cat tasks", "echo ran >> runs; cat tasks"));
+        }
+    }
+
+    #[test]
+    fn a_wait_past_its_timeout_is_asked_about_once_though_the_rounds_budget_is_spent() {
+        let world = Checked::new();
+        world.count_source();
+        world.touch("tasks", "2\n");
+        let server = world.waiting_on_a_lock("lh-2", None);
+
+        let early = world.spent_round_at(&server, "2026-11-02T08:59:00Z");
+        let runs_early = world.source_runs();
+        let past = world.spent_round_at(&server, "2026-11-02T09:00:00Z");
+        let runs_past = world.source_runs();
+        let again = world.spent_round_at(&server, "2026-11-02T09:01:00Z");
+
+        assert_eq!(early, [format!("lh-2 {WAITING_LOCK}")]);
+        assert_eq!(runs_early, 0);
+        assert_eq!(past.len(), 1, "{past:?}");
+        assert!(past[0].starts_with("lh-2 question  waited 24h"), "{past:?}");
+        assert_eq!(runs_past, 1);
+        assert_eq!(again, Vec::<String>::new());
+        assert_eq!(world.source_runs(), 1);
+    }
+
+    #[test]
+    fn a_spent_round_whose_source_fails_says_so_and_holds_a_due_waits_question() {
+        let world = Checked::new();
+        let server = world.waiting_on_a_lock("lh-2", None);
+        fs::remove_file(world.repo.path().join("tasks")).unwrap();
+
+        let said = world.spent_round_at(&server, "2026-11-02T09:00:00Z");
+
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("cards failing  source"), "{said:?}");
+        assert_eq!(said[1], format!("lh-2 {WAITING_LOCK}"));
+        assert_eq!(world.lock_waits(), ["lh-2"]);
+    }
+
+    #[test]
+    fn a_spent_round_drops_a_due_wait_whose_card_left_the_queue() {
+        let world = Checked::new();
+        let server = world.waiting_on_a_lock("lh-2", None);
+
+        let said = world.spent_round_at(&server, "2026-11-02T09:00:00Z");
+
+        assert_eq!(said, Vec::<String>::new());
+        assert_eq!(world.lock_waits(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_spent_round_of_a_paused_herd_leaves_its_source_and_a_due_wait_alone() {
+        let world = Checked::new();
+        world.count_source();
+        world.touch("tasks", "2\n");
+        let server = world.waiting_on_a_lock("lh-2", None);
+        world.pause();
+
+        let said = world.spent_round_at(&server, "2026-11-02T09:00:00Z");
+
+        assert_eq!(said, [format!("lh-2 {WAITING_LOCK}")]);
+        assert_eq!(world.source_runs(), 0);
+        assert_eq!(world.lock_waits(), ["lh-2"]);
     }
 
     #[test]
