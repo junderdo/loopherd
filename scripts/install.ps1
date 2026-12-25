@@ -419,7 +419,7 @@ function Install-Loopherd {
         $summary = Join-Path $work "extras-summary"
         Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled) $summary
         if ($pathAdded -and $pluginInstalled) {
-            Say "restart herdr's server: one already running keeps its old Path, so loopherd's herdr plugin can't run loopherd until it restarts"
+            Say "restart herdr's server from a terminal opened after the install: a server or terminal already running keeps its old Path, and loopherd's herdr plugin can't run loopherd until the server has the new one"
         }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
