@@ -2814,6 +2814,30 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn a_revive_between_the_handoff_and_its_restart_clears_in_review() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        started_then_done(m, "zpr-1");
+        let handoff = Body::Handoff {
+            text: "context limit".into(),
+        };
+        post(m, "zpr-1", "2026-11-25T11:10:00Z", handoff);
+        for (at, resumed) in [
+            ("2026-11-25T11:12:00Z", true),
+            ("2026-11-25T11:15:00Z", false),
+        ] {
+            post(m, "zpr-1", at, Body::Start { resumed });
+        }
+        let herdr = herdr();
+        herdr.set_status("zpr-1", AgentStatus::Idle);
+
+        let text = status_text(&herdr, &ledger(), m);
+
+        assert!(text.contains("  zpr-1  idle  "), "{text}");
+        assert!(!text.contains("waiting on lead"), "{text}");
+    }
+
+    #[test]
     fn a_respawn_after_its_last_run_handed_off_reads_herdrs_status() {
         let mailboxes = tempfile::tempdir().unwrap();
         let m = mailboxes.path();

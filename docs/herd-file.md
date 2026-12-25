@@ -95,7 +95,10 @@ branch = "{type}/{number}-{slug}"
 # its slot. Placeholder values arrive shell-quoted.
 done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | grep -qx CLOSED"
 # A task whose PR never merges, such as a throwaway prototype, is done once
-# that PR is open as a draft instead (or, on a board, once its card is in Review):
+# that PR is open as a draft instead (or, on a board, once its card is in Review).
+# `done` is per template, and feed retires a member as soon as it passes, so use
+# this line only in a template of its own for never-merge tasks: here it would
+# retire any worker at its first draft PR.
 # done = "gh pr list --repo my-org/my-app --head {branch} --draft --json number --jq 'length > 0' | grep -qx true"
 # Exits 0 once its work is merged; the lead's watch wakes on it. A
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
