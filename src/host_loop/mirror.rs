@@ -14,7 +14,7 @@ use crate::authority::Authority;
 use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
-use crate::host_loop::requests::{Publishers, Writer};
+use crate::host_loop::requests::{LastPublishers, Writer};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -121,7 +121,7 @@ pub struct Mirror<'a> {
     log: &'a dyn HerdLog,
     home: &'a Path,
     writer: Writer,
-    publishers: Publishers,
+    publishers: LastPublishers,
     mailboxes: RefCell<MailboxCache>,
 }
 
@@ -155,7 +155,7 @@ impl<'a> Mirror<'a> {
             log,
             home,
             writer,
-            publishers: Publishers::default(),
+            publishers: LastPublishers::default(),
             mailboxes: RefCell::default(),
         }
     }
@@ -173,6 +173,7 @@ impl<'a> Mirror<'a> {
             Err(e) => pass.failed.push(format!("the herd definitions: {e:#}")),
         }
         let defined = herds.clone();
+        defined.iter().for_each(|herd| self.publishers.forget(herd));
         match self.log.herds() {
             Ok(names) => {
                 let logged: Vec<String> = names
@@ -183,7 +184,7 @@ impl<'a> Mirror<'a> {
                     match self.publishers.others(&self.writer, self.log, &herd) {
                         Ok(false) => drop(herds.insert(herd)),
                         Ok(true) => {}
-                        Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+                        Err(e) => pass.failed.push(format!("{herd}: {e}")),
                     }
                 }
             }
@@ -200,7 +201,7 @@ impl<'a> Mirror<'a> {
             match self.sync(&observer, &herd, agents) {
                 Ok((panes, cursor)) => {
                     pass.panes.extend(panes);
-                    if defined.contains(&herd) || self.publishers.known_own(&herd) {
+                    if defined.contains(&herd) || self.publishers.known_own(&self.writer, &herd) {
                         pass.published.push(Published { herd, cursor });
                     }
                 }
@@ -476,6 +477,36 @@ mod tests {
                 json!({"kind": "herd.removed", "actor": "host"})
             )
         );
+    }
+
+    #[test]
+    fn a_herd_removed_here_that_another_host_took_over_is_left_to_it_until_defined_here_again() {
+        let desk = Desk::new();
+        let desktop = Writer::Device("desktop".into());
+        let mirror = Mirror::new(&desk.authority, &desk.log, desk.dir.path(), desktop);
+        assert!(mirror.pass(None).failed.is_empty());
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        assert!(mirror.pass(None).failed.is_empty());
+        assert_eq!(kinds(&desk.events()), ["herd.defined", "herd.removed"]);
+
+        let taken = json!({"kind": "herd.defined", "actor": "host", "definition": DEFINITION, "prompts": {}});
+        desk.log.append("alpha", "laptop-sync-3", taken).unwrap();
+        let pass = mirror.pass(None);
+
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        assert_eq!(pass.published, []);
+        assert_eq!(desk.events().last().unwrap().0, "laptop-sync-3");
+
+        let edited = "repo = \"/src/other\"\n";
+        (desk.authority.herds())
+            .create("alpha", edited, &[], &|| Ok(()))
+            .unwrap();
+        assert!(mirror.pass(None).failed.is_empty());
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        assert!(mirror.pass(None).failed.is_empty());
+        let events = desk.events().split_off(3);
+        assert_eq!(kinds(&events), ["herd.defined", "herd.removed"]);
+        assert_eq!(events[1].0, "desktop-sync-5");
     }
 
     #[test]
@@ -869,6 +900,31 @@ mod tests {
                 json!({"kind": "pane.state", "actor": "host", "member": "bobby", "state": "gone"}),
                 json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "blocked"}),
             ]
+        );
+    }
+
+    #[test]
+    fn a_device_publishes_a_pane_state_once_under_its_own_sync_id() {
+        use crate::herdr::fake::FakeHerdr;
+
+        let desk = Desk::new().with_member("ann");
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.set_status("ann", AgentStatus::Working);
+        let desktop = Writer::Device("desktop".into());
+        let mirror = Mirror::new(&desk.authority, &desk.log, desk.dir.path(), desktop);
+        assert!(mirror.pass(None).failed.is_empty());
+        let adopted = desk.events().len();
+
+        let agents = herdr.agents().unwrap();
+        assert!(mirror.pass(Some(&agents)).failed.is_empty());
+        assert!(mirror.pass(Some(&agents)).failed.is_empty());
+
+        assert_eq!(
+            desk.events().split_off(adopted),
+            [(
+                format!("desktop-sync-{}", adopted + 1),
+                json!({"kind": "pane.state", "actor": "host", "member": "ann", "state": "working"})
+            )]
         );
     }
 

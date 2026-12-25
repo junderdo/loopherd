@@ -548,13 +548,56 @@ pub mod conformance {
     /// each herd name the check uses goes to the authority with a random suffix.
     /// Names that are bad already go as they are, so they stay bad.
     pub fn fresh_herds(log: Box<dyn HerdLog>) -> Box<dyn HerdLog> {
+        let suffix = fresh_suffix();
+        Box::new(FreshHerds { log, suffix })
+    }
+
+    fn fresh_suffix() -> String {
         let mut random = [0u8; 6];
         getrandom::fill(&mut random).unwrap();
-        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        Box::new(FreshHerds {
-            log,
-            suffix: format!("-{suffix}"),
-        })
+        let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        format!("-{hex}")
+    }
+
+    /// That one authority, reached as an owner's device named `device` and as
+    /// an operator's, stamps the owner's answer to a request with its `actor`
+    /// over any it carried, and refuses the operator's. A host's answers count
+    /// only by that stamp (D334), so one on an authority without it answers
+    /// nothing. A log no device writes to stamps nothing, so this isn't in
+    /// [`herd_log_conformance!`].
+    pub fn an_answer_is_stamped_as_its_holders_and_refused_from_an_operator(
+        owner: &dyn HerdLog,
+        device: &str,
+        operator: &dyn HerdLog,
+    ) {
+        let herd = format!("alpha{}", fresh_suffix());
+        let resume = json!({"kind": "request", "verb": "resume"});
+        assert_eq!(append(owner, &herd, &format!("{device}-1"), resume), 1);
+        let mut done = json!({
+            "kind": "request.done", "request": 1, "verb": "resume", "code": 0, "message": "resumed",
+            "actor": {"person": "p-forged", "device": "forged", "role": "operator"},
+        });
+
+        let refused = operator.append(&herd, "operator-done-1", done.clone());
+        assert!(
+            matches!(&refused, Err(LogError::Transport(why)) if why.starts_with("forbidden")),
+            "an operator's answer: {refused:?}"
+        );
+
+        let id = format!("{device}-done-1");
+        assert_eq!(append(owner, &herd, &id, done.clone()), 2);
+        let again = owner.append(&herd, &id, done.clone());
+        assert_eq!(again, Ok(Appended::Duplicate(2)));
+
+        let answers = owner.read_after(&herd, 1).unwrap();
+        assert_eq!(seqs(&answers), [2]);
+        let person = &answers[0].body["actor"]["person"];
+        assert!(
+            person.as_str().is_some_and(|p| !p.is_empty()) && person != "p-forged",
+            "the answer's person: {person}"
+        );
+        done["actor"] = json!({"person": person, "device": device, "role": "owner"});
+        assert_eq!(answers[0].body, done);
     }
 
     struct FreshHerds {
@@ -906,6 +949,68 @@ mod tests {
     use super::{Appended, Event, Fold, HerdLog, InProcessLog, LogError, Snapshot, conformance};
 
     super::herd_log_conformance!(|fold| Box::new(InProcessLog::new(fold)) as Box<dyn HerdLog>);
+
+    /// A log that takes an owner's answers as sent, or an operator's at all, as `serve` before D334 did.
+    struct Lax {
+        log: InProcessLog,
+        stamps: bool,
+    }
+
+    impl HerdLog for Lax {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            mut body: Value,
+        ) -> Result<Appended, LogError> {
+            match (write_id.starts_with("operator-"), self.stamps) {
+                (true, false) => return Err(LogError::Transport("forbidden: an operator".into())),
+                (false, true) => {
+                    let actor =
+                        serde_json::json!({"person": "p-1", "device": "laptop", "role": "owner"});
+                    body["actor"] = actor;
+                }
+                _ => {}
+            }
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn check_answers_on(stamps: bool) {
+        let log = InProcessLog::new(super::bodies);
+        let lax = Lax { log, stamps };
+        conformance::an_answer_is_stamped_as_its_holders_and_refused_from_an_operator(
+            &lax, "laptop", &lax,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the answer's person: \"p-forged\"")]
+    fn an_authority_that_stamps_no_answer_fails_the_conformance_check() {
+        check_answers_on(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "an operator's answer: Ok(New(2))")]
+    fn an_authority_that_takes_an_operators_answer_fails_the_conformance_check() {
+        check_answers_on(true);
+    }
 
     /// Panics on the first append of `alpha`'s `w5` while holding its lock, so
     /// every later append panics on the poisoned lock.
