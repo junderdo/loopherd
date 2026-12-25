@@ -1176,52 +1176,46 @@ fn wait_for_a_note(world: &World) {
 fn an_install_landing_while_the_new_image_starts_still_ends_with_the_newest_serving() {
     let world = World::new();
     let installed = world.install();
-    let _broker = world.broker_from(&installed);
+    let mut broker = world.broker_from(&installed);
     world.wait_until_runs(file_id(&installed));
-    // Held so the newest install can't reuse its inode and pass for it in the old record.
-    fs::hard_link(&installed, world.root.path().join("original")).unwrap();
     let dev_build = Path::new(env!("CARGO_BIN_EXE_loopherd"));
-    let first = world.root.path().join("first");
-    // Copied by a child, as `install_from` does, so no fork holds it open for writing.
-    assert!(
-        Command::new("cp")
-            .arg(dev_build)
-            .arg(&first)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let served = world.root.path().join("served");
+    let newest = world.serving_recorder(&served);
     let starting = world.root.path().join("starting");
-    let part = installed.with_extension("part");
+    // Moves the newest install in, as a copy would need room for another whole build, and
+    // exits if it can't, as a broker with no newer install to follow rightly stays put.
     executable(
         &starting,
         format!(
             "#!/bin/sh\n\
              if [ \"$1\" = broker ] && [ $# -eq 2 ]; then\n\
-             cp {dev_build} {part} && mv {part} {installed}\n\
+             mv {newest} {installed} || exit 1\n\
              fi\n\
-             exec {first} \"$@\"\n",
-            dev_build = dev_build.display(),
-            part = part.display(),
+             exec {dev_build} \"$@\"\n",
+            newest = newest.display(),
             installed = installed.display(),
-            first = first.display(),
+            dev_build = dev_build.display(),
         ),
     );
 
     world.install_from(&starting);
     assert_eq!(world.read_as_lead(), "served\n");
 
-    // Ends on the broker's move or its note, either way; the minute only catches a hang,
+    // Ends on the broker's move, its note or its exit; the minute only catches a hang,
     // as under load each of its two startup checks may take the 10s it allows.
     let given_up = Instant::now() + Duration::from_secs(60);
-    while world.recorded_file() != Some(file_id(&installed)) && notes(&world).is_empty() {
+    while !served.exists() && notes(&world).is_empty() {
+        assert!(
+            !broker.wait_exited(Duration::ZERO),
+            "the broker exited while its new image started"
+        );
         assert!(Instant::now() < given_up, "the newest install never served");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(notes(&world), Vec::<String>::new());
-    assert_eq!(world.recorded_file(), Some(file_id(&installed)));
-    assert_ne!(file_id(&installed), file_id(&starting));
     assert_eq!(world.read_as_lead(), "served\n");
+    assert_eq!(fs::read_to_string(&served).unwrap(), "replacement\n");
+    assert_eq!(world.recorded_file(), Some(file_id(dev_build)));
 }
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
