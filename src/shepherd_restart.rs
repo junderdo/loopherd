@@ -34,6 +34,7 @@ pub const POLL: Duration = Duration::from_secs(2);
 const GAP: Duration = Duration::from_secs(30);
 /// How long arming waits for a cancelled waiter to let go of its claim.
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
+const CLAIM_POLL: Duration = Duration::from_millis(250);
 /// How long after its handoff line a shepherd's stop without a handoff is reported.
 const NO_HANDOFF_AFTER: Duration = Duration::from_secs(30 * 60);
 
@@ -103,7 +104,7 @@ pub fn arm(
             bail!("{why}; {MANUAL}")
         }
     };
-    if let Some(why) = start(a, armed.at, armed.waiter, spawn, notify)? {
+    if let Some(why) = start(a, armed.at, armed.waiter, clock, spawn, notify)? {
         bail!("self-restart gave up: {why}");
     }
     Ok(armed.message)
@@ -150,7 +151,9 @@ pub fn arm_at_stop(
         None => return Ok(()),
     }
     let why = match outcome(a, clock)? {
-        Outcome::Armed(armed) => return start(a, armed.at, armed.waiter, spawn, notify).map(drop),
+        Outcome::Armed(armed) => {
+            return start(a, armed.at, armed.waiter, clock, spawn, notify).map(drop);
+        }
         Outcome::AlreadyArmed(_) => return Ok(()),
         Outcome::Off => {
             label(a, "shepherd: handoff written; /clear and send go to resume");
@@ -207,11 +210,13 @@ fn record_unstarted(
 
 /// Labels the pane armed, then starts the waiter, so a label the waiter
 /// gives up with lands after ours. A start that fails gives up as the
-/// waiter would, returning why, but leaves alone a restart armed since.
+/// waiter would, returning why, but leaves alone a restart armed since, or
+/// being armed by whoever holds the claim now.
 fn start(
     a: &Arming,
     armed: String,
     waiter: Lock,
+    clock: &mut dyn Clock,
     spawn: impl FnOnce(Lock) -> Result<()>,
     notify: &mut dyn FnMut(&str),
 ) -> Result<Option<String>> {
@@ -223,6 +228,7 @@ fn start(
         ),
     );
     let Err(e) = spawn(waiter) else {
+        // Only warned of: the waiter records it too, at its first check.
         if let Err(e) = update_attempt(a, &armed, |attempt| attempt.waiter_started = true) {
             eprintln!("loopherd: warning: record that the self-restart's waiter started: {e:#}");
         }
@@ -230,7 +236,10 @@ fn start(
     };
     let why = format!("its waiter couldn't start: {e:#}");
     // Kept to the end, so a restart armed meanwhile doesn't get this one's label.
-    let _claim = restart::take(a.state, a.shepherd.name(), "waiter");
+    let claim = retake(a, &armed, clock);
+    if matches!(claim, Ok(None)) {
+        return Ok(Some(format!("{why}; another arm holds its claim")));
+    }
     let recorded = update_attempt(a, &armed, |attempt| {
         attempt.state = AttemptState::GaveUp;
         attempt.why = Some(why.clone());
@@ -243,6 +252,23 @@ fn start(
     recorded.with_context(|| why.clone())?;
     notify(&format!("self-restart gave up: {why}"));
     Ok(Some(why))
+}
+
+/// The claim back from a waiter that failed to start, or `None` when another
+/// arm has it. That arm takes the claim before it records its attempt, and
+/// may yet be refused and let go, so this waits briefly to see which.
+fn retake(a: &Arming, armed: &str, clock: &mut dyn Clock) -> Result<Option<Lock>> {
+    let give_up = clock.now() + CLAIM_WAIT;
+    loop {
+        if let Some(lock) = restart::take(a.state, a.shepherd.name(), "waiter")? {
+            return Ok(Some(lock));
+        }
+        let armed_since = matches!(update_attempt(a, armed, |_| {}), Ok(Updated::ArmedSince));
+        if armed_since || clock.now() >= give_up {
+            return Ok(None);
+        }
+        clock.sleep(CLAIM_POLL);
+    }
 }
 
 enum Updated {
@@ -395,7 +421,7 @@ fn claim(
             }
             bail!("a self-restart of yours is already waiting");
         }
-        clock.sleep(Duration::from_millis(250));
+        clock.sleep(CLAIM_POLL);
     }
 }
 
@@ -444,8 +470,8 @@ use Gate::GiveUp;
 /// input box is empty; then restarts it. A sleep of the machine while it
 /// checked starts that window again. Stops when the switch is turned
 /// off. Gives up after [`TIMEOUT`], when its pane or Claude is gone, or on
-/// any failure: the reason goes in the record, to `notify`, and on the
-/// pane's label.
+/// any failure, one to record that it started included: the reason goes in
+/// the record, to `notify`, and on the pane's label.
 pub fn wait(w: &Waiter, clock: &mut dyn Clock, notify: &mut dyn FnMut(&str)) -> Result<Waited> {
     let deadline = clock.now() + TIMEOUT;
     let mut quiet_from = SystemTime::UNIX_EPOCH;
@@ -497,10 +523,15 @@ fn paused(from: SystemTime, to: SystemTime) -> bool {
 }
 
 fn check(w: &Waiter, now: SystemTime, quiet_from: SystemTime) -> Result<Gate> {
-    let Some((used, restart)) = w
-        .shepherd
-        .update(w.place, |r| (r.used, r.restart.clone()))?
-    else {
+    let read = w.shepherd.update(w.place, |r| {
+        // Its arm may have failed to record this, and later arms go by it.
+        let attempt = r.restart.self_restart.as_mut();
+        if let Some(attempt) = attempt.filter(|a| a.state == AttemptState::Pending && !r.used) {
+            attempt.waiter_started = true;
+        }
+        (r.used, r.restart.clone())
+    })?;
+    let Some((used, restart)) = read else {
         return Ok(GiveUp("its handoff record was replaced".into()));
     };
     let Some(attempt) = restart
@@ -891,6 +922,16 @@ mod tests {
             clock: &mut dyn Clock,
             switches: Switches,
         ) -> Result<String> {
+            self.arm_spawning(place, clock, switches, |waiter| self.start(waiter))
+        }
+
+        fn arm_spawning(
+            &self,
+            place: &Place,
+            clock: &mut dyn Clock,
+            switches: Switches,
+            spawn: impl FnOnce(Lock) -> Result<()>,
+        ) -> Result<String> {
             let authority = self.authority();
             let mailboxes = self.mailboxes();
             let arming = Arming {
@@ -902,7 +943,7 @@ mod tests {
                 mailboxes: &mailboxes,
             };
             let mut notify = |text: &str| self.notified.borrow_mut().push(text.into());
-            arm(&arming, clock, &mut notify, |waiter| self.start(waiter))
+            arm(&arming, clock, &mut notify, spawn)
         }
 
         fn arm(&self) -> String {
@@ -1027,6 +1068,14 @@ mod tests {
         }
 
         fn with_waiter<T>(&self, run: impl FnOnce(&Waiter, &mut dyn FnMut(&str)) -> T) -> T {
+            self.with_waiter_on(self.authority().shepherd(), run)
+        }
+
+        fn with_waiter_on<T>(
+            &self,
+            shepherd: &dyn ShepherdRecord,
+            run: impl FnOnce(&Waiter, &mut dyn FnMut(&str)) -> T,
+        ) -> T {
             let alive = |_: &Process| self.alive.get();
             let enabled = || {
                 if let Some(slept) = self.suspend_in_check.take() {
@@ -1041,7 +1090,7 @@ mod tests {
                 state: self.path(),
                 handoffs: authority.handoffs(),
                 local: self.path(),
-                shepherd: authority.shepherd(),
+                shepherd,
                 mailboxes: &mailboxes,
                 place: &place(),
                 alive: &alive,
@@ -1377,10 +1426,10 @@ mod tests {
         assert_eq!(w.notified.borrow().len(), 1);
     }
 
-    /// The record, with its updates failing from the `nth` on.
+    /// The record, still read but with its writes failing from the `nth` on.
     struct FailsFrom<'a> {
         record: &'a dyn ShepherdRecord,
-        updates: AtomicU32,
+        writes: AtomicU32,
         nth: u32,
     }
 
@@ -1405,10 +1454,20 @@ mod tests {
             place: &Place,
             change: &mut dyn FnMut(&mut Recorded),
         ) -> Result<bool> {
-            if self.updates.fetch_add(1, Ordering::SeqCst) + 1 >= self.nth {
+            let mut failed = false;
+            let found = self.record.update_with(place, &mut |r| {
+                let before = r.restart.clone();
+                change(r);
+                if r.restart != before && self.writes.fetch_add(1, Ordering::SeqCst) + 1 >= self.nth
+                {
+                    r.restart = before;
+                    failed = true;
+                }
+            })?;
+            if failed {
                 bail!("disk full");
             }
-            self.record.update_with(place, change)
+            Ok(found)
         }
         fn recorded_place(&self) -> Result<Option<(Place, Option<Process>)>> {
             unreachable!()
@@ -1435,8 +1494,8 @@ mod tests {
         let authority = EmbeddedAuthority::at(w.path());
         let failing = FailsFrom {
             record: authority.shepherd(),
-            updates: AtomicU32::new(0),
-            nth: 2,
+            writes: AtomicU32::new(0),
+            nth: 1,
         };
 
         let e = w
@@ -1461,11 +1520,10 @@ mod tests {
                 r.restart.last_self_restart = Some("2026-11-19T09:40:00Z".into())
             })
             .unwrap();
-        // The stop's read and the arming's guard check pass; the refusal's write fails.
         let failing = FailsFrom {
             record: authority.shepherd(),
-            updates: AtomicU32::new(0),
-            nth: 3,
+            writes: AtomicU32::new(0),
+            nth: 1,
         };
 
         let e = w
@@ -1484,11 +1542,11 @@ mod tests {
         let w = World::new();
         w.spawn_fails.set(true);
         let authority = EmbeddedAuthority::at(w.path());
-        // The stop's read and the arming pass; the give-up's write fails.
+        // The arming passes; the give-up's write fails.
         let failing = FailsFrom {
             record: authority.shepherd(),
-            updates: AtomicU32::new(0),
-            nth: 3,
+            writes: AtomicU32::new(0),
+            nth: 2,
         };
 
         let e = w
@@ -1992,6 +2050,131 @@ mod tests {
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
         assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
         assert!(w.notified.borrow().is_empty());
+    }
+
+    /// Arms with a waiter that fails to start just as another arm takes the
+    /// freed claim, which `then` is handed at each of the first arm's waits.
+    fn fail_to_start_as_another_arm_claims(
+        w: &World,
+        mut then: impl FnMut(&mut Option<Lock>),
+    ) -> String {
+        let other = RefCell::new(None);
+        let mut clock = clock_at(ARMED, |_| then(&mut other.borrow_mut()));
+        let e = w
+            .arm_spawning(&place(), &mut clock, on(), |waiter| {
+                drop(waiter);
+                *other.borrow_mut() = restart::take(w.path(), w.name, "waiter")?;
+                assert!(other.borrow().is_some());
+                bail!("no spawn here")
+            })
+            .unwrap_err();
+        format!("{e:#}")
+    }
+
+    #[test]
+    fn a_failed_start_gives_nothing_up_while_another_arm_holds_the_claim_unrecorded() {
+        let w = World::new();
+        let since = "2026-11-19T10:02:01Z";
+
+        let e = fail_to_start_as_another_arm_claims(&w, |_| {
+            w.authority()
+                .shepherd()
+                .update(&place(), |r| arm_record(r, at(since)).ok())
+                .unwrap();
+        });
+
+        assert!(e.contains(NO_SPAWN) && e.contains("another"), "{e}");
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert_eq!(
+            w.saved()["self_restart"]["armed"],
+            "2026-11-19T10:02:01.000000000Z"
+        );
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_gives_nothing_up_while_the_claim_stays_anothers() {
+        let w = World::new();
+
+        let e = fail_to_start_as_another_arm_claims(&w, |_| {});
+
+        assert!(e.contains(NO_SPAWN) && e.contains("another"), "{e}");
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        assert_eq!(w.herdr.label(PANE).as_deref(), Some(ARMED_LABEL));
+        assert!(w.notified.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_gives_up_once_another_arm_lets_go_of_the_claim_unarmed() {
+        let w = World::new();
+
+        let e = fail_to_start_as_another_arm_claims(&w, |other| drop(other.take()));
+
+        assert_eq!(e, format!("self-restart gave up: {NO_SPAWN}"));
+        assert_eq!(w.saved()["self_restart"]["state"], "gave_up");
+        assert_eq!(
+            w.herdr.label(PANE),
+            Some(format!("shepherd: self-restart gave up: {NO_SPAWN}"))
+        );
+        assert_eq!(
+            *w.notified.borrow(),
+            [format!("self-restart gave up: {NO_SPAWN}")]
+        );
+    }
+
+    #[test]
+    fn a_waiter_its_arm_couldnt_record_as_started_is_still_named_by_later_arms() {
+        let w = World::new();
+        let authority = w.authority();
+        // The arming passes; recording that its waiter started fails.
+        let failing = FailsFrom {
+            record: authority.shepherd(),
+            writes: AtomicU32::new(0),
+            nth: 2,
+        };
+        w.arm_at_stop_on(&failing, ARMED, on(), |waiter| w.start(waiter))
+            .unwrap();
+        assert_eq!(w.saved()["self_restart"]["waiter_started"], Value::Null);
+        let mut again = None;
+
+        let waited = w.wait(|now| {
+            let now = humantime::format_rfc3339(now).to_string();
+            again.get_or_insert_with(|| w.arm_at(&now, on()));
+            w.prompt("stop");
+        });
+
+        assert_eq!(waited, Waited::Stopped);
+        let again = again.unwrap().unwrap();
+        assert!(
+            again.starts_with(&format!("already armed at {ARMED}")),
+            "{again}"
+        );
+    }
+
+    #[test]
+    fn a_waiter_that_cant_be_recorded_as_started_gives_up() {
+        let w = World::new();
+        let authority = w.authority();
+        let failing = FailsFrom {
+            record: authority.shepherd(),
+            writes: AtomicU32::new(0),
+            nth: 2,
+        };
+        w.arm_at_stop_on(&failing, ARMED, on(), |waiter| w.start(waiter))
+            .unwrap();
+        let mut clock = clock_at(ARMED, |_| panic!("waited on, unrecorded"));
+
+        let e = w
+            .with_waiter_on(&failing, |waiter, notify| wait(waiter, &mut clock, notify))
+            .unwrap_err();
+
+        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        let told = w.notified.borrow();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("self-restart gave up:"), "{told:?}");
+        assert_eq!(w.herdr.label(PANE), Some(format!("shepherd: {}", told[0])));
+        assert!(w.sent().is_empty());
     }
 
     #[test]
