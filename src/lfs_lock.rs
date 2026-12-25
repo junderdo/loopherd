@@ -1209,6 +1209,12 @@ pub fn retry_herd(
     }
 }
 
+/// Whether [`ask_if_drained`] has a lock of `herd` to ask about once the herd
+/// has no open worker. Asks no server.
+pub fn has_stranded(state: &Path, herd: &str) -> Result<bool> {
+    Ok(recorded_for(state, herd)?.iter().any(Held::stranded))
+}
+
 /// Asks the human, once each, about the locks of `herd` whose unlock failed
 /// when it has no open worker left: with none, no later feed round may come
 /// to retry them. Call it only once the feed that may follow has spawned
@@ -1222,7 +1228,7 @@ pub fn ask_if_drained(
     herd: &str,
 ) -> Vec<String> {
     // A watch asks each round, so most calls end here, with no git run or lock taken.
-    if recorded_for(state, herd).is_ok_and(|held| !held.iter().any(Held::stranded)) {
+    if has_stranded(state, herd).is_ok_and(|stranded| !stranded) {
         return vec![];
     }
     let asked =

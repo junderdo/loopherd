@@ -1140,7 +1140,8 @@ impl HerdRound<'_> {
     /// backlog failing starts a streak, one `failing` event, and its next pass
     /// a `recovered` one; one that runs out of the round's [`CHECK_EVERY`] is
     /// no event, except a source run past it for a question that is
-    /// [due](HerdRound::question_due). A paused herd has no claimable events
+    /// [due](HerdRound::question_due), or [due once
+    /// drained](HerdRound::drained_question_due). A paused herd has no claimable events
     /// (D23). An attended member's `merged` already fired, or in the other
     /// watch's fired file as `other_said` reads it, is no event.
     fn run(
@@ -1261,12 +1262,15 @@ impl HerdRound<'_> {
         let warning = reading.warning(herd);
         warn_once(&mut warned.unreadable_pause, warning, warn);
         let paused = reading.pause().is_some();
-        // Whether no feed is due to spawn; a source that can't be read leaves it unknown.
+        // Whether no feed is due to spawn; a source that can't be read, or lists
+        // a name that can't be resolved, leaves it unknown.
         let mut no_feed_due = paused || queue.is_none();
         // After the pause, so a resume during the member checks counts now.
         fired.reload();
         // A herd whose checks use up every round would never ask it otherwise.
-        let due = !paused && (waiting.as_ref()).is_ok_and(|w| self.question_due(w, fired));
+        let due = !paused
+            && ((waiting.as_ref()).is_ok_and(|w| self.question_due(w, fired))
+                || self.drained_question_due(ledger)?);
         let time = match due {
             true => Some(budget.each.min(CHECK_EVERY)),
             false => budget.left(),
@@ -1275,10 +1279,12 @@ impl HerdRound<'_> {
             match run_source(&queue, timeout) {
                 Ok((tasks, _)) => {
                     passing.push(("source".into(), "source".into()));
-                    listed = Some(crate::feed::listed(self.paths, &queue, herd, &tasks));
+                    let read = crate::feed::listed(self.paths, &queue, herd, &tasks);
+                    let all_known = !read.unresolved;
+                    listed = Some(read);
                     let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
                     let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
-                    no_feed_due = claimable == 0;
+                    no_feed_due = claimable == 0 && all_known;
                     // Read again: a feed may have opened a worker while the source ran.
                     let entries = ledger.entries()?;
                     let no_worker = !open(&entries, herd, holds_slot);
@@ -1397,6 +1403,14 @@ impl HerdRound<'_> {
                 waiting: None,
             })
             .collect())
+    }
+
+    /// Whether the herd has no open worker and a failed unlock not yet asked
+    /// about, which takes the source to say no feed is due.
+    fn drained_question_due(&self, ledger: &dyn Ledger) -> Result<bool> {
+        // An unreadable ledger is warned of as the question is asked.
+        let stranded = crate::lfs_lock::has_stranded(&self.paths.state, self.herd);
+        Ok(stranded.unwrap_or(false) && !open(&ledger.entries()?, self.herd, holds_slot))
     }
 
     /// Asks about the failed unlocks left in the herd once it has no open
@@ -12820,6 +12834,8 @@ mod tests {
                 budget: &budget,
                 lock_poll: LockPoll {
                     herdr: &self.herdr,
+                    mailboxes: &mailboxes,
+                    asked: &std::cell::Cell::new(false),
                     lfs: &me,
                     lockable: &crate::lfs_lock::LockableRepos::default(),
                     now: humantime::parse_rfc3339(at).unwrap(),
@@ -12851,6 +12867,53 @@ mod tests {
         fn count_source(&self) {
             self.edit_herd(|h| h.replace("cat tasks", "echo ran >> runs; cat tasks"));
         }
+    }
+
+    #[test]
+    fn a_spent_round_reads_the_source_to_ask_once_about_a_drained_herds_failed_unlock() {
+        let mut world = Checked::new();
+        world.count_source();
+        world.touch("tasks", "2\n");
+        let server = FakeLfs::new("o");
+
+        world.spent_round_at(&server, "2026-11-02T09:00:00Z");
+        assert_eq!(world.source_runs(), 0, "ran with no lock to ask about");
+
+        world.stranded(&server);
+        world.spent_round_at(&server, "2026-11-02T09:01:00Z");
+        assert_eq!(world.lock_questions(), 0, "asked with a card to feed");
+
+        fs::remove_file(world.repo.path().join("tasks")).unwrap();
+        let said = world.spent_round_at(&server, "2026-11-02T09:02:00Z");
+        assert!(said[0].starts_with("cards failing  source"), "{said:?}");
+        assert_eq!(world.lock_questions(), 0, "asked with the source unread");
+
+        world.touch("tasks", "");
+        world.spent_round_at(&server, "2026-11-02T09:03:00Z");
+        assert_eq!(world.lock_questions(), 1);
+        let runs = world.source_runs();
+        world.spent_round_at(&server, "2026-11-02T09:04:00Z");
+        assert_eq!(world.lock_questions(), 1);
+        assert_eq!(world.source_runs(), runs, "ran again once asked");
+    }
+
+    #[test]
+    fn a_listed_card_whose_member_name_cant_be_resolved_holds_the_drained_herds_question() {
+        let mut world = Checked::new();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        world.stranded(&server);
+        world.touch("tasks", "a/b\n");
+
+        assert_ne!(
+            world.once_on(&me, true).unwrap_or_default(),
+            ["lh-a/b claimable"]
+        );
+        assert_eq!(world.lock_questions(), 0);
+
+        world.touch("tasks", "");
+        world.once_on(&me, true);
+        assert_eq!(world.lock_questions(), 1);
     }
 
     #[test]

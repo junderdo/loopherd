@@ -2959,6 +2959,7 @@ fn c() {}
         ("doctor.rs", "lfs_lock_checks"),
         ("watch.rs", "unrecorded_locks"),
         ("watch.rs", "ask_if_drained"),
+        ("watch.rs", "drained_question_due"),
         // The cards and members waiting on an LFS lock, polled on this host.
         ("lock_wait.rs", "of"),
         ("herd/rename.rs", "left_to_human"),
