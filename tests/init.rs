@@ -4808,6 +4808,47 @@ fn a_loopherd_section_under_a_title_naming_the_repo_is_left_alone() {
 }
 
 #[test]
+fn a_heading_joining_loopherd_to_another_word_is_not_a_loopherd_section() {
+    for agents in [
+        "# Widgets\n\n## loopherd-herd\n\nOurs.\n",
+        "# Widgets\n\n## loopherd_workers\n\nOurs.\n",
+        "# Widgets\n\nloopherd-herd\n---\n",
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fs::write(fixture.repo().join("AGENTS.md"), agents).unwrap();
+
+        assert_ok(&fixture.init(&[]));
+
+        assert_eq!(
+            repo_file(&fixture, "AGENTS.md"),
+            format!(
+                "{agents}\n{}",
+                include_str!("../src/init/agents/section.md")
+            ),
+            "{agents:?}"
+        );
+    }
+}
+
+#[test]
+fn a_level_1_heading_saying_more_than_loopherd_is_a_section_unless_it_is_the_title() {
+    let heading = "# Loopherd workflow\n";
+    let later = format!("# Widgets\n\n{heading}");
+    let section = include_str!("../src/init/agents/section.md");
+    for (agents, expected) in [
+        (heading, format!("{heading}\n{section}")),
+        (&later, later.clone()),
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        fs::write(fixture.repo().join("AGENTS.md"), agents).unwrap();
+
+        assert_ok(&fixture.init(&[]));
+
+        assert_eq!(repo_file(&fixture, "AGENTS.md"), expected, "{agents:?}");
+    }
+}
+
+#[test]
 fn a_fence_closes_only_on_a_run_of_its_character_as_long_as_the_opener() {
     let agents = "# Widgets\n\n````md\n```\n````` x\n    ````\n## loopherd\n```\n~~~~\n````\n";
     let fixture = Fixture::new(&["acme"]);
