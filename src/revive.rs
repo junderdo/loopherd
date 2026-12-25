@@ -1291,10 +1291,6 @@ fn alive(agents: &[Agent], record: &AgentRecord) -> Option<Outcome> {
 
 const NO_SESSION: &str = "no session ID recorded";
 
-fn cwd_gone(cwd: &Path) -> Option<String> {
-    (!cwd.is_dir()).then(|| format!("cwd {} is gone", cwd.display()))
-}
-
 /// Why revive has no workspace to resume an entry in.
 enum NoWorkspace {
     Gone(String),
@@ -1348,26 +1344,73 @@ fn workspace_to_resume_in(
 
 /// Why `revive --name` would skip a stopped lead.
 pub(crate) enum LeadSkip {
-    /// What it would resume is gone.
+    /// What it would resume is shown to be gone.
     Lost(String),
-    /// It might resume, by the steps this names.
+    /// It might still resume, or run on another herdr; this says how to find out.
     Unproven(String),
 }
 
-/// Why `revive --name` would skip `lead`, an unretired lead recorded on this
-/// machine's herdr that isn't running. `None` when it would resume it, or
-/// fail and say why.
+/// Why `revive --name` would skip `lead`, an unretired lead that isn't
+/// running on this machine's herdr. `None` when it would resume it, or fail
+/// and say why.
 pub(crate) fn lead_skip(herdr: &dyn Herdr, paths: &Paths, lead: &AgentRecord) -> Option<LeadSkip> {
     let (_, worktree) = kept_lead(paths, lead, Some(&lead.name), false).ok()??;
-    if let Some(why) = cwd_gone(&worktree) {
-        return Some(LeadSkip::Lost(why));
+    if let Some(skip) = folder_skip(&worktree) {
+        return Some(skip);
+    }
+    // With no socket recorded, what's missing here may be on the herdr it ran on.
+    let missing = |why: String, or: String| match lead.socket {
+        Some(_) => LeadSkip::Lost(why),
+        None => LeadSkip::Unproven(format!(
+            "{why}, and no herdr socket is recorded to show it ran on this herdr; \
+             if it ran on another, run loopherd start there{or}"
+        )),
+    };
+    if lead.session_id.is_none() {
+        return Some(missing(NO_SESSION.into(), String::new()));
     }
     match workspace_to_resume_in(herdr, herdr.socket().as_deref(), lead, false) {
-        Err(NoWorkspace::Gone(why)) => Some(LeadSkip::Lost(why)),
+        Err(NoWorkspace::Gone(why)) => {
+            let relabel = (lead.workspace_label.as_ref())
+                .filter(|_| lead.workspace.is_empty())
+                .map_or(String::new(), |label| {
+                    format!(", or label its workspace {label} again")
+                });
+            Some(missing(why, relabel))
+        }
         Err(NoWorkspace::Unproven(why)) => Some(LeadSkip::Unproven(why)),
-        Err(NoWorkspace::Unread(_)) => None,
-        Ok(_) => (lead.session_id.is_none()).then(|| LeadSkip::Lost(NO_SESSION.into())),
+        Err(NoWorkspace::Unread(_)) | Ok(_) => None,
     }
+}
+
+/// Why a lead can't resume in `folder`, which is lost only when it is shown
+/// to be missing: an empty or missing parent may be a disk that isn't mounted.
+fn folder_skip(folder: &Path) -> Option<LeadSkip> {
+    let shown = folder.display();
+    let error = match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => return None,
+        Ok(_) => {
+            return Some(LeadSkip::Unproven(format!(
+                "cwd {shown} isn't a folder; put the lead's folder back"
+            )));
+        }
+        Err(error) => error,
+    };
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Some(LeadSkip::Unproven(format!(
+            "cwd {shown} can't be read: {error}; make it readable"
+        )));
+    }
+    let parent = folder.parent().unwrap_or(folder);
+    let has_others = std::fs::read_dir(parent).is_ok_and(|mut dir| dir.next().is_some());
+    Some(match has_others {
+        true => LeadSkip::Lost(format!("cwd {shown} is gone")),
+        false => LeadSkip::Unproven(format!(
+            "cwd {shown} is gone, and nothing can be seen in {}; if that is on a disk that \
+             isn't mounted, mount it",
+            parent.display()
+        )),
+    })
 }
 
 /// `joined` is this machine's host label when it joined another's authority.
@@ -1415,8 +1458,8 @@ fn revive_one(
         (Some((_, worktree)), _) | (None, Some(worktree)) => worktree,
         (None, None) => record.worktree.as_ref().unwrap_or(&record.repo),
     };
-    if let Some(why) = cwd_gone(cwd) {
-        return Outcome::Skipped(why);
+    if !cwd.is_dir() {
+        return Outcome::Skipped(format!("cwd {} is gone", cwd.display()));
     }
     if let Some(alive) = alive(agents, record) {
         return alive;

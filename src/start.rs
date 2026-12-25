@@ -350,7 +350,7 @@ fn take(
             let does = "drops the lead, so the next `loopherd start` can offer a new one";
             offer(say, ask, act, &["retire", &lead], does)
         }
-        // Not asked: a yes to retire would drop a lead that may still resume.
+        // Not asked: a yes to retire would drop a lead that may still resume, or runs elsewhere.
         Step::SkippedLead(lead, LeadSkip::Unproven(why)) => {
             say.line(
                 &format!(
@@ -360,7 +360,9 @@ fn take(
                 &[Term::Herd, Term::Lead],
             )?;
             say.line(
-                &format!("next: do that, or drop the lead with `loopherd retire {lead}`"),
+                &format!(
+                    "next: do that, or if the lead is gone for good, run `loopherd retire {lead}`"
+                ),
                 &[],
             )?;
             Ok(0)
@@ -1146,12 +1148,15 @@ mod tests {
     }
 
     /// A stopped lead of herd `h` that revive would resume: its folder and
-    /// workspace are there, and its session is recorded.
+    /// workspace are there, and its session and socket are recorded. Another
+    /// folder sits beside its own.
     fn stopped_lead(m: &Machine) -> AgentRecord {
         let mut lead = record("lead-h", Some(Role::Lead));
         lead.session_id = Some("s1".into());
         lead.workspace_label = Some("main".into());
+        lead.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
         fs::create_dir_all(lead_folder(m)).unwrap();
+        fs::create_dir_all(lead_folder(m).with_file_name("h-7")).unwrap();
         lead
     }
 
@@ -1210,33 +1215,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stopped_lead_whose_workspace_revive_cant_vouch_for_is_told_both_ways_on_unasked() {
-        let m = machine();
-        trusted_herd(&m, LEAD);
-        let mut lead = stopped_lead(&m);
-        lead.workspace_label = None;
-
+    /// `start` on a stopped `lead` that revive would skip but that may still
+    /// resume: says `why`, names retire, and asks nothing.
+    fn assert_told_unasked(m: &Machine, lead: &AgentRecord, why: &str) {
         let run = start_with(
-            &m,
+            m,
             &herdr().with_agent("shepherd"),
-            &ledger(&[lead]),
+            &ledger(std::slice::from_ref(lead)),
             &[],
             Some(true),
         );
 
         assert!(
             run.asked.is_empty() && run.acts.is_empty(),
-            "{:?}",
+            "{why}: {:?}",
             run.asked
         );
-        assert!(
-            run.out
-                .contains("loopherd revive --name lead-h --same-workspace"),
-            "{}",
-            run.out
-        );
+        assert!(run.out.contains(why), "{why}: {}", run.out);
         assert!(run.out.contains("`loopherd retire lead-h`"), "{}", run.out);
+    }
+
+    #[test]
+    fn a_stopped_lead_whose_workspace_revive_cant_vouch_for_is_told_both_ways_on_unasked() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut lead = stopped_lead(&m);
+        lead.socket = None;
+        lead.workspace_label = None;
+
+        assert_told_unasked(&m, &lead, "loopherd revive --name lead-h --same-workspace");
+    }
+
+    #[test]
+    fn a_stopped_lead_with_no_socket_isnt_offered_retire_for_what_another_herdr_may_have() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut unsure = stopped_lead(&m);
+        unsure.socket = None;
+        let mut no_workspace = unsure.clone();
+        no_workspace.workspace = "w7".into();
+        let mut relabeled = unsure.clone();
+        relabeled.workspace = String::new();
+        relabeled.workspace_label = Some("old".into());
+        let mut no_session = unsure;
+        no_session.session_id = None;
+
+        for (lead, why) in [
+            (no_workspace, "workspace w7 (main) gone"),
+            (relabeled, "label its workspace old again"),
+            (no_session, "no session ID recorded"),
+        ] {
+            assert_told_unasked(&m, &lead, why);
+            assert_told_unasked(&m, &lead, "no herdr socket is recorded");
+        }
+    }
+
+    #[test]
+    fn a_stopped_lead_whose_folder_isnt_shown_to_be_gone_isnt_offered_retire() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let lead = stopped_lead(&m);
+        let folders = lead_folder(&m).parent().unwrap().to_path_buf();
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| fs::set_permissions(&folders, fs::Permissions::from_mode(mode));
+            mode(0o000).unwrap();
+            let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_told_unasked(&m, &lead, "can't be read: Permission denied")
+            }));
+            mode(0o755).unwrap();
+            told.unwrap();
+        }
+
+        // What an unmounted disk leaves: its mount point, empty, or not even that.
+        fs::remove_dir_all(&folders).unwrap();
+        assert_told_unasked(&m, &lead, "mount it");
+        fs::create_dir(&folders).unwrap();
+        assert_told_unasked(&m, &lead, "mount it");
+
+        fs::write(lead_folder(&m), "").unwrap();
+        assert_told_unasked(&m, &lead, "isn't a folder");
     }
 
     #[test]
