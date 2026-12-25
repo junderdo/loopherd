@@ -7,6 +7,7 @@ mod since;
 pub mod theme;
 mod ticker;
 mod title;
+mod transcripts;
 pub(crate) mod watcher;
 
 use std::collections::{BTreeMap, HashSet};
@@ -43,10 +44,11 @@ use crate::status::{
 };
 use crate::watch::WatchLocks;
 use gates::Gates;
-use mail::{Mail, Waiting, waiting};
+use mail::{Mail, Waiting, active, waiting};
 use since::{Since, Staleness, Unwatched, staleness};
 use theme::{Palette, Theme};
 use title::Outlines;
+use transcripts::Transcripts;
 use watcher::{Signal, Watch, watch};
 
 const POLL: Duration = Duration::from_secs(2);
@@ -135,6 +137,7 @@ pub fn serve(
     herdr: &dyn Herdr,
     authority: &dyn Authority,
     dirs: &Dirs,
+    transcripts: &mut Transcripts,
 ) -> Response {
     let ledger = authority.ledger();
     match request {
@@ -168,6 +171,7 @@ pub fn serve(
                 mark_lead_waits(&mut read.view, Some(&dirs.herds), SystemTime::now());
                 let mut mail = Mail::read(authority.mailboxes(), &dirs.local_mailboxes, &read.view);
                 mail.read_tails(herdr, &read.view);
+                read_turns(&mut mail, &read, &dirs.herds, transcripts);
                 let outlines = Outlines::read(&dirs.herds, &read.view);
                 let heads = branch_heads(ledger);
                 let gates = Gates::read(&dirs.herds, &read.view, &heads, SystemTime::now());
@@ -201,6 +205,31 @@ pub fn serve(
             Response::SwitchedLayout(switch_layout(herdr, authority.shepherd(), dirs))
         }
     }
+}
+
+/// Gives `mail` the last turn in the live transcript of each member this
+/// machine runs, with the limit its Stop hook would hold it to.
+fn read_turns(mail: &mut Mail, read: &Read, herds: &herd::Paths, transcripts: &mut Transcripts) {
+    let names = active(&read.view)
+        .filter(|m| m.host.is_none())
+        .map(|m| m.name.as_str());
+    let turns = transcripts.turns(&read.entries, names, &herds.claude_dir());
+    mail.due = transcripts.due;
+    // Members share templates and models, so each limit is read once.
+    let mut limits = BTreeMap::new();
+    mail.read_turns(turns, &mut |name, model| {
+        let member = &read.entries[name];
+        let key = (
+            member.herd.clone(),
+            member.template.clone(),
+            member.is_lead(),
+            model.map(str::to_string),
+        );
+        *limits.entry(key).or_insert_with(|| {
+            herd::context_limit(herds, member, model)
+                .map_or(crate::context::FALLBACK_LIMIT, |limit| limit.tokens)
+        })
+    });
 }
 
 /// Each worker's local and origin branch heads, by git in its record's repo,
@@ -266,9 +295,10 @@ where
     let (requests, inbox) = mpsc::channel();
     let (outbox, responses) = mpsc::channel();
     std::thread::spawn(move || {
+        let mut transcripts = Transcripts::new(crate::background::all_backgrounded, Instant::now);
         for request in inbox {
             if outbox
-                .send(serve(request, &herdr, &authority, &dirs))
+                .send(serve(request, &herdr, &authority, &dirs, &mut transcripts))
                 .is_err()
             {
                 break;
@@ -464,7 +494,9 @@ impl App {
     /// A read, when one is due and none is in flight.
     pub fn tick(&mut self, now: Instant) -> Option<Request> {
         self.opened.get_or_insert(now);
-        let due = self.invalidated || self.polled.is_none_or(|at| now >= at + self.poll());
+        let due = self.invalidated
+            || self.mail.due.is_some_and(|due| now >= due)
+            || self.polled.is_none_or(|at| now >= at + self.poll());
         (due && self.reading.is_none()).then(|| self.request_read(now))
     }
 
@@ -1788,9 +1820,12 @@ where
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::io::Write;
     use std::time::Duration;
 
     use crate::report::{FileMailboxes, Mailboxes};
+    use crate::transcript_bench::turn_records;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1916,7 +1951,7 @@ mod tests {
         )
     }
 
-    fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
+    pub(super) fn entry(name: &str, herd: Option<&str>) -> AgentRecord {
         AgentRecord {
             started_by: None,
             host: None,
@@ -2366,7 +2401,7 @@ max = 3
         )))
     }
 
-    fn dirs(mailboxes: &std::path::Path) -> Dirs {
+    pub(super) fn dirs(mailboxes: &std::path::Path) -> Dirs {
         Dirs {
             local_mailboxes: mailboxes.into(),
             herds: plain_herds(),
@@ -2394,7 +2429,7 @@ max = 3
     }
 
     /// [`serve`] with `authority` keeping its mailboxes where `dirs` says.
-    fn serve_whole(
+    pub(super) fn serve_whole(
         request: Request,
         herdr: &FakeHerdr,
         authority: MemAuthority,
@@ -2405,7 +2440,69 @@ max = 3
             herdr,
             &authority.with_mailboxes(&dirs.local_mailboxes),
             dirs,
+            &mut transcripts(),
         )
+    }
+
+    fn transcripts() -> Transcripts {
+        Transcripts::new(none_backgrounded, Instant::now)
+    }
+
+    pub(super) fn none_backgrounded(_: &BTreeSet<String>, _: &std::path::Path) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// The view as its loop runs it, in `claude`'s dir, on a clock the test
+    /// moves: a tick's request is the only way to a read.
+    struct Loop {
+        herdr: FakeHerdr,
+        authority: MemAuthority,
+        mail: tempfile::TempDir,
+        now: std::rc::Rc<std::cell::Cell<Instant>>,
+        transcripts: Transcripts,
+        app: App,
+    }
+
+    impl Loop {
+        fn new(
+            ledger: &MemLedger,
+            backgrounded: impl Fn(&BTreeSet<String>, &std::path::Path) -> BTreeSet<String>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Loop {
+            let mail = quiet_mail(ledger);
+            let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+            let clock = now.clone();
+            Loop {
+                herdr: herdr(),
+                authority: MemAuthority::new(ledger.clone()).with_mailboxes(mail.path()),
+                mail,
+                now,
+                transcripts: Transcripts::new(backgrounded, move || clock.get()),
+                app: App::new(Options::default(), truecolor()),
+            }
+        }
+
+        /// Whether a tick at `now` read, and the view it leaves.
+        fn step(&mut self, now: Instant) -> (bool, String) {
+            self.now.set(now);
+            let request = self.app.tick(now);
+            let served = request.is_some();
+            if let Some(request) = request {
+                let (herdr, dirs) = (&self.herdr, dirs(self.mail.path()));
+                let response = serve(
+                    request,
+                    herdr,
+                    &self.authority,
+                    &dirs,
+                    &mut self.transcripts,
+                );
+                self.app.apply(response, now).unwrap();
+            }
+            let shown = lines(&render_at(&self.app, now, 120, 30)).concat();
+            (served, shown)
+        }
     }
 
     fn nowhere() -> Dirs {
@@ -2685,8 +2782,14 @@ max = 3
         let mut app = App::new(Options::default(), truecolor());
         let request = app.tick(now).unwrap();
         let authority = MemAuthority::new(ledger.clone()).with_mailboxes(mail.path());
-        app.apply(serve(request, &herdr, &authority, &dirs(local.path())), now)
-            .unwrap();
+        let served = serve(
+            request,
+            &herdr,
+            &authority,
+            &dirs(local.path()),
+            &mut transcripts(),
+        );
+        app.apply(served, now).unwrap();
         let path = local.path().join("old/mailbox.jsonl");
         let shown = text(&render_fitting(&app, now, 400, 30, &path));
         let path = path.display();
@@ -5102,9 +5205,15 @@ max = 3
         herdr.agents_gate = Some(gate.into());
         let fake = FakeSubscriber::default();
         let subscriber = fake.clone();
+        // Without sessions, so the first events hold no transcript read back
+        // for a poll of its own.
+        let mut ledger = ledger();
+        for member in ledger.0.values_mut() {
+            member.session_id = None;
+        }
         let (quit, quitting) = mpsc::channel::<()>();
         let looping = std::thread::spawn(move || {
-            let reader = spawn_reader(herdr, MemAuthority::new(ledger()), nowhere());
+            let reader = spawn_reader(herdr, MemAuthority::new(ledger), nowhere());
             let watch = watch(subscriber);
             let mut terminal = Terminal::new(TestBackend::new(72, 14)).unwrap();
             run_loop(
@@ -5711,6 +5820,251 @@ max = 3
             .filter(|l| l.contains('▰') || l.contains('▱'))
             .count();
         assert_eq!(gauges, 3, "{:#?}", lines(&terminal));
+    }
+
+    /// The ledger's members keeping their transcripts under `claude`.
+    fn ledger_with_transcripts_in(claude: &std::path::Path) -> MemLedger {
+        let mut ledger = ledger();
+        for entry in ledger.0.values_mut() {
+            entry.claude_config_dir = Some(claude.into());
+        }
+        ledger
+    }
+
+    /// Appends a turn at `at` with `tokens` in its context to `session`'s transcript.
+    fn turn_in(claude: &std::path::Path, session: &str, at: &str, tokens: u64) {
+        let project = claude.join("projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(project.join(format!("{session}.jsonl")))
+            .unwrap();
+        file.write_all(turn_records(session, at, tokens).as_bytes())
+            .unwrap();
+    }
+
+    const LONG_AGO: &str = "2020-01-01T00:00:00.000Z";
+    const LATER: &str = "2100-01-01T00:00:00.000Z";
+
+    #[test]
+    fn a_member_that_never_stopped_gauges_its_transcripts_last_turn() {
+        let claude = tempfile::tempdir().unwrap();
+        let (ledger, herdr, t0) = (
+            ledger_with_transcripts_in(claude.path()),
+            herdr(),
+            Instant::now(),
+        );
+        turn_in(claude.path(), "sess-a", LATER, 125_000);
+        let mail = quiet_mail(&ledger);
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), t0);
+
+        let terminal = render_at(&app, t0, 120, 30);
+        // Of the built-in limit of 250k, under Opus 5.6's window.
+        at(&terminal, "▰▰▰▱▱▱ 50%");
+        let gauges = lines(&terminal).iter().filter(|l| l.contains('▰')).count();
+        assert_eq!(gauges, 1, "{:#?}", lines(&terminal));
+    }
+
+    #[test]
+    fn a_turn_after_the_last_stop_takes_over_its_gauge_and_an_earlier_one_does_not() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let (herdr, t0) = (herdr(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        for name in ["a", "c"] {
+            post(mail.path(), name, measured(50_000, 250_000));
+        }
+        turn_in(claude.path(), "sess-a", LATER, 225_000);
+        turn_in(claude.path(), "sess-c", LONG_AGO, 225_000);
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), t0);
+
+        let terminal = render_at(&app, t0, 120, 30);
+        let gauge = |name: &str| {
+            let (_, y) = pos(&terminal, &format!(" {name} "));
+            lines(&terminal)[usize::from(y)].clone()
+        };
+        assert!(gauge("a").contains("90%"), "{:#?}", lines(&terminal));
+        assert!(gauge("c").contains("20%"), "{:#?}", lines(&terminal));
+        assert_eq!(at(&terminal, "▰▰▰▰▰▱ 90%").fg, Color::Red);
+    }
+
+    #[test]
+    fn a_fresh_start_hides_the_earlier_sessions_turn_until_the_new_one_has_its_own() {
+        let claude = tempfile::tempdir().unwrap();
+        let mut ledger = ledger_with_transcripts_in(claude.path());
+        let (herdr, t0) = (herdr(), Instant::now());
+        turn_in(claude.path(), "sess-a", LONG_AGO, 125_000);
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", measured(125_000, 250_000));
+        post(mail.path(), "a", Body::Start { resumed: false });
+        let gauges = |ledger: &MemLedger| {
+            let app = app_with_mail(&herdr, ledger, mail.path(), t0);
+            let shown = lines(&render_at(&app, t0, 120, 30));
+            shown.into_iter().filter(|l| l.contains('▰')).collect()
+        };
+        let none: Vec<String> = gauges(&ledger);
+        assert!(none.is_empty(), "{none:#?}");
+
+        ledger.0.get_mut("a").unwrap().session_id = Some("sess-new".into());
+        let none: Vec<String> = gauges(&ledger);
+        assert!(none.is_empty(), "{none:#?}");
+
+        turn_in(claude.path(), "sess-new", LATER, 50_000);
+        let [filled] = <[String; 1]>::try_from(gauges(&ledger)).unwrap();
+        assert!(filled.contains("20%"), "{filled}");
+    }
+
+    #[test]
+    fn a_resumed_session_gauges_the_turn_it_carries_over() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let (herdr, t0) = (herdr(), Instant::now());
+        turn_in(claude.path(), "sess-a", LONG_AGO, 125_000);
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", Body::Start { resumed: true });
+        let app = app_with_mail(&herdr, &ledger, mail.path(), t0);
+        at(&render_at(&app, t0, 120, 30), "▰▰▰▱▱▱ 50%");
+    }
+
+    #[test]
+    fn a_missing_or_unparseable_transcript_leaves_the_stops_gauge_and_says_nothing() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let (herdr, t0) = (herdr(), Instant::now());
+        let project = claude.path().join("projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sess-a.jsonl"), b"\xff{\n{\"type\":\n").unwrap();
+        let mail = quiet_mail(&ledger);
+        for name in ["a", "c"] {
+            post(mail.path(), name, measured(50_000, 250_000));
+        }
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), t0);
+
+        let terminal = render_at(&app, t0, 120, 30);
+        let gauges = lines(&terminal)
+            .iter()
+            .filter(|l| l.contains("20%"))
+            .count();
+        assert_eq!(gauges, 2, "{:#?}", lines(&terminal));
+        // `old` has no live agent, which is nothing to do with transcripts.
+        let notes = app.notes(t0);
+        assert!(notes.iter().all(|n| n.starts_with("gone:")), "{notes:#?}");
+    }
+
+    #[test]
+    fn a_live_gauge_is_of_the_limit_the_members_stop_hook_would_use() {
+        let claude = tempfile::tempdir().unwrap();
+        let mut ledger = ledger_with_transcripts_in(claude.path());
+        ledger.0.get_mut("a").unwrap().template = Some("t".into());
+        let (herdr, t0) = (herdr(), Instant::now());
+        let herd =
+            "repo = \"/r\"\n[template.t]\nparams = []\nprompt = \"p\"\ncontext_limit = 100000\n";
+        let root = config_dir(&[("prs", herd)], None);
+        for session in ["sess-a", "sess-b"] {
+            turn_in(claude.path(), session, LATER, 50_000);
+        }
+        let app = app_in(root.path(), &herdr, &ledger, t0);
+        let terminal = render_at(&app, t0, 120, 30);
+        at(&terminal, "50%");
+        at(&terminal, "20%");
+    }
+
+    #[test]
+    fn a_member_on_another_machine_keeps_its_stops_gauge() {
+        let claude = tempfile::tempdir().unwrap();
+        let mut ledger = ledger_with_transcripts_in(claude.path());
+        ledger.0.get_mut("a").unwrap().host = Some("desktop".into());
+        let (herdr, t0) = (herdr(), Instant::now());
+        turn_in(claude.path(), "sess-a", LATER, 225_000);
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", measured(50_000, 250_000));
+        let app = app_with_mail(&herdr, &ledger, mail.path(), t0);
+        at(&render_at(&app, t0, 120, 30), "20%");
+    }
+
+    #[test]
+    fn ticks_and_draws_between_polls_read_no_transcript() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let t0 = Instant::now();
+        turn_in(claude.path(), "sess-a", LATER, 125_000);
+        let mut view = Loop::new(&ledger, none_backgrounded);
+        let (_, shown) = view.step(t0);
+        let first = view.transcripts.reads;
+        assert!(shown.contains("50%"), "{shown}");
+
+        turn_in(claude.path(), "sess-a", LATER, 225_000);
+        for tick in 1..20 {
+            let (served, shown) = view.step(t0 + TICK * tick);
+            assert_eq!((served, view.transcripts.reads), (false, first), "{tick}");
+            assert!(shown.contains("50%"), "{shown}");
+        }
+
+        let (served, shown) = view.step(t0 + POLL);
+        assert!(served && view.transcripts.reads.bytes > first.bytes);
+        assert!(shown.contains("90%"), "{shown}");
+    }
+
+    #[test]
+    fn events_between_polls_read_no_transcript_until_the_next_poll_even_while_subscribed() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        let t0 = Instant::now();
+        turn_in(claude.path(), "sess-a", LATER, 125_000);
+        let mut view = Loop::new(&ledger, none_backgrounded);
+        view.app.set_live(true);
+        view.step(t0);
+        let first = view.transcripts.reads;
+
+        for tick in 1..20 {
+            turn_in(claude.path(), "sess-a", LATER, 225_000);
+            view.app.invalidate();
+            let (served, shown) = view.step(t0 + TICK * tick);
+            assert_eq!((served, view.transcripts.reads), (true, first), "{tick}");
+            assert!(shown.contains("50%"), "{shown}");
+        }
+
+        // With no event of its own, the poll reads what those held back.
+        let (served, shown) = view.step(t0 + POLL);
+        assert!(served && view.transcripts.reads.bytes > first.bytes);
+        assert!(shown.contains("90%"), "{shown}");
+
+        assert!(!view.step(t0 + POLL * 2).0, "nothing is held back now");
+        assert!(view.step(t0 + POLL + SUBSCRIBED_POLL).0);
+    }
+
+    #[test]
+    fn a_background_listing_that_never_answers_holds_up_no_refresh() {
+        let claude = tempfile::tempdir().unwrap();
+        let ledger = ledger_with_transcripts_in(claude.path());
+        for (session, next) in [("sess-a", "next-a"), ("sess-c", "next-c")] {
+            let record =
+                format!("{{\"type\":\"continued-in\",\"continuedInSessionId\":\"{next}\"}}\n");
+            turn_in(claude.path(), session, LATER, 225_000);
+            let path = claude.path().join(format!("projects/p/{session}.jsonl"));
+            let mut file = std::fs::File::options().append(true).open(path).unwrap();
+            file.write_all(record.as_bytes()).unwrap();
+            turn_in(claude.path(), next, LATER, 125_000);
+        }
+        let mut view = Loop::new(&ledger, |_, _| {
+            std::thread::sleep(Duration::from_secs(60));
+            BTreeSet::new()
+        });
+        post(view.mail.path(), "a", measured(50_000, 250_000));
+        let (started, t0) = (Instant::now(), Instant::now());
+
+        for poll in 0..3 {
+            let (served, shown) = view.step(t0 + POLL * poll);
+            assert!(served);
+            assert!(shown.contains("20%"), "the stop's reading: {shown}");
+            assert_eq!(shown.matches('%').count(), 1, "{shown}");
+        }
+
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
