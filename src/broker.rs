@@ -9339,15 +9339,17 @@ mod tests {
 
     #[test]
     fn a_round_that_cant_list_requests_keeps_the_old_reply_of_one_still_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
         let world = World::new();
         world.add(member("lh-1", Some("h")));
         let (requests, replies) = (
             requests_dir(&world.paths, "lead-h"),
             replies_dir(&world.paths, "lead-h"),
         );
-        let unlistable = requests.with_extension("unlistable");
-        std::fs::create_dir_all(&unlistable).unwrap();
-        std::os::unix::fs::symlink(&unlistable, &requests).unwrap();
+        std::fs::create_dir_all(&requests).unwrap();
         hand_over(&world, "0-001", &tell("lh-1", "hi"));
         std::fs::create_dir_all(&replies).unwrap();
         let answered = Reply::Done {
@@ -9363,13 +9365,17 @@ mod tests {
         reply
             .set_modified(SystemTime::now() - REPLY_KEPT * 2)
             .unwrap();
+        // By mode, as restoring it is one step: were the folder swapped out and back, a round
+        // between could list a new empty one, and rightly prune the reply.
+        let mode = |mode| {
+            std::fs::set_permissions(&requests, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o300);
         let serving = world.serve(telling_herdr());
 
         std::thread::sleep(POLL * 20);
         let kept = reply_to(&world, "0-001");
-        std::fs::remove_file(&requests).unwrap();
-        let _ = std::fs::remove_dir(&requests);
-        std::fs::rename(&unlistable, &requests).unwrap();
+        mode(0o755);
         wait_for("the broker never removed the request", || {
             !requests.join("0-001.json").exists()
         });
