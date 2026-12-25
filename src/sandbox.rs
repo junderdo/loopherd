@@ -891,6 +891,8 @@ pub enum Launch {
         settings: Option<PathBuf>,
         warnings: Vec<String>,
         mcp: PathBuf,
+        /// [`built_in_mcp_denies`], for its command line when it has no settings.
+        denied: [&'static str; 2],
     },
 }
 
@@ -908,6 +910,14 @@ impl Launch {
             "--mcp-config".into(),
             mcp.display().to_string(),
         ]);
+        if let Launch::HookOnly {
+            settings: None,
+            denied,
+            ..
+        } = self
+        {
+            args.push(disallow_flag(denied));
+        }
         args
     }
 
@@ -1143,6 +1153,7 @@ fn start(
     let dir = paths.config_dir().join("sandbox");
     let mcp = mcp_file(paths, name);
     let mcp_text = serde_json::to_string_pretty(&mcp_config(paths, name, &lead.herd)?)? + "\n";
+    let denied = built_in_mcp_denies(paths, &lead.herd)?;
     let keep_launch = || -> Result<()> {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let worktree = worktree_path(&herd::repo(paths, &lead.herd)?, name);
@@ -1181,6 +1192,7 @@ fn start(
             settings: Some(file),
             warnings: arg_warnings,
             mcp,
+            denied,
         });
     }
     let by_credentials = herd::merge_guard(paths, &lead.herd)? == Some(MergeGuard::Credentials);
@@ -1202,6 +1214,7 @@ fn start(
                 settings: None,
                 warnings: arg_warnings,
                 mcp,
+                denied,
             }),
             SandboxMode::Require => Err(refusal(
                 name,
@@ -1293,6 +1306,27 @@ fn start(
         sockets_unblocked: sockets_unblocked.map(|(why, _)| why),
         mcp,
     })
+}
+
+/// The deny rules that keep Claude Code's built-in MCP tools from a lead, which
+/// `--strict-mcp-config` doesn't: it drops only configured servers (D490).
+/// Denying `Artifact` keeps the `claude-artifacts` server from being added.
+const BUILT_IN_MCP_DENIES: [&str; 2] = ["Artifact", "mcp__*"];
+
+/// [`BUILT_IN_MCP_DENIES`] for a lead whose herd names servers: a deny outranks
+/// any allow, so `mcp__*` would take those too.
+const BUILT_IN_MCP_DENIES_BESIDE_NAMED: [&str; 2] = ["Artifact", "mcp__easel"];
+
+fn built_in_mcp_denies(paths: &Paths, herd: &str) -> Result<[&'static str; 2]> {
+    Ok(match herd::lead_mcp_servers(paths, herd)?.is_empty() {
+        true => BUILT_IN_MCP_DENIES,
+        false => BUILT_IN_MCP_DENIES_BESIDE_NAMED,
+    })
+}
+
+/// The `denied` rules as one arg, so [`without_launch_flags`] can tell it from the human's own.
+fn disallow_flag(denied: &[&str]) -> String {
+    format!("--disallowedTools={}", denied.join(","))
 }
 
 /// The only MCP servers lead `name` gets, by `--strict-mcp-config`: those its
@@ -2228,8 +2262,11 @@ pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<S
     missing
 }
 
-/// `args` without `--settings` and the MCP flags, which loopherd adds to each lead's launch.
+/// `args` without `--settings`, the MCP flags and [`disallow_flag`]'s, which
+/// loopherd adds to a lead's launch.
 pub fn without_launch_flags(args: &[String]) -> Vec<String> {
+    let disallowed = [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
+        .map(|denied| disallow_flag(&denied));
     let mut kept = vec![];
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
@@ -2241,6 +2278,7 @@ pub fn without_launch_flags(args: &[String]) -> Vec<String> {
             "--mcp-config" => while args.next_if(|a| !a.starts_with('-')).is_some() {},
             "--strict-mcp-config" => {}
             _ if arg.starts_with("--settings=") || arg.starts_with("--mcp-config=") => {}
+            _ if disallowed.contains(arg) => {}
             _ => kept.push(arg.clone()),
         }
     }
@@ -2361,14 +2399,11 @@ pub fn check_running(
     let switched = on_disk.as_ref().map(|s| switch_settings(s, paths));
     let current = switch_settings(&current, paths);
     if switched.as_ref() != Some(&current) {
-        let cause = match switched.map(|s| without_routine_allows(&s))
-            == Some(without_routine_allows(&current))
-        {
-            true => format!(
-                "{name}'s settings were written by an older loopherd, without the allows its \
-                 routine loopherd commands now get"
-            ),
-            false => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
+        let cause = match switched.and_then(|s| older_loopherds_lack(&s, &current)) {
+            Some(lack) => {
+                format!("{name}'s settings were written by an older loopherd, without {lack}")
+            }
+            None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
         };
         warnings.push(format!(
             "{cause}, which reach it only when its Claude starts again; {resume}"
@@ -2680,6 +2715,7 @@ fn settings_on(
             ));
         }
     }
+    deny.extend(built_in_mcp_denies(paths, herd)?.map(String::from));
     if paths.native_windows {
         // The hook matches Bash only.
         deny.push("PowerShell".into());
@@ -2827,6 +2863,38 @@ fn routine_allows() -> Vec<String> {
             ]
         })
         .collect()
+}
+
+/// What an older loopherd left out of `written`, a lead's settings, when that is
+/// all that sets them apart from `current`.
+fn older_loopherds_lack(written: &Value, current: &Value) -> Option<String> {
+    let denies_built_ins = |settings: &Value| {
+        settings["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|deny| deny.iter().any(|rule| rule == "Artifact"))
+    };
+    let (old, mut new) = (
+        without_routine_allows(written),
+        without_routine_allows(current),
+    );
+    let mut lack = vec![];
+    if written["permissions"]["allow"] != current["permissions"]["allow"] {
+        lack.push("the allows its routine loopherd commands now get");
+    }
+    if !denies_built_ins(written) {
+        // Whichever this herd gets: such settings say nothing of the servers it named.
+        if let Some(deny) = new["permissions"]["deny"].as_array_mut() {
+            deny.retain(|rule| {
+                !rule.as_str().is_some_and(|rule| {
+                    [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
+                        .concat()
+                        .contains(&rule)
+                })
+            });
+        }
+        lack.push("the denies that keep Claude Code's built-in MCP tools from it");
+    }
+    (old == new).then(|| lack.join(" or "))
 }
 
 fn without_routine_allows(settings: &Value) -> Value {
@@ -4105,6 +4173,22 @@ mod tests {
             switch_settings(&built, &paths),
             switch_settings(&elsewhere, &paths)
         );
+    }
+
+    #[test]
+    fn the_built_in_tools_denies_a_launch_passed_are_dropped_from_a_leads_own_args() {
+        let kept = without_launch_flags(
+            &[
+                "--verbose",
+                "--strict-mcp-config",
+                "--disallowedTools=Artifact,mcp__*",
+                "--disallowedTools=Artifact,mcp__easel",
+                "--disallowedTools=Edit",
+            ]
+            .map(String::from),
+        );
+
+        assert_eq!(kept, ["--verbose", "--disallowedTools=Edit"]);
     }
 
     #[test]
