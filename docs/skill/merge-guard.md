@@ -54,10 +54,12 @@ repo, creates or updates the rulesets on the default branch and on
 force-pushes, writes `Host loopherd-<herd>` into `<config dir>/ssh/config`,
 and prints the rest for the human: `Include <config dir>/ssh/config` as the
 first line of `~/.ssh/config` (once; loopherd never writes `~/.ssh`), and
-the web-UI steps for the token stored at `<herd>.token`. The lead won't
+the web-UI steps for the token stored at `<herd>.token`, made signed in to
+GitHub as the herd's gh account: its members claim issues as the token's
+user, and the claim check counts only that account's claims. The lead won't
 start without its key and token, with `install = true`, or unless its
 herd sets `[worker] sandbox = "require"`; `loopherd doctor` checks the
-key, the token, the Include, the `Host` block and the rulesets.
+key, the token and whose it is, the Include, the `Host` block and the rulesets.
 
 A `merge_guard = "credentials"` lead can't have `[lead] unix_sockets =
 "all"`: `lead`, `revive` and `restart` refuse the pair, `herd set` and
