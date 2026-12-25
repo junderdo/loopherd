@@ -3752,6 +3752,69 @@ mod tests {
         assert!(wt.join(".env").exists());
     }
 
+    /// A spawned member's herdr, ledger and repo.
+    type Spawned = (FakeHerdr, MemLedger, PathBuf);
+
+    /// Retires a merged member with `.wrangler/` ignored files at its folder's
+    /// root and in a subdirectory, once as a clone and once as a linked
+    /// worktree, after `leave` adds to the folder. Hands `check` what it said.
+    fn close_beside_wrangler_dirs(
+        patterns: &str,
+        leave: impl Fn(&Path),
+        check: impl Fn(&[String], &Path),
+    ) {
+        let spawns: [fn(&Path, &str) -> Spawned; 2] =
+            [spawned_in_worktree, spawned_in_linked_worktree];
+        for spawn in spawns {
+            let root = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawn(root.path(), "feat/new");
+            let wt = root.path().join("proj/worktrees/feat-new");
+            merged_with_ignores(&wt, patterns);
+            write(&wt.join(".wrangler/state/v3/do/db.sqlite"));
+            write(&wt.join("cloud/.wrangler/tmp/bundle.js"));
+            leave(&wt);
+
+            check(&close(&herdr, &mut ledger), &wt);
+        }
+    }
+
+    #[test]
+    fn close_removes_a_merged_folder_whose_only_ignored_files_are_wranglers() {
+        close_beside_wrangler_dirs(
+            ".wrangler/\n",
+            |_| {},
+            |out, wt| {
+                assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+                assert!(!wt.exists());
+            },
+        );
+    }
+
+    #[test]
+    fn close_keeps_a_folder_with_wranglers_dir_and_another_ignored_file() {
+        close_beside_wrangler_dirs(
+            ".wrangler/\n.dev.vars\n",
+            |wt| write(&wt.join("cloud/.dev.vars")),
+            |out, wt| {
+                kept_line(out, wt, "ignored file cloud/.dev.vars");
+                assert!(wt.join("cloud/.dev.vars").exists());
+            },
+        );
+    }
+
+    #[test]
+    fn close_keeps_a_folder_with_wranglers_dir_and_uncommitted_or_untracked_changes() {
+        let leaves: [fn(&Path); 2] = [
+            |wt| write(&wt.join("notes.txt")),
+            |wt| std::fs::write(wt.join(".gitignore"), ".wrangler/\n# edited\n").unwrap(),
+        ];
+        for leave in leaves {
+            close_beside_wrangler_dirs(".wrangler/\n", leave, |out, wt| {
+                kept_line(out, wt, "uncommitted or untracked changes");
+            });
+        }
+    }
+
     #[test]
     fn close_keeps_a_tab_split_with_another_pane_and_its_worktree() {
         let root = tempfile::tempdir().unwrap();
