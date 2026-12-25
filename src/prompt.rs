@@ -271,6 +271,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_agent_at_work_that_blocks_after_the_wait_is_judged_from_its_block() {
+        let mut herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Working);
+        herdr.dialog_after_wait = true;
+
+        assert_eq!(
+            delivered(&herdr, "lh-1", "w9:p9", "go", &anyhow!("prompt timed out")),
+            Delivery::JudgedFromBlock
+        );
+    }
+
+    #[test]
+    fn an_agent_at_work_that_cant_be_read_after_the_wait_is_judged_from_a_block() {
+        let mut herdr = FakeHerdr::new(&[]).with_agent_in("lh-1", AgentStatus::Working);
+        herdr.fail_agent_get = true;
+
+        assert_eq!(
+            delivered(&herdr, "lh-1", "w9:p9", "go", &anyhow!("prompt timed out")),
+            Delivery::JudgedFromBlock
+        );
+    }
+
     fn record(name: &str) -> AgentRecord {
         AgentRecord {
             started_by: None,
