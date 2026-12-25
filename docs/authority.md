@@ -263,10 +263,12 @@ token:
    (`[authority] url`), quit each sandboxed member's Claude and run
    `loopherd revive --name <name>`, so its sandbox hides the new token.
    `restart` keeps the old sandbox.
-2. On the authority, `loopherd authority revoke <device>`: a name still in
-   use is refused `device_exists`.
-3. There, `loopherd authority pair`, with `--person <name>` if the machine
-   isn't the first owner's.
+2. On the authority, `loopherd authority devices` shows whose machine it is.
+   Look before you revoke it, which takes it off that list.
+3. There, `loopherd authority revoke <device>`, since a name still in use is
+   refused `device_exists`, then `loopherd authority pair --person <name>`
+   with the name from step 2. Without `--person` the code is the first
+   owner's, and another person's machine is refused `device_name_taken`.
 4. On the machine, run the `join` command `pair` printed, adding
    `--device <device>`, and `--host` if it hosts its herds there.
 5. Restart `loopherd host` on the machine.

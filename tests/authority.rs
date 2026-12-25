@@ -558,10 +558,22 @@ fn paired_by_an_older_loopherd(laptop: &Machine) {
 #[cfg(unix)] // no sandbox hides the token on Windows, so doctor has nothing to replace
 #[test]
 fn a_laptop_paired_with_its_token_in_client_json_works_until_doctors_steps_replace_it() {
+    doctors_steps_replace_the_token_of("dana");
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows, so doctor has nothing to replace
+#[test]
+fn doctors_steps_replace_the_token_of_a_laptop_that_isnt_the_first_owners() {
+    doctors_steps_replace_the_token_of("bob");
+}
+
+/// Pairs a laptop of `person`'s as an older loopherd did, then follows doctor's steps on it.
+#[cfg(unix)] // only tests of a hidden token use it
+fn doctors_steps_replace_the_token_of(person: &str) {
     let desktop = desktop_with_a_herd();
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
-    join_from(&laptop, &desktop, &url);
+    joined_with(&desktop, &laptop, &url, true, &["pair", "--person", person]);
     let doctor = || {
         let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
         serde_json::from_str::<Value>(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"))
@@ -588,13 +600,19 @@ fn a_laptop_paired_with_its_token_in_client_json_works_until_doctors_steps_repla
     );
     assert_eq!(
         check["fix"],
-        "replace it: retire its members, then on the authority run loopherd authority revoke \
-         laptop and loopherd authority pair, here run the join command that prints with \
-         --device laptop, and restart loopherd host"
+        "replace it: retire its members, then on the authority run loopherd authority devices to \
+         see whose laptop is, loopherd authority revoke laptop and loopherd authority pair \
+         --person <that person>, here run the join command that prints with --device laptop, and \
+         restart loopherd host"
     );
 
-    desktop.run(&["revoke", "laptop"], "");
-    join_from(&laptop, &desktop, &url);
+    let (devices, _, _) = desktop.run(&["devices"], "");
+    let listed = devices.lines().find(|l| l.starts_with("laptop ")).unwrap();
+    let whose = listed.split_whitespace().nth(1).unwrap();
+    assert_eq!(whose, person);
+    let (_, err, code) = desktop.run(&["revoke", "laptop"], "");
+    assert_eq!(code, Some(0), "{err}");
+    joined_with(&desktop, &laptop, &url, true, &["pair", "--person", whose]);
 
     assert!(!warned(&doctor()));
     let client = read_json(&laptop.config().join("authority/client.json"));
@@ -1420,7 +1438,18 @@ impl TestRoot {
 
 /// Pairs `laptop` with `desktop`, passing `pair`'s `--pin` when `pinned`; what `join` said.
 fn paired_with(desktop: &Machine, laptop: &Machine, url: &str, pinned: bool) -> String {
-    let (said, err, code) = desktop.run(&["pair"], "");
+    joined_with(desktop, laptop, url, pinned, &["pair"])
+}
+
+/// [`paired_with`], with the code that `pair` prints on `desktop`.
+fn joined_with(
+    desktop: &Machine,
+    laptop: &Machine,
+    url: &str,
+    pinned: bool,
+    pair: &[&str],
+) -> String {
+    let (said, err, code) = desktop.run(pair, "");
     assert_eq!(code, Some(0), "{err}");
     let pin = pin_in(&said);
     let mut args = vec!["join", url, "--device", "laptop"];

@@ -1111,8 +1111,9 @@ fn readable_token_check(paths: &Paths) -> Option<Check> {
              sandboxed members could read it and act as {device}"
         ),
         format!(
-            "replace it: {first}, then on the authority run loopherd authority revoke {device} \
-             and loopherd authority pair, here run the join command that prints with \
+            "replace it: {first}, then on the authority run loopherd authority devices to see \
+             whose {device} is, loopherd authority revoke {device} and loopherd authority pair \
+             --person <that person>, here run the join command that prints with \
              {host}--device {device}, and restart loopherd host"
         ),
     ))
@@ -7903,8 +7904,9 @@ mod tests {
             check.fix.unwrap(),
             "replace it: quit each sandboxed member's Claude and run loopherd revive --name \
              <name>, so its sandbox hides the new one, then on the authority run loopherd \
-             authority revoke desk and loopherd authority pair, here run the join command that \
-             prints with --host --device desk, and restart loopherd host"
+             authority devices to see whose desk is, loopherd authority revoke desk and loopherd \
+             authority pair --person <that person>, here run the join command that prints with \
+             --host --device desk, and restart loopherd host"
         );
         let split = r#"{"url": "https://cloud:7443", "device": "desk"}"#;
         std::fs::write(config.join("authority/client.json"), split).unwrap();
