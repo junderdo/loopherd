@@ -1240,7 +1240,7 @@ fn kept_lead(
                 .herd
                 .clone()
                 .with_context(|| format!("{name} is a lead with no herd recorded"))?,
-            args: sandbox::without_launch_flags(&record.claude_args),
+            args: sandbox::lead_args_before_launch(&record.claude_args),
             path: None,
         },
     };
@@ -2595,6 +2595,32 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_preferred_worker_keeps_its_own_deny_of_the_built_in_mcp_tools_on_revive() {
+        for own in [
+            "--disallowedTools=Artifact,mcp__*",
+            "--disallowedTools=Artifact,mcp__easel",
+        ] {
+            let cwd = tempfile::tempdir().unwrap();
+            let herdr = herdr();
+            let req = request();
+            let mut ledger = ledger([kept_worker(&req, "sandbox = \"prefer\"", cwd.path())]);
+            keep_args(&req, cwd.path(), &[own]);
+
+            let (out, code) = run(&herdr, &mut ledger, &req);
+
+            assert_eq!(code, 0, "{out}");
+            let args = &herdr.started()[0].args;
+            assert!(args.contains(&own.to_string()), "{args:?}");
+            assert!(
+                out.contains(&format!(
+                    "permissions: {own}, from the args it was started with"
+                )),
+                "{out}"
+            );
+        }
     }
 
     #[test]
@@ -5801,6 +5827,43 @@ mod tests {
                 "bubblewrap not installed"
             ))
         );
+    }
+
+    #[test]
+    fn a_lead_adopted_from_its_unsandboxed_ledger_entry_isnt_given_its_launchs_denies_twice() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = ReviveRequest {
+            name: Some("lead-h".into()),
+            sandbox: |_| {
+                Err(Unavailable {
+                    why: "bubblewrap not installed".into(),
+                    fix: "install bubblewrap".into(),
+                })
+            },
+            ..request()
+        };
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nsandbox = \"prefer\"\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+        let (out, code) = run(&herdr(), &mut ledger, &req);
+        assert_eq!(code, 0, "{out}");
+        // Its ledger entry now says how loopherd launched it, and nothing else does.
+        std::fs::remove_file(sandbox::lead_file(&req.paths, "lead-h")).unwrap();
+
+        let herdr = herdr();
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("--disallowedTools"), "{out}");
+        let args = &herdr.started()[0].args;
+        let denies = args.iter().filter(|a| a.starts_with("--disallowedTools"));
+        assert_eq!(denies.count(), 1, "{args:?}");
     }
 
     /// A revive on native Windows of herd `h` with `lead` as its `[lead]`,

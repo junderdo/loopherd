@@ -123,6 +123,8 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
 - **MCP servers.** A lead starts with none; list the ones it may use, by
   the name `claude mcp add --scope user` gave them, in `[lead]
   mcp_servers`. Those run outside the sandbox.
+  Claude Code's own built-in ones, and its artifacts, are denied to it
+  ([D490](decisions/D490.md)).
 
 ## Git hooks
 
