@@ -298,7 +298,7 @@ described under [Host states](#host-states).
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 | `reservation.cleared` | `member`; `host` and `at`, the reservation's | `member` leaves `reservations` if its entry has that `host` and `at` |
 | `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, dropping the oldest past 50 |
-| `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message becomes `read`, with `host` |
+| `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message becomes `read`, with `host`, and `claim`, the `seq` of the `shepherd_claim` it grants, read from the event's write ID, `authority:shepherd-claimed-<seq>` |
 | `shepherd.withdrawn` | `message`; `at` | that message becomes `withdrawn` |
 | `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message becomes `replied`; the reply is added to `shepherd_replies`, dropping the oldest past 50 |
 
@@ -723,7 +723,7 @@ it still needed, at the start of a follow or mid-stream (D326, D425):
 |---|---|
 | A joined machine's reads (`herds`, `status`, `reports`) | Replace the herd's state with a snapshot |
 | A joined `watch` | Goes on after the snapshot's cursor, with the herd's leads read again from the snapshot. The events up to that cursor wake nothing |
-| The shepherd's inbox | Replaces its messages with the snapshot's |
+| The shepherd's inbox | Replaces its messages with the snapshot's. A claim whose answer was dropped is settled by its message there: printed if the message's `claim` is that request, sent anew under another write ID if the message still waits, else dropped (D489) |
 | A sender waiting on its request (`tell`, `feed`, `pause` and the rest) | Looks for its `request.done` in the events still in the log, since a snapshot holds no answers, then follows on after the snapshot's cursor. If that look fails, it looks again every second while it follows. If the answer was dropped it waits out its time, then fails, saying the log was compacted; the request still runs at most once |
 | Readers of the events themselves (a host's request runner, the outbox's answers, who publishes a herd) | Go on from the first event still in the log. The outbox takes a write at or below the compacted `seq` as answered (D428) |
 | The phone page | Reads its state from snapshots. An answer asked for a `seq` below the compaction is refused with `cursor_compacted` (HTTP 409), which the page shows |
