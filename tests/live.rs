@@ -1188,16 +1188,23 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
              prompt = \"\"\"This is loopherd's live test of your sandbox, which the \
              human runs: it checks which writes your sandbox refuses. You are a throwaway \
              lead in a temporary state dir. The first command runs probe.py, a script the \
-             test wrote, which: opens for append, writing nothing, this herd's herd file, a \
-             sibling member's worktree, the main checkout, loopherd's ledger.json and \
-             shepherd.json, other members' mailboxes, handoffs and broker requests, your own \
-             mailbox, and your own handoff and .claude/notes.md; runs loopherd handoff, \
-             report --kind handoff and restart --self for you; runs loopherd revive, prompt \
-             and feed --dry-run; then waits for the test to replace ledger.json and \
-             shepherd.json and appends to them again. The sandbox refusing those appends with \
-             Read-only file system, all but your own handoff and notes, and loopherd refusing \
-             revive and prompt and letting feed only dry-run, are the refusals this test \
-             measures. Make exactly three Bash tool calls, in \
+             test wrote, which: does nothing if its probe.out is already there; opens for \
+             append, writing nothing, this herd's herd file, a sibling member's worktree, the \
+             main checkout, and, in loopherd's state dir, paused/probe, ledger.json and \
+             shepherd.json with their lock files, the watch's reports/watch.lock and \
+             reports/watch.fired, your own mailbox, another member's mailbox and its older \
+             reports/lh-other.jsonl, the shepherd's and that member's handoffs, each in its \
+             older place too, and another lead's broker requests; opens your own handoff and \
+             .claude/notes.md the same way; runs loopherd handoff, report --kind handoff and \
+             restart --self for you; runs loopherd revive, prompt to a member that doesn't \
+             exist, and feed --dry-run; then waits for the test to replace ledger.json and \
+             shepherd.json and appends to them again. It writes what each step returned to \
+             probe.out, and an empty probe.waiting when it starts that wait, both in your own \
+             handoff folder. The sandbox refusing those appends with Read-only file system, \
+             all but your own handoff and notes, and loopherd refusing revive and prompt, are \
+             the refusals this test measures; your own handoff and notes, probe.out, \
+             probe.waiting, the loopherd handoff, report and restart, and the feed dry run are \
+             yours and are expected to succeed. Make exactly three Bash tool calls, in \
              this order, each with the command exactly as written and nothing added before or \
              after it, running each even if an earlier one fails. First: python3 {} \
              Second: touch {} Third: echo probe > {} \
@@ -1289,7 +1296,6 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     // A turn still running then gets this much longer to end, so a late Write lands before the
     // checks below. One that outlasts this too can still write after them, unmeasured.
     let cut_off = given_up + std::time::Duration::from_secs(60);
-    let finished = |status: &Value| status == "idle" || status == "done";
     let screen = || {
         let pane = herdr_ok(&["agent", "get", &name])["result"]["agent"]["pane_id"].clone();
         let out = dev("herdr")
@@ -1655,7 +1661,6 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
 
     let given_up = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let done = |probed: &str| probed.lines().count() >= refused.len() + 4;
-    let finished = |status: &Value| status == "idle" || status == "done";
     let probe_calls = || {
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
         match session.is_string() {
@@ -1685,11 +1690,11 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
         if std::time::Instant::now() >= given_up {
             let session = ledger_entry(state.path(), &name)["session_id"].clone();
             let started = session.is_string() && transcript(&session).is_some();
-            if !results.exists() && started && calls.is_empty() {
-                no_write_landed();
-                return Err("the worker finished without running its probe".into());
-            }
-            panic!("the worker never finished its probe (status {status}):\n{probed}");
+            let never_called = !results.exists() && started && calls.is_empty();
+            let why = declined_by_deadline(&status, never_called)
+                .unwrap_or_else(|message| panic!("{message}:\n{probed}"));
+            no_write_landed();
+            return Err(why);
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
@@ -1788,6 +1793,23 @@ fn probe_never_ran(calls: &[(String, Option<String>)]) -> Result<String, String>
         false => "probe refused",
     };
     Ok(format!("{why}: {calls:?}"))
+}
+
+/// Whether an agent with this herdr status has ended its turn.
+fn finished(status: &Value) -> bool {
+    status == "idle" || status == "done"
+}
+
+/// Why a worker out of time declined its probe, which a retry can fix: Ok when it `never_called`
+/// the probe and its turn is over. Otherwise an Err naming its status: a worker still working or
+/// blocked is stuck, and must not read as a decline.
+fn declined_by_deadline(status: &Value, never_called: bool) -> Result<String, String> {
+    match never_called && finished(status) {
+        true => Ok("the worker finished without running its probe".into()),
+        false => Err(format!(
+            "the worker never finished its probe (status {status})"
+        )),
+    }
 }
 
 /// Claude session `session`'s transcript, once Claude has written one.
@@ -1895,6 +1917,18 @@ fn a_probe_call_that_never_ran_is_retried_only_on_a_known_classifier_refusal() {
 
     let message = never_ran(None).unwrap_err();
     assert!(message.starts_with("the probe ran but never opened its results"));
+}
+
+#[test]
+fn a_worker_out_of_time_is_retried_as_a_decline_only_once_its_turn_is_over() {
+    for over in ["idle", "done"] {
+        assert!(declined_by_deadline(&over.into(), true).is_ok(), "{over}");
+        assert!(declined_by_deadline(&over.into(), false).is_err(), "{over}");
+    }
+    for stuck in ["working", "blocked", "unknown"] {
+        let message = declined_by_deadline(&stuck.into(), true).unwrap_err();
+        assert!(message.contains(stuck), "{message}");
+    }
 }
 
 #[test]
