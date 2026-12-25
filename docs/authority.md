@@ -326,7 +326,9 @@ it again under a new name.
 ### Keepers
 
 Each herd has one keeper: the person its herd file's `keeper` names, by
-name or ID, or the owner person when it names no one. Any shepherd may
+name or ID, or the owner person when it names no one. An ID keeps naming
+the same person when their name changes, so use it on a cloud authority
+([below](#host-on-a-remote-authority)). Any shepherd may
 watch any herd, but only the keeper's acts on it. On the host, whose own
 commands are the owner person's, a shepherd's watch tags `out of work`
 and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
@@ -835,11 +837,25 @@ Other machines `join` the same authority as in step 5.
   loopherd authority: this machine runs members of https://192.168.1.20:7443's herds: pr-7; retire them before hosting its own herds
   ```
 
-- The host can't read the authority's people, so each request runs under
-  this host's name, in the role the authority stamped on it. An attended
-  member takes a `tell` only from an owner; a member fed through this host
-  records no `started_by`. The authority also checks each sender's role
-  against the verb.
+- The host reads the authority's people from it
+  ([D496](decisions/D496.md)): `keeper`, `{requested_by}`, `started_by` and
+  `doctor`'s warning of a shared authority all use that list, and
+  `loopherd authority people` prints it, each person's ID first. The host's
+  own commands act as the person its device belongs to. While the authority
+  can't be reached, the last list read is used. With none, or an authority
+  too old to give one, the host knows only its own people.
+- Name a keeper on a cloud authority by ID, not name. A name there is the
+  person's GitHub login, which they can change, and a herd whose `keeper` no
+  longer names anyone goes back to the host's own shepherd:
+
+  ```bash
+  loopherd authority people
+  loopherd herd set cards keeper '"p-81d0e6b4a2c97f13"'
+  ```
+
+- A request runs in the role the authority stamped on it, whatever the
+  list says. An attended member takes a `tell` only from an owner. The
+  authority also checks each sender's role against the verb.
 - Pair the host as an owner's device: an operator's device can't publish a
   herd's state or answer requests, so it never counts as connected, and the
   authority refuses each such write.

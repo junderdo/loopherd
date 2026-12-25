@@ -9980,6 +9980,22 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_on_a_remote_authority_is_warned_of_the_hosts_credentials_by_that_authoritys_people() {
+        let shared = |people: serde_json::Value| {
+            let m = machine(&ALL);
+            let repo = m.herd("h");
+            m.herd_file("h", &format!("repo = {:?}\n", repo.to_str().unwrap()));
+            let config = m.paths().config_dir().to_path_buf();
+            let _remote = crate::test_fakes::RemoteAuthority::hosting(&config, people, "p-alice");
+            problems(&m, &herdr()).contains(&SHARED_HOST_CREDENTIALS.to_string())
+        };
+        let people = crate::test_fakes::cloud_people();
+
+        assert!(shared(json!([people[0], people[2], people[3]])));
+        assert!(!shared(json!([people[0], people[3]])));
+    }
+
+    #[test]
     fn on_native_windows_a_shared_host_herd_is_told_to_move_to_wsl2_before_credentials() {
         let mut m = machine(&ALL);
         on_windows(&mut m);

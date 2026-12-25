@@ -19,6 +19,7 @@ use crate::herd_log::{
     Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
     herd_log_conformance,
 };
+use crate::keeper::{Keeper, Roster};
 use crate::ledger::AgentRecord;
 use crate::platform;
 
@@ -271,6 +272,53 @@ fn herds_lists_the_herds_that_have_a_log() {
     remote.append("beta", "b1", json!(1)).unwrap();
     remote.append("alpha", "a1", json!(2)).unwrap();
     assert_eq!(remote.herds().unwrap(), ["alpha", "beta"]);
+}
+
+#[test]
+fn people_lists_everyone_to_any_paired_device_and_says_which_of_them_asked() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "tablet");
+    paired(&running, dir.path(), Some("bob"), "bobs");
+    let trust = trust(dir.path());
+    trust
+        .set_person("alice", None, Some("alice-gh"))
+        .unwrap()
+        .unwrap();
+    trust.remove_person("bob", &[]).unwrap().unwrap();
+    let ids: Vec<(String, String, Option<String>)> = (trust.people().unwrap().into_iter())
+        .map(|view| (view.person.id, view.person.name, view.person.removed_at))
+        .collect();
+    let [(owner, name, _), (alice, _, _), (bob, _, removed_at)] = &ids[..] else {
+        panic!("{ids:?}");
+    };
+    let people = json!([
+        {"id": owner, "name": name, "role": "owner"},
+        {"id": alice, "name": "alice", "role": "operator", "github": "alice-gh"},
+        {"id": bob, "name": "bob", "role": "operator", "removed_at": removed_at.as_ref().unwrap()},
+    ]);
+
+    assert_eq!(
+        client(&running, TOKEN).people().unwrap(),
+        Some(json!({"people": people, "you": owner}))
+    );
+    assert_eq!(
+        client(&running, &phone).people().unwrap(),
+        Some(json!({"people": people, "you": alice}))
+    );
+    let refused = client(&running, "not-a-paired-token").people();
+    assert!(
+        matches!(&refused, Err(LogError::Transport(m)) if m.starts_with("unauthorized")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn an_authority_from_before_the_people_list_gives_none() {
+    let dir = TempDir::new().unwrap();
+    let body = json!({"code": "not_found", "message": "no such path"});
+    let old = refusing_upgrades(dir.path(), "404 Not Found", body);
+    assert_eq!(old.people().unwrap(), None);
 }
 
 #[test]
@@ -1820,6 +1868,106 @@ fn joining_as_the_host_of_live_herds_pairs_and_names_the_authority_as_the_one_it
     assert_eq!(super::joined(desktop.path()).unwrap().device, "laptop-2");
 }
 
+/// Whom the host configured in `dir` takes the keeper `bob` for.
+fn keeper_bob(dir: &TempDir) -> Keeper {
+    Roster::read(dir.path()).unwrap().keeper(Some("bob"))
+}
+
+#[test]
+fn pairing_again_forgets_the_people_read_through_the_earlier_pairing() {
+    let dir = TempDir::new().unwrap();
+    let desktop = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let host = || {
+        let code = trust(dir.path())
+            .issue(SystemTime::now(), None)
+            .unwrap()
+            .code;
+        let (joined, _) = joining_as(
+            &running,
+            desktop.path(),
+            &BTreeMap::new(),
+            &format!("{code}\n"),
+            true,
+        );
+        joined.unwrap();
+    };
+    trust(dir.path())
+        .issue(SystemTime::now(), Some("bob"))
+        .unwrap();
+    host();
+    assert_eq!(keeper_bob(&desktop), Keeper::Elsewhere("bob".into()));
+    trust(dir.path()).revoke("laptop-2").unwrap();
+    assert_eq!(keeper_bob(&desktop), Keeper::Elsewhere("bob".into()));
+
+    host();
+    drop(running);
+
+    assert_eq!(keeper_bob(&desktop), Keeper::Unknown("bob".into()));
+}
+
+#[test]
+fn a_host_on_an_authority_without_a_people_list_resolves_keepers_from_its_own_people() {
+    let dir = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    let body = json!({"code": "not_found", "message": "no such path"});
+    let (pin, url) = refusing_at(dir.path(), "404 Not Found", body);
+    trust(host.path())
+        .issue(SystemTime::now(), Some("bob"))
+        .unwrap();
+    host_on(&host, pin, &url);
+
+    assert_eq!(keeper_bob(&host), Keeper::Elsewhere("bob".into()));
+}
+
+/// Pairs the machine configured in `host` with the authority at `url`, to host its herds on.
+fn host_on(host: &TempDir, pin: [u8; 32], url: &str) {
+    let client = json!({"url": url, "device": "desk", "token": TOKEN, "pin": super::hex(&pin)});
+    let authority = host.path().join("authority");
+    std::fs::create_dir_all(&authority).unwrap();
+    std::fs::write(authority.join("client.json"), client.to_string()).unwrap();
+    crate::config::set_hosted_authority(&host.path().join("config.toml"), url).unwrap();
+}
+
+#[test]
+fn a_people_list_of_the_wrong_shape_leaves_the_kept_one_or_the_hosts_own_people() {
+    let malformed = [
+        json!([]),
+        json!(["https://elsewhere", [], null]),
+        json!("x"),
+        json!(3),
+        json!(null),
+        json!({}),
+        json!({"people": null}),
+        json!({"people": {"id": "p-bob"}}),
+        json!({"people": ["bob"]}),
+        json!({"people": [["bob"]]}),
+        json!({"people": [{"name": "bob"}]}),
+        json!({"people": [{"id": 3, "name": "bob", "role": "owner"}]}),
+        json!({"people": [], "you": 3}),
+    ];
+    for body in malformed {
+        for kept in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let host = TempDir::new().unwrap();
+            let (pin, url) = refusing_at(dir.path(), "200 OK", body.clone());
+            host_on(&host, pin, &url);
+            if kept {
+                let bob = json!({"id": "p-bob", "name": "bob", "role": "operator"});
+                let list = json!({"url": url, "people": [bob], "you": null});
+                std::fs::write(host.path().join("authority/people.json"), list.to_string())
+                    .unwrap();
+            }
+
+            let expected = match kept {
+                true => Keeper::Elsewhere("bob".into()),
+                false => Keeper::Unknown("bob".into()),
+            };
+            assert_eq!(keeper_bob(&host), expected, "{body}, kept: {kept}");
+        }
+    }
+}
+
 #[test]
 fn join_with_a_wrong_code_writes_nothing() {
     let dir = TempDir::new().unwrap();
@@ -3198,6 +3346,20 @@ fn a_devices_answer_to_a_request_is_stamped_with_its_actor_and_refused_from_an_o
 }
 
 #[test]
+fn serve_passes_the_conformance_check_on_its_people() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "phone");
+    let (owner, operator) = (client(&running, TOKEN), client(&running, &phone));
+    crate::herd_log::conformance::the_people_are_listed_alike_to_an_owner_and_an_operator(
+        &owner,
+        "laptop",
+        owner.people().unwrap(),
+        operator.people().unwrap(),
+    );
+}
+
+#[test]
 fn serve_passes_the_conformance_check_on_whose_answers_it_stamps_and_refuses() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -3305,6 +3467,17 @@ fn the_client_reads_quota_exceeded_and_rate_limited_as_refusals_of_its_write() {
 
 /// A fake authority that answers its one connection's upgrade with `status` and the error `body`.
 fn refusing_upgrades(dir: &Path, status: &'static str, body: Value) -> RemoteLog {
+    let (fingerprint, url) = refusing_at(dir, status, body);
+    RemoteLog::new(
+        Address::of_url(&url).unwrap(),
+        Certificate::Pinned(fingerprint),
+        TOKEN,
+    )
+    .unwrap()
+}
+
+/// [`refusing_upgrades`]' fake authority's fingerprint and URL.
+fn refusing_at(dir: &Path, status: &'static str, body: Value) -> ([u8; 32], String) {
     let identity = super::Identity::load_or_create(dir).unwrap();
     let config = identity.server_config().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3327,12 +3500,7 @@ fn refusing_upgrades(dir: &Path, status: &'static str, body: Value) -> RemoteLog
         tls.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls);
     });
-    RemoteLog::new(
-        addr.into(),
-        Certificate::Pinned(identity.fingerprint),
-        TOKEN,
-    )
-    .unwrap()
+    (identity.fingerprint, format!("https://{addr}"))
 }
 
 #[test]

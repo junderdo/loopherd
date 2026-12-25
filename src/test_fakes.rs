@@ -52,6 +52,106 @@ pub(crate) fn claude_uid_dir() -> String {
     format!("claude-{}", unsafe { libc::getuid() })
 }
 
+/// A remote authority, a real `serve`, that a machine's config hosts its herds on.
+pub(crate) struct RemoteAuthority {
+    running: Option<crate::serve::Running>,
+    dir: tempfile::TempDir,
+}
+
+impl RemoteAuthority {
+    /// Serves `people`, `devices.json`'s, and pairs the machine configured in
+    /// `config` as the device of the one whose ID is `own`.
+    pub(crate) fn hosting(config: &Path, people: serde_json::Value, own: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let device = serde_json::json!({
+            "name": "desk", "token_sha256": crate::serve::token_sha256("tok-desk"), "person": own,
+        });
+        let remote = RemoteAuthority { running: None, dir };
+        remote.write(&serde_json::json!({"people": people, "devices": [device]}));
+        let running = crate::serve::start(crate::serve::Config {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            dir: remote.dir.path().join("authority"),
+            log: std::sync::Arc::new(crate::herd_log::InProcessLog::new(crate::herd_state::fold)),
+            request_timeout: crate::serve::REQUEST_TIMEOUT,
+            defines: Box::new(|_| Ok(false)),
+        })
+        .unwrap();
+        host_on(config, running.addrs()[0], running.fingerprint());
+        RemoteAuthority {
+            running: Some(running),
+            ..remote
+        }
+    }
+
+    fn write(&self, devices: &serde_json::Value) {
+        let authority = self.dir.path().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("devices.json"), devices.to_string()).unwrap();
+    }
+
+    /// Gives the person whose ID is `id` another name, as a renamed GitHub login does.
+    pub(crate) fn rename(&self, id: &str, name: &str) {
+        let path = self.dir.path().join("authority/devices.json");
+        let mut devices: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let people = devices["people"].as_array_mut().unwrap();
+        people.iter_mut().find(|p| p["id"] == id).unwrap()["name"] = name.into();
+        self.write(&devices);
+    }
+
+    /// Stops it answering, as an outage does.
+    pub(crate) fn stop(&mut self) {
+        self.running = None;
+    }
+}
+
+/// Pairs the machine configured in `config` with the authority at `addr`, to host its herds on.
+fn host_on(config: &Path, addr: std::net::SocketAddr, fingerprint: [u8; 32]) {
+    let url = format!("https://{addr}");
+    let pin = crate::serve::hex(&fingerprint);
+    let client = serde_json::json!({
+        "url": url, "device": "desk", "token": "tok-desk", "pin": pin,
+    });
+    std::fs::create_dir_all(config.join("authority")).unwrap();
+    std::fs::write(config.join("authority/client.json"), client.to_string()).unwrap();
+    crate::config::set_hosted_authority(&config.join("config.toml"), &url).unwrap();
+}
+
+/// A remote authority that hangs up on every read of its people, and counts them.
+pub(crate) struct HangsUp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl HangsUp {
+    /// One that the machine configured in `config` hosts its herds on.
+    pub(crate) fn hosting(config: &Path) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        host_on(config, listener.local_addr().unwrap(), [0; 32]);
+        let reads = HangsUp(Default::default());
+        let count = reads.0.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // Before the hang-up that ends the read, so its reader sees it counted.
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        reads
+    }
+
+    pub(crate) fn reads(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Owners `alice`, the first, and `dana`; operator `bob`, with a linked login; `carol`, removed.
+pub(crate) fn cloud_people() -> serde_json::Value {
+    serde_json::json!([
+        {"id": "p-alice", "name": "alice", "role": "owner"},
+        {"id": "p-dana", "name": "dana", "role": "owner", "github": "dana-gh"},
+        {"id": "p-bob", "name": "bob", "role": "operator", "github": "bob-gh"},
+        {"id": "p-carol", "name": "carol", "role": "operator", "removed_at": "2026-12-17T20:00:00Z"},
+    ])
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

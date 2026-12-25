@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::ShepherdRecord;
 use crate::away::{Away, Wait, waiting_line};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
-use crate::herd::{AddRequest, Paths, Queue, holds_slot, lead_switches, members, queue, resolve};
+use crate::herd::{AddRequest, Paths, Planned, Queue, holds_slot, lead_switches, members, queue};
 use crate::herdr::Herdr;
 use crate::host_loop::requests::{Done, Request, Unanswered};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
@@ -60,7 +60,7 @@ pub struct FeedRequest<'a> {
     /// The lead a broker runs this feed for, which no pane names.
     pub lead: Option<ForLead>,
     /// Whose request this feed is; `None` is the host's own person.
-    pub requester: Option<crate::requester::Requester>,
+    pub requester: Option<crate::requester::Asker>,
     /// Asked only when the herd's `[worker] sandbox` is on.
     pub sandbox: crate::sandbox::Probe,
     /// Where a card's Git LFS locks are taken (D299).
@@ -226,6 +226,8 @@ pub fn feed(
 
     let waits = crate::lock_wait::LockWaits::of(paths, &req.herd);
     let probed = std::cell::OnceCell::new();
+    let asker = (req.requester.clone())
+        .unwrap_or_else(|| crate::requester::Asker::host(paths.config_dir()));
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
     let mut said_down = false;
@@ -253,7 +255,6 @@ pub fn feed(
             req.sandbox,
             template,
             params,
-            req.requester.clone(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -405,7 +406,7 @@ pub fn feed(
             ledger,
             req.mailboxes,
             paths,
-            &spawn_req,
+            &spawn_req.asked_by(&asker),
             inherited_workspace,
             &probe,
         );
@@ -913,9 +914,9 @@ fn unclaimed(
             continue;
         }
         if user_of_worktree(&users, &request).is_some() {
-            held.push(request.name);
+            held.push(request.name.clone());
         } else if !refused(&request)? {
-            names.push(request.name);
+            names.push(request.name.clone());
         }
     }
     Ok((names, held))
@@ -940,7 +941,7 @@ pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> Listed {
         }
         match planned(paths, queue, herd, task) {
             Ok(request) => {
-                listed.names.insert(request.name);
+                listed.names.insert(request.name.clone());
             }
             Err(_) => listed.unresolved = true,
         }
@@ -949,10 +950,10 @@ pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> Listed {
 }
 
 /// The request that would start `task`'s member, for reading, not spawning.
-fn planned(paths: &Paths, queue: &Queue, herd: &str, task: &str) -> Result<SpawnRequest> {
+fn planned(paths: &Paths, queue: &Queue, herd: &str, task: &str) -> Result<Planned> {
     let (template, params) = task_params(queue, task)?;
     let blocked = |_: &Path| Ok(crate::sandbox::Sockets::Blocked);
-    task_request(paths, herd, Duration::ZERO, blocked, template, params, None)
+    task_request(paths, herd, Duration::ZERO, blocked, template, params)
 }
 
 struct Reaped {
@@ -2040,9 +2041,8 @@ fn task_request(
     sandbox: crate::sandbox::Probe,
     template: &str,
     params: Vec<String>,
-    requester: Option<crate::requester::Requester>,
-) -> Result<crate::spawn::SpawnRequest> {
-    let request = resolve(
+) -> Result<Planned> {
+    let request = crate::herd::planned(
         paths,
         &AddRequest {
             herd: herd.into(),
@@ -2053,7 +2053,7 @@ fn task_request(
             return_pane: None,
             focus: false,
             sandbox,
-            requester,
+            requester: None,
         },
     )?;
     validate_name(&request.name).context("name")?;
@@ -2333,10 +2333,10 @@ mod tests {
                         req.sandbox,
                         template,
                         params,
-                        None,
                     )
                     .unwrap()
                     .worktree
+                    .clone()
                 })
                 .collect()
         }
@@ -2622,6 +2622,35 @@ mod tests {
         let open: Vec<_> = herds[0].open.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(open, ["zpr-1"]);
         assert_ne!(herds[0].open[0].started, "2026-11-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_feed_reads_a_remote_authoritys_people_once_for_all_it_starts_and_planning_never() {
+        let setup = Setup::new("seq 1 5", 2);
+        let paths = setup.paths();
+        let remote = crate::test_fakes::HangsUp::hosting(paths.config_dir());
+        let queue = crate::herd::queue(&paths, "prs").unwrap();
+        let tasks = "1\n2\n3\n4\n5\n";
+        let mut ledger = MemLedger::default();
+
+        assert_eq!(listed(&paths, &queue, "prs", tasks).names.len(), 5);
+        let found = claimable(&ledger, &paths, &queue, "prs", &[], tasks).unwrap();
+        assert_eq!(found.count, 5);
+        let blocked: sandbox::Probe = |_| Ok(crate::sandbox::Sockets::Blocked);
+        let ready = startable(&ledger, &paths, &queue, "prs", tasks, blocked).unwrap();
+        assert_eq!(ready.names.len(), 2);
+        setup.feed(&herdr(), &mut ledger, true).unwrap();
+        assert_eq!(remote.reads(), 0);
+
+        let fed = setup.feed(&herdr(), &mut ledger, false).unwrap();
+        assert_eq!(
+            fed.lines.last().unwrap(),
+            "prs: 0 retired, 2 added, 3 skipped, 0 errors"
+        );
+        assert_eq!(remote.reads(), 1);
+
+        setup.feed(&herdr(), &mut ledger, false).unwrap();
+        assert_eq!(remote.reads(), 1, "a feed with no free slot starts nothing");
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod http;
 mod identity;
 mod join;
 mod journal;
+mod people;
 mod phone;
 mod socket;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use join::{
     paired_device, paired_url, pairing_key,
 };
 pub use journal::{JournaledLog, is_served};
+pub use people::{RemotePeople, remote_people};
 pub use phone::{lan_ip, phone_url, qr};
 use trust::Refused;
 #[cfg(test)]
@@ -282,6 +284,13 @@ impl Shared {
                 let listing = json!({
                     "herds": herds, "self_hosted": true, "published_by": published_by, "now": now,
                 });
+                http::reply_json(stream, 200, &listing);
+                Ok(None)
+            }
+            ("GET", ["v1", "people"]) => {
+                let people = self.trust.people().map_err(internal)?;
+                let people: Vec<Person> = people.into_iter().map(|view| view.person).collect();
+                let listing = json!({"people": people, "you": holder.person});
                 http::reply_json(stream, 200, &listing);
                 Ok(None)
             }

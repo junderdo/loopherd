@@ -315,7 +315,7 @@ pub struct Caller {
     /// When the broker's request was made; `None` run directly.
     pub requested: Option<SystemTime>,
     /// Whose request `serve` runs this for; `None` is the host's own person.
-    pub requester: Option<crate::requester::Requester>,
+    pub requester: Option<crate::requester::Asker>,
 }
 
 /// Takes an operation's output as it is made.
@@ -1174,7 +1174,7 @@ fn feed(
 }
 
 fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> Result<i32> {
-    let planned = crate::herd::resolve(ctx.paths, req)?;
+    let planned = crate::herd::planned(ctx.paths, req)?;
     if let Some(why) = ctx.guard().spawn_refusal(&planned, &*ctx.ledger)? {
         bail!("refused: {why}");
     }

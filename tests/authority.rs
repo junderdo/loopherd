@@ -887,6 +887,48 @@ fn start_hosting(laptop: &Machine) -> Served {
 }
 
 #[test]
+fn a_host_on_a_remote_authority_lists_its_people_and_names_a_keeper_by_their_id_even_once_its_down()
+{
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let (_, err, code) = desktop.run(&["pair", "--person", "alice"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let laptop = desktop_with_a_herd();
+    drop(hosting_on(&laptop, &desktop, &url));
+    let devices = read_json(&desktop.config().join("authority/devices.json"));
+    let id = |name: &str| {
+        let people = devices["people"].as_array().unwrap();
+        let person = people.iter().find(|p| p["name"] == name).unwrap();
+        person["id"].as_str().unwrap().to_string()
+    };
+    let (dana, alice) = (id("dana"), id("alice"));
+    std::fs::write(
+        laptop.config().join("herds/alpha.toml"),
+        format!("repo = \"/r\"\nkeeper = {alice:?}\n"),
+    )
+    .unwrap();
+
+    let listed = format!("{dana}  dana  owner\n{alice}  alice  operator\n");
+    let (said, err, code) = laptop.run(&["people"], "");
+    assert_eq!((said.as_str(), err.as_str()), (listed.as_str(), ""));
+    assert_eq!(code, Some(0));
+    let (herds, _, _) = laptop.run_loopherd(&["herds"], "");
+    assert!(herds.contains("\n  keeper alice"), "{herds}");
+
+    drop(served);
+
+    let (said, err, code) = laptop.run(&["people"], "");
+    assert_eq!((said, code), (listed, Some(0)));
+    assert!(
+        err.starts_with("loopherd authority: showing the people last read from ")
+            && err.contains("the authority is unreachable"),
+        "{err}"
+    );
+    let (herds, _, _) = laptop.run_loopherd(&["herds"], "");
+    assert!(herds.contains("\n  keeper alice"), "{herds}");
+}
+
+#[test]
 fn a_herd_a_laptop_hosts_on_the_desktops_serve_reads_as_on_the_laptop_and_starts_nothing_elsewhere()
 {
     let desktop = Machine::new();

@@ -5,17 +5,19 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::serve::{Person, Role, Trust, person_by_name_or_id};
+use crate::serve::{Person, RemotePeople, Role, Trust, person_by_name_or_id, remote_people};
 
-/// The people on the authority this machine hosts, read to resolve keepers.
+/// The people of the authority this machine's herds are on, read to resolve keepers and requesters.
 pub struct Roster {
     people: Vec<Person>,
+    /// The ID of the person this machine acts as, where a remote authority said.
+    own: Option<String>,
 }
 
-/// Who keeps a herd, as seen from the host, whose own CLI is the owner person's (D278 item 2).
+/// Who keeps a herd, as seen from the host, whose own CLI is its own person's (D278 item 2).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Keeper {
-    /// The owner person: the host's own shepherd acts.
+    /// The host's own person: the host's own shepherd acts.
     Here,
     /// Another person, by name: the host's shepherd watches but doesn't act.
     Elsewhere(String),
@@ -26,9 +28,25 @@ pub enum Keeper {
 }
 
 impl Roster {
-    /// The people in `config_dir`'s `authority/devices.json`; none when the machine has never paired.
+    /// The people of the remote authority `config_dir` hosts its herds on (D496); else those in
+    /// its own `authority/devices.json`, none when the machine has never paired.
     pub fn read(config_dir: &Path) -> Result<Roster> {
+        match Roster::remote(config_dir) {
+            Some(roster) => Ok(roster),
+            None => Roster::local(config_dir),
+        }
+    }
+
+    /// The people in `config_dir`'s own `authority/devices.json`.
+    pub fn local(config_dir: &Path) -> Result<Roster> {
         Roster::of(&Trust::at(config_dir.join("authority")))
+    }
+
+    /// The people of the remote authority `config_dir` hosts its herds on, if it hosts them on
+    /// one whose people are known.
+    pub fn remote(config_dir: &Path) -> Option<Roster> {
+        let RemotePeople { people, you, .. } = remote_people(config_dir)?;
+        Some(Roster { people, own: you })
     }
 
     /// The people `trust` holds.
@@ -38,35 +56,35 @@ impl Roster {
             .into_iter()
             .map(|view| view.person)
             .collect();
-        Ok(Roster { people })
+        Ok(Roster { people, own: None })
     }
 
-    /// Whom a herd file's `keeper` names; `None` is the owner person, as is
+    /// Whom a herd file's `keeper` names; `None` is the host's own person, as is
     /// `$USER`'s name before the authority has made the owner from it.
     pub fn keeper(&self, setting: Option<&str>) -> Keeper {
         let Some(named) = setting else {
             return Keeper::Here;
         };
-        let owner = self.owner();
+        let own = self.own();
         let is_default = || named.eq_ignore_ascii_case(&crate::serve::default_person_name());
         match person_by_name_or_id(&self.people, named) {
             Some(person) if person.removed_at.is_some() => Keeper::Removed(person.name.clone()),
-            Some(person) if owner.is_some_and(|o| o.id == person.id) => Keeper::Here,
+            Some(person) if own.is_some_and(|o| o.id == person.id) => Keeper::Here,
             Some(person) => Keeper::Elsewhere(person.name.clone()),
-            None if owner.is_none() && is_default() => Keeper::Here,
+            None if own.is_none() && is_default() => Keeper::Here,
             None => Keeper::Unknown(named.to_string()),
         }
     }
 
     /// The person whose shepherd acts on a herd whose file names `setting` as
-    /// its `keeper`: the owner person while that names no one still here.
+    /// its `keeper`: the host's own person while that names no one still here.
     pub fn acting_keeper(&self, setting: Option<&str>) -> Option<&Person> {
         match self.keeper(setting) {
             Keeper::Elsewhere(name) => self
                 .people
                 .iter()
                 .find(|p| p.name == name && p.removed_at.is_none()),
-            Keeper::Here | Keeper::Unknown(_) | Keeper::Removed(_) => self.owner(),
+            Keeper::Here | Keeper::Unknown(_) | Keeper::Removed(_) => self.own(),
         }
     }
 
@@ -76,10 +94,20 @@ impl Roster {
         present.count().max(1)
     }
 
-    fn owner(&self) -> Option<&Person> {
-        self.people
-            .iter()
-            .find(|p| p.role == Role::Owner && p.removed_at.is_none())
+    /// The person whose ID is `id`, removed or not.
+    pub fn person(&self, id: &str) -> Option<&Person> {
+        self.people.iter().find(|p| p.id == id)
+    }
+
+    /// The person the host's own commands act as: the one a remote authority says its device
+    /// belongs to, else the owner person, the first owner not removed (D278 item 2).
+    pub fn own(&self) -> Option<&Person> {
+        let said = self.own.as_deref().and_then(|id| self.person(id));
+        said.or_else(|| {
+            self.people
+                .iter()
+                .find(|p| p.role == Role::Owner && p.removed_at.is_none())
+        })
     }
 }
 
@@ -112,7 +140,10 @@ impl Keeper {
 mod tests {
     use std::time::SystemTime;
 
+    use serde_json::json;
+
     use super::*;
+    use crate::test_fakes::{RemoteAuthority, cloud_people};
 
     struct Authority {
         dir: tempfile::TempDir,
@@ -232,5 +263,107 @@ mod tests {
             .unwrap();
 
         assert_eq!(authority.roster().people(), 2);
+    }
+
+    /// A machine hosting its herds on a remote authority as `own`'s device, and that authority.
+    fn hosting_as(own: &str) -> (tempfile::TempDir, RemoteAuthority) {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = RemoteAuthority::hosting(dir.path(), cloud_people(), own);
+        (dir, remote)
+    }
+
+    fn keeper(dir: &tempfile::TempDir, named: &str) -> Keeper {
+        Roster::read(dir.path()).unwrap().keeper(Some(named))
+    }
+
+    #[test]
+    fn a_host_on_a_remote_authority_resolves_keepers_from_that_authoritys_people() {
+        let (dir, _remote) = hosting_as("p-alice");
+
+        assert_eq!(keeper(&dir, "bob"), Keeper::Elsewhere("bob".into()));
+        assert_eq!(keeper(&dir, "p-bob"), Keeper::Elsewhere("bob".into()));
+        assert_eq!(keeper(&dir, "carol"), Keeper::Removed("carol".into()));
+        assert_eq!(keeper(&dir, "zed"), Keeper::Unknown("zed".into()));
+        assert_eq!(Roster::read(dir.path()).unwrap().people(), 3);
+    }
+
+    #[test]
+    fn on_a_remote_authority_the_person_whose_device_hosts_keeps_here_not_its_first_owner() {
+        let (dir, _remote) = hosting_as("p-dana");
+
+        assert_eq!(keeper(&dir, "dana"), Keeper::Here);
+        assert_eq!(keeper(&dir, "alice"), Keeper::Elsewhere("alice".into()));
+        assert_eq!(Roster::read(dir.path()).unwrap().keeper(None), Keeper::Here);
+    }
+
+    #[test]
+    fn a_login_a_removed_person_had_names_the_current_person_with_it() {
+        let person = |id: &str, name: &str| json!({"id": id, "name": name, "role": "operator"});
+        let mut left = person("p-2", "bob");
+        left["removed_at"] = json!("2026-12-17T20:00:00Z");
+        let mut gone = person("p-4", "carol");
+        gone["removed_at"] = json!("2026-12-17T20:00:00Z");
+        let owner = json!({"id": "p-1", "name": "alice", "role": "owner"});
+        let people = json!([owner, left, person("p-3", "bob"), gone]);
+        let dir = tempfile::tempdir().unwrap();
+        let _remote = RemoteAuthority::hosting(dir.path(), people, "p-1");
+
+        for named in ["bob", "Bob", "p-3"] {
+            assert_eq!(keeper(&dir, named), Keeper::Elsewhere("bob".into()));
+        }
+        assert_eq!(keeper(&dir, "p-2"), Keeper::Removed("bob".into()));
+        assert_eq!(keeper(&dir, "carol"), Keeper::Removed("carol".into()));
+        let roster = Roster::read(dir.path()).unwrap();
+        assert_eq!(roster.acting_keeper(Some("bob")).unwrap().id, "p-3");
+    }
+
+    #[test]
+    fn a_keeper_named_by_id_survives_a_login_rename_and_one_named_by_login_does_not() {
+        let (dir, remote) = hosting_as("p-alice");
+        remote.rename("p-bob", "robert");
+
+        assert_eq!(keeper(&dir, "p-bob"), Keeper::Elsewhere("robert".into()));
+        assert_eq!(keeper(&dir, "bob"), Keeper::Unknown("bob".into()));
+    }
+
+    #[test]
+    fn the_last_people_read_are_used_while_the_remote_authority_cant_be_reached() {
+        let (dir, mut remote) = hosting_as("p-dana");
+        Roster::read(dir.path()).unwrap();
+        remote.stop();
+
+        assert_eq!(keeper(&dir, "bob"), Keeper::Elsewhere("bob".into()));
+        assert_eq!(keeper(&dir, "dana"), Keeper::Here);
+        assert_eq!(Roster::read(dir.path()).unwrap().people(), 3);
+    }
+
+    #[test]
+    fn with_no_people_ever_read_from_the_remote_authority_the_local_ones_are_used() {
+        let (dir, mut remote) = hosting_as("p-dana");
+        remote.stop();
+
+        assert_eq!(keeper(&dir, "bob"), Keeper::Unknown("bob".into()));
+        assert_eq!(Roster::read(dir.path()).unwrap().people(), 1);
+    }
+
+    #[test]
+    fn people_kept_from_one_authority_are_not_another_ones() {
+        let (dir, mut remote) = hosting_as("p-dana");
+        Roster::read(dir.path()).unwrap();
+        remote.stop();
+        let config = dir.path().join("config.toml");
+        crate::config::set_hosted_authority(&config, "https://127.0.0.1:1").unwrap();
+
+        assert_eq!(keeper(&dir, "bob"), Keeper::Unknown("bob".into()));
+    }
+
+    #[test]
+    fn a_joined_machine_reads_no_people_from_its_authority() {
+        let (dir, _remote) = hosting_as("p-dana");
+        let config = dir.path().join("config.toml");
+        let url = crate::config::hosted_authority(&config).unwrap().unwrap();
+        std::fs::write(&config, format!("authority = {url:?}\n")).unwrap();
+
+        assert_eq!(keeper(&dir, "bob"), Keeper::Unknown("bob".into()));
     }
 }
