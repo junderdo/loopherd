@@ -2517,31 +2517,62 @@ fn broker_check_reading(
     ))
 }
 
-/// Warns of requests `lead`'s broker answered but keeps failing to remove.
-fn stuck_check(paths: &Paths, lead: &str) -> Option<Check> {
+/// Warns of requests `lead`'s broker took up but keeps failing to remove.
+fn stuck_check(paths: &Paths, lead: &str) -> Vec<Check> {
     let stuck = crate::broker::stuck_requests(paths, lead);
-    let shown = stuck
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let (count, it, its, they) = match stuck.len() {
-        0 => return None,
-        1 => ("1 request".to_string(), "it", "the reply", "it is"),
-        n => (format!("{n} requests"), "them", "their replies", "they are"),
+    let count = |stuck: &[PathBuf]| match stuck.len() {
+        1 => "1 request".to_string(),
+        n => format!("{n} requests"),
     };
-    let kept = humantime::format_duration(crate::broker::REPLY_KEPT);
-    Some(warning(
-        &format!("broker {lead}"),
-        format!(
-            "{lead}'s broker answered {count} over {kept} ago but can't remove {it}, so it keeps \
-             {its} and tries again each round: {shown}"
-        ),
-        format!(
-            "close what holds {it} open, such as a virus scanner, or delete {it} by hand, as \
-             {they} answered already"
-        ),
-    ))
+    let shown = |stuck: &[PathBuf]| {
+        let shown: Vec<_> = stuck
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        shown.join(", ")
+    };
+    let mut checks = vec![];
+    if !stuck.answered.is_empty() {
+        let (it, its, they) = match stuck.answered.len() {
+            1 => ("it", "the reply", "it is"),
+            _ => ("them", "their replies", "they are"),
+        };
+        let kept = humantime::format_duration(crate::broker::REPLY_KEPT);
+        checks.push(warning(
+            &format!("broker {lead}"),
+            format!(
+                "{lead}'s broker answered {} over {kept} ago but can't remove {it}, so it keeps \
+                 {its} and tries again each round: {}",
+                count(&stuck.answered),
+                shown(&stuck.answered)
+            ),
+            format!(
+                "close what holds {it} open, such as a virus scanner, or delete {it} by hand, as \
+                 {they} answered already"
+            ),
+        ));
+    }
+    if !stuck.unanswered.is_empty() {
+        let (it, never_run) = match stuck.unanswered.len() {
+            1 => ("it", "it never runs"),
+            _ => ("them", "they never run"),
+        };
+        checks.push(warning(
+            &format!("broker {lead}"),
+            format!(
+                "{lead}'s broker started {} longer ago than a lead waits for an answer, and has \
+                 neither answered nor removed {it}: {}",
+                count(&stuck.unanswered),
+                shown(&stuck.unanswered)
+            ),
+            format!(
+                "check that the broker can write {}, and close what holds {it} open, such as a \
+                 virus scanner, or delete {it} by hand; {never_run} again, but may have partly run",
+                stuck.replies.display()
+            ),
+        ));
+    }
+    checks
 }
 
 fn pause_checks(paths: &Paths, paused: &dyn Paused, only: Option<&str>) -> Vec<Check> {
@@ -6936,6 +6967,52 @@ mod tests {
                  close what holds it open, such as a virus scanner, or delete it by hand, as \
                  it is answered already",
                 requests.join("0-001.json").display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_request_started_past_its_leads_wait_and_never_answered_is_warned_about() {
+        let mut m = machine(&ALL);
+        let (_held, lock, current) = lead_on_an_earlier_build(&mut m);
+        std::fs::write(&lock, current).unwrap();
+        let requests = crate::broker::requests_dir(m.paths(), "lead-h");
+        let replies = crate::broker::dir(m.paths()).join("lead-h/replies");
+        std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        let tell = r#"{"op":{"tell":{"name":"lh-1","text":"hi"}}}"#;
+        let gate = r#"{"op":{"gate":{"rev":"abc1234"}}}"#;
+        let (minutes, hours) = (60, 60 * 60);
+        for (id, request, started_ago) in [
+            ("0-001", tell, 20 * minutes),
+            ("0-002", tell, 5 * minutes),
+            // A gate still running looks the same until its lead would have given up on it.
+            ("0-003", gate, 20 * minutes),
+            ("0-004", gate, 7 * hours),
+            ("0-005", "unreadable", 20 * minutes),
+            ("0-006", tell, 7 * hours),
+        ] {
+            std::fs::write(requests.join(format!("{id}.json")), request).unwrap();
+            let mark = std::fs::File::create(replies.join(format!("{id}.started"))).unwrap();
+            mark.set_modified(std::time::SystemTime::now() - Duration::from_secs(started_ago))
+                .unwrap();
+        }
+        // Answered just now, so its removal may yet succeed.
+        std::fs::write(replies.join("0-006.json"), "{}").unwrap();
+
+        let brokers = broker_problems(&m);
+
+        assert_eq!(
+            brokers,
+            [format!(
+                "warning broker lead-h: lead-h's broker started 2 requests longer ago than a lead \
+                 waits for an answer, and has neither answered nor removed them: {}, {}; fix: \
+                 check that the broker can write {}, and close what holds them open, such as a \
+                 virus scanner, or delete them by hand; they never run again, but may have partly \
+                 run",
+                requests.join("0-001.json").display(),
+                requests.join("0-004.json").display(),
+                replies.display()
             )]
         );
     }
