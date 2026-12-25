@@ -505,6 +505,7 @@ says; it checks open PRs.
 | [D494](decisions/D494.md) | Amends D439 (LH-1677): doctor and the watch list this git user's LFS locks without holding the lock ledger's lock, so a slow lock server no longer makes a gate or feed fail as busy; a listed lock with no ledger entry is reported only if a second listing, after the ledger was read, still shows it. |
 | [D495](decisions/D495.md) | From LH-1687, keeps D431's `land` refusal and amends D369 item 4: `after_merge` runs on the machine that reaps the member, also for a merge by hand; a joined lead still can't land for a host with no lead, and `land` says when the herd's host has none either; a dead, unretired lead holds its host's members' landing until it is revived or retired, or a person merges by hand. |
 | [D497](decisions/D497.md) | From LH-1706, keeps D333's rule: a `<lead>.restart` lock held with no live process recorded still makes revive warn and exit 1, as a restart yet to record its pid can't be told from a sandboxed lead's hold; one that records itself within about a second counts as running. |
+| [D498](decisions/D498.md) | From LH-1720, amends D72: a watch prints `<herd> failing  task "<task>": name: …` once for each listed task whose member name breaks the name rule, with no `recovered` line, and `out of work` ends `but for <n> tasks feed refuses` while such tasks are listed. |
 
 ## Emerging model
 
