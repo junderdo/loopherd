@@ -122,8 +122,9 @@ but runs none from a folder it writes: a relative `core.hooksPath`, or an
 absolute one that leads into the clone, gives way to the clone's own
 `.git/hooks` (a path written with `..` isn't fully covered). Any other
 absolute one stays. Hooks still run on the push with which `release` deletes
-origin's branch, on `loopherd update`'s pull of a source checkout, and in the
-commands a herd file names, such as `after_merge`
+origin's branch, on the git `loopherd update` runs in a source checkout,
+`--check` included, and in the commands a herd file names, such as
+`after_merge`
 ([D248](decisions/D248.md)).
 
 ## A herd across machines

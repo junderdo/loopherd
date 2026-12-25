@@ -76,7 +76,9 @@ installs, or finds nothing new, it runs the installed binary's
 upgrade and says herds weren't offered new features.
 
 After an update, restart `loopherd authority serve` and `loopherd host` on
-each machine that runs them, or the old binary keeps running.
+each machine that runs them, or the old binary keeps running. Update a laptop
+that [hosts its herds on another machine's
+`serve`](authority.md#host-on-a-remote-authority) together with that machine.
 
 ## Windows
 

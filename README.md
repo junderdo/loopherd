@@ -46,7 +46,8 @@ and nothing moves until someone notices. loopherd gives that job to agents:
   [authority](docs/authority.md). The herd's host serves it, a laptop
   pairs with it and runs members from the same queue, and a phone page
   steers it on the LAN, where an owner can message the shepherd and read its
-  replies. A laptop can also host herds of its own on the desktop's `serve`.
+  replies. Or a laptop can host its own herds on the desktop's `serve`, but
+  the phone can't message their shepherd yet.
 
 ## Is it for you?
 

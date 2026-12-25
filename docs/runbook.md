@@ -10,11 +10,12 @@ ask the human for. Point the lead's prompt at it too (see
 
 Leave out anything the skill already says: how to feed, watch, verify and
 retire members is the same in every project. So is recovering a restart that
-timed out: its error names `loopherd restart --resume-prompt-only <name>`,
-which sends only the handoff prompt to the cleared pane.
+timed out: its error names the command to run next, such as `loopherd restart
+--resume-prompt-only <name>`, which sends only the handoff prompt to the
+cleared pane.
 
 `loopherd herd rename <old> <new>` renames a finished herd and prints the
-steps left to you; the herd's name in this runbook is one to check.
+steps left to you; the herd's name in your runbook is one to check.
 
 ## Opening
 
