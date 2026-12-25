@@ -1306,6 +1306,8 @@ impl HerdRound<'_> {
                     passing.push(("source".into(), "source".into()));
                     let read = crate::feed::listed(self.paths, &queue, herd, &tasks);
                     let all_known = !read.unresolved;
+                    let misnamed = read.misnamed.len();
+                    failing.extend(self.misnamed(&read, fired));
                     listed = Some(read);
                     let Claimable {
                         names,
@@ -1323,7 +1325,7 @@ impl HerdRound<'_> {
                     let no_worker = !open(&entries, herd, holds_slot);
                     if queue.backlog.is_none() {
                         low = self.running_low(fired, &entries, claimable, 0, queue.low_at);
-                        out = fired.out_of_work(herd, &entries, no_task && no_worker);
+                        out = fired.out_of_work(herd, &entries, misnamed, no_task && no_worker);
                     }
                     if let Some(backlog) = &queue.backlog
                         && let Some(timeout) = budget.left()
@@ -1343,6 +1345,7 @@ impl HerdRound<'_> {
                                 out = fired.out_of_work(
                                     herd,
                                     &entries,
+                                    misnamed,
                                     no_task && unready == 0 && no_worker,
                                 );
                             }
@@ -1600,6 +1603,29 @@ impl HerdRound<'_> {
         }
     }
 
+    /// What fails, its key and why, for each task feed refuses as its member
+    /// name breaks the name rule. Ends the streak of each task that no longer
+    /// is one, with no `recovered` line: feed can start it, or it is gone.
+    fn misnamed(&self, listed: &Listed, fired: &mut Fired) -> Vec<(String, String, String)> {
+        let key = |task: &String| format!("task {task:?}");
+        let failing = format!("{} {} ", self.herd, line::FAILING);
+        let current: HashSet<String> = (listed.misnamed.keys())
+            .map(|task| format!("{failing}{}", key(task)))
+            .collect();
+        let streaks = format!("{failing}task \"");
+        let ended: Vec<String> = (fired.keys.iter())
+            .filter(|k| k.starts_with(&streaks) && !current.contains(*k))
+            .cloned()
+            .collect();
+        ended.iter().for_each(|key| fired.end(key));
+        (listed.misnamed.iter())
+            .map(|(task, error)| {
+                let why = format!("{task:?}: {}", printable(error));
+                ("task".into(), key(task), why)
+            })
+            .collect()
+    }
+
     /// The key of `name`'s `claimable` event in this round's fired file.
     fn claimable_key(&self, name: &str) -> String {
         let line = format!("{name} {}", line::CLAIMABLE);
@@ -1831,7 +1857,7 @@ impl Unled<'_> {
                 }
             }
             if led || open(&entries, &herd, holds_slot) {
-                self.fired.out_of_work(&herd, &entries, false);
+                self.fired.out_of_work(&herd, &entries, 0, false);
             }
             let attended = open(&entries, &herd, |e| e.attended.is_some());
             if in_scope && led && attended && unwatched_twice {
@@ -2335,7 +2361,8 @@ fn run_member_check_with<T>(
 /// A [`RESUMED`] line forgets the claimable keys above it, so a card announced
 /// before a pause is announced again after resume, and a `recovered` key
 /// forgets its `failing` one, so the next failure is announced again. A
-/// `<key> ended` line forgets the `running low` or `out of work` streak keyed `<key>`.
+/// `<key> ended` line forgets the streak keyed `<key>`, such as `running low`,
+/// `out of work` or a misnamed task's `failing`.
 struct Fired {
     mailboxes: std::sync::Arc<dyn Mailboxes>,
     /// `watch-<lead>` or the shepherd's `watch`.
@@ -2533,14 +2560,22 @@ impl Fired {
         }
     }
 
+    /// The `out of work` event while `out`, counting the `misnamed` tasks
+    /// feed refuses. Its key leaves out the count, as `running low`'s does.
     fn out_of_work(
         &mut self,
         herd: &str,
         entries: &BTreeMap<String, AgentRecord>,
+        misnamed: usize,
         out: bool,
     ) -> Option<Event> {
-        let line = format!("{herd} {}", line::OUT_OF_WORK);
-        self.since_newest_member(line.clone(), line, herd, entries, out)
+        let key = format!("{herd} {}", line::OUT_OF_WORK);
+        let line = match misnamed {
+            0 => key.clone(),
+            1 => format!("{key}  but for 1 task feed refuses"),
+            n => format!("{key}  but for {n} tasks feed refuses"),
+        };
+        self.since_newest_member(key, line, herd, entries, out)
     }
 
     /// A streak keyed `base` and the newest of `herd`'s members in `entries`,
@@ -2593,7 +2628,7 @@ struct Unwritten {
 /// herd, to each shepherd's fired file. Every key has a space in it, so no key reads as this.
 const RESUMED: &str = "resumed";
 
-/// Ends the `running low` or `out of work` key it follows in a fired file.
+/// Ends the streak whose key it follows in a fired file.
 const ENDED: &str = " ended";
 
 /// Marks, in the shepherd's fired file, a retired lead whose keys it took over.
@@ -8116,6 +8151,48 @@ mod tests {
 
         world.edit_herd(|h| h.replace("\"cat tasks\"", &format!("{source:?}")));
         assert_eq!(world.once("w9:p0").unwrap(), [failing]);
+    }
+
+    const BAD_NAME: &str =
+        "cards failing  task \"LH-2\": name: \"lh-LH-2\" must match [a-z][a-z0-9_-]{0,31}";
+
+    #[test]
+    fn a_task_whose_member_name_breaks_the_rule_wakes_the_lead_once_until_it_leaves_the_list() {
+        let world = Checked::new();
+        world.touch("tasks", "LH-2\nLH-2\n");
+        assert_eq!(world.once("w9:p0").unwrap(), [BAD_NAME]);
+        assert_eq!(world.once("w9:p0"), None, "woke twice in one streak");
+
+        world.touch("tasks", "LH-2\n3\n");
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-3 claimable"]);
+
+        world.touch("tasks", "3\n");
+        assert_eq!(world.once("w9:p0"), None, "woke on a task gone");
+        world.touch("tasks", "LH-2\n3\n");
+        assert_eq!(world.once("w9:p0").unwrap(), [BAD_NAME]);
+    }
+
+    #[test]
+    fn a_herd_left_with_only_tasks_feed_refuses_says_so_as_it_runs_out_of_work() {
+        let mut world = Checked::new();
+        world.touch("tasks", "LH-2\n");
+        assert_eq!(world.once("w9:p0").unwrap(), [BAD_NAME]);
+
+        world.retire("lh-1");
+        assert_eq!(
+            world.once("w9:p0").unwrap(),
+            ["cards out of work  but for 1 task feed refuses"]
+        );
+        assert_eq!(world.once("w9:p0"), None, "woke twice in one streak");
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unled_herds_task_whose_member_name_breaks_the_rule() {
+        let mut world = Checked::new();
+        world.retire("lead-cards");
+        world.touch("tasks", "LH-2\n");
+        assert_eq!(world.shepherd().unwrap(), [BAD_NAME]);
+        assert_eq!(world.shepherd(), None, "woke twice in one streak");
     }
 
     #[test]
