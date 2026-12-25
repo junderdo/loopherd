@@ -512,6 +512,9 @@ const TOO_SHORT: &str = "To trust this folder, first make the window taller";
 /// The trust dialog's last line, above the path a short pane scrolls it to.
 const FOOTER: &str = "enter to confirm \u{b7} esc to cancel";
 
+/// [`FOOTER`] without its cancel hint, which no captured Claude has drawn.
+const SHORT_FOOTER: &str = "enter to confirm";
+
 /// Whether `screen` shows Claude's dialog asking to trust its folder: its
 /// own lines, below the screen's last horizontal rule, so the phrase
 /// quoted in a transcript or another prompt's content doesn't count.
@@ -536,7 +539,11 @@ pub fn dialog_showing(screen: &str) -> bool {
 
 /// Whether `above`, all the screen shows over the dialog's scrolled path, ends
 /// in the dialog's footer, or is as much of the footer as the pane has room for.
+/// The short footer counts only as the whole last line, as other text may end in it.
 fn ends_in_footer(above: &[&str]) -> bool {
+    if above.last().is_some_and(|l| l.trim() == SHORT_FOOTER) {
+        return true;
+    }
     let above: Vec<&str> = above.iter().flat_map(|l| l.split_whitespace()).collect();
     let footer: Vec<&str> = FOOTER.split_whitespace().collect();
     above.ends_with(&footer) || footer.ends_with(&above)
@@ -1488,6 +1495,9 @@ mod tests {
             " enter to confirm \u{b7} esc\n to cancel\n Trusting: /\u{2026}ars] \u{2026}proj\n\n"
                 .to_string(),
             " to cancel\n Trusting: /\u{2026}ars] \u{2026}proj\n\n".to_string(),
+            " enter to confirm\n Trusting: /w/a\n".to_string(),
+            " \u{276f} No, exit\n enter to confirm\n Trusting: /w/proj/work\n trees/a\n"
+                .to_string(),
             " To trust this folder, first make the window taller\n".to_string(),
         ] {
             assert!(dialog_showing(&screen), "{screen}");
@@ -1517,6 +1527,9 @@ mod tests {
             format!(" Trusting: /w/a\n{rule}\n \u{276f} 1. Yes\n  2. No\n"),
             " some output\n Trusting: the cache to warm\n now running\n".to_string(),
             format!("{rule}\n Trusting: the cache to warm\n"),
+            " press enter to confirm\n Trusting: the cache to warm\n".to_string(),
+            " enter to confirm the run\n Trusting: the cache to warm\n".to_string(),
+            " enter to confirm\n some output\n Trusting: the cache to warm\n".to_string(),
             format!(
                 "{rule}\n Failing tests\n \u{276f} 1. Yes, proceed\n   \
                  2. No, continue without tests\n"
