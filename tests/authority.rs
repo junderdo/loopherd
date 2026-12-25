@@ -1629,6 +1629,53 @@ fn serve_refuses_on_a_machine_paired_with_another_authority_and_writes_no_owner_
     }
 }
 
+/// Leaves `machine` holding a pairing with another authority and a `config.toml` that doesn't parse.
+fn paired_with_a_broken_config(machine: &Machine) {
+    let authority = machine.config().join("authority");
+    std::fs::create_dir_all(&authority).unwrap();
+    let client = r#"{"url": "https://desk:7443", "device": "laptop", "token": "t", "pin": "00"}"#;
+    std::fs::write(authority.join("client.json"), client).unwrap();
+    std::fs::write(machine.config().join("config.toml"), "host = \n").unwrap();
+}
+
+#[test]
+fn serve_with_an_unreadable_config_refuses_on_a_paired_machine_and_writes_no_owner_token() {
+    let laptop = Machine::new();
+    paired_with_a_broken_config(&laptop);
+
+    // Only the first line is read before asserting, so a `serve` that wrongly starts can't hang the test.
+    let mut child = laptop
+        .command(&["serve", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut served = Served(child);
+    let mut said = String::new();
+    stderr.read_line(&mut said).unwrap();
+
+    assert!(
+        said.contains("this machine is paired with another authority"),
+        "{said}"
+    );
+    assert_eq!(served.0.wait().unwrap().code(), Some(1));
+    assert!(!laptop.config().join("authority/local.json").exists());
+}
+
+#[test]
+fn serve_with_an_unreadable_config_proceeds_on_a_machine_that_has_served() {
+    let desktop = Machine::new();
+    drop(serve(&desktop));
+    let local = desktop.config().join("authority/local.json");
+    assert!(local.exists());
+    paired_with_a_broken_config(&desktop);
+
+    let (_served, url) = serve(&desktop);
+
+    assert_eq!(read_json(&local)["url"], url);
+}
+
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
 #[cfg(unix)]
 fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
