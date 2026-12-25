@@ -146,8 +146,9 @@ one-line index row in `docs/wayfinding.md`. Pick its number as below.
 
 ### Picking a decision number
 
-Before choosing a number, list the D files on main and in open PRs (D480). Run
-`gh` as your herd's gh account, or as your own outside a herd:
+Before choosing a number, list the D files on main and in every open PR, other
+herds' included (D480). Run `gh` as your herd's gh account, or as your own
+outside a herd:
 
 ```bash
 git fetch origin
@@ -158,10 +159,13 @@ gh pr list --state open --limit 200 --json number,headRefName,files --jq '.[] | 
 - Take one past the highest number in either output. Leave a gap on main alone:
   an open PR may hold that number. The second list includes D files a PR only
   edits, which is harmless.
-- Run it again right after opening your PR, or after pushing a new D file to an
-  open one. If main or another open PR has your number too, whichever PR pushed
-  it later renumbers at once, without waiting for a merge conflict. If you can't
-  tell which did, the higher PR number renumbers.
+- Run it again right before pushing a new D file. If main or another open PR has
+  taken your number since, renumber before you push.
+- Run it once more right after opening your PR, or after pushing a new D file to
+  an open one: two members can both pass the check before either pushes. If main
+  or another open PR has your number too, whichever PR pushed it later renumbers
+  at once, without waiting for a merge conflict. If you can't tell which did,
+  the higher PR number renumbers.
 - Branch from main as usual. Stack your PR on another only when your decision
   builds on one that is still in that open PR: PRs here are squash-merged, so a
   stacked PR conflicts again when its parent merges, and it waits for the
