@@ -133,7 +133,7 @@ fn run_publish_step(repo: &Path) -> (std::process::Output, Option<String>) {
 fn the_publish_step_passes_the_scripts_notes_arguments_to_gh() {
     let repo = tempfile::tempdir().unwrap();
     fs::create_dir_all(repo.path().join("scripts")).unwrap();
-    fs::copy(NOTES_ARGS, repo.path().join("scripts/release-notes-args")).unwrap();
+    fakes::copied(NOTES_ARGS, repo.path().join("scripts/release-notes-args"));
     fs::create_dir_all(repo.path().join("docs/release-notes")).unwrap();
     fs::write(repo.path().join("docs/release-notes/v1.2.3.md"), "notes").unwrap();
     let (out, gh_args) = run_publish_step(repo.path());
@@ -156,17 +156,10 @@ fn a_missing_notes_script_fails_the_publish_step_before_gh_runs() {
 fn a_failing_notes_script_fails_the_publish_step_before_gh_runs() {
     let repo = tempfile::tempdir().unwrap();
     fs::create_dir_all(repo.path().join("scripts")).unwrap();
-    fs::write(
-        repo.path().join("scripts/release-notes-args"),
+    fakes::executable(
+        &repo.path().join("scripts/release-notes-args"),
         "#!/usr/bin/env bash\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let script = repo.path().join("scripts/release-notes-args");
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let (out, gh_args) = run_publish_step(repo.path());
     assert!(!out.status.success(), "{out:?}");
     assert_eq!(gh_args, None, "gh ran without notes arguments");
