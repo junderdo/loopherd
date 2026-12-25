@@ -179,6 +179,141 @@ fn hold(mailboxes: &dyn Mailboxes, pane: &str) -> Result<Held> {
     mailboxes.marks().hold("", &kind(pane), LOCK_TIMEOUT)
 }
 
+#[cfg(test)]
+mod portable_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::ledger::{AgentRecord, MemLedger, Role};
+    use crate::report::FileMailboxes;
+
+    fn lead(name: &str, pane: &str) -> AgentRecord {
+        AgentRecord {
+            started_by: None,
+            host: None,
+            name: name.into(),
+            pane_id: pane.into(),
+            env_pane_id: None,
+            env_pane_shell: None,
+            tab_id: None,
+            session_id: None,
+            repo: "/src/repo".into(),
+            worktree: None,
+            branch: None,
+            workspace: "w1".into(),
+            workspace_label: None,
+            claude_args: vec![],
+            prompt: None,
+            prompt_sent: true,
+            created: "2026-11-01T00:00:00Z".into(),
+            retired: false,
+            retired_at: None,
+            outcome: None,
+            released_at: None,
+            herd: Some("prs".into()),
+            shepherd: None,
+            template: None,
+            params: None,
+            socket: None,
+            process: None,
+            role: Some(Role::Lead),
+            attended: None,
+            no_slot: false,
+            fold: false,
+            after_merge: None,
+            merged_prs: Default::default(),
+            unsandboxed: None,
+            sockets_unblocked: None,
+            claude_config_dir: None,
+            earlier: vec![],
+            unknown: Default::default(),
+        }
+    }
+
+    fn at(s: &str) -> SystemTime {
+        humantime::parse_rfc3339(s).unwrap()
+    }
+
+    fn ask(dir: &Path) {
+        let question = Body::report(Kind::Question, "which DB?");
+        FileMailboxes::at(dir)
+            .append("lead-h", &Entry::new(at("2026-11-24T10:00:00Z"), question))
+            .unwrap();
+    }
+
+    fn waits(dir: &Path) -> bool {
+        wait(&FileMailboxes::at(dir), "lead-h").is_some()
+    }
+
+    fn answer(dir: &Path, pane: &str) {
+        let ledger = MemLedger(
+            [("lead-h".to_string(), lead("lead-h", pane))].into(),
+            vec![],
+        );
+        prompted(
+            &ledger,
+            &FileMailboxes::at(dir),
+            pane,
+            &[],
+            br#"{"prompt":"postgres"}"#,
+            at("2026-11-24T10:30:00Z"),
+        )
+        .unwrap();
+        let (entries, _) = FileMailboxes::at(dir).history("lead-h").unwrap();
+        assert_eq!(
+            entries.last(),
+            Some(&Entry::new(at("2026-11-24T10:30:00Z"), Body::Answered {}))
+        );
+    }
+
+    #[test]
+    fn a_question_waits_in_a_pane_whose_id_holds_a_colon_until_a_prompt_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        ask(dir.path());
+        mark(&FileMailboxes::at(dir.path()), "w2:p8", "lead-h").unwrap();
+        assert!(waits(dir.path()));
+
+        answer(dir.path(), "w2:p8");
+
+        assert!(!waits(dir.path()));
+        assert!(
+            marked_panes(&FileMailboxes::at(dir.path()), "lead-h")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_wait_marked_by_an_earlier_version_shows_until_a_prompt_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        ask(dir.path());
+        std::fs::write(dir.path().join(".awaiting-w2:p8"), "lead-h").unwrap();
+        assert!(waits(dir.path()));
+
+        answer(dir.path(), "w2:p8");
+
+        assert!(
+            marked_panes(&FileMailboxes::at(dir.path()), "lead-h")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_clears_a_mark_an_earlier_version_left() {
+        let dir = tempfile::tempdir().unwrap();
+        ask(dir.path());
+        std::fs::write(dir.path().join(".awaiting-w2:p8"), "lead-h").unwrap();
+
+        assert_eq!(started(&FileMailboxes::at(dir.path()), "lead-h"), None);
+
+        assert!(!waits(dir.path()));
+        assert!(!dir.path().join(".awaiting-w2:p8").exists());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use crate::report::FileMailboxes;

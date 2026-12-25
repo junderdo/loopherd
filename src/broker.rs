@@ -7756,7 +7756,7 @@ mod tests {
 
         let mark = reports.join(".awaiting-p-lead-h");
         assert_eq!(std::fs::read_to_string(mark).unwrap(), "lead-h");
-        assert!(!reports.join(".awaiting-w2:p1").exists());
+        assert!(!reports.join(".awaiting-w2%3Ap1").exists());
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
     }

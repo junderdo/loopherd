@@ -1504,8 +1504,8 @@ mod tests {
         assert_eq!(held.read().unwrap().as_deref(), Some("lead-h"));
         held.touch().unwrap();
         assert_eq!(held.read().unwrap().as_deref(), Some("lead-h"));
-        assert!(reports.join(".awaiting-w1:p1.lock").is_file());
-        assert!(!reports.join(".awaiting-w1:p1.new").exists());
+        assert!(reports.join(".awaiting-w1%3Ap1.lock").is_file());
+        assert!(!reports.join(".awaiting-w1%3Ap1.new").exists());
 
         let again = marks.hold("", "awaiting-w1:p1", Duration::from_millis(50));
         let err = format!("{:#}", again.err().unwrap());
@@ -1517,7 +1517,7 @@ mod tests {
         drop(held);
         let touched = marks.hold("", "pane-label-w1:p1", Duration::from_secs(2));
         touched.unwrap().touch().unwrap();
-        assert!(reports.join(".pane-label-w1:p1").is_file());
+        assert!(reports.join(".pane-label-w1%3Ap1").is_file());
     }
 
     #[test]
@@ -1552,12 +1552,11 @@ mod tests {
         let marks = authority.mailboxes().marks();
         let held = marks.hold("", "awaiting-w1:p1", Duration::from_secs(2));
         held.unwrap().write("lead-h").unwrap();
-        marks.create_new("", "awaiting-w1:p2").unwrap();
-        marks.create_new("lh-1", "awaiting-w1:p3").unwrap();
-        marks.create_new("", "pane-label-w1:p4").unwrap();
+        marks.write("", "awaiting-w1:p2", "lead-h").unwrap();
+        marks.write("lh-1", "awaiting-w1:p3", "lead-h").unwrap();
+        marks.write("", "pane-label-w1:p4", "lead-h").unwrap();
 
-        let mut named = marks.named("awaiting-").unwrap();
-        named.sort();
+        let named = marks.named("awaiting-").unwrap();
 
         assert_eq!(named, ["w1:p1", "w1:p2"]);
     }
