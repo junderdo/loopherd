@@ -610,6 +610,7 @@ pub fn watch(
             if lines.is_empty() && clock.elapsed() >= unled.next {
                 events = unled.run(ledger, scope, lock_poll(clock.now()), warn)?;
                 let paths = unled.paths;
+                let unled_members = unled.without_led_workers(ledger, &members)?;
                 let read = RefCell::new(BTreeMap::new());
                 let after = |herd: &str| {
                     let mut read = read.borrow_mut();
@@ -623,7 +624,7 @@ pub fn watch(
                     now: clock.now(),
                     watching: &lead_watching,
                 }
-                .events(&mut unled.fired, ledger, &members, &after)?;
+                .events(&mut unled.fired, ledger, &unled_members, &after)?;
                 for (herd, (_, problem)) in read.into_inner() {
                     let last = unled.bad_stalled_after.entry(herd).or_default();
                     warn_once(last, problem, warn);
@@ -1625,7 +1626,7 @@ fn open(
 }
 
 impl Unled<'_> {
-    /// The `lead saturated` streak of each in-scope herd with no open lead,
+    /// The `lead saturated` streak of each in-scope herd not [led](Unled::led),
     /// from its members, so a herd whose members all left still ends its streak.
     fn saturation(
         &mut self,
@@ -1647,7 +1648,7 @@ impl Unled<'_> {
             .collect();
         let mut events = vec![];
         for herd in herds {
-            if !scope.herd(&herd) || open(&entries, &herd, |e| e.may_be_lead()) {
+            if !scope.herd(&herd) || self.led(ledger, &herd)? {
                 continue;
             }
             let own: Vec<Member> = marked
@@ -1718,7 +1719,7 @@ impl Unled<'_> {
             let attended = open(&entries, &herd, |e| e.attended.is_some());
             if in_scope && led && attended && unwatched_twice {
                 unwatched_led.push(herd);
-            } else if in_scope && !led && !self.held_off(&entries, &herd) {
+            } else if in_scope && !led && !self.led(ledger, &herd)? {
                 unled.push(herd);
             }
         }
@@ -1737,6 +1738,7 @@ impl Unled<'_> {
             each,
         };
         let mut events = vec![];
+        let mut rounds = vec![];
         let mut attended = vec![];
         for herd in unwatched_led {
             let checks = match herd::member_checks(self.paths, &herd) {
@@ -1768,7 +1770,14 @@ impl Unled<'_> {
             let warned = self.rounds.entry(herd.clone()).or_default();
             // Its retired leads' keys are handed over already.
             let none = |_: &str| Ok(false);
-            events.extend(round.run(ledger, &mut self.fired, warned, &none, warn)?);
+            let said = round.run(ledger, &mut self.fired, warned, &none, warn)?;
+            rounds.push((herd, said));
+        }
+        // After every round, as each takes seconds, and a lead started meanwhile says these.
+        for (herd, said) in rounds {
+            if !self.led(ledger, &herd)? {
+                events.extend(said);
+            }
         }
         // Last, as the checks above take seconds, and a lead's watch armed meanwhile prints these.
         for (herd, streaks, merges) in attended {
@@ -1795,20 +1804,39 @@ impl Unled<'_> {
             .collect())
     }
 
-    /// Whether `herd`, with no open lead, still counts as led: a `loopherd lead`
+    /// Whether `herd` counts as led now: it has an open lead, a `loopherd lead`
     /// is starting one, or a retired lead not yet handed over keeps its watch
-    /// armed for a last wake. An unreadable lock doesn't, so it can't hold a herd off for good.
-    fn held_off(&self, entries: &BTreeMap<String, AgentRecord>, herd: &str) -> bool {
+    /// armed for a last wake. An unreadable lock doesn't count, so it can't
+    /// hold a herd off for good.
+    fn led(&self, ledger: &dyn Ledger, herd: &str) -> Result<bool> {
+        // Before the ledger, as a start that ends between the two reads has recorded its lead.
+        let starting = self.watch_locks.lead_starting(herd).unwrap_or(false);
+        let entries = ledger.entries()?;
         let armed = |lead: &AgentRecord| {
             let marker = format!("{} {HANDED_OVER} {}", lead.name, lead.created);
             !self.fired.keys.contains(&marker)
                 && !crate::revive::elsewhere(self.here.as_deref(), lead)
                 && self.watch_locks.running(&lead.name).unwrap_or(false)
         };
-        self.watch_locks.lead_starting(herd).unwrap_or(false)
+        Ok(starting
+            || open(&entries, herd, |e| e.may_be_lead())
             || (entries.values())
                 .filter(|e| e.retired && e.may_be_lead() && e.herd.as_deref() == Some(herd))
-                .any(armed)
+                .any(armed))
+    }
+
+    /// `members` without the workers of each herd that is [led](Unled::led) now.
+    fn without_led_workers(&self, ledger: &dyn Ledger, members: &[Member]) -> Result<Vec<Member>> {
+        let entries = ledger.entries()?;
+        let herd_of = |m: &Member| entries.get(&m.name).and_then(|e| e.herd.as_deref());
+        let mut led = HashMap::new();
+        for herd in members.iter().filter(|m| !m.lead).filter_map(herd_of) {
+            if !led.contains_key(herd) {
+                led.insert(herd, self.led(ledger, herd)?);
+            }
+        }
+        let kept = |m: &&Member| m.lead || !herd_of(m).is_some_and(|herd| led[herd]);
+        Ok(members.iter().filter(kept).cloned().collect())
     }
 
     /// Takes over the keys each retired lead of `herd` left, oldest spawn first
@@ -2888,7 +2916,14 @@ impl WatchLocks {
         fs::create_dir_all(&self.0).with_context(|| format!("create {}", self.0.display()))?;
         let path = self.lead_start_lock(herd);
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        Lock::wait(file, LEAD_START_WAIT).with_context(|| format!("lock {}", path.display()))
+        Lock::wait(file, LEAD_START_WAIT).map_err(|e| {
+            let held = e.kind() == io::ErrorKind::TimedOut;
+            let e = anyhow::Error::new(e).context(format!("lock {}", path.display()));
+            match held {
+                true => e.context(format!("another loopherd lead {herd} may be starting")),
+                false => e,
+            }
+        })
     }
 
     /// Whether a `loopherd lead` of `herd` is starting its lead now.
@@ -9800,6 +9835,163 @@ mod tests {
         );
         drop(starting);
         assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
+    }
+
+    /// A ledger whose reads run `then` with its records once the herd's source,
+    /// which makes `started`, has run.
+    struct OnceSourced<'a> {
+        ledger: std::cell::RefCell<MemLedger>,
+        started: PathBuf,
+        then: Box<dyn Fn(&mut MemLedger) + 'a>,
+    }
+
+    impl Ledger for OnceSourced<'_> {
+        fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+            let mut ledger = self.ledger.borrow_mut();
+            if self.started.exists() {
+                (self.then)(&mut ledger);
+            }
+            ledger.entries()
+        }
+        fn record(&mut self, _: AgentRecord) -> Result<()> {
+            unreachable!()
+        }
+        fn update(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+        ) -> Result<AgentRecord> {
+            unreachable!()
+        }
+        fn remove_herd(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&[String]) -> Result<()>,
+        ) -> Result<crate::ledger::RemovedHerd> {
+            unreachable!()
+        }
+        fn started(
+            &mut self,
+            _: &dyn crate::report::Mailboxes,
+            _: &str,
+            _: SystemTime,
+            _: bool,
+        ) -> Result<Option<String>> {
+            unreachable!()
+        }
+    }
+
+    impl Checked {
+        /// A shepherd's watch of the unled herd, `then` running on each ledger
+        /// read once its round has run the source.
+        fn shepherd_once_sourced(&self, then: impl Fn(&mut MemLedger)) -> Option<Vec<String>> {
+            self.edit_herd(|h| h.replace("cat tasks", "touch sourced; cat tasks"));
+            let ledger = OnceSourced {
+                ledger: MemLedger(self.ledger.0.clone(), vec![]).into(),
+                started: self.repo.path().join("sourced"),
+                then: Box::new(then),
+            };
+            let req = self.shepherd_request();
+            run(
+                &self.herdr,
+                &ledger,
+                &self.reports(),
+                &req,
+                &mut steps(|_| {}),
+            )
+        }
+    }
+
+    #[test]
+    fn a_lead_starting_during_the_shepherds_round_drops_its_events() {
+        let world = Checked::unled();
+        let locks = WatchLocks::in_dir(&world.reports());
+        let starting = std::cell::OnceCell::new();
+        let woke = world.shepherd_once_sourced(|_| {
+            starting.get_or_init(|| locks.hold_lead_start("cards").unwrap());
+        });
+        assert!(starting.get().is_some(), "the source never ran");
+        assert_eq!(woke, None);
+
+        drop(starting);
+        assert_eq!(
+            world.shepherd().unwrap(),
+            ["cards out of work"],
+            "a dropped event counted as said"
+        );
+    }
+
+    #[test]
+    fn a_lead_recorded_during_the_shepherds_round_drops_its_events() {
+        let world = Checked::unled();
+        let recorded = std::cell::Cell::new(false);
+        let woke = world.shepherd_once_sourced(|ledger| {
+            ledger.0.get_mut("lead-cards").unwrap().retired = false;
+            recorded.set(true);
+        });
+        assert!(recorded.get(), "the source never ran");
+        assert_eq!(woke, None);
+    }
+
+    /// Holds `cards` off as a starting lead does, then as its retired lead's
+    /// still armed watch does, giving each lock to `check`.
+    fn held_off_each_way(check: impl Fn(&dyn Fn(&Checked) -> Lock)) {
+        check(&|world| {
+            let locks = WatchLocks::in_dir(&world.reports());
+            locks.hold_lead_start("cards").unwrap()
+        });
+        check(&|world| hold_lead_watch(&world.reports(), "lead-cards"));
+    }
+
+    #[test]
+    fn a_held_off_herds_saturation_is_left_to_its_lead() {
+        held_off_each_way(|hold| {
+            let mut world = Checked::waiting_one_of_two();
+            world.retire("lead-cards");
+            let held = hold(&world);
+            world.shepherd();
+            assert_eq!(saturation_lines(world.shepherd()), Vec::<String>::new());
+
+            drop(held);
+            let started = saturation_lines(world.shepherd());
+            assert_eq!(started.len(), 1, "{started:?}");
+
+            // The retired lead is handed over by now, so only a start holds the herd off.
+            let locks = WatchLocks::in_dir(&world.reports());
+            let starting = locks.hold_lead_start("cards").unwrap();
+            world.herdr.set_status("lh-1", AgentStatus::Working);
+            assert_eq!(saturation_lines(world.shepherd()), Vec::<String>::new());
+            drop(starting);
+            assert_eq!(
+                saturation_lines(world.shepherd()),
+                ["cards lead no longer saturated"]
+            );
+        });
+    }
+
+    #[test]
+    fn a_held_off_herds_stalled_worker_is_left_to_its_lead() {
+        held_off_each_way(|hold| {
+            let mut world = parked();
+            world.retire("lead-cards");
+            let shepherd = |at: &str| {
+                run(
+                    &world.herdr,
+                    &world.ledger,
+                    &world.reports(),
+                    &world.shepherd_request(),
+                    &mut steps_from(at, |_| {}),
+                )
+            };
+            let held = hold(&world);
+            assert_eq!(shepherd("2026-11-01T09:31:00Z"), None);
+
+            drop(held);
+            assert_eq!(
+                shepherd("2026-11-01T09:32:00Z").unwrap(),
+                ["lh-1 stalled  paused 32m: 1 shell"]
+            );
+        });
     }
 
     #[test]
