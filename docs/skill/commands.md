@@ -131,7 +131,8 @@ refuses.
   with no `done`, `question` or `handoff` report since its last start, so a
   retire meant for an earlier run of the name can't kill a fresh one. The
   error says which; `--force` retires it anyway. A report before a revive
-  still counts, a member herdr doesn't list retires without a report, and
+  still counts, and so does a `done` or `question` before a handoff's
+  restart, but not the handoff it answered (D397). A member herdr doesn't list retires without a report, and
   an already-retired entry takes `--close` as before. It also refuses, naming
   `--force`, when herdr doesn't answer within 5s, answers with an error or
   a reply loopherd can't parse, or runs another session than the member's

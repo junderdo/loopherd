@@ -66,8 +66,10 @@ const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails when `name` isn't retired yet and herdr shows its agent working or
 /// blocked, or shows it at all while its mailbox in `mailboxes` has no done,
-/// question or handoff report since its last start, a revive or a restart
-/// after a handoff not counting: a retire meant for an earlier run would kill this one. `for_lead` leaves out the hints to pass
+/// question or handoff report since its last start: a retire meant for an
+/// earlier run would kill this one. A revive isn't such a start, nor is a
+/// restart after a handoff, but a handoff from before that restart is
+/// answered and doesn't count. `for_lead` leaves out the hints to pass
 /// --force or run it in another session, which a lead's broker can't take.
 pub fn refuse_unfinished(
     herdr: &dyn Herdr,
@@ -150,7 +152,9 @@ pub fn refuse_unfinished(
     let (entries, _) = mailboxes
         .history(name)
         .map_err(|e| e.context(format!("can't read {name}'s reports{force}")))?;
-    // A revive resumes the same conversation, and a handoff's restart the same run.
+    // A revive resumes the same conversation, and a handoff's restart the same run,
+    // though that restart answers any handoff before it.
+    let mut restarted = false;
     let reported = entries
         .iter()
         .enumerate()
@@ -159,11 +163,14 @@ pub fn refuse_unfinished(
             !matches!(e.body, Body::Start { resumed: false })
                 || crate::report::handoff_restart(&entries[..*i], &record.created)
         })
-        .any(|(_, e)| {
-            matches!(
-                e.body,
-                Body::Done { .. } | Body::Question { .. } | Body::Handoff { .. }
-            )
+        .any(|(_, e)| match e.body {
+            Body::Start { resumed: false } => {
+                restarted = true;
+                false
+            }
+            Body::Done { .. } | Body::Question { .. } => true,
+            Body::Handoff { .. } => !restarted,
+            _ => false,
         });
     if !reported {
         bail!(
@@ -4462,8 +4469,9 @@ mod tests {
     }
 
     #[test]
-    fn a_report_before_a_restart_that_followed_its_handoff_still_counts() {
-        for before_handoff in [Some(done()), None] {
+    fn a_done_or_question_before_a_restart_that_followed_its_handoff_still_counts() {
+        let question = crate::report::Body::Question { text: "?".into() };
+        for before_handoff in [done(), question] {
             let root = tempfile::tempdir().unwrap();
             let reports = tempfile::tempdir().unwrap();
             let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
@@ -4471,14 +4479,46 @@ mod tests {
             herdr.set_status("a", crate::herdr::AgentStatus::Idle);
             let m = reports.path();
             post(m, "a", "2026-10-31T09:00:01Z", started());
-            if let Some(report) = before_handoff.clone() {
-                post(m, "a", "2026-10-31T10:00:00Z", report);
-            }
+            post(m, "a", "2026-10-31T10:00:00Z", before_handoff.clone());
             post(m, "a", "2026-10-31T10:01:00Z", handoff());
             post(m, "a", "2026-10-31T10:02:00Z", started());
 
             refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false)
                 .unwrap_or_else(|e| panic!("{before_handoff:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_handoff_its_restart_answered_does_not_count_until_the_member_reports_again() {
+        let revived = crate::report::Body::Start { resumed: true };
+        for before_restart in [
+            vec![handoff()],
+            vec![handoff(), handoff()],
+            vec![handoff(), revived],
+            vec![handoff(), started(), handoff()],
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+            ledger.0.get_mut("a").unwrap().created = "2026-10-31T09:00:00Z".into();
+            herdr.set_status("a", crate::herdr::AgentStatus::Idle);
+            let m = reports.path();
+            post(m, "a", "2026-10-31T09:00:01Z", started());
+            for (i, body) in before_restart.iter().enumerate() {
+                post(m, "a", &format!("2026-10-31T10:0{i}:00Z"), body.clone());
+            }
+            post(m, "a", "2026-10-31T10:05:00Z", started());
+            let refuse = || refuse_unfinished(&herdr, &ledger, "a", &FileMailboxes::at(m), false);
+
+            let err = refuse().expect_err(&format!("{before_restart:?}"));
+
+            assert!(
+                err.to_string()
+                    .starts_with("herdr still shows a (idle) and it has no"),
+                "{before_restart:?}: {err}"
+            );
+            post(m, "a", "2026-10-31T10:06:00Z", handoff());
+            refuse().unwrap_or_else(|e| panic!("{before_restart:?}: {e}"));
         }
     }
 
