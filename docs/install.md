@@ -222,6 +222,10 @@ recorded rule you deleted stays deleted. `loopherd install-allows
 recorded rules still there. If `allows` is ever damaged, `install-allows`
 stops and changes nothing: fix the file, or move it aside and rerun. Without
 it, loopherd treats every allow rule already in your settings as yours.
+If a run fails and says `allows` still lists rules it didn't add, a rerun
+would take those for rules you deleted: run the `--remove` and install
+commands the error gives, in that order. That also brings back any recorded
+rule you had deleted.
 
 ## Agent types
 
