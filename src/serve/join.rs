@@ -166,6 +166,10 @@ fn refuse_running_members(members: &BTreeMap<String, AgentRecord>, url: &str) ->
     Ok(())
 }
 
+/// The fix for a joined machine whose pairing doesn't work: `pair` prints the join with its `--pin` (D370).
+pub const PAIR_AGAIN: &str = "pair again with the `loopherd authority join` command \
+                              the host's `loopherd authority pair` prints";
+
 /// This machine's pairing with the authority it joined, as [`join`] kept it.
 pub struct Joined {
     pub url: String,
@@ -187,7 +191,7 @@ struct Client {
 /// trusts and the key telling the authority apart.
 fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32])> {
     let path = config_dir.join("authority").join("client.json");
-    client_in(&path, "run `loopherd authority join` again")
+    client_in(&path, PAIR_AGAIN)
 }
 
 /// The pairing kept in `path`, `fix` saying what to do when it can't be read.

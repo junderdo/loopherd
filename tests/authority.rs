@@ -1106,9 +1106,10 @@ impl TestRoot {
         std::fs::write(machine.roots(), self.0.pem()).unwrap();
     }
 
-    /// Gives `desktop`'s `serve` a fresh certificate for 127.0.0.1 signed by this root.
+    /// Gives `desktop`'s `serve` a fresh certificate signed by this root, valid only for
+    /// 127.0.0.1, the name tests join by, so a check against any other name fails.
     fn certify(&self, desktop: &Machine) {
-        self.certify_as(desktop, &["localhost", "127.0.0.1"]);
+        self.certify_as(desktop, &["127.0.0.1"]);
     }
 
     /// Gives `desktop`'s `serve` a fresh certificate for `names` signed by this root.
@@ -1174,7 +1175,7 @@ fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
             let Ok(server) = TcpStream::connect(&served) else {
                 continue;
             };
-            let name = ServerName::try_from("localhost").unwrap();
+            let name = ServerName::try_from("127.0.0.1").unwrap();
             let from_client = ServerConnection::new(shown.clone()).unwrap();
             let to_server = ClientConnection::new(trusting.clone(), name).unwrap();
             std::thread::spawn(move || {

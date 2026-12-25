@@ -4698,7 +4698,7 @@ fn run_doctor(
                 name: "gh account".into(),
                 status: doctor::Status::Warning,
                 detail: format!("not checked: {e:#}"),
-                fix: Some(PAIR_AGAIN.to_string()),
+                fix: Some(serve::PAIR_AGAIN.to_string()),
             }),
         }
     }
@@ -4741,10 +4741,6 @@ fn doctor_checks(
     Ok(checks)
 }
 
-/// Doctor's fix for a joined machine whose pairing doesn't work.
-const PAIR_AGAIN: &str = "pair again with the `loopherd authority join` command \
-                          the host's `loopherd authority pair` prints";
-
 /// Whether the authority this machine joined answers it, with its paired certificate and token.
 fn authority_check(url: &str) -> doctor::Check {
     let reached = herd::config_dir_from_env()
@@ -4761,7 +4757,8 @@ fn authority_check(url: &str) -> doctor::Check {
             doctor::Status::Failure,
             format!("{url}: {e:#}"),
             Some(format!(
-                "start `loopherd authority serve` on the herd's host, or {PAIR_AGAIN}"
+                "start `loopherd authority serve` on the herd's host, or {}",
+                serve::PAIR_AGAIN
             )),
         ),
     };
