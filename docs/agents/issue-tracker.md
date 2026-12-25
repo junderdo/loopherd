@@ -97,6 +97,14 @@ missing card is left and warned about. It is board-wide and never touches
 `herd:` labels, so a card unblocks into its own herd, and `blocked-by:` may
 name another herd's card.
 
+## Wayfinding tasks
+
+A ready task marked `wayfinding:research`, `wayfinding:domain` or
+`wayfinding:prototype` is answered rather than built. loopherd's queue routes
+it to the herd's wayfinding template, whose worker resolves it with the
+`research`, `domain-modeling` or `prototype` skill and hands in the output (a
+research note, a decision record or a prototype) on a `docs/` branch.
+
 ## Working a card
 
 1. **Pick.** Run `scripts/trello cards --list Backlog --label ready-for-agent`
