@@ -53,6 +53,9 @@ pub struct Install {
     /// easily mistaken for; see [`herdr_lookalikes`]. Called only when herdr is
     /// missing, as a dead network dir on PATH can stall the probe.
     pub herdr_lookalikes: Box<dyn Fn() -> Vec<PathBuf>>,
+    /// Finds the herdr CLI where a shell doesn't look; see [`herdr_off_path`].
+    /// Called only when herdr is missing.
+    pub herdr_off_path: Box<dyn Fn() -> Option<PathBuf>>,
     /// Where `install-hook` puts the skill for these settings; `None` without `HOME`.
     pub skill: Option<crate::skill::Layout>,
     /// The lead whose broker runs this doctor, as an `after_merge` of its feed.
@@ -2941,32 +2944,23 @@ fn herdr_checks(
             (checks, None, socket.clone(), socket)
         }
         Ok(Server::NoAnswer { socket }) => {
-            let check = unreached(
-                Ok(Server::NoAnswer {
-                    socket: socket.clone(),
-                }),
-                install,
-            );
+            let check = unreached(Ok(Server::NoAnswer {
+                socket: socket.clone(),
+            }));
             (vec![check], Some(RESTART_HERDR), socket.clone(), socket)
         }
         Ok(Server::NotRunning { socket }) => {
-            let check = unreached(
-                Ok(Server::NotRunning {
-                    socket: socket.clone(),
-                }),
-                install,
-            );
+            let check = unreached(Ok(Server::NotRunning {
+                socket: socket.clone(),
+            }));
             (vec![check], Some("start herdr"), None, socket)
         }
-        Ok(Server::Missing) => (
-            vec![unreached(Ok(Server::Missing), install)],
-            // Installing the CLI starts no server.
-            Some("install the herdr CLI and start herdr"),
-            None,
-            herdr.socket(),
-        ),
+        Ok(Server::Missing) => {
+            let (check, first) = missing(install);
+            (vec![check], Some(first), None, herdr.socket())
+        }
         Err(e) => (
-            vec![unreached(Err(e), install)],
+            vec![unreached(Err(e))],
             Some(RESTART_HERDR),
             None,
             // Asking again has no time limit, and this herdr just failed.
@@ -2982,9 +2976,10 @@ fn on(socket: Option<PathBuf>) -> String {
     }
 }
 
-fn unreached(server: Result<Server>, install: &Install) -> Check {
+fn unreached(server: Result<Server>) -> Check {
     match server {
         Ok(Server::Running { .. }) => unreachable!("a running server is reached"),
+        Ok(Server::Missing) => unreachable!("missing() names a missing herdr"),
         Ok(Server::NotRunning { socket }) => {
             let detail = format!("no herdr server answers on {}", on(socket));
             failure("herdr", detail, "herdr".into())
@@ -2997,12 +2992,24 @@ fn unreached(server: Result<Server>, install: &Install) -> Check {
             );
             failure("herdr", detail, RESTART_HERDR.into())
         }
-        Ok(Server::Missing) => missing(install),
         Err(e) => failure("herdr", message(&e), RESTART_HERDR.into()),
     }
 }
 
-fn missing(install: &Install) -> Check {
+/// The check for a missing herdr, and what gets its server answering, which
+/// neither the CLI nor a PATH entry does alone.
+fn missing(install: &Install) -> (Check, &'static str) {
+    if let Some(herdr) = (install.herdr_off_path)() {
+        let check = failure(
+            "herdr",
+            format!(
+                "no herdr on PATH, though it's installed at {}",
+                herdr.display()
+            ),
+            format!("add {} to PATH", dir_of(&herdr).display()),
+        );
+        return (check, "put herdr on PATH and start herdr");
+    }
     let lookalikes = (install.herdr_lookalikes)();
     let at = |kind: &str| -> Vec<String> {
         (lookalikes.iter())
@@ -3029,10 +3036,10 @@ fn missing(install: &Install) -> Check {
         }
         false => "curl -fsSL https://herdr.dev/install.sh | sh",
     };
-    failure(
-        "herdr",
-        detail,
-        format!("install the herdr CLI: {install_cli}"),
+    let fix = format!("install the herdr CLI: {install_cli}");
+    (
+        failure("herdr", detail, fix),
+        "install the herdr CLI and start herdr",
     )
 }
 
@@ -3046,19 +3053,43 @@ fn lookalike_kind(path: &Path) -> &'static str {
     let text = path.to_string_lossy();
     let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
     match name.strip_suffix(".exe").unwrap_or(name) {
-        "herdr-app" => DESKTOP_APP,
+        // "Herdr" is the program inside macOS's Herdr.app.
+        "herdr-app" | "Herdr" => DESKTOP_APP,
         "hc" => MAYBE_CORE,
         _ => CORE,
     }
 }
 
+/// The herdr CLI in `home`'s `.local/bin`, when that dir isn't on `path`: its
+/// installer puts it there and only warns. `None` on Windows, where the
+/// installer adds its own dir to PATH.
+pub fn herdr_off_path(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let home = home.filter(|home| home.is_absolute() && !windows)?;
+    let bin = home.join(".local").join("bin");
+    let herdr = bin.join("herdr");
+    let runs = (herdr.metadata()).is_ok_and(|m| m.is_file() && crate::platform::executable(&m));
+    let on_path = || {
+        path.into_iter()
+            .flat_map(std::env::split_paths)
+            .any(|dir| same_file(&dir, &bin))
+    };
+    (runs && !on_path()).then_some(herdr)
+}
+
 /// herdr's desktop app and herdr-core on `path` and where their installers
 /// put them, which a shell opened before the install has no PATH entry for:
 /// `local_app_data`'s `Programs` on Windows, `home`'s `.local/bin` elsewhere.
+/// `applications` is macOS's `/Applications`, `None` elsewhere; the `.dmg`'s app
+/// goes there, or in `home`'s own `Applications`, with no link in `.local/bin`.
 pub fn herdr_lookalikes(
     path: Option<&std::ffi::OsStr>,
     local_app_data: Option<&Path>,
     home: Option<&Path>,
+    applications: Option<&Path>,
     windows: bool,
 ) -> Vec<PathBuf> {
     let suffix = if windows { ".exe" } else { "" };
@@ -3074,11 +3105,20 @@ pub fn herdr_lookalikes(
             .into_iter()
             .collect(),
     };
+    let bundles = applications.into_iter().flat_map(|all_users| {
+        let own = home.map(|home| home.join("Applications"));
+        [Some(all_users.to_path_buf()), own]
+            .into_iter()
+            .flatten()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("Herdr.app/Contents/MacOS/Herdr"))
+    });
     let candidates = (on_path.chain(installed))
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| {
             ["herdr-core", "herdr-app", "hc"].map(|name| dir.join(format!("{name}{suffix}")))
         })
+        .chain(bundles)
         .filter(|p| p.is_file());
     let mut found: Vec<PathBuf> = Vec::new();
     for candidate in candidates {
@@ -3630,12 +3670,12 @@ mod lookalike_tests {
         touch(&home.join(".local").join("bin").join("herdr-app.exe"));
         let path = std::env::join_paths([&bin, &dir.path().join("empty")]).unwrap();
         assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), Some(&home), true),
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), None, true),
             vec![hc.clone(), app.clone(), core.clone()]
         );
         let app_on_path = std::env::join_paths([&bin, app.parent().unwrap()]).unwrap();
         assert_eq!(
-            herdr_lookalikes(Some(&app_on_path), Some(&local), Some(&home), true),
+            herdr_lookalikes(Some(&app_on_path), Some(&local), Some(&home), None, true),
             vec![hc, app, core],
             "the app found twice is named once"
         );
@@ -3664,7 +3704,7 @@ mod lookalike_tests {
         let app = touch(&home.join(".local").join("bin").join("herdr-app"));
         let path = std::env::join_paths([&bin]).unwrap();
         assert_eq!(
-            herdr_lookalikes(Some(&path), Some(&local), Some(&home), false),
+            herdr_lookalikes(Some(&path), Some(&local), Some(&home), None, false),
             vec![hc, app]
         );
     }
@@ -3673,11 +3713,18 @@ mod lookalike_tests {
     fn herdr_lookalikes_finds_nothing_without_path_or_programs() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::join_paths([dir.path()]).unwrap();
-        let none =
-            |windows| herdr_lookalikes(Some(&path), Some(dir.path()), Some(dir.path()), windows);
+        let none = |windows| {
+            herdr_lookalikes(
+                Some(&path),
+                Some(dir.path()),
+                Some(dir.path()),
+                Some(dir.path()),
+                windows,
+            )
+        };
         assert!(none(true).is_empty());
         assert!(none(false).is_empty());
-        assert!(herdr_lookalikes(None, None, None, false).is_empty());
+        assert!(herdr_lookalikes(None, None, None, None, false).is_empty());
     }
 
     #[cfg(unix)]
@@ -3689,7 +3736,10 @@ mod lookalike_tests {
         let linked = dir.path().join("linked");
         std::os::unix::fs::symlink(&bin, &linked).unwrap();
         let path = std::env::join_paths([&bin, &linked]).unwrap();
-        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![app]);
+        assert_eq!(
+            herdr_lookalikes(Some(&path), None, None, None, false),
+            vec![app]
+        );
     }
 
     #[cfg(unix)]
@@ -3700,7 +3750,10 @@ mod lookalike_tests {
         let core = touch(&bin.join("herdr-core"));
         std::os::unix::fs::symlink("herdr-core", bin.join("hc")).unwrap();
         let path = std::env::join_paths([&bin]).unwrap();
-        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+        assert_eq!(
+            herdr_lookalikes(Some(&path), None, None, None, false),
+            vec![core]
+        );
     }
 
     #[cfg(unix)]
@@ -3712,7 +3765,10 @@ mod lookalike_tests {
         std::fs::create_dir_all(&a).unwrap();
         std::os::unix::fs::symlink(&core, a.join("hc")).unwrap();
         let path = std::env::join_paths([&a, &b]).unwrap();
-        assert_eq!(herdr_lookalikes(Some(&path), None, None, false), vec![core]);
+        assert_eq!(
+            herdr_lookalikes(Some(&path), None, None, None, false),
+            vec![core]
+        );
     }
 
     #[test]
@@ -3723,10 +3779,294 @@ mod lookalike_tests {
             std::fs::hard_link(&core, dir.path().join(format!("hc{suffix}"))).unwrap();
             let path = std::env::join_paths([dir.path()]).unwrap();
             assert_eq!(
-                herdr_lookalikes(Some(&path), None, None, windows),
+                herdr_lookalikes(Some(&path), None, None, None, windows),
                 vec![core]
             );
         }
+    }
+
+    fn bundle(applications: &Path) -> PathBuf {
+        let app = applications.join("Herdr.app");
+        touch(&app.join("Contents").join("MacOS").join("Herdr"))
+    }
+
+    #[test]
+    fn herdr_lookalikes_on_macos_are_found_in_both_applications_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, applications) = (dir.path().join("home"), dir.path().join("Applications"));
+        let (all, own) = (bundle(&applications), bundle(&home.join("Applications")));
+        assert_eq!(
+            herdr_lookalikes(None, None, Some(&home), Some(&applications), false),
+            vec![all.clone(), own]
+        );
+        assert_eq!(
+            herdr_lookalikes(None, None, None, Some(&applications), false),
+            vec![all]
+        );
+        assert!(
+            herdr_lookalikes(None, None, Some(&home), None, false).is_empty(),
+            "only macOS has an Applications dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_lookalikes_name_an_app_bundle_by_its_link_in_local_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, applications) = (dir.path().join("home"), dir.path().join("Applications"));
+        let own = bundle(&home.join("Applications"));
+        let link = home.join(".local/bin/herdr-app");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert_eq!(
+            herdr_lookalikes(None, None, Some(&home), Some(&applications), false),
+            vec![link]
+        );
+    }
+
+    /// A home whose `.local/bin` holds a runnable herdr, returned after it.
+    #[cfg(unix)]
+    fn home_with_herdr() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let herdr = home.path().join(".local/bin/herdr");
+        std::fs::create_dir_all(herdr.parent().unwrap()).unwrap();
+        crate::test_fakes::executable(&herdr, "");
+        (home, herdr)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_off_path_is_the_one_in_local_bin() {
+        let (home, herdr) = home_with_herdr();
+        let path = std::env::join_paths(["/nowhere/bin"]).unwrap();
+        let found = |path| herdr_off_path(path, Some(home.path()), false);
+        assert_eq!(found(Some(path.as_os_str())), Some(herdr.clone()));
+        assert_eq!(found(None), Some(herdr));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_in_a_local_bin_already_on_path_is_not_off_path() {
+        let (home, herdr) = home_with_herdr();
+        let linked = home.path().join("linked");
+        std::os::unix::fs::symlink(herdr.parent().unwrap(), &linked).unwrap();
+        for dir in [herdr.parent().unwrap(), &linked] {
+            let path = std::env::join_paths([dir]).unwrap();
+            assert_eq!(herdr_off_path(Some(&path), Some(home.path()), false), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_herdr_in_local_bin_that_cant_run_is_not_off_path() {
+        let home = tempfile::tempdir().unwrap();
+        touch(&home.path().join(".local/bin/herdr"));
+        assert_eq!(herdr_off_path(None, Some(home.path()), false), None);
+    }
+
+    #[test]
+    fn herdr_off_path_finds_nothing_without_a_home_or_on_windows() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["herdr", "herdr.exe"] {
+            touch(&home.path().join(".local").join("bin").join(name));
+        }
+        assert_eq!(herdr_off_path(None, Some(home.path()), true), None);
+        assert_eq!(herdr_off_path(None, None, false), None);
+        assert_eq!(herdr_off_path(None, Some(Path::new("")), false), None);
+    }
+}
+
+/// What doctor says when herdr is missing, and when it looks for it elsewhere.
+#[cfg(test)]
+mod missing_herdr_tests {
+    use super::*;
+    use crate::herdr::fake::FakeHerdr;
+
+    struct NoLogins;
+
+    impl Logins for NoLogins {
+        fn claude_logged_in(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn gh_logins(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    /// An install with no herdr anywhere, in a dir that doesn't exist.
+    fn install(native_windows: bool) -> Install {
+        let dir = std::env::temp_dir().join("loopherd-doctor-no-such-dir");
+        Install {
+            settings: dir.join("settings.json"),
+            settings_given: false,
+            pane_label: false,
+            on_path: None,
+            running: dir.join("loopherd"),
+            sandboxes: vec![],
+            wsl_interop: false,
+            native_windows,
+            macos: false,
+            long_paths: None,
+            git_bash: None,
+            herdr_lookalikes: Box::new(Vec::new),
+            herdr_off_path: Box::new(|| None),
+            skill: None,
+            in_broker_of: None,
+            broker_move_grace: Duration::ZERO,
+            latest_release: None,
+        }
+    }
+
+    fn no_herdr() -> FakeHerdr {
+        let mut herdr = FakeHerdr::new(&[]);
+        herdr.server = Some(Server::Missing);
+        herdr
+    }
+
+    fn herdr_lines(install: &Install, herdr: &FakeHerdr) -> Vec<String> {
+        let procs = crate::process::FakeProcs::pane();
+        let setup = Err(anyhow::anyhow!("no setup"));
+        let checks = checks(install, &setup, None, herdr, &procs, &NoLogins).unwrap();
+        (text(&checks, true).lines())
+            .filter(|line| line.contains(" herdr: "))
+            .map(String::from)
+            .collect()
+    }
+
+    fn missing_herdr_failure(native_windows: bool, lookalikes: &[&str]) -> String {
+        let mut install = install(native_windows);
+        let lookalikes: Vec<PathBuf> = lookalikes.iter().map(PathBuf::from).collect();
+        install.herdr_lookalikes = Box::new(move || lookalikes.clone());
+        herdr_lines(&install, &no_herdr()).join("\n")
+    }
+
+    #[test]
+    fn herdr_is_not_looked_for_elsewhere_while_it_answers() {
+        let mut install = install(false);
+        install.herdr_lookalikes = Box::new(|| panic!("probed for lookalikes"));
+        install.herdr_off_path = Box::new(|| panic!("probed for herdr off PATH"));
+        let lines = herdr_lines(&install, &FakeHerdr::new(&[]));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("ok herdr: "), "{lines:?}");
+    }
+
+    #[test]
+    fn a_missing_herdr_is_looked_for_elsewhere_once() {
+        let mut install = install(false);
+        let probes = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (off_path, lookalikes) = (probes.clone(), probes.clone());
+        install.herdr_off_path = Box::new(move || {
+            off_path.borrow_mut().push("off PATH");
+            None
+        });
+        install.herdr_lookalikes = Box::new(move || {
+            lookalikes.borrow_mut().push("lookalikes");
+            vec![PathBuf::from("/opt/bin/herdr-core")]
+        });
+        herdr_lines(&install, &no_herdr());
+        assert_eq!(*probes.borrow(), ["off PATH", "lookalikes"]);
+    }
+
+    #[test]
+    fn a_herdr_off_path_is_named_with_the_dir_to_add_and_no_lookalikes() {
+        let mut install = install(false);
+        let bin = Path::new("/home/h/.local/bin");
+        install.herdr_off_path = Box::new(move || Some(bin.join("herdr")));
+        install.herdr_lookalikes = Box::new(|| panic!("probed for lookalikes"));
+        assert_eq!(
+            herdr_lines(&install, &no_herdr()),
+            [format!(
+                "failure herdr: no herdr on PATH, though it's installed at {}; \
+                 fix: add {} to PATH",
+                bin.join("herdr").display(),
+                bin.display()
+            )]
+        );
+        assert_eq!(
+            herdr_checks(&no_herdr(), &install).1,
+            Some("put herdr on PATH and start herdr"),
+            "what other checks' fixes have the human do first"
+        );
+    }
+
+    const WINDOWS_CLI: &str = r#"install the herdr CLI: powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
+    const UNIX_CLI: &str = "install the herdr CLI: curl -fsSL https://herdr.dev/install.sh | sh";
+
+    #[test]
+    fn a_missing_herdr_with_nothing_herdr_like_found_gives_the_cli_install_command() {
+        assert_eq!(
+            missing_herdr_failure(true, &[]),
+            format!("failure herdr: no herdr on PATH; fix: {WINDOWS_CLI}")
+        );
+        assert_eq!(
+            missing_herdr_failure(false, &[]),
+            format!("failure herdr: no herdr on PATH; fix: {UNIX_CLI}")
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_herdrs_desktop_app_says_the_app_is_not_the_cli() {
+        let app = r"C:\Users\h\AppData\Local\Programs\herdr-app\herdr-app.exe";
+        assert_eq!(
+            missing_herdr_failure(true, &[app]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at {app}, \
+                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
+            )
+        );
+        assert_eq!(
+            missing_herdr_failure(false, &["/usr/local/bin/herdr-app"]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at \
+                 /usr/local/bin/herdr-app, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_herdr_core_says_core_is_not_the_cli() {
+        let core = r"C:\Users\h\.local\bin\herdr-core.exe";
+        let hc = r"C:\Users\h\.local\bin\hc.exe";
+        assert_eq!(
+            missing_herdr_failure(true, &[core, hc]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr-core at {core} and \
+                 an hc that may be herdr-core at {hc}, \
+                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
+            )
+        );
+        assert_eq!(
+            missing_herdr_failure(false, &["/opt/bin/hc"]),
+            format!(
+                "failure herdr: no herdr on PATH; found an hc that may be herdr-core at \
+                 /opt/bin/hc, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_both_names_each() {
+        assert_eq!(
+            missing_herdr_failure(false, &["/opt/bin/herdr-core", "/opt/bin/herdr-app"]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at \
+                 /opt/bin/herdr-app and herdr-core at /opt/bin/herdr-core, \
+                 not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_herdr_beside_a_mac_app_bundle_says_the_app_is_not_the_cli() {
+        let app = "/Applications/Herdr.app/Contents/MacOS/Herdr";
+        assert_eq!(
+            missing_herdr_failure(false, &[app]),
+            format!(
+                "failure herdr: no herdr on PATH; found herdr's desktop app at {app}, \
+                 not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
+            )
+        );
     }
 }
 
@@ -3915,6 +4255,7 @@ mod tests {
                 long_paths: None,
                 git_bash: None,
                 herdr_lookalikes: Box::new(Vec::new),
+                herdr_off_path: Box::new(|| None),
                 skill: Some(skill.clone()),
                 in_broker_of: None,
                 broker_move_grace: Duration::ZERO,
@@ -4962,109 +5303,6 @@ mod tests {
             herdr_failure(Server::NoAnswer { socket: None }),
             "failure herdr: herdr didn't answer on herdr's default socket within 5s; \
              fix: restart herdr's server"
-        );
-    }
-
-    fn missing_herdr_failure(native_windows: bool, lookalikes: &[&str]) -> String {
-        let mut m = machine(&ALL);
-        m.install.native_windows = native_windows;
-        let lookalikes: Vec<PathBuf> = lookalikes.iter().map(PathBuf::from).collect();
-        m.install.herdr_lookalikes = Box::new(move || lookalikes.clone());
-        let mut herdr = herdr();
-        herdr.server = Some(Server::Missing);
-        let (out, code) = run(&m, &herdr);
-        assert_eq!(code, 1, "{out}");
-        let line = out.lines().find(|l| l.starts_with("failure herdr:"));
-        line.unwrap_or_else(|| panic!("{out}")).to_string()
-    }
-
-    #[test]
-    fn herdr_lookalikes_are_not_probed_while_herdr_answers() {
-        let mut m = machine(&ALL);
-        m.install.herdr_lookalikes = Box::new(|| panic!("probed for lookalikes"));
-        let (out, code) = run(&m, &herdr());
-        assert_eq!(code, 0, "{out}");
-    }
-
-    #[test]
-    fn a_missing_herdr_probes_for_lookalikes_once() {
-        let mut m = machine(&ALL);
-        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = probes.clone();
-        m.install.herdr_lookalikes = Box::new(move || {
-            counted.set(counted.get() + 1);
-            vec![PathBuf::from("/opt/bin/herdr-core")]
-        });
-        let mut herdr = herdr();
-        herdr.server = Some(Server::Missing);
-        run(&m, &herdr);
-        assert_eq!(probes.get(), 1);
-    }
-
-    const WINDOWS_CLI: &str = r#"install the herdr CLI: powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex""#;
-    const UNIX_CLI: &str = "install the herdr CLI: curl -fsSL https://herdr.dev/install.sh | sh";
-
-    #[test]
-    fn a_missing_herdr_with_nothing_herdr_like_found_gives_the_cli_install_command() {
-        assert_eq!(
-            missing_herdr_failure(true, &[]),
-            format!("failure herdr: no herdr on PATH; fix: {WINDOWS_CLI}")
-        );
-        assert_eq!(
-            missing_herdr_failure(false, &[]),
-            format!("failure herdr: no herdr on PATH; fix: {UNIX_CLI}")
-        );
-    }
-
-    #[test]
-    fn a_missing_herdr_beside_herdrs_desktop_app_says_the_app_is_not_the_cli() {
-        let app = r"C:\Users\h\AppData\Local\Programs\herdr-app\herdr-app.exe";
-        assert_eq!(
-            missing_herdr_failure(true, &[app]),
-            format!(
-                "failure herdr: no herdr on PATH; found herdr's desktop app at {app}, \
-                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
-            )
-        );
-        assert_eq!(
-            missing_herdr_failure(false, &["/usr/local/bin/herdr-app"]),
-            format!(
-                "failure herdr: no herdr on PATH; found herdr's desktop app at \
-                 /usr/local/bin/herdr-app, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
-            )
-        );
-    }
-
-    #[test]
-    fn a_missing_herdr_beside_herdr_core_says_core_is_not_the_cli() {
-        let core = r"C:\Users\h\.local\bin\herdr-core.exe";
-        let hc = r"C:\Users\h\.local\bin\hc.exe";
-        assert_eq!(
-            missing_herdr_failure(true, &[core, hc]),
-            format!(
-                "failure herdr: no herdr on PATH; found herdr-core at {core} and \
-                 an hc that may be herdr-core at {hc}, \
-                 not the herdr CLI loopherd needs; fix: {WINDOWS_CLI}"
-            )
-        );
-        assert_eq!(
-            missing_herdr_failure(false, &["/opt/bin/hc"]),
-            format!(
-                "failure herdr: no herdr on PATH; found an hc that may be herdr-core at \
-                 /opt/bin/hc, not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
-            )
-        );
-    }
-
-    #[test]
-    fn a_missing_herdr_beside_both_names_each() {
-        assert_eq!(
-            missing_herdr_failure(false, &["/opt/bin/herdr-core", "/opt/bin/herdr-app"]),
-            format!(
-                "failure herdr: no herdr on PATH; found herdr's desktop app at \
-                 /opt/bin/herdr-app and herdr-core at /opt/bin/herdr-core, \
-                 not the herdr CLI loopherd needs; fix: {UNIX_CLI}"
-            )
         );
     }
 

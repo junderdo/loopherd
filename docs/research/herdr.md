@@ -453,11 +453,12 @@ Checked 2026-11-19 against herdr 0.9.5 on the `loopherd-dev` server through
 herdr ships three programs, and only `herdr`, the CLI and TUI, is what
 loopherd drives. `loopherd doctor` names the other two when `herdr` is
 missing (`doctor::herdr_lookalikes`). Read from the live install scripts on
-2026-12-20. They aren't versioned; herdr.dev/tui showed v0.9.5.
+2026-12-20, and the macOS app's again on 2026-12-24 (LH-1568). They aren't
+versioned; herdr.dev/tui showed v0.9.5.
 
 | Program | Linux | macOS | Windows |
 |---|---|---|---|
-| herdr-app (desktop app) | `${XDG_DATA_HOME:-~/.local/share}/herdr-app/herdr-app`, symlinked from `~/.local/bin/herdr-app` | `~/Applications/Herdr.app`, symlinked from `~/.local/bin/herdr-app` (or the `.dmg`, dragged anywhere) | `%LOCALAPPDATA%\Programs\herdr-app\herdr-app.exe` |
+| herdr-app (desktop app) | `${XDG_DATA_HOME:-~/.local/share}/herdr-app/herdr-app`, symlinked from `~/.local/bin/herdr-app` | `~/Applications/Herdr.app`, symlinked from `~/.local/bin/herdr-app`; or `/Applications/Herdr.app` from the `.dmg`, with no symlink | `%LOCALAPPDATA%\Programs\herdr-app\herdr-app.exe` |
 | herdr-core | `~/.local/bin/herdr-core` | `~/.local/bin/herdr-core`, installed as a "Herdr Core.app" bundle when under `$HOME` (the bundle's path is unconfirmed) | `%LOCALAPPDATA%\Programs\herdr-core\herdr-core.exe` |
 | `hc` | symlink `~/.local/bin/hc -> herdr-core` | as Linux | **hard link** `hc.exe` beside `herdr-core.exe` |
 | herdr CLI | `~/.local/bin/herdr` | as Linux | `%USERPROFILE%\.herdr\packages\standalone\releases\<ver>-<triple>\herdr.exe`, with junctions `current` and `%LOCALAPPDATA%\Programs\Herdr\bin` to it |
@@ -471,6 +472,11 @@ missing (`doctor::herdr_lookalikes`). Read from the live install scripts on
   `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`
   (the long form is from herdr.dev/docs/install). They install `herdr`
   alone, never herdr-core or the app.
+- **The macOS `.dmg`.** herdr.dev/download says to "drag Herdr to
+  Applications", which runs no installer. So doctor probes
+  `Herdr.app/Contents/MacOS/Herdr`, the program app install.sh links as
+  `herdr-app`, under `/Applications` and `~/Applications`. The path inside the
+  bundle is from the 0.1.21 macOS tarball; the `.dmg` itself wasn't opened.
 - **`hc` only when there is none.** Both core installers create `hc` only when
   no `hc` is on PATH and none sits in the target dir (core install.sh lines
   119-120, install.ps1 lines 83-84). Other tools ship an `hc`, so doctor
@@ -478,10 +484,11 @@ missing (`doctor::herdr_lookalikes`). Read from the live install scripts on
 - **PATH.** On Linux and macOS every installer only warns when
   `~/.local/bin` isn't on PATH (app install.sh lines 146-149, core
   install.sh 123-126, CLI install.sh 119-129). So doctor probes
-  `~/.local/bin` itself. On Windows every installer adds its dir to the user
-  PATH in the registry (app install.ps1 73-85, core install.ps1 87-100, CLI
-  install.ps1 890). A shell opened before the install keeps its old PATH, so
-  doctor also probes both `Programs` dirs.
+  `~/.local/bin` itself, for `herdr` too (`doctor::herdr_off_path`): when it's
+  there, the fix is to add the dir to PATH, not to reinstall. On Windows every
+  installer adds its dir to the user PATH in the registry (app install.ps1
+  73-85, core install.ps1 87-100, CLI install.ps1 890). A shell opened before
+  the install keeps its old PATH, so doctor also probes both `Programs` dirs.
 - **The Windows hard link** canonicalizes to its own path, so doctor's
   `same_file` compares file identity instead: volume serial and file index on
   Windows, device and inode on Unix. That ties `hc.exe` to `herdr-core.exe`,

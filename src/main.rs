@@ -4849,6 +4849,14 @@ fn doctor_install(
                 std::env::var_os("PATH").as_deref(),
                 dir("LOCALAPPDATA").as_deref(),
                 dir("HOME").as_deref(),
+                cfg!(target_os = "macos").then_some(Path::new("/Applications")),
+                cfg!(windows),
+            )
+        }),
+        herdr_off_path: Box::new(|| {
+            doctor::herdr_off_path(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
                 cfg!(windows),
             )
         }),
