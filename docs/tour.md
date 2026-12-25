@@ -77,7 +77,7 @@ after a paused stop for its herd's `stalled_after` (30 minutes by default).
 | Command | What it does |
 |---|---|
 | `revive` | Resume members after a herdr restart or a closed tab, by Claude session (`--dry-run`, `--name`, `--startup` for the herdr plugin's startup hook). |
-| `restart <name>` | Give a member that wrote its handoff a fresh session in the same pane. |
+| `restart <name>` | Give a member that wrote its handoff a fresh session in the same pane; after a timed-out restart left the pane cleared, `--resume-prompt-only` sends the handoff prompt alone. |
 | `prompt <name>` | Send a member's stored prompt again, e.g. after a trust dialog blocked its spawn. |
 | `retire <name>` | Mark a member finished; `--close` also closes its tab and removes its merged worktree. |
 | `release <name>` | Let `feed` spawn a retired member's name again, for a task it left unfinished (`--keep-branch`, `--drop-branch`). |
