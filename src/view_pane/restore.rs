@@ -300,9 +300,23 @@ fn still_gone(socket: &Path, dir: &Path, lines: &mut Vec<String>) -> bool {
 }
 
 fn clear_gone_stamp(dir: &Path) -> Result<()> {
-    let stamp = gone_stamp(dir);
-    let removed = replace::retry_denied(replace::REPLACE_DENIED_WAIT, || fs::remove_file(&stamp));
-    match removed {
+    clear_stamp_within(replace::REPLACE_DENIED_WAIT, &gone_stamp(dir), |stamp| {
+        fs::remove_file(stamp)
+    })
+}
+
+/// Clears `stamp` with `remove`, outlasting denials for up to `bound`. Windows
+/// also denies removing a directory as a file, which no wait changes.
+fn clear_stamp_within(
+    bound: Duration,
+    stamp: &Path,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<()> {
+    let bound = match stamp.is_dir() {
+        true => Duration::ZERO,
+        false => bound,
+    };
+    match replace::retry_denied(bound, || remove(stamp)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("remove {}", stamp.display()))
         }
@@ -1113,6 +1127,47 @@ mod tests {
         let stamp = gone_stamp(&dir(state, socket));
         fs::create_dir_all(&stamp).unwrap();
         stamp
+    }
+
+    #[test]
+    fn a_denied_stamp_removal_is_retried_unless_a_directory_is_in_its_place() {
+        let state = tempfile::tempdir().unwrap();
+        let clear = |stamp: &Path| {
+            let mut tries = 0;
+            let cleared = clear_stamp_within(Duration::from_secs(2), stamp, |stamp| {
+                tries += 1;
+                match tries > 3 && !stamp.is_dir() {
+                    true => fs::remove_file(stamp),
+                    // What Windows also gives for removing a directory as a file.
+                    false => Err(io::ErrorKind::PermissionDenied.into()),
+                }
+            });
+            (cleared.is_ok(), tries)
+        };
+        let file = state.path().join("file.gone");
+        fs::write(&file, "0").unwrap();
+        let directory = state.path().join("directory.gone");
+        fs::create_dir(&directory).unwrap();
+
+        assert_eq!(clear(&file), (true, 4));
+        assert!(!file.exists());
+        assert_eq!(clear(&directory), (false, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_in_a_gone_stamps_place_fails_a_record_without_the_denied_wait() {
+        let state = tempfile::tempdir().unwrap();
+        let named = Path::new("/nonexistent/named.sock");
+        with_unclearable_stamp(state.path(), named);
+        let started = std::time::Instant::now();
+
+        let error = record(state.path(), &on_socket(named, "w1:p2")).unwrap_err();
+
+        let took = started.elapsed();
+        let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+        assert_eq!(kind, io::ErrorKind::PermissionDenied);
+        assert!(took < replace::REPLACE_DENIED_WAIT, "{took:?}");
     }
 
     #[test]
