@@ -187,15 +187,33 @@ fn edit_recorded(
         rewrite_allow(root, &drop, &add)
     });
     match edited {
-        Err(failed) if record_written => match write_record(record, settings, before) {
-            Ok(()) => Err(failed),
-            Err(e) => Err(failed.context(format!(
-                "{} still lists rules that weren't added, and couldn't be put back ({e:#})",
-                record.display()
-            ))),
-        },
+        Err(failed) if record_written => Err(put_back(failed, settings, record, before)),
         edited => edited,
     }
+}
+
+/// Sets the record back to `before` after the settings write `failed`. If that
+/// fails too, says how to recover: a rerun alone would take the rules left
+/// recorded for ones the human deleted.
+fn put_back(
+    failed: anyhow::Error,
+    settings: &Path,
+    record: &Path,
+    before: Option<&[String]>,
+) -> anyhow::Error {
+    let Err(e) = write_record(record, settings, before) else {
+        return failed;
+    };
+    if read_record(record, settings).is_ok_and(|now| now.as_deref() == before) {
+        return failed;
+    }
+    let file = crate::shell::quote(&settings.display().to_string());
+    failed.context(format!(
+        "{} still lists rules that weren't added, and couldn't be put back ({e:#}); once both \
+         files can be written, run `loopherd install-allows --remove --settings {file}`, then \
+         `loopherd install-allows --settings {file}`",
+        record.display()
+    ))
 }
 
 fn backup_of(outcome: Outcome) -> Option<PathBuf> {
@@ -693,6 +711,53 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(files.recorded(), None);
         assert_eq!(files.install().added, rules());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cant_be_put_back_is_named_with_a_recovery_that_adds_the_rules() {
+        let files = Files::new();
+        files.write_settings(json!({"model": "x"}));
+        let (settings, record) = (files.settings(), files.record());
+        write_record(&record, &settings, Some(&rules())).unwrap();
+
+        let err = with_unwritable_record(&files, || {
+            put_back(anyhow::anyhow!("disk full"), &settings, &record, None)
+        });
+
+        let err = format!("{err:#}");
+        let file = crate::shell::quote(&settings.display().to_string());
+        assert!(err.contains(&record.display().to_string()), "{err}");
+        assert!(err.contains("disk full"), "{err}");
+        let undo = format!("`loopherd install-allows --remove --settings {file}`");
+        let redo = format!("`loopherd install-allows --settings {file}`");
+        let undo_at = err.find(&undo).unwrap_or_else(|| panic!("{err}"));
+        let redo_at = err.find(&redo).unwrap_or_else(|| panic!("{err}"));
+        assert!(undo_at < redo_at, "{err}");
+
+        assert_eq!(files.install().added, Vec::<String>::new());
+        remove(&settings, &record, SystemTime::now()).unwrap();
+        assert_eq!(files.install().added, rules());
+        assert_eq!(files.allow(), rules());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_remove_whose_record_never_changed_doesnt_call_it_wrong() {
+        let files = Files::new();
+        files.install();
+        let (settings, record) = (files.settings(), files.record());
+
+        let err = with_unwritable_record(&files, || {
+            put_back(
+                anyhow::anyhow!("disk full"),
+                &settings,
+                &record,
+                Some(&rules()),
+            )
+        });
+
+        assert_eq!(format!("{err:#}"), "disk full");
     }
 
     #[test]
