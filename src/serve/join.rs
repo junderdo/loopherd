@@ -129,6 +129,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
     if let Some(pin) = pin {
         client["pin"] = json!(hex(&pin));
     }
+    super::people::forget(join.config_dir)?;
     write_private(
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
@@ -180,16 +181,16 @@ pub struct Joined {
 }
 
 #[derive(serde::Deserialize)]
-struct Client {
-    url: String,
+pub(super) struct Client {
+    pub url: String,
     device: String,
-    token: String,
+    pub token: String,
     pin: Option<String>,
 }
 
 /// `config_dir`'s pairing, as [`join`] kept it, with the certificate it
 /// trusts and the key telling the authority apart.
-fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32])> {
+pub(super) fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32])> {
     let path = config_dir.join("authority").join("client.json");
     client_in(&path, PAIR_AGAIN)
 }

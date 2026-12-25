@@ -4003,6 +4003,28 @@ args = ["--model", "opus"]
     }
 
     #[test]
+    fn an_add_on_a_host_on_a_remote_authority_is_started_by_the_person_its_device_is() {
+        let config = Config::with(&[("h", REQUESTED_HERD)]);
+        let people = crate::test_fakes::cloud_people();
+        let _remote = crate::test_fakes::RemoteAuthority::hosting(
+            config.paths().config_dir(),
+            people,
+            "p-dana",
+        );
+
+        let (herdr, ledger, name) = add_ok(&config, &request("h", "card", &[]));
+
+        assert_eq!(herdr.prompts()[0].1, "go; requested by dana (@dana-gh)");
+        assert_eq!(
+            ledger.entries().unwrap()[&name].started_by,
+            Some(crate::ledger::StartedBy {
+                person: "p-dana".into(),
+                name: "dana".into()
+            })
+        );
+    }
+
+    #[test]
     fn an_add_on_a_host_that_never_paired_names_the_default_person_and_records_no_id() {
         let config = Config::with(&[("h", REQUESTED_HERD)]);
 

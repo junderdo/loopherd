@@ -78,7 +78,6 @@ impl Address {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn waiting_at_most(self, io_timeout: Duration) -> Self {
         Address { io_timeout, ..self }
     }
@@ -154,6 +153,25 @@ impl RemoteLog {
 }
 
 impl RemoteLog {
+    /// The authority's people, as `GET /v1/people` answers; `None` from one without that path.
+    pub fn people(&self) -> Result<Option<Value>, LogError> {
+        match self.get("/v1/people")? {
+            (200, people) => Ok(Some(people)),
+            (404, _) => Ok(None),
+            (_, reply) => Err(error_of(&reply, "", None)),
+        }
+    }
+
+    /// The status and JSON body of a `GET` of `path`.
+    fn get(&self, path: &str) -> Result<(u16, Value), LogError> {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            self.address.host_port, self.token
+        );
+        exchange(&mut self.tls_stream()?, &request)
+            .map_err(|e| e.downcast().unwrap_or_else(transport))
+    }
+
     /// Follows `herd`'s log after `cursor`. The socket opens at the first [`Follower::next`].
     pub fn follow(&self, herd: &str, cursor: u64) -> Follower {
         Follower {
@@ -336,12 +354,7 @@ impl HerdLog for RemoteLog {
     }
 
     fn listing(&self) -> Result<Listing, LogError> {
-        let request = format!(
-            "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            self.address.host_port, self.token
-        );
-        let (status, reply) = exchange(&mut self.tls_stream()?, &request)
-            .map_err(|e| e.downcast().unwrap_or_else(transport))?;
+        let (status, reply) = self.get("/v1/herds")?;
         if status != 200 {
             return Err(error_of(&reply, "", None));
         }

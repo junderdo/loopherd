@@ -600,6 +600,53 @@ pub mod conformance {
         assert_eq!(answers[0].body, done);
     }
 
+    /// That one authority gives an owner's device named `device` and an
+    /// operator's the same people, `owners` and `operators` as each got them:
+    /// everyone with an ID, a name, a role and nothing else but a login and a
+    /// removal, and under `you` the person asking, by the ID a request's
+    /// `actor` is stamped with. A host resolves its keepers from it (D496).
+    pub fn the_people_are_listed_alike_to_an_owner_and_an_operator(
+        owner: &dyn HerdLog,
+        device: &str,
+        owners: Option<Value>,
+        operators: Option<Value>,
+    ) {
+        let owners = owners.expect("GET /v1/people for an owner's device");
+        let operators = operators.expect("GET /v1/people for an operator's device");
+        assert_eq!(owners["people"], operators["people"]);
+        let people = owners["people"].as_array().expect("a list of people");
+        let mut ids = std::collections::BTreeSet::new();
+        for person in people {
+            for (key, value) in person.as_object().expect("a person") {
+                let fits = match (key.as_str(), value.as_str()) {
+                    ("id" | "name", Some(text)) => !text.is_empty(),
+                    ("role", Some(role)) => ["owner", "operator"].contains(&role),
+                    ("github", Some(login)) => !login.is_empty(),
+                    ("removed_at", Some(at)) => humantime::parse_rfc3339(at).is_ok(),
+                    ("github" | "removed_at", None) => value.is_null(),
+                    _ => false,
+                };
+                assert!(fits, "{key} of {person}");
+            }
+            for key in ["id", "name", "role"] {
+                assert!(person[key].is_string(), "no {key} in {person}");
+            }
+            assert!(ids.insert(person["id"].as_str()), "two of {person}");
+        }
+        for (listing, role) in [(&owners, "owner"), (&operators, "operator")] {
+            let you = people.iter().find(|p| p["id"] == listing["you"]);
+            let you = you.unwrap_or_else(|| panic!("no one listed is you, {}", listing["you"]));
+            assert_eq!(you["role"], role, "{you}");
+            assert!(you["removed_at"].is_null(), "{you}");
+        }
+
+        let herd = format!("alpha{}", fresh_suffix());
+        let resume = json!({"kind": "request", "verb": "resume"});
+        append(owner, &herd, &format!("{device}-1"), resume);
+        let sent = owner.read_after(&herd, 0).unwrap();
+        assert_eq!(sent[0].body["actor"]["person"], owners["you"]);
+    }
+
     struct FreshHerds {
         log: Box<dyn HerdLog>,
         suffix: String,
@@ -1010,6 +1057,44 @@ mod tests {
     #[should_panic(expected = "an operator's answer: Ok(New(2))")]
     fn an_authority_that_takes_an_operators_answer_fails_the_conformance_check() {
         check_answers_on(true);
+    }
+
+    /// Runs the check of an authority's people on one that lists `people` to
+    /// an owner, `p-1`, and an operator, `p-2`.
+    fn check_people(people: Value) {
+        let log = InProcessLog::new(super::bodies);
+        let lax = Lax { log, stamps: true };
+        let listed = |you: &str| Some(serde_json::json!({"people": people, "you": you}));
+        conformance::the_people_are_listed_alike_to_an_owner_and_an_operator(
+            &lax,
+            "laptop",
+            listed("p-1"),
+            listed("p-2"),
+        );
+    }
+
+    #[test]
+    fn a_list_of_everyone_passes_the_conformance_check_on_people() {
+        check_people(serde_json::json!([
+            {"id": "p-1", "name": "dana", "role": "owner", "github": "dana-gh"},
+            {"id": "p-2", "name": "alice", "role": "operator", "github": null},
+            {"id": "p-3", "name": "bob", "role": "operator", "removed_at": "2026-12-17T20:00:00Z"},
+        ]));
+    }
+
+    #[test]
+    #[should_panic(expected = "no one listed is you, \"p-2\"")]
+    fn a_list_without_the_person_asking_fails_the_conformance_check() {
+        check_people(serde_json::json!([{"id": "p-1", "name": "dana", "role": "owner"}]));
+    }
+
+    #[test]
+    #[should_panic(expected = "devices of")]
+    fn a_list_giving_more_than_people_fails_the_conformance_check() {
+        check_people(serde_json::json!([
+            {"id": "p-1", "name": "dana", "role": "owner", "devices": ["laptop"]},
+            {"id": "p-2", "name": "alice", "role": "operator"},
+        ]));
     }
 
     /// Panics on the first append of `alpha`'s `w5` while holding its lock, so

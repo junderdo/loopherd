@@ -5048,6 +5048,15 @@ fn run_authority(
             false => Err(anyhow!("no paired device named {device}")),
         },
         AuthorityAction::People { action: None } => {
+            if let Some(remote) = serve::remote_people(Paths::from_env()?.config_dir()) {
+                if let Some(unread) = remote.unread {
+                    eprintln!("loopherd authority: {unread}");
+                }
+                for person in &remote.people {
+                    println!("{}  {}", person.id, person_line(person, &[]));
+                }
+                return Ok(0);
+            }
             for view in trust()?.people()? {
                 println!("{}", person_line(&view.person, &view.devices));
             }

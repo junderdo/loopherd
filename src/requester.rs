@@ -3,8 +3,9 @@
 
 use std::path::Path;
 
+use crate::keeper::Roster;
 use crate::ledger::StartedBy;
-use crate::serve::{Person, Role, Trust};
+use crate::serve::Person;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Requester {
@@ -16,24 +17,19 @@ pub struct Requester {
 }
 
 impl Requester {
-    /// The host's own person, whose CLI acts as the owner (D278 item 2): the
-    /// first owner in `config_dir`'s `authority/devices.json`, else one named from `$USER`.
+    /// The host's own person (D278 item 2), as [`Roster::own`] finds them in
+    /// `config_dir`'s authority's people, else one named from `$USER`.
     pub fn host(config_dir: &Path) -> Requester {
-        let people = Trust::at(config_dir.join("authority"))
-            .people()
-            .unwrap_or_default();
-        people
-            .into_iter()
-            .map(|view| view.person)
-            .find(|p| p.role == Role::Owner && p.removed_at.is_none())
-            .map_or_else(
-                || Requester {
-                    person: None,
-                    name: crate::serve::default_person_name(),
-                    github: None,
-                },
-                |owner| Requester::of(&owner),
-            )
+        let roster = Roster::read(config_dir).ok();
+        let own = roster.as_ref().and_then(Roster::own);
+        own.map_or_else(
+            || Requester {
+                person: None,
+                name: crate::serve::default_person_name(),
+                github: None,
+            },
+            Requester::of,
+        )
     }
 
     pub fn of(person: &Person) -> Requester {

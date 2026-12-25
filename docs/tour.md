@@ -31,7 +31,7 @@ walks a repo's setup.
 | `authority pair` | Print a one-time pairing code and the `join … --pin …` command another machine runs, plus a QR for a phone (`--person` for someone else's device, `--url` for the address it reaches). |
 | `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` instead sets this machine up to publish its herds to a remote authority, which `loopherd host` then does. |
 | `authority devices` / `authority revoke <device>` | List the paired devices, and unpair one at once. |
-| `authority people` / `authority people set <name>` | List the people devices belong to; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
+| `authority people` / `authority people set <name>` | List the people devices belong to, or on a host on a remote authority that authority's people with their IDs; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
 | `authority remove-person <name>` | Revoke every device of a person's and mark them removed; refuses the last owner or a herd's keeper. |
 
 A herd can span machines: one runs `serve` and the others `join` it. See

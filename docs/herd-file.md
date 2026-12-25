@@ -34,7 +34,8 @@ stalled_after = 30
 # watch asks the human about it. Optional; default 24, at least 1.
 lock_wait_timeout = 24
 # The person, by name or ID from `loopherd authority people`, whose
-# shepherd acts on this herd and whose watch sends its notifications.
+# shepherd acts on this herd and whose watch sends its notifications. On a
+# cloud authority use the ID: a name there is a GitHub login, which can change.
 # Optional; default the authority's owner person (D278).
 # keeper = "alice"
 # The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd

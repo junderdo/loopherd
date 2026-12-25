@@ -53,6 +53,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
 | `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)) |
+| `/v1/people` | `GET` | The authority's people, and which of them is asking ([The people list](#the-people-list)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
 | `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
@@ -190,13 +191,49 @@ beside the devices:
 - **Actor.** `serve` sets each `request` and `request.done` body's `actor` to
   `{"person": <person id>, "device": <device name>, "role": "owner"|"operator"}`
   from the sending token, replacing any `actor` the body carried (D278,
-  D325, D334, D367). A host that can't read the authority's people runs a
+  D325, D334, D367). A host on a remote authority runs a
   request in the stamped `role`, an operator's when the `actor` has none it
-  knows, and as no person of its own, so its own people never widen what
-  a request may steer. Only a request with no `actor`, written on the
+  knows. Neither the authority's people list nor the host's own people ever
+  widen what a request may do or steer. Only a request with no `actor`, written on the
   host itself, runs as the host's owner. The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
+
+### The people list
+
+`GET /v1/people` lists the authority's people to any paired device, an
+owner's or an operator's ([D496](decisions/D496.md)). A phone's token, which
+opens only `/v1/phone/`, is refused as on every other path.
+
+```json
+{
+  "people": [
+    {"id": "p-3f9c0a1e7b2d4c58", "name": "dana", "role": "owner", "github": "dana-gh"},
+    {"id": "p-81d0e6b4a2c97f13", "name": "alice", "role": "operator", "removed_at": "2026-12-17T20:00:00Z"}
+  ],
+  "you": "p-3f9c0a1e7b2d4c58"
+}
+```
+
+- `people` holds everyone, removed people included, in the order they were
+  added. `id`, `name` and `role` are always there. `github`, the linked
+  login, and `removed_at`, an RFC 3339 time, are left out or `null` when
+  there is none. Nothing else is listed, such as devices.
+- `id` is the ID stamped as `actor.person`, and never changes. `name` may: a
+  cloud authority gives each person's current GitHub login as theirs.
+- `you` is the ID of the person whose device asked. The host's own commands
+  act as that person, since an authority may have several owners. Without it
+  they act as the first owner not removed.
+- A role the client doesn't know reads as an operator's.
+- An authority without the path answers 404 `not_found`, and the host uses
+  its own `devices.json`, as before this path existed.
+
+A host on a remote authority (`[authority] url`) resolves a herd's `keeper`
+and `{requested_by}` from this list, and counts its people for `doctor`. It
+reads the list when a command needs it, waiting at most 5 s to connect and
+5 s for each read. It keeps the last one, with the URL it came from, in the
+config dir's `authority/people.json` for when the authority can't be read.
+`join` deletes that file, since another account may answer at the same URL.
 
 ## Events
 
@@ -592,8 +629,9 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   starts no new request and lets the running one finish and be answered;
   only a crash during a run may run it again. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
-  behind it. The host can't read the authority's people, so each request
-  runs under the host's name, in the role stamped on its `actor` (above).
+  behind it. Each request runs in the role stamped on its `actor` (above),
+  under the name [the people list](#the-people-list) gives that person, or
+  the host's name when the list doesn't hold them.
 - **Addressed requests.** The herd's host runs only the requests
   addressed to no host or to its own label (its `config.toml`'s `host`,
   else its hostname). A machine joined to the authority runs, in its
@@ -981,11 +1019,15 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. One more
-check asserts that the authority stamps an owner's `request.done` with its
-device's `actor` and refuses an operator's, without which a host's answers
-count for nothing (D334). It needs two more variables, and fails when the
-first two are set without them: `LOOPHERD_CLOUD_DEVICE`, the name of
+The test is skipped unless both are set, and fails if only one is. Two more
+checks compare an owner's device with an operator's. One asserts that the
+authority stamps an owner's `request.done` with its device's `actor` and
+refuses an operator's, without which a host's answers count for nothing
+(D334). The other asserts that both get the same
+[people list](#the-people-list), with its fields and no others, and that each
+one's `you` is on it in their role, the owner's with the ID the authority
+stamps as `actor.person` (D496). They need two more variables, and fail when
+the first two are set without them: `LOOPHERD_CLOUD_DEVICE`, the name of
 `LOOPHERD_CLOUD_TOKEN`'s device, an owner's, and
 `LOOPHERD_CLOUD_OPERATOR_TOKEN`, the token of an operator's device. The
 suite's fold collects every body in order. Each check gives its herd names a random suffix, so
