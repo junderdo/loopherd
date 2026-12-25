@@ -545,7 +545,7 @@ impl Op {
             // Its settle timeout, with room for herdr and the member's view.
             Op::Restart { .. } => Duration::from_secs(300),
             Op::Retire { .. } | Op::Release { .. } => origin_wait(remote),
-            Op::Gate { .. } => GATE_WITHIN + origin_wait(remote),
+            Op::Gate { .. } => longest_wait(remote),
             // Each member may take its ready timeout, then after_merge its own.
             Op::Feed { .. } => FEED_WITHIN,
             Op::Add {
@@ -1046,6 +1046,11 @@ fn is_sha(rev: &str) -> bool {
 /// and a fetch may retry once or `remote set-head` join them, so twice that.
 fn origin_wait(remote: Duration) -> Duration {
     remote * 18 + Duration::from_secs(300)
+}
+
+/// How long a lead waits on a gate, the longest it waits on any operation.
+fn longest_wait(remote: Duration) -> Duration {
+    GATE_WITHIN + origin_wait(remote)
 }
 
 /// Lead `lead`'s own unretired record, in this herdr; by name, since a stale
@@ -2555,10 +2560,10 @@ impl Dir {
         let file = match windows_dir::open_at(&self.0, name, access, FILE_OPEN, 0) {
             Ok(file) => file,
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-                // Unread, so its op's own wait is unknown; a gate's is the longest any op has.
+                // Unread, so its op's own wait is unknown.
                 let remote =
                     crate::worktree::remote_timeout().unwrap_or(crate::worktree::REMOTE_TIMEOUT);
-                let longest = GATE_WITHIN + origin_wait(remote);
+                let longest = longest_wait(remote);
                 let past_every_wait = (name.strip_suffix(".json").and_then(requested_at))
                     .and_then(|at| at.elapsed().ok())
                     .is_some_and(|age| age > longest);
@@ -4526,22 +4531,55 @@ fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
 }
 
 fn past_kept(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    older_than(REPLY_KEPT, meta)
+}
+
+fn older_than(limit: Duration, meta: std::io::Result<std::fs::Metadata>) -> bool {
     meta.and_then(|m| m.modified())
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > REPLY_KEPT)
+        .is_some_and(|age| age > limit)
 }
 
-/// The requests `lead`'s broker answered over [`REPLY_KEPT`] ago that are still
-/// there, as one stays whose removal keeps failing, oldest first.
-pub fn stuck_requests(paths: &Paths, lead: &str) -> Vec<PathBuf> {
+/// Requests a broker took up long ago that are still there, as one stays whose
+/// removal keeps failing; each oldest first.
+#[derive(Debug, Default)]
+pub struct Stuck {
+    /// Answered over [`REPLY_KEPT`] ago.
+    pub answered: Vec<PathBuf>,
+    /// Marked started longer ago than their lead waits for an answer, with no
+    /// reply, as when writing the reply failed too.
+    pub unanswered: Vec<PathBuf>,
+    /// Where the broker writes its replies.
+    pub replies: PathBuf,
+}
+
+pub fn stuck_requests(paths: &Paths, lead: &str) -> Stuck {
     let replies = replies_dir(paths, lead);
-    let mut stuck: Vec<_> = files(&requests_dir(paths, lead), ".json")
-        .into_iter()
-        .filter(|(id, _)| past_kept(std::fs::metadata(replies.join(format!("{id}.json")))))
-        .map(|(_, path)| path)
-        .collect();
-    stuck.sort();
+    let remote = broker_remote_timeout(&lock_file(paths, lead));
+    let mut stuck = Stuck::default();
+    for (id, path) in files(&requests_dir(paths, lead), ".json") {
+        let reply = std::fs::metadata(replies.join(format!("{id}.json")));
+        if reply.is_ok() {
+            if past_kept(reply) {
+                stuck.answered.push(path);
+            }
+            continue;
+        }
+        // One still running, as a gate may be for hours, has only its mark too.
+        let waited = read_small::<Request>(&path)
+            .map_or_else(|| longest_wait(remote), |r| r.op.answer_within(remote))
+            .max(REPLY_KEPT);
+        if older_than(
+            waited,
+            std::fs::metadata(replies.join(format!("{id}.started"))),
+        ) {
+            stuck.unanswered.push(path);
+        }
+    }
+    stuck.answered.sort();
+    stuck.unanswered.sort();
+    stuck.replies = replies;
     stuck
 }
 
@@ -9237,6 +9275,30 @@ mod tests {
         let (served, herdr) = serving.join().unwrap();
         assert_eq!(served.unwrap(), Served::Retired);
         assert!(herdr.prompts().is_empty());
+    }
+
+    /// Linux only: its `/proc` has a folder that opens and then fails to list on demand.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_readdir_that_fails_is_an_error_not_an_empty_folder() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        // Lists a process's network files, and fails with EINVAL once that process is gone.
+        let net = std::fs::File::open(format!("/proc/{}/net", child.id())).unwrap();
+        let folder = Dir(net.into());
+
+        let while_alive = folder.names();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let once_gone = folder.names();
+
+        assert!(while_alive.is_ok_and(|names| !names.is_empty()));
+        assert_eq!(
+            once_gone.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EINVAL))
+        );
     }
 
     #[test]
@@ -14392,6 +14454,142 @@ mod windows_tests {
 
     fn tell_op() -> Op {
         serde_json::from_str::<Request>(TELL).unwrap().op
+    }
+
+    const POLL: Duration = Duration::from_millis(10);
+
+    /// Serves `lead-h` on a thread, with a herdr whose `lh-1` takes a tell.
+    fn serve_telling(
+        paths: &Paths,
+        ledger: &crate::ledger::FileLedger,
+    ) -> std::thread::JoinHandle<(Result<Served>, crate::herdr::fake::FakeHerdr)> {
+        use crate::authority::{MemAuthority, MemGates, MemLocks, MemPaused, MemShepherd};
+        const NO_PRS: crate::github::fake::FakePrs =
+            crate::github::fake::FakePrs(Ok(crate::github::PrLookup::None));
+        let (paths, ledger) = (paths.clone(), ledger.clone());
+        std::thread::spawn(move || {
+            let herdr = crate::herdr::fake::FakeHerdr::new(&[]).with_agent("lh-1");
+            herdr.set_screen("w9:p9", crate::subagent_view::screens::MAIN_VIEW);
+            let pid = std::process::id();
+            let start = crate::process::ProcFs.start(pid).unwrap();
+            let mailboxes = crate::report::local::dir(paths.state_dir());
+            let host = Host {
+                herdr: &herdr,
+                procs: &crate::process::ProcFs,
+                claude_dir: None,
+                process: Process { pid, start },
+                live: |session| session.into(),
+                backgrounded: |_, _| None,
+                spawn_waiter: |_, _| Ok(()),
+                prs: &NO_PRS,
+                lfs: &crate::lfs_lock::GitLfs,
+                shepherd: &MemShepherd::default(),
+                handoffs: &crate::authority::NoHandoffs,
+                paused: &MemPaused::default(),
+                locks: &MemLocks::default(),
+                gates: &MemGates::default(),
+                follow: None,
+                leash: None,
+                path: None,
+                elsewhere: None,
+                reserve: None,
+            };
+            let authority = MemAuthority::new(ledger).with_mailboxes(&mailboxes);
+            let served = serve(&host, &authority, &paths, "lead-h", POLL, None);
+            (served, herdr)
+        })
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let given_up = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < given_up, "{what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn a_request_held_without_delete_sharing_through_a_retire_and_a_restart_runs_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let kept = sandbox::lead_file(&paths, "lead-h");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, r#"{"herd":"h","args":[]}"#).unwrap();
+        let mut ledger = crate::ledger::FileLedger::new(root.path().join("ledger.json"));
+        for (name, role) in [("lead-h", Some("lead")), ("lh-1", None)] {
+            let record = serde_json::json!({
+                "name": name, "pane_id": format!("p-{name}"), "session_id": null, "repo": "/r",
+                "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+                "created": "2026-11-01T00:00:00Z", "herd": "h", "role": role,
+            });
+            ledger
+                .record(serde_json::from_value(record).unwrap())
+                .unwrap();
+        }
+        let retired = |retired: bool| {
+            ledger
+                .clone()
+                .update("lead-h", &mut |r| {
+                    r.retired = retired;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let request = requests_dir(&paths, "lead-h").join("0-001.json");
+        std::fs::create_dir_all(request.parent().unwrap()).unwrap();
+        std::fs::write(&request, TELL).unwrap();
+        // The broker can read the request, but not remove it.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&request)
+            .unwrap();
+        let reply = replies_dir(&paths, "lead-h").join("0-001.json");
+
+        let first = serve_telling(&paths, &ledger);
+        wait_for("the request was never answered", || {
+            reply.exists() || first.is_finished()
+        });
+        let answer = std::fs::read_to_string(&reply);
+        retired(true);
+        let (served, ran_first) = first.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        let answer = answer.unwrap();
+        assert!(request.exists());
+        // Past keeping, so only the request still listed keeps it.
+        std::fs::File::options()
+            .write(true)
+            .open(&reply)
+            .unwrap()
+            .set_modified(SystemTime::now() - REPLY_KEPT * 2)
+            .unwrap();
+        retired(false);
+        let second = serve_telling(&paths, &ledger);
+        wait_for("the second broker never started", || {
+            running(&paths, "lead-h") || second.is_finished()
+        });
+        std::thread::sleep(POLL * 20);
+        let kept = std::fs::read_to_string(&reply);
+        let still_there = request.exists();
+        drop(held);
+        wait_for("the broker never removed the request", || !request.exists());
+        retired(true);
+        let (served, ran_second) = second.join().unwrap();
+
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(still_there);
+        assert_eq!(kept.unwrap(), answer);
+        assert!(
+            matches!(
+                serde_json::from_str(&answer),
+                Ok(Reply::Done { code: 0, .. })
+            ),
+            "{answer}"
+        );
+        assert_eq!(ran_first.prompts().len(), 1);
+        assert!(ran_second.prompts().is_empty());
     }
 
     #[test]
