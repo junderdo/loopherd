@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use tungstenite::protocol::frame::Frame;
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 
-use super::client::{Certificate, Follower, Pairing, Refusal, Socket, exchange, write_on};
+use super::client::{Address, Certificate, Follower, Pairing, Refusal, Socket, exchange, write_on};
 use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::authority::{Authority, EmbeddedAuthority};
@@ -1414,11 +1414,70 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
     let refused = RemoteLog::new(addr.into(), Certificate::Pinned(paired.fingerprint), TOKEN)
         .unwrap()
         .herds();
-    assert!(
-        matches!(refused, Err(LogError::Transport(_))),
-        "{refused:?}"
-    );
+    let wording = "unexpected error: the server's certificate isn't the paired one";
+    assert_eq!(refused, Err(LogError::Transport(wording.into())));
     assert_eq!(heard.join().unwrap(), Vec::<u8>::new());
+}
+
+/// A fake authority that takes each connection's handshake and request, then never answers.
+fn stalling_authority(dir: &Path) -> (Address, Certificate) {
+    let identity = Identity::load_or_create(dir).unwrap();
+    let tls = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let conn = rustls::ServerConnection::new(tls.clone()).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp.unwrap());
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    (addr.into(), Certificate::Pinned(identity.fingerprint))
+}
+
+const SHORT_ANSWER: Duration = Duration::from_millis(500);
+
+#[test]
+fn pairing_with_an_authority_that_stalls_after_the_handshake_says_it_is_unreachable() {
+    let dir = TempDir::new().unwrap();
+    let (address, certificate) = stalling_authority(dir.path());
+    let Certificate::Pinned(pin) = certificate else {
+        unreachable!()
+    };
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let pairing = Pairing::connect(address, Some(pin)).unwrap();
+    assert_eq!(
+        pairing.pair("ABCD-EFGH", "phone").unwrap_err().to_string(),
+        "the authority is unreachable: it didn't answer within 500ms (transport)"
+    );
+}
+
+#[test]
+fn listing_the_herds_of_an_authority_that_stalls_says_it_is_unreachable_once() {
+    let dir = TempDir::new().unwrap();
+    let (address, certificate) = stalling_authority(dir.path());
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    assert_eq!(
+        remote.herds().unwrap_err().to_string(),
+        "the authority is unreachable: it didn't answer within 500ms"
+    );
+}
+
+#[test]
+fn an_authority_that_hangs_up_during_the_handshake_keeps_its_own_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.shutdown(std::net::Shutdown::Write).unwrap();
+        let _ = tcp.read_to_end(&mut Vec::new());
+    });
+    let remote = RemoteLog::new(addr.into(), Certificate::Pinned([0; 32]), TOKEN).unwrap();
+    assert_eq!(
+        remote.herds().unwrap_err().to_string(),
+        "the authority is unreachable: unexpected end of file"
+    );
 }
 
 /// A ledger of one unretired member per herd in `herds`, stamped `host`.

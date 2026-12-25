@@ -43,6 +43,8 @@ pub struct Address {
     /// `<host>:<port>` as the URL gave it, for `Host` headers.
     host_port: String,
     name: ServerName<'static>,
+    /// How long one read or write may wait on the authority.
+    io_timeout: Duration,
 }
 
 impl Address {
@@ -72,7 +74,13 @@ impl Address {
             // A scoped IPv6 literal such as fe80::1%2 is no server name; its address still is.
             name: ServerName::try_from(host.to_string())
                 .unwrap_or_else(|_| ServerName::IpAddress(first.into())),
+            io_timeout: IO_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_at_most(self, io_timeout: Duration) -> Self {
+        Address { io_timeout, ..self }
     }
 }
 
@@ -82,6 +90,7 @@ impl From<SocketAddr> for Address {
             sockets: vec![socket],
             host_port: socket.to_string(),
             name: ServerName::IpAddress(socket.ip().into()),
+            io_timeout: IO_TIMEOUT,
         }
     }
 }
@@ -331,7 +340,8 @@ impl HerdLog for RemoteLog {
             "GET /v1/herds HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
             self.address.host_port, self.token
         );
-        let (status, reply) = exchange(&mut self.tls_stream()?, &request).map_err(transport)?;
+        let (status, reply) = exchange(&mut self.tls_stream()?, &request)
+            .map_err(|e| e.downcast().unwrap_or_else(transport))?;
         if status != 200 {
             return Err(error_of(&reply, "", None));
         }
@@ -485,8 +495,10 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
 
 fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
     let tcp = connect_to_any(&address.sockets).map_err(transport)?;
-    tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
-    tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(transport)?;
+    tcp.set_read_timeout(Some(address.io_timeout))
+        .map_err(transport)?;
+    tcp.set_write_timeout(Some(address.io_timeout))
+        .map_err(transport)?;
     let conn = ClientConnection::new(tls.clone(), address.name.clone()).map_err(transport)?;
     Ok(StreamOwned::new(conn, tcp))
 }
@@ -525,13 +537,19 @@ fn is_read_timeout(error: &std::io::Error) -> bool {
 }
 
 /// Sends one HTTP request and reads the reply to the end: its status and JSON body.
+/// An authority that stalls meanwhile is a [`LogError::Transport`] (D430).
 pub(super) fn exchange(stream: &mut Stream, request: &str) -> Result<(u16, Value)> {
-    stream.write_all(request.as_bytes())?;
+    let bound = stream.sock.read_timeout()?.unwrap_or(IO_TIMEOUT);
+    let stalled = |e: std::io::Error| match is_read_timeout(&e) {
+        true => transport(format!("it didn't answer within {bound:?}")).into(),
+        false => anyhow::Error::from(e),
+    };
+    stream.write_all(request.as_bytes()).map_err(stalled)?;
     let mut raw = Vec::new();
     match stream.read_to_end(&mut raw) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(stalled(e)),
     }
     let status = std::str::from_utf8(&raw)
         .ok()
