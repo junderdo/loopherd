@@ -4467,7 +4467,7 @@ fn held(lock: &Path) -> bool {
     let Ok(file) = std::fs::File::open(lock) else {
         return false;
     };
-    matches!(Lock::try_take_keeping_contents(file), Ok(None))
+    crate::lock::held_by_another(&file).unwrap_or(false)
 }
 
 /// How long a starting broker retries its lock: a probe holds it for an instant.
@@ -9850,6 +9850,26 @@ mod tests {
         let why = format!("{error:#}");
         assert!(why.contains("recorded no pid"), "{why}");
         assert!(why.contains("pgrep -f 'loopherd broker lead-h'"), "{why}");
+    }
+
+    #[test]
+    fn a_dead_brokers_lock_that_a_waiting_client_probes_still_gets_a_broker() {
+        let world = World::new();
+        let lock = lock_file(&world.paths, "lead-h");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "300\n").unwrap();
+        let probe = std::fs::File::open(&lock).unwrap();
+        probe.try_lock_shared().unwrap();
+
+        let started = start_with(
+            &world.paths,
+            "lead-h",
+            &lead_h_broker(),
+            Duration::ZERO,
+            &mut || Ok(()),
+        );
+
+        assert!(started.unwrap(), "took a probe for a serving broker");
     }
 
     #[test]
