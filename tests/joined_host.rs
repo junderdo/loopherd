@@ -534,7 +534,10 @@ fn a_hook_without_a_pairing_stays_silent_and_a_report_says_why_it_fails() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("client.json; run `loopherd authority join` again"),
+        err.contains(
+            "client.json; pair again with the `loopherd authority join` command \
+             the host's `loopherd authority pair` prints"
+        ),
         "{err}"
     );
 }

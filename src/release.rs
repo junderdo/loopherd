@@ -258,7 +258,7 @@ mod tests {
     use crate::github::fake::FakePrs;
     use crate::herd::Paths;
     use crate::herdr::fake::FakeHerdr;
-    use crate::ledger::{MemLedger, Role};
+    use crate::ledger::{FileLedger, MemLedger, Role};
     use crate::report::Mailboxes;
     use crate::worktree::ensure_worktree;
     use crate::worktree::testing::{
@@ -756,6 +756,48 @@ mod tests {
             "refused: zpr-1 runs on laptop; run it there"
         );
         assert_eq!(s.ledger.0["zpr-1"].released_at, None);
+    }
+
+    #[test]
+    fn a_name_another_host_took_while_this_one_was_offline_is_refused_before_anything_is_removed() {
+        let mut s = Setup::new();
+        let wt = pushed_on_the_base(&mut s);
+        let on = |host: &str, retired| AgentRecord {
+            host: Some(host.into()),
+            retired,
+            ..s.ledger.0["zpr-1"].clone()
+        };
+        let path = s.root.path().join("ledger.json");
+        let laptop = |others| FileLedger::beside(path.clone(), "laptop".into(), others);
+        laptop(BTreeMap::new()).record(on("laptop", true)).unwrap();
+
+        for desk_retired in [false, true] {
+            let desk = BTreeMap::from([("zpr-1".to_string(), on("desk", desk_retired))]);
+            let mut out = vec![];
+            let err = release(
+                &s.herdr,
+                s.prs.as_ref(),
+                &mut laptop(desk),
+                &Guard::new(Paths::under(&s.root.path().join("loopherd")), None),
+                "zpr-1",
+                Fate::Clear,
+                SystemTime::now(),
+                &FileMailboxes::at(&s.mailboxes()),
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert!(wt.exists());
+            assert!(has_branch(&wt, "feat/zpr-1"));
+            assert!(has_branch(&origin(&s), "feat/zpr-1"));
+            assert_eq!(
+                format!("{err:#}"),
+                "refused: zpr-1 runs on desk; run it there"
+            );
+            assert_eq!(out, Vec::<String>::new());
+            let own = laptop(BTreeMap::new()).entries().unwrap();
+            assert_eq!(own["zpr-1"].released_at, None);
+        }
     }
 
     #[test]
