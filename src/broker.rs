@@ -1716,8 +1716,8 @@ pub fn serve<A: Authority + Clone + Send>(
         },
     };
     // Its lead sizes waits on origin by the broker's git timeout, not its own, and trusts
-    // a missing start mark only from a broker that writes them. A plain write is safe:
-    // the lead's sandbox can't write config/broker to plant a link.
+    // a missing start mark or a withdrawal mark only with a broker that heeds them. A plain
+    // write is safe: the lead's sandbox can't write config/broker to plant a link.
     let remote =
         crate::worktree::remote_timeout().map_or(String::new(), |r| r.as_secs().to_string());
     let running = Binary::running();
@@ -1741,7 +1741,7 @@ pub fn serve<A: Authority + Clone + Send>(
     });
     let mut record = LockRecord {
         path: lock_file(paths, lead),
-        text: format!("{remote}\n{MARKS}\n{binary}"),
+        text: format!("{remote}\n{MARKS}\n{WITHDRAWALS}\n{binary}"),
     };
     record.write();
     // Before its pid: a restart that reads the pid then owes itself again, after this clears it.
@@ -2164,7 +2164,7 @@ struct Broker<'a> {
 
 impl Broker<'_> {
     /// Request `name` as a job for its lane, or `None` once it is answered
-    /// here: refused unread, or because the lead is retired. A request whose
+    /// here: refused unread, or because the lead is retired or gave up on it. A request whose
     /// name can't name a reply, or that has a reply already, is only removed;
     /// one that can't be opened yet is left for a later round.
     fn job(
@@ -2180,6 +2180,14 @@ impl Broker<'_> {
         };
         // Answered already, but its removal failed, as a reader without delete sharing makes it on Windows.
         if replies.join(format!("{id}.json")).exists() {
+            requests.remove(name);
+            return None;
+        }
+        // One marked started may have partly run, so its lane answers it instead.
+        if withdrawal_mark(replies, id).exists() && !replies.join(format!("{id}.started")).exists()
+        {
+            let why = "its lead gave up waiting before it was started, so it never ran";
+            write_reply(replies, id, &Reply::Busy(why.into()));
             requests.remove(name);
             return None;
         }
@@ -2268,7 +2276,8 @@ impl Broker<'_> {
             return true;
         }
         // The lead withdraws, then looks for the mark, so marking first leaves no gap.
-        if !requests.has(name) {
+        // One it couldn't remove is answered by the next round's `job`.
+        if !requests.has(name) || withdrawal_mark(replies, id).exists() {
             let _ = std::fs::remove_file(&started);
             return true;
         }
@@ -3133,7 +3142,6 @@ impl Client {
             .unwrap_or_else(|| op.answer_within(broker_remote_timeout(&self.lock)));
         let given_up = Instant::now() + answer_within;
         let note = held_note(&self.replies, id);
-        let request = self.requests.join(format!("{id}.json"));
         let mark = self.replies.join(format!("{id}.started"));
         let check = match op {
             Op::Report { .. } => {
@@ -3197,7 +3205,7 @@ impl Client {
                 }
                 // Withdrawn before the last look for the mark, as below: a broker revived since
                 // the lock was looked at may have marked it.
-                let withdrawal = std::fs::remove_file(&request);
+                let withdrawal = self.withdraw(id);
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
@@ -3209,7 +3217,7 @@ impl Client {
                         op.command()
                     ));
                 }
-                if let Some(e) = kept(withdrawal) {
+                if let Err(e) = withdrawal {
                     return may_run(format!(
                         "{lead}'s broker stopped before answering {}, and it couldn't be withdrawn \
                          ({e}), so the next broker may still run it; {check}",
@@ -3224,7 +3232,7 @@ impl Client {
             }
             if Instant::now() >= given_up {
                 // Withdrawn before looking for the mark, so a broker that hasn't marked it won't run it.
-                let withdrawal = std::fs::remove_file(&request);
+                let withdrawal = self.withdraw(id);
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
@@ -3237,7 +3245,7 @@ impl Client {
                         op.command(),
                     ));
                 }
-                if let Some(e) = kept(withdrawal) {
+                if let Err(e) = withdrawal {
                     let _ = std::fs::remove_file(&note);
                     return may_run(format!(
                         "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
@@ -3259,14 +3267,22 @@ impl Client {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
 
-/// Why a request is still there after its `withdrawal`, as one held open without delete sharing
-/// stays on Windows, so a broker may yet run it.
-fn kept(withdrawal: std::io::Result<()>) -> Option<std::io::Error> {
-    withdrawal
-        .err()
-        .filter(|e| e.kind() != std::io::ErrorKind::NotFound)
+    /// Withdraws request `id`, so no broker that hasn't started it runs it. One that can't be
+    /// removed, as one held open without delete sharing on Windows, gets a withdrawal mark
+    /// instead; fails when a broker may yet run it, the mark unwritten or the broker too old for it.
+    fn withdraw(&self, id: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.requests.join(format!("{id}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                let marked = std::fs::write(withdrawal_mark(&self.replies, id), "");
+                match marked.is_ok() && lock_says(&self.lock, WITHDRAWALS) {
+                    true => Ok(()),
+                    false => Err(e),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4226,6 +4242,8 @@ fn broker_remote_timeout(lock: &Path) -> Duration {
 
 /// What a broker's lock holds once it marks each request it starts; an older one doesn't.
 const MARKS: &str = "marks";
+/// What a broker's lock holds when it never starts a request with a [`withdrawal_mark`].
+const WITHDRAWALS: &str = "withdrawals";
 
 const VERSION: &str = "version ";
 const BINARY: &str = "binary ";
@@ -4376,8 +4394,12 @@ pub fn failed_install(read: ReadRecord) -> Option<FileId> {
 }
 
 fn marks_starts(lock: &Path) -> bool {
+    lock_says(lock, MARKS)
+}
+
+fn lock_says(lock: &Path, what: &str) -> bool {
     read_ascii_lines(|| read_at_once(lock))
-        .is_some_and(|text| text.lines().any(|line| line == MARKS))
+        .is_some_and(|text| text.lines().any(|line| line == what))
 }
 
 /// Reads the record in one `read` where it fits: `read_to_string` reads a file
@@ -4508,23 +4530,26 @@ fn take_lock_at(
     }
 }
 
-/// Removes replies, start marks and held notes past [`REPLY_KEPT`], but not the mark
-/// of a request still in flight, nor the reply of one still `listed`, which keeps it from running again.
+/// Removes replies, marks and held notes past [`REPLY_KEPT`], but not the marks of a request
+/// still in flight or `listed`, nor the reply of one still `listed`, which keep it from running again.
 fn prune(replies: &Path, in_flight: &HashMap<String, Lane>, listed: &[String]) {
     let Ok(entries) = std::fs::read_dir(replies) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
-        let running = entry
+        let marks_kept = entry
             .file_name()
             .to_str()
-            .and_then(|name| name.strip_suffix(".started"))
+            .and_then(|name| {
+                name.strip_suffix(".started")
+                    .or_else(|| name.strip_suffix(".withdrawn"))
+            })
             .map(|id| format!("{id}.json"))
-            // A listed request keeps its mark, so a dead broker's request is never run again.
+            // So a request a dead broker started, or its client gave up on, is never run later.
             .is_some_and(|request| in_flight.contains_key(&request) || listed.contains(&request));
         let old = past_kept(entry.metadata());
         let answers_listed = listed.iter().any(|name| entry.file_name() == name.as_str());
-        if old && !running && !answers_listed {
+        if old && !marks_kept && !answers_listed {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -4648,6 +4673,11 @@ impl HeldNotes {
 /// Why a lane last left request `id` queued: the ledger read that failed.
 fn held_note(replies: &Path, id: &str) -> PathBuf {
     replies.join(format!("{id}.held"))
+}
+
+/// Left by a client that gave up on request `id` but couldn't remove it, so it is never started.
+fn withdrawal_mark(replies: &Path, id: &str) -> PathBuf {
+    replies.join(format!("{id}.withdrawn"))
 }
 
 fn write_reply(replies: &Path, id: &str, reply: &Reply) {
@@ -7649,7 +7679,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&lock)
                 .unwrap()
-                .starts_with(&format!("{}\nmarks\n", own.as_secs()))
+                .starts_with(&format!("{}\nmarks\nwithdrawals\n", own.as_secs()))
         );
         assert_eq!(recorded, own);
         world.retire("lead-h");
@@ -8327,8 +8357,9 @@ mod tests {
     }
 
     /// The error of a tell that times out after 500ms on a request the client can't withdraw,
-    /// under a lock recording `record`; `started` marks it started first. `None` as root.
-    fn unwithdrawable_tell(record: &str, started: bool) -> Option<String> {
+    /// under a lock recording `record`; `started` marks it started first. The world comes back
+    /// with that request still in it and removable again. `None` as root.
+    fn unwithdrawable_tell(record: &str, started: bool) -> Option<(World, String)> {
         use std::os::unix::fs::PermissionsExt;
         if is_root() {
             return None;
@@ -8374,12 +8405,12 @@ mod tests {
         let left = std::fs::read_dir(&requests).unwrap().count();
         mode(0o755);
         assert_eq!(left, 1);
-        Some(format!("{err:#}"))
+        Some((world, format!("{err:#}")))
     }
 
     #[test]
     fn a_request_that_cant_be_withdrawn_is_said_to_maybe_still_run() {
-        let Some(err) = unwithdrawable_tell("300\nmarks\n", false) else {
+        let Some((_, err)) = unwithdrawable_tell("300\nmarks\n", false) else {
             return;
         };
 
@@ -8396,8 +8427,81 @@ mod tests {
     }
 
     #[test]
+    fn a_request_its_client_couldnt_withdraw_is_never_run_once_it_can_be_removed() {
+        let Some((world, err)) = unwithdrawable_tell("300\nmarks\nwithdrawals\n", false) else {
+            return;
+        };
+        let request = format!("{}.json", only_request(&world));
+        world.add(member("lh-1", Some("h")));
+
+        let serving = world.serve(telling_herdr());
+        wait_for("the broker never removed the request", || {
+            !requests_dir(&world.paths, "lead-h").join(&request).exists()
+        });
+
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty(), "{:?}", herdr.prompts());
+        assert_eq!(
+            err,
+            "lead-h's broker didn't start tell within 500ms, so it was not started and is \
+             withdrawn: the broker is busy with an earlier request; ask again later"
+        );
+    }
+
+    #[test]
+    fn a_request_given_up_on_while_its_lane_was_busy_is_never_run() {
+        let (world, herdr, entered, release) = slow_feed();
+        let serving = world.serve(herdr);
+        hand_over(&world, "0-001", &feed("h"));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the feed never reached start_claude");
+        hand_over(&world, "0-002", &feed("h"));
+        wait_until_queued(&world, "0-002");
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::write(replies.join("0-002.withdrawn"), "").unwrap();
+
+        drop(release);
+        let answer = answer_to(&world, "0-002");
+
+        assert!(
+            matches!(&answer, Reply::Busy(why) if why.contains("so it never ran")),
+            "{answer:?}"
+        );
+        assert!(!replies.join("0-002.started").exists());
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_request_a_dead_broker_started_and_its_client_gave_up_on_is_not_said_to_have_never_run() {
+        let world = World::new();
+        world.add(member("lh-1", Some("h")));
+        let replies = replies_dir(&world.paths, "lead-h");
+        std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
+        hand_over(&world, "0-001", &tell("lh-1", "hi"));
+        std::fs::write(replies.join("0-001.started"), "").unwrap();
+        std::fs::write(replies.join("0-001.withdrawn"), "").unwrap();
+
+        let serving = world.serve(telling_herdr());
+        let answer = answer_to(&world, "0-001");
+
+        assert!(
+            matches!(&answer, Reply::Failed(why) if why.contains("may have partly run")),
+            "{answer:?}"
+        );
+        world.retire("lead-h");
+        let (served, herdr) = serving.join().unwrap();
+        assert_eq!(served.unwrap(), Served::Retired);
+        assert!(herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn a_started_request_that_cant_be_withdrawn_may_still_be_running() {
-        let Some(err) = unwithdrawable_tell("300\nmarks\n", true) else {
+        let Some((_, err)) = unwithdrawable_tell("300\nmarks\n", true) else {
             return;
         };
 
@@ -8411,7 +8515,7 @@ mod tests {
     #[test]
     fn a_request_that_cant_be_withdrawn_from_a_broker_that_writes_no_start_marks_may_still_be_running()
      {
-        let Some(err) = unwithdrawable_tell("300", false) else {
+        let Some((_, err)) = unwithdrawable_tell("300", false) else {
             return;
         };
 
@@ -9344,6 +9448,21 @@ mod tests {
 
         assert!(replies.path().join("0-001.started").exists());
         assert!(!replies.path().join("0-002.started").exists());
+    }
+
+    #[test]
+    fn an_old_withdrawal_is_kept_while_its_request_is_still_listed() {
+        let replies = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - REPLY_KEPT * 2;
+        for name in ["0-001.withdrawn", "0-002.withdrawn"] {
+            let mark = std::fs::File::create(replies.path().join(name)).unwrap();
+            mark.set_modified(long_ago).unwrap();
+        }
+
+        prune(replies.path(), &HashMap::new(), &["0-001.json".into()]);
+
+        assert!(replies.path().join("0-001.withdrawn").exists());
+        assert!(!replies.path().join("0-002.withdrawn").exists());
     }
 
     #[test]
@@ -14407,7 +14526,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn a_tell_held_open_past_the_clients_wait_may_still_run() {
+    fn a_tell_held_open_past_the_clients_wait_is_marked_withdrawn_and_an_older_broker_may_run_it() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
         let _lock = take_lock(&paths, "lead-h").unwrap().unwrap();
@@ -14417,7 +14536,9 @@ mod windows_tests {
             ..Client::for_lead(&paths, "lead-h")
         };
         let requests = requests_dir(&paths, "lead-h");
+        let replies = replies_dir(&paths, "lead-h");
         std::fs::create_dir_all(&requests).unwrap();
+        std::fs::create_dir_all(&replies).unwrap();
         let holding = std::thread::spawn(move || {
             let given_up = Instant::now() + Duration::from_secs(10);
             loop {
@@ -14440,6 +14561,7 @@ mod windows_tests {
         let err = format!("{:#}", client.call(&tell_op()).unwrap_err());
         drop(holding.join().unwrap());
 
+        assert_eq!(files(&replies, ".withdrawn").len(), 1);
         assert!(
             err.starts_with(
                 "lead-h's broker didn't start tell within 500ms, and it couldn't be withdrawn ("
