@@ -44,7 +44,6 @@ pub fn lead(
 ) -> Result<(String, Spawned, Vec<String>)> {
     let mut spawn_req = resolve(ledger, paths, req)?;
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
-    crate::spawn::refuse_member_clone(ledger, &spawn_req).context("worktree")?;
     // Spawn's refusals, before the worktree and the launch files they would leave.
     crate::spawn::preview(herdr, &spawn_req, inherited_workspace)?;
     let kept = sandbox::Lead {
@@ -225,7 +224,6 @@ pub fn dry_run(
 ) -> Result<String> {
     let spawn_req = resolve(ledger, paths, req)?;
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
-    crate::spawn::refuse_member_clone(ledger, &spawn_req).context("worktree")?;
     let kept = sandbox::Lead {
         herd: req.herd.clone(),
         args: spawn_req.claude_args.clone(),
@@ -270,6 +268,8 @@ fn resolve(ledger: &dyn Ledger, paths: &Paths, req: &LeadRequest) -> Result<Spaw
     if entries.get(&name).is_some_and(|e| !e.retired) {
         bail!("{name} is already in the ledger as another member; retire it first");
     }
+    // Before the next check, which runs git in the repo.
+    crate::spawn::refuse_clone_as_herd_repo(ledger, &config.repo).context("worktree")?;
     refuse_kept_linked_worktree(&config.repo, &name, &req.herd)?;
     Ok(SpawnRequest {
         repo: config.repo,
@@ -601,6 +601,58 @@ mod tests {
             );
         }
         assert_eq!(testing::git_processes(), before);
+    }
+
+    /// Herd `g`, whose repo is herd `h`'s lead's clone, with a `.git` file
+    /// where `g`'s own lead would go.
+    fn herd_on_a_leads_clone(setup: &Setup, ledger: &mut MemLedger) -> PathBuf {
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let req = request_for("h");
+        lead(&herdr(), ledger, &mailboxes, &paths, &req, Some("w1")).unwrap();
+        let clone = setup.worktree();
+        let herd = format!("repo = {clone:?}\n[lead]\nprompt = \"go\"\n");
+        fs::write(setup.root.join("config/herds/g.toml"), herd).unwrap();
+        let planned = worktree_path(&clone, "lead-g");
+        fs::create_dir_all(&planned).unwrap();
+        fs::write(planned.join(".git"), "gitdir: /nowhere\n").unwrap();
+        clone
+    }
+
+    fn assert_lead_g_refused_running_no_git(setup: &Setup, ledger: &mut MemLedger) {
+        let paths = setup.paths();
+        let mailboxes = FileMailboxes::in_state(paths.state_dir());
+        let req = request_for("g");
+        let before = testing::git_processes();
+
+        let previewed = dry_run(&herdr(), ledger, &paths, &req, Some("w1")).unwrap_err();
+        let started = lead(&herdr(), ledger, &mailboxes, &paths, &req, Some("w1")).unwrap_err();
+
+        for err in [started, previewed] {
+            assert!(
+                format!("{err:#}").contains("is a member's clone, not a main checkout"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(testing::git_processes(), before);
+    }
+
+    #[test]
+    fn a_member_clone_as_repo_is_refused_before_git_looks_for_a_kept_linked_worktree() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        let mut ledger = MemLedger::default();
+        let clone = herd_on_a_leads_clone(&setup, &mut ledger);
+        testing::git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+
+        assert_lead_g_refused_running_no_git(&setup, &mut ledger);
+    }
+
+    #[test]
+    fn a_marked_clone_no_ledger_records_is_refused_before_git_looks_for_a_kept_linked_worktree() {
+        let setup = Setup::with_lead("prompt = \"go\"");
+        herd_on_a_leads_clone(&setup, &mut MemLedger::default());
+
+        assert_lead_g_refused_running_no_git(&setup, &mut MemLedger::default());
     }
 
     #[test]
