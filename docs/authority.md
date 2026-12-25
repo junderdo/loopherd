@@ -531,7 +531,10 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   `land` lands only this machine's members' PRs, and the herd's host's
   `land` leaves a member's PR to its own host's lead while one is unretired:
   `it is from <name> on <host>, whose PRs <lead> lands`
-  ([D431](decisions/D431.md)).
+  ([D431](decisions/D431.md)). A host with no lead has its members' PRs
+  landed by the herd's host's lead; if that has none either, `land` says so.
+  A dead lead holds its host's PRs until you `revive` it there or `retire`
+  it, or merge by hand ([D495](decisions/D495.md)).
 - **Checks.** A template's `done` and `merged` may write `{gh_account}`,
   filled on the machine that runs the check: this machine's account here,
   the recorded one on the herd's host. The herd records its login as the
@@ -539,7 +542,8 @@ loopherd lead <herd>    # starts lead-<herd>-<host> here
   `herd upgrade`'s `gh-account` change adds when it rewrites the checks.
 - **`after_merge` and `install`** run here, for this machine's own members.
   The herd's host's feed leaves a member to its host's lead: `left <name>:
-  <lead> reaps it on <host>`.
+  <lead> reaps it on <host>`. A PR merged by hand runs them on the same
+  machine as one `land` merged.
 - **Credentials guard.** `lead` refuses a herd whose `[lead]` has
   `merge_guard = "credentials"`, whatever `merge` says: `a lead on <host> can't
   merge for a credentials-guarded herd (D114); its token stays on <herd

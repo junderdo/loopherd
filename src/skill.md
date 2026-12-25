@@ -463,6 +463,9 @@ What differs from the shepherd:
   report, `loopherd report --kind question '<question with the merge
   line>'`: double quotes run any `$(...)` in it and can leak a token into
   the report.
+- **Another machine's PR.** `land` refuses it, naming the lead that lands
+  it. Leave it to that lead, and don't merge it yourself. If none runs:
+  `loopherd docs lead-review`.
 - **Review rounds.** A finding is blocking when it's inside the task's
   acceptance criteria, or a correctness or safety bug the PR introduces;
   only blocking findings fail a round. Triage, follow-ups, numbering,
