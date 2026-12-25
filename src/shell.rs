@@ -2,7 +2,6 @@
 //! POSIX shell: `sh`, or Git Bash on Windows (D248).
 
 use std::io::Read;
-#[cfg(any(windows, test))]
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -99,8 +98,8 @@ const INSTALL_GIT: &str = "install Git for Windows (https://gitforwindows.org), 
     CLAUDE_CODE_GIT_BASH_PATH to its bin\\bash.exe in loopherd's own environment: Claude \
     Code's settings.json \"env\" reaches only what Claude Code starts";
 
-#[cfg(any(windows, test))]
-const FIX_SETTING: &str = "correct CLAUDE_CODE_GIT_BASH_PATH to Git for Windows's \
+/// The fix for a `CLAUDE_CODE_GIT_BASH_PATH` that can't be used as it is.
+pub(crate) const FIX_SETTING: &str = "correct CLAUDE_CODE_GIT_BASH_PATH to Git for Windows's \
     bin\\bash.exe, or unset it so loopherd finds Git Bash itself, where it is set: in \
     loopherd's own environment, or in Claude Code's settings.json \"env\" when Claude Code \
     started loopherd";
@@ -188,9 +187,35 @@ fn unusable(bash: &std::path::Path) -> Option<&'static str> {
         Some("is WSL's bash, not Git Bash")
     } else if !is_bash_or_sh(bash) {
         Some("is not bash.exe, sh.exe, bash or sh")
+    } else if bash.extension().is_none()
+        && run_instead_of(bash).is_none()
+        && !is_windows_program(bash)
+    {
+        Some("is not a program Windows can run")
     } else {
         None
     }
+}
+
+/// The `<name>.exe` beside `bash` that runs in its place when `bash` has no
+/// extension: std's spawn on Windows tries that first.
+pub(crate) fn run_instead_of(bash: &std::path::Path) -> Option<PathBuf> {
+    if bash.extension().is_some() {
+        return None;
+    }
+    let exe = bash.with_extension("exe");
+    // std takes whatever has the name, even a folder or a dangling link.
+    exe.symlink_metadata().is_ok().then_some(exe)
+}
+
+/// Whether `path` starts as every Windows program does. A script doesn't:
+/// Windows ignores its `#!` line.
+#[cfg(any(windows, test))]
+fn is_windows_program(path: &std::path::Path) -> bool {
+    let mut magic = [0; 2];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok_and(|()| &magic == b"MZ")
 }
 
 #[cfg(any(windows, test))]
@@ -761,6 +786,7 @@ mod lookup_tests {
             "extensionless/Sh",
         ] {
             let shell = file(&git.join(name));
+            std::fs::write(&shell, "MZ").unwrap();
 
             let found = find_git_bash(&BashSources {
                 explicit: Some(shell.clone()),
@@ -769,6 +795,86 @@ mod lookup_tests {
 
             assert_eq!(found, Ok(shell));
         }
+    }
+
+    #[test]
+    fn a_setting_without_exe_naming_a_file_windows_cannot_run_fails() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, content) in [("bash", "#!/bin/sh\n"), ("sh", ""), ("BASH", "M")] {
+            let shell = file(&root.path().join(name));
+            std::fs::write(&shell, content).unwrap();
+
+            let found = find_git_bash(&BashSources {
+                explicit: Some(shell.clone()),
+                ..sources(root.path())
+            });
+
+            assert_eq!(
+                found,
+                Err(NoGitBash {
+                    why: format!(
+                        "CLAUDE_CODE_GIT_BASH_PATH is {}, which is not a program Windows can run",
+                        shell.display()
+                    ),
+                    remedy: FIX_SETTING,
+                })
+            );
+            std::fs::remove_file(&shell).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_setting_without_exe_is_usable_when_the_exe_beside_it_runs_instead() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = file(&root.path().join("bash"));
+        let exe = file(&root.path().join("bash.exe"));
+
+        let found = find_git_bash(&BashSources {
+            explicit: Some(shell.clone()),
+            ..sources(root.path())
+        });
+
+        assert_eq!(found, Ok(shell.clone()));
+        assert_eq!(run_instead_of(&shell), Some(exe.clone()));
+        assert_eq!(run_instead_of(&exe), None);
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(run_instead_of(&shell), None);
+    }
+
+    /// Pins what Windows and std do, which [`run_instead_of`] and
+    /// [`unusable`] predict.
+    #[cfg(windows)]
+    #[test]
+    fn windows_runs_an_extensionless_program_unless_an_exe_is_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let shell = root.path().join("bash");
+        let runs = || {
+            Command::new(&shell)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let usable = || {
+            find_git_bash(&BashSources {
+                explicit: Some(shell.clone()),
+                ..sources(root.path())
+            })
+            .is_ok()
+        };
+
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        assert!(!runs());
+        assert!(!usable());
+
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("hostname.exe"), &shell).unwrap();
+        assert!(runs());
+        assert!(usable());
+        assert_eq!(run_instead_of(&shell), None);
+
+        let exe = root.path().join("bash.exe");
+        std::fs::write(&exe, "not a program").unwrap();
+        assert!(!runs(), "the named file ran, not the .exe beside it");
+        assert_eq!(run_instead_of(&shell), Some(exe));
     }
 
     #[test]
