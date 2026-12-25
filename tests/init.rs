@@ -10,7 +10,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use tempfile::TempDir;
@@ -71,37 +71,34 @@ const TEMPLATE_REPO: &str = "widgets";
 /// building its own.
 const TEMPLATE_VAR: &str = "LOOPHERD_TEST_INIT_TEMPLATE";
 
-/// Where process `pid` builds its template.
-fn template_path(pid: u32) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("init-template-{pid}"))
-}
+/// Starts the line on stderr that names a template this process built.
+const TEMPLATE_BUILT: &str = "built the fixture template ";
+
+static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
 
 /// The root every fixture copies: the one [`TEMPLATE_VAR`] names, or one built
 /// by [`Fixture::build_template`].
 fn machine_template() -> &'static Path {
-    static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
     TEMPLATE.get_or_init(|| {
-        if let Some(given) = std::env::var_os(TEMPLATE_VAR) {
+        if let Some(given) = std::env::var_os(TEMPLATE_VAR).filter(|given| !given.is_empty()) {
             return given.into();
         }
-        let path = template_path(std::process::id());
-        // A killed run that had this process id leaves its template behind.
-        if path.exists() {
-            fs::remove_dir_all(&path).unwrap();
-        }
+        // Named at random, not by process id: runs in separate pid namespaces
+        // can share an id and this directory.
         let template = Fixture {
             root: tempfile::Builder::new()
-                .prefix(path.file_name().unwrap())
-                .rand_bytes(0)
-                .tempdir_in(path.parent().unwrap())
+                .prefix("init-template-")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap(),
             dir: TEMPLATE_REPO.into(),
         };
         template.build_template();
         // Rust drops no static, so the C runtime deletes it. On Windows a run
         // with a failed test may skip this: libtest ends it with ExitProcess.
-        assert_eq!(unsafe { atexit(delete_own_template) }, 0);
-        template.root.keep()
+        assert_eq!(unsafe { atexit(delete_built_template) }, 0);
+        let built = template.root.keep();
+        eprintln!("{TEMPLATE_BUILT}{}", built.display());
+        built
     })
 }
 
@@ -109,8 +106,18 @@ unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
 }
 
-extern "C" fn delete_own_template() {
-    let _ = fs::remove_dir_all(template_path(std::process::id()));
+/// Registered only by a process that built its template.
+extern "C" fn delete_built_template() {
+    if let Some(built) = TEMPLATE.get() {
+        let _ = fs::remove_dir_all(built);
+    }
+}
+
+/// The template a test binary run with `--nocapture` says it built.
+fn template_built_by(out: &Output) -> Option<PathBuf> {
+    text(&out.stderr)
+        .lines()
+        .find_map(|line| Some(line.split_once(TEMPLATE_BUILT)?.1.into()))
 }
 
 /// Copies the tree at `from` into `to`. On Unix a child process writes the
@@ -4125,6 +4132,7 @@ const BOTH_REFUSALS_PASSED: &str = if cfg!(unix) { "2 passed" } else { "1 passed
 fn assert_refusals_are_seen_under(env: &[(&str, &OsStr)]) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
+            "--nocapture",
             "--exact",
             "a_repo_git_refuses_to_read_is_refused_with_gits_reason",
             "on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason",
@@ -4141,6 +4149,7 @@ fn assert_refusals_are_seen_under(env: &[(&str, &OsStr)]) {
         "stdout:\n{stdout}\nstderr:\n{}",
         text(&out.stderr)
     );
+    assert_eq!(template_built_by(&out), None);
 }
 
 #[test]
@@ -4165,46 +4174,38 @@ fn git_refusals_are_seen_under_an_inherited_command_line_safe_directory_wildcard
     ]);
 }
 
-/// Runs one test that makes a fixture in a child process, on the template
-/// `given`, and returns the path the child would build its own at, and whether
-/// its test passed.
-fn run_a_fixture_test_on(given: Option<&Path>) -> (PathBuf, bool) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "a_cargo_only_repo_warns_about_nothing"])
-        .env_remove(TEMPLATE_VAR)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(given) = given {
-        command.env(TEMPLATE_VAR, given);
-    }
-    let child = command.spawn().unwrap();
-    let own = template_path(child.id());
-    let out = child.wait_with_output().unwrap();
-    let stdout = text(&out.stdout);
-    assert!(stdout.contains("running 1 test"), "{stdout}");
-    (own, out.status.success())
+/// Runs one test that makes a fixture in a child process, with
+/// [`TEMPLATE_VAR`] set to `given`, and returns the template the child built.
+fn run_a_fixture_test_on(given: &Path) -> Option<PathBuf> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--nocapture",
+            "--exact",
+            "a_cargo_only_repo_warns_about_nothing",
+        ])
+        .env(TEMPLATE_VAR, given)
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    assert!(text(&out.stdout).contains("1 passed"));
+    template_built_by(&out)
 }
 
 #[test]
-fn a_test_binary_deletes_the_template_it_built_as_it_exits() {
-    let (built, passed) = run_a_fixture_test_on(None);
+fn a_test_binary_given_no_template_deletes_the_one_it_built_as_it_exits() {
+    let built = run_a_fixture_test_on(Path::new("")).expect("the child built a template");
 
-    assert!(passed);
+    assert!(built.starts_with(env!("CARGO_TARGET_TMPDIR")));
     assert!(!built.exists(), "{} is left", built.display());
 }
 
 #[test]
-fn a_test_binary_given_a_template_copies_that_one_and_leaves_it() {
-    let given = tempfile::tempdir().unwrap();
+fn a_test_binary_given_a_template_builds_none_and_leaves_the_given_one() {
+    let given = machine_template();
 
-    let (_, passed) = run_a_fixture_test_on(Some(given.path()));
-    assert!(!passed, "passed on an empty template, so built its own");
+    assert_eq!(run_a_fixture_test_on(given), None);
 
-    copy_tree(machine_template(), given.path());
-    let (_, passed) = run_a_fixture_test_on(Some(given.path()));
-    assert!(passed);
-    assert!(given.path().join(TEMPLATE_REPO).exists());
+    assert!(given.join(TEMPLATE_REPO).exists());
 }
 
 #[test]
