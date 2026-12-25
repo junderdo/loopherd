@@ -83,6 +83,17 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   Under `unix_sockets = "all"` the socket check is skipped: the lead isn't
   refused or flagged for open sockets, though `require` still refuses it
   when the sandbox can't start at all.
+- **`gh` on macOS.** Every `gh` call a sandboxed lead makes there fails with
+  `x509: OSStatus -26276`, so it can't check, review or merge PRs: the
+  sandbox blocks the macOS service Go programs check certificates with. To
+  allow it, run
+  `loopherd herd set <herd> lead.weaker_network_isolation true`, then quit a
+  running lead's Claude and run `loopherd revive --name <lead>`. It is off by
+  default because, by Claude Code's docs, it opens a
+  way to send data out through that service; `loopherd lead`, `revive` and
+  `loopherd doctor` warn while it is on, and doctor on macOS names the
+  `gh` failure while it is off. It does nothing on Linux or Windows
+  ([D488](decisions/D488.md)).
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
   one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,

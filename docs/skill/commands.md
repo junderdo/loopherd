@@ -227,7 +227,12 @@ refuses.
   same rule.
   Under `unix_sockets = "all"` the socket check is skipped: the lead isn't
   refused or flagged for open sockets, though `require` still refuses
-  it when the sandbox can't start at all. What still gets past the sandbox:
+  it when the sandbox can't start at all. On macOS a lead's `gh` fails with
+  `x509: OSStatus -26276` unless its herd's
+  `[lead] weaker_network_isolation = true` (D488; `loopherd herds` shows it), which could let data out through
+  macOS's certificate service; `lead`, `revive` and doctor warn of it, doctor
+  on macOS names the failure without it, and only the human sets it. What
+  still gets past the sandbox:
   workers run unsandboxed unless the herd's `[worker] sandbox` turns
   theirs on, so a lead can have one act for it (a `credentials` lead
   starts only with `[worker] sandbox = "require"`, and its workers are

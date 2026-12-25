@@ -5821,6 +5821,34 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_whose_herd_turned_weaker_network_isolation_on_is_revived_with_it_and_a_warning() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        let req = request();
+        std::fs::write(
+            req.paths.herds_dir().join("h.toml"),
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nweaker_network_isolation = true\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("lead-h's sandbox lets it reach macOS's certificate service"),
+            "{out}"
+        );
+        let file = sandbox::settings_file(&req.paths, "lead-h");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(written["sandbox"]["enableWeakerNetworkIsolation"], true);
+    }
+
+    #[test]
     fn a_credentials_lead_with_every_unix_socket_open_is_not_revived_under_either_mode() {
         for mode in ["require", "prefer"] {
             let cwd = tempfile::tempdir().unwrap();
