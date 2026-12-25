@@ -1,6 +1,7 @@
 [profile.default]
-# Reports a test still running after each minute; never kills it.
-slow-timeout = "60s"
+# Reports a test still running after each minute, and fails it after five. The
+# slowest seen took 83s, on Windows.
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # These wait out a real 10s timeout and sort last, so on their own they would
 # run after everything else, on an idle machine. Started first, they overlap it.
