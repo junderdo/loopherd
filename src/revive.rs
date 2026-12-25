@@ -3166,8 +3166,8 @@ mod tests {
         ledger.record(record("a", cwd.path())).unwrap();
         let reports = state.path().join("reports");
         crate::awaiting::mark(&FileMailboxes::at(&reports), "w1:p7", "a").unwrap();
-        fs::remove_file(reports.join(".awaiting-w1:p7.lock")).unwrap();
-        fs::create_dir(reports.join(".awaiting-w1:p7.lock")).unwrap();
+        fs::remove_file(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
+        fs::create_dir(reports.join(".awaiting-w1%3Ap7.lock")).unwrap();
 
         let req = ReviveRequest {
             mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),

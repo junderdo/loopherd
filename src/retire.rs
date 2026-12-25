@@ -2897,7 +2897,7 @@ mod tests {
         let pane = herdr.add_tab("w1", "a", cwd.path(), true);
         let mut ledger = plain(cwd.path(), &pane);
         std::fs::create_dir_all(&mailboxes).unwrap();
-        std::fs::write(mailboxes.join(format!(".awaiting-{pane}")), "a").unwrap();
+        crate::awaiting::mark(&FileMailboxes::at(&mailboxes), &pane, "a").unwrap();
         std::fs::write(mailboxes.join(".awaiting-p-other"), "b").unwrap();
         let mut out = vec![];
 
