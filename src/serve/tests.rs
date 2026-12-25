@@ -1683,7 +1683,7 @@ fn join_refuses_a_certificate_other_than_the_pin_without_sending_the_code() {
 }
 
 #[test]
-fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only() {
+fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only_in_a_file_of_its_own() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
@@ -1701,10 +1701,20 @@ fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(client_json["device"], "laptop-2");
     assert_eq!(client_json["pin"], pin);
-    let token = client_json["token"].as_str().unwrap();
-    assert!(client(&running, token).herds().is_ok());
+    assert_eq!(client_json.get("token"), None);
     let url = format!("https://{}", running.addrs()[0]);
     assert_eq!(client_json["url"], url);
+    let file = laptop.path().join("authority/private/token.json");
+    assert_eq!(platform::mode_of(&file).unwrap() & 0o777, 0o600);
+    let dir = file.parent().unwrap();
+    #[cfg(unix)]
+    assert_eq!(platform::mode_of(dir).unwrap() & 0o777, 0o700);
+    #[cfg(windows)]
+    assert!(dir.is_dir());
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let token = kept["token"].as_str().unwrap();
+    assert!(client(&running, token).herds().is_ok());
+    assert!(super::joined(laptop.path()).unwrap().log.herds().is_ok());
     let config = laptop.path().join("config.toml");
     assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
     assert_eq!(

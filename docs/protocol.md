@@ -101,10 +101,14 @@ write IDs. Clients act on the desktop through `request` events (below).
   Without `--pin`, the certificate must be public; any other is refused,
   pointing at `pair`'s command. Neither refusal shows the presented
   fingerprint. `join` then sends the code on a new connection checked the
-  same way: against the roots, or pinned. It keeps the token, the device
-  name and, when pinned, the pin in the config dir's
-  `authority/client.json`, owner-only, and sets `authority = "<url>"` in
-  `config.toml` (D312). A re-join whose kept pairing for the URL had the
+  same way: against the roots, or pinned. It keeps `{"url", "device"}` and,
+  when pinned, the `"pin"` in the config dir's `authority/client.json`, and
+  `{"url", "device", "token"}` in `authority/private/token.json`, both
+  owner-only, and sets `authority = "<url>"` in `config.toml` (D312). Every
+  lead's and worker's sandbox hides `authority/private/` (D452, D499). A
+  `token` in `client.json`, from an older `join`, is still used, before
+  `token.json`'s. A `token.json` naming another URL or device than
+  `client.json` is refused and its token isn't sent. A re-join whose kept pairing for the URL had the
   other mode prints the switch and goes on.
 - Every other request carries `Authorization: Bearer <token>`. That includes
   the WebSocket upgrade, so tokens never appear in URLs.

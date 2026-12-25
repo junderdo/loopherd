@@ -444,6 +444,18 @@ impl FileMailboxes {
     }
 }
 
+impl FileMailboxes {
+    /// [`Mailboxes::reports`] in a directory this process can't write: what
+    /// it reads stays unread.
+    pub fn reports_left_unread(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
+        if !self.dir.is_dir() {
+            return Ok(Read::default());
+        }
+        let (read, _) = reports_with(ledger, &self.dir, filter, Locked::Held)?;
+        Ok(read)
+    }
+}
+
 impl Mailboxes for FileMailboxes {
     fn has(&self, name: &str) -> bool {
         has_mailbox(&self.dir, name)
@@ -1457,6 +1469,7 @@ pub fn parse_since(value: &str, now: SystemTime) -> Result<SystemTime> {
 /// Whether the caller already holds the cursor's lock.
 #[derive(Clone, Copy)]
 enum Locked {
+    /// It does, or it moves no cursor.
     Held,
     Take,
 }

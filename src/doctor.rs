@@ -599,6 +599,25 @@ fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
     ))
 }
 
+/// A worker whose sandbox an older loopherd wrote, so it doesn't hide a
+/// paired machine's token. A lead's is compared with what it would get now.
+fn worker_reads_token_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
+    let name = &worker.name;
+    let file = crate::worker_sandbox::settings_file(paths, name);
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    let sandboxed = !settings["sandbox"].is_null();
+    (sandboxed && crate::sandbox::reads_token(&settings, paths.config_dir())).then(|| {
+        warning(
+            &format!("worker {name}"),
+            format!(
+                "{name}'s sandbox was written by an older loopherd and doesn't hide this \
+                 machine's authority token"
+            ),
+            format!("quit its Claude and run loopherd revive --name {name}"),
+        )
+    })
+}
+
 /// A worker under a `lead-*` name whose kept `.lead.json` revive would resume
 /// it as. `add` refuses such names now; a bare `spawn` still takes one.
 fn lead_named_worker_check(paths: &Paths, worker: &AgentRecord, from: RetireFrom) -> Option<Check> {
@@ -1066,10 +1085,44 @@ fn install_record_check(paths: &Paths) -> Check {
     }
 }
 
+/// On a machine paired by an older loopherd, whose sandboxed members could
+/// read its authority token: how to replace it. Not on native Windows, where
+/// no member has a sandbox to hide the new one.
+fn readable_token_check(paths: &Paths) -> Option<Check> {
+    let config = paths.config_dir();
+    if paths.native_windows || !crate::config::paired(config) {
+        return None;
+    }
+    let device = crate::serve::token_members_could_read(config)?;
+    let hosts = crate::config::hosted_authority(&crate::herd::config_file(paths));
+    // A joined machine's join refuses while it runs members (D211).
+    let (first, host) = match matches!(hosts, Ok(Some(_))) {
+        true => (
+            "quit each sandboxed member's Claude and run loopherd revive --name <name>, so its \
+             sandbox hides the new one",
+            "--host ",
+        ),
+        false => ("retire its members", ""),
+    };
+    Some(warning(
+        "authority token",
+        format!(
+            "this machine's authority token is in client.json, from an older loopherd, so its \
+             sandboxed members could read it and act as {device}"
+        ),
+        format!(
+            "replace it: {first}, then on the authority run loopherd authority revoke {device} \
+             and loopherd authority pair, here run the join command that prints with \
+             {host}--device {device}, and restart loopherd host"
+        ),
+    ))
+}
+
 fn config_checks(paths: &Paths, install: &Install) -> Vec<Check> {
     let config = crate::herd::config_file(paths);
     let by_hand = format!("fix {} by hand", config.display());
     let mut checks = vec![install_record_check(paths)];
+    checks.extend(readable_token_check(paths));
     let file = match crate::config::read(&config) {
         Ok(file) => {
             checks.push(ok("config", config.display().to_string()));
@@ -2286,6 +2339,12 @@ fn state_checks(
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead())
             .filter_map(|worker| worker_sandbox_check(&setup.paths, worker)),
+    );
+    checks.extend(
+        members
+            .iter()
+            .filter(|r| !r.retired && !r.may_be_lead())
+            .filter_map(|worker| worker_reads_token_check(&setup.paths, worker)),
     );
     checks.extend(
         members
@@ -7826,6 +7885,57 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_machine_hosting_on_an_authority_with_its_token_in_client_json_is_told_how_to_replace_it() {
+        let m = machine(&ALL);
+        let config = m.paths().config_dir().to_path_buf();
+        std::fs::create_dir_all(config.join("authority")).unwrap();
+        let hosts = "host = \"desk\"\n[authority]\nurl = \"https://cloud:7443\"\n";
+        std::fs::write(config.join("config.toml"), hosts).unwrap();
+        let client = r#"{"url": "https://cloud:7443", "device": "desk", "token": "t"}"#;
+        std::fs::write(config.join("authority/client.json"), client).unwrap();
+
+        let check = readable_token_check(m.paths()).unwrap();
+
+        assert_eq!(
+            check.fix.unwrap(),
+            "replace it: quit each sandboxed member's Claude and run loopherd revive --name \
+             <name>, so its sandbox hides the new one, then on the authority run loopherd \
+             authority revoke desk and loopherd authority pair, here run the join command that \
+             prints with --host --device desk, and restart loopherd host"
+        );
+        let split = r#"{"url": "https://cloud:7443", "device": "desk"}"#;
+        std::fs::write(config.join("authority/client.json"), split).unwrap();
+        assert!(readable_token_check(m.paths()).is_none());
+    }
+
+    #[test]
+    fn a_worker_whose_sandbox_predates_the_tokens_own_file_is_flagged_on_a_paired_machine_alone() {
+        let m = machine(&ALL);
+        let config = m.paths().config_dir().to_path_buf();
+        let worker = member("w-old", "h", "p1", None);
+        let file = crate::worker_sandbox::settings_file(m.paths(), "w-old");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let sandboxed = |deny_read: &[PathBuf]| {
+            let settings = json!({"sandbox": {"filesystem": {"denyRead": deny_read}}});
+            std::fs::write(&file, settings.to_string()).unwrap();
+            worker_reads_token_check(m.paths(), &worker)
+        };
+        let locks = m.paths().locks_dir();
+        assert!(sandboxed(std::slice::from_ref(&locks)).is_none());
+
+        std::fs::write(m.config(), "authority = \"https://desk:7443\"\n").unwrap();
+
+        let check = sandboxed(std::slice::from_ref(&locks)).unwrap();
+        assert_eq!(check.name, "worker w-old");
+        assert_eq!(
+            check.fix.unwrap(),
+            "quit its Claude and run loopherd revive --name w-old"
+        );
+        let hidden = config.join("authority/private");
+        assert!(sandboxed(&[locks, hidden]).is_none());
     }
 
     #[test]

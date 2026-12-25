@@ -2414,12 +2414,13 @@ pub fn check_running(
     let switched = on_disk.as_ref().map(|s| switch_settings(s, paths));
     let current = switch_settings(&current, paths);
     if switched.as_ref() != Some(&current) {
-        let cause = match switched.and_then(|s| older_loopherds_lack(&s, &current)) {
-            Some(lack) => {
-                format!("{name}'s settings were written by an older loopherd, without {lack}")
-            }
-            None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
-        };
+        let cause =
+            match switched.and_then(|s| older_loopherds_lack(&s, &current, paths.config_dir())) {
+                Some(lack) => {
+                    format!("{name}'s settings were written by an older loopherd, without {lack}")
+                }
+                None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
+            };
         warnings.push(format!(
             "{cause}, which reach it only when its Claude starts again; {resume}"
         ));
@@ -2644,7 +2645,7 @@ fn settings_on(
         true => edit_rule(&state.join(path)),
         false => file_rule(&state.join(path)),
     }));
-    deny.extend(serving_authority(config).map(|dir| read_rule(&dir)));
+    deny.push(read_rule(&hidden_authority(config)));
     if cfg!(target_os = "linux") {
         // The Linux sandbox skips glob write denies (it expands only Read globs),
         // so these reach only the file tools.
@@ -2882,7 +2883,7 @@ fn routine_allows() -> Vec<String> {
 
 /// What an older loopherd left out of `written`, a lead's settings, when that is
 /// all that sets them apart from `current`.
-fn older_loopherds_lack(written: &Value, current: &Value) -> Option<String> {
+fn older_loopherds_lack(written: &Value, current: &Value, config: &Path) -> Option<String> {
     let denies_built_ins = |settings: &Value| {
         settings["permissions"]["deny"]
             .as_array()
@@ -2909,7 +2910,31 @@ fn older_loopherds_lack(written: &Value, current: &Value) -> Option<String> {
         }
         lack.push("the denies that keep Claude Code's built-in MCP tools from it");
     }
+    if reads_token(written, config) {
+        let dir = crate::serve::token_dir(config);
+        let (rule, path) = (json!(read_rule(&dir)), json!(dir.display().to_string()));
+        if let Some(deny) = new["permissions"]["deny"].as_array_mut() {
+            deny.retain(|denied| *denied != rule);
+        }
+        if let Some(deny) = new["sandbox"]["filesystem"]["denyRead"].as_array_mut() {
+            deny.retain(|denied| *denied != path);
+        }
+        lack.push("the denies that keep the authority's token from it");
+    }
     (old == new).then(|| lack.join(" or "))
+}
+
+/// Whether a member running on `settings`, written before the authority's
+/// token had a file of its own, can read it on the paired machine configured
+/// in `config`. False on a machine that isn't paired.
+pub(crate) fn reads_token(settings: &Value, config: &Path) -> bool {
+    let hides = |path: &String| {
+        [config.join("authority"), crate::serve::token_dir(config)].contains(&PathBuf::from(path))
+    };
+    crate::config::paired(config)
+        && !entries(&settings["sandbox"]["filesystem"]["denyRead"])
+            .iter()
+            .any(hides)
 }
 
 fn without_routine_allows(settings: &Value) -> Value {
@@ -2991,28 +3016,27 @@ pub fn read_rule(dir: &Path) -> String {
     format!("Read(/{}/**)", rule_path(dir))
 }
 
-/// `<config>/authority` unless `config.toml` pairs this machine with an
-/// authority, kept from its members: the certificate's key, the trust files
-/// and the CLI's owner token `serve` keeps there. A paired machine's holds
-/// the pairing its members' own commands read.
-pub(crate) fn serving_authority(config: &Path) -> Option<PathBuf> {
-    if crate::config::paired(config) {
-        return None;
-    }
-    let dir = config.join("authority");
-    // Made now, so the deny holds over the token `serve` writes there later.
+/// What of `<config>/authority` is kept from this machine's members: all of
+/// it, with the certificate's key, the trust files and the CLI's owner token
+/// `serve` keeps there, unless `config.toml` pairs this machine with an
+/// authority. Then it is the directory of its token alone (D452), since its
+/// members' own commands read the rest of the pairing.
+pub(crate) fn hidden_authority(config: &Path) -> PathBuf {
+    let dir = match crate::config::paired(config) {
+        true => crate::serve::token_dir(config),
+        false => config.join("authority"),
+    };
+    // Made now, so the deny holds over a token `serve` or `join` writes there later.
     if let Err(e) = crate::platform::create_private_dir_all(&dir) {
         eprintln!("loopherd: warning: create {}: {e}", dir.display());
     }
-    Some(dir)
+    dir
 }
 
 /// What a sandboxed lead or worker may not read at all: the locks it would
-/// flock, and [`serving_authority`].
+/// flock, and [`hidden_authority`].
 pub(crate) fn unreadable(paths: &Paths) -> Vec<PathBuf> {
-    std::iter::once(paths.locks_dir())
-        .chain(serving_authority(paths.config_dir()))
-        .collect()
+    vec![paths.locks_dir(), hidden_authority(paths.config_dir())]
 }
 
 /// `path` as Claude Code matches it: a Windows drive path in POSIX form,
@@ -4042,13 +4066,49 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_on_a_paired_machine_cant_read_its_token_even_one_written_before_the_file_exists() {
+        for config in [
+            "authority = \"https://desk:7443\"\n",
+            "[authority]\nurl = \"https://desk:7443\"\n",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("app");
+            std::fs::create_dir_all(root.path().join("main/.git/worktrees/app")).unwrap();
+            let paths = lead_in_checkout(root.path(), &repo, "../main/.git/worktrees/app");
+            std::fs::write(paths.config_dir().join("config.toml"), config).unwrap();
+            let private = paths.config_dir().join("authority/private");
+            assert!(!private.exists());
+
+            let settings = settings(&paths, "lead-h", "h").unwrap();
+
+            // The sandbox can cover only a dir that exists, so it is made now.
+            let mode = crate::platform::mode_of(&private).unwrap();
+            assert_eq!(mode & 0o777, 0o700, "{config}");
+            let denied =
+                |list: &Value, entry: String| list.as_array().unwrap().contains(&json!(entry));
+            let fs = &settings["sandbox"]["filesystem"];
+            assert!(
+                denied(&fs["denyRead"], private.display().to_string()),
+                "{fs}"
+            );
+            let deny = &settings["permissions"]["deny"];
+            assert!(
+                denied(deny, format!("Read(/{}/**)", private.display())),
+                "{deny}"
+            );
+            let authority = paths.config_dir().join("authority").display().to_string();
+            assert!(!denied(&fs["denyRead"], authority), "{fs}");
+        }
+    }
+
+    #[test]
     fn an_unreadable_config_toml_leaves_a_pairing_readable_but_not_a_serving_machines_token() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
         let authority = paths.config_dir().join("authority");
         std::fs::create_dir_all(&authority).unwrap();
         std::fs::write(paths.config_dir().join("config.toml"), "authority = \n").unwrap();
-        let denied = || serving_authority(paths.config_dir());
+        let denied = || hidden_authority(paths.config_dir());
 
         let unpaired = denied();
         let client = r#"{"url": "https://desk:7443", "device": "laptop", "token": "t"}"#;
@@ -4057,9 +4117,9 @@ mod tests {
         std::fs::write(authority.join("local.json"), "{}").unwrap();
         let served_here = denied();
 
-        assert_eq!(unpaired, Some(authority.clone()));
-        assert_eq!(joined, None);
-        assert_eq!(served_here, Some(authority));
+        assert_eq!(unpaired, authority);
+        assert_eq!(joined, authority.join("private"));
+        assert_eq!(served_here, authority);
     }
 
     #[test]

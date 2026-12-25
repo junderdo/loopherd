@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::client::{Address, RemoteLog};
-use super::join::client;
+use super::join::{client, token};
 use super::trust::{Person, Role, write_private};
 
 /// How long one read may wait on the authority: the commands that ask go on with the kept list.
@@ -95,7 +95,7 @@ fn read(config_dir: &Path, url: &str) -> Result<Option<Kept>> {
         client.url
     );
     let address = Address::of_url(url)?.waiting_at_most(WAIT);
-    let log = RemoteLog::new(address, certificate, client.token)?;
+    let log = RemoteLog::new(address, certificate, token(config_dir, &client)?)?;
     let listing = log.people()?;
     listing.map(|listing| listed(url, listing)).transpose()
 }

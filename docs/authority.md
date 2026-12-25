@@ -157,8 +157,11 @@ If the certificate isn't the pinned one, something else answered at that
 address: `join` refuses before asking for the code, so the code isn't
 sent. `--pin` takes exactly 64 hex digits, in either case.
 
-`join` then keeps the pin and this machine's token in the config dir's
-`authority/client.json`, and sets `authority = "https://192.168.1.20:7443"`
+`join` then keeps the URL, the device name and the pin in the config dir's
+`authority/client.json`, and this machine's token in
+`authority/private/token.json`, which
+[sandboxed members can't read](#what-sandboxed-members-can-reach). It sets
+`authority = "https://192.168.1.20:7443"`
 and `host = "<device name>"` in its `config.toml`. Every later connection
 to the host refuses any other certificate. A later `join` doesn't use the
 kept pin; it checks only the `--pin` it is given.
@@ -248,13 +251,34 @@ within a tenth of a second, and its next request is refused. The host
 keeps it on record as revoked, so the name is free to pair again: run
 `pair` and `join` again.
 
+### Replace a token members could read
+
+A machine paired by an older loopherd keeps its token in
+`authority/client.json`, where its sandboxed members could read it. The
+pairing keeps working, and `loopherd doctor` warns until you replace the
+token:
+
+1. On a joined machine, retire the members it runs, since `join` refuses
+   while it has any. On a machine that hosts its herds there
+   (`[authority] url`), quit each sandboxed member's Claude and run
+   `loopherd revive --name <name>`, so its sandbox hides the new token.
+   `restart` keeps the old sandbox.
+2. On the authority, `loopherd authority revoke <device>`: a name still in
+   use is refused `device_exists`.
+3. There, `loopherd authority pair`, with `--person <name>` if the machine
+   isn't the first owner's.
+4. On the machine, run the `join` command `pair` printed, adding
+   `--device <device>`, and `--host` if it hosts its herds there.
+5. Restart `loopherd host` on the machine.
+
 ### Leave an authority
 
 No command undoes a `join`. On the joined machine:
 
 1. Retire the members it runs, and stop its `loopherd host` if one runs.
 2. Remove the `authority = "https://…"` line from `config.toml`.
-3. Delete `authority/client.json` from the same config dir.
+3. Delete `authority/client.json` and `authority/private/token.json` from
+   the same config dir.
 
 Do both 2 and 3. `client.json` holds this machine's pairing, and while it
 is there, a `config.toml` that can't be read, such as one with a typo, makes
@@ -607,6 +631,27 @@ alpha
 
 A command you run for such a member is refused at once: `refused: host
 laptop is not connected`.
+
+### What sandboxed members can reach
+
+A lead's or worker's sandbox hides this machine's token, on a joined
+machine and on one that hosts its herds on an authority, so a member can't
+act as the machine ([D452](decisions/D452.md), [D499](decisions/D499.md)):
+
+- **`report`, `handoff` and the hooks** work without it: they write this
+  machine's files, which `loopherd host` sends.
+- **A lead's member verbs, `feed` and `tell`** run in its broker, outside the
+  sandbox, and its `watch` runs outside too.
+- **`reports`, `herds`, `status` and `stats`** on a joined machine show the
+  herds as this machine last synced them, with a line on stderr saying when.
+  `reports` there leaves what it shows unread. `loopherd host` syncs each
+  second while it runs.
+- **Anything else that asks the authority**, such as `herd get` or `pause`,
+  fails and says the sandbox is why.
+
+An unsandboxed member can still read the token. That includes every member
+on native Windows, and a worker whose herd doesn't set
+`[worker] sandbox = "require"`.
 
 ### Joining a herd as another person
 
