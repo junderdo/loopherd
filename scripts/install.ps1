@@ -13,6 +13,8 @@
 # place of Environment.
 # Unless it does, the installed tag is recorded in <config dir>\install.toml
 # for `loopherd update`. It takes no arguments.
+# LOOPHERD_SETUP_RC=<file>, for scripts/install-test, is where setup's exit
+# code goes, since a failed setup still leaves this script succeeding.
 
 # Run as a file, its own arguments; piped into iex, it has none. Under iex this
 # runs in the caller's strict mode, so it reads no property that may be $null.
@@ -424,7 +426,9 @@ function Install-Loopherd {
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
         if (Test-SkipLeadDefaults $loopherd) { & $loopherd setup --skip-lead-defaults } else { & $loopherd setup }
-        if ($LASTEXITCODE -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
+        $setupCode = $LASTEXITCODE
+        if ($env:LOOPHERD_SETUP_RC) { [IO.File]::WriteAllText($env:LOOPHERD_SETUP_RC, "$setupCode") }
+        if ($setupCode -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
 
         foreach ($tool in "herdr", "claude") {
             if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {

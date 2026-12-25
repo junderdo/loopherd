@@ -1849,7 +1849,11 @@ fn a_herdr_plugin_install_that_fails_is_summarised_as_failed() {
 /// Runs `scripts/install-test piped` on a release whose installer leaves
 /// everything the gate checks, so only what a test breaks can fail it.
 fn run_release_gate(release: &Release) -> Output {
-    let script = fs::read_to_string(INSTALL_SH).unwrap();
+    run_release_gate_on(release, &fs::read_to_string(INSTALL_SH).unwrap())
+}
+
+/// [`run_release_gate`] with `script` as the release's `install.sh`.
+fn run_release_gate_on(release: &Release, script: &str) -> Output {
     fs::write(
         release.base().join("download/v0.2.0/install.sh"),
         script.replace("\nrelease_tag=\n", "\nrelease_tag=v0.2.0\n"),
@@ -1893,17 +1897,71 @@ fn the_release_gate_fails_an_install_whose_setup_fails() {
     let failures: Vec<&str> = said.lines().filter(|l| l.contains("FAILED:")).collect();
     assert_eq!(
         failures,
-        ["install-test: FAILED: loopherd setup succeeds"],
+        [
+            "install-test: FAILED: loopherd setup exits 0 (it gave: 1)",
+            "install-test: FAILED: the installer doesn't say setup failed",
+        ],
         "{said}"
     );
 }
 
 #[test]
-fn both_installers_print_the_setup_failure_the_release_gate_looks_for() {
+fn the_release_gate_fails_an_install_that_records_no_setup_code() {
+    let script = fs::read_to_string(INSTALL_SH).unwrap();
+    let line = "  run_setup || setup_rc=$?\n";
+    assert_eq!(script.matches(line).count(), 1);
+    let release = Release::new("Linux", "x86_64");
+
+    let out = run_release_gate_on(
+        &release,
+        &script.replace(line, "  unset LOOPHERD_SETUP_RC\n"),
+    );
+
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("install-test: FAILED: loopherd setup exits 0 (it gave: nothing)"),
+        "{said}"
+    );
+}
+
+/// A pty's redraws can split the line that says setup failed, and an edit can
+/// reword it; neither may let the failure through.
+#[test]
+fn the_release_gate_fails_a_failed_setup_whose_failure_line_is_split_or_reworded() {
+    let script = fs::read_to_string(INSTALL_SH).unwrap();
+    let line = r#"say "setup failed;"#;
+    assert_eq!(script.matches(line).count(), 1);
+    for instead in [
+        r#"say "setup fai"; echo "led;"#,
+        r#"say "setup did not finish;"#,
+    ] {
+        let release = Release::new("Linux", "x86_64");
+        release.exits("setup", 1);
+
+        let out = run_release_gate_on(&release, &script.replace(line, instead));
+
+        let said = text(&out);
+        assert!(!said.contains("install: setup failed;"), "{said}");
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        let failures: Vec<&str> = said.lines().filter(|l| l.contains("FAILED:")).collect();
+        assert_eq!(
+            failures,
+            ["install-test: FAILED: loopherd setup exits 0 (it gave: 1)"],
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn both_installers_print_and_record_the_setup_failure_the_release_gate_looks_for() {
     let gate = fs::read_to_string(format!("{REPO}/scripts/install-test")).unwrap();
     assert!(gate.contains(r#"not_printed "install: setup failed;""#));
+    assert!(gate.contains("LOOPHERD_SETUP_RC=$setup_rc"));
     let sh = fs::read_to_string(INSTALL_SH).unwrap();
     assert!(sh.contains(r#"say "setup failed;"#));
+    assert!(sh.contains(r#">"$LOOPHERD_SETUP_RC""#));
     let ps1 = fs::read_to_string(format!("{REPO}/scripts/install.ps1")).unwrap();
     assert!(ps1.contains(r#"Say "setup failed;"#));
+    assert!(ps1.contains("WriteAllText($env:LOOPHERD_SETUP_RC,"));
 }

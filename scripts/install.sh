@@ -14,6 +14,8 @@
 # release; LOOPHERD_RELEASE_BASE replaces
 # https://github.com/junderdo/loopherd/releases. Unless it does, the installed
 # tag is recorded in <config dir>/install.toml for `loopherd update`.
+# LOOPHERD_SETUP_RC=<file>, for scripts/install-test, is where setup's exit
+# code goes, since a failed setup still leaves this script exiting 0.
 set -eu
 
 # A release's copy carries its tag, so it installs that release, not the latest.
@@ -220,7 +222,10 @@ main() {
   run_extras offers
   # Only once the hooks are in, so a failed install leaves the old record and update retries it.
   record_install "$tag" || unrecord_install
-  run_setup || say "setup failed; run loopherd setup once config.toml is fixed"
+  setup_rc=0
+  run_setup || setup_rc=$?
+  [ -z "${LOOPHERD_SETUP_RC:-}" ] || echo "$setup_rc" >"$LOOPHERD_SETUP_RC"
+  [ "$setup_rc" -eq 0 ] || say "setup failed; run loopherd setup once config.toml is fixed"
 
   warn_missing
   # An update offers no extras, so the summary says none were offered.

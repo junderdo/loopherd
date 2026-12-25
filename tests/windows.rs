@@ -587,13 +587,17 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
     let profile = tempfile::tempdir().unwrap();
     let releases = profile.path().join("releases");
     release(&releases, "v0.0.7", None);
+    let setup_rc = profile.path().join("setup-rc");
     let key = PathKey::new();
 
     let out = install_ps1(
         profile.path(),
         &releases,
         &key,
-        &[("LOOPHERD_VERSION", "v0.0.7")],
+        &[
+            ("LOOPHERD_VERSION", "v0.0.7"),
+            ("LOOPHERD_SETUP_RC", setup_rc.to_str().unwrap()),
+        ],
     );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -630,6 +634,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         stdout.contains("install: next: loopherd start") && !stdout.contains("setup failed"),
         "{stdout}"
     );
+    assert_eq!(std::fs::read_to_string(&setup_rc).unwrap(), "0");
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
     assert!(
         stdout.contains("setup asked nothing (no terminal)") && !stdout.contains("--lead-defaults"),
@@ -732,6 +737,7 @@ fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() 
     let releases = profile.path().join("releases");
     release_of(&stub, &releases, "v0.0.7", None);
     let log = profile.path().join("stub.log");
+    let setup_rc = profile.path().join("setup-rc");
     let key = PathKey::new();
 
     let out = install_ps1(
@@ -741,6 +747,7 @@ fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() 
         &[
             ("LOOPHERD_VERSION", "v0.0.7"),
             ("LOOPHERD_STUB_LOG", log.to_str().unwrap()),
+            ("LOOPHERD_SETUP_RC", setup_rc.to_str().unwrap()),
         ],
     );
 
@@ -752,6 +759,7 @@ fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() 
     assert!(succeeded(&out), "{said}");
     let ran = std::fs::read_to_string(&log).unwrap();
     assert_eq!(setups(&ran), ["setup --skip-lead-defaults"], "{ran}");
+    assert_eq!(std::fs::read_to_string(&setup_rc).unwrap(), "2");
     assert_eq!(
         said.matches("error: stub setup exits early").count(),
         1,
