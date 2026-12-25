@@ -557,10 +557,14 @@ fn origin_of_lh_1(state: &Path, bin: &Path, url: &str) {
 }
 
 /// `loopherd pr` as the link handler runs it, on a click of `url`, with only
-/// `bin` on `PATH`.
+/// `bin` on `PATH`. Returns once everything it started has exited too:
+/// loopherd doesn't wait for a browser opener and nulls its stdio, but the
+/// opener inherits fd 3, a copy of the stdout pipe that `output` reads to its
+/// end.
 fn clicked(tmp: &Path, bin: &Path, url: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_loopherd"))
-        .arg("pr")
+    Command::new("/bin/sh")
+        .args(["-c", "exec \"$0\" pr 3>&1"])
+        .arg(env!("CARGO_BIN_EXE_loopherd"))
         .env_clear()
         .env("PATH", bin)
         .env("HOME", tmp)
@@ -594,13 +598,6 @@ fn a_pr_no_member_owns_opens_in_the_browser() {
     } else {
         "xdg-open"
     };
-    // loopherd doesn't wait for the opener.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while stub_args(&bin, opener).is_none_or(|a| a.is_empty())
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     assert_eq!(
         stub_args(&bin, opener).as_deref(),
         Some(&*format!("{link}\n"))
