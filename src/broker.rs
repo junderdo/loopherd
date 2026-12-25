@@ -5141,6 +5141,24 @@ pub mod testing {
             .unwrap()
     }
 
+    /// Holds `lead`'s restart lock as a `broker-restart` that hasn't recorded itself yet does.
+    pub fn hold_restart_unrecorded(paths: &crate::herd::Paths, lead: &str) -> crate::lock::Lock {
+        super::take_lock_at(
+            &super::restart_file(paths, lead),
+            crate::lock::Lock::try_take_keeping_contents,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// Records this process in `lead`'s restart lock, as a `broker-restart` holding it does.
+    pub fn record_restart(paths: &crate::herd::Paths, lead: &str) {
+        use crate::process::Procs;
+        let me = std::process::id();
+        let start = crate::process::ProcFs.start(me).unwrap();
+        std::fs::write(super::restart_file(paths, lead), format!("{me} {start}\n")).unwrap();
+    }
+
     /// The real restart, whose start fails, so no broker is ever spawned.
     pub fn restart_broker(
         paths: &crate::herd::Paths,
