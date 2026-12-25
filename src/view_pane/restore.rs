@@ -1130,47 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_stamp_removal_is_retried_unless_a_directory_is_in_its_place() {
-        let state = tempfile::tempdir().unwrap();
-        let clear = |stamp: &Path| {
-            let mut tries = 0;
-            let cleared = clear_stamp_within(Duration::from_secs(2), stamp, |stamp| {
-                tries += 1;
-                match tries > 3 && !stamp.is_dir() {
-                    true => fs::remove_file(stamp),
-                    // What Windows also gives for removing a directory as a file.
-                    false => Err(io::ErrorKind::PermissionDenied.into()),
-                }
-            });
-            (cleared.is_ok(), tries)
-        };
-        let file = state.path().join("file.gone");
-        fs::write(&file, "0").unwrap();
-        let directory = state.path().join("directory.gone");
-        fs::create_dir(&directory).unwrap();
-
-        assert_eq!(clear(&file), (true, 4));
-        assert!(!file.exists());
-        assert_eq!(clear(&directory), (false, 1));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_directory_in_a_gone_stamps_place_fails_a_record_without_the_denied_wait() {
-        let state = tempfile::tempdir().unwrap();
-        let named = Path::new("/nonexistent/named.sock");
-        with_unclearable_stamp(state.path(), named);
-        let started = std::time::Instant::now();
-
-        let error = record(state.path(), &on_socket(named, "w1:p2")).unwrap_err();
-
-        let took = started.elapsed();
-        let kind = error.downcast_ref::<io::Error>().unwrap().kind();
-        assert_eq!(kind, io::ErrorKind::PermissionDenied);
-        assert!(took < replace::REPLACE_DENIED_WAIT, "{took:?}");
-    }
-
-    #[test]
     fn a_view_whose_gone_stamp_cant_be_cleared_isnt_recorded_and_says_why() {
         let state = tempfile::tempdir().unwrap();
         let named = Path::new("/nonexistent/named.sock");
@@ -1464,5 +1423,61 @@ mod tests {
         assert!(herdr.has_pane("w1:p2"));
         assert!(herdr.plugin_panes().is_empty());
         assert!(path(state.path(), &theirs, "w1:p2").exists());
+    }
+}
+
+/// Unlike the tests above, these need no fake herdr, so they run on Windows too.
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_stamp_removal_is_retried_unless_a_directory_is_in_its_place() {
+        let state = tempfile::tempdir().unwrap();
+        let clear = |stamp: &Path| {
+            let mut tries = 0;
+            let cleared = clear_stamp_within(Duration::from_secs(2), stamp, |stamp| {
+                tries += 1;
+                match tries > 3 && !stamp.is_dir() {
+                    true => fs::remove_file(stamp),
+                    // What Windows also gives for removing a directory as a file.
+                    false => Err(io::ErrorKind::PermissionDenied.into()),
+                }
+            });
+            (cleared.is_ok(), tries)
+        };
+        let file = state.path().join("file.gone");
+        fs::write(&file, "0").unwrap();
+        let directory = state.path().join("directory.gone");
+        fs::create_dir(&directory).unwrap();
+
+        assert_eq!(clear(&file), (true, 4));
+        assert!(!file.exists());
+        assert_eq!(clear(&directory), (false, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_in_a_gone_stamps_place_fails_a_record_and_a_sweep_without_the_denied_wait() {
+        let state = tempfile::tempdir().unwrap();
+        let view = OpenView {
+            pane: "w1:p2".into(),
+            tab: "w1:t1".into(),
+            socket: "/nonexistent/named.sock".into(),
+            beside: None,
+            plugin: true,
+        };
+        fs::create_dir_all(gone_stamp(&dir(state.path(), &view.socket))).unwrap();
+        let started = std::time::Instant::now();
+
+        let error = record(state.path(), &view).unwrap_err();
+        let lines = sweep_abandoned(state.path(), &view.socket, SystemTime::now());
+
+        let took = started.elapsed();
+        let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+        assert_eq!(kind, io::ErrorKind::PermissionDenied);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("warning: "), "{lines:?}");
+        assert!(took < replace::REPLACE_DENIED_WAIT, "{took:?}");
     }
 }
