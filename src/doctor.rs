@@ -1866,16 +1866,19 @@ pub fn ruleset_checks(paths: &Paths, only: Option<&str>, rules: &dyn Rulesets) -
     checks
 }
 
-/// What a credentials lead's token may read on its herd's GitHub repo.
+/// What a credentials lead's token may read on its herd's GitHub repo, and whose it is.
 pub trait TokenReads {
     /// The permissions `loopherd land` reads checks through on a private
     /// repo that GitHub refuses the token stored at `token`.
     fn refused(&self, repo: &Path, token: &Path) -> Result<Vec<String>>;
+    /// The login of the GitHub user the token stored at `token` acts as.
+    fn login(&self, token: &Path) -> Result<String>;
 }
 
 /// A warning for each credentials lead whose stored token GitHub refuses
-/// the reads `loopherd land` needs. A missing token is
-/// [`crate::credentials::missing`]'s to report.
+/// the reads `loopherd land` needs, or was made under another GitHub user than
+/// the herd's gh account, whose claims alone the claim check counts (D313). A
+/// missing token is [`crate::credentials::missing`]'s to report.
 pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -> Vec<Check> {
     // As in ruleset_checks: a credentials herd already fails on native Windows.
     if paths.native_windows {
@@ -1884,6 +1887,8 @@ pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -
     let Ok(herds) = paths.definitions.names() else {
         return vec![];
     };
+    // An unreadable config.toml fails in config_checks.
+    let local = crate::config::read(&paths.config_dir().join("config.toml")).unwrap_or_default();
     let mut checks = vec![];
     for herd in herds.into_iter().filter(|h| only.is_none_or(|o| o == h)) {
         let token = crate::credentials::files(paths, &herd).token;
@@ -1899,7 +1904,9 @@ pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -
             continue;
         }
         let name = format!("herd {herd} token");
-        match reads.refused(&repo, &token) {
+        let refused = reads.refused(&repo, &token);
+        let reads_asked = refused.is_ok();
+        match refused {
             Ok(refused) if refused.is_empty() => {}
             Ok(refused) => {
                 let granted: Vec<String> =
@@ -1921,6 +1928,32 @@ pub fn token_checks(paths: &Paths, only: Option<&str>, reads: &dyn TokenReads) -
                 &name,
                 format!("can't ask GitHub what its token reads: {e:#}"),
                 "check gh can reach the repo, then loopherd doctor".into(),
+            )),
+        }
+        let Some(account) = crate::herd::gh_account::on_this_host(paths, &local, &herd) else {
+            continue;
+        };
+        let name = format!("{name} account");
+        match reads.login(&token) {
+            Ok(login) if login.eq_ignore_ascii_case(&account) => {}
+            Ok(login) => checks.push(warning(
+                &name,
+                format!(
+                    "its token acts as {login} on GitHub, not as the herd's gh account \
+                     {account}, so what its members post there is {login}'s, and a claim check \
+                     that counts only {account}'s claims ignores theirs"
+                ),
+                format!(
+                    "make the token again, signed in to GitHub as {account}, as loopherd \
+                     merge-guard {herd} says"
+                ),
+            )),
+            // The failed reads above already warn that GitHub can't be asked.
+            Err(_) if !reads_asked => {}
+            Err(e) => checks.push(warning(
+                &name,
+                format!("can't ask GitHub whose its token is: {e:#}"),
+                "check gh can reach GitHub, then loopherd doctor".into(),
             )),
         }
     }
@@ -10410,13 +10443,29 @@ mod tests {
 
     const CREDENTIALS: &str = "merge_guard = \"credentials\"";
 
-    /// What each token is refused, or why that couldn't be asked.
-    struct FakeTokenReads(std::result::Result<Vec<String>, String>);
+    /// What each token is refused and whose it is, or why that couldn't be asked.
+    struct FakeTokenReads {
+        refused: std::result::Result<Vec<String>, String>,
+        login: std::result::Result<&'static str, &'static str>,
+    }
+
+    /// A token of acme's that GitHub refuses `refused`.
+    fn token_refused(refused: std::result::Result<Vec<String>, String>) -> FakeTokenReads {
+        FakeTokenReads {
+            refused,
+            login: Ok("acme"),
+        }
+    }
 
     impl TokenReads for FakeTokenReads {
         fn refused(&self, _: &Path, token: &Path) -> Result<Vec<String>> {
             assert_eq!(std::fs::read_to_string(token).unwrap(), "github_pat_1");
-            self.0.clone().map_err(|e| anyhow::anyhow!("{e}"))
+            self.refused.clone().map_err(|e| anyhow::anyhow!("{e}"))
+        }
+
+        fn login(&self, token: &Path) -> Result<String> {
+            assert_eq!(std::fs::read_to_string(token).unwrap(), "github_pat_1");
+            (self.login.map(str::to_string)).map_err(|e| anyhow::anyhow!("{e}"))
         }
     }
 
@@ -10445,7 +10494,7 @@ mod tests {
     fn a_credentials_token_refused_the_reads_land_needs_is_warned() {
         let (m, _) = on_one_repo(&[("h", CREDENTIALS)]);
         with_token(&m, "h");
-        let refused = FakeTokenReads(Ok(vec!["Actions".into(), "Commit statuses".into()]));
+        let refused = token_refused(Ok(vec!["Actions".into(), "Commit statuses".into()]));
 
         assert_eq!(
             token_lines(&m, &refused),
@@ -10457,7 +10506,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            token_lines(&m, &FakeTokenReads(Ok(vec![]))),
+            token_lines(&m, &token_refused(Ok(vec![]))),
             Vec::<String>::new()
         );
     }
@@ -10473,10 +10522,100 @@ mod tests {
         with_token(&m, "h");
 
         assert_eq!(
-            token_lines(&m, &FakeTokenReads(Err("gh api: HTTP 502".into()))),
+            token_lines(&m, &token_refused(Err("gh api: HTTP 502".into()))),
             [
                 "warning herd h token: can't ask GitHub what its token reads: gh api: HTTP 502; \
               fix: check gh can reach the repo, then loopherd doctor"
+            ]
+        );
+    }
+
+    /// A credentials herd `h` with a stored token, whose file starts with `account`.
+    fn credentials_herd_of(account: &str) -> Machine {
+        let (m, repo) = on_one_repo(&[]);
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n{account}\n[lead]\nprompt = \"go\"\n{CREDENTIALS}\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        with_token(&m, "h");
+        m
+    }
+
+    #[test]
+    fn a_token_made_under_another_github_user_than_the_herds_account_is_warned() {
+        let m = credentials_herd_of("gh_account = \"acme\"");
+        let bobs = "warning herd h token account: its token acts as bob on GitHub, not as the \
+                    herd's gh account acme, so what its members post there is bob's, and a claim \
+                    check that counts only acme's claims ignores theirs; fix: make the token \
+                    again, signed in to GitHub as acme, as loopherd merge-guard h says";
+        let bob = |refused| FakeTokenReads {
+            refused,
+            login: Ok("bob"),
+        };
+
+        assert_eq!(token_lines(&m, &bob(Ok(vec![]))), [bobs]);
+        assert_eq!(
+            token_lines(&m, &bob(Err("gh api repos/o/r: HTTP 404".into()))),
+            [
+                "warning herd h token: can't ask GitHub what its token reads: gh api repos/o/r: \
+                 HTTP 404; fix: check gh can reach the repo, then loopherd doctor",
+                bobs
+            ],
+            "another user's token may not reach the repo at all"
+        );
+    }
+
+    #[test]
+    fn a_token_of_the_herds_account_in_any_case_or_of_a_herd_recording_none_passes() {
+        let other_case = credentials_herd_of("gh_account = \"Acme\"");
+        let unrecorded = credentials_herd_of("");
+
+        for m in [other_case, unrecorded] {
+            assert_eq!(
+                token_lines(&m, &token_refused(Ok(vec![]))),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_is_compared_with_the_account_this_joined_host_names_for_the_herd() {
+        let m = credentials_herd_of("gh_account = \"bob\"");
+        std::fs::write(
+            m.paths().config_dir().join("config.toml"),
+            "authority = \"https://desk.lan:7443\"\nhost = \"laptop\"\n[gh_accounts]\nh = \"acme\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            token_lines(&m, &token_refused(Ok(vec![]))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_token_whose_login_cant_be_asked_is_warned_once() {
+        let m = credentials_herd_of("gh_account = \"acme\"");
+        let unasked = |refused| FakeTokenReads {
+            refused,
+            login: Err("gh api user: HTTP 502"),
+        };
+
+        assert_eq!(
+            token_lines(&m, &unasked(Ok(vec![]))),
+            [
+                "warning herd h token account: can't ask GitHub whose its token is: gh api user: \
+                 HTTP 502; fix: check gh can reach GitHub, then loopherd doctor"
+            ]
+        );
+        assert_eq!(
+            token_lines(&m, &unasked(Err("gh api: HTTP 502".into()))),
+            [
+                "warning herd h token: can't ask GitHub what its token reads: gh api: HTTP 502; \
+                 fix: check gh can reach the repo, then loopherd doctor"
             ]
         );
     }
@@ -10623,7 +10762,7 @@ mod tests {
                 repo.display()
             )]
         );
-        let refused = FakeTokenReads(Ok(vec!["Actions".into()]));
+        let refused = token_refused(Ok(vec!["Actions".into()]));
         assert_eq!(token_lines(&m, &refused), Vec::<String>::new());
     }
 

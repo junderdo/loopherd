@@ -275,6 +275,24 @@ impl crate::doctor::TokenReads for GhCli {
         }
         Ok(refused)
     }
+
+    fn login(&self, token: &Path) -> Result<String> {
+        let token =
+            std::fs::read_to_string(token).with_context(|| format!("read {}", token.display()))?;
+        let args = ["api", "user", "--jq", ".login"];
+        let here = Path::new(".");
+        let Some(output) = self.run_as(here, &args, MERGES_TIMEOUT, Some(token.trim()))? else {
+            bail!("no GitHub CLI (gh) on PATH");
+        };
+        if !output.status.success() {
+            let failed = String::from_utf8_lossy(&output.stderr);
+            bail!("{}: {}", shown(&args), failed.trim());
+        }
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "" => bail!("{} named no login", shown(&args)),
+            login => Ok(login.to_string()),
+        }
+    }
 }
 
 impl crate::doctor::PushAccess for GhCli {
@@ -826,6 +844,26 @@ mod tests {
             "github_pat_1 api repos/o/r --jq .default_branch\n\
              github_pat_1 api repos/o/r/actions/runs?per_page=1\n\
              github_pat_1 api repos/o/r/commits/trunk/status?per_page=1\n"
+        );
+    }
+
+    #[test]
+    fn a_tokens_login_is_the_user_github_answers_it_as() {
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        let script = "#!/bin/sh\n\
+                      [ \"$GH_TOKEN $*\" = 'github_pat_1 api user --jq .login' ] && echo bob && exit 0\n\
+                      echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1\n";
+        crate::test_fakes::executable(&gh.program, script);
+        let token = dir.path().join("h.token");
+        let login = |stored: &str| {
+            std::fs::write(&token, stored).unwrap();
+            crate::doctor::TokenReads::login(&gh, &token).map_err(|e| format!("{e:#}"))
+        };
+
+        assert_eq!(login("github_pat_1\n"), Ok("bob".into()));
+        assert_eq!(
+            login("revoked"),
+            Err("gh api user: gh: Bad credentials (HTTP 401)".into())
         );
     }
 
