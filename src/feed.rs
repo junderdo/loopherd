@@ -1051,11 +1051,7 @@ fn reap(
                             "after_merge {name}: counted as run for {}",
                             listed_prs(&prs)
                         ));
-                        ledger
-                            .update(name, &mut |r| {
-                                r.merged_prs = prs.clone();
-                                Ok(())
-                            })
+                        update_run(ledger, member, &mut |r| r.merged_prs = prs.clone())
                             .context("ledger")?;
                     }
                 }
@@ -1393,7 +1389,7 @@ fn late_merges(
                 if req.dry_run {
                     continue;
                 }
-                match set_after_merge(ledger, name, AfterMerge::Noted) {
+                match set_after_merge(ledger, member, AfterMerge::Noted) {
                     Ok(()) => {
                         let text = format!("after_merge never ran: {never}");
                         note(ledger, req, member, &text, lines, unsent)
@@ -1569,13 +1565,11 @@ fn after_merge(
         None => AfterMerge::Pending { owner: req.owner },
         Some(_) => AfterMerge::Noted,
     };
-    ledger
-        .update(name, &mut |r| {
-            r.after_merge = Some(state.clone());
-            r.merged_prs.extend(prs);
-            Ok(())
-        })
-        .context("ledger")?;
+    update_run(ledger, member, &mut |r| {
+        r.after_merge = Some(state.clone());
+        r.merged_prs.extend(prs);
+    })
+    .context("ledger")?;
     let Some(held) = held_back else {
         return Ok(true);
     };
@@ -1660,9 +1654,21 @@ pub fn abandon(
     lines
 }
 
-fn set_after_merge(ledger: &mut dyn Ledger, name: &str, state: AfterMerge) -> Result<()> {
-    ledger.update(name, &mut |r| {
-        r.after_merge = Some(state.clone());
+fn set_after_merge(ledger: &mut dyn Ledger, member: &AgentRecord, state: AfterMerge) -> Result<()> {
+    update_run(ledger, member, &mut |r| r.after_merge = Some(state.clone()))
+}
+
+/// Applies `change` to the record of `member`'s run. One of a newer run that
+/// took its name since `member` was read is left unchanged.
+fn update_run(
+    ledger: &mut dyn Ledger,
+    member: &AgentRecord,
+    change: &mut dyn FnMut(&mut AgentRecord),
+) -> Result<()> {
+    ledger.update(&member.name, &mut |r| {
+        if r.created == member.created {
+            change(r);
+        }
         Ok(())
     })?;
     Ok(())
@@ -1741,7 +1747,7 @@ pub fn run_after_merge(
         };
         fed.lines.push(format!("after_merge {name}: {line}"));
         // Marked first, so a failed write leaves only the next feed's interrupted note.
-        match set_after_merge(ledger, name, AfterMerge::Noted) {
+        match set_after_merge(ledger, member, AfterMerge::Noted) {
             Ok(()) => note(ledger, req, member, &text, &mut fed.lines, unsent),
             Err(e) => fed
                 .lines
@@ -6732,6 +6738,64 @@ mod tests {
         fed.lines
     }
 
+    /// `zpr-1` run again under its name, after the one [`member`] gives.
+    fn newer_run(after_merge: Option<AfterMerge>) -> AgentRecord {
+        AgentRecord {
+            created: "2026-12-20T00:00:00Z".into(),
+            after_merge,
+            ..member("zpr-1", Some("prs"), false)
+        }
+    }
+
+    #[test]
+    fn a_finished_after_merge_leaves_a_newer_run_of_its_members_name_unchanged() {
+        let setup = Setup::new("true", 1);
+        let owner = Process { pid: 8, start: 80 };
+        for state in [None, Some(AfterMerge::Pending { owner })] {
+            for (command, code) in [("true", 0), ("false", 1)] {
+                let newer = newer_run(state.clone());
+                let mut ledger = ledger(std::slice::from_ref(&newer));
+                let mut fed = pending_fed(&setup, &[command], &["zpr-1"]);
+
+                run_after_merge(&mut ledger, &setup.request(false, None), &mut fed).unwrap();
+
+                assert_eq!(ledger.0["zpr-1"], newer, "{command}");
+                assert_eq!((fed.lines.len(), fed.code), (1, code), "{:?}", fed.lines);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_reused_during_its_merged_check_runs_after_merge_for_the_merged_run_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let newer = newer_run(None);
+        crate::ledger::FileLedger::new(dir.path().join("newer.json"))
+            .record(newer.clone())
+            .unwrap();
+        // The check stands in for a retire and an add while it runs.
+        let checks = format!(
+            "done = \"false\"\nmerged = \"cd '{}' && cp newer.json ledger.json && echo 7\"\n",
+            posix_path(dir.path()).display()
+        );
+        let setup = Setup::after_merge_checks(r#"["echo ran >> log"]"#, &checks, "");
+        setup.tasks("");
+        let mut ledger = crate::ledger::FileLedger::new(path);
+        ledger
+            .record(AgentRecord {
+                params: Some(Default::default()),
+                ..member("zpr-1", Some("prs"), false)
+            })
+            .unwrap();
+        let req = setup.request(false, None);
+
+        let fed = feed_through(&herdr(), &mut ledger, &setup.paths(), &req).unwrap();
+
+        assert_eq!(fed.lines.last().unwrap(), "after_merge zpr-1: ok");
+        assert_eq!(setup.read("log").as_deref(), Some("ran\n"));
+        assert_eq!(ledger.entries().unwrap()["zpr-1"], newer);
+    }
+
     /// Polls `ready` until it holds, failing after 10s.
     fn wait_for(what: &str, ready: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -6891,7 +6955,8 @@ mod tests {
         }
         fn start(&self, _: u32) -> Option<u64> {
             let mut ledger = crate::ledger::FileLedger::new(self.0.clone());
-            set_after_merge(&mut ledger, "zpr-1", AfterMerge::Noted).unwrap();
+            let noted = member("zpr-1", Some("prs"), false);
+            set_after_merge(&mut ledger, &noted, AfterMerge::Noted).unwrap();
             None
         }
         fn cmdline(&self, _: u32) -> Option<Vec<String>> {
