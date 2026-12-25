@@ -42,10 +42,12 @@ What was examined, and how:
 hc reads: 2.1.295 (2026-10-08) "Added Program Status Protocol (OSC 7501)
 support", and 2.1.326 (2026-11-16) fixed it reporting "waiting on you while the
 folder trust prompt is open" (Claude Code changelog, https://code.claude.com/docs/en/changelog, fetched 2026-12-18). What stays open is
-whether it does so inside hc's terminal and on the human's Windows install
-(open question 1). hc has terminals with names, labels, status, `keep`, `send`, `wait`
-and a global `events.subscribe`, which covers the core of `agents`, `agent`,
-`prompt`, `submit`, `wait`, `visible_text`, `recent_text` and the close calls.
+whether it does so inside hc's terminal, whether it does on the human's Windows
+install, and whether a permission or question prompt arrives as `blocked`, which
+is inferred, not confirmed (open question 1). hc has terminals with names,
+labels, status, `keep`, `send`, `wait` and a global `events.subscribe`, which
+covers the core of `agents`, `agent`, `prompt`, `submit`, `wait`,
+`visible_text`, `recent_text` and the close calls.
 It has no workspaces, tabs, panes, splits, focus or plugins. herdr-app has
 spaces, tabs, panes and an action CLI (`herdr-app do`) for those, but it
 drives an open window and its output shapes are undocumented in what was
