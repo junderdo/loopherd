@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_30_minutes_after_the_handoff_line_with_a_skipped_handoff_names_its_file() {
+    fn a_stop_30_minutes_after_the_handoff_line_with_a_skipped_handoff_names_its_file_once() {
         let w = World::new();
         let handoff = handoff::path(w.path(), context::SHEPHERD);
         let prev = handoff::prev(w.path(), context::SHEPHERD);
@@ -1222,7 +1222,7 @@ mod tests {
             handoff.display(),
             prev.display()
         );
-        let notified = w.notified.borrow();
+        let notified = w.notified.borrow().clone();
         assert_eq!(notified.len(), 1);
         assert!(
             notified[0].starts_with(&format!(
@@ -1234,6 +1234,10 @@ mod tests {
             label.starts_with(&format!("shepherd: handoff skipped: {skipped}")),
             "{label}"
         );
+        assert!(w.saved().get("self_restart").is_none(), "{}", w.saved());
+        assert_eq!(w.arm_at_stop_at("2026-11-19T11:30:00Z", on()), None);
+        assert_eq!(*w.notified.borrow(), notified);
+        assert!(w.saved().get("self_restart").is_none(), "{}", w.saved());
     }
 
     #[test]
