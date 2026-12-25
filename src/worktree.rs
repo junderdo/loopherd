@@ -234,9 +234,9 @@ fn make_clone(repo: &Path, path: &Path, checkout: &[Vec<&str>]) -> Result<()> {
             .iter()
             .try_for_each(|args| clone_git(path, &hooks, args).map(drop))
     });
-    if let Err(e) = checked_out {
-        let _ = remove_clone(path);
-        return Err(e);
+    if checked_out.is_err() {
+        let left = remove_clone(path).ok().flatten();
+        return naming_left(checked_out, left.as_slice());
     }
     Ok(())
 }
@@ -574,11 +574,16 @@ fn other_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
     let Some(theirs) = marked_clone_origin(repo, path)? else {
         return Ok(None);
     };
+    why_other_origin(repo, &theirs)
+}
+
+/// Why a clone whose origin is `theirs` isn't of `repo`'s, if it isn't.
+fn why_other_origin(repo: &Path, theirs: &str) -> Result<Option<String>> {
     let ours = origin_url(repo)?;
-    if same_origin(&theirs, &ours) {
+    if same_origin(theirs, &ours) {
         return Ok(None);
     }
-    let of = match theirs.as_str() {
+    let of = match theirs {
         "" => "a clone with no origin".to_string(),
         theirs => format!("a clone of {theirs}"),
     };
@@ -589,17 +594,48 @@ fn other_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
 
 /// The origin URL of the clone at `path`, when [`make_clone`] made it for `repo`.
 fn marked_clone_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
+    Ok(clone_marks(path)?
+        .filter(|(marked, _)| same_dir(marked, repo))
+        .map(|(_, origin)| origin))
+}
+
+/// The origin URL of the clone at `path` when [`make_clone`] made it for a
+/// checkout that's gone, as `repo`'s old path is once `repo` moves. One made
+/// for another checkout still there is refused.
+fn orphaned_clone_origin(repo: &Path, path: &Path) -> Result<Option<String>> {
+    let Some((marked, origin)) = clone_marks(path)? else {
+        return Ok(None);
+    };
+    if same_dir(&marked, repo) {
+        return Ok(None);
+    }
+    // A path that can't be checked may still be there.
+    if marked.try_exists().unwrap_or(true) {
+        bail!(
+            "refused: {} is a clone loopherd made for {}, not for {}; \
+             once nothing in it is needed, delete it by hand",
+            path.display(),
+            marked.display(),
+            repo.display()
+        );
+    }
+    Ok(Some(origin))
+}
+
+/// The main checkout the clone at `path` is marked as made for, and its origin
+/// URL, when [`make_clone`] made it.
+fn clone_marks(path: &Path) -> Result<Option<(PathBuf, String)>> {
     let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
     let config = path.join(".git/config");
     if !is_dir(path) || !is_dir(&path.join(".git")) || !config.is_file() {
         return Ok(None);
     }
     let marked = config_values(&config, &["--get", CLONE_MARKER])?;
-    if marked.trim().is_empty() || !same_dir(Path::new(marked.trim()), repo) {
+    if marked.trim().is_empty() {
         return Ok(None);
     }
     let origin = config_values(&config, &["--get", "remote.origin.url"])?;
-    Ok(Some(origin.trim().to_string()))
+    Ok(Some((marked.trim().into(), origin.trim().to_string())))
 }
 
 /// Whether two origin URLs name one repo. A remote's scheme, user, default
@@ -870,9 +906,14 @@ pub struct Clearing {
 impl Clearing {
     /// Removes the clones and worktrees, then the local branch, leaving origin
     /// alone. A clone that changed since it was planned is left, failing. The
-    /// warnings name moved-aside copies that wouldn't delete.
+    /// warnings, or the error, name moved-aside copies that wouldn't delete.
     pub fn remove_local(&self) -> Result<Vec<String>> {
         let mut left = vec![];
+        naming_left(self.remove_local_naming(&mut left), &left)?;
+        Ok(left)
+    }
+
+    fn remove_local_naming(&self, left: &mut Vec<String>) -> Result<()> {
         for (path, planned) in &self.worktrees {
             if is_clone(&self.repo, path)? {
                 let clone = Borrowed::new(&self.repo, path)?;
@@ -900,7 +941,7 @@ impl Clearing {
         if let (Some(branch), Some(head)) = (&self.branch, &self.head) {
             delete_branch(&self.repo, branch, head)?;
         }
-        Ok(left)
+        Ok(())
     }
 
     /// Deletes origin's branch, unless it moved past [`Clearing::remote`].
@@ -1476,11 +1517,19 @@ impl std::error::Error for Held {}
 /// The warning it returns names a moved-aside copy that wouldn't delete.
 fn remove_clone(path: &Path) -> Result<Option<String>> {
     #[cfg(windows)]
-    return removal::remove(path);
+    return removal::remove(path, aside::remove);
     #[cfg(unix)]
     {
         std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
         Ok(None)
+    }
+}
+
+/// `result`, whose error also names the moved-aside copies `left` before it.
+fn naming_left<T>(result: Result<T>, left: &[String]) -> Result<T> {
+    match left {
+        [] => result,
+        left => result.with_context(|| format!("{}. Then it failed", left.join("; "))),
     }
 }
 
@@ -1489,16 +1538,14 @@ fn remove_clone(path: &Path) -> Result<Option<String>> {
 /// folder something holds is kept whole, failing with [`Held`].
 fn set_aside(path: &Path) -> Result<Option<String>> {
     #[cfg(windows)]
-    return removal::remove(path);
+    return removal::remove(path, aside::remove);
     #[cfg(unix)]
     {
         let moved = aside::free_name(path);
         std::fs::rename(path, &moved).with_context(|| format!("remove {}", path.display()))?;
-        let delete = |p: &Path| match p.symlink_metadata()?.is_dir() {
-            true => std::fs::remove_dir_all(p),
-            false => std::fs::remove_file(p),
-        };
-        Ok(aside::delete(path, &moved, &[], delete, |e| e.to_string()))
+        Ok(aside::delete(path, &moved, &[], aside::remove, |e| {
+            e.to_string()
+        }))
     }
 }
 
@@ -2884,8 +2931,23 @@ pub struct Merged {
 /// Checks out `sha` in the detached clone at `slug`'s path and merges into
 /// it origin's `base` branch, which origin must list, else its default
 /// branch, with no hooks. The clone is reused, its ignored files kept as a
-/// build cache, and holds nothing else; one with a branch is refused.
+/// build cache, and holds nothing else; one with a branch is refused. An error
+/// also names what was moved aside but wouldn't delete.
 pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -> Result<Merged> {
+    let mut left = vec![];
+    let merged = merge_in_gate_clone(repo, slug, sha, base, &mut left);
+    let merged = naming_left(merged, &left)?;
+    Ok(Merged { left, ..merged })
+}
+
+/// [`merge_with_base`]'s work, naming what's left in `left` alone.
+fn merge_in_gate_clone(
+    repo: &Path,
+    slug: &str,
+    sha: &str,
+    base: Option<&str>,
+    left: &mut Vec<String>,
+) -> Result<Merged> {
     let path = worktree_path(repo, slug);
     let (base, base_sha) = match base {
         Some(branch) => {
@@ -2914,7 +2976,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
             (base, tip)
         }
     };
-    let left = ensure_gate_clone(repo, &path)?;
+    ensure_gate_clone(repo, &path, left)?;
     // Gates run one at a time per lead, so a lock left here is a dead broker's.
     let _ = std::fs::remove_file(path.join(".git/index.lock"));
     let in_gate = |args: &[&str]| clone_git(&path, HOOKS_PATH_OFF, args);
@@ -2969,7 +3031,7 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
         base,
         base_sha,
         conflicts,
-        left,
+        left: vec![],
     })
 }
 
@@ -2979,27 +3041,46 @@ pub fn merge_with_base(repo: &Path, slug: &str, sha: &str, base: Option<&str>) -
 /// checked out, or a clone of another origin, is refused untouched.
 /// The clone is made beside `path` and moved there once whole, so a gate
 /// killed while cloning leaves only what the next one deletes, by its marker;
-/// anything unmarked there is refused untouched. The warnings name what was
-/// moved aside but wouldn't delete.
-fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
+/// anything unmarked there is refused untouched. A clone made for a checkout
+/// that's gone, as after `repo` moves, is made again. Copies earlier gates
+/// left are deleted; `left` gets a warning for each that won't go, or that this
+/// gate leaves, also when it fails.
+fn ensure_gate_clone(repo: &Path, path: &Path, left: &mut Vec<String>) -> Result<()> {
     let refuse = |branch: String| {
         bail!(
             "refused: {} has branch {branch} checked out, so it isn't a gate's",
             path.display()
         )
     };
+    let making = gate_clone_in_making(path)?;
+    let sweep = |making: &Path| [path, making].map(aside::sweep).concat();
     if is_clone(repo, path)? {
         return match clone_branch(path)? {
             Some(branch) => refuse(branch),
-            None => Ok(vec![]),
+            None => {
+                left.extend(sweep(&making));
+                Ok(())
+            }
         };
     }
-    if let Some(why) = other_origin(repo, path)? {
+    let orphaned = orphaned_clone_origin(repo, path)?;
+    let other = match &orphaned {
+        Some(theirs) => why_other_origin(repo, theirs)?,
+        None => other_origin(repo, path)?,
+    };
+    if let Some(why) = other {
         bail!("refused: {} is {why}", path.display());
     }
-    let making = gate_clone_in_making(path)?;
+    if orphaned.is_some()
+        && let Some(branch) = clone_branch(path)?
+    {
+        return refuse(branch);
+    }
     let half_made = making.symlink_metadata().is_ok();
-    if half_made && marked_clone_origin(repo, &making)?.is_none() {
+    if half_made
+        && marked_clone_origin(repo, &making)?.is_none()
+        && orphaned_clone_origin(repo, &making)?.is_none()
+    {
         bail!(
             "refused: {} isn't a clone loopherd made for {}; \
              once nothing in it is needed, delete it by hand",
@@ -3008,19 +3089,21 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
         );
     }
     git(repo, &["worktree", "prune"])?;
-    let mut left = vec![];
-    if is_worktree(repo, path)? {
+    let linked = is_worktree(repo, path)?;
+    if linked {
         if let Some(branch) = checked_out_branch(repo, path)? {
             return refuse(branch);
         }
-        left.extend(remove_worktree(repo, path)?);
-    }
-    if path.join(".git").symlink_metadata().is_ok() {
+    } else if orphaned.is_none() && path.join(".git").symlink_metadata().is_ok() {
         bail!(
             "refused: {} is a checkout loopherd didn't make; once its work is pushed, \
              delete it by hand",
             path.display()
         );
+    }
+    left.extend(sweep(&making));
+    if linked {
+        left.extend(remove_worktree(repo, path)?);
     }
     if path.symlink_metadata().is_ok() {
         left.extend(set_aside(path)?);
@@ -3030,8 +3113,7 @@ fn ensure_gate_clone(repo: &Path, path: &Path) -> Result<Vec<String>> {
     }
     make_clone(repo, &making, &[vec!["checkout", "--quiet", "--detach"]])?;
     std::fs::rename(&making, path)
-        .with_context(|| format!("move {} to {}", making.display(), path.display()))?;
-    Ok(left)
+        .with_context(|| format!("move {} to {}", making.display(), path.display()))
 }
 
 /// Where [`ensure_gate_clone`] makes the clone it then moves to `path`.
@@ -3785,6 +3867,8 @@ pub mod testing {
     }
 
     use super::*;
+
+    pub use super::aside::refused::refuse_copy_deletes;
 
     /// git as a test runs it, unpinned, so it works in a dir that isn't a checkout yet.
     pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -7754,8 +7838,9 @@ mod tests {
     fn makes_a_gate_clone() {
         if let Some(repo) = std::env::var_os(CHILD_REPO) {
             let repo = Path::new(&repo);
-            match ensure_gate_clone(repo, &worktree_path(repo, "loopherd-gate-lead-h")) {
-                Ok(_) => eprintln!("made"),
+            let path = worktree_path(repo, "loopherd-gate-lead-h");
+            match ensure_gate_clone(repo, &path, &mut vec![]) {
+                Ok(()) => eprintln!("made"),
                 Err(e) => eprintln!("gate clone failed: {e:#}"),
             }
         }
@@ -7806,7 +7891,7 @@ mod tests {
             std::fs::write(dir.join("kept"), "mine").unwrap();
         }
 
-        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+        let err = ensure_gate_clone(&repo, &path, &mut vec![]).unwrap_err();
 
         let refusal = format!("refused: {} isn't a clone loopherd made", making.display());
         assert!(format!("{err:#}").contains(&refusal), "{err:#}");
@@ -7832,6 +7917,13 @@ mod tests {
             .unwrap();
     }
 
+    /// `path` with `suffix` added to its name.
+    fn copy_of(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(suffix);
+        path.with_file_name(name)
+    }
+
     fn left_aside(path: &Path) -> Vec<PathBuf> {
         let mut prefix = path.file_name().unwrap().to_os_string();
         prefix.push(".removing-");
@@ -7854,11 +7946,12 @@ mod tests {
         testing::mark_as_clone_of(&making, &repo);
         stuck_folder(&making);
 
-        let made = ensure_gate_clone(&repo, &path);
+        let mut warnings = vec![];
+        let made = ensure_gate_clone(&repo, &path, &mut warnings);
         let left = left_aside(&making);
         left.iter().for_each(|aside| unstick(aside));
 
-        let warnings = made.unwrap();
+        made.unwrap();
         assert!(is_clone(&repo, &path).unwrap());
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(left[0].join("stuck/held").exists());
@@ -7878,7 +7971,7 @@ mod tests {
         );
         std::fs::write(path.join("unpushed"), "mine").unwrap();
 
-        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+        let err = ensure_gate_clone(&repo, &path, &mut vec![]).unwrap_err();
 
         assert!(
             format!("{err:#}").contains("a checkout loopherd didn't make"),
@@ -7896,7 +7989,7 @@ mod tests {
         std::fs::create_dir_all(path.join("half-deleted")).unwrap();
         std::fs::write(path.join("half-deleted/file"), "").unwrap();
 
-        ensure_gate_clone(&repo, &path).unwrap();
+        ensure_gate_clone(&repo, &path, &mut vec![]).unwrap();
 
         assert!(is_clone(&repo, &path).unwrap());
         assert!(!path.join("half-deleted").exists());
@@ -7904,17 +7997,173 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_file_where_a_gate_goes_is_removed_and_the_gate_made() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "stray").unwrap();
+        let mut warnings = vec![];
+
+        ensure_gate_clone(&repo, &path, &mut warnings).unwrap();
+
+        assert!(is_clone(&repo, &path).unwrap());
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(left_aside(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_gate_deletes_the_copies_earlier_ones_left_even_when_it_reuses_its_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_clone_in_making(&path).unwrap();
+        let leave_copies = || {
+            for name in [&path, &making] {
+                testing::mark_as_clone_of(&copy_of(name, ".removing-7"), &repo);
+                testing::mark_as_clone_of(&copy_of(name, ".removing-7-1"), &repo);
+            }
+        };
+        let others = [
+            copy_of(&path, ".removing-mine"),
+            copy_of(&path, "2.removing-7"),
+        ];
+        others
+            .iter()
+            .for_each(|other| std::fs::create_dir_all(other).unwrap());
+
+        for _ in ["made", "reused"] {
+            leave_copies();
+            let mut warnings = vec![];
+
+            ensure_gate_clone(&repo, &path, &mut warnings).unwrap();
+
+            assert_eq!(warnings, Vec::<String>::new());
+            assert_eq!(left_aside(&path), [others[0].clone()]);
+            assert_eq!(left_aside(&making), Vec::<PathBuf>::new());
+            assert!(others[1].exists());
+        }
+    }
+
+    #[test]
+    fn a_copy_an_earlier_gate_left_that_still_wont_delete_is_warned_about() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let copy = copy_of(&path, ".removing-7");
+        testing::mark_as_clone_of(&copy, &repo);
+        let mut warnings = vec![];
+
+        let _refused = testing::refuse_copy_deletes();
+        ensure_gate_clone(&repo, &path, &mut warnings).unwrap();
+
+        assert!(is_clone(&repo, &path).unwrap());
+        assert!(copy.exists());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(copy.to_str().unwrap()), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_gate_that_fails_after_moving_something_aside_still_names_the_copy_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        std::fs::create_dir_all(path.join("half-deleted")).unwrap();
+        let sha = head(&repo);
+        std::fs::remove_dir_all(root.path().join("origin.git")).unwrap();
+
+        let _refused = testing::refuse_copy_deletes();
+        let err = merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None)
+            .err()
+            .unwrap();
+
+        let err = format!("{err:#}");
+        let left = left_aside(&path);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(err.contains(left[0].to_str().unwrap()), "{err}");
+        assert!(err.contains("origin.git"), "{err}");
+    }
+
+    /// `repo_with_origin` whose gate clone was made, then moved with its
+    /// worktrees: its new path, its old one, and the gate's new path.
+    fn moved_after_a_gate(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let old = repo_with_origin(root);
+        let gate = worktree_path(&old, "loopherd-gate-lead-h");
+        ensure_gate_clone(&old, &gate, &mut vec![]).unwrap();
+        std::fs::write(gate.join("from-the-old-gate"), "").unwrap();
+        std::fs::create_dir(root.join("moved")).unwrap();
+        std::fs::rename(root.join("proj"), root.join("moved/proj")).unwrap();
+        let repo = root.join("moved/proj/proj");
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        assert!(path.exists());
+        (repo, old, path)
+    }
+
+    #[test]
+    fn a_moved_repo_s_gate_clone_is_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, _, path) = moved_after_a_gate(root.path());
+        let making = gate_clone_in_making(&path).unwrap();
+        testing::mark_as_clone_of(&making, &root.path().join("proj/proj"));
+
+        ensure_gate_clone(&repo, &path, &mut vec![]).unwrap();
+
+        assert!(is_clone(&repo, &path).unwrap());
+        assert!(!path.join("from-the-old-gate").exists());
+        assert!(!making.exists());
+        assert_eq!(left_aside(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_gate_clone_made_for_a_checkout_still_there_is_refused_naming_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, old, path) = moved_after_a_gate(root.path());
+        std::fs::create_dir_all(&old).unwrap();
+
+        let err = ensure_gate_clone(&repo, &path, &mut vec![]).unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(err.contains("a clone loopherd made for "), "{err}");
+        assert!(err.contains(old.to_str().unwrap()), "{err}");
+        assert!(err.contains("delete it by hand"), "{err}");
+        assert!(path.join("from-the-old-gate").exists());
+    }
+
+    #[test]
+    fn a_moved_repo_s_gate_clone_with_a_branch_or_another_origin_is_refused_untouched() {
+        for (args, why) in [
+            (
+                &["checkout", "--quiet", "-b", "mine"][..],
+                "has branch mine",
+            ),
+            (
+                &["remote", "set-url", "origin", "/somewhere/else.git"][..],
+                "a clone of /somewhere/else.git",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (repo, _, path) = moved_after_a_gate(root.path());
+            git_in(&path, args);
+
+            let err = ensure_gate_clone(&repo, &path, &mut vec![]).unwrap_err();
+
+            assert!(format!("{err:#}").contains(why), "{err:#}");
+            assert!(path.join("from-the-old-gate").exists());
+        }
+    }
+
+    #[test]
     fn a_clone_of_another_origin_at_a_gate_path_is_refused_untouched() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
         let path = worktree_path(&repo, "loopherd-gate-lead-h");
-        ensure_gate_clone(&repo, &path).unwrap();
+        ensure_gate_clone(&repo, &path, &mut vec![]).unwrap();
         git_in(
             &path,
             &["remote", "set-url", "origin", "/somewhere/else.git"],
         );
 
-        let err = ensure_gate_clone(&repo, &path).unwrap_err();
+        let err = ensure_gate_clone(&repo, &path, &mut vec![]).unwrap_err();
 
         assert!(
             format!("{err:#}").contains("a clone of /somewhere/else.git"),
@@ -10044,6 +10293,73 @@ mod windows_tests {
         assert!(!reason.contains("works inside"), "{reason}");
         assert!(!reason.contains("in use"), "{reason}");
         assert_eq!(current_branch(&wt), "feat/x");
+    }
+
+    /// The copy of `path` moved aside, the only one there.
+    fn copy_left(path: &Path) -> PathBuf {
+        let prefix = format!("{}.removing-", path.file_name().unwrap().to_str().unwrap());
+        let copies: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        copies[0].clone()
+    }
+
+    #[test]
+    fn a_gate_is_made_past_a_half_made_clone_that_wont_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let path = worktree_path(&repo, "loopherd-gate-lead-h");
+        let making = gate_clone_in_making(&path).unwrap();
+        mark_as_clone_of(&making, &repo);
+        let sha = head(&repo);
+
+        let gated = {
+            let _refused = refuse_copy_deletes();
+            merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None).unwrap()
+        };
+
+        assert_eq!(head(&gated.path), sha);
+        let moved = format!(
+            "{} was moved to {}",
+            making.display(),
+            copy_left(&making).display()
+        );
+        assert_eq!(gated.left.len(), 1, "{:?}", gated.left);
+        assert!(gated.left[0].starts_with(&moved), "{:?}", gated.left);
+
+        let next = merge_with_base(&repo, "loopherd-gate-lead-h", &sha, None).unwrap();
+        assert_eq!(next.left, Vec::<String>::new());
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "the next gate left the copy");
+    }
+
+    #[test]
+    fn a_release_that_fails_after_moving_a_clone_aside_still_names_the_copy_left() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(&repo, &["branch", "--no-track", "feat/x", "origin/main"]);
+        let wt = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let Plan::Clear(clearing) =
+            plan_clear(&repo, Some(&wt), Some("feat/x"), Fate::Clear, &|_| None).unwrap()
+        else {
+            panic!("expected a clear plan");
+        };
+        commit(&repo, "after the plan");
+        git_in(&repo, &["branch", "--force", "feat/x", "HEAD"]);
+
+        let err = {
+            let _refused = refuse_copy_deletes();
+            clearing.remove_local().unwrap_err()
+        };
+
+        let err = format!("{err:#}");
+        assert!(err.contains(copy_left(&wt).to_str().unwrap()), "{err}");
+        assert!(err.contains("feat/x"), "{err}");
+        assert!(has_local_branch(&repo, "feat/x"));
     }
 
     #[test]

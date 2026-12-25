@@ -5084,6 +5084,63 @@ mod windows_tests {
         out
     }
 
+    /// The line of `out` after the one saying `clone` was removed.
+    fn after_removed<'a>(out: &'a [String], clone: &Path) -> &'a str {
+        let removed = format!("removed {}", clone.display());
+        let at = out.iter().position(|l| l.starts_with(&removed));
+        at.and_then(|at| out.get(at + 1))
+            .unwrap_or_else(|| panic!("{out:?}"))
+    }
+
+    fn moved_aside_warning(clone: &Path) -> String {
+        format!("warning: {} was moved to ", clone.display())
+    }
+
+    #[test]
+    fn retire_warns_of_a_clone_s_moved_aside_copy_that_wont_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let (herdr, mut ledger, _) = retired_in_a_busy_pane(&repo, Some((&clone, "feat/x")));
+
+        let _refused = crate::worktree::testing::refuse_copy_deletes();
+        let out = close_confirmed(&herdr, &mut ledger, state.path());
+
+        let warning = after_removed(&out, &clone);
+        assert!(warning.starts_with(&moved_aside_warning(&clone)), "{out:?}");
+        assert!(!clone.exists());
+    }
+
+    #[test]
+    fn release_warns_of_a_clone_s_moved_aside_copy_that_wont_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let (_, mut ledger, _) = retired_in_a_busy_pane(&repo, Some((&clone, "feat/x")));
+        let tab_closed = FakeHerdr::new(&[("w1", "loopherd")]);
+        let mut out = vec![];
+
+        let _refused = crate::worktree::testing::refuse_copy_deletes();
+        crate::release::release(
+            &tab_closed,
+            &FakePrs(Ok(PrLookup::None)),
+            &mut ledger,
+            &guard(state.path()),
+            "a",
+            Fate::Clear,
+            noon(),
+            &FileMailboxes::at(&state.path().join("reports")),
+            &mut out,
+        )
+        .unwrap();
+
+        let warning = after_removed(&out, &clone);
+        assert!(warning.starts_with(&moved_aside_warning(&clone)), "{out:?}");
+        assert!(!clone.exists());
+    }
+
     fn warned_before_closing(out: &[String], warning: &str) {
         let closed = out.iter().position(|l| l == "closed tab w1:t1");
         let before = closed
