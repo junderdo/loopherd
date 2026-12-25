@@ -744,6 +744,23 @@ mod tests {
         assert_eq!(seen, "a, default\n");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_update_waits_out_a_brief_reader_of_the_herd_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let herds = FileHerds::new(dir.path());
+        let file = dir.path().join("herds/h.toml");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(&file, "before\n").unwrap();
+
+        let updated = crate::replace::while_briefly_read(&file, || {
+            herds.update("h", Box::new(|_, _| Ok(Some("after\n".into()))))
+        });
+
+        assert!(updated.unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+    }
+
     #[test]
     fn a_prompt_update_waits_for_the_prompt_lock_and_reads_after_it() {
         let dir = tempfile::tempdir().unwrap();

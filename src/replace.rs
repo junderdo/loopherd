@@ -48,6 +48,24 @@ pub fn retry_denied(
     }
 }
 
+/// Runs `save` while `path` is held open for reading, let go after a moment,
+/// and checks that it outlasted the reader.
+#[cfg(all(test, windows))]
+pub fn while_briefly_read<T>(path: &Path, save: impl FnOnce() -> T) -> T {
+    let held_for = Duration::from_millis(200);
+    let reader = std::fs::File::open(path).unwrap();
+    let started = Instant::now();
+    let saved = thread::scope(|s| {
+        s.spawn(move || {
+            thread::sleep(held_for);
+            drop(reader);
+        });
+        save()
+    });
+    assert!(started.elapsed() >= held_for, "{:?}", started.elapsed());
+    saved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

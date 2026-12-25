@@ -1564,6 +1564,21 @@ mod windows_keys {
 
     #[cfg(windows)]
     #[test]
+    fn a_grant_waits_out_a_brief_reader_of_claudes_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let file = root.path().join("claude.json");
+        std::fs::write(&file, "{}").unwrap();
+        let trust = Trust::under(root.path());
+
+        crate::replace::while_briefly_read(&file, || trust.grant(&dir)).unwrap();
+
+        assert_eq!(trust.trusts(&dir).unwrap(), Trusted::Yes);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_windows_dir_is_trusted_under_the_key_claude_writes() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("clone");

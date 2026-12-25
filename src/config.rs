@@ -989,6 +989,16 @@ mod tests {
         assert_eq!(mode & 0o777, 0o640);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn setting_lead_defaults_waits_out_a_brief_reader_of_the_file() {
+        let (_dir, path) = config_with(Some("context_window = 1000000\n"));
+
+        crate::replace::while_briefly_read(&path, || set_lead_defaults(&path, "merge")).unwrap();
+
+        assert_eq!(lead_defaults(&path).unwrap().unwrap().merge, Some(true));
+    }
+
     #[test]
     fn setting_lead_defaults_creates_the_file_and_its_directory() {
         let (_dir, path) = config_with(None);
