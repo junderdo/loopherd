@@ -2218,7 +2218,10 @@ impl Broker<'_> {
         }
         let reply = match requests.read_request(name) {
             Ok(None) => return None,
-            Ok(Some(_)) if retired() => Reply::Refused(self.retired()),
+            Ok(Some(_)) if retired() => {
+                self.refuse_retired(requests, name, id, replies);
+                return None;
+            }
             Ok(Some(op)) => {
                 return Some(Job {
                     requests: requests.clone(),
@@ -2234,11 +2237,17 @@ impl Broker<'_> {
         None
     }
 
-    fn retired(&self) -> String {
-        format!(
-            "{} is retired, so its broker takes no new requests",
-            self.lead
-        )
+    /// Refuses request `name` as its lead is retired, unless it was withdrawn since it was
+    /// read: its client is gone, so nobody would read the reply.
+    fn refuse_retired(&self, requests: &Dir, name: &str, id: &str, replies: &Path) {
+        if requests.has(name) {
+            let why = format!(
+                "{} is retired, so its broker takes no new requests",
+                self.lead
+            );
+            write_reply(replies, id, &Reply::Refused(why));
+            requests.remove(name);
+        }
     }
 
     /// Carries `job` out and answers it, marking it started first so a lead
@@ -2262,8 +2271,7 @@ impl Broker<'_> {
         // Read now, not the round's: a request written after a retirement is always refused.
         match retirement(ledger, self.lead) {
             Ok(true) => {
-                write_reply(replies, id, &Reply::Refused(self.retired()));
-                requests.remove(name);
+                self.refuse_retired(requests, name, id, replies);
                 return true;
             }
             // Left queued: a later round reads the ledger again and decides it.
@@ -9687,6 +9695,31 @@ mod tests {
         drop(corrupt);
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_request_withdrawn_while_queued_is_not_answered_once_its_lead_retires() {
+        let (world, herdr, entered, release) = slow_feed();
+        let serving = world.serve(herdr);
+        let fed = feeding(&world, &entered);
+        for id in ["0-001", "0-002"] {
+            hand_over(&world, id, &feed("h"));
+            wait_until_queued(&world, id);
+        }
+        std::fs::remove_file(requests_dir(&world.paths, "lead-h").join("0-001.json")).unwrap();
+
+        world.retire("lead-h");
+        drop(release);
+
+        assert_eq!(fed.join().unwrap().unwrap().2, 0);
+        assert_eq!(serving.join().unwrap().0.unwrap(), Served::Retired);
+        let withdrawn = reply_to(&world, "0-001");
+        assert!(withdrawn.is_none(), "{withdrawn:?}");
+        let waiting = reply_to(&world, "0-002");
+        assert!(
+            matches!(&waiting, Some(Reply::Refused(why)) if why.contains("is retired")),
+            "{waiting:?}"
+        );
     }
 
     #[test]
