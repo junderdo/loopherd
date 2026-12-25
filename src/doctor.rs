@@ -922,27 +922,28 @@ fn checkout_trust_checks(paths: &Paths, only: Option<&str>) -> Vec<Check> {
             if hidden {
                 return Some(hidden_check(&name, &paths.claude_json));
             }
-            let shown = repo.display();
-            let accept = format!("run `claude` in {shown} once and accept");
-            Some(match trust.trusts(&repo) {
-                Ok(Trusted::Yes) => ok(&name, shown.to_string()),
-                Ok(Trusted::No) => warning(&name, format!("Claude doesn't trust {shown}"), accept),
-                Ok(Trusted::Misspelled(spelling)) => warning(
-                    &name,
-                    format!(
-                        "Claude doesn't trust {shown}: it is trusted only as {spelling:?}, a \
-                         spelling Claude doesn't look up"
-                    ),
-                    accept,
-                ),
-                Err(e) => warning(
-                    &name,
-                    format!("can't tell whether Claude trusts {shown}: {e:#}"),
-                    "fix the file the error names; it must be valid JSON".into(),
-                ),
-            })
+            Some(checkout_trust_check(&trust, &name, &repo))
         })
         .collect()
+}
+
+fn checkout_trust_check(trust: &crate::trust::Trust, name: &str, repo: &Path) -> Check {
+    let shown = repo.display();
+    let accept = format!("run `claude` in {shown} once and accept");
+    match trust.trusts(repo) {
+        Ok(Trusted::Yes) => ok(name, shown.to_string()),
+        Ok(Trusted::No) => warning(name, format!("Claude doesn't trust {shown}"), accept),
+        Ok(Trusted::Misspelled(misspelling)) => warning(
+            name,
+            format!("Claude doesn't trust {shown}: {}", misspelling.detail()),
+            misspelling.fix(),
+        ),
+        Err(e) => warning(
+            name,
+            format!("can't tell whether Claude trusts {shown}: {e:#}"),
+            "fix the file the error names; it must be valid JSON".into(),
+        ),
+    }
 }
 
 /// Each herd with a github.com repo needs gh logged in as its account; a
@@ -9171,6 +9172,68 @@ mod tests {
              and accept",
             repo = repo.display()
         )));
+    }
+
+    #[test]
+    fn a_misspelled_trust_says_to_start_claude_at_the_exact_key_which_clears_it() {
+        let m = machine(&ALL);
+        let repo = std::fs::canonicalize(m.herd("h")).unwrap();
+        let trust = crate::trust::Trust::of(m.paths()).with_windows_keys();
+        let key = repo.to_str().unwrap();
+        let cwd = key.replace('/', r"\");
+        let mut projects = json!({ &cwd: {"hasTrustDialogAccepted": true} });
+        let write = |projects: &Value| {
+            let config = json!({ "projects": projects });
+            std::fs::write(&m.paths().claude_json, config.to_string()).unwrap();
+        };
+        write(&projects);
+
+        let check = checkout_trust_check(&trust, "herd h trust", &repo);
+
+        assert_eq!(check.status, Status::Warning);
+        assert_eq!(
+            check.detail,
+            format!(
+                "Claude doesn't trust {key}: it is trusted only as {cwd:?}, a spelling Claude \
+                 doesn't look up"
+            )
+        );
+        assert_eq!(
+            check.fix.unwrap(),
+            format!(
+                "from PowerShell or cmd, not VS Code, run `claude` in {cwd}, spelled exactly so, \
+                 and accept: Claude must hold the key {key:?}"
+            )
+        );
+
+        projects[key] = json!({"hasTrustDialogAccepted": true});
+        write(&projects);
+        let check = checkout_trust_check(&trust, "herd h trust", &repo);
+        assert_eq!(check.status, Status::Ok, "{}", check.detail);
+    }
+
+    #[test]
+    fn an_absent_claude_json_isnt_taken_as_hidden_by_the_trust_checks() {
+        let m = machine_with_a_gone_trusted_clone();
+        let file = m.paths().claude_json.clone();
+        std::fs::remove_file(&file).unwrap();
+
+        let checkouts = checkout_trust_checks(m.paths(), None);
+
+        let [check] = &checkouts[..] else {
+            panic!("{} checks", checkouts.len());
+        };
+        assert_eq!(check.status, Status::Warning);
+        assert!(
+            check.detail.starts_with("Claude doesn't trust "),
+            "{}",
+            check.detail
+        );
+        let clones: Vec<String> = (trust_checks(m.paths()).into_iter())
+            .map(|c| c.detail)
+            .collect();
+        assert_eq!(clones, Vec::<String>::new());
+        assert!(!file.exists());
     }
 
     #[test]
