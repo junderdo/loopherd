@@ -9258,7 +9258,8 @@ mod tests {
             &format!(
                 "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n\
                  args = [\"--settings\", \"x.json\", \"--strict-mcp-config\", \
-                 \"--add-dir\", \"/srv\", \"--verbose\", \"--frobnicate\"]\n",
+                 \"--add-dir\", \"/srv\", \"--verbose\", \
+                 \"--disallowedTools=Artifact,mcp__*\"]\n",
                 repo.to_str().unwrap()
             ),
         );
@@ -9272,7 +9273,8 @@ mod tests {
             "failure herd h lead args: lead-h's args pass --settings,",
             "failure herd h lead args: lead-h's args pass --strict-mcp-config,",
             "failure herd h lead args: --add-dir /srv, from [lead].args; fix: drop it (",
-            "failure herd h lead args: --frobnicate, from [lead].args; fix: drop it (",
+            "failure herd h lead args: --disallowedTools=Artifact,mcp__*, from [lead].args; \
+             fix: drop it (",
         ];
         assert_eq!(problems.len(), starts.len(), "{problems:?}");
         for (problem, start) in problems.iter().zip(starts) {

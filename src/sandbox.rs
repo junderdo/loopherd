@@ -891,6 +891,8 @@ pub enum Launch {
         settings: Option<PathBuf>,
         warnings: Vec<String>,
         mcp: PathBuf,
+        /// [`built_in_mcp_denies`], for its command line when it has no settings.
+        denied: [&'static str; 2],
     },
 }
 
@@ -908,6 +910,14 @@ impl Launch {
             "--mcp-config".into(),
             mcp.display().to_string(),
         ]);
+        if let Launch::HookOnly {
+            settings: None,
+            denied,
+            ..
+        } = self
+        {
+            args.push(disallow_flag(denied));
+        }
         args
     }
 
@@ -1143,6 +1153,7 @@ fn start(
     let dir = paths.config_dir().join("sandbox");
     let mcp = mcp_file(paths, name);
     let mcp_text = serde_json::to_string_pretty(&mcp_config(paths, name, &lead.herd)?)? + "\n";
+    let denied = built_in_mcp_denies(paths, &lead.herd)?;
     let keep_launch = || -> Result<()> {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let worktree = worktree_path(&herd::repo(paths, &lead.herd)?, name);
@@ -1181,6 +1192,7 @@ fn start(
             settings: Some(file),
             warnings: arg_warnings,
             mcp,
+            denied,
         });
     }
     let by_credentials = herd::merge_guard(paths, &lead.herd)? == Some(MergeGuard::Credentials);
@@ -1202,6 +1214,7 @@ fn start(
                 settings: None,
                 warnings: arg_warnings,
                 mcp,
+                denied,
             }),
             SandboxMode::Require => Err(refusal(
                 name,
@@ -1293,6 +1306,27 @@ fn start(
         sockets_unblocked: sockets_unblocked.map(|(why, _)| why),
         mcp,
     })
+}
+
+/// The deny rules that keep Claude Code's built-in MCP tools from a lead, which
+/// `--strict-mcp-config` doesn't: it drops only configured servers (D490).
+/// Denying `Artifact` keeps the `claude-artifacts` server from being added.
+const BUILT_IN_MCP_DENIES: [&str; 2] = ["Artifact", "mcp__*"];
+
+/// [`BUILT_IN_MCP_DENIES`] for a lead whose herd names servers: a deny outranks
+/// any allow, so `mcp__*` would take those too.
+const BUILT_IN_MCP_DENIES_BESIDE_NAMED: [&str; 2] = ["Artifact", "mcp__easel"];
+
+fn built_in_mcp_denies(paths: &Paths, herd: &str) -> Result<[&'static str; 2]> {
+    Ok(match herd::lead_mcp_servers(paths, herd)?.is_empty() {
+        true => BUILT_IN_MCP_DENIES,
+        false => BUILT_IN_MCP_DENIES_BESIDE_NAMED,
+    })
+}
+
+/// The `denied` rules as one arg, which [`lead_args_before_launch`] drops.
+fn disallow_flag(denied: &[&str]) -> String {
+    format!("--disallowedTools={}", denied.join(","))
 }
 
 /// The only MCP servers lead `name` gets, by `--strict-mcp-config`: those its
@@ -2247,6 +2281,25 @@ pub fn without_launch_flags(args: &[String]) -> Vec<String> {
     kept
 }
 
+/// The args a lead had before its launch added loopherd's, from the
+/// `claude_args` its ledger entry records. Only a launch without `--settings`
+/// ends in [`disallow_flag`]'s; the same arg anywhere else, a worker's
+/// included, is the human's own.
+pub fn lead_args_before_launch(claude_args: &[String]) -> Vec<String> {
+    let ours = [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
+        .map(|denied| disallow_flag(&denied));
+    let args = match claude_args {
+        [before @ .., last]
+            if ours.contains(last)
+                && launch_flags_in(before) == ["--mcp-config", "--strict-mcp-config"] =>
+        {
+            before
+        }
+        all => all,
+    };
+    without_launch_flags(args)
+}
+
 /// Checks running lead `lead` of `herd` was launched with its settings, as
 /// its live Claude's command line shows, else as its `claude_args` record,
 /// that they match its herd's current switches, and what the human's own
@@ -2270,7 +2323,7 @@ pub fn check_running(
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let args = match Lead::kept(paths, name)? {
         Some(kept) => without_launch_flags(&kept.args),
-        None => without_launch_flags(&lead.claude_args),
+        None => lead_args_before_launch(&lead.claude_args),
     };
     let disallowed = disallowed_args(herd, &args, None);
     if let Some(refusal) = disallowed_refusal(paths, name, herd, &disallowed, ArgsFrom::Kept)? {
@@ -2361,14 +2414,11 @@ pub fn check_running(
     let switched = on_disk.as_ref().map(|s| switch_settings(s, paths));
     let current = switch_settings(&current, paths);
     if switched.as_ref() != Some(&current) {
-        let cause = match switched.map(|s| without_routine_allows(&s))
-            == Some(without_routine_allows(&current))
-        {
-            true => format!(
-                "{name}'s settings were written by an older loopherd, without the allows its \
-                 routine loopherd commands now get"
-            ),
-            false => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
+        let cause = match switched.and_then(|s| older_loopherds_lack(&s, &current)) {
+            Some(lack) => {
+                format!("{name}'s settings were written by an older loopherd, without {lack}")
+            }
+            None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
         };
         warnings.push(format!(
             "{cause}, which reach it only when its Claude starts again; {resume}"
@@ -2680,6 +2730,7 @@ fn settings_on(
             ));
         }
     }
+    deny.extend(built_in_mcp_denies(paths, herd)?.map(String::from));
     if paths.native_windows {
         // The hook matches Bash only.
         deny.push("PowerShell".into());
@@ -2827,6 +2878,38 @@ fn routine_allows() -> Vec<String> {
             ]
         })
         .collect()
+}
+
+/// What an older loopherd left out of `written`, a lead's settings, when that is
+/// all that sets them apart from `current`.
+fn older_loopherds_lack(written: &Value, current: &Value) -> Option<String> {
+    let denies_built_ins = |settings: &Value| {
+        settings["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|deny| deny.iter().any(|rule| rule == "Artifact"))
+    };
+    let (old, mut new) = (
+        without_routine_allows(written),
+        without_routine_allows(current),
+    );
+    let mut lack = vec![];
+    if written["permissions"]["allow"] != current["permissions"]["allow"] {
+        lack.push("the allows its routine loopherd commands now get");
+    }
+    if !denies_built_ins(written) {
+        // Whichever this herd gets: such settings say nothing of the servers it named.
+        if let Some(deny) = new["permissions"]["deny"].as_array_mut() {
+            deny.retain(|rule| {
+                !rule.as_str().is_some_and(|rule| {
+                    [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
+                        .concat()
+                        .contains(&rule)
+                })
+            });
+        }
+        lack.push("the denies that keep Claude Code's built-in MCP tools from it");
+    }
+    (old == new).then(|| lack.join(" or "))
 }
 
 fn without_routine_allows(settings: &Value) -> Value {
@@ -4105,6 +4188,27 @@ mod tests {
             switch_settings(&built, &paths),
             switch_settings(&elsewhere, &paths)
         );
+    }
+
+    #[test]
+    fn only_the_deny_a_launch_without_settings_ends_in_is_dropped_from_a_leads_recorded_args() {
+        let own = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            lead_args_before_launch(&args)
+        };
+        let ours = "--disallowedTools=Artifact,mcp__*";
+        let mcp = ["--strict-mcp-config", "--mcp-config", "x.json"];
+
+        assert_eq!(
+            own(&[&["--verbose"], &mcp[..], &[ours]].concat()),
+            ["--verbose"]
+        );
+        assert_eq!(own(&[&[ours], &mcp[..], &[ours]].concat()), [ours]);
+        assert_eq!(
+            own(&[&[ours, "--settings", "s.json"], &mcp[..]].concat()),
+            [ours]
+        );
+        assert_eq!(own(&[ours]), [ours], "no launch flags beside it");
     }
 
     #[test]

@@ -2809,6 +2809,31 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_started_before_the_built_in_mcp_tools_were_denied_is_told_so_on_restart() {
+        let w = World::new();
+        w.handed_off();
+        w.prepared();
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(w.settings()).unwrap()).unwrap();
+        settings["permissions"]["deny"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| !["Artifact", "mcp__*"].contains(&rule.as_str().unwrap()));
+        fs::write(w.settings(), settings.to_string()).unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        assert!(
+            result.as_ref().unwrap().ends_with(
+                "\nwarning: lh-1's settings were written by an older loopherd, without the \
+                 denies that keep Claude Code's built-in MCP tools from it, which reach it only \
+                 when its Claude starts again; quit its Claude and run loopherd revive --name lh-1"
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn a_lead_s_writable_state_dirs_exist_when_it_is_cleared() {
         let mut w = World::new();
         w.handed_off();

@@ -1344,6 +1344,7 @@ mod tests {
         let (path, mut settings) = started_settings(&herdr);
         let root = setup.root.display();
         let deny = settings["permissions"]["deny"].as_array_mut().unwrap();
+        assert_eq!(deny.split_off(deny.len() - 2), ["Artifact", "mcp__*"]);
         let by_platform = serde_json::Value::from(deny.split_off(25));
         assert_eq!(
             deny.pop(),
@@ -2087,6 +2088,19 @@ mod tests {
         (path, serde_json::from_str(&text).unwrap())
     }
 
+    /// The deny rules a lead's settings file, `--settings`' value, holds that aren't paths.
+    fn denied_tools(herdr: &FakeHerdr) -> Vec<String> {
+        let args = &herdr.started()[0].args;
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        let text = fs::read_to_string(&args[at + 1]).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        deny.iter()
+            .map(|rule| rule.as_str().unwrap().to_string())
+            .filter(|rule| !rule.contains('('))
+            .collect()
+    }
+
     #[test]
     fn a_lead_starts_with_no_mcp_servers_from_any_scope() {
         let setup = Setup::with_lead(PROMPT);
@@ -2111,6 +2125,8 @@ mod tests {
             0o600,
             "servers' env and headers can hold secrets"
         );
+        // --strict-mcp-config keeps Claude Code's built-in servers.
+        assert_eq!(denied_tools(&herdr), ["Artifact", "mcp__*"]);
     }
 
     fn no_socket_filter(_: &Path) -> Result<Sockets, Unavailable> {
@@ -2265,6 +2281,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(started_mcp(&herdr).1, serde_json::json!({"mcpServers": {}}));
+        let args = &herdr.started()[0].args;
+        assert!(!args.contains(&"--settings".to_string()), "{args:?}");
+        assert!(
+            args.contains(&"--disallowedTools=Artifact,mcp__*".to_string()),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -2309,6 +2331,11 @@ mod tests {
                 "docs": {"type": "http", "url": "https://docs.example/mcp"},
                 "browser": {"command": "browser-mcp"},
             }})
+        );
+        assert_eq!(
+            denied_tools(&herdr),
+            ["Artifact", "mcp__easel"],
+            "mcp__* would take the named servers' tools too"
         );
     }
 
