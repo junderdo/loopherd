@@ -239,7 +239,18 @@ fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
 
 fn git_bash_check(found: &Result<PathBuf, crate::shell::NoGitBash>) -> Check {
     match found {
-        Ok(bash) => ok("git bash", bash.display().to_string()),
+        Ok(bash) => match crate::shell::run_instead_of(bash) {
+            Some(exe) => warning(
+                "git bash",
+                format!(
+                    "CLAUDE_CODE_GIT_BASH_PATH is {}, but Windows runs {} instead",
+                    bash.display(),
+                    exe.display()
+                ),
+                crate::shell::FIX_SETTING.into(),
+            ),
+            None => ok("git bash", bash.display().to_string()),
+        },
         Err(missing) => failure("git bash", missing.why.clone(), missing.remedy.into()),
     }
 }
@@ -6271,6 +6282,29 @@ mod tests {
         assert_eq!(
             (found.status, found.detail.as_str()),
             (Status::Ok, r"C:\Program Files\Git\bin\bash.exe")
+        );
+    }
+
+    #[test]
+    fn doctor_warns_when_an_exe_beside_the_git_bash_named_without_one_runs_instead() {
+        let mut m = machine(&ALL);
+        let bash = m.dir.path().join("bash");
+        let exe = m.dir.path().join("bash.exe");
+        std::fs::write(&bash, "MZ").unwrap();
+        m.install.git_bash = Some(Ok(bash.clone()));
+        assert_eq!(problems(&m, &herdr()), Vec::<String>::new());
+
+        std::fs::write(&exe, "MZ").unwrap();
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [format!(
+                "warning git bash: CLAUDE_CODE_GIT_BASH_PATH is {}, but Windows runs {} instead; \
+                 fix: {}",
+                bash.display(),
+                exe.display(),
+                crate::shell::FIX_SETTING
+            )]
         );
     }
 
