@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tungstenite::Message;
 use tungstenite::protocol::frame::Frame;
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 
@@ -2917,7 +2918,7 @@ fn a_follower_from_below_the_compaction_restarts_from_a_snapshot_and_follows_on(
 /// connections too.
 fn unpinging_authority(
     dir: &Path,
-    on_ping: impl Fn(usize, usize) -> Option<Value> + Send + 'static,
+    on_ping: impl Fn(usize, usize) -> Option<Message> + Send + 'static,
 ) -> (RemoteLog, Arc<AtomicUsize>) {
     let identity = super::Identity::load_or_create(dir).unwrap();
     let config = identity.server_config().unwrap();
@@ -2939,12 +2940,11 @@ fn unpinging_authority(
                         on_ping(connection, pings)
                     }
                     Ok(text) if text.contains("follow") => {
-                        Some(json!({"type": "caught_up", "cursor": 0}))
+                        Some(text_message(&json!({"type": "caught_up", "cursor": 0})))
                     }
                     _ => None,
                 };
                 if let Some(answer) = answer {
-                    let answer = tungstenite::Message::text(answer.to_string());
                     socket.send(answer).unwrap();
                 }
             }
@@ -2955,30 +2955,38 @@ fn unpinging_authority(
     (remote, connections)
 }
 
-fn first_event() -> Value {
-    json!({"type": "event", "seq": 1, "write_id": "w-1", "body": 1})
+fn text_message(frame: &Value) -> Message {
+    Message::text(frame.to_string())
+}
+
+fn event(seq: usize) -> Message {
+    text_message(&json!({"type": "event", "seq": seq, "write_id": format!("w-{seq}"), "body": seq}))
 }
 
 const SHORT_PING_AFTER: Duration = Duration::from_millis(300);
 
 /// Follows an authority that answers three pings with `answer` and the fourth
-/// with an event, and asserts the event came on the first connection.
+/// with an event, and asserts the event came on the first connection, after a
+/// silence for each ping.
 fn assert_idle_follow_keeps_its_connection(answer: Value) {
     let dir = TempDir::new().unwrap();
     let (remote, connections) = unpinging_authority(dir.path(), move |_, ping| match ping {
-        1..=3 => Some(answer.clone()),
-        _ => Some(first_event()),
+        1..=3 => Some(text_message(&answer)),
+        _ => Some(event(1)),
     });
     let mut follower = remote.follow("alpha", 0).pinging_after(SHORT_PING_AFTER);
     assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
+    let silent_from = Instant::now();
 
     let heard = follower.next().unwrap();
 
+    let waited = silent_from.elapsed();
     assert!(
         matches!(&heard, Followed::Event(event) if event.seq == 1),
         "{heard:?}"
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert!(waited > SHORT_PING_AFTER * 7 / 2, "waited {waited:?}");
 }
 
 #[test]
@@ -2993,13 +3001,56 @@ fn an_idle_follow_of_a_serve_from_before_text_pings_keeps_its_connection() {
     );
 }
 
-#[test]
-fn a_follow_whose_ping_goes_unanswered_reconnects_after_two_silences() {
+/// Follows an authority that answers the first ping with `heard`, half a
+/// silence late, and the second with event 2. Asserts the second ping came a
+/// whole silence after `heard`, on the same connection.
+fn assert_restarts_the_silence(heard: Message) {
     let dir = TempDir::new().unwrap();
-    let (remote, connections) = unpinging_authority(dir.path(), |connection, _| {
-        (connection > 1).then(first_event)
+    let (remote, connections) = unpinging_authority(dir.path(), move |_, ping| match ping {
+        1 => {
+            std::thread::sleep(SHORT_PING_AFTER / 2);
+            Some(heard.clone())
+        }
+        _ => Some(event(2)),
     });
     let mut follower = remote.follow("alpha", 0).pinging_after(SHORT_PING_AFTER);
+    assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
+    let silent_from = Instant::now();
+
+    while follower.cursor() < 2 {
+        follower.next().unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    let waited = silent_from.elapsed();
+    assert!(waited > SHORT_PING_AFTER * 9 / 4, "waited {waited:?}");
+}
+
+#[test]
+fn an_event_restarts_the_silence_as_a_pong_does() {
+    assert_restarts_the_silence(event(1));
+}
+
+#[test]
+fn a_websocket_ping_restarts_the_silence_as_a_pong_does() {
+    assert_restarts_the_silence(Message::Ping(Default::default()));
+}
+
+#[test]
+fn a_follow_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silences() {
+    // Longer than SHORT_PING_AFTER, so a third silence stands out from a slow reconnect.
+    let ping_after = Duration::from_secs(1);
+    let dir = TempDir::new().unwrap();
+    let unanswered = Arc::new(AtomicUsize::new(0));
+    let counted = unanswered.clone();
+    let (remote, connections) = unpinging_authority(dir.path(), move |connection, _| {
+        if connection > 1 {
+            return Some(event(1));
+        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let mut follower = remote.follow("alpha", 0).pinging_after(ping_after);
     assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
     let silent_from = Instant::now();
 
@@ -3008,8 +3059,9 @@ fn a_follow_whose_ping_goes_unanswered_reconnects_after_two_silences() {
     let waited = silent_from.elapsed();
     assert_eq!(reconnected, Followed::CaughtUp(0));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
-    assert!(waited > SHORT_PING_AFTER * 3 / 2, "waited {waited:?}");
-    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    assert_eq!(unanswered.load(Ordering::SeqCst), 1);
+    assert!(waited > ping_after * 3 / 2, "waited {waited:?}");
+    assert!(waited < ping_after * 3, "waited {waited:?}");
 }
 
 #[test]
@@ -3017,9 +3069,8 @@ fn an_idle_follow_of_serve_keeps_its_connection() {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
     log.append("alpha", "w-1", json!(1)).unwrap();
-    let mut follower = client(&running, TOKEN)
-        .follow("alpha", 1)
-        .pinging_after(SHORT_PING_AFTER);
+    let (remote, connections) = relayed_client(&running, None);
+    let mut follower = remote.follow("alpha", 1).pinging_after(SHORT_PING_AFTER);
     assert_eq!(follower.next().unwrap(), Followed::CaughtUp(1));
 
     let appending = std::thread::spawn(move || {
@@ -3033,6 +3084,7 @@ fn an_idle_follow_of_serve_keeps_its_connection() {
         matches!(&heard, Followed::Event(event) if event.seq == 2),
         "{heard:?}"
     );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -3050,15 +3102,19 @@ fn serve_answers_only_the_exact_text_ping_with_a_pong() {
     assert_eq!(answer(r#"{"type":"ping"}"#), json!({"type": "pong"}));
 }
 
-/// A client whose connections reach `running` through a relay that drops the `dropped`th, counted from 1.
-fn client_dropping(running: &Running, dropped: usize) -> RemoteLog {
+/// A client whose connections reach `running` through a relay that drops the
+/// `dropped`th, counted from 1. Returns the count of connections too.
+fn relayed_client(running: &Running, dropped: Option<usize>) -> (RemoteLog, Arc<AtomicUsize>) {
     let served = running.addrs()[0];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
     std::thread::spawn(move || {
-        for (n, near) in listener.incoming().enumerate() {
+        for near in listener.incoming() {
             let near = near.unwrap();
-            if n + 1 == dropped {
+            let connection = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if Some(connection) == dropped {
                 continue;
             }
             let far = TcpStream::connect(served).unwrap();
@@ -3067,7 +3123,8 @@ fn client_dropping(running: &Running, dropped: usize) -> RemoteLog {
         }
     });
     let pin = Certificate::Pinned(running.fingerprint());
-    RemoteLog::new(addr.into(), pin, TOKEN).unwrap()
+    let remote = RemoteLog::new(addr.into(), pin, TOKEN).unwrap();
+    (remote, connections)
 }
 
 fn relay(mut from: TcpStream, mut to: TcpStream) {
@@ -3086,7 +3143,8 @@ fn a_drop_during_a_restarts_snapshot_fetch_is_retried_as_any_other() {
     }
     log.compact("alpha", 2).unwrap();
     let snapshot_fetch = 2;
-    let mut follower = client_dropping(&running, snapshot_fetch).follow("alpha", 0);
+    let (remote, _) = relayed_client(&running, Some(snapshot_fetch));
+    let mut follower = remote.follow("alpha", 0);
 
     let restarted = follower.next().unwrap();
 
