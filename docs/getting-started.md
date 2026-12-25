@@ -54,9 +54,9 @@ of offering a command. Run it again after each step; it picks up from there.
    accept.
 4. **A shepherd.** It opens `loopherd view` in a new herdr tab with the
    shepherd beside it.
-5. **A lead.** If the herd file has a `[lead]` table and no lead runs, it
-   offers `loopherd lead <herd>`, or `loopherd revive --name <lead>` for a
-   lead that stopped without being retired.
+5. **A lead.** With a `[lead]` table and no lead running, it offers
+   `loopherd lead <herd>`. For a stopped lead it offers `loopherd revive`, or
+   `retire` if what it ran in is gone; if it can't tell, it says what to check.
 6. **A ready task.** With a task ready, it offers `loopherd feed <herd>`,
    which starts a member per ready task, or says why feed would refuse them
    all. With nothing to feed, it reports the herds that have members done.
