@@ -638,44 +638,6 @@ impl Writer {
     }
 }
 
-/// Which herds another writer publishes, so a writer leaves them to it:
-/// those whose log holds another's `adopt-<n>` or `sync-<n>` events and
-/// none of its own. A herd no writer has published yet is read again.
-#[derive(Default)]
-pub struct Publishers(Mutex<BTreeMap<String, bool>>);
-
-impl Publishers {
-    /// Whether `herd`'s log is another writer's than `writer`.
-    pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool> {
-        if let Some(&others) = self.0.lock().unwrap().get(herd) {
-            return Ok(others);
-        }
-        let events = match log.read_after(herd, 0) {
-            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
-            read => read,
-        }
-        .map_err(|e| anyhow!(e))?;
-        let mine = writer.id("");
-        let publishers: Vec<&str> = events
-            .iter()
-            .filter_map(|e| publisher(&e.write_id))
-            .collect();
-        let others = match publishers.contains(&mine.as_str()) {
-            true => Some(false),
-            false => publishers.first().map(|_| true),
-        };
-        if let Some(others) = others {
-            self.0.lock().unwrap().insert(herd.into(), others);
-        }
-        Ok(others == Some(true))
-    }
-
-    /// Whether `herd` was found to be the writer's own when last asked.
-    pub fn known_own(&self, herd: &str) -> bool {
-        self.0.lock().unwrap().get(herd) == Some(&false)
-    }
-}
-
 /// The writer's prefix of `write_id` when it names a published event, `<prefix>adopt-<n>` or `<prefix>sync-<n>`.
 fn publisher(write_id: &str) -> Option<&str> {
     let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -703,7 +665,7 @@ pub struct Requests {
     unaddressed: bool,
     /// This machine's label, the one requests are addressed to, as first read: it never changes mid-run.
     label: Option<Option<String>>,
-    publishers: Publishers,
+    publishers: LastPublishers,
     /// Where each herd's place is kept between runs, `<herd>.json`; `None` rereads every log from its start.
     store: Option<PathBuf>,
     /// Once set, no request is started; the one running finishes and is answered.
@@ -730,7 +692,7 @@ impl Requests {
             writer,
             unaddressed: true,
             label: None,
-            publishers: Publishers::default(),
+            publishers: LastPublishers::default(),
             store,
             stop: Arc::default(),
             read: BTreeMap::new(),
@@ -769,10 +731,11 @@ impl Requests {
             failed.push(format!("the herd definitions: {e:#}"));
             vec![]
         });
+        defined.iter().for_each(|herd| self.publishers.forget(herd));
         let stop = self.stop.clone();
         for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
             let theirs = match self.unaddressed && !defined.contains(herd) {
-                true => self.publishers.others(&self.writer, log, herd),
+                true => (self.publishers.others(&self.writer, log, herd)).map_err(|e| anyhow!(e)),
                 false => Ok(false),
             };
             let ran = theirs.and_then(|theirs| match theirs {
@@ -1184,30 +1147,66 @@ pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, L
 /// asking again reads only what came since. A compaction that dropped the
 /// events naming it keeps the one last known.
 #[derive(Default)]
-pub struct LastPublishers(Mutex<BTreeMap<String, (u64, Option<String>)>>);
+pub struct LastPublishers(Mutex<BTreeMap<String, (u64, Option<Writer>)>>);
 
 impl LastPublishers {
-    /// The device that publishes `herd` to `log`, `None` when the authority
-    /// itself does or nobody has yet.
-    pub fn device(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<String>, LogError> {
+    /// As [`last_publisher`], but still the one last known once compaction drops its events.
+    fn last(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
         let mut known = self.0.lock().unwrap();
-        let (cursor, device) = known.get(herd).cloned().unwrap_or_default();
+        let (cursor, publisher) = known.get(herd).cloned().unwrap_or_default();
         let events = match log.read_after(herd, cursor) {
             Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
             Err(LogError::UnknownHerd(_)) => return Ok(None),
             read => read,
         }?;
         let Some(last) = events.last() else {
-            return Ok(device);
+            return Ok(publisher);
         };
         let mut newest_first = events.iter().rev();
-        let device = match newest_first.find_map(|e| Writer::publishing(&e.write_id)) {
+        let publisher = newest_first
+            .find_map(|e| Writer::publishing(&e.write_id))
+            .or(publisher);
+        known.insert(herd.into(), (last.seq, publisher.clone()));
+        Ok(publisher)
+    }
+
+    /// The device that publishes `herd` to `log`, `None` when the authority
+    /// itself does or nobody has yet.
+    pub fn device(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<String>, LogError> {
+        Ok(match self.last(log, herd)? {
             Some(Writer::Device(device)) => Some(device),
-            Some(Writer::Authority) => None,
-            None => device,
-        };
-        known.insert(herd.into(), (last.seq, device.clone()));
-        Ok(device)
+            Some(Writer::Authority) | None => None,
+        })
+    }
+
+    /// Whether `herd` is another writer's than `writer`, who leaves it to
+    /// them: by [`publisher_of`]'s rule, so whoever runs its requests is the
+    /// one whose answers count. A herd found to be another's isn't read again
+    /// until [`Self::forget`], since each read of a remote log is a connection.
+    pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+        let known = self.0.lock().unwrap().get(herd).cloned();
+        if let Some((_, Some(publisher))) = known
+            && publisher != *writer
+        {
+            return Ok(true);
+        }
+        let publisher = self.last(log, herd)?.unwrap_or(Writer::Authority);
+        Ok(publisher != *writer)
+    }
+
+    /// Reads `herd`'s log again from its start when next asked: for a herd
+    /// defined here, the only kind that can turn from another's into this writer's.
+    pub fn forget(&self, herd: &str) {
+        self.0.lock().unwrap().remove(herd);
+    }
+
+    /// Whether `writer` was the last to publish `herd` when last asked.
+    pub fn known_own(&self, writer: &Writer, herd: &str) -> bool {
+        let known = self.0.lock().unwrap();
+        known
+            .get(herd)
+            .and_then(|(_, publisher)| publisher.as_ref())
+            == Some(writer)
     }
 }
 
@@ -4213,6 +4212,75 @@ mod tests {
         );
     }
 
+    /// A remote whose first ack of an answer is lost: the answer landed, but the host hears a failure.
+    struct LosingAnAck {
+        remote: Remote,
+        /// What the authority made of each answer sent.
+        answers: std::sync::Mutex<Vec<Appended>>,
+    }
+
+    impl HerdLog for LosingAnAck {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let answer = body["kind"] == "request.done";
+            let appended = self.remote.append(herd, write_id, body)?;
+            if answer {
+                let mut answers = self.answers.lock().unwrap();
+                answers.push(appended);
+                if answers.len() == 1 {
+                    return Err(LogError::Transport("connection reset".into()));
+                }
+            }
+            Ok(appended)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.remote.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.remote.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.remote.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.remote.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn an_answer_that_landed_unheard_is_sent_again_as_a_duplicate_and_its_request_never_reruns() {
+        for restarted in [false, true] {
+            let host = Host::new();
+            let losing = LosingAnAck {
+                remote: Remote::over(&host),
+                answers: std::sync::Mutex::default(),
+            };
+            losing.append("alpha", "laptop-1", tell("first")).unwrap();
+            losing.append("alpha", "laptop-2", tell("second")).unwrap();
+            let mut requests = hosting(&host);
+            assert_eq!(requests.pass(&losing, &remote_desk(&host)).len(), 1);
+            assert_eq!(host.dones("alpha").len(), 1);
+
+            if restarted {
+                requests = hosting(&host);
+            }
+            for _ in 0..2 {
+                assert!(requests.pass(&losing, &remote_desk(&host)).is_empty());
+            }
+
+            assert_eq!(
+                *losing.answers.lock().unwrap(),
+                [Appended::New(3), Appended::Duplicate(3), Appended::New(4)],
+                "restarted: {restarted}"
+            );
+            let prompts: Vec<String> = host.herdr.prompts().into_iter().map(|(_, p)| p).collect();
+            assert_eq!(prompts, ["first", "second"], "restarted: {restarted}");
+        }
+    }
+
     #[test]
     fn an_answer_refused_for_good_is_dropped_and_the_requests_behind_it_still_run() {
         let host = Host::new();
@@ -4346,6 +4414,75 @@ mod tests {
         );
         host.pass(&mut Requests::new(Writer::Authority, None));
         assert_eq!(host.dones("gamma"), []);
+    }
+
+    fn publishes(log: &InProcessLog, write_id: &str) {
+        let defined = json!({"kind": "herd.defined", "definition": write_id, "prompts": {}});
+        log.append("gamma", write_id, defined).unwrap();
+    }
+
+    /// Asserts that `publisher_of` names `publisher`, and that of `serve`
+    /// and two devices only it finds the herd to be its own.
+    fn assert_published_by(log: &InProcessLog, publishers: &LastPublishers, publisher: &Writer) {
+        assert_eq!(publisher_of(log, "gamma").unwrap(), *publisher);
+        let device = |name: &str| Writer::Device(name.into());
+        for writer in [Writer::Authority, device("desktop"), device("laptop")] {
+            let others = publishers.others(&writer, log, "gamma").unwrap();
+            assert_eq!(others, writer != *publisher, "{writer:?}");
+        }
+    }
+
+    #[test]
+    fn a_herd_several_hosts_published_is_the_last_ones_to_its_readers_and_every_writer() {
+        let log = InProcessLog::new(crate::herd_state::fold);
+        for (write_id, publisher) in [
+            ("authority:adopt-1", Writer::Authority),
+            ("desktop-sync-2", Writer::Device("desktop".into())),
+            ("laptop-sync-3", Writer::Device("laptop".into())),
+            ("desktop-sync-4", Writer::Device("desktop".into())),
+        ] {
+            publishes(&log, write_id);
+            assert_published_by(&log, &LastPublishers::default(), &publisher);
+        }
+    }
+
+    #[test]
+    fn a_writer_hears_of_its_herd_taken_over_and_rereads_anothers_only_once_it_defines_it() {
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let desktop = Writer::Device("desktop".into());
+        let kept = LastPublishers::default();
+        publishes(&log, "desktop-adopt-1");
+        assert!(!kept.others(&desktop, &*log, "gamma").unwrap());
+        assert!(kept.known_own(&desktop, "gamma"));
+        publishes(&log, "laptop-sync-2");
+        assert!(kept.others(&desktop, &*log, "gamma").unwrap());
+        assert!(!kept.known_own(&desktop, "gamma"));
+
+        let unread = FailingReads::new(&log, u32::MAX);
+        assert!(kept.others(&desktop, &unread, "gamma").unwrap());
+
+        publishes(&log, "desktop-sync-3");
+        kept.forget("gamma");
+        assert!(!kept.others(&desktop, &*log, "gamma").unwrap());
+    }
+
+    #[test]
+    fn a_herd_with_no_publishing_event_left_is_the_authoritys_to_its_readers_and_every_writer() {
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let resume = json!({"kind": "request", "verb": "resume"});
+        log.append("gamma", "phone-1", resume.clone()).unwrap();
+        assert_published_by(&log, &LastPublishers::default(), &Writer::Authority);
+
+        publishes(&log, "desktop-sync-2");
+        let kept = LastPublishers::default();
+        let desktop = Writer::Device("desktop".into());
+        assert_published_by(&log, &kept, &desktop);
+        log.append("gamma", "phone-3", resume).unwrap();
+        log.compact("gamma", 2).unwrap();
+        assert_published_by(&log, &LastPublishers::default(), &Writer::Authority);
+        assert!(!kept.others(&desktop, &log, "gamma").unwrap());
+        log.compact("gamma", 3).unwrap();
+        assert_published_by(&log, &LastPublishers::default(), &Writer::Authority);
     }
 
     #[test]

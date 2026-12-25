@@ -30,6 +30,15 @@ pub struct Join<'a> {
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
+    if !join.host
+        && let Some(url) = crate::config::hosted_authority(&config)?
+    {
+        bail!(
+            "this machine hosts its herds on {url} ([authority] in {}), so it doesn't join an authority; \
+             pass --host to host them on the one you name",
+            config.display()
+        );
+    }
     if join.host
         && let Some(url) = crate::config::joined_authority(&config)?
     {
