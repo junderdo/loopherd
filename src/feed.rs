@@ -124,6 +124,8 @@ pub struct Unsent {
     queue: Vec<Deferred>,
     /// Hosts that left a request of this feed unanswered, which it sends nothing more.
     silent: HashSet<String>,
+    /// Whether this feed started a worker, which each reap tells its host.
+    spawned: bool,
 }
 
 /// A request feed leaves for another host, sent once feed's lock is released.
@@ -538,6 +540,7 @@ fn summary(req: &FeedRequest, tally: &Tally) -> String {
 /// released, so a host slow to answer holds up only this feed's own broker.
 /// A reap's answer takes its place in `fed.lines` and counts in the summary.
 pub fn send_elsewhere(req: &FeedRequest, fed: &mut Fed, unsent: &mut Unsent) {
+    unsent.spawned = fed.tally.as_ref().is_some_and(|tally| tally.added > 0);
     let (retired, errors) = unsent.send_all(req, &mut fed.lines);
     if let Some(tally) = &mut fed.tally
         && retired + errors > 0
@@ -572,6 +575,7 @@ impl Unsent {
                         member: name.clone(),
                         created: Some(created),
                         outcome,
+                        spawned: self.spawned,
                     };
                     let retry = |why: &str| {
                         format!(
@@ -3483,11 +3487,114 @@ mod tests {
             last.lines
         );
 
+        locking.feed(&herdr, &mut ledger, &me);
+        assert_eq!(locking.questions(), questions, "asked again as drained");
+
         for _ in 0..3 {
             locking.feed(&herdr, &mut ledger, &me);
         }
 
-        assert_eq!(locking.questions(), questions);
+        let all = locking.questions();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].contains("art/a.psd (L1) failed 3 times"), "{all:?}");
+    }
+
+    #[test]
+    fn a_failed_unlock_of_the_last_worker_is_not_asked_about_by_the_feed_that_spawns_the_next() {
+        let locking = Locking::new("1\n");
+        locking.card("1", "locks: art/a.psd\n");
+        locking.card("2", "no binary files\n");
+        locking.checks(None);
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        let herdr = herdr();
+        let mut ledger = MemLedger::default();
+        locking.feed(&herdr, &mut ledger, &me);
+        server.fail_unlock("L1");
+        locking.touch("merged-1");
+        locking.touch("done-1");
+        fs::write(locking.repo.join("tasks"), "2\n").unwrap();
+
+        let fed = locking.feed(&herdr, &mut ledger, &me);
+
+        assert!(ledger.0["zpr-1"].retired, "{:?}", fed.lines);
+        assert!(!ledger.0["zpr-2"].retired, "{:?}", fed.lines);
+        assert_eq!(locking.questions(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_reap_sent_to_another_host_says_whether_its_feed_spawned() {
+        for (tasks, spawned) in [("", None), ("2\n", Some(true))] {
+            let setup = Setup::after_merge(r#"["true"]"#, "");
+            let mut done = on_laptop("zpr-1");
+            done.after_merge = Some(AfterMerge::Noted);
+            let mut ledger = ledger(&[done]);
+            setup.tasks(tasks);
+            setup.touch("merged-1");
+            setup.touch("done-1");
+            let hosts = Hosts::answering(0, "retired zpr-1; tab closed");
+
+            let fed = setup.feed_reaching(&herdr(), &mut ledger, &hosts);
+
+            let requests = hosts.requests();
+            assert_eq!(requests.len(), 1, "{:?}", fed.lines);
+            let body = requests[0].2.body();
+            assert_eq!(body["verb"], "reap");
+            assert_eq!(body["spawned"].as_bool(), spawned, "{:?}", fed.lines);
+        }
+    }
+
+    #[test]
+    fn a_late_merged_check_that_is_false_or_errors_leaves_the_kept_lock() {
+        for (broken, warned) in [(false, false), (true, true)] {
+            let locking = Locking::new("1\n");
+            locking.card("1", "locks: art/a.psd\n");
+            locking.checks(None);
+            let file = locking.setup.config.path().join("herds/prs.toml");
+            let herd = fs::read_to_string(&file).unwrap().replace(
+                "merged = \"test",
+                "merged = \"echo >> checked; test -f broken && exit 2; test",
+            );
+            fs::write(file, herd).unwrap();
+            let server = FakeLfs::new("o");
+            let me = server.as_user("me");
+            let herdr = herdr();
+            let mut ledger = MemLedger::default();
+            locking.feed(&herdr, &mut ledger, &me);
+            commit_in_checkout(&ledger, "zpr-1", "art/a.psd");
+            locking.touch("done-1");
+            locking.feed(&herdr, &mut ledger, &me);
+            assert!(ledger.0["zpr-1"].retired);
+            let kept = locking.recorded(&me);
+            assert_eq!(kept.len(), 1);
+            if broken {
+                locking.touch("broken");
+            }
+            fs::remove_file(locking.repo.join("checked")).unwrap();
+
+            let late = locking.feed(&herdr, &mut ledger, &me);
+
+            assert!(
+                locking.repo.join("checked").exists(),
+                "the late merged check never ran: {:?}",
+                late.lines
+            );
+            assert_eq!(
+                late.lines
+                    .iter()
+                    .any(|l| l == "warning: late merged check failed zpr-1 (retired): exit 2"),
+                warned,
+                "{:?}",
+                late.lines
+            );
+            assert_eq!(locking.recorded(&me), kept, "broken: {broken}");
+            assert_eq!(server.locks().len(), 1, "broken: {broken}");
+            assert!(
+                !server.calls().iter().any(|c| c.starts_with("unlock")),
+                "{:?}",
+                server.calls()
+            );
+        }
     }
 
     #[test]
@@ -5418,6 +5525,7 @@ mod tests {
                     member: "zpr-1".into(),
                     created: Some(on_laptop("zpr-1").created),
                     outcome: Outcome::Merged,
+                    spawned: false,
                 }),
             ]
         );
@@ -5566,6 +5674,7 @@ mod tests {
                 member: "zpr-1".into(),
                 created: Some(on_laptop("zpr-1").created),
                 outcome: Outcome::Closed,
+                spawned: false,
             };
             assert_eq!(hosts.requests(), [sent(reap)]);
             assert!(!ledger.0["zpr-1"].retired);
@@ -5620,6 +5729,7 @@ mod tests {
                     member: "zpr-1".into(),
                     created: Some(on_laptop("zpr-1").created),
                     outcome: Outcome::Closed,
+                    spawned: false,
                 }),
                 sent(Request::Note {
                     member: "zpr-2".into(),

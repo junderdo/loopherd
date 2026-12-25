@@ -1334,20 +1334,25 @@ fn retire(
 }
 
 /// Frees the LFS locks of `record`, retired without its change on the
-/// default branch, keeping those its unmerged commits touch, and asks about
-/// any failed unlock left if it was the herd's last open worker.
+/// default branch, keeping those its unmerged commits touch.
 fn free_unmerged(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
     let unmerged = || crate::lfs_lock::unmerged_of(record);
     let leaving = crate::lfs_lock::Leaving::Unmerged(&unmerged);
     let mut lines =
         crate::lfs_lock::free_leaving(ctx.lfs, &ctx.paths.state, ctx.mailboxes, record, leaving);
-    lines.extend(ask_if_drained(ctx, record));
+    lines.extend(ask_for_lead_elsewhere(ctx, record));
     lines
 }
 
 /// Asks about the failed unlocks `record`'s leaving may have left in a herd
-/// with no open worker.
-fn ask_if_drained(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+/// with no open worker, when a lead on another machine sent it away: neither
+/// that lead's feeds nor its watch read this host's locks. Otherwise a feed
+/// may follow and spawn, so the asking is left to it or, if none comes, to
+/// the herd's watch.
+fn ask_for_lead_elsewhere(ctx: &Ctx, record: &crate::ledger::AgentRecord) -> Vec<String> {
+    if !ctx.caller.lead.as_ref().is_some_and(|lead| lead.elsewhere) {
+        return vec![];
+    }
     crate::lfs_lock::ask_if_drained(
         ctx.lfs,
         &ctx.paths.state,
@@ -1447,7 +1452,7 @@ fn release(
             &record,
             leaving,
         ));
-        lines.extend(ask_if_drained(ctx, &record));
+        lines.extend(ask_for_lead_elsewhere(ctx, &record));
     }
     lines.iter().for_each(|line| sink.out(line));
     result.map(|()| 0)
@@ -5596,7 +5601,9 @@ mod tests {
     ) -> Result<(i32, Kept)> {
         let mut kept = Kept::default();
         let ledger = &mut world.ledger();
-        let code = run_on(ledger, herdr, world, client, op, lfs, elsewhere, &mut kept)?;
+        let code = run_on(
+            ledger, herdr, world, client, None, op, lfs, elsewhere, &mut kept,
+        )?;
         Ok((code, kept))
     }
 
@@ -5607,6 +5614,7 @@ mod tests {
         herdr: &FakeHerdr,
         world: &World,
         client: Option<&Client>,
+        lead: Option<ForLead>,
         op: &Op,
         lfs: &dyn crate::lfs_lock::LockServers,
         elsewhere: Option<&dyn Elsewhere>,
@@ -5631,7 +5639,7 @@ mod tests {
                 lineage: vec![],
                 workspace: None,
                 process: me(),
-                lead: None,
+                lead,
                 requester: None,
             },
             live: same_session,
@@ -6061,6 +6069,7 @@ mod tests {
                 &mut ledger,
                 &FakeHerdr::new(&[]),
                 &world,
+                None,
                 None,
                 &feed_op(),
                 &crate::lfs_lock::GitLfs,
@@ -6937,6 +6946,24 @@ mod tests {
                 .1
         }
 
+        /// Like `run`, asked by `lead`.
+        fn run_for(&self, lead: Option<ForLead>, op: &Op) -> Kept {
+            let mut kept = Kept::default();
+            run_on(
+                &mut self.world.ledger(),
+                &FakeHerdr::new(&[]),
+                &self.world,
+                None,
+                lead,
+                op,
+                &self.server.as_user("me"),
+                None,
+                &mut kept,
+            )
+            .unwrap();
+            kept
+        }
+
         fn locked(&self) -> Vec<String> {
             self.server.locks().into_iter().map(|l| l.path).collect()
         }
@@ -6954,6 +6981,20 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    /// Each op that takes pr-1, the last worker, away, and whether it is retired before it.
+    fn last_worker_leaves() -> [(Op, bool); 3] {
+        let release = Op::Release {
+            name: "pr-1".into(),
+            keep_branch: true,
+            drop_branch: false,
+        };
+        [
+            (retire_op("pr-1", false, true), false),
+            (retire_op("pr-1", true, true), false),
+            (release, true),
+        ]
     }
 
     #[test]
@@ -6978,25 +7019,39 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_unlock_as_the_last_worker_is_retired_or_released_is_asked_about() {
-        let release = Op::Release {
-            name: "pr-1".into(),
-            keep_branch: true,
-            drop_branch: false,
-        };
-        for (op, retired) in [
-            (retire_op("pr-1", false, true), false),
-            (retire_op("pr-1", true, true), false),
-            (release, true),
-        ] {
+    fn a_failed_unlock_as_the_last_worker_is_retired_or_released_is_left_to_the_next_feed_or_watch()
+    {
+        for (op, retired) in last_worker_leaves() {
             let locked = Locked::new("notes.txt", retired);
             locked.server.fail_unlock("L1");
 
             let kept = locked.run(&op);
 
             assert_eq!(locked.locked(), ["art/a.psd"], "{:?}", kept.out);
+            assert!(
+                (kept.out.iter()).any(|l| l.contains("unlock art/a.psd (L1) failed, retried")),
+                "{:?}",
+                kept.out
+            );
+            assert_eq!(locked.questions(), Vec::<String>::new(), "{:?}", kept.out);
+        }
+    }
+
+    #[test]
+    fn a_lead_elsewhere_is_asked_at_once_about_the_failed_unlock_its_last_worker_here_leaves() {
+        for (op, retired) in last_worker_leaves() {
+            let locked = Locked::new("notes.txt", retired);
+            locked.server.fail_unlock("L1");
+            let lead = ForLead {
+                name: "lead-h".into(),
+                herd: "h".into(),
+                elsewhere: true,
+            };
+
+            let kept = locked.run_for(Some(lead), &op);
+
             let questions = locked.questions();
-            assert_eq!(questions.len(), 1, "{:?}", kept.out);
+            assert_eq!(questions.len(), 1, "{:?} {:?}", kept.out, kept.err);
             assert!(questions[0].contains("art/a.psd (L1)"), "{questions:?}");
         }
     }

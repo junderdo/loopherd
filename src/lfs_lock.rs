@@ -522,7 +522,7 @@ pub struct Held {
     /// Due to unlock, with how many tries have failed so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub releasing: Option<u32>,
-    /// Asked about by [`ask_if_drained`], so its third failure isn't.
+    /// Asked about by [`ask_if_drained`], which so doesn't ask again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
 }
@@ -530,6 +530,12 @@ pub struct Held {
 impl Held {
     pub fn holder(&self) -> String {
         format!("{}/{}", self.herd, self.member)
+    }
+
+    /// Whether its unlock failed, too few times yet to be asked about for
+    /// that, and [`ask_if_drained`] hasn't asked either.
+    fn stranded(&self) -> bool {
+        !self.asked && self.releasing.is_some_and(|tries| tries < UNLOCK_TRIES)
     }
 }
 
@@ -963,7 +969,7 @@ impl Freed {
             ));
         }
         for (lock, why) in &self.failed {
-            if lock.releasing == Some(UNLOCK_TRIES) && !lock.asked {
+            if lock.releasing == Some(UNLOCK_TRIES) {
                 asks.push(format!(
                     "{name}'s unlock of {} ({}) failed {UNLOCK_TRIES} times: {why}. loopherd retries it each round; free it by hand with `git lfs unlock --id {}`?",
                     lock.path, lock.id, lock.id
@@ -1205,7 +1211,8 @@ pub fn retry_herd(
 
 /// Asks the human, once each, about the locks of `herd` whose unlock failed
 /// when it has no open worker left: with none, no later feed round may come
-/// to retry them. Returns what to print.
+/// to retry them. Call it only once the feed that may follow has spawned
+/// nothing, or none is due. Returns what to print.
 pub fn ask_if_drained(
     servers: &dyn LockServers,
     state: &Path,
@@ -1214,22 +1221,36 @@ pub fn ask_if_drained(
     repo: &Path,
     herd: &str,
 ) -> Vec<String> {
-    if !any_recorded(state) {
+    // A watch asks each round, so most calls end here, with no git run or lock taken.
+    if recorded_for(state, herd).is_ok_and(|held| !held.iter().any(Held::stranded)) {
         return vec![];
     }
-    let asking =
+    let asked =
         ledger.entries().and_then(
             |entries| match crate::herd::has_open_worker(&entries, herd) {
                 true => Ok(vec![]),
-                false => stranded(&*servers.at(repo), state, herd),
+                false => ask_stranded(&*servers.at(repo), state, mailboxes, herd),
             },
         );
-    let locks = match asking {
-        Ok(locks) => locks,
-        Err(e) => return vec![format!("warning: {herd}: check its failed unlocks: {e:#}")],
-    };
+    asked.unwrap_or_else(|e| vec![format!("warning: {herd}: check its failed unlocks: {e:#}")])
+}
+
+/// Asks about the [stranded](Held::stranded) locks of `herd` in one question,
+/// then records them as asked about. A question that can't be written leaves
+/// them unasked; one written but not recorded isn't written again.
+fn ask_stranded(
+    server: &dyn LockServer,
+    state: &Path,
+    mailboxes: &dyn Mailboxes,
+    herd: &str,
+) -> Result<Vec<String>> {
+    let ledger = LockLedger::of(state, server)?;
+    let _turn = ledger.turn()?;
+    let mut held = ledger.read()?;
+    let theirs = |h: &&mut Held| h.herd == herd && h.stranded();
+    let mut locks: Vec<&mut Held> = held.iter_mut().filter(theirs).collect();
     if locks.is_empty() {
-        return vec![];
+        return Ok(vec![]);
     }
     let named: Vec<String> = locks
         .iter()
@@ -1241,28 +1262,19 @@ pub fn ask_if_drained(
         named.join(", ")
     );
     let mut lines = vec![format!("question: {text}")];
-    lines.extend(ask(mailboxes, herd, text));
-    lines
-}
-
-/// The locks of `herd` due to unlock that no question has named, now
-/// recorded as asked about.
-fn stranded(server: &dyn LockServer, state: &Path, herd: &str) -> Result<Vec<Held>> {
-    let ledger = LockLedger::of(state, server)?;
-    let _turn = ledger.turn()?;
-    let mut held = ledger.read()?;
-    let unasked = |h: &Held| {
-        h.herd == herd && !h.asked && h.releasing.is_some_and(|tries| tries < UNLOCK_TRIES)
-    };
-    let mut locks = vec![];
-    for lock in held.iter_mut().filter(|h| unasked(h)) {
-        lock.asked = true;
-        locks.push(lock.clone());
+    let entry = Entry::new(SystemTime::now(), Body::Question { text });
+    let mailbox = mailbox(herd);
+    // It names its locks by id, so the same text is the same question.
+    let there = |entries: &[Entry]| entries.iter().any(|e| e.body == entry.body);
+    if let Err(e) = mailboxes.append_unless(&mailbox, &entry, &there) {
+        lines.push(format!("warning: ask in {mailbox}: {e:#}"));
+        return Ok(lines);
     }
-    if !locks.is_empty() {
-        ledger.write(&held)?;
+    locks.iter_mut().for_each(|lock| lock.asked = true);
+    if let Err(e) = ledger.write(&held) {
+        lines.push(format!("warning: {herd}: record its locks as asked: {e:#}"));
     }
-    Ok(locks)
+    Ok(lines)
 }
 
 /// The mailbox where `herd`'s lock questions wait for its lead's watch, or
@@ -2695,6 +2707,77 @@ mod tests {
         assert_eq!(fourth[0].1.unlocked, strings(&["a.psd"]));
         assert_eq!(ledger(state.path(), &me), []);
         assert_eq!(retry(&me, state.path(), "h").unwrap(), []);
+    }
+
+    /// The questions in herd `h`'s lock mailbox under `dir`.
+    fn questions(dir: &Path) -> Vec<String> {
+        let mailboxes = crate::report::FileMailboxes::at(dir);
+        let (entries, _) = mailboxes.history(&mailbox("h")).unwrap();
+        let text = |e: Entry| match e.body {
+            Body::Question { text } => Some(text),
+            _ => None,
+        };
+        entries.into_iter().filter_map(text).collect()
+    }
+
+    /// Asks as a feed that left herd `h` with no open worker does.
+    fn ask_drained(me: &FakeUser, state: &Path, reports: &Path) -> Vec<String> {
+        let mailboxes = crate::report::FileMailboxes::at(reports);
+        let ledger = crate::ledger::MemLedger::default();
+        ask_if_drained(me, state, &mailboxes, &ledger, Path::new("/r"), "h")
+    }
+
+    #[test]
+    fn a_lock_is_marked_asked_only_once_its_question_is_written() {
+        let state = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        server.fail_unlock("L1");
+        free_merged(&me, state.path(), "m");
+        let blocker = reports.path().join(mailbox("h"));
+        std::fs::write(&blocker, "").unwrap();
+
+        let failed = ask_drained(&me, state.path(), reports.path());
+
+        assert!(
+            failed
+                .iter()
+                .any(|l| l.starts_with("warning: ask in locks+h: ")),
+            "{failed:?}"
+        );
+        assert!(!ledger(state.path(), &me)[0].asked);
+
+        std::fs::remove_file(&blocker).unwrap();
+        let asked = ask_drained(&me, state.path(), reports.path());
+
+        let written = questions(reports.path());
+        assert_eq!(written.len(), 1, "{asked:?}");
+        assert_eq!(asked, [format!("question: {}", written[0])]);
+        assert!(ledger(state.path(), &me)[0].asked);
+        assert_eq!(ask_drained(&me, state.path(), reports.path()), strings(&[]));
+        assert_eq!(questions(reports.path()), written);
+    }
+
+    #[test]
+    fn a_question_written_but_not_marked_is_marked_without_being_written_again() {
+        let state = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let server = FakeLfs::new("o");
+        let me = server.as_user("me");
+        take(&me, state.path(), &["a.psd"], "h", "m");
+        server.fail_unlock("L1");
+        free_merged(&me, state.path(), "m");
+        let unmarked = LockLedger::of(state.path(), &me).unwrap();
+        let before = unmarked.held().unwrap();
+        ask_drained(&me, state.path(), reports.path());
+        unmarked.write(&before).unwrap();
+
+        ask_drained(&me, state.path(), reports.path());
+
+        assert_eq!(questions(reports.path()).len(), 1);
+        assert!(ledger(state.path(), &me)[0].asked);
     }
 
     #[test]

@@ -324,8 +324,11 @@ pub fn watch(
     // When each member was last seen working or blocked, which restarts its stall clock.
     let mut busy_at: HashMap<String, SystemTime> = HashMap::new();
     let lockable = crate::lfs_lock::LockableRepos::default();
+    let lock_asked = std::cell::Cell::new(false);
     let lock_poll = |now| LockPoll {
         herdr,
+        mailboxes,
+        asked: &lock_asked,
         lfs: req.lfs,
         lockable: &lockable,
         now,
@@ -699,7 +702,8 @@ pub fn watch(
             }
         }
         let claimed = claim_messages(req, &reader, ledger, &mut unclaimed, warn)?;
-        if lines.is_empty() && claimed.is_none() {
+        // A lock question this poll wrote wakes the next, before any `drained` ends the watch.
+        if !lock_asked.take() && lines.is_empty() && claimed.is_none() {
             let flight = Flight {
                 mailboxes,
                 seen_live: &seen_live,
@@ -1096,6 +1100,8 @@ struct RoundWarned {
     lock_server: Option<String>,
     /// Why the herd's `lock_wait_timeout` was last unreadable.
     bad_lock_wait_timeout: Option<String>,
+    /// Why the herd's failed unlocks last couldn't be asked about.
+    unasked_locks: Option<String>,
 }
 
 /// One herd's round of a lead's checks, which a lead's watch runs for its
@@ -1117,6 +1123,10 @@ struct HerdRound<'a> {
 struct LockPoll<'a> {
     /// Tells a waiting member its lock is free.
     herdr: &'a dyn Herdr,
+    /// Where a question about failed unlocks goes.
+    mailboxes: &'a dyn Mailboxes,
+    /// Set once a round writes such a question.
+    asked: &'a std::cell::Cell<bool>,
     lfs: &'a dyn LockServers,
     lockable: &'a crate::lfs_lock::LockableRepos,
     now: SystemTime,
@@ -1250,6 +1260,8 @@ impl HerdRound<'_> {
         let warning = reading.warning(herd);
         warn_once(&mut warned.unreadable_pause, warning, warn);
         let paused = reading.pause().is_some();
+        // Whether no feed is due to spawn; a source that can't be read leaves it unknown.
+        let mut no_feed_due = paused || queue.is_none();
         // After the pause, so a resume during the member checks counts now.
         fired.reload();
         if let (false, Some(queue), Some(timeout)) = (paused, queue, budget.left()) {
@@ -1259,6 +1271,7 @@ impl HerdRound<'_> {
                     listed = Some(crate::feed::listed(self.paths, &queue, herd, &tasks));
                     let names = claimable(ledger, self.paths, &queue, herd, freed, &tasks)?;
                     let claimable = claimable_count(ledger, self.paths, &queue, herd, &tasks)?;
+                    no_feed_due = claimable == 0;
                     // Read again: a feed may have opened a worker while the source ran.
                     let entries = ledger.entries()?;
                     let no_worker = !open(&entries, herd, holds_slot);
@@ -1312,6 +1325,10 @@ impl HerdRound<'_> {
                     why(&queue.source, &format!("{e:#}")),
                 )),
             }
+        }
+        // A running feed asks once it has spawned nothing.
+        if no_feed_due && !self.locks.feeding()? {
+            self.ask_if_drained(ledger, warned, warn);
         }
         let locked = waiting
             .and_then(|waiting| self.lock_events(waiting, listed.as_ref(), fired, warned, warn));
@@ -1373,6 +1390,35 @@ impl HerdRound<'_> {
                 waiting: None,
             })
             .collect())
+    }
+
+    /// Asks about the failed unlocks left in the herd once it has no open
+    /// worker, as a feed does, for a last worker gone with no feed after it.
+    /// The question wakes the watch from the herd's lock mailbox.
+    fn ask_if_drained(
+        &self,
+        ledger: &dyn Ledger,
+        warned: &mut RoundWarned,
+        warn: &mut dyn FnMut(&str),
+    ) {
+        // Feed and doctor report a repo they can't read.
+        let Ok(repo) = herd::repo(self.paths, self.herd) else {
+            return;
+        };
+        let lines = crate::lfs_lock::ask_if_drained(
+            self.lock_poll.lfs,
+            &self.paths.state,
+            self.lock_poll.mailboxes,
+            ledger,
+            &repo,
+            self.herd,
+        );
+        let asked = !lines.is_empty();
+        let problem = lines.into_iter().find(|l| l.starts_with("warning: "));
+        if asked && problem.is_none() {
+            self.lock_poll.asked.set(true);
+        }
+        warn_once(&mut warned.unasked_locks, problem, warn);
     }
 
     /// The herd's lock waits still held elsewhere. A wait whose path is free
@@ -9401,6 +9447,85 @@ mod tests {
 
         assert_eq!(world.once_on(&me, true), None);
         assert!(!server.calls().contains(&"ours".to_string()));
+    }
+
+    impl Checked {
+        /// lh-1 merged and retired, the herd's last worker, its lock on
+        /// `a.psd` left due by a failed unlock on `server`.
+        fn stranded(&mut self, server: &crate::lfs_lock::fake::FakeLfs) {
+            use crate::lfs_lock::{Leaving, Taker};
+            let me = server.as_user("me");
+            let taker = Taker {
+                herd: "cards",
+                member: "lh-1",
+            };
+            let path = ["a.psd".to_string()];
+            let state = &self.paths.state.clone();
+            crate::lfs_lock::take_all(&me, state, &path, taker, SystemTime::now()).unwrap();
+            server.fail_unlock("L1");
+            self.retire("lh-1");
+            let mailboxes = FileMailboxes::at(&self.reports());
+            let lh_1 = &self.ledger.0["lh-1"];
+            crate::lfs_lock::free_leaving(&me, state, &mailboxes, lh_1, Leaving::Merged);
+        }
+
+        fn lock_questions(&self) -> usize {
+            let mailboxes = FileMailboxes::at(&self.reports());
+            let locks = crate::lfs_lock::mailbox("cards");
+            mailboxes.history(&locks).unwrap().0.len()
+        }
+    }
+
+    #[test]
+    fn a_watch_asks_once_about_a_failed_unlock_no_feed_will_retry() {
+        for (lead, paused) in [(true, false), (true, true), (false, false)] {
+            let mut world = Checked::new();
+            world.touch("tasks", if paused { "2\n" } else { "" });
+            let server = crate::lfs_lock::fake::FakeLfs::new("o");
+            let me = server.as_user("me");
+            world.stranded(&server);
+            if paused {
+                world.pause();
+            }
+            if !lead {
+                world.retire("lead-cards");
+            }
+
+            let first = world.once_on(&me, lead).unwrap_or_default();
+            let woke = world.once_on(&me, lead).unwrap_or_default();
+            let last = world.once_on(&me, lead).unwrap_or_default();
+
+            let drained = ["cards drained".to_string()];
+            assert_ne!(first, drained, "ended the watch before its question");
+            assert_eq!(last == drained, paused, "{last:?}");
+            assert_eq!(world.lock_questions(), 1, "lead {lead}, paused {paused}");
+            assert!(
+                (woke.iter()).any(|l| l.starts_with("locks+cards question ")
+                    && l.contains("cards has no open worker")),
+                "lead {lead}, paused {paused}: {woke:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watch_leaves_a_failed_unlock_to_the_feed_that_runs_or_is_due() {
+        let mut world = Checked::new();
+        world.touch("tasks", "2\n");
+        let server = crate::lfs_lock::fake::FakeLfs::new("o");
+        let me = server.as_user("me");
+        world.stranded(&server);
+
+        assert_eq!(world.once_on(&me, true).unwrap(), ["lh-2 claimable"]);
+        assert_eq!(world.lock_questions(), 0, "asked with a card to feed");
+
+        world.touch("tasks", "");
+        let feeding = world.locks.feed().unwrap();
+        world.once_on(&me, true);
+        assert_eq!(world.lock_questions(), 0, "asked mid-feed");
+
+        drop(feeding);
+        world.once_on(&me, true);
+        assert_eq!(world.lock_questions(), 1);
     }
 
     impl Checked {
