@@ -366,9 +366,9 @@ fn release(base: &Path, tag: &str, packaged_by: Option<&str>) {
 
 /// `release`, holding `exe` as its `loopherd.exe`.
 fn release_of(exe: &Path, base: &Path, tag: &str, packaged_by: Option<&str>) {
-    let dir = base.join("download").join(tag);
-    std::fs::create_dir_all(&dir).unwrap();
     if let Some(shell) = packaged_by {
+        let dir = base.join("download").join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/package-windows.ps1");
         powershell_in(
             shell,
@@ -379,16 +379,28 @@ fn release_of(exe: &Path, base: &Path, tag: &str, packaged_by: Option<&str>) {
                 dir.display()
             ),
         );
+        write_checksums(&dir);
     } else {
-        let stage = base.join(format!("stage-{tag}"));
-        std::fs::create_dir_all(&stage).unwrap();
-        std::fs::copy(exe, stage.join("loopherd.exe")).unwrap();
-        powershell(&format!(
-            "Compress-Archive -Path '{}\\*' -DestinationPath '{}\\loopherd-x86_64-pc-windows-msvc.zip'",
-            stage.display(),
-            dir.display(),
-        ));
+        release_as(exe, "loopherd.exe", base, tag);
     }
+}
+
+/// `release`, its zip holding only `file`, named `name`.
+fn release_as(file: &Path, name: &str, base: &Path, tag: &str) {
+    let dir = base.join("download").join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stage = base.join(format!("stage-{tag}"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::copy(file, stage.join(name)).unwrap();
+    powershell(&format!(
+        "Compress-Archive -Path '{}\\*' -DestinationPath '{}\\loopherd-x86_64-pc-windows-msvc.zip'",
+        stage.display(),
+        dir.display(),
+    ));
+    write_checksums(&dir);
+}
+
+fn write_checksums(dir: &Path) {
     powershell(&format!(
         "$hash = (Get-FileHash '{dir}\\loopherd-x86_64-pc-windows-msvc.zip' -Algorithm SHA256).Hash.ToLower(); \
          Set-Content -LiteralPath '{dir}\\SHA256SUMS' -Value \"$hash  loopherd-x86_64-pc-windows-msvc.zip\"",
@@ -625,10 +637,9 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
     );
 }
 
-/// An `exe` standing in for a release from before `--skip-lead-defaults` and
-/// `install-summary`: it appends its arguments to `LOOPHERD_STUB_LOG` and
-/// refuses both as clap does.
-fn older_loopherd(exe: &Path) {
+/// An `exe` that appends its arguments to `LOOPHERD_STUB_LOG`, then runs
+/// `main`, C# that returns the exit code for `args`.
+fn stub_loopherd(exe: &Path, main: &str) {
     powershell(&format!(
         "Add-Type -OutputType ConsoleApplication -OutputAssembly '{}' -TypeDefinition @'
 using System;
@@ -636,18 +647,35 @@ using System.IO;
 static class Stub {{
     static int Main(string[] args) {{
         File.AppendAllText(Environment.GetEnvironmentVariable(\"LOOPHERD_STUB_LOG\"), string.Join(\" \", args) + \"\\n\");
-        if (args.Length > 0 && args[0] == \"install-summary\") {{
-            Console.Error.WriteLine(\"error: unrecognized subcommand 'install-summary'\");
-            return 2;
-        }}
-        if (Array.IndexOf(args, \"--skip-lead-defaults\") < 0) return 0;
-        Console.Error.WriteLine(\"error: unexpected argument '--skip-lead-defaults' found\");
-        return 2;
+{main}
     }}
 }}
 '@",
         exe.display()
     ));
+}
+
+/// The setup runs a stub's log holds, without those that only ask for `--help`.
+fn setups(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.starts_with("setup") && !line.ends_with("--help"))
+        .collect()
+}
+
+/// A stub for a release from before `--skip-lead-defaults` and
+/// `install-summary`, which refuses both as clap does.
+fn older_loopherd(exe: &Path) {
+    stub_loopherd(
+        exe,
+        r#"
+        if (args.Length > 0 && args[0] == "install-summary") {
+            Console.Error.WriteLine("error: unrecognized subcommand 'install-summary'");
+            return 2;
+        }
+        if (Array.IndexOf(args, "--skip-lead-defaults") < 0) return 0;
+        Console.Error.WriteLine("error: unexpected argument '--skip-lead-defaults' found");
+        return 2;"#,
+    );
 }
 
 #[test]
@@ -677,11 +705,7 @@ fn install_ps1_runs_plain_setup_once_and_skips_the_summary_for_a_release_without
     );
     assert!(succeeded(&out), "{said}");
     let ran = std::fs::read_to_string(&log).unwrap();
-    let setups: Vec<&str> = ran
-        .lines()
-        .filter(|line| line.starts_with("setup") && !line.ends_with("--help"))
-        .collect();
-    assert_eq!(setups, ["setup"], "{ran}");
+    assert_eq!(setups(&ran), ["setup"], "{ran}");
     assert!(
         said.contains("install: next: loopherd start")
             && !said.contains("unexpected argument")
@@ -690,6 +714,79 @@ fn install_ps1_runs_plain_setup_once_and_skips_the_summary_for_a_release_without
             && !said.contains("summary"),
         "{said}"
     );
+}
+
+/// Exit 2 is also how a release without the flag refuses it; this one takes
+/// the flag, so its setup's own exit 2 is a failure to show.
+#[test]
+fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let stub = profile.path().join("newer.exe");
+    stub_loopherd(
+        &stub,
+        r#"
+        if (args.Length == 0 || args[0] != "setup" || Array.IndexOf(args, "--help") >= 0) return 0;
+        Console.Error.WriteLine("error: stub setup exits early");
+        return 2;"#,
+    );
+    let releases = profile.path().join("releases");
+    release_of(&stub, &releases, "v0.0.7", None);
+    let log = profile.path().join("stub.log");
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[
+            ("LOOPHERD_VERSION", "v0.0.7"),
+            ("LOOPHERD_STUB_LOG", log.to_str().unwrap()),
+        ],
+    );
+
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(succeeded(&out), "{said}");
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(setups(&ran), ["setup --skip-lead-defaults"], "{ran}");
+    assert_eq!(
+        said.matches("error: stub setup exits early").count(),
+        1,
+        "{said}"
+    );
+    assert!(
+        said.contains("install: setup failed; run loopherd setup")
+            && said.contains("install: next: loopherd start"),
+        "{said}"
+    );
+}
+
+#[test]
+fn install_ps1_names_a_release_without_a_binary_and_installs_nothing() {
+    let profile = tempfile::tempdir().unwrap();
+    let readme = profile.path().join("README.md");
+    std::fs::write(&readme, "no binary here\n").unwrap();
+    let releases = profile.path().join("releases");
+    release_as(&readme, "README.md", &releases, "v0.0.7");
+    let key = PathKey::new();
+
+    let out = install_ps1(
+        profile.path(),
+        &releases,
+        &key,
+        &[("LOOPHERD_VERSION", "v0.0.7")],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!succeeded(&out), "{stderr}");
+    assert!(stderr.contains("holds no loopherd.exe"), "{stderr}");
+    let root = programs(profile.path());
+    assert!(!root.join("v0.0.7").exists());
+    assert!(std::fs::symlink_metadata(root.join("bin")).is_err());
+    assert_eq!(key.path(), "");
 }
 
 /// A `loopherd.exe` started through `root`'s bin, as an update's own loopherd and a herd's

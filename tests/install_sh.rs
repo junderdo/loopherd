@@ -19,6 +19,12 @@ const INSTALL_SH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.s
 const DOCTOR_FAILS: &str = "doctor: 8 ok, 0 warnings, 1 failures";
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 const GITHUB: &str = "https://github.com/junderdo/loopherd/releases";
+const TARGETS: [&str; 4] = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+];
 const AGENTS: [&str; 4] = ["builder", "researcher", "reviewer", "scout"];
 
 /// The files beside `loopherd` in a release tarball that carries the extras.
@@ -104,6 +110,23 @@ impl Release {
         self.dir.path().join("releases")
     }
 
+    fn stage(&self, tag: &str, target: &str) -> PathBuf {
+        self.dir.path().join("stage").join(tag).join(target)
+    }
+
+    /// Republishes v0.1.0, which carries no extras, with `loopherd` as its
+    /// binary, or without one.
+    fn republish(&self, loopherd: Option<&str>) {
+        for target in TARGETS {
+            let binary = self.stage("v0.1.0", target).join("loopherd");
+            match loopherd {
+                Some(script) => executable(&binary, script),
+                None => fs::remove_file(&binary).unwrap(),
+            }
+        }
+        self.pack("download/v0.1.0", "v0.1.0");
+    }
+
     /// One tarball per target, each holding a `loopherd` that logs `<tag> <args>`,
     /// whose `doctor` reports a failure, whose `setup` finds no terminal and whose
     /// `install-summary` is the real one unless `exits` refuses it, and with
@@ -111,18 +134,13 @@ impl Release {
     fn publish(&self, path: &str, tag: &str, extras: bool) {
         let out = self.base().join(path);
         fs::create_dir_all(&out).unwrap();
-        for target in [
-            "x86_64-unknown-linux-musl",
-            "aarch64-unknown-linux-musl",
-            "x86_64-apple-darwin",
-            "aarch64-apple-darwin",
-        ] {
-            let stage = self.dir.path().join("stage").join(tag).join(target);
+        for target in TARGETS {
+            let stage = self.stage(tag, target);
             fs::create_dir_all(&stage).unwrap();
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\nif [ \"$1\" = install-summary ]; then [ ! -f \"{exits}/$1\" ] || {{ echo \"error: unrecognized subcommand '$1'\" >&2; exit \"$(cat \"{exits}/$1\")\"; }}; exec '{real}' \"$@\"; fi\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || exit \"$(cat \"{exits}/$key\")\"; done\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\nif [ \"$1\" = install-summary ]; then [ ! -f \"{exits}/$1\" ] || {{ echo \"error: unrecognized subcommand '$1'\" >&2; exit \"$(cat \"{exits}/$1\")\"; }}; exec '{real}' \"$@\"; fi\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || {{ echo \"error: fake $1 exits early\" >&2; exit \"$(cat \"{exits}/$key\")\"; }}; done\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
@@ -132,6 +150,15 @@ impl Release {
             if extras {
                 stage_extras(&stage);
             }
+        }
+        self.pack(path, tag);
+    }
+
+    /// Tars each target's staged files for `tag` into `path`, with their checksums.
+    fn pack(&self, path: &str, tag: &str) {
+        let out = self.base().join(path);
+        for target in TARGETS {
+            let stage = self.stage(tag, target);
             let tarball = out.join(format!("loopherd-{target}.tar.gz"));
             run_ok(
                 Command::new("tar")
@@ -546,12 +573,7 @@ fn an_unsupported_arch_names_the_supported_targets() {
     assert!(!out.status.success());
     let said = text(&out);
     assert!(said.contains("riscv64"), "{said}");
-    for target in [
-        "x86_64-unknown-linux-musl",
-        "aarch64-unknown-linux-musl",
-        "x86_64-apple-darwin",
-        "aarch64-apple-darwin",
-    ] {
+    for target in TARGETS {
         assert!(said.contains(target), "{said}");
     }
     assert!(!release.installed().exists());
@@ -629,6 +651,84 @@ fn a_setup_that_fails_otherwise_is_not_run_again() {
         "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
     assert!(text(&out).contains("setup failed"), "{}", text(&out));
+}
+
+/// Exit 2 is also how a release without the flag refuses it; this one takes
+/// the flag, so its setup's own exit 2 is a failure to show.
+#[test]
+fn a_setup_that_takes_the_flag_and_exits_2_shows_its_error_and_is_not_run_again() {
+    let release = Release::new("Linux", "x86_64");
+    release.exits("setup", 2);
+
+    let out = release.install(&[]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(
+        release.log(),
+        "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
+    );
+    assert_eq!(
+        said.matches("error: fake setup exits early").count(),
+        1,
+        "{said}"
+    );
+    assert!(
+        said.contains("install: setup failed; run loopherd setup"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_release_without_a_binary_is_named_and_installs_nothing() {
+    let release = Release::new("Linux", "x86_64");
+    release.republish(None);
+
+    let out = release.install(&[("LOOPHERD_VERSION", "v0.1.0")]);
+
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("install: loopherd-x86_64-unknown-linux-musl.tar.gz holds no loopherd\n"),
+        "{said}"
+    );
+    assert!(!release.installed().exists());
+}
+
+#[test]
+fn a_binary_that_cannot_start_stops_the_install_with_the_shell_s_error() {
+    let release = Release::new("Linux", "x86_64");
+    release.republish(Some("#!/nonexistent/interpreter\n"));
+
+    let out = release.install(&[("LOOPHERD_VERSION", "v0.1.0")]);
+
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    // The shell's own words differ, but each names the binary.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let installed = release.installed().display().to_string();
+    assert!(stderr.contains(&installed), "{said}");
+    assert!(!said.contains("setup failed"), "{said}");
+    assert!(!said.contains("next: loopherd start"), "{said}");
+}
+
+#[test]
+fn a_binary_gone_by_setup_shows_the_shell_s_error_and_says_setup_failed() {
+    let release = Release::new("Linux", "x86_64");
+    release.republish(Some("#!/bin/sh\n[ \"$1\" != install-hook ] || rm \"$0\"\n"));
+
+    let out = release.install(&[("LOOPHERD_VERSION", "v0.1.0")]);
+
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let installed = release.installed().display().to_string();
+    // One each from setup, the summary and doctor: none hidden, setup not retried.
+    assert_eq!(stderr.matches(&installed).count(), 3, "{said}");
+    assert!(
+        said.contains("install: setup failed; run loopherd setup"),
+        "{said}"
+    );
 }
 
 #[test]
