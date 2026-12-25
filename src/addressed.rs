@@ -334,7 +334,8 @@ mod tests {
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{Ledger, MemLedger};
 
-    /// A desk that serves its own authority, with nothing running `serve`.
+    /// A desk that serves its own authority, with nothing running `serve`,
+    /// unless [`Desk::paired_to_remote`] made it.
     struct Desk {
         dir: TempDir,
         desk: Addressed,
@@ -346,13 +347,16 @@ mod tests {
         }
 
         fn paired_at(url: &str) -> Desk {
-            let dir = TempDir::new().unwrap();
-            std::fs::create_dir(dir.path().join("authority")).unwrap();
-            let pairing =
-                json!({"url": url, "device": "desk", "token": "t", "pin": "00".repeat(32)});
-            std::fs::write(dir.path().join("authority/local.json"), pairing.to_string()).unwrap();
+            let dir = pairing_in("local.json", url);
             let log = serve::log_dir(dir.path());
             let desk = Addressed::serving(dir.path().into(), log, "desk".into());
+            Desk { dir, desk }
+        }
+
+        /// A desk paired with the remote authority at `url`, with no log of its own.
+        fn paired_to_remote(url: &str) -> Desk {
+            let dir = pairing_in("client.json", url);
+            let desk = Addressed::paired(dir.path().into(), "desk".into());
             Desk { dir, desk }
         }
 
@@ -373,6 +377,31 @@ mod tests {
         fn reserve(&self) -> Result<(Reserved, CheckedBy)> {
             self.desk.reserve("alpha", "pr-7", "7")
         }
+    }
+
+    /// A config dir whose `authority/<file>` pairs desk with the authority at `url`.
+    fn pairing_in(file: &str, url: &str) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let authority = dir.path().join("authority");
+        std::fs::create_dir(&authority).unwrap();
+        let pairing = json!({"url": url, "device": "desk", "token": "t", "pin": "00".repeat(32)});
+        std::fs::write(authority.join(file), pairing.to_string()).unwrap();
+        dir
+    }
+
+    /// The URL of an authority that hangs up on every connection, and how many it has had.
+    fn hangs_up() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.unwrap().read(&mut [0; 1]);
+            }
+        });
+        (url, connections)
     }
 
     fn reserved_by(host: &str, age: Duration) -> Value {
@@ -644,6 +673,12 @@ mod tests {
         out.unwrap().stderr
     }
 
+    fn assert_warned_once_of_hosts(warned: &str) {
+        let starts = "warning: read which hosts are connected: ";
+        assert!(warned.starts_with(starts), "{warned}");
+        assert_eq!(warned.lines().count(), 1, "{warned}");
+    }
+
     #[test]
     fn status_warns_once_that_host_states_are_unread_while_serve_is_down() {
         let desk = Desk::new().logged(&[("alpha", recorded("laptop", false))]);
@@ -659,25 +694,28 @@ mod tests {
 
     #[test]
     fn status_tries_an_authority_that_does_not_answer_once_however_many_herds_it_reads() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let desk = Desk::paired_at(&format!("https://{}", listener.local_addr().unwrap()));
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counted = connections.clone();
-        std::thread::spawn(move || {
-            for tcp in listener.incoming() {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let _ = tcp.unwrap().read(&mut [0; 1]);
-            }
-        });
+        let (url, connections) = hangs_up();
+        let desk = Desk::paired_at(&url);
         let _serving = desk.log();
 
         let warned = status_warnings(&desk, &["alpha", "beta", "gamma"]);
 
+        assert_warned_once_of_hosts(&warned);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn status_tries_a_remote_authority_that_does_not_answer_once_however_many_herds_it_reads() {
+        let (url, connections) = hangs_up();
+        let desk = Desk::paired_to_remote(&url);
+
+        let warned = status_warnings(&desk, &["alpha", "beta", "gamma"]);
+
+        assert_warned_once_of_hosts(&warned);
         assert!(
-            warned.starts_with("warning: read which hosts are connected: "),
+            warned.contains(&format!("read alpha from {url}")),
             "{warned}"
         );
-        assert_eq!(warned.lines().count(), 1, "{warned}");
         assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
