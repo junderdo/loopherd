@@ -6682,6 +6682,28 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_whose_done_came_before_a_handoff_restart()
+    {
+        let world = World::new();
+        with_grill(&world);
+        world.add(grill("lh-1"));
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
+        post(&world, "lh-1", 2, Body::report(Kind::Handoff, "limit"));
+        post(&world, "lh-1", 3, Body::Start { resumed: false });
+        let serving = world.serve(telling_herdr());
+
+        let before = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+        post(&world, "lh-1", 4, done());
+        let after = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", before.unwrap_err()), UNDONE);
+        assert_eq!(after.unwrap().2, 0);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
     fn a_lead_s_broker_tells_an_attended_member_that_reported_again_since_its_done() {
         let world = World::new();
         with_grill(&world);
