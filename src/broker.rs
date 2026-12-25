@@ -4469,9 +4469,10 @@ fn held(lock: &Path) -> bool {
     };
     if std::env::var_os("TMP_LH_1633_OLD").is_some() {
         let taken = Lock::try_take_keeping_contents(file);
-        let slow = std::env::var_os("TMP_LH_1633_SLOW").is_some();
-        if slow && matches!(taken, Ok(Some(_))) {
-            std::thread::sleep(Duration::from_millis(15));
+        if matches!(taken, Ok(Some(_))) {
+            if std::env::var_os("TMP_LH_1633_SLOW").is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
         }
         return matches!(taken, Ok(None));
     }
