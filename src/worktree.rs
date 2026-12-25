@@ -5839,6 +5839,34 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_holding_a_submodule_is_taken_saying_how_to_remove_it() {
+        for (linked, how) in [(false, DELETE_CLONE), (true, REMOVE_WORKTREE)] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = repo_with_origin(root.path());
+            let wt = match linked {
+                true => linked_worktree(&repo, "feat/x"),
+                false => ensure_worktree(&repo, "feat/x", None).unwrap(),
+            };
+            let sub = wt.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            git_in(&sub, &["init", "--quiet"]);
+            commit(&sub, "only in here");
+            git_in(&wt, &["add", "sub"]);
+            commit(&wt, "add a gitlink");
+
+            assert_eq!(
+                clear(&repo, Some(&wt), Fate::Drop),
+                Plan::Taken(format!(
+                    "{} has a submodule, which loopherd won't look inside; \
+                     once its work is pushed, {how}",
+                    wt.display()
+                ))
+            );
+            assert!(sub.join(".git").is_dir());
+        }
+    }
+
+    #[test]
     fn a_branch_checked_out_in_the_main_checkout_is_taken_even_when_kept() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());
