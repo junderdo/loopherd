@@ -24,8 +24,11 @@ const ASKED_FILES: usize = 4096;
 /// Stops the clone's fsmonitor daemon, then moves the clone aside and
 /// deletes it. A clone that can't be moved, as Windows refuses while anything
 /// holds a file or works inside it, is left whole, failing with [`Held`]; a
-/// moved copy that won't delete is returned as a warning, as `path` is free.
-pub(super) fn remove(path: &Path) -> Result<Option<String>> {
+/// moved copy `delete` can't delete is returned as a warning, as `path` is free.
+pub(super) fn remove(
+    path: &Path,
+    delete: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Option<String>> {
     stop_fsmonitor(path);
     let moved = aside::free_name(path);
     let mut waits = BACKOFF.iter();
@@ -42,7 +45,6 @@ pub(super) fn remove(path: &Path) -> Result<Option<String>> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
-    let delete = |p: &Path| std::fs::remove_dir_all(p);
     Ok(aside::delete(path, &moved, &BACKOFF, delete, |e| {
         held(&moved, e)
     }))
@@ -166,8 +168,12 @@ fn holders_message(
     }
 }
 
-/// Up to `cap` files under `dir`, nearest first, following no links.
+/// Up to `cap` files under `dir`, nearest first, following no links; `dir`
+/// itself when it's a file.
 fn files_in(dir: &Path, cap: usize) -> Vec<PathBuf> {
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return vec![dir.to_path_buf()];
+    }
     let mut files = vec![];
     let mut dirs = std::collections::VecDeque::from([dir.to_path_buf()]);
     while let Some(dir) = dirs.pop_front() {
@@ -304,6 +310,74 @@ mod tests {
             !message.contains("no process holds a file in it"),
             "{message}"
         );
+    }
+
+    fn siblings(path: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn a_moved_copy_that_wont_delete_is_a_warning_naming_it_not_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gate");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("file"), "").unwrap();
+        let mut tries = 0;
+
+        let left = remove(&path, |_| {
+            tries += 1;
+            let code = windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
+            Err(std::io::Error::from_raw_os_error(code as i32))
+        });
+
+        let warning = left.unwrap().unwrap();
+        assert_eq!(tries, BACKOFF.len() + 1);
+        assert!(!path.exists());
+        let copies = siblings(&path);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copies[0].join("file").exists());
+        let moved = format!("{} was moved to {}", path.display(), copies[0].display());
+        assert!(warning.starts_with(&moved), "{warning}");
+    }
+
+    #[test]
+    fn a_plain_file_is_removed_on_the_first_try() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gate");
+        std::fs::write(&path, "stray").unwrap();
+        let mut tries = 0;
+
+        let left = remove(&path, |copy| {
+            tries += 1;
+            aside::remove(copy)
+        });
+
+        assert_eq!(left.unwrap(), None);
+        assert_eq!(tries, 1);
+        assert_eq!(siblings(&path), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_held_plain_file_names_the_process_holding_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gate");
+        std::fs::write(&path, "stray").unwrap();
+        // Shares reading alone, so nothing can move or delete it.
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+
+        let err = remove(&path, aside::remove).unwrap_err();
+
+        let pid = format!("(pid {})", std::process::id());
+        assert!(format!("{err:#}").contains(&pid), "{err:#}");
+        assert!(path.exists());
     }
 
     #[test]
