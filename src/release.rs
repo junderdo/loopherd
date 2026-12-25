@@ -1717,7 +1717,9 @@ mod tests {
         .unwrap();
         let paths = crate::herd::Paths::under(s.root.path());
         let queue = crate::herd::queue(&paths, "prs").unwrap();
-        crate::feed::claimable(&s.ledger, &paths, &queue, "prs", 0, "1\n").unwrap()
+        crate::feed::claimable(&s.ledger, &paths, &queue, "prs", &[], "1\n")
+            .unwrap()
+            .names
     }
 
     /// A retired `zpr-1` whose `feat/zpr-1` holds a pushed commit not on the
