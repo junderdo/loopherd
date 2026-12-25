@@ -1324,7 +1324,7 @@ fn built_in_mcp_denies(paths: &Paths, herd: &str) -> Result<[&'static str; 2]> {
     })
 }
 
-/// The `denied` rules as one arg, so [`without_launch_flags`] can tell it from the human's own.
+/// The `denied` rules as one arg, which [`lead_args_before_launch`] drops.
 fn disallow_flag(denied: &[&str]) -> String {
     format!("--disallowedTools={}", denied.join(","))
 }
@@ -2262,11 +2262,8 @@ pub fn missing_launch_flags(paths: &Paths, name: &str, args: &[String]) -> Vec<S
     missing
 }
 
-/// `args` without `--settings`, the MCP flags and [`disallow_flag`]'s, which
-/// loopherd adds to a lead's launch.
+/// `args` without `--settings` and the MCP flags, which loopherd adds to each lead's launch.
 pub fn without_launch_flags(args: &[String]) -> Vec<String> {
-    let disallowed = [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
-        .map(|denied| disallow_flag(&denied));
     let mut kept = vec![];
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
@@ -2278,11 +2275,29 @@ pub fn without_launch_flags(args: &[String]) -> Vec<String> {
             "--mcp-config" => while args.next_if(|a| !a.starts_with('-')).is_some() {},
             "--strict-mcp-config" => {}
             _ if arg.starts_with("--settings=") || arg.starts_with("--mcp-config=") => {}
-            _ if disallowed.contains(arg) => {}
             _ => kept.push(arg.clone()),
         }
     }
     kept
+}
+
+/// The args a lead had before its launch added loopherd's, from the
+/// `claude_args` its ledger entry records. Only a launch without `--settings`
+/// ends in [`disallow_flag`]'s; the same arg anywhere else, a worker's
+/// included, is the human's own.
+pub fn lead_args_before_launch(claude_args: &[String]) -> Vec<String> {
+    let ours = [BUILT_IN_MCP_DENIES, BUILT_IN_MCP_DENIES_BESIDE_NAMED]
+        .map(|denied| disallow_flag(&denied));
+    let args = match claude_args {
+        [before @ .., last]
+            if ours.contains(last)
+                && launch_flags_in(before) == ["--mcp-config", "--strict-mcp-config"] =>
+        {
+            before
+        }
+        all => all,
+    };
+    without_launch_flags(args)
 }
 
 /// Checks running lead `lead` of `herd` was launched with its settings, as
@@ -2308,7 +2323,7 @@ pub fn check_running(
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
     let args = match Lead::kept(paths, name)? {
         Some(kept) => without_launch_flags(&kept.args),
-        None => without_launch_flags(&lead.claude_args),
+        None => lead_args_before_launch(&lead.claude_args),
     };
     let disallowed = disallowed_args(herd, &args, None);
     if let Some(refusal) = disallowed_refusal(paths, name, herd, &disallowed, ArgsFrom::Kept)? {
@@ -4176,19 +4191,24 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_tools_denies_a_launch_passed_are_dropped_from_a_leads_own_args() {
-        let kept = without_launch_flags(
-            &[
-                "--verbose",
-                "--strict-mcp-config",
-                "--disallowedTools=Artifact,mcp__*",
-                "--disallowedTools=Artifact,mcp__easel",
-                "--disallowedTools=Edit",
-            ]
-            .map(String::from),
-        );
+    fn only_the_deny_a_launch_without_settings_ends_in_is_dropped_from_a_leads_recorded_args() {
+        let own = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            lead_args_before_launch(&args)
+        };
+        let ours = "--disallowedTools=Artifact,mcp__*";
+        let mcp = ["--strict-mcp-config", "--mcp-config", "x.json"];
 
-        assert_eq!(kept, ["--verbose", "--disallowedTools=Edit"]);
+        assert_eq!(
+            own(&[&["--verbose"], &mcp[..], &[ours]].concat()),
+            ["--verbose"]
+        );
+        assert_eq!(own(&[&[ours], &mcp[..], &[ours]].concat()), [ours]);
+        assert_eq!(
+            own(&[&[ours, "--settings", "s.json"], &mcp[..]].concat()),
+            [ours]
+        );
+        assert_eq!(own(&[ours]), [ours], "no launch flags beside it");
     }
 
     #[test]

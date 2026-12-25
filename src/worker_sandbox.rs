@@ -2045,6 +2045,26 @@ mod tests {
     }
 
     #[test]
+    fn require_refuses_a_worker_the_deny_loopherd_passes_only_leads() {
+        let h = herd_with_args("sandbox = \"require\"", "", "");
+        let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+
+        let err = prepare(
+            &h.paths,
+            "w1",
+            &with_args(&worktree, &["--disallowedTools=Artifact,mcp__*"]),
+            ArgsFrom::Fresh,
+            &blocked,
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("--disallowedTools=Artifact,mcp__*, from the command line"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn prefer_starts_a_worker_with_args_outside_the_allowlist_warned() {
         let h = herd_with_args("sandbox = \"prefer\"", "", r#""--allowedTools", "Write""#);
         let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
