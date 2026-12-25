@@ -160,7 +160,7 @@ const CLONE_MARKER: &str = "loopherd.checkout";
 /// made: its member writes the config that git run there would obey. A member
 /// can unset the marker, so a caller with a ledger also asks
 /// [`is_in_member_clone`].
-fn refuse_marked_clone(repo: &Path) -> Result<()> {
+pub(crate) fn refuse_marked_clone(repo: &Path) -> Result<()> {
     let config = common_dir(repo)?.join("config");
     let marked = config_values(&config, &["--get", CLONE_MARKER])?;
     if !marked.trim().is_empty() {
@@ -178,18 +178,28 @@ pub(crate) fn not_a_main_checkout(repo: &Path) -> String {
 
 /// Whether `repo`, or the git dir it uses, is inside `worktree`, which a
 /// member of `main` was recorded in, without sharing `main`'s git dir as a
-/// linked worktree does. Reads only paths, no config the member can write.
+/// linked worktree does. Reads only paths, no config the member can write. A
+/// `repo` with no `.git` is judged by its own path.
 pub(crate) fn is_in_member_clone(repo: &Path, worktree: &Path, main: &Path) -> Result<bool> {
     let Ok(worktree) = worktree.canonicalize() else {
         return Ok(false);
     };
     let main_itself = main.canonicalize().is_ok_and(|main| main == worktree);
-    let common = common_dir(repo)?;
-    let inside = [repo, &common]
-        .iter()
+    let common = has_dot_git(repo).then(|| common_dir(repo)).transpose()?;
+    let inside = std::iter::once(repo)
+        .chain(common.as_deref())
         .any(|path| path.canonicalize().is_ok_and(|p| p.starts_with(&worktree)));
-    let shares_mains = common_dir(main).is_ok_and(|mains| same_dir(&mains, &common));
+    let shares_mains =
+        common.is_some_and(|common| common_dir(main).is_ok_and(|mains| same_dir(&mains, &common)));
     Ok(inside && !main_itself && !shares_mains)
+}
+
+/// Whether `dir` holds a `.git` of any kind; one that can't be looked at counts.
+pub(crate) fn has_dot_git(dir: &Path) -> bool {
+    !matches!(
+        dir.join(".git").symlink_metadata(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Clones `repo`'s origin to `path`, borrowing `repo`'s objects only while it

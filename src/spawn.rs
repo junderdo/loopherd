@@ -16,8 +16,8 @@ use crate::report::{Mailboxes, member_of_own_pane};
 use crate::template::Template;
 use crate::trust::Trust;
 use crate::worktree::{
-    LiveAgent, ensure_detached_clone, ensure_worktree, is_clone, is_in_member_clone,
-    not_a_main_checkout, planned_worktree, worktree_path,
+    LiveAgent, ensure_detached_clone, ensure_worktree, has_dot_git, is_clone, is_in_member_clone,
+    not_a_main_checkout, planned_worktree, refuse_marked_clone, worktree_path,
 };
 
 pub const BLOCKED_EXIT: i32 = 3;
@@ -458,9 +458,24 @@ impl SpawnRequest {
 /// Fails when `req` would make a worktree from a clone the ledger records a
 /// member in, retired or not, even one whose member removed its clone marker.
 pub fn refuse_member_clone(ledger: &dyn Ledger, req: &SpawnRequest) -> Result<()> {
-    if req.worktree.is_none() {
-        return Ok(());
+    match req.worktree {
+        Some(_) => refuse_recorded_clone(ledger, &req.repo),
+        None => Ok(()),
     }
+}
+
+/// Fails when a herd's `repo` is a member's clone, by the ledger or by its
+/// clone marker, before anything runs in it. A `repo` that is no git checkout
+/// has no marker to read.
+pub fn refuse_clone_as_herd_repo(ledger: &dyn Ledger, repo: &Path) -> Result<()> {
+    refuse_recorded_clone(ledger, repo)?;
+    match has_dot_git(repo) {
+        true => refuse_marked_clone(repo),
+        false => Ok(()),
+    }
+}
+
+fn refuse_recorded_clone(ledger: &dyn Ledger, repo: &Path) -> Result<()> {
     let entries = ledger.entries().context("ledger")?;
     let here = ledger.host();
     let runs = entries
@@ -469,9 +484,9 @@ pub fn refuse_member_clone(ledger: &dyn Ledger, req: &SpawnRequest) -> Result<()
         .filter(|run| run.hosted_elsewhere(here).is_none());
     for run in runs {
         if let Some(worktree) = &run.worktree
-            && is_in_member_clone(&req.repo, worktree, &run.repo)?
+            && is_in_member_clone(repo, worktree, &run.repo)?
         {
-            bail!(not_a_main_checkout(&req.repo));
+            bail!(not_a_main_checkout(repo));
         }
     }
     Ok(())

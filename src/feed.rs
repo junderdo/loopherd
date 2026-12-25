@@ -169,7 +169,8 @@ struct Tally {
 /// isn't run. after_merge due for merged members is left in the result for
 /// [`run_after_merge`], paused or not.
 ///
-/// Fails, changing nothing, if the source fails or herdr is unreachable.
+/// Fails, changing nothing, if the source fails, herdr is unreachable or the
+/// herd's repo is a member's clone, whose files the queue's commands would run.
 /// What it has for other hosts is left in `unsent`, even when it fails later.
 /// A dry run calls herdr only to count waiting members, when `max_waiting` is set.
 pub fn feed(
@@ -181,6 +182,7 @@ pub fn feed(
     unsent: &mut Unsent,
 ) -> Result<Fed> {
     let queue = queue(paths, &req.herd)?;
+    crate::spawn::refuse_clone_as_herd_repo(ledger, &queue.repo).context("repo")?;
     if !req.dry_run {
         herdr.workspaces().context("herdr")?;
     }
@@ -6427,6 +6429,79 @@ mod tests {
         );
         fs::write(&file, format!("{herd}\n[worker]\nsandbox = \"off\"\n")).unwrap();
         (setup, repo)
+    }
+
+    /// Asserts that herd `prs`, whose repo is `clone`, is refused by a feed and
+    /// a dry run, paused or not, with none of its commands run in `clone`.
+    fn assert_feed_refuses_clone(clone: &Path, records: &[AgentRecord]) {
+        let setup = Setup::new("true", 1);
+        let herd = format!(
+            "repo = {clone:?}\n[template.pr]\nparams = [\"number\"]\nname = \"zpr-{{number}}\"\n\
+             prompt = \"go\"\ndone = \"touch ran-done; false\"\nlocks = \"touch ran-locks\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"touch ran-source; echo 2\"\nmax = 5\n"
+        );
+        fs::write(setup.config.path().join("herds/prs.toml"), herd).unwrap();
+        let mut worker = member("zpr-1", Some("prs"), false);
+        worker.template = Some("pr".into());
+        worker.params = Some([("number".to_string(), "1".to_string())].into());
+        let records = [records, &[worker]].concat();
+        for paused in [false, true] {
+            if paused {
+                pause_herd(&setup);
+            }
+            for dry_run in [true, false] {
+                let herdr = herdr();
+                let mut ledger = ledger(&records);
+                let before = ledger.0.clone();
+
+                let err = setup.feed(&herdr, &mut ledger, dry_run).unwrap_err();
+
+                assert!(
+                    format!("{err:#}").contains("is a member's clone, not a main checkout"),
+                    "paused {paused}, dry run {dry_run}: {err:#}"
+                );
+                for ran in ["ran-source", "ran-done", "ran-locks"] {
+                    assert!(!clone.join(ran).exists(), "{ran} in the clone");
+                }
+                assert_eq!(ledger.0, before);
+                assert!(herdr.tabs().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_clone_as_the_herds_repo_is_refused_before_any_queue_command_runs_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        assert_feed_refuses_clone(&clone, &[]);
+
+        crate::worktree::testing::git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+        let mut recorded = AgentRecord {
+            repo,
+            worktree: Some(clone.clone()),
+            ..member("x", Some("issues"), true)
+        };
+        assert_feed_refuses_clone(&clone, std::slice::from_ref(&recorded));
+
+        fs::rename(clone.join(".git"), root.path().join("moved-git")).unwrap();
+        recorded.retired = false;
+        assert_feed_refuses_clone(&clone, &[recorded]);
+    }
+
+    #[test]
+    fn a_herds_repo_that_is_no_git_checkout_still_feeds_beside_a_recorded_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let setup = Setup::new("echo 1", 1);
+        let recorded = AgentRecord {
+            repo: root.path().join("proj"),
+            worktree: Some(root.path().to_path_buf()),
+            ..member("x", Some("issues"), false)
+        };
+
+        let fed = setup.feed(&herdr(), &mut ledger(&[recorded]), true);
+
+        assert_eq!(fed.unwrap().lines[0], "would add zpr-1 (template pr)");
     }
 
     fn attended_grill_on(repo: &Path, branch: &str) -> AgentRecord {
