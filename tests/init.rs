@@ -5,6 +5,7 @@ mod fakes;
 mod terminal;
 
 use fakes::executable;
+use std::ffi::OsStr;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -66,19 +67,57 @@ jq -b -r "($filter) | if . == null then \"\" else . end" < "$dir/$fixture" || ex
 
 const TEMPLATE_REPO: &str = "widgets";
 
-/// The root every fixture copies, built by [`Fixture::build_template`].
+/// Names a template for a test binary this one starts to copy, instead of
+/// building its own.
+const TEMPLATE_VAR: &str = "LOOPHERD_TEST_INIT_TEMPLATE";
+
+/// Starts the line on stderr that names a template this process built.
+const TEMPLATE_BUILT: &str = "built the fixture template ";
+
+static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+
+/// The root every fixture copies: the one [`TEMPLATE_VAR`] names, or one built
+/// by [`Fixture::build_template`].
 fn machine_template() -> &'static Path {
-    static TEMPLATE: OnceLock<TempDir> = OnceLock::new();
-    TEMPLATE
-        .get_or_init(|| {
-            let template = Fixture {
-                root: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
-                dir: TEMPLATE_REPO.into(),
-            };
-            template.build_template();
-            template.root
-        })
-        .path()
+    TEMPLATE.get_or_init(|| {
+        if let Some(given) = std::env::var_os(TEMPLATE_VAR).filter(|given| !given.is_empty()) {
+            return given.into();
+        }
+        // Named at random, not by process id: runs in separate pid namespaces
+        // can share an id and this directory.
+        let template = Fixture {
+            root: tempfile::Builder::new()
+                .prefix("init-template-")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .unwrap(),
+            dir: TEMPLATE_REPO.into(),
+        };
+        template.build_template();
+        // Rust drops no static, so the C runtime deletes it. On Windows a run
+        // with a failed test may skip this: libtest ends it with ExitProcess.
+        assert_eq!(unsafe { atexit(delete_built_template) }, 0);
+        let built = template.root.keep();
+        eprintln!("{TEMPLATE_BUILT}{}", built.display());
+        built
+    })
+}
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Registered only by a process that built its template.
+extern "C" fn delete_built_template() {
+    if let Some(built) = TEMPLATE.get() {
+        let _ = fs::remove_dir_all(built);
+    }
+}
+
+/// The template a test binary run with `--nocapture` says it built.
+fn template_built_by(out: &Output) -> Option<PathBuf> {
+    text(&out.stderr)
+        .lines()
+        .find_map(|line| Some(line.split_once(TEMPLATE_BUILT)?.1.into()))
 }
 
 /// Copies the tree at `from` into `to`. On Unix a child process writes the
@@ -4088,53 +4127,85 @@ fn on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason() {
 /// The terminal half of the pair runs only on Unix.
 const BOTH_REFUSALS_PASSED: &str = if cfg!(unix) { "2 passed" } else { "1 passed" };
 
+/// Runs both refusal tests in a child process with `env` set, on this
+/// process's template.
+fn assert_refusals_are_seen_under(env: &[(&str, &OsStr)]) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--nocapture",
+            "--exact",
+            "a_repo_git_refuses_to_read_is_refused_with_gits_reason",
+            "on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason",
+        ])
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .envs(env.iter().copied())
+        .env(TEMPLATE_VAR, machine_template())
+        .output()
+        .unwrap();
+
+    let stdout = text(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains(BOTH_REFUSALS_PASSED),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        text(&out.stderr)
+    );
+    assert_eq!(template_built_by(&out), None);
+}
+
 #[test]
 fn git_refusals_are_seen_under_a_global_and_system_safe_directory_wildcard() {
     let root = tempfile::tempdir().unwrap();
     let trusting = root.path().join("gitconfig");
     fs::write(&trusting, "[safe]\n\tdirectory = *\n").unwrap();
 
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_repo_git_refuses_to_read_is_refused_with_gits_reason",
-            "on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason",
-        ])
-        .env("GIT_CONFIG_GLOBAL", &trusting)
-        .env("GIT_CONFIG_SYSTEM", &trusting)
-        .env_remove("GIT_CONFIG_NOSYSTEM")
-        .output()
-        .unwrap();
-
-    let stdout = text(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains(BOTH_REFUSALS_PASSED),
-        "stdout:\n{stdout}\nstderr:\n{}",
-        text(&out.stderr)
-    );
+    assert_refusals_are_seen_under(&[
+        ("GIT_CONFIG_GLOBAL", trusting.as_os_str()),
+        ("GIT_CONFIG_SYSTEM", trusting.as_os_str()),
+    ]);
 }
 
 #[test]
 fn git_refusals_are_seen_under_an_inherited_command_line_safe_directory_wildcard() {
+    assert_refusals_are_seen_under(&[
+        ("GIT_CONFIG_COUNT", OsStr::new("1")),
+        ("GIT_CONFIG_KEY_0", OsStr::new("safe.directory")),
+        ("GIT_CONFIG_VALUE_0", OsStr::new("*")),
+        ("GIT_CONFIG_PARAMETERS", OsStr::new("'safe.directory'='*'")),
+    ]);
+}
+
+/// Runs one test that makes a fixture in a child process, with
+/// [`TEMPLATE_VAR`] set to `given`, and returns the template the child built.
+fn run_a_fixture_test_on(given: &Path) -> Option<PathBuf> {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
+            "--nocapture",
             "--exact",
-            "a_repo_git_refuses_to_read_is_refused_with_gits_reason",
-            "on_a_terminal_a_repo_answer_git_refuses_to_read_shows_gits_reason",
+            "a_cargo_only_repo_warns_about_nothing",
         ])
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "safe.directory")
-        .env("GIT_CONFIG_VALUE_0", "*")
-        .env("GIT_CONFIG_PARAMETERS", "'safe.directory'='*'")
+        .env(TEMPLATE_VAR, given)
         .output()
         .unwrap();
+    assert_ok(&out);
+    assert!(text(&out.stdout).contains("1 passed"));
+    template_built_by(&out)
+}
 
-    let stdout = text(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains(BOTH_REFUSALS_PASSED),
-        "stdout:\n{stdout}\nstderr:\n{}",
-        text(&out.stderr)
-    );
+#[test]
+fn a_test_binary_given_no_template_deletes_the_one_it_built_as_it_exits() {
+    let built = run_a_fixture_test_on(Path::new("")).expect("the child built a template");
+
+    assert!(built.starts_with(env!("CARGO_TARGET_TMPDIR")));
+    assert!(!built.exists(), "{} is left", built.display());
+}
+
+#[test]
+fn a_test_binary_given_a_template_builds_none_and_leaves_the_given_one() {
+    let given = machine_template();
+
+    assert_eq!(run_a_fixture_test_on(given), None);
+
+    assert!(given.join(TEMPLATE_REPO).exists());
 }
 
 #[test]

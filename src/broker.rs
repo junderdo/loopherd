@@ -3037,13 +3037,14 @@ impl std::fmt::Display for TooOld {
 
 impl std::error::Error for TooOld {}
 
-/// How a broker that answered declined to carry a request out.
+/// Why a request wasn't carried out, or may not have been.
 #[derive(Debug)]
 pub enum Declined {
     /// Not for now: its lane was full, or the broker stopped before starting it. Asking again may run it.
     Busy(String),
     Refused(String),
-    /// It ran and erred, or may have partly run before its broker stopped.
+    /// It ran and erred, or may have run, or may still run: its broker stopped or timed out
+    /// after marking it started, or it couldn't be withdrawn.
     Failed(String),
 }
 
@@ -3069,6 +3070,8 @@ pub struct Client {
     restart: PathBuf,
     /// Overrides the op's own wait.
     answer_within: Option<Duration>,
+    /// Whether a broker holds the lock: [`held`], but for tests that act between two looks.
+    held: Box<dyn Fn(&Path) -> bool + Send + Sync>,
 }
 
 impl Client {
@@ -3086,6 +3089,7 @@ impl Client {
             stop: stop_file(paths, lead),
             restart: restart_file(paths, lead),
             answer_within: None,
+            held: Box::new(held),
         }
     }
 
@@ -3095,7 +3099,7 @@ impl Client {
     /// broker carries it out.
     pub fn call(&self, op: &Op) -> Result<(String, String, i32)> {
         let lead = &self.lead;
-        if !held(&self.lock) && live_stop(&self.stop, &self.restart).is_none() {
+        if !(self.held)(&self.lock) && live_stop(&self.stop, &self.restart).is_none() {
             bail!(
                 "no broker is running for {lead}, so it can't {}: \
                  the shepherd's loopherd revive --name {lead} starts it",
@@ -3124,11 +3128,21 @@ impl Client {
             .unwrap_or_else(|| op.answer_within(broker_remote_timeout(&self.lock)));
         let given_up = Instant::now() + answer_within;
         let note = held_note(&self.replies, id);
+        let request = self.requests.join(format!("{id}.json"));
+        let mark = self.replies.join(format!("{id}.started"));
+        let check = match op {
+            Op::Report { .. } => {
+                format!("check loopherd reports --all {lead} before reporting again")
+            }
+            _ => "check before asking again".into(),
+        };
+        // Declined, so a caller that asks again after other errors never runs it twice.
+        let may_run = |why: String| Err(Declined::Failed(why).into());
         loop {
             // Both before the reply, which a broker writes before freeing its lock; the stop
             // before the lock, which a restart's new broker holds before the stop goes.
             let restarting = live_stop(&self.stop, &self.restart).is_some();
-            let stopped = !restarting && !held(&self.lock);
+            let stopped = !restarting && !(self.held)(&self.lock);
             if let Ok(text) = std::fs::read(&reply) {
                 let _ = std::fs::remove_file(&note);
                 let reply = serde_json::from_slice(&text).with_context(|| {
@@ -3164,8 +3178,9 @@ impl Client {
             if stopped {
                 // The lock again after the mark: a broker revived meanwhile, which takes the
                 // lock before marking, may have marked it itself and will answer it.
-                let marked = self.replies.join(format!("{id}.started")).exists();
-                if held(&self.lock) || live_stop(&self.stop, &self.restart).is_some() {
+                // Not withdrawn yet, as that broker answers only a request still there.
+                let marked = mark.exists();
+                if (self.held)(&self.lock) || live_stop(&self.stop, &self.restart).is_some() {
                     continue;
                 }
                 if marked {
@@ -3175,6 +3190,27 @@ impl Client {
                     ))
                     .into());
                 }
+                // Withdrawn before the last look for the mark, as below: a broker revived since
+                // the lock was looked at may have marked it.
+                let withdrawal = std::fs::remove_file(&request);
+                if reply.exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                if mark.exists() {
+                    return may_run(format!(
+                        "{lead}'s broker stopped before answering {}, and one started since may be \
+                         carrying it out, so {check}, and check the broker with loopherd doctor",
+                        op.command()
+                    ));
+                }
+                if let Some(e) = kept(withdrawal) {
+                    return may_run(format!(
+                        "{lead}'s broker stopped before answering {}, and it couldn't be withdrawn \
+                         ({e}), so the next broker may still run it; {check}",
+                        op.command()
+                    ));
+                }
                 bail!(
                     "{lead}'s broker stopped before answering {}: \
                      the shepherd's loopherd revive --name {lead} starts it again",
@@ -3183,37 +3219,26 @@ impl Client {
             }
             if Instant::now() >= given_up {
                 // Withdrawn before looking for the mark, so a broker that hasn't marked it won't run it.
-                let withdrawal = std::fs::remove_file(self.requests.join(format!("{id}.json")));
+                let withdrawal = std::fs::remove_file(&request);
                 if reply.exists() {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 let waited = humantime::format_duration(answer_within);
-                let check = match op {
-                    Op::Report { .. } => {
-                        format!("check loopherd reports --all {lead} before reporting again")
-                    }
-                    _ => "check before asking again".into(),
-                };
-                let started = self.replies.join(format!("{id}.started")).exists();
-                if started || !marks_starts(&self.lock) {
-                    bail!(
+                if mark.exists() || !marks_starts(&self.lock) {
+                    return may_run(format!(
                         "{lead}'s broker didn't answer {} within {waited}; it may still be carrying it out, \
                          so {check}, and check the broker with loopherd doctor",
                         op.command(),
-                    );
+                    ));
                 }
-                // Still there, as one held open without delete sharing stays on Windows, the broker may yet run it.
-                let kept = withdrawal
-                    .err()
-                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound);
-                if let Some(e) = kept {
+                if let Some(e) = kept(withdrawal) {
                     let _ = std::fs::remove_file(&note);
-                    bail!(
+                    return may_run(format!(
                         "{lead}'s broker didn't start {} within {waited}, and it couldn't be \
                          withdrawn ({e}), so the broker may still run it; {check}",
                         op.command(),
-                    );
+                    ));
                 }
                 let why = match std::fs::read_to_string(&note) {
                     Ok(e) => format!("it couldn't read the ledger: {e}"),
@@ -3229,6 +3254,14 @@ impl Client {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Why a request is still there after its `withdrawal`, as one held open without delete sharing
+/// stays on Windows, so a broker may yet run it.
+fn kept(withdrawal: std::io::Result<()>) -> Option<std::io::Error> {
+    withdrawal
+        .err()
+        .filter(|e| e.kind() != std::io::ErrorKind::NotFound)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -12987,6 +13020,134 @@ mod tests {
                 if why.contains("a broker that stopped") && why.contains("revive --name lead-h")),
             "{gated:?}"
         );
+    }
+
+    /// A client that calls `after_look` after each look at the lock from the first that finds it
+    /// free, with that look's number from 1.
+    fn client_looking(world: &World, after_look: impl Fn(usize) + Send + Sync + 'static) -> Client {
+        let looks = Mutex::new(0);
+        Client {
+            held: Box::new(move |lock| {
+                let is_held = held(lock);
+                let mut looks = looks.lock().unwrap();
+                if *looks > 0 || !is_held {
+                    *looks += 1;
+                    after_look(*looks);
+                }
+                is_held
+            }),
+            ..world.client()
+        }
+    }
+
+    fn only_request(world: &World) -> String {
+        let requests = files(&requests_dir(&world.paths, "lead-h"), ".json");
+        let [(id, _)] = requests.as_slice() else {
+            panic!("expected one request: {requests:?}");
+        };
+        id.clone()
+    }
+
+    fn a_gate() -> Op {
+        Op::Gate {
+            rev: "0123456789abcdef0123456789abcdef01234567".into(),
+            base: Some("main".into()),
+        }
+    }
+
+    #[test]
+    fn a_gate_a_revived_broker_marks_as_its_client_gives_up_on_the_stopped_one_reads_as_failed() {
+        let world = Arc::new(World::new());
+        let dying = dying_broker(&world, false);
+        let revived = Mutex::new(None);
+        let client = client_looking(&world, {
+            let world = world.clone();
+            move |look| {
+                // The client's last look: the lock is taken and the gate marked right after it.
+                if look == 2 {
+                    *revived.lock().unwrap() = take_lock(&world.paths, "lead-h").unwrap();
+                    let mark = format!("{}.started", only_request(&world));
+                    std::fs::write(replies_dir(&world.paths, "lead-h").join(mark), "").unwrap();
+                }
+            }
+        });
+
+        let err = client.call(&a_gate()).unwrap_err();
+
+        dying.join().unwrap();
+        assert!(
+            matches!(err.downcast_ref(), Some(Declined::Failed(why))
+                if why.contains("may be carrying it out")),
+            "{err:#}"
+        );
+        let left = std::fs::read_dir(requests_dir(&world.paths, "lead-h")).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_marked_request_whose_lock_is_held_again_is_answered_by_the_new_holder() {
+        let world = Arc::new(World::new());
+        let dying = dying_broker(&world, true);
+        let revived = Mutex::new(None);
+        let client = client_looking(&world, {
+            let world = world.clone();
+            move |look| match look {
+                1 => *revived.lock().unwrap() = take_lock(&world.paths, "lead-h").unwrap(),
+                // Only once the client looks again, so its first look can't find the reply.
+                2 => write_reply(
+                    &replies_dir(&world.paths, "lead-h"),
+                    &only_request(&world),
+                    &Reply::Done {
+                        out: "gated".into(),
+                        err: String::new(),
+                        code: 0,
+                    },
+                ),
+                _ => {}
+            }
+        });
+
+        let answer = client.call(&a_gate());
+
+        dying.join().unwrap();
+        assert_eq!(answer.unwrap(), ("gated".into(), String::new(), 0));
+    }
+
+    #[test]
+    fn a_gate_that_times_out_after_its_mark_reads_as_failed_and_one_unmarked_is_asked_again() {
+        for marked in [true, false] {
+            let world = Arc::new(World::new());
+            let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+            std::fs::write(lock_file(&world.paths, "lead-h"), "300\nmarks\n").unwrap();
+            let replies = replies_dir(&world.paths, "lead-h");
+            std::fs::create_dir_all(requests_dir(&world.paths, "lead-h")).unwrap();
+            std::fs::create_dir_all(&replies).unwrap();
+            let looks = Mutex::new(0);
+            let client = Client {
+                answer_within: Some(Duration::from_millis(50)),
+                held: Box::new({
+                    let world = world.clone();
+                    move |lock| {
+                        let mut looks = looks.lock().unwrap();
+                        *looks += 1;
+                        // The first look comes before the request is written.
+                        if marked && *looks == 2 {
+                            let mark = format!("{}.started", only_request(&world));
+                            std::fs::write(replies.join(mark), "").unwrap();
+                        }
+                        held(lock)
+                    }
+                }),
+                ..world.client()
+            };
+
+            let err = client.call(&a_gate()).unwrap_err();
+
+            let failed = matches!(err.downcast_ref(), Some(Declined::Failed(why))
+                if why.contains("may still be carrying it out"));
+            assert_eq!(failed, marked, "{err:#}");
+            assert_eq!(err.is::<Declined>(), marked, "{err:#}");
+        }
     }
 
     #[test]
