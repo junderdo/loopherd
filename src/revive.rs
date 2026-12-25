@@ -6817,10 +6817,66 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &req);
 
         assert_eq!(code, 1, "{out}");
-        assert!(
-            out.contains("warning lead-h: its broker wasn't restarted onto its PATH"),
-            "{out}"
-        );
+        assert!(out.contains(&refused_by_an_unrecorded_hold()), "{out}");
+    }
+
+    /// Revive's warning when `lead-h`'s restart lock is held and names no restart (D497).
+    fn refused_by_an_unrecorded_hold() -> String {
+        format!(
+            "warning lead-h: its broker wasn't restarted onto its PATH, which a later revive \
+             retries: another loopherd broker-restart lead-h is running, or a process (a \
+             sandboxed lead's loopherd, say) holds {} locked",
+            own_paths()
+                .config_dir()
+                .join("broker/lead-h.restart")
+                .display()
+        )
+    }
+
+    #[test]
+    fn a_restart_slow_to_record_its_pid_neither_warns_nor_fails() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        broker::testing::owe_restart(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            restart_broker: |paths, lead, within| {
+                let _restarting = broker::testing::hold_restart_unrecorded(paths, lead);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        broker::testing::record_restart(paths, lead);
+                    });
+                    broker::testing::restart_broker(paths, lead, within)
+                })
+            },
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("warning"), "{out}");
+    }
+
+    #[test]
+    fn a_restart_that_never_records_its_pid_is_still_a_failure() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_live_agent(Some("lead-h"), Some("sess-lead-h"), "w1:p4");
+        let mut ledger = ledger([lead("lead-h", cwd.path())]);
+        broker::testing::owe_restart(&own_paths(), "lead-h");
+        let restarting = broker::testing::hold_restart_unrecorded(&own_paths(), "lead-h");
+        let req = ReviveRequest {
+            restart_broker: broker::testing::restart_broker,
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains(&refused_by_an_unrecorded_hold()), "{out}");
+        drop(restarting);
+        assert!(broker::restart_owed(&own_paths(), "lead-h"));
     }
 
     /// A ledger whose update panics, as a revive killed just after relaunching a member.
