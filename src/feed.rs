@@ -882,12 +882,31 @@ fn unclaimed(
     Ok(names)
 }
 
-/// The member each task in `tasks` would start, running or not.
-pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> BTreeSet<String> {
-    (tasks.lines().map(str::trim))
-        .filter(|task| !task.is_empty() && !task.starts_with('#'))
-        .filter_map(|task| Some(planned(paths, queue, herd, task).ok()?.name))
-        .collect()
+/// The members the source's tasks would start, running or not.
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub names: BTreeSet<String>,
+    /// Whether a task's member name couldn't be resolved, as when the herd
+    /// file can't be read for a moment, so `names` may lack a listed one.
+    pub unresolved: bool,
+}
+
+/// The member each task in `tasks` would start. A task the queue itself
+/// refuses, such as one with a param too many, starts none.
+pub fn listed(paths: &Paths, queue: &Queue, herd: &str, tasks: &str) -> Listed {
+    let mut listed = Listed::default();
+    for task in tasks.lines().map(str::trim) {
+        if task.is_empty() || task.starts_with('#') || task_params(queue, task).is_err() {
+            continue;
+        }
+        match planned(paths, queue, herd, task) {
+            Ok(request) => {
+                listed.names.insert(request.name);
+            }
+            Err(_) => listed.unresolved = true,
+        }
+    }
+    listed
 }
 
 /// The request that would start `task`'s member, for reading, not spawning.
