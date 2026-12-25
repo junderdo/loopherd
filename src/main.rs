@@ -497,8 +497,9 @@ enum Command {
     /// Hand a PR's wait for CI, its gate and its merge to the lead's broker.
     ///
     /// The broker answers at once. A detached waiter waits for every check on the
-    /// head, gates it, then merges with `--squash --match-head-commit <SHA>`
-    /// when the herd's `[lead] merge` is on, else asks the human to. It wakes
+    /// head, gates it, then merges with `--match-head-commit <SHA>` when the
+    /// herd's `[lead] merge` is on, else asks the human to. It merges with
+    /// `--squash`, or `--merge` for a herd that declines `squash-merge`. It wakes
     /// the lead with a `land` report whenever it stops without merging or asking,
     /// such as on a failed check, gate or merge, a conflict or a moved head, and
     /// on a merge no `merged` check will report.
