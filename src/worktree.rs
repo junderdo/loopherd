@@ -2373,7 +2373,8 @@ fn gitlinks(index: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Ignored directories that are regenerated, so removing them loses nothing.
-const BUILD_DIRS: [&str; 2] = ["target", "node_modules"];
+/// `.wrangler` holds Wrangler's temp files and local dev state.
+const BUILD_DIRS: [&str; 3] = ["target", "node_modules", ".wrangler"];
 
 /// Why the worktree at `path` isn't clean: changes, or an ignored file outside
 /// [`BUILD_DIRS`], or a submodule, which git never enters.
