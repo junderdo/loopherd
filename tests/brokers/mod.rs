@@ -135,6 +135,9 @@ pub fn holders_of(path: &Path) -> Vec<u32> {
 /// Whether another process holds `file`'s lock. Probed shared, as a waiting client probes its
 /// broker's lock, so neither probe is taken for a holder.
 pub fn held(file: &File) -> bool {
+    if std::env::var_os("TMP_LH_1633_OLD").is_some() {
+        return matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    }
     matches!(
         file.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)

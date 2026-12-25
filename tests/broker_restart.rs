@@ -1955,3 +1955,53 @@ mod on_ctrl_break {
         }
     }
 }
+
+/// Temporary, for LH-1633: loops the flaky test.
+mod tmp_lh_1633 {
+    use super::*;
+
+    fn failures(runs: usize, envs: &[&str]) -> (usize, String) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::Mutex::new((0, String::new()));
+        std::thread::scope(|scope| {
+            for _ in 0..10 {
+                scope.spawn(|| {
+                    while next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < runs {
+                        let mut run = Command::new(std::env::current_exe().unwrap());
+                        run.args(["--exact", "a_request_that_hangs_after_the_leash_dies_holds_the_broker_only_for_the_leash_grace"]);
+                        for name in envs {
+                            run.env(name, "1");
+                        }
+                        let ran = run.output().unwrap();
+                        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+                        if !out.contains("test result: ok. 1 passed") {
+                            let mut failed = failed.lock().unwrap();
+                            failed.0 += 1;
+                            failed.1 = out + &String::from_utf8_lossy(&ran.stderr);
+                        }
+                    }
+                });
+            }
+        });
+        failed.into_inner().unwrap()
+    }
+
+    #[test]
+    fn fixed_passes_every_run() {
+        let (failed, last) = failures(100, &[]);
+        assert_eq!(failed, 0, "{last}");
+    }
+
+    #[test]
+    fn fixed_with_slow_probes_passes_every_run() {
+        let (failed, last) = failures(100, &["TMP_LH_1633_SLOW"]);
+        assert_eq!(failed, 0, "{last}");
+    }
+
+    #[test]
+    fn exclusive_slow_probes_fail_often() {
+        let (failed, last) = failures(50, &["TMP_LH_1633_SLOW", "TMP_LH_1633_OLD"]);
+        assert!(failed >= 5, "{failed} of 50 failed: {last}");
+        assert!(last.contains("!world.serving()"), "{last}");
+    }
+}
