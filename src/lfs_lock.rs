@@ -1407,17 +1407,26 @@ pub fn unheld(
 }
 
 /// The locks the server lists as this git user's that the ledger has no
-/// record of. loopherd never unlocks them (D299). Listed while the ledger is
-/// locked, so no lock released meanwhile is taken for one.
+/// record of. loopherd never unlocks them (D299).
+///
+/// The server is never asked while the ledger is locked, as a slow answer
+/// would keep every take, release and gate waiting (D494). So a listed lock
+/// with no entry may have been released since: only one the server still
+/// lists after the ledger was read is unrecorded.
 pub fn unrecorded(server: &dyn LockServer, state: &Path) -> Result<Vec<ServerLock>> {
     let ledger = LockLedger::of(state, server).context("the LFS lock ledger")?;
-    let _turn = ledger.turn()?;
-    let held = ledger.read()?;
-    Ok(server
-        .ours()?
-        .into_iter()
-        .filter(|lock| !held.iter().any(|h| h.id == lock.id))
-        .collect())
+    let mut locks = server.ours()?;
+    let held = {
+        let _turn = ledger.turn()?;
+        ledger.read()?
+    };
+    locks.retain(|lock| !held.iter().any(|h| h.id == lock.id));
+    if locks.is_empty() {
+        return Ok(locks);
+    }
+    let still = server.ours()?;
+    locks.retain(|lock| still.iter().any(|l| l.id == lock.id));
+    Ok(locks)
 }
 
 /// How doctor and the watch name an [`unrecorded`] lock.
@@ -2906,14 +2915,15 @@ mod tests {
         assert!(!server.calls().iter().any(|c| c.starts_with("unlock")));
     }
 
-    /// A user whose lock on `a.psd` another process releases right after the
-    /// server lists it, if the ledger is free then.
-    struct ReleasedOnceListed<'a> {
-        me: FakeUser,
-        state: &'a Path,
+    /// A user whose server is slow to list its locks: `asked` runs before it
+    /// reads them, `answering` once it has, as other processes would meanwhile.
+    struct SlowToList<'a> {
+        me: &'a FakeUser,
+        asked: &'a dyn Fn(),
+        answering: &'a dyn Fn(),
     }
 
-    impl LockServer for ReleasedOnceListed<'_> {
+    impl LockServer for SlowToList<'_> {
         fn origin(&self) -> Result<String> {
             self.me.origin()
         }
@@ -2939,13 +2949,44 @@ mod tests {
             self.me.verifies()
         }
         fn ours(&self) -> Result<Vec<ServerLock>> {
+            (self.asked)();
             let listed = self.me.ours()?;
-            let ledger = LockLedger::of(self.state, &self.me)?;
-            if ledger.turn_within(Duration::ZERO).is_ok() {
-                free_merged(&self.me, self.state, "m");
-            }
+            (self.answering)();
             Ok(listed)
         }
+    }
+
+    /// Takes `a.psd` for `h/m`, waiting next to nothing for the ledger's turn.
+    fn take_at_once(me: &FakeUser, state: &Path) -> Result<Taking> {
+        let wait = Duration::from_millis(50);
+        let paths = strings(&["a.psd"]);
+        take_all_within(me, state, &paths, taker("h", "m"), now(), wait)
+    }
+
+    fn unrecorded_paths(server: &dyn LockServer, state: &Path) -> Vec<String> {
+        let found = unrecorded(server, state).unwrap();
+        found.into_iter().map(|l| l.path).collect()
+    }
+
+    #[test]
+    fn a_ledgers_turn_is_free_while_a_slow_server_lists_this_users_locks() {
+        let state = tempfile::tempdir().unwrap();
+        let me = FakeLfs::new("o").as_user("me");
+        me.lock("b.psd").unwrap();
+        let turns = RefCell::new(vec![]);
+        let another = || turns.borrow_mut().push(take_at_once(&me, state.path()));
+        let slow = SlowToList {
+            me: &me,
+            asked: &another,
+            answering: &another,
+        };
+
+        let found = unrecorded_paths(&slow, state.path());
+
+        let turns = turns.into_inner();
+        assert!(!turns.is_empty());
+        assert!(turns.iter().all(Result::is_ok), "{turns:?}");
+        assert_eq!(found, ["b.psd"], "a.psd was taken and recorded meanwhile");
     }
 
     #[test]
@@ -2953,12 +2994,27 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let me = FakeLfs::new("o").as_user("me");
         take(&me, state.path(), &["a.psd"], "h", "m");
-        let racing = ReleasedOnceListed {
-            me,
-            state: state.path(),
+        let racing = SlowToList {
+            me: &me,
+            asked: &|| {},
+            answering: &|| drop(free_merged(&me, state.path(), "m")),
         };
 
         assert_eq!(unrecorded(&racing, state.path()).unwrap(), []);
+    }
+
+    #[test]
+    fn a_lock_taken_and_released_as_the_locks_are_listed_is_not_unrecorded() {
+        let state = tempfile::tempdir().unwrap();
+        let me = FakeLfs::new("o").as_user("me");
+        me.lock("b.psd").unwrap();
+        let racing = SlowToList {
+            me: &me,
+            asked: &|| drop(take_at_once(&me, state.path()).unwrap()),
+            answering: &|| drop(free_merged(&me, state.path(), "m")),
+        };
+
+        assert_eq!(unrecorded_paths(&racing, state.path()), ["b.psd"]);
     }
 
     #[test]
