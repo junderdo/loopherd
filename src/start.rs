@@ -13,6 +13,7 @@ use crate::herd::Paths;
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger, Role};
 use crate::process::Procs;
+use crate::revive::LeadSkip;
 use crate::shepherd_pane::Live;
 use crate::trust::Trusted;
 use crate::view_pane::Layout;
@@ -226,6 +227,8 @@ enum Next {
 enum Step {
     StartLead,
     ReviveLead(String),
+    /// Revive would skip this stopped lead, for this reason.
+    SkippedLead(String, LeadSkip),
     /// The queue's source failed.
     FixSource(anyhow::Error),
     /// Feed would refuse every ready task, for this reason first.
@@ -298,7 +301,12 @@ fn lead_step(ground: &Ground, leads: &[&AgentRecord]) -> Result<Option<Step>> {
     };
     Ok(match leads.iter().any(|lead| runs(lead)) {
         true => None,
-        false => Some(Step::ReviveLead(lead.name.clone())),
+        false => Some(
+            match crate::revive::lead_skip(ground.herdr, ground.paths, lead) {
+                Some(why) => Step::SkippedLead(lead.name.clone(), why),
+                None => Step::ReviveLead(lead.name.clone()),
+            },
+        ),
     })
 }
 
@@ -330,6 +338,32 @@ fn take(
             )?;
             let does = "resumes the lead's session";
             offer_in_herdr(say, ground, ask, act, &["revive", "--name", &lead], does)
+        }
+        Step::SkippedLead(lead, LeadSkip::Lost(why)) => {
+            say.line(
+                &format!(
+                    "Herd {herd}'s lead {lead} isn't running, and `loopherd revive` can't bring \
+                     it back: {why}."
+                ),
+                &[Term::Herd, Term::Lead],
+            )?;
+            let does = "drops the lead, so the next `loopherd start` can offer a new one";
+            offer(say, ask, act, &["retire", &lead], does)
+        }
+        // Not asked: a yes to retire would drop a lead that may still resume.
+        Step::SkippedLead(lead, LeadSkip::Unproven(why)) => {
+            say.line(
+                &format!(
+                    "Herd {herd}'s lead {lead} isn't running, and `loopherd revive` would skip \
+                     it: {why}."
+                ),
+                &[Term::Herd, Term::Lead],
+            )?;
+            say.line(
+                &format!("next: do that, or drop the lead with `loopherd retire {lead}`"),
+                &[],
+            )?;
+            Ok(0)
         }
         Step::FixSource(e) => {
             say.line(
@@ -593,12 +627,22 @@ mod tests {
         checks: &[Check],
         answer: Option<bool>,
     ) -> Run {
-        let procs = FakeProcs::default();
+        start_among(m, herdr, &FakeProcs::default(), ledger, checks, answer)
+    }
+
+    fn start_among(
+        m: &Machine,
+        herdr: &FakeHerdr,
+        procs: &FakeProcs,
+        ledger: &MemLedger,
+        checks: &[Check],
+        answer: Option<bool>,
+    ) -> Run {
         let ground = Ground {
             paths: &m.paths,
             repo: &m.repo,
             herdr,
-            procs: &procs,
+            procs,
             shepherd: m.authority.shepherd(),
             ledger,
             tab: m.in_herdr.get().then(|| TabAt {
@@ -1101,11 +1145,25 @@ mod tests {
         );
     }
 
+    /// A stopped lead of herd `h` that revive would resume: its folder and
+    /// workspace are there, and its session is recorded.
+    fn stopped_lead(m: &Machine) -> AgentRecord {
+        let mut lead = record("lead-h", Some(Role::Lead));
+        lead.session_id = Some("s1".into());
+        lead.workspace_label = Some("main".into());
+        fs::create_dir_all(lead_folder(m)).unwrap();
+        lead
+    }
+
+    fn lead_folder(m: &Machine) -> PathBuf {
+        crate::worktree::worktree_path(&m.repo, "lead-h")
+    }
+
     #[test]
     fn a_lead_herdr_no_longer_lists_offers_to_revive_it() {
         let m = machine();
         trusted_herd(&m, LEAD);
-        let ledger = ledger(&[record("lead-h", Some(Role::Lead))]);
+        let ledger = ledger(&[stopped_lead(&m)]);
 
         let run = start_with(
             &m,
@@ -1118,6 +1176,108 @@ mod tests {
         assert!(run.out.contains("lead lead-h isn't running"), "{}", run.out);
         assert!(run.out.contains("loopherd retire lead-h"), "{}", run.out);
         assert_eq!(run.acts, [["revive", "--name", "lead-h"]]);
+    }
+
+    #[test]
+    fn a_stopped_lead_revive_could_never_resume_is_offered_retire_with_the_reason() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut no_workspace = stopped_lead(&m);
+        no_workspace.workspace = "w7".into();
+        let mut no_session = stopped_lead(&m);
+        no_session.session_id = None;
+        let no_folder = stopped_lead(&m);
+        let folder_gone = format!("cwd {} is gone", lead_folder(&m).display());
+
+        for (lead, why) in [
+            (no_workspace, "workspace w7 (main) gone"),
+            (no_session, "no session ID recorded"),
+            (no_folder, folder_gone.as_str()),
+        ] {
+            if why == folder_gone {
+                fs::remove_dir(lead_folder(&m)).unwrap();
+            }
+            let run = start_with(
+                &m,
+                &herdr().with_agent("shepherd"),
+                &ledger(&[lead]),
+                &[],
+                Some(true),
+            );
+
+            assert!(run.out.contains(why), "{why}: {}", run.out);
+            assert_eq!(run.acts, [["retire", "lead-h"]], "{why}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_lead_whose_workspace_revive_cant_vouch_for_is_told_both_ways_on_unasked() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut lead = stopped_lead(&m);
+        lead.workspace_label = None;
+
+        let run = start_with(
+            &m,
+            &herdr().with_agent("shepherd"),
+            &ledger(&[lead]),
+            &[],
+            Some(true),
+        );
+
+        assert!(
+            run.asked.is_empty() && run.acts.is_empty(),
+            "{:?}",
+            run.asked
+        );
+        assert!(
+            run.out
+                .contains("loopherd revive --name lead-h --same-workspace"),
+            "{}",
+            run.out
+        );
+        assert!(run.out.contains("`loopherd retire lead-h`"), "{}", run.out);
+    }
+
+    #[test]
+    fn another_herds_stopped_lead_is_not_offered_revive() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut other = stopped_lead(&m);
+        other.herd = Some("other".into());
+
+        let run = start_with(
+            &m,
+            &herdr().with_agent("shepherd"),
+            &ledger(&[other]),
+            &[],
+            Some(true),
+        );
+
+        assert_eq!(run.acts, [["lead", "h"]], "{}", run.out);
+    }
+
+    #[test]
+    fn a_lead_with_a_live_process_herdr_doesnt_list_counts_as_running() {
+        let m = machine();
+        trusted_herd(&m, LEAD);
+        let mut lead = stopped_lead(&m);
+        lead.process = Some(crate::ledger::Process {
+            pid: 30,
+            start: 300,
+        });
+
+        let run = start_among(
+            &m,
+            &herdr().with_agent("shepherd"),
+            &FakeProcs::pane(),
+            &ledger(&[lead]),
+            &[],
+            Some(true),
+        );
+
+        assert!(run.out.contains("Herd h has no [queue]"), "{}", run.out);
+        assert!(run.acts.is_empty(), "{:?}", run.acts);
     }
 
     #[test]

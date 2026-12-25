@@ -1289,6 +1289,87 @@ fn alive(agents: &[Agent], record: &AgentRecord) -> Option<Outcome> {
     })
 }
 
+const NO_SESSION: &str = "no session ID recorded";
+
+fn cwd_gone(cwd: &Path) -> Option<String> {
+    (!cwd.is_dir()).then(|| format!("cwd {} is gone", cwd.display()))
+}
+
+/// Why revive has no workspace to resume an entry in.
+enum NoWorkspace {
+    Gone(String),
+    /// One has its ID, but nothing recorded shows it's the same workspace.
+    Unproven(String),
+    Unread(anyhow::Error),
+}
+
+/// `record`'s workspace, when it is shown to be the one recorded or
+/// `same_workspace` vouches for it. `here` is the socket of the herdr asked.
+fn workspace_to_resume_in(
+    herdr: &dyn Herdr,
+    here: Option<&Path>,
+    record: &AgentRecord,
+    same_workspace: bool,
+) -> Result<Workspace, NoWorkspace> {
+    let workspace = match recorded_workspace(herdr, record) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            let gone = format!("workspace {} gone", shown_workspace(record));
+            return Err(NoWorkspace::Gone(gone));
+        }
+        Err(error) => return Err(NoWorkspace::Unread(error)),
+    };
+    if record.workspace_label.as_ref() == Some(&workspace.label) {
+        return Ok(workspace);
+    }
+    let now = format!("workspace {} is labeled {}", workspace.id, workspace.label);
+    let not =
+        (record.workspace_label.as_ref()).map_or(String::new(), |label| format!(", not {label}"));
+    // Unless both sockets are known, the ID may be another herdr's, such as the dev session's w1.
+    if here.is_none() {
+        return Err(NoWorkspace::Unproven(format!(
+            "{now}{not}, and herdr didn't say which socket it serves \
+             to show it's the same workspace; set HERDR_SOCKET_PATH and revive it again"
+        )));
+    }
+    if record.socket.is_none() && !same_workspace {
+        let name = &record.name;
+        let (missing, relabel) = match &record.workspace_label {
+            Some(label) => ("no herdr socket", format!("label it {label} again, or ")),
+            None => ("no label or herdr socket", String::new()),
+        };
+        return Err(NoWorkspace::Unproven(format!(
+            "{now}{not}, and {missing} is recorded to show it's the same workspace; \
+             if it is, {relabel}run loopherd revive --name {name} --same-workspace"
+        )));
+    }
+    Ok(workspace)
+}
+
+/// Why `revive --name` would skip a stopped lead.
+pub(crate) enum LeadSkip {
+    /// What it would resume is gone.
+    Lost(String),
+    /// It might resume, by the steps this names.
+    Unproven(String),
+}
+
+/// Why `revive --name` would skip `lead`, an unretired lead recorded on this
+/// machine's herdr that isn't running. `None` when it would resume it, or
+/// fail and say why.
+pub(crate) fn lead_skip(herdr: &dyn Herdr, paths: &Paths, lead: &AgentRecord) -> Option<LeadSkip> {
+    let (_, worktree) = kept_lead(paths, lead, Some(&lead.name), false).ok()??;
+    if let Some(why) = cwd_gone(&worktree) {
+        return Some(LeadSkip::Lost(why));
+    }
+    match workspace_to_resume_in(herdr, herdr.socket().as_deref(), lead, false) {
+        Err(NoWorkspace::Gone(why)) => Some(LeadSkip::Lost(why)),
+        Err(NoWorkspace::Unproven(why)) => Some(LeadSkip::Unproven(why)),
+        Err(NoWorkspace::Unread(_)) => None,
+        Ok(_) => (lead.session_id.is_none()).then(|| LeadSkip::Lost(NO_SESSION.into())),
+    }
+}
+
 /// `joined` is this machine's host label when it joined another's authority.
 #[allow(clippy::too_many_arguments)]
 fn revive_one(
@@ -1334,8 +1415,8 @@ fn revive_one(
         (Some((_, worktree)), _) | (None, Some(worktree)) => worktree,
         (None, None) => record.worktree.as_ref().unwrap_or(&record.repo),
     };
-    if !cwd.is_dir() {
-        return Outcome::Skipped(format!("cwd {} is gone", cwd.display()));
+    if let Some(why) = cwd_gone(cwd) {
+        return Outcome::Skipped(why);
     }
     if let Some(alive) = alive(agents, record) {
         return alive;
@@ -1359,47 +1440,25 @@ fn revive_one(
     {
         return Outcome::Refused(error);
     }
-    let workspace = match recorded_workspace(herdr, record) {
-        Ok(Some(w)) => w,
-        Ok(None) => {
-            return Outcome::Skipped(format!("workspace {} gone", shown_workspace(record)));
-        }
-        Err(error) => {
+    let workspace = match workspace_to_resume_in(herdr, here, record, req.same_workspace) {
+        Ok(workspace) => workspace,
+        Err(NoWorkspace::Gone(why) | NoWorkspace::Unproven(why)) => return Outcome::Skipped(why),
+        Err(NoWorkspace::Unread(error)) => {
             return Outcome::Failed {
                 step: "workspace",
                 error,
             };
         }
     };
-    if record.workspace_label.as_ref() != Some(&workspace.label) {
-        let now = format!("workspace {} is labeled {}", workspace.id, workspace.label);
-        let not = (record.workspace_label.as_ref())
-            .map_or(String::new(), |label| format!(", not {label}"));
-        // Unless both sockets are known, the ID may be another herdr's, such as the dev session's w1.
-        if here.is_none() {
-            return Outcome::Skipped(format!(
-                "{now}{not}, and herdr didn't say which socket it serves \
-                 to show it's the same workspace; set HERDR_SOCKET_PATH and revive it again"
-            ));
-        }
-        if record.socket.is_none() && !req.same_workspace {
-            let name = &record.name;
-            let (missing, relabel) = match &record.workspace_label {
-                Some(label) => ("no herdr socket", format!("label it {label} again, or ")),
-                None => ("no label or herdr socket", String::new()),
-            };
-            return Outcome::Skipped(format!(
-                "{now}{not}, and {missing} is recorded to show it's the same workspace; \
-                 if it is, {relabel}run loopherd revive --name {name} --same-workspace"
-            ));
-        }
-        // A relabel and an ID reused after a restart look alike; say which workspace it chose.
-        if let Some(label) = &record.workspace_label {
-            warnings.push(format!("{now} now, not {label}; resuming there"));
-        }
+    // A relabel and an ID reused after a restart look alike; say which workspace it chose.
+    if let Some(label) = (record.workspace_label.as_ref()).filter(|l| **l != workspace.label) {
+        warnings.push(format!(
+            "workspace {} is labeled {} now, not {label}; resuming there",
+            workspace.id, workspace.label
+        ));
     }
     let Some(session) = &record.session_id else {
-        return Outcome::Skipped("no session ID recorded".into());
+        return Outcome::Skipped(NO_SESSION.into());
     };
     // Claude refuses to resume it with args and exits, which herdr waits out as a startup timeout.
     if let Some(short) = (req.backgrounded)(session, &record.repo) {
