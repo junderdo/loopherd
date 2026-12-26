@@ -328,3 +328,23 @@ fn the_getting_started_page_covers_install_start_the_terms_and_the_three_command
         );
     }
 }
+
+/// Every way doctor's `release` check stays silent, worded alike wherever a
+/// user reads it. Change it with `release_check` in src/doctor.rs.
+const RELEASE_CHECK_SILENCES: &str = "says nothing when the lookup fails or a version can't be \
+     parsed, and is skipped on native Windows, with `LOOPHERD_DOCTOR_OFFLINE` set, with \
+     `doctor.release_check = false` in `config.toml`, when `config.toml` can't be read or parsed, \
+     or when the config or state dir can't be found";
+
+#[test]
+fn doctors_help_and_docs_name_the_same_release_check_skips() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [["doctor", "--help"], ["docs", "tour"], ["docs", "commands"]] {
+        let text = stdout(&loopherd(home.path(), &args));
+        let unwrapped = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            unwrapped.contains(RELEASE_CHECK_SILENCES),
+            "{args:?} doesn't say: {RELEASE_CHECK_SILENCES}"
+        );
+    }
+}

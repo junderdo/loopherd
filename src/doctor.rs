@@ -213,10 +213,14 @@ pub fn install_checks(install: &Install, herdr: &dyn Herdr) -> Vec<Check> {
     checks
 }
 
-/// Only ever warns, and says nothing when the lookup fails, so an offline
-/// doctor stays clean. Skipped on native Windows, where `update` can't run.
-/// Also skipped when config and state can't be found, or config.toml can't be
-/// read or parsed, since it may opt out; a missing config.toml doesn't.
+/// Only ever warns, and says nothing when the lookup fails or a version can't
+/// be parsed, so an offline doctor stays clean. Skipped with
+/// `LOOPHERD_DOCTOR_OFFLINE` set, which leaves `latest_release` unset, and on
+/// native Windows, where `update` can't run. Also skipped with
+/// `doctor.release_check = false`, and when the config or state dir can't be
+/// found or config.toml can't be read or parsed, since it may opt out; a
+/// missing config.toml doesn't skip it. `RELEASE_CHECK_SILENCES` in
+/// tests/docs.rs holds the help and docs to this list.
 fn release_check(install: &Install, setup: &Result<Setup>) -> Option<Check> {
     let lookup = install.latest_release.as_ref()?;
     let config = crate::herd::config_file(&setup.as_ref().ok()?.paths);

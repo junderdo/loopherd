@@ -638,14 +638,19 @@ enum Command {
     /// settings, the binary they call against the `loopherd` on PATH, herdr's
     /// server and version, whether loopherd's herdr plugin is installed,
     /// enabled and at loopherd's version (warnings only), whether a newer
-    /// loopherd release is out (a warning; silent when the lookup fails,
-    /// `doctor.release_check = false`, or config.toml can't be read or
-    /// parsed), config.toml, herd files and their repos, the ledger, pause
-    /// files, mailboxes and members' panes, and with `--trackers` each herd's
-    /// `source` and `backlog`. Only reads. Prints each warning and failure with the command that fixes
-    /// it, and an info line per herd with new features from `herd upgrade`,
-    /// then `doctor: <n> ok, <n> warnings, <n> failures`. Exits 0 when clean,
-    /// or only info or warnings, 1 on any failure, 2 when it couldn't run.
+    /// loopherd release is out (a warning), config.toml, herd files and their
+    /// repos, the ledger, pause files, mailboxes and members' panes, and with
+    /// `--trackers` each herd's `source` and `backlog`. Only reads. Prints
+    /// each warning and failure with the command that fixes it, and an info
+    /// line per herd with new features from `herd upgrade`, then
+    /// `doctor: <n> ok, <n> warnings, <n> failures`. Exits 0 when clean, or
+    /// only info or warnings, 1 on any failure, 2 when it couldn't run.
+    ///
+    /// The release check gives up after 5s, says nothing when the lookup
+    /// fails or a version can't be parsed, and is skipped on native Windows,
+    /// with `LOOPHERD_DOCTOR_OFFLINE` set, with `doctor.release_check = false`
+    /// in `config.toml`, when `config.toml` can't be read or parsed, or when
+    /// the config or state dir can't be found.
     Doctor {
         /// List every check, not only the info lines, warnings and failures.
         #[arg(long)]
