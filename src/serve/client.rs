@@ -17,9 +17,11 @@ use rustls::{
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::ClientHandshake;
+use tungstenite::protocol::CloseFrame;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
+use super::turned_away::{self, paused_wait_ms};
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,6 +36,9 @@ const _: () = assert!(
 );
 /// The one spelling of a ping an authority answers, with a `pong` (D450).
 pub(super) const PING: &str = r#"{"type":"ping"}"#;
+/// The close codes of a socket whose client is turned away.
+const ACCOUNT_SUSPENDED: u16 = 4403;
+const SERVICE_PAUSED: u16 = 4503;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 /// How often a follower whose socket dropped tries to open another before giving up.
 const RECONNECT_TRIES: u32 = 5;
@@ -110,7 +115,8 @@ pub enum Certificate {
 #[derive(Clone)]
 pub struct RemoteLog {
     address: Address,
-    token: String,
+    pairing: turned_away::Pairing,
+    suspended_wait: Duration,
     tls: Arc<ClientConfig>,
 }
 
@@ -124,10 +130,24 @@ impl RemoteLog {
         token: impl Into<String>,
     ) -> Result<Self> {
         Ok(RemoteLog {
+            pairing: turned_away::Pairing {
+                host_port: address.host_port.clone(),
+                certificate,
+                token: token.into(),
+            },
             address,
-            token: token.into(),
+            suspended_wait: turned_away::SUSPENDED_WAIT,
             tls: client_config(Some(certificate))?,
         })
+    }
+
+    /// Asks a suspended account's authority again after `wait`, not [`turned_away::SUSPENDED_WAIT`].
+    #[cfg(test)]
+    pub fn asking_again_after(self, suspended_wait: Duration) -> Self {
+        RemoteLog {
+            suspended_wait,
+            ..self
+        }
     }
 
     pub(super) fn tls_stream(&self) -> Result<Stream, LogError> {
@@ -138,14 +158,44 @@ impl RemoteLog {
         self.open(herd, None)
     }
 
+    /// What `ask` hears over a new connection, or, while the authority has
+    /// this pairing wait, its last answer without connecting.
+    fn unless_turned_away<T>(
+        &self,
+        ask: impl FnOnce() -> Result<T, LogError>,
+    ) -> Result<T, LogError> {
+        match self.pairing.told() {
+            Some(error) => Err(error),
+            None => self.heeding(ask()),
+        }
+    }
+
+    /// `heard` from the authority, kept if it turned this pairing away. Never
+    /// given what [`RemoteLog::unless_turned_away`] returns, whose wait would start over.
+    fn heeding<T>(&self, heard: Result<T, LogError>) -> Result<T, LogError> {
+        if let Err(error) = &heard {
+            self.pairing.heed(error, self.suspended_wait);
+        }
+        heard
+    }
+
+    /// The next frame of `herd`'s `socket`, or the error it carries.
+    fn frame(&self, socket: &mut Socket, herd: &str) -> Result<Value, LogError> {
+        self.heeding(next(socket).and_then(|frame| expect(frame, herd, None)))
+    }
+
     /// Opens a socket to `herd`'s log; a refusal of the upgrade names `write_id`, the write it was opened for.
     pub(super) fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
+        self.unless_turned_away(|| self.upgraded(herd, write_id))
+    }
+
+    fn upgraded(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
         let mut request = format!("wss://{}{}", self.address.host_port, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
         request.headers_mut().insert(
             "Authorization",
-            format!("Bearer {}", self.token)
+            format!("Bearer {}", self.pairing.token)
                 .parse()
                 .map_err(transport)?,
         );
@@ -162,7 +212,7 @@ impl RemoteLog {
         match self.get("/v1/people")? {
             (200, people) => Ok(Some(people)),
             (404, _) => Ok(None),
-            (_, reply) => Err(error_of(&reply, "", None)),
+            (_, reply) => self.heeding(Err(error_of(&reply, "", None))),
         }
     }
 
@@ -170,10 +220,12 @@ impl RemoteLog {
     fn get(&self, path: &str) -> Result<(u16, Value), LogError> {
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            self.address.host_port, self.token
+            self.address.host_port, self.pairing.token
         );
-        exchange(&mut self.tls_stream()?, &request)
-            .map_err(|e| e.downcast().unwrap_or_else(transport))
+        self.unless_turned_away(|| {
+            exchange(&mut self.tls_stream()?, &request)
+                .map_err(|e| e.downcast().unwrap_or_else(transport))
+        })
     }
 
     /// Follows `herd`'s log after `cursor`. The socket opens at the first [`Follower::next`].
@@ -244,7 +296,8 @@ impl Follower {
             }
         };
         loop {
-            let frame = expect(next_pinging(socket)?, &self.herd, None)?;
+            let heard = next_pinging(socket).and_then(|frame| expect(frame, &self.herd, None));
+            let frame = self.log.heeding(heard)?;
             match frame["type"].as_str() {
                 Some("event") => {
                     let seq = seq_of(&frame)?;
@@ -319,7 +372,8 @@ impl Follow for Follower {
 
 impl HerdLog for RemoteLog {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        write_on(&mut self.open(herd, Some(write_id))?, herd, write_id, body)
+        let mut socket = self.open(herd, Some(write_id))?;
+        self.heeding(write_on(&mut socket, herd, write_id, body))
     }
 
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
@@ -327,7 +381,7 @@ impl HerdLog for RemoteLog {
         send(&mut socket, &json!({"type": "follow", "cursor": cursor}))?;
         let mut events = Vec::new();
         loop {
-            let frame = expect(next(&mut socket)?, herd, None)?;
+            let frame = self.frame(&mut socket, herd)?;
             match frame["type"].as_str() {
                 Some("event") => events.push(Event {
                     seq: seq_of(&frame)?,
@@ -343,7 +397,7 @@ impl HerdLog for RemoteLog {
     fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
         let mut socket = self.socket(herd)?;
         send(&mut socket, &json!({"type": "snapshot"}))?;
-        let frame = expect(next(&mut socket)?, herd, None)?;
+        let frame = self.frame(&mut socket, herd)?;
         match frame["type"].as_str() {
             Some("snapshot") => Ok(Snapshot {
                 cursor: frame["cursor"].as_u64().ok_or_else(|| unexpected(&frame))?,
@@ -360,7 +414,7 @@ impl HerdLog for RemoteLog {
     fn listing(&self) -> Result<Listing, LogError> {
         let (status, reply) = self.get("/v1/herds")?;
         if status != 200 {
-            return Err(error_of(&reply, "", None));
+            return self.heeding(Err(error_of(&reply, "", None)));
         }
         let herds = reply.get("herds").ok_or_else(|| unexpected(&reply))?;
         Ok(Listing {
@@ -682,11 +736,21 @@ fn frame_of(message: Message) -> Result<Option<Value>, LogError> {
         Message::Text(text) => serde_json::from_str(text.as_str())
             .map(Some)
             .map_err(transport),
-        Message::Close(_) => Err(LogError::Transport(
-            "the authority closed the socket".into(),
-        )),
+        Message::Close(close) => Err(closed(close)),
         _ => Ok(None),
     }
+}
+
+/// The error a socket closed with `close` ends in: the one its code names
+/// when it turns the client away, in case no frame said so before it.
+fn closed(close: Option<CloseFrame>) -> LogError {
+    let code = close.as_ref().map(|close| u16::from(close.code));
+    let code = match code {
+        Some(ACCOUNT_SUSPENDED) => "account_suspended",
+        Some(SERVICE_PAUSED) => "service_paused",
+        _ => return LogError::Transport("the authority closed the socket".into()),
+    };
+    error_of(&json!({ "code": code }), "", None)
 }
 
 /// The frame itself, or the error it carries, as the `LogError` the server meant.
@@ -715,6 +779,11 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
         "rate_limited" => LogError::RateLimited {
             write_id,
             retry_after_ms: frame["retry_after_ms"].as_u64().unwrap_or_default(),
+        },
+        "account_suspended" => LogError::AccountSuspended { message },
+        "service_paused" => LogError::ServicePaused {
+            message,
+            retry_after_ms: paused_wait_ms(frame["retry_after_ms"].as_u64()),
         },
         "cursor_ahead" => LogError::CursorAhead {
             cursor: frame["cursor"].as_u64().unwrap_or_default(),

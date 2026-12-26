@@ -955,6 +955,9 @@ log was compacted through as `compacted`:
 A `rate_limited` error carries how long to wait before sending the write
 again, as `retry_after_ms`:
 `{"type": "error", "code": "rate_limited", "message": "…", "write_id": "laptop-7f3c9a1e-0005", "retry_after_ms": 250}`.
+A `service_paused` error carries how long to wait before asking again, also
+as `retry_after_ms`:
+`{"type": "error", "code": "service_paused", "message": "…", "retry_after_ms": 60000}`.
 Clients act on `code` and these fields, never on `message`.
 
 **Caps.** Any authority may refuse a write over a cap it keeps, such as a
@@ -970,6 +973,46 @@ naming the write's `write_id`, after which the socket stays open.
 The cloud authority refuses an event body over 65,536 bytes of JSON with
 `quota_exceeded` (D458).
 `loopherd authority serve` keeps no caps and never sends either.
+
+**Turned away.** Two answers refuse the client itself for now, whatever it
+asks (D501): `account_suspended`, while the authority's admin has suspended
+the client's account, and `service_paused`, while the authority takes no
+traffic from anyone. Only their admin can lift either.
+
+- **What each refuses.** Every request a token is needed for, upgrades
+  included, and every open socket of the account, or of every account. While
+  the service is paused, `POST /v1/pair` is refused too; a code for a
+  suspended account is refused with `account_suspended`. A pairing code
+  refused either way isn't spent. A request that would be `unauthorized` may
+  be answered `service_paused` instead, since a paused authority needn't
+  check tokens; `account_suspended` goes only to a token it has checked.
+- **How.** HTTP 403 or 503 with the JSON error as its body. An open socket
+  gets the error as a frame, which names no `write_id` even when it answers a
+  write, then close `4403` or `4503`. A client that saw only the close code
+  takes it as the same answer, with no `message` and no wait named.
+- **Nothing is lost.** The token stays good and the log keeps its numbering
+  and write IDs. An authority sends the ack of each write it applied before
+  either answer, so a write still unanswered then wasn't applied. Neither
+  answer means `unauthorized`: a client never drops its token over them, and
+  pairs again only if it is later told `unauthorized`.
+- **When a client asks again.** After `service_paused`, once
+  `retry_after_ms` has passed, never sooner. It is 1,000 to 300,000; a client
+  takes a missing one as 30,000 and one outside that range as its nearest
+  end. After `account_suspended`, which names no wait, once a minute. The
+  wait holds for every request and socket of that pairing in one process.
+
+What loopherd's own clients do on either answer:
+
+| Client | What it does |
+|---|---|
+| `loopherd host`, joined or publishing its own herds | Keeps running, with its token, cursors, outbox and unsent answers, and asks again after the wait. Once let in, it follows on from its cursors and sends what was queued under the same write IDs |
+| A joined machine's `status` | Shows the herds as last synced and exits 1, saying which answer it got; a queued write that was turned away has a line of its own |
+| Any other command | Fails at once, saying which answer it got. A write of its own wasn't applied and isn't kept; one that landed before its answer could be read is said to run still |
+| `loopherd watch` on a joined machine | Ends as a failed command does, its cursors kept |
+| The phone page | Keeps its token and drafts, and asks again every 2 s, showing `reconnecting…` |
+
+`loopherd authority serve` has no accounts and no pause, and never sends
+either.
 
 | `code` | HTTP | On the socket | When |
 |---|---|---|---|
@@ -993,6 +1036,8 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host`, and `out_of_date: true` when that host looks out of date ([Host states](#host-states)) |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes, or a client's pairing attempts, come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
+| `account_suspended` | 403 | frame, then close `4403` | The client's account is suspended; asked again once a minute ([Turned away](#errors)) |
+| `service_paused` | 503 | frame, then close `4503` | The authority takes no traffic for now; carries `retry_after_ms`, and is asked again after it ([Turned away](#errors)) |
 | `internal` | 500 | frame, then close `1011` | The authority failed; retry with the same write ID |
 
 A failed certificate check, against the pin or the roots, is the client's

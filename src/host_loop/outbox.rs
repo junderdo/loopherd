@@ -606,7 +606,8 @@ struct Held {
 
 impl Held {
     /// `write_id`, held at `now` by `refusal` when it refuses for now:
-    /// `rate_limited` or `quota_exceeded`. `None` for a refusal for good.
+    /// `rate_limited` or `quota_exceeded`, or by turning this machine away.
+    /// `None` for a refusal for good.
     fn by(write_id: &str, refusal: &LogError, now: SystemTime) -> Option<Held> {
         match refusal {
             LogError::RateLimited { retry_after_ms, .. } => {
@@ -627,6 +628,15 @@ impl Held {
                 ),
                 until_ms: None,
             }),
+            LogError::ServicePaused { retry_after_ms, .. } => Some(Held {
+                why: format!("{refusal}; {}", kept_queued(write_id)),
+                until_ms: Some(unix_ms(now + Duration::from_millis(*retry_after_ms))),
+            }),
+            // How long to wait before asking again is the log's own to keep.
+            LogError::AccountSuspended { .. } => Some(Held {
+                why: format!("{refusal}; {}", kept_queued(write_id)),
+                until_ms: None,
+            }),
             _ => None,
         }
     }
@@ -634,6 +644,10 @@ impl Held {
     fn waits_at(&self, now: SystemTime) -> bool {
         self.until_ms.is_some_and(|until| unix_ms(now) < until)
     }
+}
+
+fn kept_queued(write_id: &str) -> String {
+    format!("write {write_id:?} and those queued after it are kept, and sent once it takes them")
 }
 
 fn unix_ms(at: SystemTime) -> u64 {
@@ -899,6 +913,46 @@ mod tests {
         assert_eq!(ids.len(), 3, "{ids:?}");
         assert_eq!(ids[0], ids[1]);
         assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_write_turned_away_keeps_the_outbox_is_shown_and_goes_out_under_its_id_once_lifted() {
+        let suspended = LogError::AccountSuspended {
+            message: "ask support".into(),
+        };
+        let paused = LogError::ServicePaused {
+            message: "ask support".into(),
+            retry_after_ms: 60_000,
+        };
+        for (refusal, early_tries) in [(suspended, 2), (paused, 1)] {
+            let root = tempfile::tempdir().unwrap();
+            let outbox = two_queued(root.path());
+            let queued = queued_verbs(root.path());
+            let refusals = vec![refusal.clone(); early_tries];
+            let log = crate::test_fakes::RefusingLog::new(refusals);
+            let at = |secs| NOW + Duration::from_secs(secs);
+
+            let refused = outbox.send(&log, at(0));
+            let early = outbox.send(&log, at(59));
+            let held = outbox.held();
+            let tries_early = log.tried_ids().len();
+            let kept = queued_verbs(root.path());
+            let after = outbox.send(&log, at(60));
+
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(refused[0].contains(&refusal.to_string()), "{refused:?}");
+            assert_eq!(early, refused);
+            assert_eq!(tries_early, early_tries);
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(held[0].contains(&refusal.to_string()), "{held:?}");
+            assert_eq!(kept, queued);
+            assert!(after.is_empty(), "{after:?}");
+            let ids = log.tried_ids();
+            assert_eq!(ids[0], ids[early_tries], "{ids:?}");
+            assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
+            assert!(outbox.held().is_empty());
+            assert!(outbox.refused().is_empty());
+        }
     }
 
     #[test]
