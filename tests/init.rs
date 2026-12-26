@@ -13570,8 +13570,9 @@ fn a_herd_whose_prompts_name_the_account_itself_still_diffs_clean() {
     assert_eq!(text(&out.stdout), "");
 }
 
-/// D352 item 4: a herd naming the account itself gets no HTTPS-only note until it
-/// takes the `gh-account` offer; `init --diff` then shows one for each push.
+/// D352 item 4: `init --diff` shows a herd naming the account itself no HTTPS-only
+/// note in its herd file and prompts until it takes the `gh-account` offer, then
+/// one for each push there.
 #[test]
 fn a_herd_naming_the_account_itself_is_shown_the_https_only_note_once_upgraded() {
     let fixture = Fixture::new(&["acme"]);
