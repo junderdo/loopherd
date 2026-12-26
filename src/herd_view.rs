@@ -404,6 +404,17 @@ pub fn view(
     }
 }
 
+/// Drops from `agents` those of `records`, hosted `here`, so they are no strays.
+pub fn drop_agents_of(agents: &mut Vec<Agent>, records: &[AgentRecord], here: Option<&str>) {
+    let theirs: BTreeSet<String> = records
+        .iter()
+        .filter(|r| r.hosted_elsewhere(here).is_none())
+        .filter_map(|r| live_agent(r, agents).or_else(|| mismatched_session(r, agents)))
+        .map(|a| a.pane_id.clone())
+        .collect();
+    agents.retain(|a| !theirs.contains(&a.pane_id));
+}
+
 fn strays(
     entries: &BTreeMap<String, AgentRecord>,
     agents: Option<&[Agent]>,

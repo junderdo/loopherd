@@ -410,6 +410,8 @@ pub struct Request<'a> {
     /// Herds whose lead is running, for a re-run's migration offers.
     pub running_leads: &'a BTreeSet<String>,
     pub members: &'a dyn herd::Members,
+    /// Fails for a name this machine follows a herd of on an authority (D508).
+    pub followed: &'a dyn Fn(&str) -> Result<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -711,7 +713,10 @@ fn settle(
         |name| {
             let name = herd_name(name)?;
             match mode {
-                Mode::Write => refuse_taken_name(paths, &name, &repo)?,
+                Mode::Write => {
+                    (req.followed)(&name)?;
+                    refuse_taken_name(paths, &name, &repo)?
+                }
                 Mode::Diff => refuse_other_repo(paths, &name, &repo)?,
             }
             Ok(name)
@@ -2116,6 +2121,7 @@ fn settle_existing(paths: &Paths, herd: &str, with: &[Template]) -> Result<Herd>
         with,
         running_leads: &BTreeSet::new(),
         members: &NoMembers,
+        followed: &|_| Ok(()),
     };
     let ask = ask::Asker { terminal: false };
     let repo = ask_repo(&repo, &ask)?;

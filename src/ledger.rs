@@ -363,6 +363,11 @@ pub trait Ledger {
     fn host(&self) -> Option<&str> {
         None
     }
+    /// This machine's own records that [`Ledger::entries`] leaves out, which
+    /// a listing mustn't take for strays.
+    fn left_out(&self) -> Result<Vec<AgentRecord>> {
+        Ok(vec![])
+    }
     /// Whether this machine hosts members of another machine's herds, whose
     /// stores the authority keeps there.
     fn joined(&self) -> bool {
@@ -372,6 +377,13 @@ pub trait Ledger {
     /// machine, even while this machine's own record of it is the one shown.
     fn held_elsewhere(&self, _name: &str) -> Option<&str> {
         None
+    }
+    /// Fails when `name` had a run in a private herd and `herd`, the next
+    /// one's, is followed, or the other way round. A name's record and
+    /// mailbox carry on from run to run, so the authority would get a private
+    /// herd's, or lose the followed one's (D508).
+    fn refuse_mixed_runs(&self, _name: &str, _herd: Option<&str>) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -510,6 +522,32 @@ fn rename_herd_in(
     Ok(held)
 }
 
+/// `name` had a run in `herd`, on the other side of a private herd and a
+/// followed one than the run asked for ([`Ledger::refuse_mixed_runs`]). Its
+/// text may name a private herd, so no answer to a request holds it.
+#[derive(Debug)]
+pub struct MixedRuns {
+    name: String,
+    herd: Option<String>,
+}
+
+impl std::fmt::Display for MixedRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let whose = match &self.herd {
+            Some(herd) => format!("herd {herd}'s"),
+            None => "in no herd".into(),
+        };
+        write!(
+            f,
+            "{} was {whose} on this machine, and a private and a followed herd can't share a \
+             member's record and reports; pick another name",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for MixedRuns {}
+
 /// A JSON file of entries keyed by agent name.
 #[derive(Clone)]
 pub struct FileLedger {
@@ -518,6 +556,28 @@ pub struct FileLedger {
     /// Other hosts' members, read-only, on a machine hosting members of an
     /// authority's herds; `None` where this machine hosts its herds itself.
     others: Option<Arc<BTreeMap<String, AgentRecord>>>,
+    /// Which of this machine's own records [`Ledger::entries`] gives, every one when `None`.
+    only: Option<Only>,
+    /// Which herds are private, on a machine that joined an authority.
+    place: Option<crate::joined::Place>,
+}
+
+/// Some of the records in the ledger of a machine that joined an authority (D508).
+#[derive(Debug, Clone)]
+pub enum Only {
+    /// Private herds' members and those in no herd.
+    Private(crate::joined::Place),
+    /// Followed herds' members.
+    Followed(crate::joined::Place),
+}
+
+impl Only {
+    fn gives(&self, record: &AgentRecord) -> bool {
+        match self {
+            Only::Private(place) => place.is_private_member(record),
+            Only::Followed(place) => !place.is_private_member(record),
+        }
+    }
 }
 
 impl FileLedger {
@@ -532,6 +592,8 @@ impl FileLedger {
             path,
             host,
             others: None,
+            only: None,
+            place: None,
         }
     }
 
@@ -548,6 +610,46 @@ impl FileLedger {
             path,
             host: Some(host),
             others: Some(Arc::new(others)),
+            only: None,
+            place: None,
+        }
+    }
+
+    /// This ledger on a machine that joined an authority, `place` telling its private herds.
+    pub fn joined_at(&self, place: crate::joined::Place) -> Self {
+        FileLedger {
+            place: Some(place),
+            ..self.clone()
+        }
+    }
+
+    fn refuse_mixed(
+        &self,
+        entries: &BTreeMap<String, AgentRecord>,
+        name: &str,
+        herd: Option<&str>,
+    ) -> Result<()> {
+        let place = self.place.as_ref().filter(|p| p.knows_its_authority());
+        let (Some(place), Some(held)) = (place, entries.get(name)) else {
+            return Ok(());
+        };
+        let private = |herd: Option<&str>| herd.is_none_or(|herd| place.is_private(herd));
+        let mut runs = held.earlier.iter().chain([held]);
+        let Some(run) = runs.find(|r| private(r.herd.as_deref()) != private(herd)) else {
+            return Ok(());
+        };
+        Err(MixedRuns {
+            name: name.into(),
+            herd: run.herd.clone(),
+        }
+        .into())
+    }
+
+    /// This ledger giving only `only` of this machine's own records. Writes still reach every one.
+    pub fn only(&self, only: Only) -> Self {
+        FileLedger {
+            only: Some(only),
+            ..self.clone()
         }
     }
 
@@ -660,6 +762,17 @@ impl Ledger for FileLedger {
         self.host.as_deref()
     }
 
+    fn left_out(&self) -> Result<Vec<AgentRecord>> {
+        let Some(only) = &self.only else {
+            return Ok(vec![]);
+        };
+        Ok(self
+            .load()?
+            .into_values()
+            .filter(|r| !only.gives(r))
+            .collect())
+    }
+
     fn joined(&self) -> bool {
         self.others.is_some()
     }
@@ -668,11 +781,19 @@ impl Ledger for FileLedger {
         self.others.as_ref()?.get(name)?.host.as_deref()
     }
 
+    fn refuse_mixed_runs(&self, name: &str, herd: Option<&str>) -> Result<()> {
+        match self.place {
+            Some(_) => self.refuse_mixed(&self.load()?, name, herd),
+            None => Ok(()),
+        }
+    }
+
     /// Another host's record shows over this machine's retired one of the
     /// same name: that host reused the name since.
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
         let mut entries = self.others.as_deref().cloned().unwrap_or_default();
-        for (name, own) in self.load()? {
+        let given = |r: &AgentRecord| self.only.as_ref().is_none_or(|only| only.gives(r));
+        for (name, own) in self.load()?.into_iter().filter(|(_, r)| given(r)) {
             if !own.retired || !entries.contains_key(&name) {
                 entries.insert(name, own);
             }
@@ -687,6 +808,7 @@ impl Ledger for FileLedger {
         }
         let _lock = self.lock()?;
         let mut entries = self.load()?;
+        self.refuse_mixed(&entries, &record.name, record.herd.as_deref())?;
         insert(&mut entries, record);
         self.save(&entries)
     }

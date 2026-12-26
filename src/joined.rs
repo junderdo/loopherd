@@ -22,6 +22,7 @@ use crate::authority::{
 use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
+use crate::herd::FileHerds;
 use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
@@ -80,6 +81,11 @@ impl Synced {
         }
     }
 
+    /// Whether the herd's host removed its file since.
+    fn removed(&self) -> bool {
+        self.state["herd"]["definition"].is_null()
+    }
+
     /// The device that publishes the herd, unless the authority's own `serve` does.
     fn publishing_device(&self) -> Option<&str> {
         match &self.publisher {
@@ -113,6 +119,14 @@ pub struct Place {
     synced: PathBuf,
     /// The claims of phone messages this machine's watches haven't printed yet.
     pub message_claims: PathBuf,
+    /// The herds defined on this machine, `None` where none can be.
+    definitions: Option<Arc<FileHerds>>,
+    /// `config.toml`'s `follow`: the only herds followed, `None` for every one.
+    follow: Option<Arc<BTreeSet<String>>>,
+    /// Whether `config.toml` could be read for `follow`.
+    follow_known: bool,
+    /// Whether this process could tell which authority this is, and so which herds it follows.
+    known: bool,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -166,7 +180,208 @@ impl Place {
             refused: authority.join("refused").join(prefix),
             synced: authority.join("synced").join(prefix),
             message_claims: authority.join("message-claims").join(prefix),
+            definitions: None,
+            follow: None,
+            follow_known: true,
+            known: true,
         }
+    }
+
+    /// [`Place::new`] on the machine configured in `config`, whose own herds
+    /// and `follow` say which of the authority's it follows. With no `key`,
+    /// as where a sandbox hides the pairing, it knows none it follows. A
+    /// `config.toml` that can't be read leaves every herd followed.
+    pub fn of(state: &Path, config: &Path, key: Option<&[u8; 32]>) -> Self {
+        Place {
+            known: key.is_some(),
+            ..Place::new(state, key.unwrap_or(&[0; 32])).configured(config)
+        }
+    }
+
+    /// [`Place::of`] from the environment: this machine's place on the authority it joined.
+    pub fn from_env() -> Result<Self> {
+        let config = crate::herd::config_dir_from_env().context(crate::dirs::Unset::Config)?;
+        let state = crate::authority::state_dir_from_env()?;
+        let key = crate::serve::pairing_key(&config).ok();
+        Ok(Place::of(&state, &config, key.as_ref()))
+    }
+
+    fn configured(self, config: &Path) -> Self {
+        let file = crate::config::read(&config.join("config.toml"));
+        Place {
+            definitions: Some(Arc::new(FileHerds::new(config))),
+            follow_known: file.is_ok(),
+            follow: file.ok().and_then(|file| file.follow).map(Arc::new),
+            ..self
+        }
+    }
+
+    /// Whether `config.toml`'s `follow` lets this machine follow `herd`.
+    pub fn may_follow(&self, herd: &str) -> bool {
+        self.follow.as_ref().is_none_or(|only| only.contains(herd))
+    }
+
+    /// Whether a herd file here defines `herd`.
+    pub fn defines(&self, herd: &str) -> bool {
+        // One that can't be told is there, so nothing of it is published.
+        let there = |herds: &Arc<FileHerds>| herds.present(herd).unwrap_or(true);
+        crate::herd::is_name(herd) && self.definitions.as_ref().is_some_and(there)
+    }
+
+    /// Whether this machine follows `herd` on the authority (D508). Of a
+    /// followed herd and a herd file here sharing a name, the one this
+    /// machine had first is used: a sync saves no cursor for a herd already
+    /// defined here, so a saved one means the followed herd came first.
+    pub fn follows(&self, herd: &str) -> bool {
+        let saved = || crate::herd::is_name(herd) && self.cursor(herd).exists();
+        self.known
+            && self.may_follow(herd)
+            && saved()
+            && !(self.defines(herd) && self.load(herd).is_some_and(|s| s.removed()))
+    }
+
+    /// Whether a sync reads `herd`, which the authority lists: one followed
+    /// already, or a new one no herd file here had first.
+    pub fn takes(&self, herd: &str) -> bool {
+        self.may_follow(herd) && (self.follows(herd) || !self.defines(herd))
+    }
+
+    /// Stops following each herd defined here too that the authority, which
+    /// lists `listed`, no longer has or `follow` leaves out, so the herd file
+    /// here is used from then on.
+    fn forget_unlisted(&self, listed: &[String]) -> Result<()> {
+        for herd in self.private_herds() {
+            self.forget_unfollowed(&herd)?;
+        }
+        for herd in self.saved()?.keys() {
+            if self.defines(herd) && !listed.contains(herd) {
+                self.forget(herd)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the copy of `herd` kept from when this machine followed it, if
+    /// `follow` now leaves it out, so a herd here of that name came first.
+    pub fn forget_unfollowed(&self, herd: &str) -> Result<()> {
+        match self.follow_known && !self.may_follow(herd) && self.cursor(herd).exists() {
+            true => self.forget(herd),
+            false => Ok(()),
+        }
+    }
+
+    fn forget(&self, herd: &str) -> Result<()> {
+        let cursor = self.cursor(herd);
+        fs::remove_file(&cursor).with_context(|| format!("remove {}", cursor.display()))
+    }
+
+    /// Whether `herd` is this machine's own, which nobody else sees (D508):
+    /// defined here and not followed, or left in its ledger by a herd file
+    /// since removed, which no authority ever listed here.
+    pub fn is_private(&self, herd: &str) -> bool {
+        !self.follows(herd) && (self.defines(herd) || (self.known && !self.ever_followed(herd)))
+    }
+
+    /// Whether `record` is a private herd's member's, or in no herd.
+    pub fn is_private_member(&self, record: &AgentRecord) -> bool {
+        (record.herd.as_deref()).is_none_or(|herd| self.is_private(herd))
+    }
+
+    /// The herds defined here that are this machine's own, sorted.
+    pub fn private_herds(&self) -> Vec<String> {
+        let names = self.definitions.as_ref().and_then(|h| h.names().ok());
+        let mut names = names.unwrap_or_default();
+        names.retain(|herd| self.is_private(herd));
+        names
+    }
+
+    /// Whether this process could read the pairing that says which herds it
+    /// follows; a sandbox written before the join hides it.
+    pub fn knows_its_authority(&self) -> bool {
+        self.known
+    }
+
+    /// Whether `config.toml`'s `follow` lets this machine follow any herd.
+    pub fn follows_any(&self) -> bool {
+        self.known && self.follow.as_ref().is_none_or(|only| !only.is_empty())
+    }
+
+    /// The herds of `listed`, an authority's, that this machine would follow
+    /// but for a herd file here of the same name.
+    pub fn clashes(&self, listed: &[String]) -> Vec<String> {
+        let clashing = |herd: &&String| self.may_follow(herd) && self.defines(herd);
+        listed.iter().filter(clashing).cloned().collect()
+    }
+
+    /// Each name both a herd file here and a herd of the authority's have,
+    /// among those followed and those it now lists as `listed`, sorted.
+    pub fn clashing(&self, listed: &[String]) -> Vec<Clash> {
+        let mut herds: BTreeSet<String> = self.clashes(listed).into_iter().collect();
+        let followed = self.followed_herds().into_iter();
+        herds.extend(followed.filter(|herd| self.defines(herd)));
+        let clash = |herd: String| Clash {
+            file: self.defined_in(&herd),
+            follows: self.follows(&herd),
+            herd,
+        };
+        herds.into_iter().map(clash).collect()
+    }
+
+    /// The herd file here that defines `herd`, as messages name it.
+    pub fn defined_in(&self, herd: &str) -> PathBuf {
+        let file = self.definitions.as_ref().map(|h| h.location(herd));
+        file.and_then(Result::ok).unwrap_or_else(|| herd.into())
+    }
+
+    /// The herds followed, as last synced, sorted.
+    pub fn followed_herds(&self) -> Vec<String> {
+        self.saved()
+            .map_or(vec![], |saved| saved.into_keys().collect())
+    }
+
+    /// The followed herd with a member `name`, as last synced.
+    pub fn herd_of(&self, name: &str) -> Result<Option<String>> {
+        let has = |synced: &Synced| !synced.state["ledger"][name].is_null();
+        let mut saved = self.saved()?.into_iter();
+        Ok(saved.find(|(_, synced)| has(synced)).map(|(herd, _)| herd))
+    }
+
+    /// Whether followed herd `herd` has a member `name`, as last synced.
+    pub fn has_member(&self, herd: &str, name: &str) -> bool {
+        let synced = self.follows(herd).then(|| self.load(herd)).flatten();
+        synced.is_some_and(|synced| !synced.state["ledger"][name].is_null())
+    }
+
+    /// Drops the copies kept from an earlier join to this authority of the
+    /// herds defined here, which came after it.
+    pub fn forget_defined(&self) -> Result<()> {
+        let names = match &self.definitions {
+            Some(herds) => herds.names()?,
+            None => vec![],
+        };
+        for herd in names.iter().filter(|herd| self.cursor(herd).exists()) {
+            self.forget(herd)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `herd`, which no herd file here defines, was synced from an
+    /// authority this machine joined other than this one.
+    pub fn left_behind(&self, herd: &str) -> bool {
+        self.synced_from(herd, |authority| authority != self.cursors) && !self.defines(herd)
+    }
+
+    /// Whether this machine synced `herd` from any authority it was ever paired with.
+    fn ever_followed(&self, herd: &str) -> bool {
+        self.synced_from(herd, |_| true)
+    }
+
+    /// Whether this machine synced `herd` from an authority whose cursors' folder is `among` these.
+    fn synced_from(&self, herd: &str, among: impl Fn(&Path) -> bool) -> bool {
+        let authorities = self.cursors.parent().and_then(|dir| fs::read_dir(dir).ok());
+        let authorities = authorities.into_iter().flatten().flatten();
+        let mut authorities = authorities.map(|dir| dir.path()).filter(|dir| among(dir));
+        crate::herd::is_name(herd) && authorities.any(|dir| dir.join(herd).exists())
     }
 
     fn save_synced(&self, at: SystemTime) -> Result<()> {
@@ -248,6 +463,14 @@ impl Place {
     pub fn save(&self, herd: &str, synced: &Synced) -> Result<()> {
         write_replacing(&self.cursor(herd), &serde_json::to_string(synced)?)
     }
+}
+
+/// A herd file here and a herd on the authority with one name between them.
+pub struct Clash {
+    pub herd: String,
+    pub file: PathBuf,
+    /// Whether the followed one came first, so the file is left unused.
+    pub follows: bool,
 }
 
 /// One watcher's cursor per herd: the last `seq` its watch woke on or passed.
@@ -379,7 +602,20 @@ impl JoinedAuthority {
     /// Reads `log` into this machine's state dir, as [`JoinedAuthority::reading`].
     pub fn from_env(log: Result<Arc<dyn HerdLog>, TokenHidden>, key: &[u8; 32]) -> Result<Self> {
         let state = crate::authority::state_dir_from_env()?;
-        Ok(Self::reading(log, &state, key))
+        let config = crate::herd::config_dir_from_env().context(crate::dirs::Unset::Config)?;
+        Ok(Self::reading(log, &state, key).configured(&config))
+    }
+
+    /// This, following only the herds the machine configured in `config`
+    /// does, as [`Place::of`] tells them.
+    pub fn configured(mut self, config: &Path) -> Self {
+        self.configure(config);
+        self
+    }
+
+    /// Takes up what `config`'s `config.toml` and herd files say now.
+    pub fn configure(&mut self, config: &Path) {
+        self.place = self.place.clone().configured(config);
     }
 
     fn log(&self) -> Result<Arc<dyn HerdLog>> {
@@ -471,8 +707,12 @@ impl JoinedAuthority {
     pub fn sync(&mut self) -> Result<Option<String>> {
         let log = self.log()?;
         let listing = log.listing().context("list the authority's herds")?;
+        self.place.forget_unlisted(&listing.herds)?;
         let mut herds = BTreeMap::new();
         for herd in listing.herds {
+            if !self.place.takes(&herd) {
+                continue;
+            }
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
             let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
             let read = || format!("read {herd} from the authority");
@@ -668,14 +908,14 @@ impl SyncedPaused {
         let names: std::io::Result<Vec<String>> = names.collect();
         Ok(names?
             .into_iter()
-            .filter(|h| crate::herd::is_name(h))
+            .filter(|herd| self.0.follows(herd))
             .collect())
     }
 }
 
 impl Paused for SyncedPaused {
     fn read(&self, herd: &str) -> Reading {
-        if !crate::herd::is_name(herd) {
+        if !self.0.follows(herd) {
             return Reading::Unpaused;
         }
         let path = self.0.cursor(herd);
@@ -742,10 +982,7 @@ impl Place {
         };
         for entry in listed {
             let herd = entry.file_name().to_string_lossy().to_string();
-            if let Some(synced) = crate::herd::is_name(&herd)
-                .then(|| self.load(&herd))
-                .flatten()
-            {
+            if let Some(synced) = self.follows(&herd).then(|| self.load(&herd)).flatten() {
                 herds.insert(herd, synced);
             }
         }
@@ -813,11 +1050,12 @@ pub fn hosting(
     url: &str,
     members: Members,
 ) -> Result<EmbeddedAuthority> {
-    let mut fold = Place::new(dirs.state, key).fold(url_host(url), dirs.home)?;
+    let place = Place::of(dirs.state, dirs.config, Some(key));
+    let mut fold = place.fold(url_host(url), dirs.home)?;
     if members == Members::Own {
         fold.members.clear();
     }
-    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold))
+    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold).joined_at(&place))
 }
 
 /// The label of the herd's host whose authority `config_dir` pairs with.
@@ -1545,7 +1783,7 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
     if let Some(refused) = refused {
         out.stderr.push_str(&refused.line());
     }
-    for held in Outbox::in_state(&authority.state).held() {
+    for held in Outbox::following(authority.place.clone(), &authority.state).held() {
         out.stderr.push_str(&format!("{held}\n"));
     }
     Ok(out)

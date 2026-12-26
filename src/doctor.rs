@@ -1112,14 +1112,9 @@ fn readable_token_check(paths: &Paths) -> Option<Check> {
     }
     let device = crate::serve::token_members_could_read(config)?;
     let hosts = crate::config::hosted_authority(&crate::herd::config_file(paths));
-    // A joined machine's join refuses while it runs members (D211).
-    let (first, host) = match matches!(hosts, Ok(Some(_))) {
-        true => (
-            "quit each sandboxed member's Claude and run loopherd revive --name <name>, so its \
-             sandbox hides the new one",
-            "--host ",
-        ),
-        false => ("retire its members", ""),
+    let host = match matches!(hosts, Ok(Some(_))) {
+        true => "--host ",
+        false => "",
     };
     Some(warning(
         "authority token",
@@ -1128,8 +1123,9 @@ fn readable_token_check(paths: &Paths) -> Option<Check> {
              sandboxed members could read it and act as {device}"
         ),
         format!(
-            "replace it: {first}, then on the authority run loopherd authority devices to see \
-             whose {device} is, loopherd authority revoke {device} and loopherd authority pair \
+            "replace it: quit each sandboxed member's Claude and run loopherd revive --name <name>, \
+             so its sandbox hides the new one, then on the authority run loopherd authority devices \
+             to see whose {device} is, loopherd authority revoke {device} and loopherd authority pair \
              --person <that person>, here run the join command that prints with \
              {host}--device {device}, and restart loopherd host"
         ),
@@ -3599,6 +3595,28 @@ pub fn members_host_check(
         ),
         Err(e) => failure("host", format!("{e:#}"), "loopherd host".into()),
     })
+}
+
+/// On a machine joined to `url`: a herd of its own and one it follows, or
+/// would, that share a name, of which commands reach only one (D508 item 7).
+pub fn clash_check(url: &str, clash: &crate::joined::Clash) -> Check {
+    let (herd, file) = (&clash.herd, clash.file.display());
+    let unfollow = format!("leave {herd} out of `follow` in config.toml");
+    let (used, fix) = match clash.follows {
+        true => (
+            "the followed one is used, as this machine had it first, and the file is ignored",
+            format!("rename or remove {file}, or {unfollow}"),
+        ),
+        false => (
+            "this machine's own is used, as it had it first, and the authority's isn't followed",
+            format!("loopherd herd rename {herd} <name>, or {unfollow}"),
+        ),
+    };
+    failure(
+        &format!("herd {herd} clash"),
+        format!("{url} has a herd {herd}, and so does this machine, in {file}; {used}"),
+        fix,
+    )
 }
 
 /// On a machine whose `config.toml` serves an authority on `listen`: warns

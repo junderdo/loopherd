@@ -274,6 +274,14 @@ pub fn feed(
             skipped += 1;
             continue;
         }
+        if let Err(e) = ledger.refuse_mixed_runs(&name, Some(&req.herd)) {
+            if !e.is::<crate::ledger::MixedRuns>() {
+                return Err(e.context("ledger"));
+            }
+            lines.push(format!("skipped: {e}"));
+            skipped += 1;
+            continue;
+        }
         if let Some(lead) = &req.lead {
             let guard = crate::sandbox::Guard::new(paths.clone(), Some(lead.name.clone()));
             let refusal = guard

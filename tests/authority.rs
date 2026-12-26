@@ -523,6 +523,8 @@ fn a_member_that_cant_read_the_token_of_a_machine_that_never_synced_is_told_so()
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
+    // As a join that couldn't reach the herds leaves it.
+    std::fs::remove_dir_all(laptop.state().join("authority")).unwrap();
 
     for member in hidden_from_members(&laptop) {
         let out = member(&["reports"]).output().unwrap();
@@ -600,7 +602,8 @@ fn doctors_steps_replace_the_token_of(person: &str) {
     );
     assert_eq!(
         check["fix"],
-        "replace it: retire its members, then on the authority run loopherd authority devices to \
+        "replace it: quit each sandboxed member's Claude and run loopherd revive --name <name>, \
+         so its sandbox hides the new one, then on the authority run loopherd authority devices to \
          see whose laptop is, loopherd authority revoke laptop and loopherd authority pair \
          --person <that person>, here run the join command that prints with --device laptop, and \
          restart loopherd host"
@@ -805,10 +808,9 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 7] = [
+    let refused: [&[&str]; 6] = [
         &["restart", "lh-1"],
         &["view"],
-        &["init"],
         &["herd", "set", "alpha", "repo", "/x"],
         &["herd", "unset", "alpha", "max"],
         &["herd", "upgrade", "alpha"],
@@ -2534,4 +2536,242 @@ fn a_joined_watch_whose_no_start_mark_is_a_directory_warns_and_asks_of_every_lea
 
     assert_eq!(code, Some(0), "{out}{err}");
     assert_eq!(out, ALPHA_OVERDUE, "beta's was marked asked: {err}");
+}
+
+/// loopherd on `laptop` in a sandbox written before it joined, which hides
+/// the whole `authority` config dir and leaves the authority's state unwritable.
+#[cfg(unix)]
+fn in_bwrap_from_before_the_join(laptop: &Machine) -> Option<AsMember<'_>> {
+    let mut bwrap = vec!["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"];
+    let (config, state) = (laptop.config().join("authority"), laptop.state());
+    let (config, state) = (config.to_str().unwrap(), state.to_str().unwrap());
+    let shared = laptop.state().join("authority");
+    let shared = shared.to_str().unwrap();
+    bwrap.extend(["--tmpfs", config, "--bind", state, state]);
+    bwrap.extend(["--ro-bind", shared, shared]);
+    let bwrap: Vec<String> = bwrap.into_iter().map(String::from).collect();
+    let made = Command::new("bwrap").args(&bwrap).arg("true").output();
+    if !made.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: bwrap can't make a sandbox here");
+        return None;
+    }
+    Some(Box::new(move |args| {
+        let member = laptop.loopherd(args);
+        let mut command = Command::new("bwrap");
+        command.args(&bwrap).arg("--").arg(member.get_program());
+        command.args(member.get_args());
+        for (name, value) in member.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }))
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_join_leaves_a_private_herds_sandboxed_lead_and_worker_working() {
+    use std::io::Write;
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    let repo = laptop.0.path().join("r");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    let definition = format!("repo = {repo:?}\n[lead]\nprompt = \"lead\"\n");
+    std::fs::write(laptop.config().join("herds/mine.toml"), definition).unwrap();
+    std::fs::write(laptop.config().join("config.toml"), "host = \"laptop\"\n").unwrap();
+    let agents = r#"{"result": {"agents": [{"name": "lead-mine", "pane_id": "w1:p-lead", "tab_id": "w1:t1", "workspace_id": "w1", "agent_status": "working", "agent_session": {"value": "s-lead"}}, {"name": "my-1", "pane_id": "w1:p-1", "tab_id": "w1:t2", "workspace_id": "w1", "agent_status": "working", "agent_session": {"value": "s-1"}}]}}"#;
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{agents}' ;;\n  \"agent read\") echo 'running the tests' ;;\n  *) echo '{{\"result\": {{}}}}' ;;\nesac\n"
+        ),
+    );
+    let record = |name: &str, pane: &str, session: &str, role: Value| {
+        serde_json::json!({
+            "name": name, "pane_id": pane, "session_id": session, "repo": repo,
+            "worktree": null, "workspace": "w1", "prompt": "go", "prompt_sent": true,
+            "created": "2026-12-19T09:00:00Z", "role": role, "herd": "mine", "host": "laptop",
+            "socket": laptop.0.path().join("no-herdr.sock"),
+        })
+    };
+    let ledger = serde_json::json!({
+        "lead-mine": record("lead-mine", "w1:p-lead", "s-lead", "lead".into()),
+        "my-1": record("my-1", "w1:p-1", "s-1", Value::Null),
+    });
+    let requests = laptop.state().join("broker/lead-mine/requests");
+    std::fs::create_dir_all(&requests).unwrap();
+    std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    let broker =
+        || brokers::Broker::start(laptop.loopherd(&[]), &laptop.config(), "lead-mine", "mine");
+    let before_the_join = broker();
+
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (pin, typed) = (pin_in(&said), format!("{}\n", code_in(&said)));
+    let (said, err, code) = laptop.run(&["join", &url, "--pin", &pin], &typed);
+    assert_eq!(code, Some(0), "{said}{err}");
+
+    let Some(member) = in_bwrap_from_before_the_join(&laptop) else {
+        return;
+    };
+    let run = |pane: &str, args: &[&str], stdin: &str| {
+        let mut command = member(args);
+        command.env("HERDR_PANE_ID", pane);
+        let mut child = (command.stdin(Stdio::piped()).stdout(Stdio::piped()))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(0), "{pane} {args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let shared = || {
+        let mut files = vec![];
+        let mut dirs = vec![laptop.state().join("authority")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => files.push(std::fs::read_to_string(&path).unwrap()),
+                }
+            }
+        }
+        files.concat()
+    };
+    for (pane, member, session) in [
+        ("w1:p-1", "my-1", "s-1"),
+        ("w1:p-lead", "lead-mine", "s-lead"),
+    ] {
+        run(pane, &["report", "--kind", "done", "secret-words"], "");
+        run(pane, &["handoff"], "step 3\n");
+        let handoff = laptop.state().join(format!("handoffs/{member}/handoff.md"));
+        assert!(handoff.exists());
+        for (hook, event) in [("stop-hook", "Stop"), ("session-hook", "SessionStart")] {
+            let input = serde_json::json!({
+                "session_id": session, "hook_event_name": event, "stop_hook_active": false,
+                "source": "startup", "background_tasks": [], "session_crons": [],
+            });
+            run(pane, &[hook], &input.to_string());
+        }
+        let mailbox = laptop
+            .state()
+            .join(format!("reports/{member}/mailbox.jsonl"));
+        let mailbox = std::fs::read_to_string(mailbox).unwrap();
+        assert!(mailbox.contains("secret-words"), "{mailbox}");
+        assert!(mailbox.contains("\"kind\":\"stop\""), "{mailbox}");
+    }
+    let read = || run("w1:p-lead", &["read", "my-1"], "");
+    assert_eq!(read(), "running the tests\n");
+    drop(before_the_join);
+    let _after_the_join = broker();
+    assert_eq!(read(), "running the tests\n");
+    run("w1:p-lead", &["retire", "my-1"], "");
+    let ledger = read_json(&laptop.state().join("ledger.json"));
+    assert_eq!(ledger["my-1"]["retired"], true);
+
+    let shared = shared();
+    assert!(!shared.contains("secret-words"), "{shared}");
+    assert!(!shared.contains("my-1"), "{shared}");
+}
+
+#[test]
+fn a_herd_of_the_authoritys_made_after_one_here_of_its_name_isnt_followed_and_doctor_says_so() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    let file = laptop.config().join("herds").join("beta.toml");
+    std::fs::write(&file, "repo = \"/laptops\"\n").unwrap();
+    std::fs::write(desktop.config().join("herds/beta.toml"), "repo = \"/r\"\n").unwrap();
+
+    let start = Instant::now();
+    let detail = loop {
+        let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+        let checks: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {err}"));
+        let mut all = checks["checks"].as_array().unwrap().iter();
+        if let Some(clash) = all.find(|check| check["name"] == "herd beta clash") {
+            assert_eq!(clash["status"], "failure");
+            break clash["detail"].as_str().unwrap().to_string();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{out}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(detail.contains(&url), "{detail}");
+    assert!(detail.contains(&file.display().to_string()), "{detail}");
+    assert!(detail.contains("this machine's own is used"), "{detail}");
+    let got = laptop.run_loopherd(&["herd", "get", "beta", "repo"], "");
+    assert_eq!(got, ("\"/laptops\"\n".into(), String::new(), Some(0)));
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("/laptops") && out.contains("alpha"), "{out}");
+    assert_eq!(out.matches("beta  ").count(), 1, "{out}");
+}
+
+#[test]
+fn reports_naming_members_of_a_private_and_a_followed_herd_reads_each_from_its_own() {
+    let desktop = desktop_with_a_herd();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    members["lh-2"] = members["lh-1"].clone();
+    members["lh-2"]["name"] = "lh-2".into();
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    report_of(&desktop, "lh-2", "done", "nobody asked");
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    std::fs::write(laptop.config().join("herds/mine.toml"), "repo = \"/r\"\n").unwrap();
+    for name in ["lh-1", "my-2"] {
+        members[name] = members["lh-2"].clone();
+        members[name]["name"] = name.into();
+        members[name]["herd"] = "mine".into();
+        report_of(&laptop, name, "done", &format!("private {name}"));
+    }
+    members.as_object_mut().unwrap().remove("lh-2");
+    std::fs::write(laptop.state().join("ledger.json"), members.to_string()).unwrap();
+    status_reaches_the_laptop(&laptop, &["alpha", "mine"]);
+
+    for (names, theirs, mine) in [
+        (["alpha/lh-1", "my-2"], "PR #7 is up", "private my-2"),
+        (["mine/lh-1", "alpha/lh-2"], "nobody asked", "private lh-1"),
+    ] {
+        let args = ["reports", names[0], names[1], "--all"];
+        let (out, err, code) = laptop.run_loopherd(&args, "");
+        assert_eq!(code, Some(0), "{names:?}: {err}");
+        for text in [
+            "PR #7 is up",
+            "nobody asked",
+            "private my-2",
+            "private lh-1",
+        ] {
+            let asked = [theirs, mine].contains(&text);
+            assert_eq!(out.contains(text), asked, "{names:?} {text}: {out}");
+        }
+    }
+}
+
+/// Waits until `status` on `laptop` lists `herds`, ten seconds at most.
+fn status_reaches_the_laptop(laptop: &Machine, herds: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let (out, err, _) = laptop.run_loopherd(&["status"], "");
+        if herds.iter().all(|herd| out.contains(herd)) && out.contains("lh-2") {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

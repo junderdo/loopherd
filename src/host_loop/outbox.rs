@@ -16,20 +16,36 @@ use crate::authority::Authority;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
 use crate::herdr::Agent;
-use crate::joined::{Synced, write_replacing, write_replacing_flushed};
+use crate::joined::{Place, Synced, write_replacing, write_replacing_flushed};
 use crate::lock::{self, Lock};
 
 /// `$STATE/authority/outbox/`: per herd, `<herd>.jsonl` holds the queued
 /// writes and `<herd>.queued` the state they bring the authority to.
 pub struct Outbox {
     dir: PathBuf,
+    /// Which herds this machine follows, the only ones queued or sent (D508); a test's is every one.
+    place: Option<Place>,
 }
 
 impl Outbox {
+    #[cfg(test)]
     pub fn in_state(state: &Path) -> Self {
         Outbox {
             dir: state.join("authority").join("outbox"),
+            place: None,
         }
+    }
+
+    /// The outbox in `state` of the herds `place` follows.
+    pub fn following(place: Place, state: &Path) -> Self {
+        Outbox {
+            dir: state.join("authority").join("outbox"),
+            place: Some(place),
+        }
+    }
+
+    fn follows(&self, herd: &str) -> bool {
+        self.place.as_ref().is_none_or(|place| place.follows(herd))
     }
 
     /// Queues the host verbs that bring each herd's members hosted here, as
@@ -43,13 +59,18 @@ impl Outbox {
     ) -> Result<()> {
         let ledger = authority.ledger();
         let label = ledger.host().context("this machine has no host label")?;
+        let members = || -> Result<BTreeSet<String>> {
+            let entries = ledger.entries()?.into_values();
+            let own = entries.filter(|r| r.host.as_deref() == Some(label));
+            let herds = own.filter_map(|r| r.herd);
+            Ok(herds.filter(|herd| self.follows(herd)).collect())
+        };
+        // A machine that runs no member of a followed herd makes no outbox.
+        if members()?.is_empty() && !self.dir.exists() {
+            return Ok(());
+        }
         let _held = self.lock()?;
-        let entries = ledger.entries()?;
-        let mut herds: BTreeSet<String> = entries
-            .values()
-            .filter(|r| r.host.as_deref() == Some(label))
-            .filter_map(|r| r.herd.clone())
-            .collect();
+        let mut herds = members()?;
         // A herd whose members here all left the ledger still owes their removal.
         herds.extend(self.herds_with(".queued")?);
         let observer = herd_state::Observer::new(authority, home)?;
@@ -430,7 +451,10 @@ impl Outbox {
         let mut herds = vec![];
         for entry in listed {
             let name = entry?.file_name().to_string_lossy().to_string();
-            if let Some(herd) = name.strip_suffix(suffix) {
+            // A followed herd's writes wait here even before it is first synced.
+            if let Some(herd) = name.strip_suffix(suffix)
+                && self.place.as_ref().is_none_or(|place| place.takes(herd))
+            {
                 herds.push(herd.to_string());
             }
         }
@@ -790,7 +814,6 @@ impl WriteIds {
 mod tests {
     use super::*;
     use crate::authority::EmbeddedAuthority;
-    use crate::joined::Place;
     use crate::ledger::AgentRecord;
 
     fn hosting(root: &Path) -> EmbeddedAuthority {

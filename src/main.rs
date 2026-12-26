@@ -825,7 +825,10 @@ enum AuthorityAction {
         /// asked for only once the certificate matches.
         #[arg(long, value_name = "SHA256")]
         pin: Option<String>,
-        /// The name the authority lists this machine under; defaults to its hostname.
+        /// The name the authority lists this machine under, and its members'
+        /// host label; defaults to the label it has, `host` in config.toml or
+        /// its hostname. Another one is refused while unretired members carry
+        /// the label.
         #[arg(long)]
         device: Option<String>,
         /// Host this machine's herds on the authority instead: keep them here,
@@ -1250,7 +1253,7 @@ fn run() -> ExitCode {
             }
         };
     }
-    let Some(command) = cli.command else {
+    let Some(mut command) = cli.command else {
         Cli::command()
             .error(
                 ErrorKind::MissingSubcommand,
@@ -1259,6 +1262,35 @@ fn run() -> ExitCode {
             .exit();
     };
     let joined = joined_url();
+    let route = match own_or_followed(&mut command, joined.as_ref()) {
+        Ok(route) => route,
+        Err(e) => {
+            eprintln!("loopherd {}: {e:#}", member_command(&command));
+            return ExitCode::FAILURE;
+        }
+    };
+    // Asked of every member here, as the herd a command is about may not be its caller's.
+    let hides_some = !matches!(route, Route::Joined)
+        || (hosts_members(&command).is_some() && names_members(&mut command));
+    if joined.is_some()
+        && hides_some
+        && let Some((name, why)) = refused_to_leads(&command)
+        && let Ok(everyone) = EmbeddedAuthority::from_env()
+        && !(matches!(command, Command::Update { .. }) && own_lead_installs(&everyone))
+        && let Err(e) = refuse_from_lead(&everyone, why, by_pane(&command), ledger_free(&command))
+    {
+        eprintln!("loopherd {name}: {e:#}");
+        return ExitCode::FAILURE;
+    }
+    let (joined, own) = match route {
+        Route::Joined => (joined, None),
+        Route::Own(own) => (None, Some(own)),
+        Route::Both(own, sides) => {
+            let url = joined.expect("only a joined machine follows herds").url;
+            let (name, result) = own_then_followed(command, *own, &sides, &url);
+            return finish(name, result);
+        }
+    };
     if let Some(joined) = &joined
         && let Some((name, result)) = run_joined(&command, &joined.url)
     {
@@ -1276,9 +1308,17 @@ fn run() -> ExitCode {
             command,
             Command::Feed { .. } | Command::Tell { .. } | Command::Read { .. }
         );
-    let authority = match &hosting {
-        Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
-        None => EmbeddedAuthority::from_env(),
+    let authority = match (&hosting, own) {
+        (_, Some(own)) => Ok(*own),
+        (Some((joined, members)), _) if names_members(&mut command) => {
+            hosting_followed(&joined.url, *members)
+        }
+        (Some((joined, members)), _) => match joined::hosting_from_env(&joined.url, *members) {
+            // A followed herd's copy that can't be read stops no private member's hooks.
+            Err(e) if is_hook(&command) => private_from_env().map_err(|_| e),
+            hosting => hosting,
+        },
+        (None, _) => EmbeddedAuthority::from_env(),
     }
     .context("ledger");
     // Hooks stayed silent on a joined machine before it hosted members, and still do without a pairing.
@@ -1542,6 +1582,423 @@ fn finish(command: &str, result: Result<i32>) -> ExitCode {
     }
 }
 
+/// Whose stores a command runs on, which its herd or member decides, never
+/// the machine (D508).
+enum Route {
+    /// As on a machine joined to an authority, or on any machine that isn't.
+    Joined,
+    /// This machine's own stores, as on an embedded machine, for a private herd.
+    Own(Box<EmbeddedAuthority>),
+    /// This machine's own herds, then the followed ones: a command that names
+    /// no herd, or `reports` naming members of both, each then with its side.
+    Both(Box<EmbeddedAuthority>, Vec<Side>),
+}
+
+/// Routes `command`, first turning each `<herd>/<member>` it names into the
+/// member; fails for a name both a private and a followed herd have.
+fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<Route> {
+    if joined.is_none() {
+        let own = |name: &str| -> Result<Option<ledger::AgentRecord>> {
+            let ledger = EmbeddedAuthority::from_env()?;
+            Ok(ledger.ledger().entries()?.remove(name))
+        };
+        for name in member_names(command) {
+            if let Some((herd, member)) = name.split_once('/') {
+                let found = own(member)?.is_some_and(|r| r.herd.as_deref() == Some(herd));
+                if !found {
+                    bail!("herd {herd} has no member {member} here");
+                }
+                *name = member.to_string();
+            }
+        }
+        return Ok(Route::Joined);
+    }
+    // Without either dir nothing here is known to be private.
+    let (Ok(place), Ok(own)) = (joined::Place::from_env(), EmbeddedAuthority::from_env()) else {
+        return Ok(Route::Joined);
+    };
+    let entries = own.ledger().entries().unwrap_or_default();
+    let is_own = |herd: &str| {
+        let of = |r: &ledger::AgentRecord| r.herd.as_deref() == Some(herd);
+        place.is_private(herd) && (place.defines(herd) || entries.values().any(of))
+    };
+    let private = |name: &str| {
+        let record = entries.get(name);
+        record.is_some_and(|r| place.is_private_member(r))
+    };
+    let own = own.joined_at(&place);
+    let whole = |own: EmbeddedAuthority| Ok(Route::Own(Box::new(own)));
+    if is_hook(command) {
+        // It finds its own member, whose herd says what is queued. Only a
+        // sandbox from before the join, or a lost pairing, hides which that is.
+        return match place.knows_its_authority() {
+            true => Ok(Route::Joined),
+            false => whole(own.private_only(&place)),
+        };
+    }
+    if matches!(
+        command,
+        Command::Report { as_name: None, .. } | Command::Handoff
+    ) {
+        return match caller(&own).is_some_and(|name| private(&name)) {
+            true => whole(own),
+            false => Ok(Route::Joined),
+        };
+    }
+    // Whatever a private herd's lead runs is its herd's, as on an embedded machine.
+    let lead = || own_lead(&own).map(|found| found.lead().to_string());
+    if asks_whose_pane(command)
+        && let Some(lead) = lead()
+    {
+        let side = match private(&lead) {
+            true => Side::Own,
+            false => Side::Followed,
+        };
+        for name in member_names(command) {
+            if let Some((herd, _)) = name.split_once('/') {
+                let herd = herd.to_string();
+                if pick_member(name, &place, &entries)? != side {
+                    bail!("refused: {herd} isn't this lead's herd");
+                }
+            }
+        }
+        return match private(&lead) {
+            true => whole(own),
+            false => Ok(Route::Joined),
+        };
+    }
+    let mut sides = vec![];
+    for name in member_names(command) {
+        sides.push(pick_member(name, &place, &entries)?);
+    }
+    if !sides.is_empty() {
+        return match (sides.contains(&Side::Own), sides.contains(&Side::Followed)) {
+            (true, false) => whole(own),
+            (true, true) => Ok(Route::Both(Box::new(own.private_only(&place)), sides)),
+            _ => Ok(Route::Joined),
+        };
+    }
+    let command: &Command = command;
+    let herd = match command {
+        Command::Add(args) => Some(&args.herd),
+        Command::Lead(args) => Some(&args.herd),
+        Command::Feed { herd, .. } | Command::MergeGuard { herd } => Some(herd),
+        Command::Pause { herds, .. } | Command::Resume { herds } => herds.herd.as_ref(),
+        Command::Reports { herd, .. } | Command::Stats { herd, .. } => herd.as_ref(),
+        Command::Herd { action } => match action {
+            HerdAction::Get { herd, .. }
+            | HerdAction::Set { herd, .. }
+            | HerdAction::Unset { herd, .. }
+            | HerdAction::Remove { herd, .. } => Some(herd),
+            HerdAction::Upgrade { herd } => herd.as_ref(),
+            HerdAction::Rename { old, .. } => Some(old),
+        },
+        _ => None,
+    };
+    if let Some(herd) = herd {
+        return match is_own(herd) {
+            true => whole(own),
+            false => Ok(Route::Joined),
+        };
+    }
+    match command {
+        // A new herd starts private.
+        Command::Init(_) => return whole(own),
+        // A lead's broker and waiters serve its herd alone.
+        Command::Broker { lead: name, .. }
+        | Command::LandWait { lead: name, .. }
+        | Command::RestartWait { name }
+            if private(name) =>
+        {
+            return whole(own);
+        }
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, .. },
+        } if !split.is_empty() && split.iter().all(|herd| is_own(herd)) => return whole(own),
+        Command::Watch { herds, .. } if !herds.is_empty() => {
+            let (mine, theirs): (Vec<&String>, Vec<&String>) =
+                herds.iter().partition(|herd| is_own(herd));
+            return match (mine.is_empty(), theirs.is_empty()) {
+                (false, true) => whole(own),
+                (false, false) => bail!(
+                    "refused: one watch can't cover both this machine's own herds ({}) and the \
+                     others ({}); watch them separately",
+                    joined_names(&mine),
+                    joined_names(&theirs)
+                ),
+                _ => Ok(Route::Joined),
+            };
+        }
+        _ => {}
+    }
+    if place.private_herds().is_empty() {
+        return Ok(Route::Joined);
+    }
+    let own = own.private_only(&place);
+    match command {
+        Command::Herds { .. }
+        | Command::Status { .. }
+        | Command::Reports { .. }
+        | Command::Stats { .. } => match place.follows_any() {
+            true => Ok(Route::Both(Box::new(own), vec![])),
+            false => whole(own),
+        },
+        Command::Watch { .. }
+        | Command::View { .. }
+        | Command::Herd {
+            action: HerdAction::Upgrade { .. },
+        } => whole(own),
+        Command::Pause { .. } | Command::Resume { .. } => {
+            let left = place.followed_herds();
+            if !left.is_empty() {
+                eprintln!(
+                    "left alone, as other machines publish them: {}",
+                    left.join(", ")
+                );
+            }
+            whole(own)
+        }
+        Command::Revive { .. } => Ok(Route::Both(Box::new(own), vec![])),
+        _ => Ok(Route::Joined),
+    }
+}
+
+fn joined_names(names: &[&String]) -> String {
+    let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+    names.join(", ")
+}
+
+/// The member this process runs as: its lead, else its pane's.
+fn caller(own: &EmbeddedAuthority) -> Option<String> {
+    if let Some(lead) = own_lead(own) {
+        return Some(lead.lead().to_string());
+    }
+    let (pane, socket) = (own_pane()?, socket_from_env());
+    let ledger = own.ledger();
+    let entries = ledger.entries().ok()?;
+    let found = report::member_of_own_pane(
+        &entries,
+        &pane,
+        &own_lineage(),
+        socket.as_deref(),
+        ledger.host(),
+    );
+    found.map(|record| record.name.clone())
+}
+
+/// Whether `command`, run in a lead's pane, is about that lead's herd.
+fn asks_whose_pane(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Add(_)
+            | Command::Feed { .. }
+            | Command::Gate { .. }
+            | Command::Land { .. }
+            | Command::Prompt { .. }
+            | Command::Read { .. }
+            | Command::Release { .. }
+            | Command::Reports { .. }
+            | Command::Restart { .. }
+            | Command::Retire { .. }
+            | Command::Status { .. }
+            | Command::Tell { .. }
+            | Command::Watch { .. }
+    )
+}
+
+/// The members `command` names, each as `<member>` or `<herd>/<member>`.
+fn member_names(command: &mut Command) -> Vec<&mut String> {
+    match command {
+        Command::Retire { name, .. }
+        | Command::Release { name, .. }
+        | Command::Prompt { name, .. }
+        | Command::Tell { name, .. }
+        | Command::Read { name, .. }
+        | Command::BrokerRestart { lead: name } => vec![name],
+        Command::Revive {
+            name: Some(name), ..
+        }
+        | Command::Restart {
+            name: Some(name), ..
+        }
+        | Command::Report {
+            as_name: Some(name),
+            ..
+        } => vec![name],
+        Command::Reports { names, .. } => names.iter_mut().collect(),
+        _ => vec![],
+    }
+}
+
+fn names_members(command: &mut Command) -> bool {
+    !member_names(command).is_empty()
+}
+
+/// How `command`, which names a member, is typed.
+fn member_command(command: &Command) -> &'static str {
+    match command {
+        Command::Retire { .. } => "retire",
+        Command::Release { .. } => "release",
+        Command::Prompt { .. } => "prompt",
+        Command::Tell { .. } => "tell",
+        Command::Read { .. } => "read",
+        Command::BrokerRestart { .. } => "broker-restart",
+        Command::Revive { .. } => "revive",
+        Command::Restart { .. } => "restart",
+        Command::Report { .. } => "report",
+        Command::Reports { .. } => "reports",
+        Command::Watch { .. } => "watch",
+        _ => "command",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Own,
+    Followed,
+}
+
+/// Whose member `name` is, once a `<herd>/<member>` in it is cut to the
+/// member; fails when a private and a followed herd both have one so named.
+fn pick_member(
+    name: &mut String,
+    place: &joined::Place,
+    entries: &std::collections::BTreeMap<String, ledger::AgentRecord>,
+) -> Result<Side> {
+    if let Some((herd, member)) = name.split_once('/') {
+        let here = entries.get(member).filter(|r| !place.is_private_member(r));
+        let here = match place.follows(herd) {
+            // The copy may not show this machine's newest member yet, nor that a name moved herds.
+            true => here.map_or_else(
+                || place.has_member(herd, member),
+                |r| r.herd.as_deref() == Some(herd),
+            ),
+            false => (entries.get(member)).is_some_and(|r| r.herd.as_deref() == Some(herd)),
+        };
+        let side = match (here, place.follows(herd)) {
+            (true, true) => Side::Followed,
+            (true, false) => Side::Own,
+            (false, true) => bail!(
+                "herd {herd} has no member {member}, as last synced; `loopherd status` syncs it"
+            ),
+            (false, false) => bail!("herd {herd} has no member {member} here"),
+        };
+        *name = member.to_string();
+        return Ok(side);
+    }
+    let Some(own) = entries.get(name).filter(|r| place.is_private_member(r)) else {
+        return Ok(Side::Followed);
+    };
+    if let (Some(mine), Some(theirs)) = (&own.herd, place.herd_of(name)?) {
+        bail!(
+            "refused: both {mine}, a herd of this machine's own, and {theirs}, which it follows, \
+             have a member {name}; name it {mine}/{name} or {theirs}/{name}"
+        );
+    }
+    Ok(Side::Own)
+}
+
+/// [`joined::hosting_from_env`] without this machine's private herds'
+/// members, for a command naming a followed herd's.
+fn hosting_followed(url: &str, members: joined::Members) -> Result<EmbeddedAuthority> {
+    let hosting = joined::hosting_from_env(url, members)?;
+    Ok(hosting.followed_only(&joined::Place::from_env()?))
+}
+
+/// This machine's stores of its private herds alone.
+fn private_from_env() -> Result<EmbeddedAuthority> {
+    let place = joined::Place::from_env()?;
+    Ok(EmbeddedAuthority::from_env()?.private_only(&place))
+}
+
+/// Runs `command` on `own`, this machine's own herds, as an embedded machine
+/// does, then on the followed ones, as a machine joined to `url` does.
+/// Whatever stops the second leaves the first's output out. `sides` says whose
+/// each member `command` names is; it has one of each, or names none.
+fn own_then_followed(
+    mut command: Command,
+    mut own: EmbeddedAuthority,
+    sides: &[Side],
+    url: &str,
+) -> (&'static str, Result<i32>) {
+    if let Command::Revive {
+        dry_run,
+        startup,
+        same_workspace,
+        ..
+    } = command
+    {
+        let mut revive = || {
+            let mine = run_revive(&mut own, dry_run, None, startup, same_workspace)?;
+            let mut hosting = hosting_followed(url, joined::Members::Every)?;
+            if hosting.with_own_members().ledger().entries()?.is_empty() {
+                return Ok(mine);
+            }
+            let theirs = run_revive(&mut hosting, dry_run, None, startup, same_workspace)?;
+            queue_host_writes(&hosting)?;
+            Ok(mine.max(theirs))
+        };
+        return ("revive", revive());
+    }
+    if let Command::Status {
+        all,
+        strays,
+        json: true,
+    } = command
+    {
+        let options = Options { all, strays };
+        return ("status", status_json_of_both(&own, options));
+    }
+    if let Command::Stats {
+        since,
+        until,
+        json: true,
+        ..
+    } = command
+    {
+        let window = usage::Window { since, until };
+        return ("stats", stats_json_of_both(own, window));
+    }
+    let (name, mine) = match &mut command {
+        Command::Herds { settings } => ("herds", run_herds(&own, settings.clone())),
+        Command::Status { all, strays, .. } => {
+            ("status", run_status(&mut own, *all, *strays, false))
+        }
+        Command::Stats { since, until, .. } => {
+            let window = usage::Window {
+                since: *since,
+                until: *until,
+            };
+            ("stats", run_stats(Ok(own), None, window, false))
+        }
+        Command::Reports {
+            names,
+            all,
+            since,
+            tail,
+            ..
+        } => {
+            let of = |side: Side| -> Vec<String> {
+                let named = names.iter().zip(sides).filter(|(_, of)| **of == side);
+                named.map(|(name, _)| name.clone()).collect()
+            };
+            let (mine, theirs) = (of(Side::Own), of(Side::Followed));
+            *names = theirs;
+            (
+                "reports",
+                run_reports(&own, mine, None, *all, *since, *tail),
+            )
+        }
+        _ => unreachable!("only a command that names no herd runs on both"),
+    };
+    let mine = match mine {
+        Ok(code) => code,
+        Err(e) => return (name, Err(e)),
+    };
+    let (_, theirs) = run_joined(&command, url).expect("a listing runs on a joined machine");
+    (name, theirs.map(|theirs| theirs.max(mine)))
+}
+
 /// The authority this machine joined.
 struct JoinedUrl {
     url: String,
@@ -1733,7 +2190,9 @@ fn is_hook(command: &Command) -> bool {
 fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
     let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
     let own = authority.with_own_members();
-    host_loop::outbox::Outbox::in_state(own.local_paths().state).queue(&own, &home, None)
+    let outbox =
+        host_loop::outbox::Outbox::following(joined::Place::from_env()?, own.local_paths().state);
+    outbox.queue(&own, &home, None)
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
@@ -1741,7 +2200,6 @@ fn host_only(command: &Command) -> Option<&'static str> {
     Some(match command {
         Command::Restart { .. } => "restart",
         Command::View { .. } => "view",
-        Command::Init(_) => "init",
         Command::Herd { action } => match action {
             HerdAction::Set { .. } => "herd set",
             HerdAction::Unset { .. } => "herd unset",
@@ -1768,7 +2226,7 @@ fn restarts_here(command: &Command, url: &str) -> bool {
 
 /// Whether this machine hosts member `name`, joined to the authority at `url`.
 fn hosts_member(url: &str, name: &str) -> bool {
-    let Ok(authority) = joined::hosting_from_env(url, joined::Members::Own) else {
+    let Ok(authority) = hosting_followed(url, joined::Members::Own) else {
         return false;
     };
     let ledger = authority.ledger();
@@ -1972,6 +2430,9 @@ fn run_shepherd_reply(
     let known = pairing.log.herds().context("list the authority's herds")?;
     if !known.contains(herd) {
         bail!("{} has no herd {herd}", pairing.url);
+    }
+    if joined_url().is_some() && !joined::Place::from_env()?.takes(herd) {
+        bail!("refused: this machine doesn't follow herd {herd}");
     }
     let request = Request::ShepherdReply {
         message: *seq,
@@ -2360,6 +2821,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
         }
         HerdAction::Rename { old, new } => {
             let mut authority = authority?;
+            refuse_followed_name(&new)?;
             let stores = authority.clone();
             let ledger = authority.ledger_mut();
             for line in herd::rename(&paths, &CliHerdr, ledger, &stores, &old, &new)? {
@@ -2376,6 +2838,18 @@ fn paths_of(authority: &Result<EmbeddedAuthority>) -> Result<Paths> {
         Ok(authority) => Paths::of(authority),
         Err(_) => Paths::from_env(),
     }
+}
+
+/// The [`Paths`] that hold `herd`: `authority`'s, or this machine's own files
+/// for a private herd on a machine that follows others.
+fn paths_of_herd(authority: &EmbeddedAuthority, herd: Option<&str>) -> Result<Paths> {
+    if authority.ledger().joined()
+        && let Some(herd) = herd
+        && joined::Place::from_env()?.is_private(herd)
+    {
+        return Paths::of(&EmbeddedAuthority::from_env()?);
+    }
+    Paths::of(authority)
 }
 
 /// For a command that holds no authority.
@@ -2673,14 +3147,28 @@ fn run_status(
         };
         return run_op(authority, Some(&client), &op);
     }
-    let ledger = authority.ledger();
-    broker::refuse_unrouted(ledger, "status")?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
             color: std::io::stdout().is_terminal(),
         },
     };
+    let out = own_status(authority, Options { all, strays }, format)?;
+    print!("{}", out.stdout);
+    for line in out.stderr.lines() {
+        eprintln!("loopherd status: {line}");
+    }
+    Ok(out.code)
+}
+
+/// What `status` shows of the herds whose stores `authority` holds.
+fn own_status(
+    authority: &EmbeddedAuthority,
+    options: Options,
+    format: Format,
+) -> Result<status::Output> {
+    let ledger = authority.ledger();
+    broker::refuse_unrouted(ledger, "status")?;
     let pauses = pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -2697,14 +3185,14 @@ fn run_status(
         mailboxes: authority.mailboxes(),
         now: SystemTime::now(),
     };
-    let elsewhere = elsewhere();
+    let elsewhere = elsewhere(authority);
     let elsewhere = elsewhere.as_ref().map(|e| e as &dyn broker::Elsewhere);
-    let out = status::status(
+    status::status(
         &CliHerdr,
         ledger,
         &pauses,
         queues.as_ref(),
-        Options { all, strays },
+        options,
         format,
         Some(&subagents),
         &authority.watch_locks(),
@@ -2716,12 +3204,43 @@ fn run_status(
                 procs: &process::ProcFs,
             }),
         }),
-    )?;
-    print!("{}", out.stdout);
-    for line in out.stderr.lines() {
+    )
+}
+
+/// `status --json` of `own`'s herds and the followed ones, as one document.
+fn status_json_of_both(own: &EmbeddedAuthority, options: Options) -> Result<i32> {
+    let mine = own_status(own, options, Format::Json)?;
+    let theirs = joined_read_unsynced()
+        .and_then(|mut followed| joined::status(&mut followed, options, Format::Json))
+        .unwrap_or_else(|e| status::Output {
+            stdout: String::new(),
+            stderr: format!("{e:#}\n"),
+            code: 1,
+        });
+    print!("{}", merged_json(&mine.stdout, &theirs.stdout)?);
+    for line in mine.stderr.lines().chain(theirs.stderr.lines()) {
         eprintln!("loopherd status: {line}");
     }
-    Ok(out.code)
+    Ok(mine.code.max(theirs.code))
+}
+
+/// The JSON object `mine` with `theirs`' lists added to its own and the
+/// fields only `theirs` has; `theirs` may be empty.
+fn merged_json(mine: &str, theirs: &str) -> Result<String> {
+    use serde_json::{Map, Value};
+    let mut merged: Map<String, Value> = serde_json::from_str(mine)?;
+    if !theirs.trim().is_empty() {
+        for (key, value) in serde_json::from_str::<Map<String, Value>>(theirs)? {
+            match (merged.get_mut(&key), value) {
+                (Some(Value::Array(held)), Value::Array(more)) => held.extend(more),
+                (Some(_), _) => {}
+                (None, value) => {
+                    merged.insert(key, value);
+                }
+            }
+        }
+    }
+    Ok(serde_json::to_string_pretty(&merged)? + "\n")
 }
 
 fn run_stats(
@@ -2730,6 +3249,42 @@ fn run_stats(
     window: usage::Window,
     json: bool,
 ) -> Result<i32> {
+    let (out, warnings) = stats_of(authority, herd, window, json)?;
+    print!("{out}");
+    for warning in warnings {
+        eprintln!("loopherd stats: warning: {warning}");
+    }
+    Ok(0)
+}
+
+/// `stats --json` of `own`'s herds and the followed ones, as one document.
+fn stats_json_of_both(own: EmbeddedAuthority, window: usage::Window) -> Result<i32> {
+    let (mine, mut warnings) = stats_of(Ok(own), None, window, true)?;
+    let theirs = stats_of(joined_read(), None, window, true);
+    let (theirs, code) = match theirs {
+        Ok((theirs, more)) => {
+            warnings.extend(more);
+            (theirs, 0)
+        }
+        Err(e) => {
+            eprintln!("loopherd stats: {e:#}");
+            (String::new(), 1)
+        }
+    };
+    print!("{}", merged_json(&mine, &theirs)?);
+    for warning in warnings {
+        eprintln!("loopherd stats: warning: {warning}");
+    }
+    Ok(code)
+}
+
+/// What `stats` prints of `herd`, or of every herd `authority` holds, and its warnings.
+fn stats_of(
+    authority: Result<impl Authority>,
+    herd: Option<String>,
+    window: usage::Window,
+    json: bool,
+) -> Result<(String, Vec<String>)> {
     if let (Some(since), Some(until)) = (window.since, window.until)
         && until <= since
     {
@@ -2753,17 +3308,11 @@ fn run_stats(
     };
     require_known(authority.herds(), ledger, herd.as_deref())?;
     let (herds, warnings) = stats::stats(ledger, authority.mailboxes(), &query)?;
-    match json {
-        true => println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "herds": herds }))?
-        ),
-        false => print!("{}", stats::render(&herds)),
-    }
-    for warning in warnings {
-        eprintln!("loopherd stats: warning: {warning}");
-    }
-    Ok(0)
+    let out = match json {
+        true => serde_json::to_string_pretty(&serde_json::json!({ "herds": herds }))? + "\n",
+        false => stats::render(&herds),
+    };
+    Ok((out, warnings))
 }
 
 fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32> {
@@ -3125,10 +3674,10 @@ fn run_op(
 ) -> Result<i32> {
     let paths = Paths::of(authority).context("herd")?;
     let reserver = match op {
-        broker::Op::Feed { .. } => reserver()?,
+        broker::Op::Feed { .. } => reserver(authority)?,
         _ => None,
     };
-    let elsewhere = elsewhere();
+    let elsewhere = elsewhere(authority);
     // A second handle, since the ledger is borrowed mutably throughout.
     let shepherd = authority.clone();
     let mut ctx = broker::Ctx {
@@ -3402,7 +3951,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     if check {
         sandbox::Lead::kept(&paths, lead)?
             .with_context(|| format!("{lead} has no launch record, so its broker has no herd"))?;
-        reserver()?;
+        reserver(&authority?)?;
         return Ok(0);
     }
     #[cfg(windows)]
@@ -3423,7 +3972,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         unsafe { std::env::set_var(name, value) };
     }
     let authority = authority?;
-    let (elsewhere, reserver) = (elsewhere(), reserver()?);
+    let (elsewhere, reserver) = (elsewhere(&authority), reserver(&authority)?);
     let follow = broker::Follow {
         installed: &|| installed_as(&origin.as_ref()?.path),
         reexec: &|exe, lead, lock| broker::reexec(exe, lead, lock, &outer_env),
@@ -4341,7 +4890,8 @@ fn run_stop_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
     }
     let handoff = |member: &ledger::AgentRecord| {
         let limit = |model: Option<&str>| {
-            Paths::of(&handoffs).and_then(|paths| herd::context_limit(&paths, member, model))
+            paths_of_herd(&handoffs, member.herd.as_deref())
+                .and_then(|paths| herd::context_limit(&paths, member, model))
         };
         let note = |text| {
             let entry = report::Entry::new(SystemTime::now(), report::Body::Note { text });
@@ -4655,7 +5205,10 @@ fn run_tool_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         lineage: &own_lineage(),
         socket: Some(&socket),
     };
-    let switches = |herd: &str| herd::lead_switches(&Paths::of(&authority)?, herd);
+    let switches = |herd: &str| {
+        let paths = paths_of_herd(&authority, Some(herd))?;
+        herd::lead_switches(&paths, herd)
+    };
     if let Some(reason) = tool_hook::tool_hook(ledger, &pane, &input, &switches)? {
         println!("{}", tool_hook::deny(&reason));
     }
@@ -4707,23 +5260,26 @@ fn run_doctor(
         }
     };
     if let Some(joined) = joined_url() {
-        checks.push(authority_check(&joined.url));
-        if let Ok(setup) = &setup {
+        let (check, listed) = authority_check(&joined.url);
+        checks.push(check);
+        if let (Ok(setup), Ok(place)) = (&setup, joined::Place::from_env()) {
+            let only = |clash: &joined::Clash| herd.as_ref().is_none_or(|h| *h == clash.herd);
+            let clashes = place.clashing(&listed).into_iter().filter(only);
+            checks.extend(clashes.map(|clash| doctor::clash_check(&joined.url, &clash)));
+            // This machine's own herds' members send the authority nothing.
+            let followed = setup.authority.followed_only(&place);
             let running = host_loop::members_host_running(&setup.paths.state);
-            checks.extend(doctor::members_host_check(
-                setup.authority.ledger(),
-                running,
-            ));
-            let refused = host_loop::outbox::Outbox::in_state(&setup.paths.state).refused();
-            checks.extend(doctor::refused_writes_checks(refused));
+            checks.extend(doctor::members_host_check(followed.ledger(), running));
+            let outbox = host_loop::outbox::Outbox::following(place, &setup.paths.state);
+            checks.extend(doctor::refused_writes_checks(outbox.refused()));
             let locks = setup.authority.watch_locks();
             checks.extend(doctor::joined_lead_watch_checks(
-                setup.authority.ledger(),
+                followed.ledger(),
                 &|herd| locks.herd_watched(herd),
             ));
         }
         // The herd files and members `add` reads here, not the local herds folder.
-        let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
+        let hosting = hosting_followed(&joined.url, joined::Members::Own);
         match hosting.and_then(|a| Ok((Paths::of(&a)?, a))) {
             Ok((paths, hosting)) => checks.extend(doctor::joined_account_checks(
                 &paths,
@@ -4778,12 +5334,14 @@ fn doctor_checks(
     Ok(checks)
 }
 
-/// Whether the authority this machine joined answers it, with its paired certificate and token.
-fn authority_check(url: &str) -> doctor::Check {
+/// Whether the authority this machine joined answers it, with its paired
+/// certificate and token, and the herds it lists.
+fn authority_check(url: &str) -> (doctor::Check, Vec<String>) {
     let reached = herd::config_dir_from_env()
         .context(dirs::Unset::Config)
         .and_then(|config| serve::joined(&config))
         .and_then(|pairing| Ok(herd_log::HerdLog::herds(&pairing.log)?));
+    let listed = reached.as_ref().map(Vec::clone).unwrap_or_default();
     let (status, detail, fix) = match reached {
         Ok(herds) => (
             doctor::Status::Ok,
@@ -4804,12 +5362,13 @@ fn authority_check(url: &str) -> doctor::Check {
             )),
         ),
     };
-    doctor::Check {
+    let check = doctor::Check {
         name: "authority".into(),
         status,
         detail,
         fix,
-    }
+    };
+    (check, listed)
 }
 
 fn run_update(
@@ -5040,21 +5599,26 @@ fn run_authority(
             host,
             pin,
         } => {
-            let device = match device {
-                Some(device) => device,
-                None => serve::default_device_name()?,
-            };
-            let config_dir = Paths::from_env()?.config_dir().to_path_buf();
+            let paths = Paths::from_env()?;
+            let config_dir = paths.config_dir().to_path_buf();
             let members = members().context("read this machine's members")?;
             let join = serve::Join {
                 url: &url,
-                device: &device,
+                device: device.as_deref(),
                 config_dir: &config_dir,
+                state: &paths.state,
                 members: &members,
                 host,
                 pin: pin.as_deref(),
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
+            // A herd synced now is followed even if a herd file here takes its name later.
+            if !host && let Err(e) = joined_authority() {
+                eprintln!(
+                    "loopherd authority: warning: joined, but the herds aren't synced yet; \
+                     `loopherd status` syncs them: {e:#}"
+                );
+            }
             Ok(0)
         }
         AuthorityAction::Devices => {
@@ -5646,11 +6210,24 @@ fn member_on_this_host(host: Option<&str>) -> Result<()> {
 
 /// How this machine has another run a request for a member it hosts: through
 /// the authority this machine joined or hosts on, else the one it serves.
-fn elsewhere() -> Option<addressed::Addressed> {
-    elsewhere_in(
-        herd::config_dir_from_env()?,
-        authority::state_dir_from_env().ok(),
-    )
+/// `authority` is what the command runs on: a private herd's reaches no
+/// authority this machine joined (D508).
+fn elsewhere(authority: &EmbeddedAuthority) -> Option<addressed::Addressed> {
+    let config = herd::config_dir_from_env()?;
+    let state = authority::state_dir_from_env().ok();
+    match is_embedded(authority) {
+        true => {
+            let log = serve::log_dir(&state?);
+            let label = serve::host_label(Some(&config))?;
+            Some(addressed::Addressed::serving(config, log, label))
+        }
+        false => elsewhere_in(config, state),
+    }
+}
+
+/// Whether `authority` is a private herd's on a machine that joined one.
+fn is_embedded(authority: &EmbeddedAuthority) -> bool {
+    !authority.ledger().joined() && joined_url().is_some()
 }
 
 fn elsewhere_in(config: PathBuf, state: Option<PathBuf>) -> Option<addressed::Addressed> {
@@ -5671,7 +6248,11 @@ fn elsewhere_in(config: PathBuf, state: Option<PathBuf>) -> Option<addressed::Ad
 /// Where feed reserves names: the authority a herd has, which an embedded one isn't.
 /// Not knowing where is an error, since feeding unreserved there could start a
 /// task another machine's feed starts too.
-fn reserver() -> Result<Option<addressed::Addressed>> {
+/// `authority` is what feed runs on: a private herd's reserves nowhere (D508).
+fn reserver(authority: &EmbeddedAuthority) -> Result<Option<addressed::Addressed>> {
+    if is_embedded(authority) {
+        return Ok(None);
+    }
     match herd::config_dir_from_env() {
         Some(config) => reserver_in(config, authority::state_dir_from_env().ok()),
         None => Ok(None),
@@ -5979,6 +6560,7 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
             .ok()
             .and_then(|a| running_leads(a).ok())
             .unwrap_or_default(),
+        followed: &refuse_followed_name,
     };
     if args.diff {
         return Ok(match init::diff(&paths, req)? {
@@ -5993,6 +6575,30 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
         println!("{line}");
     }
     Ok(0)
+}
+
+/// Fails when this machine follows a herd `name` on the authority it joined,
+/// since one of its own couldn't be told apart (D508 item 7): as last synced,
+/// or as the authority lists its herds now, when it answers.
+fn refuse_followed_name(name: &str) -> Result<()> {
+    let Some(joined) = joined_url() else {
+        return Ok(());
+    };
+    let place = joined::Place::from_env()?;
+    let listed = || -> Result<Vec<String>> {
+        let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+        Ok(herd_log::HerdLog::herds(&serve::joined(&config)?.log)?)
+    };
+    let new = !place.defines(name) && place.may_follow(name);
+    let lists = || listed().is_ok_and(|herds| herds.iter().any(|herd| herd == name));
+    if place.follows(name) || (new && lists()) {
+        bail!(
+            "refused: this machine follows a herd {name} on {}; pick another name, or leave \
+             {name} out of `follow` in config.toml",
+            joined.url
+        );
+    }
+    place.forget_unfollowed(name)
 }
 
 /// The members in the authority's ledger, none when it can't be opened.

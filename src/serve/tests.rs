@@ -1587,13 +1587,28 @@ fn joining_pinned(
     host: bool,
     pin: Option<&str>,
 ) -> (anyhow::Result<()>, String) {
+    let device = Some("laptop-2");
+    joining_named(running, config_dir, members, typed, host, pin, device)
+}
+
+/// Joins as `device`, or with no `--device` when `None`; the state dir is `config_dir` too.
+fn joining_named(
+    running: &Running,
+    config_dir: &Path,
+    members: &BTreeMap<String, AgentRecord>,
+    typed: &str,
+    host: bool,
+    pin: Option<&str>,
+    device: Option<&str>,
+) -> (anyhow::Result<()>, String) {
     let url = format!("https://{}", running.addrs()[0]);
     let mut out = Vec::new();
     let joined = join::join(
         &join::Join {
             url: &url,
-            device: "laptop-2",
+            device,
             config_dir,
+            state: config_dir,
             members,
             host,
             pin,
@@ -1739,17 +1754,263 @@ fn join_pins_the_certificate_to_its_pin_and_keeps_the_token_owner_only_in_a_file
     );
 }
 
+/// A code from `dir`'s authority, as typed.
+fn typed_code(dir: &TempDir) -> String {
+    let issued = trust(dir.path()).issue(SystemTime::now(), None).unwrap();
+    format!("{}\n", issued.code)
+}
+
+/// Defines `herd` on the machine configured in `config_dir`.
+fn define_herd(config_dir: &Path, herd: &str) {
+    use crate::authority::Herds;
+    let herds = crate::herd::FileHerds::new(config_dir);
+    herds
+        .create(herd, "repo = \"/r\"\n", &[], &|| Ok(()))
+        .unwrap();
+}
+
 #[test]
-fn join_refuses_with_a_live_embedded_herd_naming_it_before_asking_for_a_code() {
+fn a_join_leaves_live_members_of_this_machines_herds_and_of_no_herd_alone() {
     let dir = TempDir::new().unwrap();
     let laptop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let (joined, said) = joining(&running, laptop.path(), &["alpha", "beta"], "");
-    let refusal = format!("{:#}", joined.unwrap_err());
-    assert!(refusal.contains("alpha, beta"), "{refusal}");
+    define_herd(laptop.path(), "alpha");
+    let mut live = live_in(&["alpha", "loner"], None);
+    live.get_mut("loner-1").unwrap().herd = None;
+
+    let (joined, said) = joining_as(&running, laptop.path(), &live, &typed_code(&dir), false);
+
+    joined.unwrap();
+    assert!(said.contains("joined https://"), "{said}");
+}
+
+#[test]
+fn a_join_with_no_device_never_changes_the_label_private_members_carry_or_lack() {
+    let dir = TempDir::new().unwrap();
+    // Else the authority's own device takes the hostname.
+    std::fs::write(dir.path().join("config.toml"), "host = \"server\"\n").unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pin = super::hex(&running.fingerprint());
+    let hostname = join::default_device_name().unwrap();
+    // Named apart from the hostname in config.toml, and from nothing but the hostname.
+    for (config, label) in [("host = \"desk-2\"\n", "desk-2"), ("", hostname.as_str())] {
+        for carried in [Some(label), None] {
+            let laptop = TempDir::new().unwrap();
+            std::fs::write(laptop.path().join("config.toml"), config).unwrap();
+            define_herd(laptop.path(), "alpha");
+            let live = live_in(&["alpha"], carried);
+            let code = typed_code(&dir);
+            drop(trust(dir.path()).revoke(label));
+
+            let (joined, said) = joining_named(
+                &running,
+                laptop.path(),
+                &live,
+                &code,
+                false,
+                Some(&pin),
+                None,
+            );
+
+            joined.unwrap_or_else(|e| panic!("{label} {carried:?}: {e:#}"));
+            assert!(said.contains(&format!(" as {label}\n")), "{said}");
+            assert_eq!(join::host_label(Some(laptop.path())).unwrap(), label);
+            assert_eq!(super::joined(laptop.path()).unwrap().device, label);
+        }
+    }
+}
+
+#[test]
+fn a_join_whose_device_would_change_the_label_private_members_carry_refuses_naming_them() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pin = super::hex(&running.fingerprint());
+    let laptop = TempDir::new().unwrap();
+    let config = laptop.path().join("config.toml");
+    std::fs::write(&config, "host = \"desk-2\"\n").unwrap();
+    define_herd(laptop.path(), "alpha");
+    let join = |members: &BTreeMap<String, AgentRecord>, code: &str, device: &str| {
+        let device = Some(device);
+        let config = laptop.path();
+        joining_named(&running, config, members, code, false, Some(&pin), device)
+    };
+    let mut live = live_in(&["alpha", "loner"], Some("desk-2"));
+    live.get_mut("loner-1").unwrap().herd = None;
+
+    let (joined, said) = join(&live, "", "laptop-2");
+
+    assert_eq!(
+        format!("{:#}", joined.unwrap_err()),
+        "joining as laptop-2 would leave this machine's unretired members on desk-2 looking \
+         hosted elsewhere: alpha-1, loner-1; retire them, or join with --device desk-2"
+    );
     assert_eq!(said, "");
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "host = \"desk-2\"\n"
+    );
+    let (joined, _) = join(&live, &typed_code(&dir), "desk-2");
+    joined.unwrap();
+}
+
+#[test]
+fn a_join_refuses_while_members_of_herds_followed_on_another_authority_run_here() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let old = "https://other.lan:7443";
+    let laptop = TempDir::new().unwrap();
+    let config = laptop.path().join("config.toml");
+    let before = format!("authority = \"{old}\"\nhost = \"laptop-2\"\n");
+    std::fs::write(&config, &before).unwrap();
+    std::fs::create_dir_all(laptop.path().join("authority")).unwrap();
+    let client = json!({"url": old, "device": "laptop-2", "token": "t"});
+    std::fs::write(
+        laptop.path().join("authority/client.json"),
+        client.to_string(),
+    )
+    .unwrap();
+    let key = super::pairing_key(laptop.path()).unwrap();
+    let cursors = crate::joined::Place::new(laptop.path(), &key).cursors;
+    std::fs::create_dir_all(&cursors).unwrap();
+    std::fs::write(cursors.join("beta"), r#"{"cursor": 1, "state": {}}"#).unwrap();
+    define_herd(laptop.path(), "alpha");
+    let mut members = live_in(&["alpha", "beta"], Some("laptop-2"));
+
+    let (joined, said) = joining_as(&running, laptop.path(), &members, "", false);
+
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(
+        format!("{:#}", joined.unwrap_err()),
+        format!(
+            "this machine runs members of {old}'s herds: beta-1; retire them before joining {url}"
+        )
+    );
+    assert_eq!(said, "");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+    members.get_mut("beta-1").unwrap().retired = true;
+    let (joined, _) = joining_as(&running, laptop.path(), &members, &typed_code(&dir), false);
+    joined.unwrap();
+}
+
+/// Saves herd `herd`'s copy in `dir` as a join to the authority `key` tells apart leaves it.
+fn saved_from(dir: &Path, key: &[u8; 32], herd: &str) -> std::path::PathBuf {
+    let cursors = crate::joined::Place::new(dir, key).cursors;
+    std::fs::create_dir_all(&cursors).unwrap();
+    let cursor = cursors.join(herd);
+    std::fs::write(
+        &cursor,
+        r#"{"cursor": 1, "state": {"herd": {"definition": ""}}}"#,
+    )
+    .unwrap();
+    cursor
+}
+
+#[test]
+fn a_join_after_the_pairing_was_removed_refuses_while_members_of_the_herds_it_followed_run() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = TempDir::new().unwrap();
+    std::fs::write(laptop.path().join("config.toml"), "host = \"laptop-2\"\n").unwrap();
+    saved_from(laptop.path(), &[3; 32], "beta");
+    define_herd(laptop.path(), "alpha");
+    // gamma's herd file is gone, and no authority ever had it.
+    let mut members = live_in(&["alpha", "beta", "gamma"], Some("laptop-2"));
+
+    let (joined, said) = joining_as(&running, laptop.path(), &members, "", false);
+
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(
+        format!("{:#}", joined.unwrap_err()),
+        format!(
+            "this machine runs members of herds it followed on an authority it has left: beta-1; \
+             retire them before joining {url}"
+        )
+    );
+    assert_eq!(said, "");
+    assert!(!laptop.path().join("authority/client.json").exists());
+
+    members.get_mut("beta-1").unwrap().retired = true;
+    let (joined, _) = joining_as(&running, laptop.path(), &members, &typed_code(&dir), false);
+    joined.unwrap();
+}
+
+#[test]
+fn a_join_after_the_pairing_was_removed_goes_back_to_the_authority_of_the_members_running() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = TempDir::new().unwrap();
+    std::fs::write(laptop.path().join("config.toml"), "host = \"laptop-2\"\n").unwrap();
+    let saved = saved_from(laptop.path(), &running.fingerprint(), "beta");
+    let members = live_in(&["beta"], Some("laptop-2"));
+
+    let (joined, _) = joining_as(&running, laptop.path(), &members, &typed_code(&dir), false);
+
+    joined.unwrap();
+    assert!(saved.exists());
+}
+
+#[test]
+fn a_herd_made_here_since_an_earlier_join_stays_private_when_the_rejoin_cant_list_the_herds() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(Cuttable::new(Arc::new(InProcessLog::new(bodies))));
+    log.append("alpha", "w1", json!({"kind": "note"})).unwrap();
+    let running = serve_with_token(dir.path(), log.clone(), TOKEN);
+    log.cut(true);
+    let laptop = TempDir::new().unwrap();
+    let key = running.fingerprint();
+    saved_from(laptop.path(), &key, "alpha");
+    let kept = saved_from(laptop.path(), &key, "beta");
+    define_herd(laptop.path(), "alpha");
+
+    let (joined, said) = joining(&running, laptop.path(), &["alpha"], &typed_code(&dir));
+
+    joined.unwrap();
+    assert!(said.contains("herds weren't checked for names"), "{said}");
+    let place = crate::joined::Place::of(laptop.path(), laptop.path(), Some(&key));
+    assert!(place.is_private("alpha") && !place.follows("alpha"));
+    assert!(kept.exists());
+
+    // While joined, a copy means the followed herd came first, so a new token keeps it.
+    saved_from(laptop.path(), &key, "alpha");
+    trust(dir.path()).revoke("laptop-2").unwrap();
+    let (joined, _) = joining(&running, laptop.path(), &[], &typed_code(&dir));
+    joined.unwrap();
+    assert!(place.follows("alpha"));
+}
+
+#[test]
+fn a_join_refuses_a_herd_of_the_authoritys_that_a_herd_file_here_names_and_keeps_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "w1", json!({"kind": "note"})).unwrap();
+    let laptop = TempDir::new().unwrap();
+    define_herd(laptop.path(), "alpha");
+    define_herd(laptop.path(), "mine");
+
+    let (joined, _) = joining(&running, laptop.path(), &["alpha"], &typed_code(&dir));
+
+    let refusal = format!("{:#}", joined.unwrap_err());
+    let file = crate::joined::Place::of(laptop.path(), laptop.path(), None).defined_in("alpha");
+    assert!(
+        refusal.contains(&format!(
+            "has a herd alpha, and so does this machine, in {}",
+            file.display()
+        )),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains("loopherd authority revoke laptop-2"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("mine"), "{refusal}");
     assert!(!laptop.path().join("authority").exists());
     assert!(!laptop.path().join("config.toml").exists());
+
+    std::fs::write(laptop.path().join("config.toml"), "follow = []\n").unwrap();
+    trust(dir.path()).revoke("laptop-2").unwrap();
+    let (joined, _) = joining(&running, laptop.path(), &["alpha"], &typed_code(&dir));
+    joined.unwrap();
 }
 
 #[test]

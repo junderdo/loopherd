@@ -1,6 +1,6 @@
 //! `$LOOPHERD_CONFIG_DIR/config.toml`: user-wide settings, every one optional.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
@@ -35,6 +35,8 @@ pub struct ConfigFile {
     /// This machine's host label, which its members' ledger records carry;
     /// unset, its hostname.
     pub host: Option<String>,
+    /// The herds this machine follows on the authority it joined; unset, every one (D508).
+    pub follow: Option<BTreeSet<String>>,
     /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
     #[serde(default)]
     pub repos: BTreeMap<String, String>,

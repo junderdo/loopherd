@@ -13,7 +13,7 @@ use crate::brief_lock::FileLocks;
 use crate::gate_runs::{FileGates, GateRun};
 use crate::handoff::{FileHandoffs, SetAside};
 use crate::herd::FileHerds;
-use crate::ledger::{FileLedger, Ledger, Process};
+use crate::ledger::{FileLedger, Ledger, Only, Process};
 use crate::pause::{FilePaused, Reading};
 use crate::report::{FileMailboxes, Mailboxes};
 use crate::shepherd_resume::{FileShepherd, NewResume, Place, Recorded};
@@ -608,6 +608,36 @@ impl EmbeddedAuthority {
     pub fn with_own_members(&self) -> Self {
         EmbeddedAuthority {
             ledger: self.ledger.own(),
+            ..self.clone()
+        }
+    }
+
+    /// These stores on a machine that joined an authority, `place` telling its private herds.
+    pub fn joined_at(&self, place: &crate::joined::Place) -> Self {
+        EmbeddedAuthority {
+            ledger: self.ledger.joined_at(place.clone()),
+            ..self.clone()
+        }
+    }
+
+    /// This machine's stores giving only its own herds and their members, as
+    /// [`crate::joined::Place::is_private`] tells them, for a listing.
+    pub fn private_only(&self, place: &crate::joined::Place) -> Self {
+        let herds = match &self.config {
+            Some(config) => Arc::new(FileHerds::private(config, place.clone())),
+            None => self.herds.clone(),
+        };
+        EmbeddedAuthority {
+            ledger: self.ledger.only(Only::Private(place.clone())),
+            herds,
+            ..self.clone()
+        }
+    }
+
+    /// This authority without the records of this machine's private herds' members.
+    pub fn followed_only(&self, place: &crate::joined::Place) -> Self {
+        EmbeddedAuthority {
+            ledger: self.ledger.only(Only::Followed(place.clone())),
             ..self.clone()
         }
     }
@@ -2966,6 +2996,8 @@ fn c() {}
         ("main.rs", "host_places"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
+        // Which herds this host follows, by the folds under its state dir, for a join.
+        ("main.rs", "run_authority"),
         ("main.rs", "run_doctor"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),

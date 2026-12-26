@@ -546,7 +546,8 @@ request's `actor.device`, so a device reserves only for itself.
   earlier of its own clock and the authority's `now`, and leaves one whose
   `at` is ahead of that (D483).
 - **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
-  and not `"embedded"`), feed reserves each name once its slot and lock
+  and not `"embedded"`, and the herd not one of a joined machine's own, which
+  are private and reserve nothing, D508), feed reserves each name once its slot and lock
   checks pass and before it takes the card's Git LFS locks. The herd's
   host reserves through its loopback device, and a host on a remote
   authority through its pairing. A refused name is `skipped <name>:

@@ -103,6 +103,7 @@ fn read_with(
     let (agents, malformed, problem, code) = match herdr.agents() {
         Ok(mut agents) => {
             crate::matching::follow_continued(herdr, &mut agents, entries.values());
+            crate::herd_view::drop_agents_of(&mut agents, &ledger.left_out()?, ledger.host());
             (Some(agents), false, None, 0)
         }
         Err(e) if e.downcast_ref::<MalformedReply>().is_some() => (
