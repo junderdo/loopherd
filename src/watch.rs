@@ -7449,6 +7449,44 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_merge_alerts_go_by_the_records_of_members_here_not_another_hosts() {
+        let (mut world, notifier, gh) = guarded("", vec![]);
+        let on = |name: &str, branch: &str, created: &str| AgentRecord {
+            branch: Some(branch.into()),
+            created: created.into(),
+            ..member(name, "w9:p7", Some("cards"))
+        };
+        let attended = || Some(Default::default());
+        let (older, newer) = ("2026-10-30T00:00:00Z", "2026-10-31T00:00:00Z");
+        let records = [
+            on("lh-7", "pr-7", older),
+            AgentRecord {
+                attended: attended(),
+                host: Some("laptop".into()),
+                ..on("grill-7", "pr-7", newer)
+            },
+            AgentRecord {
+                attended: attended(),
+                ..on("grill-8", "pr-8", older)
+            },
+            AgentRecord {
+                host: Some("laptop".into()),
+                ..on("lh-8", "pr-8", newer)
+            },
+        ];
+        for record in records {
+            world.ledger.0.insert(record.name.clone(), record);
+        }
+
+        world.lead_at(&notifier, &gh, FIRST);
+        gh.merged.borrow_mut().push(("2026-11-01T09:05:00Z", 7));
+        gh.merged.borrow_mut().push(("2026-11-01T09:06:00Z", 8));
+        world.lead_at(&notifier, &gh, LATER);
+
+        assert_eq!(notifier.sent(), [merge_sent(7)]);
+    }
+
+    #[test]
     fn a_lead_sends_no_merge_alert_for_a_grill_merged_long_after_it_retired() {
         let (mut world, notifier, gh) = guarded("", vec![]);
         let grill = AgentRecord {

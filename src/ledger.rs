@@ -251,6 +251,16 @@ impl AgentRecord {
     }
 }
 
+/// `entries` without the members hosted elsewhere than `here`, whose panes,
+/// paths and processes are another machine's, whatever they match on this one.
+pub fn hosted_here(
+    mut entries: BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
+) -> BTreeMap<String, AgentRecord> {
+    entries.retain(|_, record| record.hosted_elsewhere(here).is_none());
+    entries
+}
+
 /// Each host other than `here` with an unretired lead of `herd`, and that
 /// lead: its feed reaps the herd's members there, after_merge included, and
 /// it alone lands their PRs.

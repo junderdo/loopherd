@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::github::{PrLookup, PullRequests};
 use crate::herdr::Herdr;
-use crate::ledger::{AgentRecord, Ledger, Outcome};
+use crate::ledger::{AgentRecord, Ledger, Outcome, hosted_here};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::open_tab;
 use crate::sandbox::Guard;
@@ -60,7 +60,8 @@ pub fn release(
             Some(_) => {}
         }
     }
-    if let Some(fix) = open_tab(herdr, &record, &others)
+    let here = hosted_here(others.clone(), ledger.host());
+    if let Some(fix) = open_tab(herdr, &record, &here)
         .with_context(|| format!("refused: can't ask herdr whether {name}'s tab is closed"))?
     {
         bail!("refused: {name}'s tab may still be open; close it first:\n  {fix}");
@@ -72,8 +73,7 @@ pub fn release(
         bail!("refused: --drop-branch deletes commits, so it's the human's, not a lead's");
     }
     let in_use = |path: &Path| {
-        others
-            .values()
+        here.values()
             .find(|r| !r.retired && r.worktree.as_deref().is_some_and(|w| same_dir(w, path)))
             .map(|r| r.name.clone())
     };
@@ -1344,6 +1344,21 @@ mod tests {
             )
         );
         assert!(has_branch(wt.as_deref().unwrap(), "feat/zpr-1"));
+    }
+
+    #[test]
+    fn clears_a_worktree_only_another_hosts_live_member_records_at_its_path() {
+        let mut s = Setup::new();
+        let wt = s.retired_on("zpr-1", "feat/zpr-1");
+        let mut away = record("other", s.repo.clone(), false);
+        away.host = Some("laptop".into());
+        away.worktree = Some(wt.clone());
+        s.add(away);
+
+        let out = s.release("zpr-1", Fate::Drop).unwrap();
+
+        assert!(!wt.exists(), "{out:?}");
+        assert!(s.ledger.0["zpr-1"].released_at.is_some());
     }
 
     #[test]

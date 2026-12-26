@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::{Emptied, Gates, Handoffs, Herds, Paused, Stored};
 use crate::herdr::Herdr;
-use crate::ledger::{AgentRecord, Ledger, herd_runs};
+use crate::ledger::{AgentRecord, Ledger, herd_runs, hosted_here};
 use crate::report;
 use crate::retire::open_tab;
 
@@ -61,7 +61,7 @@ pub fn remove(
             records.herds.location(herd)?.display()
         );
     }
-    refuse_open(herdr, herd, &entries, &members)?;
+    refuse_open(herdr, herd, &entries, &members, ledger.host())?;
     if records
         .reports
         .symlink_metadata()
@@ -178,12 +178,13 @@ fn holds_another_run(record: &AgentRecord, herd: &str) -> bool {
 }
 
 /// Fails naming each member that is not retired or that herdr shows open,
-/// with the command that closes it.
+/// with the command that closes it. `host` labels this machine.
 pub(super) fn refuse_open(
     herdr: &dyn Herdr,
     herd: &str,
     entries: &BTreeMap<String, AgentRecord>,
     members: &[&AgentRecord],
+    host: Option<&str>,
 ) -> Result<()> {
     let mut open = Vec::new();
     let mut here = None;
@@ -204,9 +205,9 @@ pub(super) fn refuse_open(
                     member.name,
                     socket.display()
                 )),
-                Some(_) => open_tab_of(herdr, member, entries)?,
+                Some(_) => open_tab_of(herdr, member, entries, host)?,
             },
-            (true, None) => open_tab_of(herdr, member, entries)?,
+            (true, None) => open_tab_of(herdr, member, entries, host)?,
         };
         if let Some(line) = fix {
             open.push(format!("\n  {line}"));
@@ -225,8 +226,9 @@ fn open_tab_of(
     herdr: &dyn Herdr,
     member: &AgentRecord,
     entries: &BTreeMap<String, AgentRecord>,
+    host: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut others = entries.clone();
+    let mut others = hosted_here(entries.clone(), host);
     others.remove(&member.name);
     open_tab(herdr, member, &others).with_context(|| {
         format!(

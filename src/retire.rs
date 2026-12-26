@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::authority::ShepherdRecord;
 use crate::herdr::{Agent, AgentStatus, Herdr, Pane, Server};
-use crate::ledger::{AgentRecord, Ledger, Outcome};
+use crate::ledger::{AgentRecord, Ledger, Outcome, hosted_here};
 use crate::matching::{by_name, follow_continued, live_agent, same_session, session_conflict};
 use crate::notify::forget_marks;
 use crate::process::{Procs, is_ancestor, live};
@@ -248,8 +248,10 @@ pub fn retire_and_close(
     out: &mut Vec<String>,
 ) -> Result<()> {
     let mut others = ledger.entries()?;
-    if let Some(why) = others
-        .get(name)
+    let before = others.remove(name);
+    let others = hosted_here(others, ledger.host());
+    if let Some(why) = before
+        .as_ref()
         .map(|record| guard.caller_refusal(record))
         .transpose()?
         .flatten()
@@ -257,16 +259,14 @@ pub fn retire_and_close(
         bail!("refused: {why}");
     }
     // A tab the human names is checked before anything changes, so a stale one retires nothing.
-    let checked = match (confirmed_tab, others.get(name)) {
+    let checked = match (confirmed_tab, &before) {
         (Some(tab), Some(record)) => {
-            let mut rest = others.clone();
-            rest.remove(name);
-            let fate = agent_tab(herdr, record, &rest, own_pane)?;
-            Some(confirmed(herdr, fate, tab, record, &rest, own_pane)?)
+            let fate = agent_tab(herdr, record, &others, own_pane)?;
+            Some(confirmed(herdr, fate, tab, record, &others, own_pane)?)
         }
         _ => None,
     };
-    let record = match others.remove(name) {
+    let record = match before {
         Some(record) if record.retired => {
             out.push(format!("{name} is {}", retired_since(&record)));
             out.extend(usage::record_at_retire(mailboxes, claude_dir, &record, now));
@@ -470,7 +470,7 @@ fn return_focus(
 /// The command that closes `record`'s tab, commented with why it may still
 /// be open, found as `retire_and_close` finds it. `None` once herdr shows
 /// neither its agent nor its pane, or shows its pane as provably another's.
-/// `others` are the other ledger entries.
+/// `others` are the other ledger entries of members hosted here.
 pub fn open_tab(
     herdr: &dyn Herdr,
     record: &AgentRecord,
@@ -559,10 +559,9 @@ const BUSY: &str = "pane is running a command";
 const NAME_HELD: &str = "the name is held by another session";
 const UNIDENTIFIED: &str = "its pane runs an agent herdr can't identify";
 
-/// An active entry other than `name` whose worktree is `path`.
+/// An active entry here other than `name` whose worktree is `path`.
 fn other_user(ledger: &dyn Ledger, name: &str, path: &Path) -> Result<Option<String>> {
-    Ok(ledger
-        .entries()?
+    Ok(hosted_here(ledger.entries()?, ledger.host())
         .into_values()
         .find(|r| {
             !r.retired && r.name != name && r.worktree.as_deref().is_some_and(|w| same_dir(w, path))
@@ -1333,7 +1332,7 @@ mod tests {
         crate::trust::Trust::under(&trust_dir(repo))
     }
 
-    fn close(herdr: &FakeHerdr, ledger: &mut MemLedger) -> Vec<String> {
+    fn close(herdr: &FakeHerdr, ledger: &mut dyn Ledger) -> Vec<String> {
         let mut out = vec![];
         retire_and_close(
             herdr,
@@ -2196,6 +2195,18 @@ mod tests {
         )
         .unwrap();
         (herdr, ledger, repo, root.join("proj/worktrees/feat-new"))
+    }
+
+    #[test]
+    fn close_removes_a_worktree_only_another_hosts_member_records_at_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _repo, wt) = shared_with_b(root.path());
+        ledger.0.get_mut("b").unwrap().host = Some("laptop".into());
+
+        let out = close(&herdr, &mut ledger);
+
+        assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
+        assert!(!wt.exists());
     }
 
     #[test]
@@ -3640,6 +3651,27 @@ mod tests {
     }
 
     #[test]
+    fn close_closes_a_tab_only_another_hosts_record_says_this_command_runs_in() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = two_workspaces();
+        let (mut ledger, _, tab_id) = in_w2(&herdr, cwd.path(), false);
+        let mut away = ledger.0["a"].clone();
+        away.name = "lead-k".into();
+        away.host = Some("laptop".into());
+        away.env_pane_id = Some("w1:p7".into());
+        away.env_pane_shell = Some(crate::process::PANE_SHELL);
+        ledger.0.insert("lead-k".into(), away);
+
+        let out = close_as(&herdr, &mut ledger, "w1:p7");
+
+        assert_eq!(
+            out,
+            ["retired a".to_string(), format!("closed tab {tab_id}")]
+        );
+        assert!(herdr.tabs().is_empty());
+    }
+
+    #[test]
     fn close_closes_a_moved_members_tab_for_a_stranger_with_its_old_pane_id() {
         let cwd = tempfile::tempdir().unwrap();
         let herdr = two_workspaces();
@@ -3911,8 +3943,13 @@ mod tests {
             b.socket = Some(FAKE_SOCKET.into());
             b.host = Some("laptop".into());
             ledger.0.insert("b".into(), b);
+            let path = root.path().join("ledger.json");
+            let mut here = FileLedger::hosted(path, host.map(String::from));
+            for record in ledger.0.into_values() {
+                here.record(record).unwrap();
+            }
 
-            let out = close(&herdr, &mut ledger);
+            let out = close(&herdr, &mut here);
 
             assert_eq!(out[1], expected, "a on {host:?}");
         }
@@ -4273,6 +4310,22 @@ mod tests {
 
         kept_reused(&close(&herdr, &mut ledger), &wt, UNIDENTIFIED);
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn close_never_takes_an_agent_here_for_another_hosts_member_by_its_session() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        ledger.0.get_mut("a").unwrap().session_id = None;
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, false);
+        let mut away = record("b");
+        away.host = Some("laptop".into());
+        away.session_id = Some("sess-b".into());
+        ledger.0.insert("b".into(), away);
+        let herdr = herdr.with_live_agent(None, Some("sess-b"), &pane);
+
+        kept_reused(&close(&herdr, &mut ledger), &wt, UNIDENTIFIED);
     }
 
     #[test]
