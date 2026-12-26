@@ -381,6 +381,23 @@ fn a_percentage_over_the_cap_is_asked_again() {
 }
 
 #[test]
+fn a_window_too_big_to_save_is_asked_again() {
+    let config = Config::new(Some("context_window = 1000000\n"));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "9999999999999999999\n2M\n\n\n")
+    else {
+        return;
+    };
+
+    assert!(
+        out.contains("context_window: 9999999999999999999 is too big"),
+        "{out}"
+    );
+    assert!(out.contains("= 2,000,000 tokens"), "{out}");
+    assert_eq!(int(&config.values(), "context_window"), Some(2_000_000));
+}
+
+#[test]
 fn the_context_flag_takes_k_m_separators_and_percentages() {
     let config = Config::new(None);
 
