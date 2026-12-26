@@ -226,6 +226,40 @@ test("a herd re-created under the same name starts unread, and can be read", () 
   assert.equal(page.unread().hidden, true);
 });
 
+test("a newer reply counts as unread, and comes last, though its herd's clock went back", () => {
+  const stored = new Map();
+  const page = load(stored);
+  const before = reply(5, at(5));
+  page.render([herd("alpha", { replies: [before] })]);
+  page.showReplies();
+  const after = [herd("alpha", { replies: [before, reply(6, at(1))] })];
+  page.render(after);
+  assert.equal(page.unread().textContent, "1 unread");
+  assert.deepEqual(page.shown(), ["r5", "r6"]);
+  page.showReplies();
+  for (const read of [page, load(stored)]) {
+    read.render(after);
+    assert.equal(read.unread().hidden, true);
+  }
+});
+
+test("replies from both sides of a clock going back, read together, stay read", () => {
+  const page = load();
+  const replies = [reply(5, at(5)), reply(6, at(1)), reply(7, at(2))];
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().textContent, "3 unread");
+  page.showReplies();
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().hidden, true);
+  page.render([herd("alpha", { replies: replies.slice(1) })]);
+  assert.equal(page.unread().hidden, true, "with the reply from before the change no longer kept");
+  page.render([herd("alpha", { replies: [...replies.slice(1), reply(8, at(3))] })]);
+  assert.equal(page.unread().textContent, "1 unread");
+  page.showReplies();
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().hidden, true);
+});
+
 test("a reply read in one tab stays read after a tab that is behind saves", () => {
   const stored = new Map();
   const [ahead, behind] = [load(stored), load(stored)];

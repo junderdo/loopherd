@@ -17,7 +17,7 @@ const ANSWER_WAIT_MS = 10 * 60 * 1000;
 const PAIRING_CHECK_MS = 10 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
-// The last reply this phone has shown of each herd, by its `at` and `seq`: a herd re-created under the same name counts `seq` from 1 again.
+// The last reply this phone has shown of each herd, by its `reached` and `seq`, stored as `at` and `seq`: a herd re-created under the same name counts `seq` from 1 again.
 const seen = saved(SEEN);
 let threads = new Map();
 const sending = new Set();
@@ -439,18 +439,30 @@ function order(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// A shepherd's messages and replies across its herds, oldest first.
-function threadOf(herds) {
-  const entries = herds.flatMap((herd) => [
-    ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
-    ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
-  ]);
-  return entries.sort((a, b) => order(a.at, b.at) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
+function later(a, b) {
+  return order(a, b) < 0 ? b : a;
 }
 
-function isAfterSeen({ herd, at, seq }) {
+// A herd's messages and replies as its log has them. Its host's clock may go back, so each has as `reached` the latest time up to it.
+function entriesOf(herd) {
+  const entries = [
+    ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
+    ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
+  ].sort((a, b) => a.seq - b.seq);
+  let reached = "";
+  for (const entry of entries) entry.reached = reached = later(reached, entry.at);
+  return entries;
+}
+
+// A shepherd's messages and replies across its herds, oldest first.
+function threadOf(herds) {
+  return herds.flatMap(entriesOf).sort((a, b) => order(a.reached, b.reached) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
+}
+
+// A higher `seq` is newer whatever the clock said; a lower one with a later time is from a herd re-created since.
+function isAfterSeen({ herd, reached, seq }) {
   const last = seen[herd];
-  return !last?.at || (order(at, last.at) || seq - last.seq) > 0;
+  return !last?.at || seq > last.seq || order(reached, last.at) > 0;
 }
 
 function isUnread(entry) {
@@ -471,7 +483,9 @@ function showUnread() {
 // Another tab may have read further since this one last saved, so the later mark of each herd is kept.
 function saveSeen() {
   for (const [herd, mark] of Object.entries(saved(SEEN))) {
-    if (mark?.at && isAfterSeen({ herd, ...mark })) seen[herd] = mark;
+    const own = seen[herd];
+    // By time first: a mark from before the herd was re-created may have the higher `seq`.
+    if (mark?.at && (!own?.at || (order(mark.at, own.at) || mark.seq - own.seq) > 0)) seen[herd] = mark;
   }
   save(SEEN, seen);
 }
@@ -479,9 +493,9 @@ function saveSeen() {
 // A reply counts as read once it has been on the screen; the browser reports none while the page is hidden.
 const reading = new IntersectionObserver((changes) => {
   for (const { isIntersecting, target } of changes) {
-    const { herd, at } = target.dataset;
+    const { herd, reached } = target.dataset;
     const seq = Number(target.dataset.seq);
-    if (isIntersecting && isAfterSeen({ herd, at, seq })) seen[herd] = { at, seq };
+    if (isIntersecting && isAfterSeen({ herd, reached, seq })) seen[herd] = { at: later(reached, seen[herd]?.at ?? ""), seq };
   }
   saveSeen();
   showUnread();
@@ -511,7 +525,7 @@ function replyView(reply) {
     entryHead(reply, `${reply.from} on ${reply.host}`),
     quoted ? el("div", { className: "muted quoted", textContent: quoted }) : null,
     el("div", { className: "message", textContent: reply.text }));
-  Object.assign(node.dataset, { herd: reply.herd, at: reply.at, seq: reply.seq });
+  Object.assign(node.dataset, { herd: reply.herd, reached: reply.reached, seq: reply.seq });
   return node;
 }
 
