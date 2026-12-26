@@ -3025,13 +3025,9 @@ fn c() {}
     fn state_path_strays(file: &str, text: &str) -> Vec<String> {
         let mut strays = vec![];
         let mut function = String::new();
-        let mut self_is_paths = false;
-        for (code, defined) in chains_joined(text) {
+        for (code, defined, self_is_paths) in chains_joined(text) {
             if code.ends_with("mod tests {") {
                 break;
-            }
-            if opens_an_impl_or_trait(&code) {
-                self_is_paths = is_an_impl_of_paths(&code);
             }
             if let Some(name) = defined {
                 function = name;
@@ -3049,18 +3045,77 @@ fn c() {}
         strays
     }
 
-    fn opens_an_impl_or_trait(code: &str) -> bool {
-        let item = match code.strip_prefix("pub") {
-            Some(rest) => rest.trim_start_matches(|c| c != ' ').trim_start(),
-            None => code,
-        };
-        ["impl ", "impl<", "trait "]
-            .iter()
-            .any(|opening| item.starts_with(opening))
+    /// The `impl` and `trait` blocks open at a point in a file, read line by
+    /// line, to tell whether `self` is a `Paths` there.
+    #[derive(Default)]
+    struct SelfScopes {
+        /// Open `{` so far.
+        depth: usize,
+        /// Each open block: the depth it opened at, and whether it is an impl of `Paths`.
+        open: Vec<(usize, bool)>,
+        /// The header read so far of a block whose `{` is still to come.
+        header: Option<String>,
     }
 
-    fn is_an_impl_of_paths(code: &str) -> bool {
-        code == "impl Paths {" || (code.starts_with("impl") && code.ends_with(" for Paths {"))
+    impl SelfScopes {
+        /// Whether `self` is a `Paths` on the line whose code outside
+        /// strings is `bare`: in the last block it opens, or else in the
+        /// one it began in.
+        fn self_is_paths(&mut self, bare: &str) -> bool {
+            let mut is_paths = self.open.last().is_some_and(|&(_, paths)| paths);
+            match &mut self.header {
+                Some(header) => header.push(' '),
+                None if opens_an_impl_or_trait(bare) => self.header = Some(String::new()),
+                None => {}
+            }
+            for c in bare.chars() {
+                match c {
+                    '{' => {
+                        if let Some(header) = self.header.take() {
+                            is_paths = is_an_impl_of_paths(&header);
+                            self.open.push((self.depth, is_paths));
+                        }
+                        self.depth += 1;
+                    }
+                    '}' => {
+                        self.depth = self.depth.saturating_sub(1);
+                        self.open.pop_if(|(opened_at, _)| *opened_at == self.depth);
+                    }
+                    _ => {
+                        if let Some(header) = &mut self.header {
+                            header.push(c);
+                        }
+                    }
+                }
+            }
+            is_paths
+        }
+    }
+
+    fn opens_an_impl_or_trait(bare: &str) -> bool {
+        let mut item = bare.trim();
+        if let Some(rest) = item.strip_prefix("pub") {
+            let after_scope = rest.strip_prefix('(').and_then(|r| r.split_once(')'));
+            item = after_scope.map_or(rest, |(_, after)| after).trim_start();
+        }
+        item = item.strip_prefix("unsafe ").unwrap_or(item);
+        // An `impl Trait,` line is an element of a split tuple type.
+        !item.ends_with(',')
+            && ["impl ", "impl<", "trait "]
+                .iter()
+                .any(|opening| item.starts_with(opening))
+    }
+
+    /// Whether `header`, an item's text up to its `{`, is an impl whose self
+    /// type is `Paths` or a reference to one, under any path.
+    fn is_an_impl_of_paths(header: &str) -> bool {
+        let words: Vec<&str> = header
+            .split_whitespace()
+            .take_while(|&word| word != "where")
+            .collect();
+        let self_type = words.last().map(|word| word.trim_start_matches('&'));
+        !words.contains(&"trait")
+            && self_type.and_then(|name| name.rsplit("::").next()) == Some("Paths")
     }
 
     /// Whether `code` borrows a `Paths` binding's `state` or `paused` dir,
@@ -3088,20 +3143,22 @@ fn c() {}
     }
 
     /// `text`'s lines as trimmed code without comments, each with the
-    /// `.`-led lines rustfmt split its method chain onto appended, and the
-    /// function its first line defines.
-    fn chains_joined(text: &str) -> Vec<(String, Option<String>)> {
+    /// `.`-led lines rustfmt split its method chain onto appended, the
+    /// function its first line defines, and whether `self` is a `Paths` there.
+    fn chains_joined(text: &str) -> Vec<(String, Option<String>, bool)> {
         let mut comments = Comments::default();
-        let mut lines: Vec<(String, Option<String>)> = vec![];
+        let mut scopes = SelfScopes::default();
+        let mut lines: Vec<(String, Option<String>, bool)> = vec![];
         for line in text.lines() {
             let (code, defined) = comments.strip_naming(line);
+            let self_is_paths = scopes.self_is_paths(&comments.bare);
             let code = code.trim();
             match lines.last_mut() {
                 _ if code.is_empty() => {}
-                Some((head, _)) if code.starts_with('.') && !code.starts_with("..") => {
+                Some((head, ..)) if code.starts_with('.') && !code.starts_with("..") => {
                     head.push_str(code)
                 }
-                _ => lines.push((code.to_string(), defined)),
+                _ => lines.push((code.to_string(), defined, self_is_paths)),
             }
         }
         lines
@@ -3240,6 +3297,150 @@ impl<'a> App<'a> {
                 "herd.rs: pauses: &self.paused",
                 "herd.rs: as_ref: &self.state",
             ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_knows_paths_by_a_qualified_name() {
+        let text = "impl crate::herd::Paths {
+    fn entries(&self) -> io::Result<ReadDir> {
+        std::fs::read_dir(&self.state)
+    }
+}
+impl AsRef<Path> for crate::herd::Paths {
+    fn as_ref(&self) -> &Path {
+        &self.state
+    }
+}
+impl<'a> IntoIterator for &'a super::Paths {
+    fn into_iter(self) -> ReadDir {
+        std::fs::read_dir(&self.paused).unwrap()
+    }
+}
+impl From<crate::herd::Paths> for Shown {
+    fn show(&self) {
+        draw(&self.state);
+    }
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: entries: std::fs::read_dir(&self.state)",
+                "main.rs: as_ref: &self.state",
+                "main.rs: into_iter: std::fs::read_dir(&self.paused).unwrap()",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_reads_an_impl_header_split_over_lines() {
+        let text = "impl<T> Foo<T> for Paths
+where
+    T: Clone, // any
+{
+    fn entries(&self) -> io::Result<ReadDir> {
+        std::fs::read_dir(&self.state)
+    }
+}
+impl<T> Foo<T>
+    for Paths
+{
+    fn pauses(&self) -> &Path {
+        &self.paused
+    }
+}
+impl<T> Foo<T> for Screen
+where
+    T: Into<Paths>,
+    Shown: From<T> + Is<Paths>,
+{
+    fn show(&self) {
+        draw(&self.state);
+    }
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: entries: std::fs::read_dir(&self.state)",
+                "main.rs: pauses: &self.paused",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_returns_to_paths_after_an_item_nested_in_its_method() {
+        let text = "impl Paths {
+    fn shown(&self) -> String {
+        struct Shown {
+            state: State,
+        }
+        impl Shown {
+            fn draw(&self) {
+                print!(\"}}}} {}\", '}');
+                draw(&self.state);
+            }
+        }
+        list(&self.state)
+    }
+    fn dirs(
+        &self,
+    ) -> (
+        impl Iterator<Item = PathBuf>,
+        impl Iterator<Item = PathBuf>,
+    ) {
+        both(&self.state, &self.paused)
+    }
+    fn entries(&self) -> io::Result<ReadDir> {
+        std::fs::read_dir(&self.state)
+    }
+}
+fn run_other() {
+    draw(&self.state);
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            [
+                "main.rs: draw: list(&self.state)",
+                "main.rs: dirs: both(&self.state, &self.paused)",
+                "main.rs: entries: std::fs::read_dir(&self.state)",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_path_check_sees_an_unsafe_impl_or_trait_as_its_own_scope() {
+        let text = "impl Paths {}
+unsafe impl Sync for Other { fn d(&self) { draw(&self.state); } }
+impl Paths {
+    fn shown(&self) {
+        unsafe impl Send for Other {
+            fn a(&self) {
+                draw(&self.state);
+            }
+        }
+        pub(in crate::herd) unsafe trait Screen {
+            fn b(&self) {
+                draw(&self.state);
+            }
+        }
+    }
+}
+unsafe impl Portrait for Paths {
+    fn lend(&self) -> &Path {
+        &self.state
+    }
+}
+";
+
+        assert_eq!(
+            state_path_strays("main.rs", text),
+            ["main.rs: lend: &self.state"]
         );
     }
 
@@ -3406,12 +3607,14 @@ impl<'a> App<'a> {
 
     /// Strips comments from a file's lines in order, keeping string
     /// literals whole, as either can span lines. `literals` holds the last
-    /// line's string text, each literal on a line of its own.
+    /// line's string text, each literal on a line of its own, and `bare` its
+    /// code without strings, char literals or lifetimes' quotes.
     #[derive(Default)]
     struct Comments {
         block_depth: usize,
         string: Option<Quote>,
         literals: String,
+        bare: String,
         /// Open `(` and `[` outside strings and comments, over every line so far.
         depth: isize,
     }
@@ -3440,6 +3643,7 @@ impl<'a> App<'a> {
             let chars: Vec<char> = line.chars().collect();
             let mut code = String::new();
             self.literals.clear();
+            self.bare.clear();
             let mut i = 0;
             while i < chars.len() {
                 let pair = (chars[i], chars.get(i + 1).copied());
@@ -3507,6 +3711,7 @@ impl<'a> App<'a> {
                             _ => {}
                         }
                         code.push(c);
+                        self.bare.push(c);
                         i += 1;
                     }
                 }
