@@ -10441,16 +10441,17 @@ fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_sett
         assert_ne!(gone, FAKE_GH);
         executable(&fixture.gh_dir().join("gh"), &gone);
     };
-    let cases: [(&[&str], &dyn Fn(&Fixture), &str); 3] = [
-        (TRACKERS[1], &without_origin, "has no origin remote"),
+    type Case = (&'static [&'static str], fn(&Fixture), &'static str);
+    let cases: [Case; 3] = [
+        (TRACKERS[1], without_origin, "has no origin remote"),
         (
             TRACKERS[0],
-            &logged_in_as_another,
+            logged_in_as_another,
             "gh has no logged-in account acme (found: someone)",
         ),
         (
             TRACKERS[0],
-            &repo_gone,
+            repo_gone,
             "Could not resolve to a Repository with the name 'acme/widgets'",
         ),
     ];
