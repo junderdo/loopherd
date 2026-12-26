@@ -207,7 +207,11 @@ On a terminal it also asks whether to add three optional templates: `groom`
 domain and prototype tasks) and `grill-batch` (runs grilling tasks marked
 for batch mode unattended). Off a terminal they are left out unless named:
 `--with groom`, `--with wayfinding`, `--with grill-batch`.
-`loopherd herd upgrade` offers them to a herd written without them. When a
+`loopherd herd upgrade` offers them to a herd written without them, and
+`groom-single-quotes` to a local tracker's groom prompt written before `init`
+single-quoted the paths and comments in its batch lines, where a `$(...)` or
+backtick would run; a prompt whose commands or rule on quotes were edited by
+hand may be shown the new forms instead. When a
 herd name is too long for its groomer's name, `groom-<herd>`, init skips
 the groom question, and refuses `--with groom`.
 

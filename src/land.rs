@@ -2276,6 +2276,72 @@ esac
         );
     }
 
+    /// Lands PR 12 with a gh answering every read as mergeable but for `answers`, its
+    /// first case arms: the ending, and each call gh got.
+    #[cfg(unix)]
+    fn land_on_gh(answers: &str) -> (Ending, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = format!(
+            r#""state":"OPEN","headRefOid":"{SHA}","headRefName":"feat/x","baseRefName":"main","mergeable":"MERGEABLE""#
+        );
+        let gh = fake_gh(
+            dir.path(),
+            &format!(
+                r#"case "$*" in
+{answers}
+*statusCheckRollup*) echo '{{{pr},"statusCheckRollup":[{{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
+"pr view"*) echo '{{{pr}}}' ;;
+"run list"*) echo '[]' ;;
+*git/ref/heads/main*) echo '{{"object":{{"sha":"{BASE}"}}}}' ;;
+esac
+"#
+            ),
+        );
+        let mut herd = FakeHerd::merging();
+        let ending = land(12, SHA, &gh, &mut herd, &mut FakeClock(Duration::ZERO));
+        let asked = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        (ending, asked)
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_held_for_a_missing_event((ending, asked): (Ending, String)) {
+        let Ending::Woke(text) = ending else {
+            panic!("it ended {ending:?}, not waking the lead");
+        };
+        assert!(
+            text.contains("GitHub can't be read") && text.contains("missing field `event`"),
+            "{text}"
+        );
+        assert!(!asked.contains("pr merge"), "{asked}");
+    }
+
+    /// Read as sharing one event, the passing run would hide the failed one.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_gh_lists_without_its_event_holds_the_land_and_wakes_the_lead() {
+        let landed = land_on_gh(
+            r#""run list"*) echo '[{"databaseId":6,"workflowDatabaseId":1,"status":"completed","conclusion":"success","workflowName":"ci"},{"databaseId":5,"workflowDatabaseId":1,"status":"completed","conclusion":"failure","workflowName":"ci"}]' ;;"#,
+        );
+
+        assert_held_for_a_missing_event(landed);
+    }
+
+    /// Read as sharing one event, the passing run would hide the failed one.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_rollup_a_run_without_its_event_holds_the_land_and_wakes_the_lead() {
+        let landed = land_on_gh(
+            r#"*statusCheckRollup*) echo 'Resource not accessible by personal access token' >&2; exit 1 ;;
+*"runs?head_sha="*) echo '{"workflow_runs":[{"id":6,"workflow_id":1,"status":"completed","conclusion":"success"},{"id":5,"workflow_id":1,"status":"completed","conclusion":"failure"}]}' ;;
+*runs/6/jobs*) echo '{"jobs":[{"name":"test","status":"completed","conclusion":"success"}]}' ;;
+*runs/5/jobs*) echo '{"jobs":[{"name":"test","status":"completed","conclusion":"failure"}]}' ;;
+*/status*) echo '{"statuses":[]}' ;;"#,
+        );
+
+        assert_held_for_a_missing_event(landed);
+    }
+
     #[cfg(unix)]
     #[test]
     fn gh_reads_a_branch_s_tip_from_its_ref() {
