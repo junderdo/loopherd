@@ -229,16 +229,22 @@ impl Wake {
         if let Some(fired) = self.fired {
             fired.save(&mut |w| warn(w.to_string()));
         }
+        // Every line is marked though one fails; the first failure is returned last.
+        let mut marked = Ok(());
         if let Some((name, own_lines)) = self.own_lines {
             let shepherd = shepherd.of(&name);
-            own_lines
-                .into_iter()
-                .try_for_each(|line| line.mark(&*shepherd, warn))?;
+            for line in own_lines {
+                match line.mark(&*shepherd, warn) {
+                    Err(e) if marked.is_err() => warn(format!("{e:#}")),
+                    Err(e) => marked = Err(e),
+                    Ok(()) => {}
+                }
+            }
         }
         if let Some(no_starts) = self.no_starts {
             no_starts.save(&mut |w| warn(w.to_string()));
         }
-        Ok(())
+        marked
     }
 }
 
@@ -6279,6 +6285,57 @@ mod tests {
         assert_eq!(woke.len(), 4);
         let woke = with_handoff(dir.path(), &ledger, &herdr, &from_pane("w9:p7"), "s2");
         assert_eq!(woke, Some(vec![TOLD.to_string()]));
+    }
+
+    #[test]
+    fn a_first_line_that_cant_be_marked_still_leaves_the_handoff_line_marked_and_recorded() {
+        const GREW: &str = "shepherd context limit 65% is 650000 tokens";
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = led_world(dir.path());
+        let state = tempfile::tempdir().unwrap();
+        // A file where the grown-limit marker's dir goes, so that marker can't be written.
+        fs::write(state.path().join("grown-noted"), "").unwrap();
+        let grown = state.path().join("grown-noted/s1");
+        let asked = state.path().join("handoff-asked/s1");
+        let place = crate::shepherd_resume::Place {
+            pane: "w2:p1".into(),
+            socket: "/run/herdr.sock".into(),
+            process: crate::ledger::Process {
+                pid: 40,
+                start: 400,
+            },
+        };
+        let check = || {
+            vec![
+                ShepherdLine::new(GREW, "s1", grown.clone()),
+                ShepherdLine::resuming(TOLD, "s1", asked.clone(), place.clone()),
+            ]
+        };
+        let req = Request {
+            shepherd_lines: Some(&check),
+            ..ONCE
+        };
+        let woke = watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &req,
+            &mut steps(|_| {}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(woke.lines.ends_with(&[GREW.into(), TOLD.into()]));
+
+        let records = crate::shepherd_resume::FileShepherd::new(state.path());
+        let failed = woke
+            .mark_read(&records, &mut |w| panic!("{w}"))
+            .unwrap_err();
+
+        assert!(format!("{failed:#}").contains("grown-noted"), "{failed:#}");
+        assert!(asked.exists());
+        assert_eq!(records.place().map(|(p, _)| p), Some(place));
     }
 
     #[test]

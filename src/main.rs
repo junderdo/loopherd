@@ -4275,14 +4275,9 @@ fn run_notify(
 }
 
 /// The lines the shepherd's Claude is due about its own context; a failing
-/// check warns and adds none.
+/// check adds none, and warns once per session.
 fn shepherd_lines(paths: &Paths, state: &Path) -> Vec<context::ShepherdLine> {
     let config = paths.config_dir().join("config.toml");
-    let limit = |model: Option<&str>| {
-        context::shepherd_limit(&config, model)
-            .inspect_err(|e| eprintln!("loopherd watch: warning: {e:#}"))
-            .ok()
-    };
     let Ok(claude_dir) = install_hook::claude_dir() else {
         return vec![];
     };
@@ -4292,7 +4287,8 @@ fn shepherd_lines(paths: &Paths, state: &Path) -> Vec<context::ShepherdLine> {
         me: std::process::id(),
         claude_dir: &claude_dir,
         state,
-        limit: &limit,
+        limit: &|model| context::shepherd_limit(&config, model),
+        warn: &|warning| eprintln!("loopherd watch: warning: {warning}"),
         pane: own_pane().as_deref(),
         socket: socket_from_env().as_deref(),
         shell_pid: &|| match own_pane() {

@@ -2901,6 +2901,7 @@ fn c() {}
         "join(\"views\")",
         "\"handoff-asked\"",
         "\"limit-noted\"",
+        "\"shepherd-limit-noted\"",
         "\"window-noted\"",
         "\"grown-noted\"",
         "\"feed.lock\"",
@@ -3002,7 +3003,8 @@ fn c() {}
         ("context.rs", "note_failed_limit"),
         ("context.rs", "note_unknown_model"),
         ("context.rs", "note_grown_limit"),
-        ("context.rs", "shepherd_lines"),
+        ("context.rs", "shepherd_lines_from"),
+        ("context.rs", "warn_failed_limit"),
         // The mailbox paths that `local_paths()` callers print, delete or hand on.
         ("doctor.rs", "state_checks"),
         ("main.rs", "run_herd"),
