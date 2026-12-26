@@ -166,3 +166,35 @@ test("the same question asked again gets a fresh write ID", async () => {
   page.show(asking("q2"));
   assert.notEqual(await page.send(ANSWER), first);
 });
+
+// What the page before `question_id` left in storage for an answer whose reply was lost.
+function upgraded(question) {
+  const storage = browser();
+  storage.setItem("loopherd-drafts", JSON.stringify({ [ANSWER]: { text: "yes", write_id: "phone-old-1", question } }));
+  return { storage, page: tab(storage) };
+}
+
+test("an old page's answer draft keeps its write ID for the question it was sent for", async () => {
+  const { storage, page } = upgraded("merge?");
+  page.show(asking("q1"));
+  assert.deepEqual(storage.drafts()[ANSWER], { text: "yes", write_id: "phone-old-1", question_id: "q1" });
+  assert.equal(await page.send(ANSWER, { replyLost: true }), "phone-old-1");
+  page.show(asking("q2"));
+  assert.notEqual(await page.send(ANSWER), "phone-old-1");
+});
+
+test("an old page's answer draft loses its write ID under another question", async () => {
+  const { storage, page } = upgraded("rebase?");
+  page.show(asking("q1"));
+  assert.deepEqual(storage.drafts()[ANSWER], { text: "yes" });
+  assert.notEqual(await page.send(ANSWER), "phone-old-1");
+});
+
+test("an old page's tell draft keeps its write ID and drops its question", async () => {
+  const storage = browser();
+  storage.setItem("loopherd-drafts", JSON.stringify({ [TELL]: { text: "rebase first", write_id: "phone-old-1", question: null } }));
+  const page = tab(storage);
+  page.show(quiet);
+  assert.deepEqual(storage.drafts()[TELL], { text: "rebase first", write_id: "phone-old-1" });
+  assert.equal(await page.send(TELL), "phone-old-1");
+});

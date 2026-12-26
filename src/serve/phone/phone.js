@@ -230,11 +230,22 @@ function answersAnotherQuestion(key, draft) {
   return key.startsWith("answer:") && shownQuestions.get(key) !== draft.question_id;
 }
 
+// A draft the page stored before `question_id` names its question by text; one sent for the question on show takes its ID, keeping its write ID.
+function carryOldDraft(key, draft, questionTexts) {
+  if (!("question" in draft)) return;
+  reviseDraft(key, () => {
+    if (draft.write_id && draft.question && draft.question === questionTexts.get(key)) draft.question_id = shownQuestions.get(key);
+    delete draft.question;
+  });
+}
+
 // A send whose reply was lost may have landed, so an answer's write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
 function settleDrafts(herds) {
   const members = new Set(herds.flatMap((herd) => herd.members.flatMap(({ name }) => [`answer:${herd.name}:${name}`, `tell:${herd.name}:${name}`])));
   const shepherds = new Set(shepherdDraftKeys(herds));
+  const questionTexts = new Map(herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question])));
   for (const [key, draft] of Object.entries(drafts)) {
+    carryOldDraft(key, draft, questionTexts);
     if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);
     else if (draft.write_id && answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);
   }
