@@ -178,6 +178,8 @@ struct Resume {
     reads: Option<u32>,
     /// Prompts refused as `agent_not_ready` once started, while Claude boots in its shell.
     booting: u32,
+    /// Prompts refused so far because Claude was still booting.
+    refused: u32,
 }
 
 impl State {
@@ -207,6 +209,7 @@ impl State {
         }
         if resume.booting > 0 {
             resume.booting -= 1;
+            resume.refused += 1;
             return Err(anyhow::Error::new(AgentNotReady).context(format!(
                 "agent {pane_id} is no longer the pane foreground process"
             )));
@@ -764,7 +767,15 @@ impl FakeHerdr {
             pane: pane_id.to_string(),
             reads,
             booting,
+            refused: 0,
         });
+    }
+
+    /// Prompts refused while Claude booted in each [`FakeHerdr::resume_pending`]
+    /// pane, in the order those were added.
+    pub fn boot_refusals(&self) -> Vec<u32> {
+        let state = self.state.lock().unwrap();
+        state.resume_pending.iter().map(|r| r.refused).collect()
     }
 
     pub fn set_screen(&self, pane_id: &str, text: &str) {

@@ -8089,7 +8089,9 @@ mod tests {
         assert_eq!(out.matches("re-arm failed").count(), 8, "{out}");
         assert_eq!(herdr.prompts(), rearmed("lead-9"));
         assert!(took >= req.settle_timeout, "took {took:?}");
-        assert!(took < 4 * req.settle_timeout, "took {took:?}");
+        // The first lead spends the whole wait, so the rest try once each. Counted,
+        // not timed: a slow runner can't add tries, and a wait per lead does.
+        assert_eq!(herdr.boot_refusals()[1..], [1; 7]);
     }
 
     #[test]
