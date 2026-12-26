@@ -6,7 +6,9 @@
 //! a name is cut only where a message puts one: code that names another
 //! member or herd passes it through [`member`] or [`herd`], a path it didn't
 //! choose through [`path()`], and another program's output through [`quoted`].
-//! Outside [`answering`] each gives back what it was given.
+//! Outside [`answering`] each gives back what it was given. Under these,
+//! [`Answer::told`] cuts what a message forgot to mark, where the name can't
+//! be a word of loopherd's own.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -21,6 +23,9 @@ use crate::worktree::{with_real_parent, worktree_path};
 /// What stands for a private name.
 const CUT: &str = "[private]";
 
+/// What [`worktree_path`] adds to a repo's name for its worktrees' folder.
+const WORKTREES: &str = "-worktrees";
+
 thread_local! {
     /// The answer this thread is making, if any.
     static ANSWERING: RefCell<Option<Rc<Answer>>> = const { RefCell::new(None) };
@@ -32,6 +37,9 @@ pub struct Answer {
     place: Place,
     /// This machine's state and config folders, whose layout is no secret.
     folders: [PathBuf; 2],
+    /// Paths of its own that its messages name with no mark: the herds' repos
+    /// here and Claude's folders.
+    own: Vec<PathBuf>,
     /// What the request's sender typed: a name in it stays, as cutting it
     /// would tell the sender that it is a private one.
     typed: Vec<String>,
@@ -44,7 +52,7 @@ struct Names {
     herds: BTreeSet<String>,
     /// Private members' worktrees.
     worktrees: BTreeSet<PathBuf>,
-    /// Private herds' files.
+    /// Private herds' files, and this machine's own paths.
     files: BTreeSet<PathBuf>,
     /// Folders whose names the herd's readers know, or are loopherd's own.
     public: Vec<PathBuf>,
@@ -55,12 +63,14 @@ impl Answer {
         authority: &EmbeddedAuthority,
         place: &Place,
         folders: [&Path; 2],
+        own: Vec<PathBuf>,
         typed: Vec<String>,
     ) -> Self {
         Answer {
             authority: authority.clone(),
             place: place.clone(),
             folders: folders.map(Path::to_path_buf),
+            own,
             typed,
         }
     }
@@ -87,6 +97,9 @@ impl Answer {
                     let beside = worktree_path(&run.repo, "x");
                     names.public.push(run.repo.clone());
                     names.public.extend(beside.parent().map(Path::to_path_buf));
+                    // The herd's log has its whole record.
+                    names.public.extend(run.socket.clone());
+                    names.public.extend(run.claude_config_dir.clone());
                     followed.extend(run.worktree.clone());
                 }
             }
@@ -100,6 +113,8 @@ impl Answer {
         names.public.extend(followed);
         names.files = (names.herds.iter())
             .map(|herd| self.place.defined_in(herd))
+            .chain(self.own.clone())
+            .chain(self.own.iter().map(|path| with_real_parent(path)))
             .filter(|file| file.is_absolute())
             .collect();
         let unasked = |name: &String| !self.typed.iter().any(|typed| holds(typed, name));
@@ -109,19 +124,23 @@ impl Answer {
     }
 
     /// `said`, made while [`answering`], with each private name cut from a
-    /// path that is a private member's worktree or herd file, whoever's
-    /// message it stands in.
+    /// path that is a private member's worktree, a private herd's file or one
+    /// of this machine's own, and each [`coined`] one cut wherever it stands,
+    /// whoever's message it is in.
     pub fn told(&self, said: &str) -> String {
         let Some(names) = self.names() else {
             return "what this machine said is left out, as it can't read its ledger to tell \
                     which names in it are private"
                 .into();
         };
-        let paths = names.worktrees.iter().chain(&names.files);
-        paths.fold(said.to_string(), |said, path| {
+        let mut paths: Vec<&PathBuf> = names.worktrees.iter().chain(&names.files).collect();
+        // A folder's cut would hide the longer paths in it from theirs.
+        paths.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+        let said = paths.into_iter().fold(said.to_string(), |said, path| {
             let cut = names.path(path).display().to_string();
             replaced(&said, &path.display().to_string(), &cut)
-        })
+        });
+        names.cut(&said, names.all().filter(|name| coined(name)))
     }
 }
 
@@ -130,8 +149,8 @@ impl Names {
         self.members.union(&self.herds)
     }
 
-    /// `path` with each folder or file of it named for a private herd or
-    /// member cut, but for those a public folder's path holds too.
+    /// `path` with each private name in a folder's or file's name cut, but
+    /// for the folders a public folder's path holds too.
     fn path(&self, path: &Path) -> PathBuf {
         let shared = |public: &PathBuf| {
             let both = path.components().zip(public.components());
@@ -141,15 +160,27 @@ impl Names {
         let cut = |(at, part): (usize, Component)| match part {
             Component::Normal(name) if at >= known => {
                 let name = name.to_string_lossy();
-                let stem = name.strip_suffix(".toml").unwrap_or(&name);
-                match self.all().any(|private| private == stem) {
-                    true => PathBuf::from(format!("{CUT}{}", &name[stem.len()..])),
-                    false => PathBuf::from(&*name),
-                }
+                // The folder loopherd keeps a repo's worktrees in.
+                let (stem, rest) = match name.strip_suffix(WORKTREES) {
+                    Some(stem) => (stem, WORKTREES),
+                    None => (&*name, ""),
+                };
+                PathBuf::from(cut_words(stem, &[], self.all()) + rest)
             }
             part => PathBuf::from(part.as_os_str()),
         };
         path.components().enumerate().map(cut).collect()
+    }
+
+    /// `text` with each of `private` cut wherever it stands whole, but in the
+    /// path of a public folder or of one that holds it.
+    fn cut<'a>(&'a self, text: &str, private: impl Iterator<Item = &'a String>) -> String {
+        let public: BTreeSet<String> = (self.public.iter())
+            .flat_map(|public| public.ancestors())
+            .filter(|path| path.file_name().is_some())
+            .map(|path| path.display().to_string())
+            .collect();
+        cut_words(text, &public.iter().collect::<Vec<_>>(), private)
     }
 }
 
@@ -205,15 +236,63 @@ pub fn path(path: &Path) -> String {
 /// What another program printed or named, cut word by word, as nothing tells
 /// a name there from the same word.
 pub fn quoted(text: &str) -> Cow<'_, str> {
-    shown(text, |names| {
-        let cut = |said: String, name: &String| replaced(&said, name, CUT);
-        Some(names.all().fold(text.to_string(), cut))
-    })
+    shown(text, |names| Some(names.cut(text, names.all())))
+}
+
+/// A command's `args` as a message shows it: in an answer only the first
+/// `words`, which loopherd chose, as the rest may hold a path, a branch or a
+/// setting and nothing tells which.
+pub fn command(args: &[&str], words: usize) -> String {
+    let shown = match is_answering() {
+        true => &args[..words.min(args.len())],
+        false => args,
+    };
+    shown.join(" ")
 }
 
 /// [`quoted`] for the bytes a program printed, trimmed.
 pub fn output(bytes: &[u8]) -> String {
     quoted(String::from_utf8_lossy(bytes).trim()).into_owned()
+}
+
+/// Whether `name` can't be a word of loopherd's own messages, which hold no
+/// word with a digit in it but herdr's IDs, such as `w9`.
+fn coined(name: &str) -> bool {
+    let letters = name.chars().take_while(char::is_ascii_alphabetic).count();
+    letters > 1 && name.contains(|c: char| c.is_ascii_digit())
+}
+
+/// `text` with each of `private` cut wherever it stands whole, but in a part
+/// that is one of `kept` or was cut before. All are cut in one pass, as a
+/// second would cut a herd called `private` out of the first one's cuts.
+fn cut_words<'a>(
+    text: &str,
+    kept: &[&String],
+    private: impl Iterator<Item = &'a String>,
+) -> String {
+    let whole = |part: &str| {
+        let ends = |at: usize| at + part.len();
+        places(text, part)
+            .map(|at| (at, ends(at)))
+            .collect::<Vec<_>>()
+    };
+    let cuts = text.match_indices(CUT).map(|(at, _)| (at, at + CUT.len()));
+    let kept = cuts.chain(kept.iter().flat_map(|part| whole(part)));
+    let mut parts: Vec<(usize, usize, bool)> = (kept.map(|(at, end)| (at, end, false)))
+        .chain(private.flat_map(|name| whole(name).into_iter().map(|(at, end)| (at, end, true))))
+        .collect();
+    // Of the parts that start in one place, the longest first.
+    parts.sort_by_key(|(at, end, _)| (*at, std::cmp::Reverse(*end)));
+    let (mut out, mut done) = (String::new(), 0);
+    for (at, end, private) in parts {
+        if at < done {
+            continue;
+        }
+        out += &text[done..at];
+        out += if private { CUT } else { &text[at..end] };
+        done = end;
+    }
+    out + &text[done..]
 }
 
 /// Where `name` stands whole in `text`, not as part of a longer name.
@@ -241,25 +320,26 @@ fn replaced(text: &str, name: &str, new: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use serde_json::json;
 
     use super::*;
 
     /// An answer on a machine that follows alpha, whose member pr-9 works in
-    /// `/r-worktrees/pr-9`, and has a private herd `machine`, whose member
-    /// `name` works in `/r-worktrees/name`, to a sender who typed `typed`.
-    fn answer(root: &Path, typed: &str) -> Rc<Answer> {
+    /// `/r-worktrees/pr-9`, and has a private herd `herd`, whose member
+    /// `member` works in `/r-worktrees/<member>`, to a sender who typed `typed`.
+    pub(crate) fn answer(root: &Path, herd: &str, member: &str, typed: &str) -> Rc<Answer> {
         let (state, config) = (root.join("state"), root.join("config"));
         std::fs::create_dir_all(config.join("herds")).unwrap();
-        std::fs::write(config.join("herds/machine.toml"), "repo = \"/r\"\n").unwrap();
+        let file = config.join(format!("herds/{herd}.toml"));
+        std::fs::write(file, "repo = \"/r\"\n").unwrap();
         let place = Place::of(&state, &config, Some(&[3; 32]));
         let synced = json!({"cursor": 1, "state": {"herd": {"definition": "repo = \"/r\"\n"}, "ledger": {}}});
         place
             .save("alpha", &serde_json::from_value(synced).unwrap())
             .unwrap();
         let mut authority = EmbeddedAuthority::new(&state, Some(&config));
-        for (name, herd) in [("pr-9", "alpha"), ("name", "machine")] {
+        for (name, herd) in [("pr-9", "alpha"), (member, herd)] {
             let record = json!({
                 "name": name, "pane_id": "w9:p9", "session_id": null, "repo": "/r",
                 "worktree": format!("/r-worktrees/{name}"), "workspace": "w9", "prompt": null,
@@ -269,7 +349,26 @@ mod tests {
             authority.ledger_mut().record(record).unwrap();
         }
         let typed = vec![typed.to_string()];
-        Rc::new(Answer::new(&authority, &place, [&state, &config], typed))
+        let own = vec![
+            "/srv/machine/app".into(),
+            "/srv/machine/app-worktrees".into(),
+        ];
+        Rc::new(Answer::new(
+            &authority,
+            &place,
+            [&state, &config],
+            own,
+            typed,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(root: &Path, typed: &str) -> Rc<Answer> {
+        testing::answer(root, "machine", "name", typed)
     }
 
     #[test]
@@ -296,6 +395,33 @@ mod tests {
             "this machine needs a name: [private] of herd [private], pr-9 of herd alpha; kept \
              /r-worktrees/[private]; in /srv/[private]/pr-9; git: fatal: no [private] on this \
              machine-2; [private]: denied"
+        );
+    }
+
+    #[test]
+    fn a_machines_own_path_is_cut_whoever_names_it_and_so_is_a_longer_one_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = answer(root.path(), "");
+        let mut authority = answer.authority.clone();
+        let mut record = authority.ledger().entries().unwrap()["name"].clone();
+        record.worktree = Some("/srv/machine/app-worktrees/name".into());
+        authority.ledger_mut().record(record).unwrap();
+
+        assert_eq!(
+            answer.told("this machine's /srv/machine/app-worktrees/name isn't /srv/machine/app/x"),
+            "this machine's /srv/[private]/app-worktrees/[private] isn't /srv/[private]/app/x"
+        );
+    }
+
+    #[test]
+    fn a_command_shows_only_its_own_words_in_an_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let args = ["clone", "-c", "core.sshCommand=ssh -i /home/me/machine"];
+
+        assert_eq!(command(&args, 1), args.join(" "));
+        assert_eq!(
+            answering(&answer(root.path(), ""), || command(&args, 1)),
+            "clone"
         );
     }
 
@@ -360,9 +486,50 @@ mod tests {
             ("/home/loopherd/my-1/x", "/home/loopherd/[private]/x"),
             ("/srv/loopherd/my-10", "/srv/[private]/my-10"),
             ("/srv/loopherd.toml", "/srv/[private].toml"),
+            (
+                "/srv/loopherd.git/old my-1.d",
+                "/srv/[private].git/old [private].d",
+            ),
+            ("/srv/loopherd-worktrees/x", "/srv/[private]-worktrees/x"),
         ] {
             assert_eq!(names.path(Path::new(path)), Path::new(cut));
         }
+    }
+
+    #[test]
+    fn a_quote_keeps_a_public_folders_path_and_cuts_a_herd_called_private_once() {
+        let names = Names {
+            herds: ["loopherd".to_string(), "private".to_string()].into(),
+            members: ["my-1".to_string()].into(),
+            public: vec!["/home/loopherd/loopherd".into()],
+            ..Names::default()
+        };
+        assert_eq!(
+            names.cut(
+                "fatal: '/home/loopherd/loopherd/x' and /home/loopherd/my-1: [private] loopherd, \
+                 private",
+                names.all()
+            ),
+            "fatal: '/home/loopherd/loopherd/x' and /home/loopherd/[private]: [private] \
+             [private], [private]"
+        );
+    }
+
+    #[test]
+    fn a_finished_answer_holds_no_unmarked_name_that_cant_be_loopherds_own_word() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = answer(root.path(), "");
+        let mut authority = answer.authority.clone();
+        for name in ["lh-2111", "w9"] {
+            let mut record = authority.ledger().entries().unwrap()["name"].clone();
+            record.name = name.into();
+            authority.ledger_mut().record(record).unwrap();
+        }
+
+        assert_eq!(
+            answer.told("this machine's name: lh-2111 in pane w9:p9, not lh-21110"),
+            "this machine's name: [private] in pane w9:p9, not lh-21110"
+        );
     }
 
     #[test]

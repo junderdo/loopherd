@@ -140,10 +140,11 @@ pub struct ViewConfig {
 
 /// `config` parsed and checked; a missing file is an empty one.
 pub fn read(config: &Path) -> Result<ConfigFile> {
-    // Its error quotes the line at fault, which may name any herd.
     check(&read_text(config)?)
         .map_err(|e| match crate::private_names::is_answering() {
-            true => anyhow::anyhow!("{}", crate::private_names::quoted(&format!("{e:#}"))),
+            // Its error quotes the line at fault, which may name any herd, and
+            // nothing tells that from the error's own words.
+            true => anyhow::anyhow!("it can't be used; `loopherd doctor` on that machine says why"),
             false => e,
         })
         .with_context(|| config.display().to_string())

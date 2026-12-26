@@ -121,7 +121,8 @@ impl PullRequests for GhCli {
             };
             if !status.status.success() {
                 return Ok(PrLookup::Unknown(format!(
-                    "origin is on {host}, which the GitHub CLI isn't logged in to"
+                    "origin is on {}, which the GitHub CLI isn't logged in to",
+                    crate::private_names::quoted(&host)
                 )));
             }
         }
@@ -461,7 +462,11 @@ pub fn github_com_origin(repo: &Path) -> Result<Origin> {
         .to_string();
     match github_repo(&url) {
         Some((host, slug)) if is_github_com(&host) => Ok(Origin { url, slug }),
-        _ => bail!("origin {url} of {} isn't a github.com repo", repo.display()),
+        _ => bail!(
+            "origin {} of {} isn't a github.com repo",
+            crate::private_names::quoted(&url),
+            repo.display()
+        ),
     }
 }
 
@@ -645,6 +650,38 @@ mod tests {
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_an_origin_that_isnt_githubs() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let url = ["remote", "set-url", "origin", "/srv/machine/app.git"];
+        crate::worktree::testing::git(&repo, &url).unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+
+        let said = crate::private_names::answering(&answer, || {
+            format!("{:#}", github_com_origin(&repo).map(drop).unwrap_err())
+        });
+
+        assert!(
+            said.starts_with("origin /srv/[private]/app.git of"),
+            "{said}"
+        );
+
+        let url = ["remote", "set-url", "origin", "git@machine:o/r.git"];
+        crate::worktree::testing::git(&repo, &url).unwrap();
+        let gh = GhCli {
+            program: "false".into(),
+        };
+        let open = || gh.open_on(&repo, "feat/x").unwrap();
+        assert_eq!(
+            crate::private_names::answering(&answer, open),
+            PrLookup::Unknown(
+                "origin is on [private], which the GitHub CLI isn't logged in to".into()
+            )
+        );
     }
 
     #[test]

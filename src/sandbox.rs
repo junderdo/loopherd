@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::handoff;
 use crate::herd::{self, MergeGuard, Paths};
 use crate::ledger::{AgentRecord, Ledger, Process, hosted_here};
+use crate::private_names;
 use crate::process::Procs;
 use crate::spawn::SpawnRequest;
 use crate::worker_sandbox::WorkerSandbox;
@@ -128,12 +129,10 @@ pub fn probe(repo: &Path) -> Result<Sockets, Unavailable> {
         )),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let last = stderr.lines().last().unwrap_or("no message").trim();
+            let last = stderr.lines().last().map(str::trim);
+            let last = last.map_or("no message".into(), private_names::quoted);
             Err(Unavailable {
-                why: format!(
-                    "bubblewrap can't make a sandbox here: {}",
-                    crate::private_names::quoted(last)
-                ),
+                why: format!("bubblewrap can't make a sandbox here: {last}"),
                 fix: fix.into(),
             })
         }
@@ -246,7 +245,7 @@ fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path, tmp: &Path) 
         Some((line, program)) => open(
             format!(
                 "its seccomp filter can't set itself up: {}",
-                crate::private_names::quoted(&line)
+                private_names::quoted(&line)
             ),
             format!(
                 "let it make user namespaces, as bubblewrap does \
@@ -354,7 +353,10 @@ fn claude_new_enough(version: &str) -> Result<(), Unavailable> {
     match crate::doctor::numbers(given) {
         Some(numbers) if numbers >= MIN_CLAUDE => Ok(()),
         _ => Err(Unavailable {
-            why: format!("Claude Code {given:?} is older than {min}, or not a version"),
+            why: format!(
+                "Claude Code {:?} is older than {min}, or not a version",
+                private_names::quoted(given)
+            ),
             fix: format!("update Claude Code to {min} or later"),
         }),
     }
@@ -747,13 +749,13 @@ impl Guard {
         let own = |entry: &&AgentRecord| entry.herd.as_deref() == Some(herd.herd.as_str());
         if let Some(holder) = at_worktree.clone().find(|e| !e.retired && !own(e)) {
             let of = holder.herd.as_deref().map_or("no herd's".into(), |h| {
-                format!("herd {}'s", crate::private_names::herd(h))
+                format!("herd {}'s", private_names::herd(h))
             });
             return Ok(Some(format!(
                 "adding {} would reuse worktree {}, which {of} {} holds",
                 req.name,
-                crate::private_names::path(&worktree),
-                crate::private_names::member(&holder.name)
+                private_names::path(&worktree),
+                private_names::member(&holder.name)
             )));
         }
         Ok((!at_worktree.any(|e| own(&e))).then(|| {
@@ -792,7 +794,7 @@ impl Guard {
             return Ok(Some(format!(
                 "{subject} names repo {}, inside {}, which a lead can write",
                 member_repo.display(),
-                crate::private_names::path(dir)
+                private_names::path(dir)
             )));
         }
         let branch_path = branch
@@ -804,8 +806,8 @@ impl Guard {
             }) {
                 return Ok(Some(format!(
                     "{subject} names lead {}'s worktree {}",
-                    crate::private_names::member(lead),
-                    crate::private_names::path(path)
+                    private_names::member(lead),
+                    private_names::path(path)
                 )));
             }
         }
@@ -1650,7 +1652,7 @@ fn temp_dir_exposure(worktree: &Path, root: Option<&Path>) -> Option<String> {
         "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
          herd's other worktrees and main checkout there are writable",
         worktree.display(),
-        root.display()
+        private_names::path(root)
     ))
 }
 
@@ -1997,7 +1999,7 @@ fn main_checkout(worktree: &Path, repo: &Path) -> Option<PathBuf> {
 /// in `found`, when it can't be read or parsed. Claude's sandbox leaves a
 /// zero-byte placeholder for a protected settings file that didn't exist.
 fn read_settings(file: &Path, found: &mut Vec<String>) -> Option<Value> {
-    let shown = file.display();
+    let shown = private_names::path(file);
     match std::fs::read_to_string(file) {
         Ok(text) if text.is_empty() => None,
         Ok(text) => match serde_json::from_str(&text) {
@@ -2029,11 +2031,12 @@ fn sandbox_loosenings(
     own: &Value,
     own_writes: &[PathBuf],
 ) -> Vec<String> {
-    let shown = file.display();
+    let shown = private_names::path(file);
     let mut found = vec![];
     let own_commands = entries(&own["sandbox"]["excludedCommands"]);
     for command in entries(&user["sandbox"]["excludedCommands"]) {
         if !own_commands.contains(&command) {
+            let command = private_names::quoted(&command);
             found.push(format!(
                 "{shown}: sandbox.excludedCommands runs {command:?} outside it"
             ));
@@ -2041,6 +2044,7 @@ fn sandbox_loosenings(
     }
     for path in entries(&user["sandbox"]["filesystem"]["allowWrite"]) {
         if opens_writes(absolute(&path, home), own_writes) {
+            let path = private_names::quoted(&path);
             found.push(format!(
                 "{shown}: sandbox.filesystem.allowWrite opens {path} to writes"
             ));
@@ -2079,6 +2083,7 @@ fn sandbox_loosenings(
             None => true,
         };
         if !own_reads.contains(&path) && (credentials || opens) {
+            let path = private_names::quoted(&path);
             found.push(format!(
                 "{shown}: sandbox.filesystem.allowRead opens {path} to reads"
             ));
@@ -2106,10 +2111,11 @@ fn permission_loosenings(
     home: &Path,
     own_writes: &[PathBuf],
 ) -> Vec<String> {
-    let shown = file.display();
+    let shown = private_names::path(file);
     let mut found = vec![];
     for path in entries(&settings["permissions"]["additionalDirectories"]) {
         if opens_writes(absolute(&path, home), own_writes) {
+            let path = private_names::quoted(&path);
             found.push(format!(
                 "{shown}: permissions.additionalDirectories opens {path} to writes"
             ));
@@ -2135,6 +2141,7 @@ fn permission_loosenings(
             && rule_dir(spec, rules_root, worktree, home)
                 .is_some_and(|dir| own_writes.iter().any(|own| dir.starts_with(own)));
         if !confined {
+            let rule = private_names::quoted(&rule);
             found.push(format!("{shown}: permissions.allow opens {rule} to writes"));
         }
     }
@@ -3356,6 +3363,83 @@ mod tests {
             );
             assert_eq!(found.is_empty(), confined, "{rule}: {found:?}");
         }
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_each_setting_that_loosens_a_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::testing::answer(root.path(), "topsecret", "bobby", "");
+        let claude_dir = root.path().join("topsecret/.claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let settings = serde_json::json!({
+            "sandbox": {
+                "excludedCommands": ["/srv/topsecret/run"],
+                "filesystem": {"allowWrite": ["/srv/topsecret/w"], "allowRead": ["/srv/bobby/r"]},
+            },
+            "permissions": {
+                "additionalDirectories": ["/srv/topsecret/d"],
+                "allow": ["Edit(//srv/topsecret/**)"],
+            },
+        });
+        std::fs::write(claude_dir.join("settings.json"), settings.to_string()).unwrap();
+        let broken = root.path().join("bobby");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("settings.json"), "{").unwrap();
+        let own = serde_json::json!({"sandbox": {"filesystem": {"allowRead": ["/x"]}}});
+        let worktree = root.path().join("wt");
+
+        let found = private_names::answering(&answer, || {
+            loosenings(
+                &[claude_dir, broken],
+                root.path(),
+                &worktree,
+                &worktree,
+                &own,
+            )
+        });
+        let (unread, found) = found.split_last().unwrap();
+        assert!(
+            unread.contains("/[private]/settings.json: can't parse it"),
+            "{unread}"
+        );
+
+        let shown: Vec<&str> = (found.iter())
+            .map(|line| line.split_once("settings.json: ").unwrap().1)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "sandbox.excludedCommands runs \"/srv/[private]/run\" outside it",
+                "sandbox.filesystem.allowWrite opens /srv/[private]/w to writes",
+                "sandbox.filesystem.allowRead opens /srv/[private]/r to reads",
+                "permissions.additionalDirectories opens /srv/[private]/d to writes",
+                "permissions.allow opens Edit(//srv/[private]/**) to writes",
+            ]
+        );
+        assert!(!found.concat().contains("topsecret"), "{found:#?}");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_claude_version_and_a_temp_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::testing::answer(root.path(), "machine", "name", "");
+        let temp = root.path().join("machine");
+        let worktree = temp.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let (old, exposed) = private_names::answering(&answer, || {
+            let old = claude_new_enough("machine: no such").unwrap_err();
+            (old.why, temp_dir_exposure(&worktree, Some(&temp)).unwrap())
+        });
+
+        assert!(
+            old.starts_with("Claude Code \"[private]:\" is older"),
+            "{old}"
+        );
+        assert!(
+            exposed.contains("[private], which Claude Code's"),
+            "{exposed}"
+        );
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub fn refuse_unfinished(
             Some(here) => bail!(
                 "{name} is on herdr session {}, not this one ({}){there}",
                 theirs.display(),
-                here.display()
+                crate::private_names::path(here)
             ),
             None if running => {
                 return Err(unknown(
@@ -372,7 +372,10 @@ pub fn retire_and_close(
             Some(Gone::Removed { kept_branch }) => {
                 out.push(format!("removed {} (already gone)", path.display()));
                 if let Some((branch, reason)) = kept_branch {
-                    out.push(format!("kept branch {branch}: {reason}"));
+                    out.push(format!(
+                        "kept branch {}: {reason}",
+                        crate::private_names::quoted(&branch)
+                    ));
                 }
                 return Ok(());
             }
@@ -947,7 +950,7 @@ fn pane_use(
             )),
             Some(name) => PaneUse::Held(format!(
                 "pane hosts agent {}",
-                crate::private_names::member(name)
+                crate::private_names::quoted(name)
             )),
             None if session_conflict(agent, record) => {
                 PaneUse::Held("pane hosts another agent".into())
@@ -3412,6 +3415,24 @@ mod tests {
         );
         assert!(!worktree_list(&repo).contains("feat-new"));
         assert!(!has_branch(&repo, "feat/new"));
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_the_branch_a_deleted_worktree_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_linked_worktree(root.path(), "machine");
+        let wt = root.path().join("proj/worktrees/machine");
+        commit_file(&wt, "f", "unpushed");
+        std::fs::remove_dir_all(&wt).unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+
+        let out = crate::private_names::answering(&answer, || close(&herdr, &mut ledger));
+
+        assert_eq!(
+            out[3],
+            "kept branch [private]: [private]'s changes aren't all in origin/main"
+        );
     }
 
     #[test]

@@ -1512,12 +1512,22 @@ impl Desk<'_> {
         body: &Value,
         run: impl FnOnce() -> (Done, Option<Logged>),
     ) -> (Done, Option<Logged>) {
-        let params = body["params"].as_array().into_iter().flatten();
-        let typed = ["member", "template", "text"].map(|key| &body[key]);
-        let typed = typed.into_iter().chain(params);
+        // Of the keys its verb has, so a request can't list words to try.
+        let keys: &[&str] = match body["verb"].as_str() {
+            Some("add") => &["template", "params"],
+            Some("tell" | "note") => &["member", "text"],
+            _ => &["member"],
+        };
+        let typed = keys.iter().flat_map(|key| match &body[key] {
+            Value::Array(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        });
         let typed = typed.filter_map(Value::as_str).map(str::to_string);
         let folders = [self.paths.state.as_path(), self.paths.config_dir()];
-        let answer = Answer::new(&self.authority, place, folders, typed.collect());
+        let mut own = crate::herd::local_repos(self.paths);
+        own.extend(self.paths.user_claude_dirs());
+        own.push(self.paths.claude_json.clone());
+        let answer = Answer::new(&self.authority, place, folders, own, typed.collect());
         let answer = Rc::new(answer);
         let (mut done, logged) = private_names::answering(&answer, run);
         done.message = answer.told(&done.message);

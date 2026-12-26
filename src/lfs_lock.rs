@@ -254,7 +254,7 @@ fn output_of(mut command: Command, args: &[&str], stdin: Option<Vec<u8>>) -> Res
     if !output.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
+            crate::private_names::command(args, 1),
             crate::private_names::output(&output.stderr)
         );
     }
@@ -380,11 +380,11 @@ impl GitLfsAt {
         command.arg("lfs").args(args);
         let timeout = crate::worktree::remote_timeout()?;
         crate::shell::run_within(&mut command, timeout)
-            .with_context(|| format!("run git lfs {}", args.join(" ")))?
+            .with_context(|| format!("run git lfs {}", crate::private_names::command(args, 1)))?
             .with_context(|| {
                 format!(
                     "git lfs {} timed out after {}",
-                    args.join(" "),
+                    crate::private_names::command(args, 1),
                     humantime::format_duration(timeout)
                 )
             })
@@ -395,7 +395,7 @@ impl GitLfsAt {
         if !output.status.success() {
             bail!(
                 "git lfs {}: {}",
-                args.join(" "),
+                crate::private_names::command(args, 1),
                 crate::private_names::output(&output.stderr)
             );
         }
@@ -1740,6 +1740,25 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + NOW
+    }
+
+    #[test]
+    fn an_answer_shows_of_an_lfs_calls_arguments_only_the_command() {
+        let root = committed_repo(&[("a", "x")]);
+        let repo = root.path().to_path_buf();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+
+        let said = crate::private_names::answering(&answer, || {
+            let lfs = GitLfsAt { repo: repo.clone() };
+            let locks = lfs.lfs_ok(&["nonsense", "machine/x"]).unwrap_err();
+            let listed = git_output(&repo, &["cat-file", "blob", "machine"], None).unwrap_err();
+            format!("{locks:#}\n{listed:#}")
+        });
+
+        assert!(said.starts_with("git lfs nonsense: "), "{said}");
+        assert!(said.contains("\ngit cat-file: fatal: "), "{said}");
+        assert!(!said.contains("machine"), "{said}");
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

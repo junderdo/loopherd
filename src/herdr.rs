@@ -9,6 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::private_names;
+
 pub mod events;
 #[cfg(test)]
 pub mod fake;
@@ -529,7 +531,7 @@ impl CliHerdr {
         let out = self
             .command(args)
             .output()
-            .with_context(|| format!("run herdr {}", args.join(" ")))?;
+            .with_context(|| format!("run herdr {}", private_names::command(args, 2)))?;
         reply(args, out)
     }
 
@@ -604,7 +606,7 @@ impl CliHerdr {
 
     fn call_ok_within(&self, args: &[&str], timeout: Duration) -> Result<Value> {
         let ran = crate::shell::run_within(&mut self.command(args), timeout)
-            .with_context(|| format!("run herdr {}", args.join(" ")))?;
+            .with_context(|| format!("run herdr {}", private_names::command(args, 2)))?;
         let Some(out) = ran else {
             bail!(
                 "herdr didn't answer {} within {}",
@@ -624,7 +626,7 @@ fn pane_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Res
             .context(format!(
                 "herdr {}: {}",
                 args[..2].join(" "),
-                crate::private_names::quoted(&e.message)
+                private_names::quoted(&e.message)
             ))),
         reply => ok_reply(args, reply),
     }
@@ -635,7 +637,7 @@ fn ok_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Resul
         anyhow!(
             "herdr {}: {} ({})",
             args[..2].join(" "),
-            crate::private_names::quoted(&e.message),
+            private_names::quoted(&e.message),
             e.code
         )
     })
@@ -643,8 +645,8 @@ fn ok_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Resul
 
 fn reply(args: &[&str], out: std::process::Output) -> Result<std::result::Result<Value, ApiError>> {
     if out.status.success() {
-        let json: Value =
-            serde_json::from_slice(&out.stdout).with_context(|| MalformedReply(args.join(" ")))?;
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .with_context(|| MalformedReply(private_names::command(args, 2)))?;
         return Ok(Ok(json["result"].clone()));
     }
     let parsed = [&out.stderr, &out.stdout]
@@ -654,8 +656,8 @@ fn reply(args: &[&str], out: std::process::Output) -> Result<std::result::Result
         Some(env) => Ok(Err(env.error)),
         None => bail!(
             "herdr {} failed: {}",
-            args.join(" "),
-            crate::private_names::output(&out.stderr)
+            private_names::command(args, 2),
+            private_names::output(&out.stderr)
         ),
     }
 }
@@ -762,7 +764,11 @@ impl std::fmt::Display for MalformedReply {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: &Value, what: &str) -> Result<T> {
-    T::deserialize(value).with_context(|| MalformedReply(what.into()))
+    T::deserialize(value).map_err(|e| match private_names::is_answering() {
+        // It may quote a value of any agent's, in words of its own.
+        true => anyhow::Error::msg(MalformedReply(what.into())),
+        false => anyhow::Error::new(e).context(MalformedReply(what.into())),
+    })
 }
 
 fn millis(d: Duration) -> String {
@@ -929,11 +935,11 @@ impl Herdr for CliHerdr {
         let out = self
             .command(&args)
             .output()
-            .with_context(|| format!("run herdr {}", args.join(" ")))?;
+            .with_context(|| format!("run herdr {}", private_names::command(&args, 2)))?;
         if !out.status.success() {
             bail!(
                 "herdr pane read failed: {}",
-                crate::private_names::output(&out.stderr)
+                private_names::output(&out.stderr)
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -956,7 +962,7 @@ impl Herdr for CliHerdr {
         let out = self
             .command(&args)
             .output()
-            .with_context(|| format!("run herdr {}", args.join(" ")))?;
+            .with_context(|| format!("run herdr {}", private_names::command(&args, 2)))?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
@@ -965,12 +971,12 @@ impl Herdr for CliHerdr {
         {
             Ok(env) => bail!(
                 "herdr agent read: {} ({})",
-                crate::private_names::quoted(&env.error.message),
+                private_names::quoted(&env.error.message),
                 env.error.code
             ),
             Err(_) => bail!(
                 "herdr agent read failed: {}",
-                crate::private_names::output(&out.stderr)
+                private_names::output(&out.stderr)
             ),
         }
     }
@@ -1117,7 +1123,11 @@ impl Herdr for CliHerdr {
                 parse::<AgentJson>(&result["agent"], "agent start")?.into(),
             )),
             Err(e) if e.code == "agent_not_ready" => Ok(StartOutcome::Blocked),
-            Err(e) => bail!("herdr agent start: {} ({})", e.message, e.code),
+            Err(e) => bail!(
+                "herdr agent start: {} ({})",
+                private_names::quoted(&e.message),
+                e.code
+            ),
         }
     }
 
@@ -1130,7 +1140,11 @@ impl Herdr for CliHerdr {
         match self.call(&argv)? {
             Ok(_) => Ok(WaitOutcome::Reached),
             Err(e) if e.code == "timeout" => Ok(WaitOutcome::TimedOut),
-            Err(e) => bail!("herdr agent wait: {} ({})", e.message, e.code),
+            Err(e) => bail!(
+                "herdr agent wait: {} ({})",
+                private_names::quoted(&e.message),
+                e.code
+            ),
         }
     }
 
@@ -1138,9 +1152,13 @@ impl Herdr for CliHerdr {
         let args = ["agent", "prompt", name, text];
         match self.call(&args)? {
             Err(e) if e.code == "agent_not_ready" => Err(anyhow::Error::new(AgentNotReady)
-                .context(format!("herdr agent prompt: {}", e.message))),
-            Err(e) if e.code == "agent_blocked" => Err(anyhow::Error::new(AgentBlocked)
-                .context(format!("herdr agent prompt: {}", e.message))),
+                .context(format!(
+                    "herdr agent prompt: {}",
+                    private_names::quoted(&e.message)
+                ))),
+            Err(e) if e.code == "agent_blocked" => Err(anyhow::Error::new(AgentBlocked).context(
+                format!("herdr agent prompt: {}", private_names::quoted(&e.message)),
+            )),
             reply => ok_reply(&args, reply).map(drop),
         }
     }
@@ -1174,9 +1192,15 @@ impl Herdr for CliHerdr {
     fn rename_agent(&self, pane_id: &str, name: &str) -> Result<Renamed> {
         match self.call(&["agent", "rename", pane_id, name])? {
             Ok(_) => Ok(Renamed::Done),
-            Err(e) if e.code == "agent_name_taken" => Ok(Renamed::Taken(e.message)),
+            Err(e) if e.code == "agent_name_taken" => Ok(Renamed::Taken(
+                private_names::quoted(&e.message).into_owned(),
+            )),
             Err(e) if e.code == "agent_launch_pending" => Ok(Renamed::LaunchPending),
-            Err(e) => bail!("herdr agent rename: {} ({})", e.message, e.code),
+            Err(e) => bail!(
+                "herdr agent rename: {} ({})",
+                private_names::quoted(&e.message),
+                e.code
+            ),
         }
     }
 
@@ -1191,7 +1215,7 @@ impl Herdr for CliHerdr {
         let out = self
             .command(&argv)
             .output()
-            .with_context(|| format!("run herdr {}", argv.join(" ")))?;
+            .with_context(|| format!("run herdr {}", private_names::command(&argv, 2)))?;
         if out.status.success() {
             return Ok(());
         }
@@ -1200,12 +1224,12 @@ impl Herdr for CliHerdr {
         {
             Ok(env) => bail!(
                 "herdr pane report-metadata: {} ({})",
-                crate::private_names::quoted(&env.error.message),
+                private_names::quoted(&env.error.message),
                 env.error.code
             ),
             Err(_) => bail!(
                 "herdr pane report-metadata failed: {}",
-                crate::private_names::output(&out.stderr)
+                private_names::output(&out.stderr)
             ),
         }
     }
@@ -1259,12 +1283,12 @@ impl Herdr for CliHerdr {
             {
                 Some(env) => bail!(
                     "herdr plugin pane open: {} ({})",
-                    crate::private_names::quoted(&env.error.message),
+                    private_names::quoted(&env.error.message),
                     env.error.code
                 ),
                 None => bail!(
                     "herdr plugin pane open failed: {}",
-                    crate::private_names::output(&out.stderr)
+                    private_names::output(&out.stderr)
                 ),
             }
         }
@@ -1380,7 +1404,7 @@ impl Herdr for CliHerdr {
         if !out.status.success() {
             bail!(
                 "herdr status server --json failed: {}",
-                crate::private_names::output(&out.stderr)
+                private_names::output(&out.stderr)
             );
         }
         let status: Value = serde_json::from_slice(&out.stdout)
@@ -1695,6 +1719,110 @@ exit 1
             ],
             "{out:?}"
         );
+    }
+
+    const QUOTING_HERDR: &str = "LOOPHERD_TEST_QUOTING_HERDR";
+
+    /// herdr's words for a call by its first two, as an answer on a machine
+    /// with a private herd `machine` and its member `name` shows them.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_cuts_a_private_name_from_every_herdr_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = dir.path().join("herdr");
+        std::fs::write(
+            &herdr,
+            r#"#!/bin/sh
+code=unexpected
+case "$1 $2 $4" in
+"agent prompt ready") code=agent_not_ready ;;
+"agent prompt blocked") code=agent_blocked ;;
+"agent rename taken") code=agent_name_taken ;;
+"agent list "*) printf '{"result":{"agents":[{"name":"x","pane_id":7,"tab_id":"machine"}]}}'; exit 0 ;;
+"agent focus "*) [ "$3" = json ] || { printf 'no pane machine' >&2; exit 1; } ;;
+"pane process-info "*) code=pane_not_found ;;
+"pane get "*) printf 'not json'; exit 0 ;;
+esac
+printf '{"error":{"code":"%s","message":"pane w1:p1 runs name in /srv/machine"}}' "$code" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "herdr::tests::print_cli_herdrs_quotes_in_child",
+            ])
+            .env(QUOTING_HERDR, dir.path())
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<_> = stdout.lines().filter(|l| l.starts_with("said: ")).collect();
+        let quote = "pane w1:p1 runs [private] in /srv/[private]";
+        assert_eq!(
+            lines,
+            [
+                &format!("said: herdr agent start: {quote} (unexpected)"),
+                &format!("said: herdr agent wait: {quote} (unexpected)"),
+                &format!("said: herdr agent rename: {quote} (unexpected)"),
+                &format!("said: taken: {quote}"),
+                &format!("said: {AgentNotReady}: herdr agent prompt: {quote}"),
+                &format!("said: {AgentBlocked}: herdr agent prompt: {quote}"),
+                "said: herdr agent focus failed: no pane [private]",
+                &format!("said: herdr agent focus: {quote} (unexpected)"),
+                &format!("said: herdr pane process-info: {quote}"),
+                "said: parse herdr pane get output",
+                "said: parse herdr agent list output",
+                "said: run herdr agent focus",
+                "said: run herdr pane read",
+                "said: run herdr agent read",
+                "said: run herdr pane report-metadata",
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn print_cli_herdrs_quotes_in_child() {
+        let Some(root) = std::env::var_os(QUOTING_HERDR) else {
+            return;
+        };
+        let answer = private_names::testing::answer(Path::new(&root), "machine", "name", "");
+        let second = Duration::from_secs(1);
+        private_names::answering(&answer, || {
+            let args = ["--add-dir".to_string(), "/srv/machine".to_string()];
+            let start = CliHerdr.start_claude("pr-9", "w1:p1", second, &args);
+            println!("said: {:#}", start.map(drop).unwrap_err());
+            let wait = CliHerdr.wait("pr-9", &[AgentStatus::Idle], second);
+            println!("said: {:#}", wait.map(drop).unwrap_err());
+            let rename = |to| CliHerdr.rename_agent("w1:p1", to);
+            println!("said: {:#}", rename("pr-9").map(drop).unwrap_err());
+            match rename("taken").unwrap() {
+                Renamed::Taken(why) => println!("said: taken: {why}"),
+                _ => println!("said: not taken"),
+            }
+            for text in ["ready", "blocked"] {
+                let error = CliHerdr.prompt("pr-9", text).unwrap_err();
+                let whys: Vec<String> = error.chain().map(ToString::to_string).collect();
+                println!("said: {}: {}", whys[1], whys[0]);
+            }
+            println!("said: {:#}", CliHerdr.focus("/srv/machine").unwrap_err());
+            let said = |error: anyhow::Error| println!("said: {error}");
+            said(CliHerdr.focus("json").unwrap_err());
+            said(CliHerdr.shell_pid("w1:p1").map(drop).unwrap_err());
+            said(CliHerdr.pane("w1:p1").map(drop).unwrap_err());
+            println!("said: {:#}", CliHerdr.agents().map(drop).unwrap_err());
+            std::fs::remove_file(Path::new(&root).join("herdr")).unwrap();
+            said(CliHerdr.focus("machine").unwrap_err());
+            said(CliHerdr.visible_text("machine").unwrap_err());
+            said(CliHerdr.recent_text("machine", 1).unwrap_err());
+            said(CliHerdr.label_pane("machine", None).unwrap_err());
+        });
     }
 
     #[test]

@@ -131,18 +131,8 @@ fn holders_message(
     let named: Vec<String> = file_holders
         .iter()
         .flatten()
-        .map(|holder| {
-            format!(
-                "{} holds a file in it",
-                crate::private_names::quoted(holder)
-            )
-        })
-        .chain(
-            working
-                .named
-                .iter()
-                .map(|p| format!("{} works inside it", crate::private_names::quoted(p))),
-        )
+        .map(|holder| format!("{holder} holds a file in it"))
+        .chain(working.named.iter().map(|p| format!("{p} works inside it")))
         .collect();
     if !named.is_empty() {
         return named_holders(e, &named, tries);
@@ -286,6 +276,7 @@ mod restart_manager {
                     let name = &info.strAppName;
                     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     let app = String::from_utf16_lossy(&name[..len]);
+                    let app = crate::private_names::quoted(&app);
                     format!("{app} (pid {})", info.Process.dwProcessId)
                 })
                 .collect(),
