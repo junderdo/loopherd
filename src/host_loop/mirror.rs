@@ -74,7 +74,7 @@ pub(super) struct PushedAgents {
     /// The herds herdr's latest answer was applied to.
     applied: BTreeSet<String>,
     open: Vec<String>,
-    /// Each herd's panes when it was last in step.
+    /// Each herd's panes when they were last found.
     shown: BTreeMap<String, Vec<String>>,
     wait: Duration,
     retry_at: Option<Instant>,
@@ -132,7 +132,17 @@ impl PushedAgents {
         if complete {
             self.shown.clear();
         }
-        self.shown.extend(synced);
+        self.show(synced)
+    }
+
+    /// Ends a pass that failed after finding the panes in `found`: they are
+    /// subscribed to, but herdr's answer doesn't count as applied to them.
+    pub(super) fn failed(&mut self, found: BTreeMap<String, Vec<String>>) -> Vec<String> {
+        self.show(found)
+    }
+
+    fn show(&mut self, found: BTreeMap<String, Vec<String>>) -> Vec<String> {
+        self.shown.extend(found);
         // herdr refuses a whole subscribe that names one pane it no longer has.
         let shown: BTreeSet<&String> = self
             .shown
