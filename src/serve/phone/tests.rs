@@ -713,7 +713,8 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
-        "if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);",
+        "if (owner && !herd) continue;",
+        "if (owner && !herd.members.some(({ name }) => name === owner.member)) reviseDraft(key, () => delete drafts[key]);",
         "answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);",
         "draft.question_id = shownQuestions.get(key);",
     ] {

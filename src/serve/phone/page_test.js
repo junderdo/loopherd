@@ -276,6 +276,23 @@ test("a draft outlives updates and page loads, and the box being typed in stays 
   assert.equal(reloaded.box().value, "feed it");
 });
 
+test("a shepherd's draft survives a poll that lacks its herds", () => {
+  const stored = new Map();
+  const page = load(stored);
+  const both = [herd("api", { keeper: bob }), herd("web")];
+  page.render(both);
+  page.box().value = "feed it";
+  page.box().oninput();
+  page.render([both[0]]);
+  assert.deepEqual(page.headings(), ["bob's shepherd"]);
+  page.render(both);
+  assert.equal(page.box().value, "feed it");
+
+  const reloaded = load(stored);
+  reloaded.render(both);
+  assert.equal(reloaded.box().value, "feed it");
+});
+
 test("herds naming one shepherd but kept by two people are two sections, the reader's own first", () => {
   const page = load();
   page.render([
