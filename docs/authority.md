@@ -397,10 +397,12 @@ live ([D322](decisions/D322.md)):
 - **`loopherd status`** shows each member as the host's herdr last showed
   it: working, idle, blocked or gone. This machine's own members show the
   state its `loopherd host` last sent, or `on <this machine>, unreachable
-  since <T>` while that isn't connected. Its own lead shows `stalled` once
-  idle too long with no `loopherd watch` of its running; a lead on another
-  machine never does here, since only its machine can tell. It shows no
-  queue task counts, which the host works out.
+  since <T>` while that isn't connected. Its own members, workers
+  included, show `stalled` once idle too long, its lead only with no
+  `loopherd watch` of its running; a lead on another machine never does
+  here, since only its machine can tell. `--json` still names this machine
+  as its own members' `host`, beside their state. It shows no queue task
+  counts, which the host works out.
 - **`loopherd reports`** shows the members' unread reports, and marks them
   read on this machine only: the host's own `reports` and `watch` still
   see them unread.
