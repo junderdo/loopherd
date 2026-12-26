@@ -779,6 +779,24 @@ mod tests {
     }
 
     #[test]
+    fn a_named_shepherd_whose_pane_went_unnamed_claims_its_name_again_by_its_record() {
+        let mut w = two_shepherds();
+        w.herdr = FakeHerdr::new(&[("w1", "main")]);
+        let (text, code) = w.claim_in("/tmp", &caelum());
+        assert!(text.contains("isn't named shepherd-caelum"), "{text}");
+        assert_eq!(code, 0);
+        record_as(&w, "shepherd-caelum", "w1:p1");
+        w.procs.add(4242, "/usr/bin/claude", 1, 7);
+        w.herdr = FakeHerdr::new(&[("w1", "main")]).with_live_agent(None, None, "w1:p1");
+
+        let (text, code) = w.claim_in("/tmp", &caelum());
+
+        assert_eq!(text, "you are shepherd-caelum, over herds caelum, wise");
+        assert_eq!(code, 0);
+        assert_eq!(w.own_name().as_deref(), Some("shepherd-caelum"));
+    }
+
+    #[test]
     fn a_named_shepherds_record_whose_claude_is_gone_holds_nothing() {
         let mut w = two_shepherds();
         record_as(&w, "shepherd-caelum", "w1:p7");
