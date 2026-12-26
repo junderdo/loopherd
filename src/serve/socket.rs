@@ -34,8 +34,6 @@ pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// before it reads as out of date: a host publishes before its first follow,
 /// and reopens a follow a moment after `serve` restarts.
 pub(super) const FOLLOW_GRACE: Duration = Duration::from_secs(30);
-/// How long after its last published event a device still reads as running.
-pub(super) const PUBLISHING: Duration = Duration::from_secs(5 * 60);
 const REVOKED: u16 = 4401;
 const INTERNAL: u16 = 1011;
 
@@ -113,12 +111,10 @@ impl Hosts {
         };
         let unconnected =
             host.filter(|host| !self.connected(host, herd) && !landed(log, herd, write_id));
-        Ok(unconnected.map(
-            |host| match self.out_of_date(&host, herd, SystemTime::now()) {
-                true => LogError::HostOutOfDate(host),
-                false => LogError::HostNotConnected(host),
-            },
-        ))
+        Ok(unconnected.map(|host| match self.out_of_date(&host, herd) {
+            true => LogError::HostOutOfDate(host),
+            false => LogError::HostNotConnected(host),
+        }))
     }
 
     /// Notes that `device` published `herd` at `at`.
@@ -134,15 +130,16 @@ impl Hosts {
             .last = at;
     }
 
-    /// Whether `host` is publishing `herd` but has never followed it as its
-    /// host, as a `loopherd host` from before hosting follows (D420 item 5) does.
-    pub(super) fn out_of_date(&self, host: &str, herd: &str, now: SystemTime) -> bool {
+    /// Whether `host` still published `herd` [`FOLLOW_GRACE`] after it first
+    /// did but has never followed it as its host, as a `loopherd host` from
+    /// before hosting follows (D420 item 5) does. No silence changes it.
+    pub(super) fn out_of_date(&self, host: &str, herd: &str) -> bool {
         let key = (host.to_string(), herd.to_string());
         let links = self.links.lock().unwrap();
-        let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
         !links.by_device_and_herd.contains_key(&key)
             && links.published.get(&key).is_some_and(|published| {
-                since(published.first) >= FOLLOW_GRACE && since(published.last) <= PUBLISHING
+                let publishing = published.last.duration_since(published.first);
+                publishing.unwrap_or_default() >= FOLLOW_GRACE
             })
     }
 
