@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -37,6 +38,10 @@ pub struct ConfigFile {
     pub host: Option<String>,
     /// The herds this machine follows on the authority it joined; unset, every one (D508).
     pub follow: Option<BTreeSet<String>>,
+    /// The herds defined here that this machine publishes to the authority it
+    /// joined; one defined here and not listed is private (D508).
+    #[serde(default)]
+    pub shared: BTreeMap<String, Share>,
     /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
     #[serde(default)]
     pub repos: BTreeMap<String, String>,
@@ -55,6 +60,59 @@ impl ConfigFile {
     /// Whether this machine joined another machine's authority.
     pub fn joined(&self) -> bool {
         matches!(self.authority, Some(AuthoritySetting::Joined(_)))
+    }
+}
+
+/// How much of a shared herd goes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "toml::Value")]
+pub enum Share {
+    /// All but what had ended before the herd was shared, then.
+    Since(SystemTime),
+    /// All its history, as for a herd published before herds were shared one by one.
+    Whole,
+}
+
+impl TryFrom<toml::Value> for Share {
+    type Error = String;
+
+    fn try_from(value: toml::Value) -> Result<Self, String> {
+        let since = match &value {
+            toml::Value::Boolean(true) => return Ok(Share::Whole),
+            toml::Value::String(text) => text.parse().ok().and_then(instant),
+            toml::Value::Datetime(at) => instant(*at),
+            _ => None,
+        };
+        since
+            .map(Share::Since)
+            .ok_or_else(|| format!("a shared herd is set to an RFC 3339 time or true, got {value}"))
+    }
+}
+
+impl From<Share> for Value {
+    fn from(share: Share) -> Value {
+        match share {
+            Share::Since(at) => humantime::format_rfc3339_seconds(at).to_string().into(),
+            Share::Whole => true.into(),
+        }
+    }
+}
+
+/// `None` for a date or time alone, or one with no offset from UTC.
+fn instant(at: toml::value::Datetime) -> Option<SystemTime> {
+    let ahead = match (at.date?, at.time?, at.offset?) {
+        (_, _, toml::value::Offset::Z) => 0,
+        (_, _, toml::value::Offset::Custom { minutes }) => i64::from(minutes) * 60,
+    };
+    let utc = toml::value::Datetime {
+        offset: Some(toml::value::Offset::Z),
+        ..at
+    };
+    let local = humantime::parse_rfc3339(&utc.to_string()).ok()?;
+    let by = Duration::from_secs(ahead.unsigned_abs());
+    match ahead < 0 {
+        true => local.checked_add(by),
+        false => local.checked_sub(by),
     }
 }
 
@@ -204,20 +262,128 @@ pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
     })
 }
 
-/// Writes `authority = "<url>"`, replacing an earlier join; refuses on a machine whose `[authority]` table serves.
-pub fn set_joined_authority(config: &Path, url: &str) -> Result<()> {
+/// Writes `authority = "<url>"`, and returns the herds `[shared]` listed when
+/// that was for another URL, which empties it. An `[authority]` table hosting
+/// on the same `url` stays, for `loopherd host` to convert; refuses on a
+/// machine that serves.
+pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
+    let mut unshared = vec![];
     edit(config, |doc| {
-        match doc.get("authority") {
-            Some(item) if item.is_table_like() => bail!(
-                "this machine serves an authority or hosts its herds on one ([authority] in {}), so it doesn't join one",
-                config.display()
-            ),
-            Some(_) => {}
-            None => lift_header(doc),
+        let authority = doc.get("authority");
+        let hosted_on = hosted_url(doc);
+        if hosted_on == Some(url) {
+            return Ok(());
         }
-        replace_value(doc.as_table_mut(), "authority", Value::from(url));
+        if hosted_on.is_none() && authority.is_some_and(Item::is_table_like) {
+            bail!(
+                "this machine serves an authority ([authority] in {}), so it doesn't join one",
+                config.display()
+            );
+        }
+        if authority.and_then(Item::as_str) != Some(url)
+            && let Some(shared) = doc.remove("shared")
+        {
+            let herds = shared.as_table_like().into_iter().flat_map(|t| t.iter());
+            unshared = herds.map(|(herd, _)| herd.to_string()).collect();
+        }
+        join_in(doc, url);
+        Ok(())
+    })?;
+    Ok(unshared)
+}
+
+/// Rewrites an `[authority]` table hosting on `url` to the form that shares
+/// herd by herd, listing `published` as shared whole and following none (D508
+/// item 14). Refuses, changing nothing, a config that no longer hosts on `url`.
+pub fn convert_hosted_authority(config: &Path, url: &str, published: &[String]) -> Result<()> {
+    edit(config, |doc| {
+        if hosted_url(doc) != Some(url) {
+            bail!("{} no longer hosts on {url}", config.display());
+        }
+        join_in(doc, url);
+        replace_value(
+            doc.as_table_mut(),
+            "follow",
+            Value::Array(toml_edit::Array::new()),
+        );
+        for herd in published {
+            share_in(doc, herd, Share::Whole)?;
+        }
         Ok(())
     })
+}
+
+/// The `url` of `doc`'s `[authority]` table.
+fn hosted_url(doc: &DocumentMut) -> Option<&str> {
+    doc.get("authority")?.as_table_like()?.get("url")?.as_str()
+}
+
+/// Sets `authority` to `url`, in place of a table hosting on one.
+fn join_in(doc: &mut DocumentMut, url: &str) {
+    let table = match doc.get("authority").is_some_and(Item::is_table_like) {
+        true => doc.remove("authority"),
+        false => None,
+    };
+    let comments = table
+        .as_ref()
+        .and_then(Item::as_table)
+        .map(|table| text_of(table.decor().prefix()).to_string())
+        .filter(|prefix| prefix.contains('#'));
+    if doc.get("authority").is_none() && comments.is_none() {
+        lift_header(doc);
+    }
+    replace_value(doc.as_table_mut(), "authority", Value::from(url));
+    if let (Some(comments), Some(mut key)) = (comments, doc.key_mut("authority")) {
+        key.leaf_decor_mut().set_prefix(comments);
+    }
+}
+
+/// The herds this machine publishes to the authority it joined, by `[shared]`.
+pub fn shares(config: &Path) -> Result<BTreeMap<String, Share>> {
+    Ok(read(config)?.shared)
+}
+
+/// Lists `herd` in `[shared]`, replacing its earlier entry.
+pub fn set_share(config: &Path, herd: &str, share: Share) -> Result<()> {
+    edit(config, |doc| share_in(doc, herd, share))
+}
+
+fn share_in(doc: &mut DocumentMut, herd: &str, share: Share) -> Result<()> {
+    let shared = doc
+        .entry("shared")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("[shared] isn't a table")?;
+    replace_value(shared, herd, share.into());
+    Ok(())
+}
+
+/// Takes `herd` off `[shared]`; whether it was there.
+pub fn remove_share(config: &Path, herd: &str) -> Result<bool> {
+    Ok(take_share(config, herd, None)?.is_some())
+}
+
+/// Moves `old`'s entry in `[shared]` to `new`; whether it had one.
+pub fn rename_share(config: &Path, old: &str, new: &str) -> Result<bool> {
+    Ok(take_share(config, old, Some(new))?.is_some())
+}
+
+/// Takes `herd`'s entry off `[shared]`, to `renamed` when given.
+fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option<Share>> {
+    let Some(share) = shares(config)?.remove(herd) else {
+        return Ok(None);
+    };
+    edit(config, |doc| {
+        let shared = doc.get_mut("shared").and_then(Item::as_table_like_mut);
+        if let Some(shared) = shared {
+            shared.remove(herd);
+        }
+        match renamed {
+            Some(renamed) => share_in(doc, renamed, share),
+            None => Ok(()),
+        }
+    })?;
+    Ok(Some(share))
 }
 
 /// Writes `host = "<label>"`, replacing an earlier one.
@@ -1886,6 +2052,144 @@ mod authority_tests {
         let text = "[authority]\nlisten = [\"0.0.0.0:7443\"]\n";
         let (_dir, config) = file(text);
         assert!(set_joined_authority(&config, "https://desktop.lan:7443").is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    }
+
+    #[test]
+    fn shared_lists_each_herd_with_when_it_was_shared_or_true_for_all_of_it() {
+        let (_dir, config) = file(
+            "authority = \"https://cloud.example\"\n[shared]\nalpha = \"2026-12-27T10:00:00Z\"\n\
+             beta = true\ngamma = 2026-12-27T12:00:00+02:00\n",
+        );
+        let at = humantime::parse_rfc3339("2026-12-27T10:00:00Z").unwrap();
+        assert_eq!(
+            shares(&config).unwrap(),
+            BTreeMap::from([
+                ("alpha".to_string(), Share::Since(at)),
+                ("beta".to_string(), Share::Whole),
+                ("gamma".to_string(), Share::Since(at)),
+            ])
+        );
+        let (_dir, none) = file("authority = \"https://cloud.example\"\n");
+        assert_eq!(shares(&none).unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn a_share_that_is_neither_a_time_nor_true_is_refused_naming_its_herd() {
+        for value in [
+            "false",
+            "\"yesterday\"",
+            "3",
+            "\"2026-12-27\"",
+            "2026-12-27T10:00:00",
+        ] {
+            let (_dir, config) = file(&format!("[shared]\nalpha = {value}\n"));
+            let err = format!("{:#}", shares(&config).unwrap_err());
+            assert!(
+                err.contains("alpha") && err.contains("an RFC 3339 time or true"),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_a_herd_adds_it_and_taking_it_off_leaves_the_rest() {
+        let (_dir, config) =
+            file("authority = \"https://cloud.example\"\n\n[shared]\nbeta = true # mine\n");
+        let at = humantime::parse_rfc3339("2026-12-27T10:00:00Z").unwrap();
+
+        set_share(&config, "alpha", Share::Since(at)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "authority = \"https://cloud.example\"\n\n[shared]\nbeta = true # mine\nalpha = \"2026-12-27T10:00:00Z\"\n"
+        );
+        rename_share(&config, "alpha", "gamma").unwrap();
+        assert_eq!(shares(&config).unwrap()["gamma"], Share::Since(at));
+        assert!(remove_share(&config, "gamma").unwrap());
+        assert!(!remove_share(&config, "gamma").unwrap());
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "authority = \"https://cloud.example\"\n\n[shared]\nbeta = true # mine\n"
+        );
+    }
+
+    #[test]
+    fn a_first_share_writes_its_table() {
+        let (_dir, config) = file("authority = \"https://cloud.example\"\n");
+        set_share(&config, "alpha", Share::Whole).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "authority = \"https://cloud.example\"\n\n[shared]\nalpha = true\n"
+        );
+    }
+
+    #[test]
+    fn joining_another_authority_empties_shared_and_names_its_herds() {
+        let (_dir, config) =
+            file("authority = \"https://cloud.example\"\n\n[shared]\nalpha = true\nbeta = true\n");
+        assert_eq!(
+            set_joined_authority(&config, "https://cloud.example").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(shares(&config).unwrap().len(), 2);
+        assert_eq!(
+            set_joined_authority(&config, "https://other.example").unwrap(),
+            ["alpha", "beta"]
+        );
+        assert_eq!(shares(&config).unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn joining_the_url_a_table_hosts_on_keeps_the_table_and_another_url_replaces_it() {
+        let text = "[authority]\nurl = \"https://cloud.example\"\n\n[view]\ntheme = \"dark\"\n";
+        let (_dir, config) = file(text);
+        set_joined_authority(&config, "https://cloud.example").unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        set_joined_authority(&config, "https://other.example").unwrap();
+        assert_eq!(
+            joined_authority(&config).unwrap().as_deref(),
+            Some("https://other.example")
+        );
+        assert_eq!(
+            read(&config).unwrap().view.unwrap().theme.as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[test]
+    fn converting_a_hosting_table_joins_shares_what_was_published_and_follows_nothing() {
+        let (_dir, config) = file(
+            "# mine\n[authority]\nurl = \"https://cloud.example\"\n\n[view]\ntheme = \"dark\"\n",
+        );
+
+        convert_hosted_authority(
+            &config,
+            "https://cloud.example",
+            &["alpha".into(), "beta".into()],
+        )
+        .unwrap();
+
+        let read = read(&config).unwrap();
+        assert!(
+            matches!(&read.authority, Some(AuthoritySetting::Joined(url)) if url == "https://cloud.example")
+        );
+        assert_eq!(read.follow, Some(BTreeSet::new()));
+        assert_eq!(
+            read.shared,
+            BTreeMap::from([
+                ("alpha".into(), Share::Whole),
+                ("beta".into(), Share::Whole)
+            ])
+        );
+        assert_eq!(read.view.unwrap().theme.as_deref(), Some("dark"));
+        assert!(fs::read_to_string(&config).unwrap().contains("# mine"));
+    }
+
+    #[test]
+    fn a_table_naming_another_url_by_now_isnt_converted() {
+        let text = "[authority]\nurl = \"https://other.example\"\n";
+        let (_dir, config) = file(text);
+        convert_hosted_authority(&config, "https://cloud.example", &[]).unwrap_err();
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
     }
 }
