@@ -454,6 +454,14 @@ function showUnread() {
   document.title = total ? `(${total}) loopherd` : "loopherd";
 }
 
+// Another tab may have read further since this one last saved, so the later mark of each herd is kept.
+function saveSeen() {
+  for (const [herd, mark] of Object.entries(saved(SEEN))) {
+    if (mark?.at && isAfterSeen({ herd, ...mark })) seen[herd] = mark;
+  }
+  save(SEEN, seen);
+}
+
 // A reply counts as read once it has been on the screen; the browser reports none while the page is hidden.
 const reading = new IntersectionObserver((changes) => {
   for (const { isIntersecting, target } of changes) {
@@ -461,7 +469,7 @@ const reading = new IntersectionObserver((changes) => {
     const seq = Number(target.dataset.seq);
     if (isIntersecting && isAfterSeen({ herd, at, seq })) seen[herd] = { at, seq };
   }
-  save(SEEN, seen);
+  saveSeen();
   showUnread();
 });
 
