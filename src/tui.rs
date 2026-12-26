@@ -7806,6 +7806,48 @@ max = 3
     }
 
     #[test]
+    fn a_shepherd_live_for_under_60s_never_shows_no_watch_however_long_it_was_down() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let down = FakeHerdr::new(&[("w1", "main")]);
+        let live = default_live(AgentStatus::Working);
+        let shows = |app: &App, now| shepherd_row(app, now, "shepherd").contains("no watch");
+        let mut app = world.app(&down, t0);
+        world.poll(&mut app, &down, at(300));
+
+        for secs in [302, 362] {
+            world.poll(&mut app, &live, at(secs));
+            assert!(!shows(&app, at(secs)), "at {secs}s");
+        }
+        world.poll(&mut app, &live, at(363));
+        assert!(shows(&app, at(363)), "live for 61s");
+
+        world.poll(&mut app, &down, at(365));
+        world.poll(&mut app, &live, at(367));
+        assert!(!shows(&app, at(367)), "started again");
+    }
+
+    #[test]
+    fn a_shepherd_started_in_another_pane_between_polls_counts_from_its_own_start() {
+        let (world, t0) = (two_shepherds(), Instant::now());
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let herdr = default_live(AgentStatus::Working);
+        let mut app = world.app(&herdr, t0);
+        world.poll(&mut app, &herdr, at(61));
+        assert!(shepherd_row(&app, at(61), "shepherd").contains("no watch"));
+
+        let replaced = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+            Some("shepherd"),
+            "w4:p13",
+            AgentStatus::Working,
+        ));
+        world.poll(&mut app, &replaced, at(63));
+
+        let row = shepherd_row(&app, at(63), "shepherd");
+        assert!(row.contains("w4:p13") && !row.contains("no watch"), "{row}");
+    }
+
+    #[test]
     fn a_watch_lock_that_cant_be_read_shows_no_warning() {
         let (world, t0) = (two_shepherds(), Instant::now());
         std::fs::write(world.lock("watch.lock"), "garbled").unwrap();

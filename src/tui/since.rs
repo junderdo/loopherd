@@ -81,7 +81,8 @@ fn held(last: Option<&Seen>, status: String, now: Instant) -> Seen {
 /// than it takes to act on a wake and arm the next watch.
 const REARM_GRACE: Duration = Duration::from_secs(60);
 
-/// How long the view has seen each shepherd's watch lock held by nobody.
+/// How long the view has seen each live shepherd's watch lock held by nobody,
+/// by the shepherd's pane, so one just started counts from its own start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unwatched(BTreeMap<String, Duration>, Option<Instant>);
 
@@ -93,17 +94,17 @@ impl Unwatched {
             .1
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         let down = view.shepherds.iter().filter(|s| s.watched == Some(false));
-        let times = down.map(|s| {
-            let time = self.0.get(&s.name).map_or(Duration::ZERO, |t| *t + passed);
-            (s.name.clone(), time)
+        let times = down.filter_map(Shepherd::pane).map(|pane| {
+            let time = self.0.get(pane).map_or(Duration::ZERO, |t| *t + passed);
+            (pane.to_string(), time)
         });
         Unwatched(times.collect(), Some(now))
     }
 
     /// Whether `shepherd` is live here with no watch for over [`REARM_GRACE`].
     pub fn warns(&self, shepherd: &Shepherd) -> bool {
-        let down = self.0.get(&shepherd.name);
-        shepherd.pane().is_some() && down.is_some_and(|time| *time > REARM_GRACE)
+        let down = shepherd.pane().and_then(|pane| self.0.get(pane));
+        down.is_some_and(|time| *time > REARM_GRACE)
     }
 }
 
