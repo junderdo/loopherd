@@ -996,7 +996,7 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 `loopherd authority serve` keeps no caps and never sends either.
 
 **Turned away.** Two answers refuse the client itself for now, whatever it
-asks (D501): `account_suspended`, while the authority's admin has suspended
+asks (D502): `account_suspended`, while the authority's admin has suspended
 the client's account, and `service_paused`, while the authority takes no
 traffic from anyone. Only their admin can lift either.
 

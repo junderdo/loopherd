@@ -1,4 +1,4 @@
-//! A client turned away by its authority: `account_suspended` and `service_paused` (D501).
+//! A client turned away by its authority: `account_suspended` and `service_paused` (D502).
 
 use tungstenite::protocol::CloseFrame;
 

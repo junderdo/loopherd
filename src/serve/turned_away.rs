@@ -1,5 +1,5 @@
 //! What authorities that turned this process's clients away told them, so
-//! that none connects again before it may (D501). Kept by pairing for the
+//! that none connects again before it may (D502). Kept by pairing for the
 //! whole process, since many callers make a client anew for each request.
 
 use std::sync::Mutex;
