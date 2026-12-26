@@ -8429,6 +8429,11 @@ fn herd_upgrade_shows_a_hand_edited_local_groom_prompt_the_quoted_forms_and_leav
         ("Keep each `<path>` inside", "Always keep `<path>` inside"),
         // A double-quoted message the shell expands.
         ("'Close <path>'", "\"Close <path> $(date +%F)\""),
+        // A form of the user's own, which the new rule would make unsafe.
+        (
+            "  # <reason>`",
+            "  # <reason>`\nTo ask for a design: `git commit -qm \"Ask on <path>\" -- '<path>'`",
+        ),
     ] {
         assert_eq!(forms.matches(was).count(), 1, "{was}");
         let (fixture, _) = older_local_groom_herd(LOCAL_ISSUES, &forms.replace(was, mine));
@@ -8443,7 +8448,7 @@ fn herd_upgrade_shows_a_hand_edited_local_groom_prompt_the_quoted_forms_and_leav
         let shown = text(&out.stdout);
         assert!(
             shown.contains(
-                "Not applied: init's batch-line forms are not in [template.groom]'s prompt."
+                "Not applied: a form or rule on quotes that init didn't write is in [template.groom]'s prompt."
             ),
             "{shown}"
         );
