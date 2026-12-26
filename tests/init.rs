@@ -10110,33 +10110,31 @@ impl Fixture {
         fs::write(state.join("ledger.json"), record.to_string()).unwrap();
     }
 
-    /// A local herd whose wayfinding template has the name init first gave it.
-    fn with_old_wayfinding_name() -> (Fixture, String) {
+    /// A local herd whose `old.template` has the name init first gave it.
+    fn with_old_local_name(old: &OldLocalName) -> (Fixture, String) {
         let fixture = Fixture::new(&["acme"]);
+        let role = old.role;
         fixture.push_local_issues_to_plain_origin(&[
+            (".scratch/queue/issues/01-survey.md", old.status),
             (
-                ".scratch/queue/issues/01-survey.md",
-                "Status: ready-for-agent wayfinding:research\n",
-            ),
-            (
-                ".scratch/research-queue/issues/01-build.md",
+                &format!(".scratch/{role}-queue/issues/01-build.md"),
                 "Status: ready-for-agent\n",
             ),
         ]);
         assert_ok(&fixture.init(&[&["--tracker", "local"], &EVERY_TEMPLATE[..]].concat()));
         fixture.name_members_by_herd("widgets");
-        let current = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
-        fixture.set_wayfinding_name(&current, "{herd}-research-{id}");
+        let current = fixture.herd_file();
+        fixture.set_local_name(old, &current, &format!("{{herd}}-{role}-{{id}}"));
         (fixture, current)
     }
 
-    fn set_wayfinding_name(&self, herd: &str, name: &str) {
-        let old = herd.replace(
-            "name = \"{herd}-{id}-research\"",
+    fn set_local_name(&self, old: &OldLocalName, herd: &str, name: &str) {
+        let renamed = herd.replace(
+            &format!("name = \"{{herd}}-{{id}}-{}\"", old.role),
             &format!("name = \"{name}\""),
         );
-        assert_ne!(old, herd);
-        fs::write(self.herds().join("widgets.toml"), old).unwrap();
+        assert_ne!(renamed, herd);
+        fs::write(self.herds().join("widgets.toml"), renamed).unwrap();
     }
 
     fn herd_file(&self) -> String {
@@ -10144,78 +10142,115 @@ impl Fixture {
     }
 }
 
-#[test]
-fn herd_upgrade_renames_an_older_local_wayfinding_template_so_no_task_is_skipped() {
-    let (fixture, current) = Fixture::with_old_wayfinding_name();
-    let fed = || text(&fixture.loopherd(&["feed", "widgets", "--dry-run"]).stdout).to_string();
-    assert!(fed().contains("skipped: exists widgets-research-queue-01"));
-
-    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
-        return;
-    };
-
-    assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert!(shown.contains("wayfinding-name — "), "{shown}");
-    assert_eq!(fixture.herd_file(), current, "{shown}");
-    let fed = fed();
-    for name in ["widgets-research-queue-01", "widgets-queue-01-research"] {
-        assert!(fed.contains(&format!("would add {name} ")), "{fed}");
-    }
+/// A template whose local member names could once equal a plain issue's.
+struct OldLocalName {
+    migration: &'static str,
+    template: &'static str,
+    /// The word its member names carry.
+    role: &'static str,
+    /// The status that routes a local issue to it.
+    status: &'static str,
 }
 
-#[test]
-fn herd_upgrade_keeps_the_old_wayfinding_name_until_its_member_is_released() {
-    let (fixture, current) = Fixture::with_old_wayfinding_name();
-    let before = fixture.herd_file();
-    let name = "widgets-research-queue-01";
+const OLD_LOCAL_NAMES: [OldLocalName; 2] = [
+    OldLocalName {
+        migration: "wayfinding-name",
+        template: "wayfinding",
+        role: "research",
+        status: "Status: ready-for-agent wayfinding:research\n",
+    },
+    OldLocalName {
+        migration: "grill-batch-name",
+        template: "grill-batch",
+        role: "grill-batch",
+        status: "Status: grilling grill:batch\n",
+    },
+];
 
-    for retired in [false, true] {
-        fixture.record_member(name, "wayfinding", retired, false);
+#[test]
+fn herd_upgrade_renames_an_older_local_template_so_no_task_is_skipped() {
+    for old in &OLD_LOCAL_NAMES {
+        let role = old.role;
+        let (fixture, current) = Fixture::with_old_local_name(old);
+        let fed = || text(&fixture.loopherd(&["feed", "widgets", "--dry-run"]).stdout).to_string();
+        let skipped = format!("skipped: exists widgets-{role}-queue-01");
+        assert!(fed().contains(&skipped), "{}", fed());
+
         let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
             return;
         };
 
         assert_ok(&out);
         let shown = text(&out.stdout);
-        assert!(shown.contains("wayfinding-name — "), "{shown}");
-        assert!(
-            shown.contains(&format!(
-                "Not applied: {name} still has the old name, and feed would start a second \
-                 member for its task under the new one."
-            )),
-            "{shown}"
-        );
-        assert!(!shown.contains("Apply?"), "{shown}");
-        assert_eq!(fixture.herd_file(), before);
-    }
-
-    for (template, released) in [("issue", false), ("wayfinding", true)] {
-        fixture.record_member(name, template, released, released);
-        fs::write(fixture.herds().join("widgets.toml"), &before).unwrap();
-        let out = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
-        let shown = out.map(|out| text(&out.stdout).to_string());
-        assert_eq!(fixture.herd_file(), current, "{template}: {shown:?}");
+        assert!(shown.contains(&format!("{} — ", old.migration)), "{shown}");
+        assert_eq!(fixture.herd_file(), current, "{shown}");
+        let fed = fed();
+        for name in [
+            format!("widgets-{role}-queue-01"),
+            format!("widgets-queue-01-{role}"),
+        ] {
+            assert!(fed.contains(&format!("would add {name} ")), "{fed}");
+        }
     }
 }
 
 #[test]
-fn herd_upgrade_never_renames_a_wayfinding_template_named_by_hand_or_off_a_local_tracker() {
-    let (local, current) = Fixture::with_old_wayfinding_name();
-    local.set_wayfinding_name(&current, "{herd}-r-{id}");
-    let github = Fixture::new(&["acme"]);
-    assert_ok(&github.init(&EVERY_TEMPLATE));
-    github.name_members_by_herd("widgets");
-    let herd = github.herd_file().replace(
-        "name = \"{herd}-research-{number}\"",
-        "name = \"{herd}-research-{id}\"",
-    );
-    assert!(herd.contains("{herd}-research-{id}"));
+fn herd_upgrade_keeps_an_old_local_name_until_its_member_is_released() {
+    for old in &OLD_LOCAL_NAMES {
+        let (fixture, current) = Fixture::with_old_local_name(old);
+        let before = fixture.herd_file();
+        let name = format!("widgets-{}-queue-01", old.role);
 
-    for fixture in [local, github] {
-        let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
-        assert_ok(&out);
-        assert_eq!(text(&out.stdout), "herd widgets is up to date\n");
+        for retired in [false, true] {
+            fixture.record_member(&name, old.template, retired, false);
+            let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n")
+            else {
+                return;
+            };
+
+            assert_ok(&out);
+            let shown = text(&out.stdout);
+            assert!(shown.contains(&format!("{} — ", old.migration)), "{shown}");
+            assert!(
+                shown.contains(&format!(
+                    "Not applied: {name} still has the old name, and feed would start a second \
+                     member for its task under the new one."
+                )),
+                "{shown}"
+            );
+            assert!(!shown.contains("Apply?"), "{shown}");
+            assert_eq!(fixture.herd_file(), before);
+        }
+
+        for (template, released) in [("issue", false), (old.template, true)] {
+            fixture.record_member(&name, template, released, released);
+            fs::write(fixture.herds().join("widgets.toml"), &before).unwrap();
+            let out = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
+            let shown = out.map(|out| text(&out.stdout).to_string());
+            assert_eq!(fixture.herd_file(), current, "{template}: {shown:?}");
+        }
+    }
+}
+
+#[test]
+fn herd_upgrade_never_renames_a_template_named_by_hand_or_off_a_local_tracker() {
+    for old in &OLD_LOCAL_NAMES {
+        let (fixture, current) = Fixture::with_old_local_name(old);
+        let listed = || {
+            let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+            assert_ok(&out);
+            text(&out.stdout).to_string()
+        };
+        assert!(listed().contains(old.migration), "{}", listed());
+
+        let by_init = fixture.herd_file();
+        fixture.set_local_name(old, &current, "{herd}-r-{id}");
+        assert_eq!(listed(), "herd widgets is up to date\n");
+
+        // Without its tracker doc the repo counts as GitHub's.
+        fs::write(fixture.herds().join("widgets.toml"), by_init).unwrap();
+        fs::remove_file(fixture.repo().join("docs/agents/issue-tracker.md")).unwrap();
+        assert!(!listed().contains(old.migration), "{}", listed());
     }
 }
 
