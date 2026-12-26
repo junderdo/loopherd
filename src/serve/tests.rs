@@ -3088,8 +3088,9 @@ fn a_host_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silence
 }
 
 /// The text pings an authority hears from the follow `follow` opens while it
-/// sends events a tenth of a ping interval apart, for three intervals.
-fn pings_while_hearing_events(follow: impl Fn(&RemoteLog) -> Follower) -> usize {
+/// sends events about a tenth of a ping interval apart, for three intervals
+/// or, on coarse timers, more. Returns the whole intervals that passed too.
+fn pings_while_hearing_events(follow: impl Fn(&RemoteLog) -> Follower) -> (usize, usize) {
     const EVENTS: usize = 30;
     let ping_after = Duration::from_millis(500);
     let dir = TempDir::new().unwrap();
@@ -3126,6 +3127,7 @@ fn pings_while_hearing_events(follow: impl Fn(&RemoteLog) -> Follower) -> usize 
     });
     let pin = Certificate::Pinned(identity.fingerprint);
     let remote = RemoteLog::new(addr.into(), pin, TOKEN).unwrap();
+    let started = Instant::now();
     let mut follower = follow(&remote).pinging_after(ping_after);
     assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
 
@@ -3133,19 +3135,23 @@ fn pings_while_hearing_events(follow: impl Fn(&RemoteLog) -> Follower) -> usize 
         follower.next().unwrap();
     }
 
-    pings.load(Ordering::SeqCst)
+    let intervals = started.elapsed().as_millis() / ping_after.as_millis();
+    (pings.load(Ordering::SeqCst), intervals as usize)
 }
 
 #[test]
 fn a_host_pings_on_schedule_while_it_keeps_hearing_events() {
-    let pings = pings_while_hearing_events(|remote| remote.follow_as_host("alpha", 0));
+    let (pings, intervals) = pings_while_hearing_events(|remote| remote.follow_as_host("alpha", 0));
 
-    assert!((2..=3).contains(&pings), "{pings} pings");
+    assert!(
+        (2..=intervals).contains(&pings),
+        "{pings} pings in {intervals} intervals"
+    );
 }
 
 #[test]
 fn a_follow_that_is_no_host_never_pings_while_it_keeps_hearing_events() {
-    let pings = pings_while_hearing_events(|remote| remote.follow("alpha", 0));
+    let (pings, _) = pings_while_hearing_events(|remote| remote.follow("alpha", 0));
 
     assert_eq!(pings, 0);
 }
