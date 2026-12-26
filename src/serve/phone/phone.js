@@ -451,20 +451,26 @@ function later(a, b) {
   return order(a, b) < 0 ? b : a;
 }
 
-// A herd's messages and replies as its log has them. Its host's clock may go back, so each has as `reached` the latest time up to it.
+// A herd's messages and replies as its log has them. Its host's clock may go back, so two times that never do go with each:
+// `reached`, the latest up to it, which later entries can't change, for the read mark;
+// `placed`, the herd's own times dealt out in log order, for the thread, where one wrong time then moves one place and not all after it.
 function entriesOf(herd) {
   const entries = [
     ...herd.shepherd_messages.map((message) => ({ ...message, herd: herd.name })),
     ...herd.shepherd_replies.map((reply) => ({ ...reply, herd: herd.name, answers: herd.shepherd_messages.find(({ seq }) => seq === reply.message), isReply: true })),
   ].sort((a, b) => a.seq - b.seq);
+  const times = entries.map((entry) => entry.at).sort(order);
   let reached = "";
-  for (const entry of entries) entry.reached = reached = later(reached, entry.at);
+  entries.forEach((entry, i) => {
+    entry.reached = reached = later(reached, entry.at);
+    entry.placed = times[i];
+  });
   return entries;
 }
 
 // A shepherd's messages and replies across its herds, oldest first.
 function threadOf(herds) {
-  return herds.flatMap(entriesOf).sort((a, b) => order(a.reached, b.reached) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
+  return herds.flatMap(entriesOf).sort((a, b) => order(a.placed, b.placed) || order(a.herd, b.herd) || a.seq - b.seq).slice(-SHOWN_ENTRIES);
 }
 
 // A higher `seq` is newer whatever the clock said; a lower one with a later time is from a herd re-created since.
