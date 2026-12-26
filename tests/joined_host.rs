@@ -220,20 +220,10 @@ impl Laptop {
     /// Every file on this machine and its bytes: loopherd's state and config,
     /// and the home and repo beside them.
     fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        let mut found = BTreeMap::new();
-        let mut dirs = vec![self.root.path().to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else {
-                    let bytes = fs::read(&path).unwrap();
-                    found.insert(path, bytes);
-                }
-            }
-        }
-        found
+        let paths = files_under(self.root.path().to_path_buf()).into_iter();
+        paths
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect()
     }
 
     /// The files written, added or removed since [`Laptop::files`] gave `before`.
@@ -1208,11 +1198,25 @@ fn with_a_private_herd(desktop_members: Value) -> Laptop {
     laptop
 }
 
-/// What a private herd's commands leave of the authority's files here.
+fn files_under(dir: PathBuf) -> Vec<PathBuf> {
+    let (mut found, mut dirs) = (vec![], vec![dir]);
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => found.push(path),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// What a private herd's commands leave of the authority's files here. Reads
+/// none: on Windows, reading a file another process holds can fail.
 fn authority_files(laptop: &Laptop) -> Vec<PathBuf> {
-    let authority = laptop.state().join("authority");
-    let files = laptop.files().into_keys();
-    files.filter(|path| path.starts_with(&authority)).collect()
+    files_under(laptop.state().join("authority"))
 }
 
 /// The same laptop with no authority, holding herd `mine` alone.
@@ -1372,7 +1376,13 @@ fn a_private_herds_lead_starts_and_its_worker_restarts_as_on_an_embedded_machine
         here
     };
 
-    let (out, err, code) = same(&["lead", "mine"]);
+    let lead = |laptop: &Laptop| {
+        let mut command = laptop.loopherd();
+        let command = brokers::leashed(&mut command).args(["lead", "mine"]);
+        printed(laptop, &command.output().unwrap())
+    };
+    let (out, err, code) = lead(&joined);
+    assert_eq!((out.clone(), err.clone(), code), lead(&embedded));
     assert_eq!(code, Some(0), "{out}{err}");
     let lead = &joined.ledger()["lead-mine"];
     assert_eq!(lead["herd"], "mine", "{lead}");
