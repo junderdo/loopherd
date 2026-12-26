@@ -651,6 +651,11 @@ act as the machine ([D452](decisions/D452.md), [D499](decisions/D499.md)):
 - **Anything else that asks the authority**, such as `herd get` or `pause`,
   fails and says the sandbox is why.
 
+A sandboxed member can't forge what `loopherd host` sends either: its commands
+and file tools can't write `$STATE/authority/` ([D500](decisions/D500.md)). A
+lead started by an older loopherd is held to that once you quit its Claude and
+run `loopherd revive --name <name>`.
+
 An unsandboxed member can still read the token. That includes every member
 on native Windows, and a worker whose herd doesn't set
 `[worker] sandbox = "require"`.

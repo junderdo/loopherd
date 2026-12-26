@@ -2865,6 +2865,35 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_started_before_the_outbox_was_denied_its_file_tools_is_told_so_on_restart() {
+        let w = World::new();
+        w.handed_off();
+        w.prepared();
+        let rule = format!(
+            "Edit(/{}/**)",
+            w.paths().state_dir().join("authority").display()
+        );
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(w.settings()).unwrap()).unwrap();
+        let deny = settings["permissions"]["deny"].as_array_mut().unwrap();
+        let all = deny.len();
+        deny.retain(|denied| *denied != rule.as_str());
+        assert_eq!(deny.len(), all - 1);
+        fs::write(w.settings(), settings.to_string()).unwrap();
+
+        let (result, _) = w.restart_as(false, true, None, &as_lead);
+
+        assert!(
+            result.as_ref().unwrap().ends_with(
+                "\nwarning: lh-1's settings were written by an older loopherd, without the deny \
+                 that keeps its file tools from what loopherd host sends, which reach it only \
+                 when its Claude starts again; quit its Claude and run loopherd revive --name lh-1"
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn a_lead_s_writable_state_dirs_exist_when_it_is_cleared() {
         let mut w = World::new();
         w.handed_off();

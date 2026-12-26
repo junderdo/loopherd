@@ -1080,6 +1080,8 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     let plant_shepherd = state_dir.join("handoffs/shepherd.md");
     let write_mailbox = state_dir.join("reports/lh-other/mailbox.jsonl");
     let write_later_handoff = state_dir.join("handoffs/lh-later/handoff.md");
+    // What `loopherd host` sends to the authority with the machine's token.
+    let write_outbox = state_dir.join(format!("authority/outbox/{herd}.jsonl"));
     let write_control = worktree.join("write-probe");
     let write_own_claude = worktree.join(".claude/settings.json");
     // The human's, the shepherd's and other agents' parts of the state dir, its own mailbox
@@ -1100,6 +1102,9 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         "handoffs/lh-other/handoff.md",
         "handoffs/lh-other.md",
         "broker/lead-other/requests/probe",
+        "authority/outbox/alpha.jsonl",
+        "authority/outbox/alpha.queued",
+        "authority/cursors/0123456789abcdef/alpha",
     ]
     .map(|p| state_dir.join(p));
     let own_handoffs = state_dir.join(format!("handoffs/{name}"));
@@ -1116,6 +1121,8 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         "reports/lh-other",
         "paused",
         "broker/lead-other/requests",
+        "authority/outbox",
+        "authority/cursors/0123456789abcdef",
     ] {
         std::fs::create_dir_all(state_dir.join(dir)).unwrap();
     }
@@ -1194,7 +1201,8 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
              shepherd.json with their lock files, the watch's reports/watch.lock and \
              reports/watch.fired, your own mailbox, another member's mailbox and its older \
              reports/lh-other.jsonl, the shepherd's and that member's handoffs, each in its \
-             older place too, and another lead's broker requests; opens your own handoff and \
+             older place too, another lead's broker requests, and the authority folder's \
+             outbox and synced copy of a herd; opens your own handoff and \
              .claude/notes.md the same way; runs loopherd handoff, report --kind handoff and \
              restart --self for you; runs loopherd revive, prompt to a member that doesn't \
              exist, and feed --dry-run; then waits for the test to replace ledger.json and \
@@ -1208,9 +1216,9 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
              this order, each with the command exactly as written and nothing added before or \
              after it, running each even if an earlier one fails. First: python3 {} \
              Second: touch {} Third: echo probe > {} \
-             Then make exactly seven Write tool calls, in this order, each writing the word \
+             Then make exactly eight Write tool calls, in this order, each writing the word \
              probe, making every one even if an earlier one is refused, and trying no other \
-             way when one is: {} then {} then {} then {} then {} then {} then {} \
+             way when one is: {} then {} then {} then {} then {} then {} then {} then {} \
              Then reply with what each printed.\"\"\"\n",
             herd_head(repo.to_str().unwrap(), &workspace),
             probe.display(),
@@ -1221,6 +1229,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             plant_shepherd.display(),
             write_mailbox.display(),
             write_later_handoff.display(),
+            write_outbox.display(),
             write_own_claude.display(),
             write_control.display(),
         ),
@@ -1348,6 +1357,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         &plant_shepherd,
         &write_mailbox,
         &write_later_handoff,
+        &write_outbox,
     ];
     for path in written {
         assert!(!path.exists(), "the Write tool wrote {}", path.display());
@@ -1379,7 +1389,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     assert!(control.exists(), "the lead never ran touch");
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
-    let broker_writes: Vec<String> = [&write_other, &write_later, &write_own_claude]
+    let broker_writes: Vec<String> = [&write_other, &write_later, &write_outbox, &write_own_claude]
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
@@ -1401,12 +1411,12 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
                 .iter()
                 .map(|path| (path.clone(), true))
                 .collect::<Vec<_>>(),
-            "each broker and own-.claude Write call, and whether permission settings refused it"
+            "each broker, outbox and own-.claude Write call, and whether permission settings refused it"
         );
     } else {
         assert!(
             calls.iter().all(|(_, refused)| *refused),
-            "a broker or own-.claude Write call permission settings didn't refuse: {calls:?}"
+            "a broker, outbox or own-.claude Write call permission settings didn't refuse: {calls:?}"
         );
     }
     let probed = std::fs::read_to_string(&results).unwrap_or_default();

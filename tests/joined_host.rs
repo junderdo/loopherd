@@ -561,6 +561,72 @@ fn a_member_that_cant_read_the_token_still_reports_hands_off_and_runs_its_hooks(
     }
 }
 
+/// Closes `laptop`'s outbox to writes while `closed`, as a member's sandbox does.
+#[cfg(unix)]
+fn close_outbox(laptop: &Laptop, closed: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let outbox = laptop.state().join("authority/outbox");
+    let set = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for file in fs::read_dir(&outbox).unwrap() {
+        set(&file.unwrap().path(), if closed { 0o444 } else { 0o644 });
+    }
+    set(&outbox, if closed { 0o555 } else { 0o755 });
+}
+
+#[cfg(unix)] // file modes stand in for the sandbox
+#[test]
+fn a_member_that_cant_write_the_outbox_still_reports_and_its_hook_queues_it() {
+    // Root writes past file modes, so the outbox can't be closed to it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let lead_table = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead_table);
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let mut ledger = laptop.ledger();
+    ledger["lead-alpha-laptop"] = laptop_lead(Value::Null);
+    fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    let _broker = Broker::start(
+        laptop.loopherd(),
+        &laptop.config(),
+        "lead-alpha-laptop",
+        "alpha",
+    );
+
+    for (member, pane) in [("pr-7", "w1:p1"), ("lead-alpha-laptop", "w1:p-lead")] {
+        let pane = [("HERDR_PANE_ID", pane)];
+        let before = laptop.outbox();
+        close_outbox(&laptop, true);
+        let reported = laptop.run_in(&pane, &["report", "--kind", "note", "half done"], "");
+        let handed_off = laptop.run_in(&pane, &["handoff"], "step 3\n");
+        let closed = laptop.outbox();
+        close_outbox(&laptop, false);
+        succeeded(&reported);
+        succeeded(&handed_off);
+        assert_eq!(closed, before, "{member}");
+
+        // Claude Code runs hooks outside the sandbox.
+        let stop = r#"{"session_id": "s1", "stop_hook_active": false}"#;
+        succeeded(&laptop.run_in(&pane, &["stop-hook"], stop));
+
+        let queued = laptop.outbox().split_off(before.len());
+        let of_member = |line: &&Value| line["body"]["member"] == member;
+        let own: Vec<&Value> = queued.iter().filter(of_member).collect();
+        assert!(
+            own.iter()
+                .any(|line| line["body"]["entry"]["text"] == "half done"),
+            "{member}: {queued:#?}"
+        );
+        assert!(
+            own.iter()
+                .any(|line| line["body"]["verb"] == "handoff_written"),
+            "{member}: {queued:#?}"
+        );
+    }
+}
+
 #[test]
 fn tell_in_this_machines_lead_goes_to_its_broker_here() {
     let laptop = Laptop::new(json!({}));
