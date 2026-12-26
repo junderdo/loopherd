@@ -2109,6 +2109,56 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
     );
 }
 
+/// `serve` takes a claim from no device, so this shows only that the hosting
+/// machine's watch and reply reach its own runner through the authority; a
+/// claim that a cloud authority takes is tested in `src/shepherd_inbox.rs`.
+#[cfg(unix)]
+#[test]
+fn a_host_on_a_remote_authority_claims_and_replies_to_its_herds_messages_through_it() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let hosting = hosting_on(&laptop, &desktop, &url);
+    let journal = desktop.state().join("authority/log/alpha.journal");
+    once_written(&journal, 1);
+    drop((hosting, served));
+    let message = serde_json::json!({
+        "kind": "shepherd.message", "from": "dana", "at": "2026-12-21T10:00:00Z",
+        "about": null, "text": "what needs me?",
+    });
+    let seq = logged_unserved(&desktop, "authority:shepherd-message-1", message);
+    let (_served, _) = serve_on(&desktop, url.strip_prefix("https://").unwrap());
+    let _hosting = start_hosting(&laptop);
+    let id = format!("alpha/{seq}");
+
+    let reply = || {
+        std::thread::sleep(Duration::from_millis(100));
+        laptop.run_loopherd(&["shepherd", "reply", &id, "too soon"], "")
+    };
+    let (out, err, code) = std::iter::repeat_with(reply)
+        .take(100)
+        .find(|(_, err, _)| !err.contains("is not connected"))
+        .expect("the laptop's host connects");
+    assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+    assert!(err.contains(&format!("{id} isn't claimed yet")), "{err}");
+
+    let settings = laptop.claude().join("settings.json");
+    let settings = settings.to_str().unwrap();
+    let (out, err, code) = laptop.run_loopherd(&["install-hook", "--settings", settings], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let answered = || {
+        let (out, _, _) = laptop.run_loopherd(&["watch", "--timeout", "5"], "");
+        assert!(!out.contains("phone message"), "{out}");
+        let logged = std::fs::read_to_string(&journal).unwrap();
+        logged.contains("append alices-shepherd-claimed-")
+    };
+    assert!(
+        std::iter::repeat_with(answered).take(4).any(|done| done),
+        "{}",
+        std::fs::read_to_string(&journal).unwrap()
+    );
+}
+
 #[test]
 fn a_joined_machines_lead_out_of_its_pane_is_refused_a_reply_and_sends_nothing() {
     let desktop = desktop_with_a_herd();

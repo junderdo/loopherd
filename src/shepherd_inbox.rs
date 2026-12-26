@@ -418,6 +418,7 @@ pub(crate) mod fake {
     use crate::herd_log::{Event, InProcessLog, Snapshot};
     use crate::herdr::fake::FakeHerdr;
     use crate::host_loop::requests::{People, Requests, Writer};
+    use crate::test_fakes::RemoteAuthority;
 
     /// Herds `alpha` and `delta` are the default shepherd's, `beta` is
     /// `shepherd-caelum`'s, all kept by olive, and `gamma` is the default's, kept by bob.
@@ -425,20 +426,39 @@ pub(crate) mod fake {
         pub dir: TempDir,
         pub paths: Paths,
         pub log: Arc<InProcessLog>,
+        writer: Writer,
+        /// Where the people are read when olive's device `desk` hosts the
+        /// herds on a cloud authority.
+        _people: Option<RemoteAuthority>,
     }
 
     impl Served {
         pub fn new() -> Served {
+            Served::by(Writer::Authority)
+        }
+
+        /// The herds as olive's device `desk` publishes them to a cloud authority.
+        pub fn on_a_cloud() -> Served {
+            Served::by(Writer::Device("desk".into()))
+        }
+
+        fn by(writer: Writer) -> Served {
             let dir = TempDir::new().unwrap();
             let authority = EmbeddedAuthority::at(dir.path());
             let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
-            let people = json!({"people": [
+            let people = json!([
                 {"id": "p-olive", "name": "olive", "role": "owner"},
                 {"id": "p-bob", "name": "bob", "role": "operator"},
-            ]});
+            ]);
             std::fs::create_dir_all(dir.path().join("authority")).unwrap();
-            let devices = dir.path().join("authority/devices.json");
-            std::fs::write(devices, people.to_string()).unwrap();
+            let remote = match writer {
+                Writer::Device(_) => Some(RemoteAuthority::hosting(dir.path(), people, "p-olive")),
+                Writer::Authority => {
+                    let devices = dir.path().join("authority/devices.json");
+                    std::fs::write(devices, json!({"people": people}).to_string()).unwrap();
+                    None
+                }
+            };
             for (herd, keys) in [
                 ("alpha", ""),
                 ("beta", "shepherd = \"caelum\"\n"),
@@ -451,13 +471,19 @@ pub(crate) mod fake {
                     .create(herd, &definition, &[], &|| Ok(()))
                     .unwrap();
                 let body = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
-                log.append(herd, "authority:adopt-1", body).unwrap();
+                log.append(herd, &writer.id("adopt-1"), body).unwrap();
             }
             let paths = Paths::under(dir.path());
-            Served { dir, paths, log }
+            Served {
+                dir,
+                paths,
+                log,
+                writer,
+                _people: remote,
+            }
         }
 
-        /// Has olive's phone send `text` to `herd`'s shepherd; returns its `seq` once it waits.
+        /// Has olive's phone, or the cloud from her session, send `text` to `herd`'s shepherd; returns its `seq` once it waits.
         pub fn sent(&self, herd: &str, text: &str) -> u64 {
             let seq = self.log.snapshot(herd).unwrap().cursor + 1;
             let body = json!({
@@ -484,10 +510,7 @@ pub(crate) mod fake {
 
         /// The inbox of olive's `device`, whose claims are kept in a folder of its own.
         pub fn inbox(&self, device: &str) -> Inbox {
-            let log: Arc<dyn HerdLog> = Arc::new(Stamped {
-                log: self.log.clone(),
-                actor: json!({"person": "p-olive", "device": device, "role": "owner"}),
-            });
+            let log: Arc<dyn HerdLog> = Arc::new(self.stamped(device));
             let (follows, device) = (self.follows(), device.to_string());
             let dir = self.dir.path().join("claims").join(&device);
             let connect = move || {
@@ -498,6 +521,14 @@ pub(crate) mod fake {
                 })
             };
             Inbox::new(Arc::new(connect), dir)
+        }
+
+        /// The log as olive's `device` writes to it.
+        fn stamped(&self, device: &str) -> Stamped {
+            Stamped {
+                log: self.log.clone(),
+                actor: json!({"person": "p-olive", "device": device, "role": "owner"}),
+            }
         }
 
         /// Runs `body` while the herd's host answers requests.
@@ -512,12 +543,15 @@ pub(crate) mod fake {
             let herdr = FakeHerdr::new(&[]);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    let mut requests = Requests::new(Writer::Authority, None);
+                    let mut requests = Requests::new(self.writer.clone(), None);
+                    let (log, people): (Arc<dyn HerdLog>, _) = match &self.writer {
+                        Writer::Authority => (self.log.clone(), People::Local),
+                        Writer::Device(host) => (Arc::new(self.stamped(host)), People::Remote),
+                    };
                     while !stop.load(Ordering::SeqCst) {
                         let stores = EmbeddedAuthority::at(self.dir.path());
-                        let desk =
-                            crate::test_fakes::desk(stores, &self.paths, &herdr, People::Local);
-                        assert_eq!(requests.pass(&*self.log, &desk), Vec::<String>::new());
+                        let desk = crate::test_fakes::desk(stores, &self.paths, &herdr, people);
+                        assert_eq!(requests.pass(&*log, &desk), Vec::<String>::new());
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 });
@@ -527,7 +561,7 @@ pub(crate) mod fake {
         }
     }
 
-    /// Stamps each request with `actor`, as `serve` does from the token.
+    /// Stamps each request and answer with `actor`, as an authority does from the token.
     struct Stamped {
         log: Arc<InProcessLog>,
         actor: Value,
@@ -535,7 +569,9 @@ pub(crate) mod fake {
 
     impl HerdLog for Stamped {
         fn append(&self, herd: &str, id: &str, mut body: Value) -> Result<Appended, LogError> {
-            body["actor"] = self.actor.clone();
+            if body["kind"] == "request" || body["kind"] == "request.done" {
+                body["actor"] = self.actor.clone();
+            }
             self.log.append(herd, id, body)
         }
         fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
@@ -584,7 +620,12 @@ mod tests {
 
     #[test]
     fn two_machines_watching_one_message_print_it_once_and_the_fold_names_which() {
-        let served = Served::new();
+        for served in [Served::new(), Served::on_a_cloud()] {
+            printed_once_by_one_of_two_machines(served);
+        }
+    }
+
+    fn printed_once_by_one_of_two_machines(served: Served) {
         let seq = served.sent("alpha", "feed it");
         let (desk, laptop) = (served.inbox("desk"), served.inbox("laptop"));
 
@@ -601,6 +642,16 @@ mod tests {
         let host = if at_desk.is_empty() { "laptop" } else { "desk" };
         let read = State::Read { host: host.into() };
         assert_eq!(served.message("alpha", seq).state, read);
+    }
+
+    #[test]
+    fn a_cloud_herd_kept_by_someone_else_has_its_message_left_waiting() {
+        let served = Served::on_a_cloud();
+        let seq = served.sent("gamma", "feed it");
+        let printed =
+            served.answering(|| claimed(&served.inbox("laptop"), "shepherd", &["gamma"], true));
+        assert_eq!(printed, Vec::<String>::new());
+        assert_eq!(served.message("gamma", seq).state, State::Waiting);
     }
 
     #[test]

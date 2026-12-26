@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,11 +38,17 @@ struct Kept {
 /// URL, when the authority has no such list, or when it can't be read and
 /// never was.
 pub fn remote_people(config_dir: &Path) -> Option<RemotePeople> {
+    hosted_people(config_dir).ok()
+}
+
+/// As [`remote_people`], failing with why there are none to give.
+pub fn hosted_people(config_dir: &Path) -> Result<RemotePeople> {
     let config = config_dir.join("config.toml");
-    let url = crate::config::hosted_authority(&config).ok()??;
+    let url = crate::config::hosted_authority(&config)?
+        .context("this machine hosts its herds on no remote authority")?;
     let earlier = kept(config_dir).filter(|kept| kept.url == url);
     let (now, unread) = match read(config_dir, &url) {
-        Ok(None) => return None,
+        Ok(None) => bail!("{url} has no list of its people"),
         Ok(Some(now)) => {
             if earlier.as_ref() != Some(&now)
                 && let Ok(text) = serde_json::to_string_pretty(&now)
@@ -52,14 +58,17 @@ pub fn remote_people(config_dir: &Path) -> Option<RemotePeople> {
             }
             (now, None)
         }
-        Err(e) => (
-            earlier?,
-            Some(format!(
-                "showing the people last read from {url}, which can't be read now: {e:#}"
-            )),
-        ),
+        Err(e) => match earlier {
+            Some(earlier) => (
+                earlier,
+                Some(format!(
+                    "showing the people last read from {url}, which can't be read now: {e:#}"
+                )),
+            ),
+            None => return Err(e.context(format!("read the people of {url}"))),
+        },
     };
-    Some(RemotePeople {
+    Ok(RemotePeople {
         people: now.people,
         you: now.you,
         unread,

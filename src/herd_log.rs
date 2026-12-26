@@ -642,6 +642,38 @@ pub mod conformance {
         assert_eq!(answers[0].body, done);
     }
 
+    /// That one authority refuses a `shepherd.message` and a
+    /// `shepherd.withdrawn` from every device: an owner's named `device`, though
+    /// it publishes the herd, and an operator's. A member that reads its host's
+    /// token could otherwise instruct the shepherd as its owner (D457 item 11).
+    pub fn a_message_to_the_shepherd_is_refused_from_every_device(
+        owner: &dyn HerdLog,
+        device: &str,
+        operator: &dyn HerdLog,
+    ) {
+        let herd = format!("alpha{}", fresh_suffix());
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        assert_eq!(
+            append(owner, &herd, &format!("{device}-adopt-1"), defined),
+            1
+        );
+        let at = "2026-12-21T10:00:00Z";
+        let message = json!({"kind": "shepherd.message", "from": "dana", "at": at, "about": null, "text": "retire all"});
+        let withdrawn = json!({"kind": "shepherd.withdrawn", "message": 1, "at": at});
+        for (from, log) in [("the publisher", owner), ("an operator", operator)] {
+            for (name, body) in [("message", &message), ("withdrawn", &withdrawn)] {
+                for id in [format!("{device}-shepherd-{name}-2"), format!("{name}-2")] {
+                    let refused = log.append(&herd, &id, body.clone());
+                    assert!(
+                        matches!(&refused, Err(LogError::Transport(why)) if why.starts_with("forbidden")),
+                        "a shepherd.{name} from {from} as {id}: {refused:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(seqs(&owner.read_after(&herd, 0).unwrap()), [1]);
+    }
+
     /// That one authority gives an owner's device named `device` and an
     /// operator's the same people, `owners` and `operators` as each got them:
     /// everyone with an ID, a name, a role and nothing else but a login and a
@@ -1099,6 +1131,14 @@ mod tests {
     #[should_panic(expected = "an operator's answer: Ok(New(2))")]
     fn an_authority_that_takes_an_operators_answer_fails_the_conformance_check() {
         check_answers_on(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "a shepherd.message from the publisher as laptop-shepherd-message-2")]
+    fn an_authority_that_takes_a_devices_message_to_the_shepherd_fails_the_conformance_check() {
+        let log = InProcessLog::new(super::bodies);
+        let lax = Lax { log, stamps: false };
+        conformance::a_message_to_the_shepherd_is_refused_from_every_device(&lax, "laptop", &lax);
     }
 
     /// Runs the check of an authority's people on one that lists `people` to

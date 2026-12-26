@@ -297,6 +297,7 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 ```json
 {
   "herd": {"definition": "<herd TOML>", "prompts": {"<prompt_file>": "<text>"}},
+  "publisher": "<device>",
   "ledger": {"<member>": {"name": "<member>", "pane_id": "w1:p2", "…": "…"}},
   "mailboxes": {"<member>": [{"at": "…", "kind": "done", "text": "…"}]},
   "marks": {"<member>": {"<mark>": "<text>"}},
@@ -312,7 +313,11 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 }
 ```
 
-`herd` and `paused` are `null` when there is none. `ledger` holds the
+`herd` and `paused` are `null` when there is none. `publisher` is the device
+whose `<device>-adopt-<n>` or `<device>-sync-<n>` event last changed the herd's
+state, by a `kind` from `herd.defined` to `pane.state` below, and `null` when
+that was the authority's own or there is none yet; it is what the fold counts
+a claim or reply by ([D501](decisions/D501.md)). `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
 runs on, and only that machine sets its `panes` entry. `reservations` holds
@@ -321,7 +326,7 @@ each name's latest reservation until that name's `ledger.member_set` or a
 reader's clock, either way, is no longer live, which each reader checks, as
 the fold never reads a clock (D379). It still holds its name against other
 machines (D417).
-`shepherd_messages` holds the latest 50 messages an owner's phone
+`shepherd_messages` holds the latest 50 messages an owner
 sent the herd's shepherd, oldest first ([Messages to the
 shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
 `waiting`, `read`, `replied` or `withdrawn`, and only a read or replied one
@@ -356,12 +361,19 @@ described under [Host states](#host-states).
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 | `reservation.cleared` | `member`; `host` and `at`, the reservation's | `member` leaves `reservations` if its entry has that `host` and `at` |
 | `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, dropping the oldest past 50 |
-| `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message becomes `read`, with `host`, and `claim`, the `seq` of the `shepherd_claim` it grants, read from the event's write ID, `authority:shepherd-claimed-<seq>` |
-| `shepherd.withdrawn` | `message`; `at` | that message becomes `withdrawn` |
-| `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message becomes `replied`; the reply is added to `shepherd_replies`, dropping the oldest past 50 |
+| `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message, if `waiting`, becomes `read`, with `host`, and `claim`, the `seq` of the `shepherd_claim` it grants, read from the end of the event's write ID, `…shepherd-claimed-<seq>` |
+| `shepherd.withdrawn` | `message`; `at` | that message, if `waiting`, becomes `withdrawn` |
+| `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message, if `read` or `replied`, becomes `replied`, and the reply is added to `shepherd_replies`, dropping the oldest past 50 |
 
-The four `shepherd.` kinds fold only under an `authority:` write ID, and a
-socket write of one is `forbidden`, so no paired device can forge one.
+The four `shepherd.` kinds count under an `authority:` write ID. The herd's
+`publisher` may also write two of them, under its request runner's own IDs:
+`<device>-shepherd-claimed-<seq>` for `shepherd.claimed` and
+`<device>-shepherd-replied-<seq>` for `shepherd.replied`. Any other of them
+changes nothing: a claim or reply from another device, and a message or
+withdrawal from any device, the publisher included. A message in another state
+than the table asks for isn't changed either, so of a claim and a withdrawal
+the first logged holds. [Messages to the shepherd](#messages-to-the-shepherd)
+says which an authority takes on its socket.
 
 The kinds from `herd.defined` to `pane.state` are a herd's publisher's alone
 (D422). A socket write of one is `forbidden` unless its write ID is the sending
@@ -540,19 +552,40 @@ request's `actor.device`, so a device reserves only for itself.
 
 ### Messages to the shepherd
 
-An owner's phone sends the shepherd a message through a herd's log, and one
+An owner sends the shepherd a message through a herd's log, and one
 watch of that shepherd's claims it, then prints it (D409, D416). The runner
 answers all four verbs, one request at a time, and none of their answers
 wakes a `watch`.
 
-- **Who sends.** `shepherd_tell` and `shepherd_withdraw` are taken only by
-  the phone page's `POST`, from an owner's device paired as a phone. Any
-  other sender, and either verb on the log socket, is `forbidden`, with
+Who writes the four events depends on whether the authority signs people in
+([D457](decisions/D457.md) item 11, [D501](decisions/D501.md)):
+
+| Event | On `serve` | On an authority that signs people in, such as a cloud one |
+|---|---|---|
+| `shepherd.message` | `serve`'s runner, for an owner's phone's `shepherd_tell`, as `authority:shepherd-message-<seq>` | the authority itself, for a signed-in owner, as `authority:shepherd-message-<id>` |
+| `shepherd.withdrawn` | the same, for a `shepherd_withdraw`, as `authority:shepherd-withdrawn-<seq>` | the same, as `authority:shepherd-withdrawn-<id>` |
+| `shepherd.claimed` | the same, for a `shepherd_claim`, as `authority:shepherd-claimed-<seq>` | the runner of the herd's publisher, for a `shepherd_claim`, as `<device>-shepherd-claimed-<seq>` |
+| `shepherd.replied` | the same, for a `shepherd_reply`, as `authority:shepherd-replied-<seq>` | the same, as `<device>-shepherd-replied-<seq>` |
+
+`<seq>` is the request's `seq`, and `<id>` is the authority's to choose, one
+per message or withdrawal in the herd.
+
+- **On the socket.** `serve` refuses every device all four events with
+  `forbidden`. An authority that signs people in refuses every device, the
+  herd's publisher and an owner's included, a `shepherd.message`, a
+  `shepherd.withdrawn`, a `shepherd_tell` and a `shepherd_withdraw`. It takes
+  a `shepherd.claimed` or `shepherd.replied` only from the device that
+  publishes the herd, under the ID above with that device's own name, and
+  refuses any other with `forbidden`. It checks a message as the runner does:
+  its length, and that the oldest of 50 isn't still waiting.
+- **Who sends.** On `serve`, `shepherd_tell` and `shepherd_withdraw` are taken
+  only by the phone page's `POST`, from an owner's device paired as a phone.
+  Any other sender, and either verb on the log socket, is `forbidden`, with
   nothing appended.
 - **A tell is refused** with `code` 2 when `about` names no herd on the
   authority, or when the herd holds 50 messages and the oldest still waits,
-  so no unread one is dropped. A host on a remote authority refuses all
-  four verbs.
+  so no unread one is dropped. A host on a remote authority refuses every
+  tell and withdraw with `code` 2, whoever sent it.
 - **A claim is granted once,** `claimed <herd>/<seq> for <device>`, to a
   device of the person who keeps the herd, sending the shepherd name the
   herd file gives. It is refused for a message already read, naming its
@@ -560,6 +593,13 @@ wakes a `watch`.
   herd. A watch keeps each claim's write ID until it has printed the
   message, so one cut off after its claim was granted sends it again, is
   answered as before, and the message is still printed.
+- **A host on a remote authority** finds the herd's keeper in [the people
+  list](#the-people-list), the last one it read while it can't read a new one,
+  and matches them to the request's `actor.person`. With no list, or an
+  authority that has none, it refuses claims and replies with `code` 2, saying
+  why. It answers a claim or reply only once its event is in the log and the
+  fold took it: a claim that lost to a withdrawal is refused, `<herd>/<seq>
+  was withdrawn`, and so is one logged as another machine took the herd over.
 - **A withdraw is refused** once the message is read or withdrawn.
 - **A reply** may be sent any number of times to a message that is read or
   already replied, by the devices and shepherd name a claim takes, though not
@@ -645,8 +685,9 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
   unanswered request, the herd's publisher as of that cursor, and the answers
-  not yet sent), so a restart neither
-  skips nor repeats one. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
+  not yet sent, each with the event its request logs), so a restart neither
+  skips nor repeats one. An event or answer whose write may not have landed is
+  sent again under its write ID, the event first. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
   starts no new request and lets the running one finish and be answered;
   only a crash during a run may run it again. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
@@ -1057,7 +1098,7 @@ either.
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event, or one of a herd's state from a device that isn't its publisher |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event the authority doesn't take from that device ([Messages to the shepherd](#messages-to-the-shepherd)), or one of a herd's state from a device that isn't its publisher |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host`, and `out_of_date: true` when that host looks out of date ([Host states](#host-states)) |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes, or a client's pairing attempts, come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
@@ -1097,11 +1138,13 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. Two more
-checks compare an owner's device with an operator's. One asserts that the
+The test is skipped unless both are set, and fails if only one is. Three more
+checks use an owner's device and an operator's. One asserts that the
 authority stamps an owner's `request.done` with its device's `actor` and
 refuses an operator's, without which a host's answers count for nothing
-(D334). The other asserts that both get the same
+(D334). Another asserts that a `shepherd.message` and a `shepherd.withdrawn`
+are `forbidden` from both, though the owner's publishes the herd
+([D501](decisions/D501.md)). The last asserts that both get the same
 [people list](#the-people-list), with its fields and no others, and that each
 one's `you` is on it in their role, the owner's with the ID the authority
 stamps as `actor.person` (D496). They need two more variables, and fail when
