@@ -570,9 +570,10 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::authority::{Authority, EmbeddedAuthority};
-    use crate::herdr::fake::FakeHerdr;
-    use crate::ledger::MemLedger;
+    use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
+    use crate::ledger::{MemLedger, Process};
     use crate::process::FakeProcs;
+    use crate::shepherd_resume::Place;
     use crate::worktree::testing::repo_with_origin;
 
     struct Machine {
@@ -901,6 +902,33 @@ mod tests {
         assert!(herdr.tabs().is_empty());
     }
 
+    #[test]
+    fn a_recorded_shepherd_pane_is_live_unless_herdr_names_another_shepherd_there() {
+        for (name, offered) in [(None, false), (Some("shepherd-caelum"), true)] {
+            let m = machine();
+            trusted_herd(&m, "");
+            let (pid, start) = (4242, 7);
+            let place = Place {
+                pane: "w1:p7".into(),
+                socket: FAKE_SOCKET.into(),
+                process: Process { pid, start },
+            };
+            let shepherd = m.authority.shepherd();
+            let at = std::time::SystemTime::UNIX_EPOCH;
+            shepherd.record(&place, None, "s1", at).unwrap();
+            let herdr = herdr().with_live_agent(name, None, "w1:p7");
+            let mut procs = FakeProcs::default();
+            procs.add(pid, "/usr/bin/claude", 1, start);
+
+            let ledger = MemLedger::default();
+            let run = start_among(&m, &herdr, &procs, &ledger, &[], Some(false));
+
+            let out = &run.out;
+            assert_eq!(out.contains("No shepherd runs yet."), offered, "{out}");
+            assert_eq!(run.asked.len(), usize::from(offered), "{:?}", run.asked);
+        }
+    }
+
     fn record(name: &str, role: Option<Role>) -> AgentRecord {
         let mut record: AgentRecord = serde_json::from_value(serde_json::json!({
             "name": name, "pane_id": "w1:p5", "session_id": null, "repo": "/r",
@@ -1154,7 +1182,7 @@ mod tests {
         let mut lead = record("lead-h", Some(Role::Lead));
         lead.session_id = Some("s1".into());
         lead.workspace_label = Some("main".into());
-        lead.socket = Some(crate::herdr::fake::FAKE_SOCKET.into());
+        lead.socket = Some(FAKE_SOCKET.into());
         fs::create_dir_all(lead_folder(m)).unwrap();
         fs::create_dir_all(lead_folder(m).with_file_name("h-7")).unwrap();
         lead
