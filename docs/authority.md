@@ -280,7 +280,18 @@ skips that task and goes on to the next.
 
 An answer this machine sends to another machine's request, such as
 `add --host`, goes in the herd's log, so it holds `[private]` in place of the
-name of a private herd or its member.
+name of a private herd or its member:
+
+- In loopherd's own words, only where a message names that herd or member, or
+  a private member's worktree. A private herd called `machine` leaves the word
+  "machine" in every message as it is, so nothing gives the name away.
+- In what another program printed (git, `gh`, herdr, a herd's own command) and
+  the answer quotes, word by word: every whole word that is such a name is
+  cut, even one that program meant otherwise.
+- A name the request's sender typed stays: the member it names, a template or
+  its params, a message's or note's text.
+- A name a followed herd's member on another machine has too stays, as the
+  herd's log already holds it.
 
 **Two members with one name.** When a private herd here has a member
 `pr-7` and a followed herd has one on another machine, a command that names `pr-7` refuses, naming both herds.

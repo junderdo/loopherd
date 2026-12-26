@@ -621,13 +621,24 @@ impl CliHerdr {
 fn pane_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Result<Value> {
     match reply {
         Err(e) if e.code == "pane_not_found" => Err(anyhow::Error::new(events::PaneNotFound)
-            .context(format!("herdr {}: {}", args[..2].join(" "), e.message))),
+            .context(format!(
+                "herdr {}: {}",
+                args[..2].join(" "),
+                crate::private_names::quoted(&e.message)
+            ))),
         reply => ok_reply(args, reply),
     }
 }
 
 fn ok_reply(args: &[&str], reply: std::result::Result<Value, ApiError>) -> Result<Value> {
-    reply.map_err(|e| anyhow!("herdr {}: {} ({})", args[..2].join(" "), e.message, e.code))
+    reply.map_err(|e| {
+        anyhow!(
+            "herdr {}: {} ({})",
+            args[..2].join(" "),
+            crate::private_names::quoted(&e.message),
+            e.code
+        )
+    })
 }
 
 fn reply(args: &[&str], out: std::process::Output) -> Result<std::result::Result<Value, ApiError>> {
@@ -644,7 +655,7 @@ fn reply(args: &[&str], out: std::process::Output) -> Result<std::result::Result
         None => bail!(
             "herdr {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         ),
     }
 }
@@ -922,7 +933,7 @@ impl Herdr for CliHerdr {
         if !out.status.success() {
             bail!(
                 "herdr pane read failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -954,12 +965,12 @@ impl Herdr for CliHerdr {
         {
             Ok(env) => bail!(
                 "herdr agent read: {} ({})",
-                env.error.message,
+                crate::private_names::quoted(&env.error.message),
                 env.error.code
             ),
             Err(_) => bail!(
                 "herdr agent read failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             ),
         }
     }
@@ -1189,12 +1200,12 @@ impl Herdr for CliHerdr {
         {
             Ok(env) => bail!(
                 "herdr pane report-metadata: {} ({})",
-                env.error.message,
+                crate::private_names::quoted(&env.error.message),
                 env.error.code
             ),
             Err(_) => bail!(
                 "herdr pane report-metadata failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             ),
         }
     }
@@ -1248,12 +1259,12 @@ impl Herdr for CliHerdr {
             {
                 Some(env) => bail!(
                     "herdr plugin pane open: {} ({})",
-                    env.error.message,
+                    crate::private_names::quoted(&env.error.message),
                     env.error.code
                 ),
                 None => bail!(
                     "herdr plugin pane open failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    crate::private_names::output(&out.stderr)
                 ),
             }
         }
@@ -1369,7 +1380,7 @@ impl Herdr for CliHerdr {
         if !out.status.success() {
             bail!(
                 "herdr status server --json failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         let status: Value = serde_json::from_slice(&out.stdout)

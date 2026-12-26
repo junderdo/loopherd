@@ -131,8 +131,18 @@ fn holders_message(
     let named: Vec<String> = file_holders
         .iter()
         .flatten()
-        .map(|holder| format!("{holder} holds a file in it"))
-        .chain(working.named.iter().map(|p| format!("{p} works inside it")))
+        .map(|holder| {
+            format!(
+                "{} holds a file in it",
+                crate::private_names::quoted(holder)
+            )
+        })
+        .chain(
+            working
+                .named
+                .iter()
+                .map(|p| format!("{} works inside it", crate::private_names::quoted(p))),
+        )
         .collect();
     if !named.is_empty() {
         return named_holders(e, &named, tries);

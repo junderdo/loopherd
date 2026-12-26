@@ -130,7 +130,10 @@ pub fn probe(repo: &Path) -> Result<Sockets, Unavailable> {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let last = stderr.lines().last().unwrap_or("no message").trim();
             Err(Unavailable {
-                why: format!("bubblewrap can't make a sandbox here: {last}"),
+                why: format!(
+                    "bubblewrap can't make a sandbox here: {}",
+                    crate::private_names::quoted(last)
+                ),
                 fix: fix.into(),
             })
         }
@@ -241,7 +244,10 @@ fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path, tmp: &Path) 
             FILTER_FIX.into(),
         ),
         Some((line, program)) => open(
-            format!("its seccomp filter can't set itself up: {line}"),
+            format!(
+                "its seccomp filter can't set itself up: {}",
+                crate::private_names::quoted(&line)
+            ),
             format!(
                 "let it make user namespaces, as bubblewrap does \
                  (kernel.unprivileged_userns_clone, or an AppArmor profile for {program})"
@@ -740,15 +746,14 @@ impl Guard {
         });
         let own = |entry: &&AgentRecord| entry.herd.as_deref() == Some(herd.herd.as_str());
         if let Some(holder) = at_worktree.clone().find(|e| !e.retired && !own(e)) {
-            let of = holder
-                .herd
-                .as_deref()
-                .map_or("no herd's".into(), |h| format!("herd {h}'s"));
+            let of = holder.herd.as_deref().map_or("no herd's".into(), |h| {
+                format!("herd {}'s", crate::private_names::herd(h))
+            });
             return Ok(Some(format!(
                 "adding {} would reuse worktree {}, which {of} {} holds",
                 req.name,
-                worktree.display(),
-                holder.name
+                crate::private_names::path(&worktree),
+                crate::private_names::member(&holder.name)
             )));
         }
         Ok((!at_worktree.any(|e| own(&e))).then(|| {
@@ -787,7 +792,7 @@ impl Guard {
             return Ok(Some(format!(
                 "{subject} names repo {}, inside {}, which a lead can write",
                 member_repo.display(),
-                dir.display()
+                crate::private_names::path(dir)
             )));
         }
         let branch_path = branch
@@ -798,8 +803,9 @@ impl Guard {
                 Some(lead.as_str()) != *own_lead && same_dir(path, worktree)
             }) {
                 return Ok(Some(format!(
-                    "{subject} names lead {lead}'s worktree {}",
-                    path.display()
+                    "{subject} names lead {}'s worktree {}",
+                    crate::private_names::member(lead),
+                    crate::private_names::path(path)
                 )));
             }
         }
