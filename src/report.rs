@@ -99,7 +99,8 @@ impl Entry {
             | Body::Moved {}
             | Body::Usage { .. }
             | Body::SubagentStart(_)
-            | Body::SubagentStop(_) => None,
+            | Body::SubagentStop(_)
+            | Body::Missing { .. } => None,
         }
     }
 }
@@ -164,6 +165,13 @@ pub enum Body {
     /// One of the member's subagents finished.
     #[serde(rename = "subagent-stop")]
     SubagentStop(Subagent),
+    /// Only in a joined machine's copy: `count` entries were cut from the
+    /// herd's shared state before a sync, through event `seq` of its log,
+    /// could copy them.
+    Missing {
+        count: usize,
+        seq: u64,
+    },
 }
 
 impl Body {
@@ -1504,7 +1512,9 @@ fn reports_with(
             read_all(dir, &names),
             Pending::nothing(Cursor::Reports, dir),
         ),
-        false => Cursor::Reports.read(dir, &names, locked, |e| e.report().is_some())?,
+        false => Cursor::Reports.read(dir, &names, locked, |e| {
+            e.report().is_some() || matches!(e.body, Body::Missing { .. })
+        })?,
     };
     if filter.all {
         if let Some(since) = filter.since {
@@ -1904,6 +1914,17 @@ pub fn render(name: &str, entry: &Entry) -> Vec<String> {
         Body::Answered {} => return vec![format!("{name} answered {when}")],
         Body::SubagentStart(subagent) => ("subagent-start", subagent.label()),
         Body::SubagentStop(subagent) => ("subagent-stop", subagent.label()),
+        Body::Missing { count, .. } => {
+            let (entries, them) = match count {
+                1 => ("entry", "it"),
+                _ => ("entries", "them"),
+            };
+            let missing = format!(
+                "{count} {entries} cut from the herd's shared state before this machine read \
+                 {them}; the herd's host has {them}"
+            );
+            ("missing", missing)
+        }
         Body::Usage { models } => {
             let sum = crate::usage::total(models);
             let (read, wrote) = (kilo(sum.read()), kilo(sum.output));

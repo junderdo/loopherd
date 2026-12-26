@@ -508,7 +508,8 @@ fn own_members(observed: &Value, label: &str) -> Value {
     let mut own = herd_state::empty();
     let members = observed["ledger"].as_object().into_iter().flatten();
     for (name, _) in members.filter(|(_, record)| record["host"] == label) {
-        for store in ["ledger", "mailboxes", "marks", "handoffs"] {
+        let others = ["ledger", "marks", "handoffs"];
+        for store in others.into_iter().chain(herd_state::mailboxes::STORES) {
             if !observed[store][name].is_null() {
                 own[store][name] = observed[store][name].clone();
             }
@@ -1127,6 +1128,53 @@ mod tests {
         assert!(resent[0].contains("names another host"), "{resent:?}");
         assert!(replayed.is_empty(), "{replayed:?}");
         assert_eq!(outbox.refused(), resent);
+    }
+
+    #[test]
+    fn a_rebase_on_a_cut_mailbox_queues_only_the_entries_the_authority_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        for n in 0..510 {
+            let entry = mailbox_entry(&n.to_string());
+            authority.mailboxes().append("pr-7", &entry).unwrap();
+        }
+        let observer = herd_state::Observer::new(&authority, root.path()).unwrap();
+        let held = observer.observe("alpha", &mut Default::default()).unwrap();
+        let mut state = Value::Null;
+        for body in herd_state::diff(&Value::Null, &held) {
+            let write_id = String::new();
+            herd_state::fold(
+                &mut state,
+                &Event {
+                    seq: 1,
+                    write_id,
+                    body,
+                },
+            );
+        }
+        assert_eq!(state["mailbox_cuts"]["pr-7"]["start"], 10);
+        let synced = Synced {
+            cursor: 1,
+            state,
+            publisher: None,
+            self_hosted: false,
+        };
+        let outbox = Outbox::in_state(root.path());
+
+        outbox
+            .rebase(&BTreeMap::from([("alpha".into(), synced)]), "laptop")
+            .unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        assert!(!root.path().join("authority/outbox/alpha.jsonl").exists());
+
+        authority
+            .mailboxes()
+            .append("pr-7", &mailbox_entry("510"))
+            .unwrap();
+        outbox.queue(&authority, root.path(), None).unwrap();
+        let append = ("\"mailbox_append\"".to_string(), "\"pr-7\"".to_string());
+        assert_eq!(queued_verbs(root.path()), [append]);
     }
 
     #[test]

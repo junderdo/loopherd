@@ -473,7 +473,12 @@ live ([D322](decisions/D322.md)):
   counts, which the host works out.
 - **`loopherd reports`** shows the members' unread reports, and marks them
   read on this machine only: the host's own `reports` and `watch` still
-  see them unread.
+  see them unread. The authority shares only each member's newest entries,
+  at most 500 ([D509](decisions/D509.md)). If this machine was away while
+  older ones it hadn't read were cut, a line such as `lh-1 missing
+  2026-12-26 10:00 UTC 120 entries cut from the herd's shared state before
+  this machine read them; the herd's host has them` says so once. Run
+  `loopherd reports --all lh-1` on the host to read them.
 - **`loopherd watch`** waits until a member reports, stops, is blocked or
   gone, or a request finishes on the host, prints what woke it, and exits.
   Like `reports`, it keeps its place on this machine only, so the host's
@@ -485,7 +490,9 @@ live ([D322](decisions/D322.md)):
   first. Its first run starts from where this machine's
   shepherd's `watch` left off, so a report from before the lead started
   still wakes it. If the new lead is on another machine, such a report wakes
-  no `watch` here; `loopherd reports` still shows it.
+  no `watch` here; `loopherd reports` still shows it. A `watch` that was
+  away for longer than the authority keeps the herd's events wakes to print
+  the same `missing` lines as `reports`.
 - **`loopherd stats`** reports from the host's herd log: every machine's
   members, their reports and the herd's gate runs. Tokens are those recorded
   when a member retired; an open member's, and a lead's, show only on the

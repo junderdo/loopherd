@@ -300,6 +300,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "publisher": "<device>",
   "ledger": {"<member>": {"name": "<member>", "pane_id": "w1:p2", "…": "…"}},
   "mailboxes": {"<member>": [{"at": "…", "kind": "done", "text": "…"}]},
+  "mailbox_cuts": {"<member>": {"start": 120, "question": {"index": 97, "entry": {"at": "…", "kind": "question", "text": "…"}}}},
+  "mailbox_sizes": {"<member>": [500, 151200]},
   "marks": {"<member>": {"<mark>": "<text>"}},
   "paused": {"since": "2026-12-17T10:00:00Z", "reason": "…"},
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
@@ -333,7 +335,9 @@ shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
 has `host`, the machine whose watch claimed it. `shepherd_replies` holds the
 shepherd's latest 50 replies, oldest first: `message` is the `seq` of the
 message answered, `from` the shepherd's name and `host` the machine it
-replied from. The other per-member keys hold only members in `ledger`,
+replied from. `mailboxes` holds only each member's newest entries;
+`mailbox_cuts` and `mailbox_sizes` are described under [Cut
+mailboxes](#cut-mailboxes). The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
 described under [Host states](#host-states).
 
@@ -343,9 +347,9 @@ described under [Host states](#host-states).
 |---|---|---|
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
-| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations` |
-| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `marks`, `handoffs`, `panes` and `waiting` |
-| `mailbox.appended` | `member`, `index`, `entry`, one mailbox line | `mailboxes[member]` is cut to `index` entries, then `entry` is added |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes` and `waiting` |
+| `mailbox.appended` | `member`; `index`, the entry's place from 0, counted from the mailbox's first entry ever; `entry`, one mailbox line | the entries of `mailboxes[member]` from `index` on are dropped, `entry` is added, and the mailboxes are [cut](#cut-mailboxes) to their limits |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
 | `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
 | `paused.set` | `since`, `reason`, each a string or `null` | `paused` becomes `{since, reason}` |
@@ -409,7 +413,8 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   mirrors another's herd nor runs its requests.
 - **Mailboxes** only grow. A rewritten one is sent from its first changed
   entry, at that `index`; one that only shrank has no event and stays as
-  folded.
+  folded. Of a cut one, only the entries from its `start` on are compared.
+  One whose file now ends before its `start` is sent whole, from `index` 0.
 - **Gate runs** grow at the end and lose their oldest when the gate file
   rotates. `gates.trimmed` drops the fewest leading runs that leave the
   folded list a start of the stored one, then `gates.recorded` sends only
@@ -428,6 +433,78 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each
   device's shepherd keeps its own).
+
+### Cut mailboxes
+
+The fold keeps each member's newest mailbox entries only
+([D509](decisions/D509.md)), so a snapshot stays small however long the herd
+has run. The host's own mailbox files keep every entry.
+
+**The limits.** After each `mailbox.appended`:
+
+1. **The member's.** While its mailbox holds more than 500 entries, or its
+   size is over 262,144 bytes (256 KiB), its oldest entry is dropped.
+2. **The herd's.** While the mailboxes together are over 4,194,304 bytes
+   (4 MiB), the oldest entry of one mailbox is dropped: of the retired
+   members' mailboxes with an entry left, the one with the largest size, or
+   when there is none, the one with the largest size of all. Of equally large
+   ones, it is the one whose name comes first by its UTF-8 bytes. The choice
+   is made again for each entry dropped.
+
+**Size.** A mailbox's size is the length in UTF-8 bytes of its entries
+written as one compact JSON array: no whitespace, every character as itself
+but `"`, `\` and the control characters below U+0020, which take JSON's
+two-character escape where it has one and `\u00xx` otherwise. That is what
+`serde_json::to_string` and `JSON.stringify` write, so an empty mailbox is 2
+bytes. The herd's is 2, plus each mailbox's size, its member's name in UTF-8
+bytes and 4. An entry over a member's limit by itself is dropped too, which
+leaves the mailbox empty.
+
+**`mailbox_cuts`** has a member whose mailbox was cut, and no other:
+
+- **`start`** is the `index` of the first entry kept, or of the next to come
+  when none is.
+- **`question`** is the question still open at `start`, `{index, entry}`,
+  absent when there is none. A `question` entry dropped sets it; a `done`,
+  `note`, `handoff`, `gate`, `land`, `answered` or `start` dropped clears it.
+  An entry kept may have closed it since, so a reader takes it as the
+  mailbox's first entry. A retired member has none. It counts towards no
+  limit.
+
+An event's `index` below `start` drops every entry kept, as each is after it:
+the mailbox then holds the event's `entry` alone and `start` is its `index`,
+with `question` kept only if its own `index` is lower. At `index` 0 the member
+leaves `mailbox_cuts`.
+
+**`mailbox_sizes`** has each mailbox's count of entries and its size, so that
+an append measures only what it adds. The fold measures again a mailbox whose
+count doesn't match. Readers can ignore it.
+
+**A state from before the limits** has no `mailbox_sizes`. The next event of
+any kind cuts it, each mailbox first and then the herd, before it applies. A
+log from before them is cut as it is folded.
+
+**A joined machine** adds to its own copy of a mailbox and never drops what
+the state has cut since. It copies the entries in the events it reads, then
+those in the state. When the state starts past the end of its copy, the
+entries between are gone for it: the copy gets the `question`, if that is
+among them, and a `missing` entry, `{"at", "kind": "missing", "count", "seq"}`,
+for the rest, `seq` being the log's `seq` it had read through. `reports` prints
+that entry once, and so does a `watch` whose place in the log was compacted
+away. A `missing` entry is never sent to an authority.
+
+**An older loopherd** ignores the two new keys and reads a cut mailbox as a
+whole one:
+
+- **A joined machine's** copy is rewritten to the entries kept, so `reports`
+  there may print a report again or skip one, and says nothing of those cut.
+- **The phone page** is the authority's own, so it needs no update.
+- **A machine hosting some of the members** sends their mailboxes again from
+  the first entry each time its `loopherd host` starts. The herd's host holds
+  those entries already, so nothing changes.
+- **A machine publishing the herd** finds the cut mailbox different at every
+  pass, and appends all of it again each second. Update the loopherd that
+  publishes a herd before the authority that folds it.
 
 ### Host states
 
@@ -832,7 +909,7 @@ it still needed, at the start of a follow or mid-stream (D326, D425):
 | Client | What it does |
 |---|---|
 | A joined machine's reads (`herds`, `status`, `reports`) | Replace the herd's state with a snapshot |
-| A joined `watch` | Goes on after the snapshot's cursor, with the herd's leads read again from the snapshot. The events up to that cursor wake nothing |
+| A joined `watch` | Goes on after the snapshot's cursor, with the herd's leads read again from the snapshot. The events up to that cursor wake nothing, but it wakes to say how many entries of each member were [cut](#cut-mailboxes) before this machine copied them |
 | The shepherd's inbox | Replaces its messages with the snapshot's. A claim whose answer was dropped is settled by its message there: printed if the message's `claim` is that request, sent anew under another write ID if the message still waits, else dropped (D489) |
 | A sender waiting on its request (`tell`, `feed`, `pause` and the rest) | Looks for its `request.done` in the events still in the log, since a snapshot holds no answers, then follows on after the snapshot's cursor. If that look fails, it looks again every second while it follows. If the answer was dropped it waits out its time, then fails, saying the log was compacted; the request still runs at most once |
 | Readers of the events themselves (a host's request runner, the outbox's answers, who publishes a herd) | Go on from the first event still in the log. The outbox takes a write at or below the compacted `seq` as answered (D428) |
@@ -989,7 +1066,8 @@ request without a paired device's token is `unauthorized` first.
   (`null`: the authority's own machine);
   `question` is the text of a member's last question, until a later report,
   `answered` or `start` entry closes it, and `question_id` tells it from the
-  same text asked again: when it was asked, `null` with no question open. `mailbox` holds the latest 30 reports (`done`, `question`,
+  same text asked again: when it was asked, `null` with no question open. A question whose entry
+  was [cut](#cut-mailboxes) shows all the same. `mailbox` holds the latest 30 reports (`done`, `question`,
   `note`, `handoff`, `gate`, `land`) of every member, newest first. The
   herd file, prompts, marks, gate runs, handoffs and pane contents are
   left out. `queue` is the herd file's settings; the tasks waiting to be fed
