@@ -91,8 +91,13 @@ pub fn share(
     super::refuse_without_host(sharing)?;
     let people = readers(ground)?;
     let mirror = ground.mirror();
+    let listing = (ground.log.listing()).map_err(|e| anyhow!("ask {url} for its herds: {e}"))?;
     let reading = || format!("read {herd}'s log on {url}");
-    let (folded, _) = mirror.folded(herd).with_context(reading)?;
+    // Asked about by name only once it is listed: nobody has agreed to share it yet.
+    let folded = match listing.herds.iter().any(|listed| listed == herd) {
+        true => mirror.folded(herd).with_context(reading)?.0,
+        false => Value::Null,
+    };
     let publisher = (mirror.published_elsewhere(herd, &folded)).with_context(reading)?;
     if let Some(publisher) = publisher {
         bail!(
@@ -102,10 +107,7 @@ pub fn share(
     }
     let share = listed.unwrap_or_else(|| Share::Since(SystemTime::now()));
     let (observed, events) = mirror.first_events(herd, share, &folded, ground.agents)?;
-    let self_hosted = (ground.log.listing())
-        .map_err(|e| anyhow!("ask {url} for its herds: {e}"))?
-        .self_hosted;
-    if !self_hosted {
+    if !listing.self_hosted {
         refuse_oversized(herd, url, &events)?;
     }
     if how.dry_run {
@@ -433,6 +435,8 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use serde_json::json;
 
     use super::*;
@@ -455,10 +459,12 @@ mod tests {
         host: Option<(crate::lock::Lock, HostFile)>,
         role: Role,
         self_hosted: bool,
+        /// Each herd whose log was read by name.
+        asked: Mutex<Vec<String>>,
     }
 
     /// `RefusingLog` as the authority of a machine's own `serve`, or a cloud one.
-    struct Placed<'a>(&'a RefusingLog, bool);
+    struct Placed<'a>(&'a RefusingLog, bool, &'a Mutex<Vec<String>>);
 
     impl HerdLog for Placed<'_> {
         fn append(
@@ -474,9 +480,11 @@ mod tests {
             herd: &str,
             cursor: u64,
         ) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            self.2.lock().unwrap().push(herd.into());
             self.0.read_after(herd, cursor)
         }
         fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.2.lock().unwrap().push(herd.into());
             self.0.snapshot(herd)
         }
         fn herds(&self) -> Result<Vec<String>, LogError> {
@@ -507,6 +515,7 @@ mod tests {
                 host: None,
                 role: Role::Owner,
                 self_hosted: false,
+                asked: Mutex::default(),
                 dir,
             };
             std::fs::write(desk.config(), CONFIG).unwrap();
@@ -556,7 +565,7 @@ mod tests {
 
         fn with<T>(&self, run: impl FnOnce(&Ground) -> T) -> T {
             let sharing = self.sharing();
-            let log = Placed(&self.log, self.self_hosted);
+            let log = Placed(&self.log, self.self_hosted, &self.asked);
             let people = || {
                 let person = |id: &str, role, removed_at| Person {
                     id: id.into(),
@@ -670,6 +679,7 @@ mod tests {
             }
             assert_eq!(desk.config_text(), CONFIG);
             assert!(desk.log.herds().unwrap().is_empty());
+            assert_eq!(*desk.asked.lock().unwrap(), [""; 0], "its name was sent");
         }
         desk.share(at_a_terminal, "y\n").0.unwrap();
         assert_eq!(desk.log.herds().unwrap(), ["alpha"]);

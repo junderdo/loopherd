@@ -36,9 +36,11 @@ pub type Connect = dyn Fn() -> Result<Connection> + Send + Sync;
 
 type Waiting = Mutex<BTreeMap<String, Vec<Message>>>;
 
+type Only = dyn Fn(&str) -> bool + Send;
+
 pub struct Inbox {
     /// The herds this machine publishes, the only ones whose logs are asked for; `None` is every one.
-    only: Option<Box<dyn Fn(&str) -> bool + Send>>,
+    only: Option<Box<Only>>,
     connect: Arc<Connect>,
     /// Where each shepherd's claims not printed yet are kept.
     dir: PathBuf,

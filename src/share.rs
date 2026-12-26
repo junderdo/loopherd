@@ -187,7 +187,17 @@ pub fn cut(
         let entries = &mut observed["mailboxes"][&name];
         if let Some(entries) = entries.as_array_mut() {
             let sent = list(&folded["mailboxes"][&name]);
-            entries.retain(|entry| goes(time(&entry["at"])) || sent.contains(entry));
+            // A log that dropped its oldest entries still numbers the rest from the first (D509).
+            let start = crate::herd_state::mailboxes::start(folded, &name);
+            let from_the_first = !sent.is_empty()
+                && (entries.get(start..)).is_some_and(|rest| rest.starts_with(sent));
+            let mut index = 0;
+            entries.retain(|entry| {
+                index += 1;
+                (from_the_first && index <= start)
+                    || goes(time(&entry["at"]))
+                    || sent.contains(entry)
+            });
         }
         if observed["mailboxes"][&name]
             .as_array()

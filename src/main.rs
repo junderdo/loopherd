@@ -6206,9 +6206,9 @@ const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
 
-#[allow(clippy::too_many_arguments)] // each a field of the loop's
 /// Runs the host loop for `log` as `label`, on this machine's stores, herdr and
 /// credentials, until `stop` is set; an error if the loop panics.
+#[allow(clippy::too_many_arguments)] // each a field of the loop's
 fn run_host_loop(
     log: &dyn herd_log::HerdLog,
     hosting: Option<Arc<joined::Follows>>,

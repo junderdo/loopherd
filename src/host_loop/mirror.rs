@@ -1739,6 +1739,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mailbox_published_before_and_since_cut_is_not_sent_again_once_its_herd_is_shared() {
+        let laptop = Laptop::sharing("alpha = true");
+        laptop.record(json!({"name": "x", "created": "2026-12-12T00:00:00Z"}));
+        laptop.say("x", "2026-12-10T00:00:00Z", "before its run");
+        for n in 0..510 {
+            laptop.say("x", "2026-12-13T00:00:00Z", &n.to_string());
+        }
+        let device = Writer::Device("laptop".into());
+        let every = Mirror::new(&laptop.authority, &laptop.log, laptop.dir.path(), device);
+        assert_eq!(every.pass(None).failed, Vec::<String>::new());
+        let before = events_in(&laptop.log).len();
+
+        laptop.mirror().pass(None);
+        assert_eq!(events_in(&laptop.log).len(), before);
+        laptop.say("x", "2026-12-14T00:00:00Z", "one more");
+        laptop.mirror().pass(None);
+        assert_eq!(events_in(&laptop.log).len(), before + 1);
+    }
+
+    #[test]
     fn a_reused_name_sends_no_run_from_before_the_share_nor_a_private_herds() {
         let laptop = Laptop::sharing("alpha = \"2026-12-20T00:00:00Z\"");
         laptop.record(json!({

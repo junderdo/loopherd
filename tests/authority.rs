@@ -1309,6 +1309,31 @@ fn a_shared_herd_is_renamed_and_removed_on_the_authority_too_and_a_new_one_start
     );
 }
 
+#[test]
+fn a_rename_and_a_remove_interrupted_before_they_were_published_finish_when_run_again() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    let file = |herd: &str| laptop.config().join(format!("herds/{herd}.toml"));
+    std::fs::rename(file("alpha"), file("gamma")).unwrap();
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let renamed = std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap();
+    assert!(renamed.contains("herd.removed"), "{renamed}");
+    assert!(config_of(&laptop).contains("\ngamma = \"20"));
+    once_written(&log_of(&desktop, "gamma"), 1);
+
+    std::fs::remove_file(file("gamma")).unwrap();
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let removed = std::fs::read_to_string(log_of(&desktop, "gamma")).unwrap();
+    assert!(removed.contains("herd.removed"), "{removed}");
+    assert!(!config_of(&laptop).contains("gamma"));
+}
+
 /// `laptop`, which published `alpha` as `alices`, set up as `join --host`
 /// did before herds were shared one by one, with a herd `beta` since.
 fn set_up_before_sharing(laptop: &Machine, desktop: &Machine, url: &str) -> String {
@@ -2297,7 +2322,6 @@ fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
 }
 
 /// `path`'s text once it holds `lines` lines, within ten seconds.
-#[cfg(unix)]
 fn once_written(path: &Path, lines: usize) -> String {
     let start = Instant::now();
     loop {
