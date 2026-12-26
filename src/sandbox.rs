@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::handoff;
 use crate::herd::{self, MergeGuard, Paths};
-use crate::ledger::{AgentRecord, Ledger, Process};
+use crate::ledger::{AgentRecord, Ledger, Process, hosted_here};
 use crate::process::Procs;
 use crate::spawn::SpawnRequest;
 use crate::worker_sandbox::WorkerSandbox;
@@ -423,7 +423,8 @@ pub fn calling_lead(
 ) -> Result<Option<String>> {
     let dir = paths.config_dir().join("sandbox");
     // Unreadable, it leaves the command line to tell.
-    let claimed: Vec<(String, Process)> = (ledger.entries().into_iter().flatten())
+    let entries = hosted_here(ledger.entries().unwrap_or_default(), ledger.host());
+    let claimed: Vec<(String, Process)> = (entries.into_iter())
         .filter(|(name, lead)| !lead.retired && lead.is_lead() && lead_file(paths, name).is_file())
         .filter_map(|(name, lead)| Some((name, lead.process?)))
         .collect();
@@ -707,7 +708,7 @@ impl Guard {
     /// [`Guard::path_refusal`] for the member `req` would spawn, at the
     /// worktree it would get, which may be an existing one for its branch.
     /// A lead may reuse an existing worktree only when an entry of its herd
-    /// in `ledger` records it.
+    /// in `ledger`, hosted here, records it.
     pub fn spawn_refusal(&self, req: &SpawnRequest, ledger: &dyn Ledger) -> Result<Option<String>> {
         let placed = |worktree| Placement {
             subject: format!("adding {}", req.name),
@@ -730,7 +731,7 @@ impl Guard {
         let (Some(worktree), Some(herd)) = (reused, &req.member_of) else {
             return Ok(None);
         };
-        let entries = ledger.entries()?;
+        let entries = hosted_here(ledger.entries()?, ledger.host());
         let mut at_worktree = entries.values().filter(|entry| {
             entry
                 .worktree
@@ -3606,6 +3607,27 @@ mod tests {
             None,
             "a reused pid is not the lead's Claude"
         );
+    }
+
+    #[test]
+    fn another_hosts_lead_is_not_the_calling_lead_by_a_process_here_with_its_pid_and_start() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path());
+        let process = Process {
+            pid: 30,
+            start: 300,
+        };
+        let mut ledger = ledger_with_lead(&paths, "lead-h", process);
+        let mut procs = crate::process::FakeProcs::pane();
+        procs.add(40, "/usr/bin/loopherd", 30, 400);
+        assert_eq!(
+            calling_lead(&paths, &ledger, &procs, 40).unwrap(),
+            Some("lead-h".into())
+        );
+
+        ledger.0.get_mut("lead-h").unwrap().host = Some("laptop".into());
+
+        assert_eq!(calling_lead(&paths, &ledger, &procs, 40).unwrap(), None);
     }
 
     #[test]

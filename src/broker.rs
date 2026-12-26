@@ -10760,6 +10760,50 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_s_add_reuses_its_herd_s_worktree_whoever_on_another_host_records_that_path() {
+        let world = World::new();
+        let (_root, repo) = branch_herd(&world);
+        let shared = checked_out(&repo, "shared");
+        let mut retired = worker_at("b-earlier", "h", &repo, &shared);
+        retired.retired = true;
+        world.add(retired);
+        let mut away = worker_at("g-shared", "g", &repo, &shared);
+        away.host = Some("laptop".into());
+        world.add(away);
+        let serving = world.serve(FakeHerdr::new(&[("w1", "main")]));
+
+        let added = world.client().call(&add_branch("shared", true));
+
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+        let (out, _, code) = added.unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.lines().any(|l| l == "name b-shared"), "{out}");
+    }
+
+    #[test]
+    fn a_lead_s_add_won_t_reuse_a_worktree_only_its_herd_s_member_on_another_host_records() {
+        let world = World::new();
+        let (_root, repo) = branch_herd(&world);
+        let human_s = checked_out(&repo, "mine");
+        let mut away = worker_at("b-away", "h", &repo, &human_s);
+        away.host = Some("laptop".into());
+        world.add(away);
+        let serving = world.serve(FakeHerdr::new(&[("w1", "main")]));
+
+        let added = world.client().call(&add_branch("mine", true));
+
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+        let why = format!(
+            "adding b-mine would reuse worktree {}, which no ledger entry of herd h records",
+            human_s.display()
+        );
+        let err = added.unwrap_err();
+        assert!(format!("{err:#}").ends_with(&why), "{err:#}");
+    }
+
+    #[test]
     fn a_lead_s_feed_won_t_start_a_task_in_a_worktree_the_human_or_another_herd_checked_out() {
         let world = World::new();
         let (_root, repo) = branch_herd(&world);

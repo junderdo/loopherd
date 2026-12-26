@@ -50,7 +50,7 @@ pub fn rename(
         .values()
         .filter(|r| r.herd.as_deref() == Some(old))
         .collect();
-    refuse_open(herdr, old, &entries, &members)?;
+    refuse_open(herdr, old, &entries, &members, ledger.host())?;
     // `lead-<old>` may be another herd's member, whose files aren't this herd's.
     let leads = leads.filter(|(from, _)| {
         let held = entries.get(from);
