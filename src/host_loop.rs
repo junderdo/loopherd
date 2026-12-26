@@ -161,7 +161,9 @@ impl MembersHost<'_> {
                 eprintln!("loopherd: {failure}");
             }
             said = failed;
-            self.watch.show(pushed.passed(panes, applied));
+            let own = applied.then(|| (String::new(), panes));
+            self.watch
+                .show(pushed.passed(own.into_iter().collect(), applied));
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}

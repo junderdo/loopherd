@@ -1,7 +1,7 @@
 //! Keeps each herd log this host publishes in step with its state files and herdr panes (D277).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -30,13 +30,12 @@ pub fn run(
 ) {
     let mut pushed = PushedAgents::default();
     while !stop.load(Ordering::SeqCst) {
-        let agents = pushed.read(herdr);
-        let pass = mirror.pass(agents.as_deref());
+        let (pass, watched) = pass_with_pushes(mirror, herdr, &mut pushed);
         for failure in &pass.failed {
             eprintln!("loopherd: {failure}");
         }
         published(pass.published);
-        watch.show(pushed.passed(pass.panes, pass.failed.is_empty()));
+        watch.show(watched);
         match watch.signals.recv_timeout(poll) {
             Ok(Signal::Invalidated) => pushed.changed(),
             Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -45,21 +44,38 @@ pub fn run(
     }
 }
 
+/// One pass, given herdr's answer when `pushed` wants one, and the panes to
+/// subscribe to after it.
+fn pass_with_pushes(
+    mirror: &Mirror,
+    herdr: &dyn Herdr,
+    pushed: &mut PushedAgents,
+) -> (Pass, Vec<String>) {
+    let agents = pushed.read(herdr);
+    let mut pass = mirror.pass(agents.as_deref());
+    let watched = pushed.passed(std::mem::take(&mut pass.panes), pass.failed.is_empty());
+    (pass, watched)
+}
+
 /// How long herdr may take to list its agents before a pass goes on without them.
 const AGENTS_WAIT: Duration = Duration::from_secs(5);
 /// How long passes go without asking a herdr that hung.
 const HUNG_BACKOFF: Duration = Duration::from_secs(30);
 
 /// herdr's agents, asked for at the start and after each push, and again on
-/// every pass until herdr answers and a pass applies the answer, so neither
-/// a failed call nor a failed pass loses a push. A herdr that hangs is left
+/// every pass until herdr answers. A herd whose pass fails misses the answer,
+/// so herdr is asked once more when that herd is next in step, and neither a
+/// failed call nor a failed pass loses a push. A herdr that hangs is left
 /// alone for [`HUNG_BACKOFF`], so it doesn't hold up every pass.
 pub(super) struct PushedAgents {
     unread: bool,
     /// Whether the pass running now was given herdr's answer.
     in_pass: bool,
+    /// The herds herdr's latest answer was applied to.
+    applied: BTreeSet<String>,
     open: Vec<String>,
-    shown: Vec<String>,
+    /// Each herd's panes when it was last in step.
+    shown: BTreeMap<String, Vec<String>>,
     wait: Duration,
     retry_at: Option<Instant>,
 }
@@ -69,8 +85,9 @@ impl Default for PushedAgents {
         PushedAgents {
             unread: true,
             in_pass: false,
+            applied: BTreeSet::new(),
             open: vec![],
-            shown: vec![],
+            shown: BTreeMap::new(),
             wait: AGENTS_WAIT,
             retry_at: None,
         }
@@ -82,7 +99,7 @@ impl PushedAgents {
         self.unread = true;
     }
 
-    /// herdr's answer to a push no pass has applied yet, or `None`.
+    /// herdr's answer to a push some herd still lacks, or `None`.
     pub(super) fn read(&mut self, herdr: &dyn Herdr) -> Option<Vec<Agent>> {
         self.in_pass = false;
         if !self.unread || self.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -94,25 +111,36 @@ impl PushedAgents {
         let agents = answer.ok()??;
         self.unread = false;
         self.in_pass = true;
+        self.applied.clear();
         self.open = agents.iter().map(|a| a.pane_id.clone()).collect();
         Some(agents)
     }
 
-    /// Ends the pass [`PushedAgents::read`] began, which found `panes`, and
-    /// returns the panes to subscribe to. One that failed may have missed
-    /// some, so those shown before stay, and its push is read again.
-    pub(super) fn passed(&mut self, panes: Vec<String>, applied: bool) -> Vec<String> {
-        if applied {
-            self.shown.clear();
+    /// Ends the pass [`PushedAgents::read`] began, which brought `synced` in
+    /// step, each herd with its panes, and returns the panes to subscribe to.
+    /// Unless the pass was `complete`, the herds it missed keep theirs.
+    pub(super) fn passed(
+        &mut self,
+        synced: BTreeMap<String, Vec<String>>,
+        complete: bool,
+    ) -> Vec<String> {
+        if self.in_pass {
+            self.applied.extend(synced.keys().cloned());
         } else {
-            self.unread |= self.in_pass;
+            self.unread |= synced.keys().any(|herd| !self.applied.contains(herd));
         }
-        self.shown.extend(panes);
+        if complete {
+            self.shown.clear();
+        }
+        self.shown.extend(synced);
         // herdr refuses a whole subscribe that names one pane it no longer has.
-        self.shown.retain(|pane| self.open.contains(pane));
-        self.shown.sort();
-        self.shown.dedup();
-        self.shown.clone()
+        let shown: BTreeSet<&String> = self
+            .shown
+            .values()
+            .flatten()
+            .filter(|pane| self.open.contains(pane))
+            .collect();
+        shown.into_iter().cloned().collect()
     }
 }
 
@@ -135,8 +163,8 @@ pub struct Published {
 /// What one [`Mirror::pass`] did.
 #[derive(Debug, Default)]
 pub struct Pass {
-    /// The panes of the served herds' unretired members.
-    pub panes: Vec<String>,
+    /// The panes of each herd's unretired members, for the herds brought in step.
+    pub panes: BTreeMap<String, Vec<String>>,
     /// The herds brought in step that are this host's.
     pub published: Vec<Published>,
     /// Each herd that couldn't be brought in step, and why.
@@ -200,7 +228,7 @@ impl<'a> Mirror<'a> {
         for herd in herds {
             match self.sync(&observer, &herd, agents) {
                 Ok((panes, cursor)) => {
-                    pass.panes.extend(panes);
+                    pass.panes.insert(herd.clone(), panes);
                     if defined.contains(&herd) || self.publishers.known_own(&self.writer, &herd) {
                         pass.published.push(Published { herd, cursor });
                     }
@@ -208,8 +236,6 @@ impl<'a> Mirror<'a> {
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
             }
         }
-        pass.panes.sort();
-        pass.panes.dedup();
         pass
     }
 
@@ -780,7 +806,7 @@ mod tests {
         let pass = desk.mirror().pass(Some(&[]));
 
         assert!(pass.failed.is_empty(), "{:?}", pass.failed);
-        assert_eq!(pass.panes, ["w1:p5"]);
+        assert_eq!(pass.panes["alpha"], ["w1:p5"]);
         let panes: Vec<Value> = desk
             .events()
             .into_iter()
@@ -1003,6 +1029,7 @@ mod tests {
         pushed.retry_at = Some(Instant::now());
         let agents = pushed.read(&herdr).expect("asked again after the backoff");
         assert_eq!(agents[0].pane_id, "w1:p3");
+        assert_eq!(pushed.retry_at, None, "an answer didn't end the backoff");
         assert!(pushed.read(&herdr).is_none(), "the push was read already");
     }
 
@@ -1066,6 +1093,64 @@ mod tests {
             );
             watcher.join().unwrap();
         });
+    }
+
+    #[test]
+    fn a_herd_that_keeps_failing_costs_one_herdr_read_per_push() {
+        use crate::herdr::fake::FakeHerdr;
+
+        let mut desk = Desk::new().with_member("ann").with_member("al");
+        desk.authority
+            .herds()
+            .create("beta", DEFINITION, &[], &|| Ok(()))
+            .unwrap();
+        let bobby = AgentRecord {
+            herd: Some("beta".into()),
+            ..member("bobby")
+        };
+        desk.authority.ledger_mut().record(bobby).unwrap();
+        let herdr = FakeHerdr::new(&[])
+            .with_live_agent(Some("al"), None, "w1:p2")
+            .with_live_agent(Some("ann"), None, "w1:p3")
+            .with_live_agent(Some("bobby"), None, "w1:p5");
+        let sets = |status| ["ann", "bobby"].map(|name| herdr.set_status(name, status));
+        let shown = |herd: &str, name: &str| {
+            let state = desk.log.snapshot(herd).unwrap().state;
+            state["panes"][name].as_str().unwrap().to_string()
+        };
+        let mirror = desk.mirror();
+        let mut pushed = PushedAgents::default();
+        let mut passes = |n: u32, push: bool| {
+            if push {
+                pushed.changed();
+            }
+            let before = herdr.calls();
+            let last = (0..n).map(|_| pass_with_pushes(&mirror, &herdr, &mut pushed));
+            let (pass, watched) = last.last().unwrap();
+            (herdr.calls() - before, pass.failed.len(), watched)
+        };
+        let all = ["w1:p2", "w1:p3", "w1:p5"].map(String::from).to_vec();
+        sets(AgentStatus::Working);
+        assert_eq!(passes(3, false), (1, 0, all.clone()));
+
+        let mailbox = desk.dir.path().join("reports/bobby/mailbox.jsonl");
+        std::fs::create_dir_all(&mailbox).unwrap();
+        sets(AgentStatus::Blocked);
+        assert_eq!(passes(5, true), (1, 1, all));
+        assert_eq!(shown("alpha", "ann"), "blocked");
+        assert_eq!(shown("beta", "bobby"), "working");
+
+        let ledger = desk.dir.path().join("ledger.json");
+        let mut records: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        records["al"]["retired"] = true.into();
+        std::fs::write(&ledger, records.to_string()).unwrap();
+        let without_al = ["w1:p3", "w1:p5"].map(String::from).to_vec();
+        assert_eq!(passes(1, false), (0, 1, without_al.clone()));
+
+        std::fs::remove_dir(&mailbox).unwrap();
+        assert_eq!(passes(5, false), (1, 0, without_al));
+        assert_eq!(shown("beta", "bobby"), "blocked", "the push was lost");
     }
 
     fn rewrite_keeping_size_and_time(path: &Path, from: &str, to: &str) {
