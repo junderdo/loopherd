@@ -7922,6 +7922,10 @@ fn run_batch_line(fixture: &Fixture, line: &str) -> Output {
 }
 
 fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
+    local_groom_fixture_with(issues, &[])
+}
+
+fn local_groom_fixture_with(issues: &[(&str, &str)], with: &[&str]) -> Fixture {
     let fixture = Fixture::new(&["acme"]);
     fixture.push_local_issues_to_plain_origin(issues);
     fixture.fail_gh();
@@ -7929,7 +7933,7 @@ fn local_groom_fixture(issues: &[(&str, &str)]) -> Fixture {
         &fixture.repo(),
         &["checkout", "-q", "-B", "main", "origin/main"],
     );
-    assert_ok(&fixture.init(&["--tracker", "local", "--with", "groom"]));
+    assert_ok(&fixture.init(&[&["--tracker", "local", "--with", "groom"], with].concat()));
     fixture
 }
 
@@ -8309,6 +8313,170 @@ fn a_local_needs_spec_line_writes_its_comment_as_is_running_nothing() {
     }
     let after = fs::read_to_string(&issue).unwrap();
     assert!(after.ends_with(&format!("\n{comment}\n")), "{after}");
+}
+
+/// The local batch-line forms each release's init wrote until it single-quoted
+/// all of them, by the last release that wrote each, with `@CHECKOUT@` unfilled.
+const OLD_LOCAL_GROOM_FORMS: [(&str, &str); 7] = [
+    (
+        "v0.2.2",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.2.txt"),
+    ),
+    (
+        "v0.2.3",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.3.txt"),
+    ),
+    (
+        "v0.2.5",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.5.txt"),
+    ),
+    (
+        "v0.2.6",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.6.txt"),
+    ),
+    (
+        "v0.2.9",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.9.txt"),
+    ),
+    (
+        "v0.2.11",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.2.11.txt"),
+    ),
+    (
+        "v0.3.0",
+        include_str!("fixtures/upgrade/local-groom-forms-v0.3.0.txt"),
+    ),
+];
+
+/// A local herd up to date but for its groom prompt's forms, which are `forms`;
+/// and its herd file as init writes it now.
+fn older_local_groom_herd(issues: &[(&str, &str)], forms: &str) -> (Fixture, String) {
+    let with = ["--with", "wayfinding", "--with", "grill-batch"];
+    let fixture = local_groom_fixture_with(issues, &with);
+    let current = fixture.herd_file();
+    let from = current.find("Start each command with `").unwrap();
+    let to = from + current[from..].find("\n\n").unwrap();
+    let now = &current[from..to];
+    let checkout = now.split_once("`cd ").unwrap().1;
+    let checkout = checkout.split_once(" && ([").unwrap().0;
+    let forms = forms.trim_end().replace("@CHECKOUT@", checkout);
+    let older = format!("{}{forms}{}", &current[..from], &current[to..]);
+    fs::write(fixture.herds().join("widgets.toml"), older).unwrap();
+    (fixture, current)
+}
+
+#[track_caller]
+fn assert_only_groom_quotes_is_offered(fixture: &Fixture) {
+    let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    assert_ok(&listed);
+    assert!(
+        text(&listed.stdout).contains("widgets: 1 new feature: groom-single-quotes\n"),
+        "{}",
+        text(&listed.stdout)
+    );
+}
+
+#[test]
+fn herd_upgrade_single_quotes_an_older_local_groom_prompts_forms_so_its_lines_run_nothing() {
+    let path = ".scratch/auth/issues/09-it's $(touch PWNED) `touch PWNED` $HOME.md";
+    let comment = r#"It's unclear what $(touch PWNED) or `touch PWNED` does to "$HOME" \ {x}"#;
+    for (release, forms) in OLD_LOCAL_GROOM_FORMS {
+        let issues = [(path, "# 09\n\nStatus: needs-triage\n")];
+        let (fixture, current) = older_local_groom_herd(&issues, forms);
+        assert_only_groom_quotes_is_offered(&fixture);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        let before = origin_main(&fixture);
+        let line = local_groom_line_saying(&fixture, "needs spec", path, comment);
+        assert_ok(&run_batch_line(&fixture, &line));
+        for dir in [fixture.root.path().to_path_buf(), fixture.repo()] {
+            assert!(!dir.join("PWNED").exists(), "{release}: {line}");
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.repo().join(path)).unwrap(),
+            format!("# 09\n\nStatus: needs-triage\n\n## Comments\n\n{comment}\n"),
+            "{release}"
+        );
+        assert_eq!(
+            origin_main(&fixture),
+            format!("Comment on {path}\n{before}"),
+            "{release}"
+        );
+        // Before v0.2.10 the Status rewrites differ in more than their quotes.
+        match release {
+            "v0.2.11" | "v0.3.0" => assert_eq!(fixture.herd_file(), current, "{release}"),
+            "v0.2.9" => assert_eq!(
+                fixture.herd_file(),
+                current.replace("-v BINMODE=3 ", ""),
+                "{release}"
+            ),
+            _ => {}
+        }
+        let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+        assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
+    }
+}
+
+#[test]
+fn herd_upgrade_shows_a_hand_edited_local_groom_prompt_the_quoted_forms_and_leaves_it() {
+    let (_, forms) = OLD_LOCAL_GROOM_FORMS[6];
+    for (was, mine) in [
+        // The rule on quotes, reworded.
+        ("Keep each `<path>` inside", "Always keep `<path>` inside"),
+        // A double-quoted message the shell expands.
+        ("'Close <path>'", "\"Close <path> $(date +%F)\""),
+    ] {
+        assert_eq!(forms.matches(was).count(), 1, "{was}");
+        let (fixture, _) = older_local_groom_herd(LOCAL_ISSUES, &forms.replace(was, mine));
+        let edited = fixture.herd_file();
+        assert_only_groom_quotes_is_offered(&fixture);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains(
+                "Not applied: init's batch-line forms are not in [template.groom]'s prompt."
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(r"printf '\n%s\n' '<what's missing>' >> '<path>'"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Apply?"), "{shown}");
+        assert_eq!(fixture.herd_file(), edited);
+    }
+}
+
+#[test]
+fn herd_upgrade_offers_no_groom_quotes_off_a_local_tracker_or_to_a_prompt_quoted_by_hand() {
+    let with = [
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ];
+    let github = Fixture::new(&["acme"]);
+    assert_ok(&github.init(&with));
+    let forms = OLD_LOCAL_GROOM_FORMS[6].1;
+    let by_hand = forms.replace("\"<what's missing>\"", "'<what's missing>'");
+    assert_ne!(by_hand, forms);
+    let (local, _) = older_local_groom_herd(LOCAL_ISSUES, &by_hand);
+
+    for fixture in [github, local] {
+        let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+        assert_eq!(text(&listed.stdout), "herd widgets is up to date\n");
+    }
 }
 
 #[test]
