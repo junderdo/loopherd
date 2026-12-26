@@ -484,6 +484,13 @@ time ([D363](decisions/D363.md)):
 - **Refused for now.** `rate_limited` sends the write again after
   `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
   until the host takes it. `status` shows the held write.
+- **Turned away.** While the service's admin has suspended your account, or
+  paused the whole service, `status` shows the herds as last synced and says
+  `account suspended` or `service paused`, and a command that needs the
+  authority's answer, such as `tell`, fails saying so. `report`, `handoff`,
+  `retire` and `release` queue as when offline. `loopherd host` keeps the
+  outbox and goes on by itself once that is lifted; there is nothing to pair
+  again ([D502](decisions/D502.md)).
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
 members of its own while no `loopherd host` runs.

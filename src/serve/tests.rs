@@ -24,6 +24,8 @@ use crate::keeper::{Keeper, Roster};
 use crate::ledger::AgentRecord;
 use crate::platform;
 
+mod turned_away;
+
 const TOKEN: &str = "tok-laptop-0123456789";
 
 herd_log_conformance!(served);

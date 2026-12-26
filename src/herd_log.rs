@@ -91,6 +91,15 @@ pub enum LogError {
         write_id: String,
         retry_after_ms: u64,
     },
+    /// The authority turns away every request of this client's account until its suspension is lifted.
+    AccountSuspended {
+        message: String,
+    },
+    /// The authority turns away every client; try again after `retry_after_ms`.
+    ServicePaused {
+        message: String,
+        retry_after_ms: u64,
+    },
     /// A request addressed to this host label was refused: no socket of that
     /// device follows the herd as its host, so nothing would run it.
     HostNotConnected(String),
@@ -116,10 +125,21 @@ impl LogError {
             LogError::WriteIdReused(_) => "write_id_reused",
             LogError::QuotaExceeded { .. } => "quota_exceeded",
             LogError::RateLimited { .. } => "rate_limited",
+            LogError::AccountSuspended { .. } => "account_suspended",
+            LogError::ServicePaused { .. } => "service_paused",
             LogError::HostNotConnected(_) | LogError::HostOutOfDate(_) => "host_not_connected",
             LogError::Internal(_) => "internal",
             LogError::Transport(_) => "transport",
         }
+    }
+
+    /// Whether the authority refused the client itself for now, not what it
+    /// asked: it applied nothing, and will answer again once that is lifted.
+    pub fn turned_away(&self) -> bool {
+        matches!(
+            self,
+            LogError::AccountSuspended { .. } | LogError::ServicePaused { .. }
+        )
     }
 }
 
@@ -162,6 +182,20 @@ impl std::fmt::Display for LogError {
                 "the authority refused {} with rate_limited; retry after {retry_after_ms} ms",
                 refused(write_id)
             ),
+            LogError::AccountSuspended { message } => write!(
+                f,
+                "account suspended: the authority refuses this account until that is lifted{}",
+                said(message)
+            ),
+            LogError::ServicePaused {
+                message,
+                retry_after_ms,
+            } => write!(
+                f,
+                "service paused: the authority refuses every client for now; try again in {} s{}",
+                retry_after_ms.div_ceil(1000),
+                said(message)
+            ),
             LogError::HostNotConnected(host) => write!(f, "host {host} is not connected"),
             LogError::HostOutOfDate(host) => write!(
                 f,
@@ -178,6 +212,14 @@ fn refused(write_id: &str) -> String {
     match write_id.is_empty() {
         true => "the connection".to_string(),
         false => format!("write {write_id:?}"),
+    }
+}
+
+/// An authority's own words after ours, when it gave any.
+fn said(message: &str) -> String {
+    match message.is_empty() {
+        true => String::new(),
+        false => format!(" ({message})"),
     }
 }
 

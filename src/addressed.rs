@@ -90,7 +90,12 @@ impl Addressed {
     ) -> Result<T> {
         let pairing = (self.pairing)().map_err(|e| Unreached(format!("{e:#}")))?;
         read(&pairing.log).map_err(|e| {
-            let failed = format!("read {what} from {}: {e}; {}", pairing.url, self.unreached);
+            let failed = format!("read {what} from {}: {e}", pairing.url);
+            // The authority is up: it says itself when to try again.
+            if e.turned_away() {
+                return Unreached(failed).into();
+            }
+            let failed = format!("{failed}; {}", self.unreached);
             match e {
                 LogError::Transport(_) => Unreached(failed).into(),
                 _ => anyhow!(failed),
