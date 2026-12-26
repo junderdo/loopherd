@@ -583,6 +583,25 @@ mod tests {
     }
 
     #[test]
+    fn a_real_holder_refuses_a_take_past_probes_without_waiting_out_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let _held = Lock::try_take(open_at(&path)).unwrap().unwrap();
+
+        // A holder mistaken for a probe costs every try the whole grace, while
+        // a busy machine slows only some, so one quick refusal is enough.
+        let refused_at_once = (0..3).any(|_| {
+            let started = Instant::now();
+            let taken = Lock::try_take_past_probes(open_at(&path)).unwrap();
+            let took = started.elapsed();
+            assert!(taken.is_none());
+            took < PROBE_GRACE / 4
+        });
+
+        assert!(refused_at_once, "every refusal waited as if for a probe");
+    }
+
+    #[test]
     fn wait_blocks_until_the_holder_drops() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.lock");
