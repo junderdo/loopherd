@@ -1,0 +1,6 @@
+Start each command with `cd @CHECKOUT@ && ([ "$(git branch --show-current)" = main ] && git pull -q --ff-only origin main && [ -z "$(git rev-list origin/main..HEAD)" ] && git diff --quiet HEAD -- <path> || (echo "not run: check out main with no unpushed commits or edits to <path>" >&2; false)) && `
+and end it, before any `# <reason>`, with ` && git push -q origin HEAD:main`, so it commits only
+its own edit, on an up-to-date main with nothing unpushed:
+- mark ready: `sed -i -E -e '/^#+[ \t]*comments[ \t]*$/I,$b' -e '0,/^[ \t*_]*status[ \t*_]*:.*/I s//& ready-for-agent/' <path> && git commit -qm "Mark <path> ready" -- <path>`
+- needs spec: `(grep -q '^## Comments' <path> || printf '\n## Comments\n' >> <path>) && printf '\n%s\n' "<what's missing>" >> <path> && git commit -qm "Comment on <path>" -- <path>`
+- close: `sed -i -E -e '/^#+[ \t]*comments[ \t]*$/I,$b' -e '0,/^([ \t*_]*status[ \t*_]*:[*_]*).*/I s//\1 closed/' <path> && git commit -qm "Close <path>" -- <path>  # <reason>`

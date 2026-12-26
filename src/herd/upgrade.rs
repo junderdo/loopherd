@@ -15,6 +15,7 @@ use crate::authority::{Backed, Backups, Held};
 use prompt::{Anchored, Place, Placed, PromptEdit, Reworded};
 
 mod gh_account;
+mod groom_quotes;
 mod prompt;
 mod squash;
 
@@ -165,7 +166,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 18] = [
+static MIGRATIONS: [Migration; 19] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -292,6 +293,13 @@ static MIGRATIONS: [Migration; 18] = [
                       off a local tracker, tell the human to tell the shepherd they replied.",
         lead_reads_at_start: false,
         state: grill_batch_non_answers,
+    },
+    Migration {
+        id: "groom-single-quotes",
+        explanation: "Single-quotes <path> and <what's missing> in a local groomer's batch lines, so a\n\
+                      $(...) or backtick in a path or a needs-spec comment isn't run with them.",
+        lead_reads_at_start: false,
+        state: |herd| table_prompt(herd, &["template", "groom"], &groom_quotes::GroomQuotes),
     },
 ];
 
