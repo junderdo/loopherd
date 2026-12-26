@@ -1968,6 +1968,33 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_file_check_reads_a_binding_s_word_in_a_string_as_text() {
+        for keyword in ["let", "const", "static"] {
+            for (open, close) in [("\"", "\""), ("r#\"", "\"#")] {
+                let text = format!(
+                    r##"fn retire(dir: &Path, name: &str) {{
+    let a = dir.join(format!(
+        "{{name}}.{{}}{{}}",
+        {open}a note
+{keyword} it be{close},
+        "blocked"
+    ));
+}}
+"##
+                );
+
+                assert_eq!(
+                    mark_file_strays("retire.rs", &text),
+                    [format!(
+                        "retire.rs: let a = dir.join(format!( \"{{name}}.{{}}{{}}\", {open}a note {keyword} it be{close}, \"blocked\" ));"
+                    )],
+                    "{keyword} in {open}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_mark_file_check_binds_a_kind_that_opens_a_closure_s_body() {
         let text = r#"fn retire(dir: &Path, names: &[&str]) {
     names.iter().for_each(|name| {
