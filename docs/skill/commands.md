@@ -15,10 +15,11 @@ refuses.
   warns only; a plugin pinned to a tag moves by the `herdr plugin install …
   --ref v<version>` doctor names, never by `herdr plugin update`. A newer
   loopherd release than the running one warns, naming `loopherd update, then
-  any herdr plugin command it prints`; the lookup gives up after 5s, says
-  nothing when it fails, and is skipped with
-  `doctor.release_check = false` in `config.toml`, or when `config.toml`
-  can't be read or parsed. A
+  any herdr plugin command it prints`; it gives up after 5s, says
+  nothing when the lookup fails or a version can't be parsed, and is skipped
+  on native Windows, with `LOOPHERD_DOCTOR_OFFLINE` set, with
+  `doctor.release_check = false` in `config.toml`, when `config.toml` can't
+  be read or parsed, or when the config or state dir can't be found. A
   `config.toml` or `[notify]` that doesn't load fails; unset lead
   defaults or limits warn, naming `loopherd setup`. A member's percentage
   context limit that grew when loopherd learned its model's window warns,
