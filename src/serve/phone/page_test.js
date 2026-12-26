@@ -226,6 +226,76 @@ test("a herd re-created under the same name starts unread, and can be read", () 
   assert.equal(page.unread().hidden, true);
 });
 
+test("a newer reply counts as unread, and comes last, though its herd's clock went back", () => {
+  const stored = new Map();
+  const page = load(stored);
+  const before = reply(5, at(5));
+  page.render([herd("alpha", { replies: [before] })]);
+  page.showReplies();
+  const after = [herd("alpha", { replies: [before, reply(6, at(1))] })];
+  page.render(after);
+  assert.equal(page.unread().textContent, "1 unread");
+  assert.deepEqual(page.shown(), ["r5", "r6"]);
+  page.showReplies();
+  for (const read of [page, load(stored)]) {
+    read.render(after);
+    assert.equal(read.unread().hidden, true);
+  }
+});
+
+test("replies from both sides of a clock going back, read together, stay read", () => {
+  const page = load();
+  const replies = [reply(5, at(5)), reply(6, at(1)), reply(7, at(2))];
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().textContent, "3 unread");
+  page.showReplies();
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().hidden, true);
+  page.render([herd("alpha", { replies: replies.slice(1) })]);
+  assert.equal(page.unread().hidden, true, "with the reply from before the change no longer kept");
+  page.render([herd("alpha", { replies: [...replies.slice(1), reply(8, at(3))] })]);
+  assert.equal(page.unread().textContent, "1 unread");
+  page.showReplies();
+  page.render([herd("alpha", { replies })]);
+  assert.equal(page.unread().hidden, true);
+});
+
+test("one time stamped ahead in a herd costs another herd's newer entries one place at most", () => {
+  const hour = (n) => new Date(Date.UTC(2026, 11, 21, n)).toISOString();
+  for (const ahead of [hour(54), "2036-01-01T00:00:00Z"]) {
+    const page = load();
+    const alpha = herd("alpha", {
+      messages: Array.from({ length: 26 }, (_, i) => message(2 * i + 1, i ? hour(2 * i) : ahead, `alpha m${i}`)),
+      replies: Array.from({ length: 26 }, (_, i) => reply(2 * i + 2, hour(2 * i + 1), `alpha r${i}`)),
+    });
+    page.render([alpha, herd("beta")]);
+    page.showReplies();
+    assert.equal(page.unread().hidden, true);
+    const messages = [];
+    const replies = [];
+    for (let i = 0; i < 50; i++) {
+      messages.push(message(2 * i + 1, hour(52 + 2 * i), `beta m${i}`));
+      replies.push(reply(2 * i + 2, hour(53 + 2 * i), `beta r${i}`));
+      page.render([alpha, herd("beta", { messages, replies })]);
+      assert.equal(page.unread().textContent, "1 unread", `exchange ${i}, alpha stamped ${ahead}`);
+      const newest = page.shown().slice(-3);
+      assert.ok(newest.includes(`beta m${i}`) && newest.includes(`beta r${i}`), `exchange ${i} shown last: ${newest}`);
+      page.showReplies();
+    }
+    const others = page.shown().filter((text) => text.startsWith("alpha"));
+    assert.deepEqual(others, ahead > hour(151) ? ["alpha r25"] : [], "alpha keeps only its newest, in the place of its wrong time");
+  }
+});
+
+test("a herd's newest reply is shown though its older entries, stamped ahead, fill the thread", () => {
+  const page = load();
+  const replies = Array.from({ length: 50 }, (_, i) => reply(i + 1, at(i, 30)));
+  const messages = Array.from({ length: 50 }, (_, i) => message(i + 51, at(i, 40)));
+  page.render([herd("alpha", { messages, replies: [...replies.slice(1), reply(101, "2026-12-21T08:00:00Z", "newest")] })]);
+  assert.equal(page.shown().at(-1), "newest");
+  assert.equal(page.unread().textContent, "1 unread");
+});
+
 test("a reply read in one tab stays read after a tab that is behind saves", () => {
   const stored = new Map();
   const [ahead, behind] = [load(stored), load(stored)];

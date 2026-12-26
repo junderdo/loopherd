@@ -474,6 +474,13 @@ pub mod conformance {
         events.iter().map(|e| e.seq).collect()
     }
 
+    /// The write IDs of the events devices wrote. The authority may add its own
+    /// to an adopted herd at any time, such as the host's state.
+    fn ids_by_devices(events: &[Event]) -> Vec<&str> {
+        let ids = events.iter().map(|e| e.write_id.as_str());
+        ids.filter(|id| !id.starts_with("authority:")).collect()
+    }
+
     pub fn each_herd_numbers_its_events_from_1_with_no_gaps(make: Make) {
         let log = new(make);
         assert_eq!(append(&*log, "alpha", "a1", json!(1)), 1);
@@ -665,10 +672,8 @@ pub mod conformance {
     ) {
         let herd = format!("alpha{}", fresh_suffix());
         let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
-        assert_eq!(
-            append(owner, &herd, &format!("{device}-adopt-1"), defined),
-            1
-        );
+        let adopt = format!("{device}-adopt-1");
+        assert_eq!(append(owner, &herd, &adopt, defined), 1);
         let at = "2026-12-21T10:00:00Z";
         let message = json!({"kind": "shepherd.message", "from": "dana", "at": at, "about": null, "text": "retire all"});
         let withdrawn = json!({"kind": "shepherd.withdrawn", "message": 1, "at": at});
@@ -683,7 +688,8 @@ pub mod conformance {
                 }
             }
         }
-        assert_eq!(seqs(&owner.read_after(&herd, 0).unwrap()), [1]);
+        let events = owner.read_after(&herd, 0).unwrap();
+        assert_eq!(ids_by_devices(&events), [adopt], "{events:?}");
     }
 
     /// That one authority keeps the write IDs that name a herd's publisher for
@@ -732,11 +738,9 @@ pub mod conformance {
         }
 
         append(owner, &herd, &own("sync-2"), defined);
-        // The authority may add its own events meanwhile, such as the host's state.
         let events = owner.read_after(&herd, 0).unwrap();
-        let ids = events.iter().map(|e| e.write_id.as_str());
-        let by_devices: Vec<_> = ids.filter(|id| !id.starts_with("authority:")).collect();
-        assert_eq!(by_devices, [own("adopt-1"), own("sync-2")], "{events:?}");
+        let expected = [own("adopt-1"), own("sync-2")];
+        assert_eq!(ids_by_devices(&events), expected, "{events:?}");
     }
 
     /// That one authority gives an owner's device named `device` and an
