@@ -1797,7 +1797,7 @@ fn shepherd_and_lead_brief_a_cheaper_model_on_what_makes_a_test_run_invalid() {
         for caveat in [
             "the exact commands, the success signal, and what makes a result invalid",
             "`--nocapture`",
-            "never from a temp dir",
+            "never from a temp dir for tests that skip there",
             "a `skipped:` line or an implausible time makes it inconclusive, never a pass",
         ] {
             assert!(
