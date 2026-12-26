@@ -888,9 +888,10 @@ Other machines `join` the same authority as in step 5.
   ```
 
   `status` then shows `on laptop, which looks out of date; update loopherd
-  there` for its members and its herds. Both say so from 30 seconds after
-  the old host first publishes a change to the herd, and until 5 minutes
-  after its last one. Outside that time `serve` can't tell it from a laptop
+  there` for its members and its herds. Both say so once the
+  old host publishes a change to the herd 30 seconds or more after its first
+  since `serve` started, and until its updated `loopherd host` connects, even
+  while the laptop is off. Before that `serve` can't tell it from a laptop
   that is off, and they say `is not connected` and `unreachable since <T>`.
 
 - A machine either hosts herds of its own or runs members of another

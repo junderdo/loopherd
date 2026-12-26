@@ -445,10 +445,11 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   `serve` started is disconnected since then, unless the fold already says
   it is disconnected, whose `since` is kept. `serve` appends them under
   `authority:host-<n>`, numbered from the last `seq` its snapshot held.
-- **Out of date.** A disconnected host that has published the herd within 5
-  minutes, and for at least 30 seconds, without following it once since
-  `serve` started has `"out_of_date": true` ([D420](decisions/D420.md) item
-  6): its `loopherd host` predates hosting follows. `status` shows it as `on
+- **Out of date.** A disconnected host that has published the herd over at
+  least 30 seconds without following it once since `serve` started has
+  `"out_of_date": true` until it follows ([D420](decisions/D420.md) item 6):
+  its `loopherd host` predates hosting follows. A quiet spell doesn't clear
+  it, so it appends no `host.state`. `status` shows it as `on
   <host>, which looks out of date; update loopherd there`, and `--json` adds
   `host_out_of_date` on the member and `out_of_date` in `hosted_elsewhere`.
 - **Waits.** A step the herd's host leaves for a member until its host

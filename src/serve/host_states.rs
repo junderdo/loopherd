@@ -28,8 +28,8 @@ pub fn run(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime, stop: &AtomicB
 /// Appends a `host.state` to each herd whose fold differs from a link's
 /// state now. A host with no link since `started` is disconnected since then,
 /// unless the fold already holds it disconnected since earlier. One that
-/// still publishes the herd is marked as out of date.
-fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String> {
+/// publishes the herd without ever following it is marked as out of date.
+pub(super) fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String> {
     let herds = match log.herds() {
         Ok(herds) => herds,
         Err(e) => return vec![e.to_string()],
@@ -63,7 +63,7 @@ fn publish(log: &dyn HerdLog, hosts: &Hosts, started: SystemTime) -> Vec<String>
             {
                 since = earlier.to_string();
             }
-            let out_of_date = hosts.out_of_date(&host, &herd, SystemTime::now());
+            let out_of_date = hosts.out_of_date(&host, &herd);
             if folded["connected"] == connected
                 && folded["since"] == since
                 && (folded["out_of_date"] == true) == out_of_date

@@ -6168,25 +6168,50 @@ fn a_laptop_that_publishes_its_herd_but_never_follows_it_reads_as_out_of_date_un
 }
 
 #[test]
-fn a_host_reads_as_out_of_date_only_while_it_publishes_a_herd_it_never_followed() {
+fn a_host_reads_as_out_of_date_once_it_goes_on_publishing_a_herd_it_never_followed() {
     let hosts = super::socket::Hosts::new(Some("desk".into()), Box::new(|_| Ok(false)));
     let start = SystemTime::now();
-    let after = |secs| start + Duration::from_secs(secs);
-    let reads = |secs| hosts.out_of_date("laptop", "alpha", after(secs));
-    hosts.published("laptop", "alpha", start);
+    let published = |secs| {
+        hosts.published("laptop", "alpha", start + Duration::from_secs(secs));
+        hosts.out_of_date("laptop", "alpha")
+    };
 
-    let just_started = reads(5);
-    let once_it_should_follow = reads(40);
-    let long_silent = reads(60 * 60);
-    hosts.published("laptop", "alpha", after(60 * 60));
-    let publishing_again = reads(60 * 60 + 1);
-    let another_herd = hosts.out_of_date("laptop", "beta", after(40));
+    let just_started = published(0);
+    let before_it_should_follow = published(5);
+    let once_it_should_follow = published(40);
+    let another_herd = hosts.out_of_date("laptop", "beta");
 
     assert!(!just_started);
+    assert!(!before_it_should_follow);
     assert!(once_it_should_follow);
-    assert!(!long_silent);
-    assert!(publishing_again);
     assert!(!another_herd);
+}
+
+#[test]
+fn an_out_of_date_hosts_quiet_spell_writes_no_host_state() {
+    let log = InProcessLog::new(crate::herd_state::fold);
+    let defined = json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    log.append("alpha", "laptop-adopt-1", defined).unwrap();
+    let hosts = super::socket::Hosts::new(Some("desk".into()), Box::new(|_| Ok(false)));
+    let now = SystemTime::now();
+    let published_mins_ago =
+        |mins: u64| hosts.published("laptop", "alpha", now - Duration::from_secs(mins * 60));
+    let publish = || super::host_states::publish(&log, &hosts, now);
+
+    published_mins_ago(120);
+    published_mins_ago(0);
+    let mut failed = publish();
+    let flagged = host_states(&log, "alpha");
+    // As if an hour had passed since its last event.
+    published_mins_ago(60);
+    failed.extend(publish());
+    published_mins_ago(0);
+    failed.extend(publish());
+
+    assert_eq!(failed, Vec::<String>::new());
+    assert_eq!(flagged.len(), 1, "{flagged:?}");
+    assert_eq!(flagged[0]["out_of_date"], true, "{flagged:?}");
+    assert_eq!(host_states(&log, "alpha"), flagged);
 }
 
 #[test]
