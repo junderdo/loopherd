@@ -290,6 +290,8 @@ pub fn spawn(
     trust: Option<&Trust>,
 ) -> Result<Spawned> {
     ensure_name_here(ledger, &req.name).context("name")?;
+    let herd = req.member_of.as_ref().map(|member| member.herd.as_str());
+    (ledger.refuse_mixed_runs(&req.name, herd)).context("name")?;
     refuse_member_clone(ledger, req).context("worktree")?;
     let (template, workspace, socket) = check(herdr, req, inherited_workspace)?;
     let worktree = match &req.worktree {

@@ -271,8 +271,13 @@ herd's name. If a followed herd and a herd file here still come to share one,
 the one this machine had first is used, and `loopherd doctor` fails
 `herd <name> clash`, naming both.
 
-**Two members with one name.** When a private herd and a followed one each
-have a member `pr-7`, a command that names `pr-7` refuses, naming both herds.
+**One name, one side.** A name a private herd's member had, even a retired
+one, isn't given to a followed herd's member on the same machine, nor the
+other way round: a name's record and reports carry on from run to run, so the
+authority would see the private ones. `add`, `spawn` and `feed` refuse it.
+
+**Two members with one name.** When a private herd here has a member
+`pr-7` and a followed herd has one on another machine, a command that names `pr-7` refuses, naming both herds.
 Name it `<herd>/pr-7` to pick one:
 
 ```bash

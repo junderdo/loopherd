@@ -123,6 +123,8 @@ pub struct Place {
     definitions: Option<Arc<FileHerds>>,
     /// `config.toml`'s `follow`: the only herds followed, `None` for every one.
     follow: Option<Arc<BTreeSet<String>>>,
+    /// Whether `config.toml` could be read for `follow`.
+    follow_known: bool,
     /// Whether this process could tell which authority this is, and so which herds it follows.
     known: bool,
 }
@@ -180,6 +182,7 @@ impl Place {
             message_claims: authority.join("message-claims").join(prefix),
             definitions: None,
             follow: None,
+            follow_known: true,
             known: true,
         }
     }
@@ -207,6 +210,7 @@ impl Place {
         let file = crate::config::read(&config.join("config.toml"));
         Place {
             definitions: Some(Arc::new(FileHerds::new(config))),
+            follow_known: file.is_ok(),
             follow: file.ok().and_then(|file| file.follow).map(Arc::new),
             ..self
         }
@@ -243,15 +247,32 @@ impl Place {
     }
 
     /// Stops following each herd defined here too that the authority, which
-    /// lists `listed`, no longer has, so the herd file here is used.
+    /// lists `listed`, no longer has or `follow` leaves out, so the herd file
+    /// here is used from then on.
     fn forget_unlisted(&self, listed: &[String]) -> Result<()> {
+        for herd in self.private_herds() {
+            self.forget_unfollowed(&herd)?;
+        }
         for herd in self.saved()?.keys() {
             if self.defines(herd) && !listed.contains(herd) {
-                let cursor = self.cursor(herd);
-                fs::remove_file(&cursor).with_context(|| format!("remove {}", cursor.display()))?;
+                self.forget(herd)?;
             }
         }
         Ok(())
+    }
+
+    /// Drops the copy of `herd` kept from when this machine followed it, if
+    /// `follow` now leaves it out, so a herd here of that name came first.
+    pub fn forget_unfollowed(&self, herd: &str) -> Result<()> {
+        match self.follow_known && !self.may_follow(herd) && self.cursor(herd).exists() {
+            true => self.forget(herd),
+            false => Ok(()),
+        }
+    }
+
+    fn forget(&self, herd: &str) -> Result<()> {
+        let cursor = self.cursor(herd);
+        fs::remove_file(&cursor).with_context(|| format!("remove {}", cursor.display()))
     }
 
     /// Whether `herd` is this machine's own, which nobody else sees (D508):
@@ -323,6 +344,12 @@ impl Place {
         let has = |synced: &Synced| !synced.state["ledger"][name].is_null();
         let mut saved = self.saved()?.into_iter();
         Ok(saved.find(|(_, synced)| has(synced)).map(|(herd, _)| herd))
+    }
+
+    /// Whether followed herd `herd` has a member `name`, as last synced.
+    pub fn has_member(&self, herd: &str, name: &str) -> bool {
+        let synced = self.follows(herd).then(|| self.load(herd)).flatten();
+        synced.is_some_and(|synced| !synced.state["ledger"][name].is_null())
     }
 
     /// Whether this machine synced `herd` from any authority it was ever paired with.
@@ -1003,7 +1030,7 @@ pub fn hosting(
     if members == Members::Own {
         fold.members.clear();
     }
-    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold))
+    Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold).joined_at(&place))
 }
 
 /// The label of the herd's host whose authority `config_dir` pairs with.

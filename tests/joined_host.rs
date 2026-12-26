@@ -1625,3 +1625,122 @@ fn a_herd_file_made_after_the_herd_it_shares_a_name_with_was_followed_is_left_un
     assert!(detail.contains("the followed one is used"), "{detail}");
     assert_eq!(code, Some(1));
 }
+
+#[test]
+fn a_name_a_private_herds_member_had_isnt_given_to_a_followed_herds_or_the_other_way_round() {
+    let laptop = with_a_private_herd(json!({}));
+    succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+    succeeded(&laptop.run(
+        &["report", "--as", "pr-7", "--kind", "done", "secret-words"],
+        "",
+    ));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "8"], ""));
+    for member in ["pr-7", "pr-8"] {
+        succeeded(&laptop.run(&["retire", member], ""));
+        succeeded(&laptop.run(&["release", member], ""));
+    }
+    let (ledger, outbox) = (laptop.ledger(), laptop.outbox());
+
+    for (herd, number, was) in [("alpha", "7", "mine"), ("mine", "8", "alpha")] {
+        let (_, err, code) = said(&laptop.run(&["add", herd, "pr", number], ""));
+        assert_eq!(code, Some(1), "{herd}: {err}");
+        assert!(
+            err.contains(&format!("pr-{number} was herd {was}'s")),
+            "{err}"
+        );
+    }
+    assert_eq!(laptop.ledger(), ledger);
+    assert_eq!(laptop.outbox(), outbox);
+    assert!(!format!("{outbox:?}").contains("secret-words"));
+}
+
+#[test]
+fn a_member_named_with_a_herd_it_isnt_in_is_refused() {
+    let laptop = with_a_private_member(desktop_member("pr-1"), "pr-1");
+    for name in ["alpha/pr-9", "mine/pr-9"] {
+        let (_, err, code) = said(&laptop.run(&["retire", name], ""));
+        assert_eq!(code, Some(1), "{name}: {err}");
+        assert!(err.contains("has no member pr-9"), "{name}: {err}");
+    }
+    // In a private herd's lead's pane too, where a bare name is its herd's.
+    let mut ledger = laptop.ledger();
+    ledger["lead-mine"] = laptop_lead(Value::Null);
+    ledger["lead-mine"]["name"] = json!("lead-mine");
+    ledger["lead-mine"]["herd"] = json!("mine");
+    fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
+    let (_, err, code) = said(&laptop.run_in(&in_lead, &["retire", "alpha/pr-1"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("alpha isn't this lead's herd"), "{err}");
+    assert_ne!(laptop.ledger()["pr-1"]["retired"], true);
+}
+
+#[test]
+fn a_herd_named_after_one_this_machine_stopped_following_stays_private() {
+    let laptop = with_a_private_herd(desktop_member("pr-1"));
+    let config = laptop.config().join("config.toml");
+    let joined = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("follow = []\n{joined}")).unwrap();
+    succeeded(&laptop.run(&["herd", "rename", "mine", "alpha"], ""));
+    fs::write(&config, &joined).unwrap();
+
+    succeeded(&laptop.run(&["pause", "alpha"], ""));
+
+    assert!(laptop.state().join("paused/alpha").exists());
+}
+
+#[test]
+fn a_followed_herds_lead_cant_pause_or_revive_this_machines_own_herds() {
+    let laptop = with_a_private_herd(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": laptop_lead(Value::Null)});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
+
+    for args in [&["revive"][..], &["pause", "--all"], &["pause", "mine"]] {
+        let (_, err, code) = said(&laptop.run_in(&in_lead, args, ""));
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("refused: this is lead lead-alpha-laptop's pane"),
+            "{err}"
+        );
+    }
+    assert!(!laptop.state().join("paused/mine").exists());
+}
+
+#[test]
+fn a_private_members_hooks_work_while_a_followed_herds_copy_cant_be_read() {
+    let laptop = with_a_private_member(json!({"pr-1": {"name": 7}}), "my-1");
+    let stop = json!({
+        "session_id": "s-mine", "hook_event_name": "Stop", "stop_hook_active": false,
+        "background_tasks": [], "session_crons": [],
+    });
+    let in_member = [("HERDR_PANE_ID", "w1:p9")];
+    succeeded(&laptop.run_in(&in_member, &["stop-hook"], &stop.to_string()));
+
+    let mailbox = laptop.state().join("reports/my-1/mailbox.jsonl");
+    assert!(fs::read_to_string(mailbox).unwrap().contains("stop"));
+}
+
+#[test]
+fn stats_as_json_shows_this_machines_own_herds_with_the_authority_down() {
+    let laptop = with_a_private_herd(json!({}));
+    succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+
+    let (out, err, code) = said(&laptop.run(&["stats", "--json"], ""));
+
+    let stats: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    assert_eq!(stats["herds"][0]["herd"], "mine");
+    assert!(err.contains("desktop.invalid"), "{err}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn a_shepherd_claim_splits_off_a_private_herd_but_not_a_followed_one() {
+    let laptop = with_a_private_herd(json!({}));
+    let refusal = "writes herd files, which stay on the herd's host";
+    let claim = |herd: &str| said(&laptop.run(&["shepherd", "claim", "--split", herd], "")).1;
+    assert!(claim("alpha").contains(refusal));
+    let err = claim("mine");
+    assert!(!err.contains(refusal), "{err}");
+}

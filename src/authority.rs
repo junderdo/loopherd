@@ -612,6 +612,14 @@ impl EmbeddedAuthority {
         }
     }
 
+    /// These stores on a machine that joined an authority, `place` telling its private herds.
+    pub fn joined_at(&self, place: &crate::joined::Place) -> Self {
+        EmbeddedAuthority {
+            ledger: self.ledger.joined_at(place.clone()),
+            ..self.clone()
+        }
+    }
+
     /// This machine's stores giving only its own herds and their members, as
     /// [`crate::joined::Place::is_private`] tells them, for a listing.
     pub fn private_only(&self, place: &crate::joined::Place) -> Self {

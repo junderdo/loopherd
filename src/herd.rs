@@ -609,6 +609,7 @@ pub fn add(
 ) -> Result<Added> {
     let spawn_req = resolve(paths, req)?;
     crate::spawn::ensure_name_here(ledger, &spawn_req.name).context("name")?;
+    (ledger.refuse_mixed_runs(&spawn_req.name, Some(&req.herd))).context("name")?;
     let member_of = spawn_req.member_of.as_ref();
     let attended = member_of.is_some_and(|m| m.attended.is_some());
     let max = match member_of.is_some_and(|m| m.no_slot) {

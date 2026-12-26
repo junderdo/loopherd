@@ -378,6 +378,13 @@ pub trait Ledger {
     fn held_elsewhere(&self, _name: &str) -> Option<&str> {
         None
     }
+    /// Fails when `name` had a run in a private herd and `herd`, the next
+    /// one's, is followed, or the other way round. A name's record and
+    /// mailbox carry on from run to run, so the authority would get a private
+    /// herd's, or lose the followed one's (D508).
+    fn refuse_mixed_runs(&self, _name: &str, _herd: Option<&str>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The ledger entries `remove_herd` changed, by name.
@@ -525,6 +532,8 @@ pub struct FileLedger {
     others: Option<Arc<BTreeMap<String, AgentRecord>>>,
     /// Which of this machine's own records [`Ledger::entries`] gives, every one when `None`.
     only: Option<Only>,
+    /// Which herds are private, on a machine that joined an authority.
+    place: Option<crate::joined::Place>,
 }
 
 /// Some of the records in the ledger of a machine that joined an authority (D508).
@@ -558,6 +567,7 @@ impl FileLedger {
             host,
             others: None,
             only: None,
+            place: None,
         }
     }
 
@@ -575,7 +585,41 @@ impl FileLedger {
             host: Some(host),
             others: Some(Arc::new(others)),
             only: None,
+            place: None,
         }
+    }
+
+    /// This ledger on a machine that joined an authority, `place` telling its private herds.
+    pub fn joined_at(&self, place: crate::joined::Place) -> Self {
+        FileLedger {
+            place: Some(place),
+            ..self.clone()
+        }
+    }
+
+    fn refuse_mixed(
+        &self,
+        entries: &BTreeMap<String, AgentRecord>,
+        name: &str,
+        herd: Option<&str>,
+    ) -> Result<()> {
+        let place = self.place.as_ref().filter(|p| p.knows_its_authority());
+        let (Some(place), Some(held)) = (place, entries.get(name)) else {
+            return Ok(());
+        };
+        let private = |herd: Option<&str>| herd.is_none_or(|herd| place.is_private(herd));
+        let mut runs = held.earlier.iter().chain([held]);
+        let Some(run) = runs.find(|r| private(r.herd.as_deref()) != private(herd)) else {
+            return Ok(());
+        };
+        let whose = match &run.herd {
+            Some(herd) => format!("herd {herd}'s"),
+            None => "in no herd".into(),
+        };
+        anyhow::bail!(
+            "{name} was {whose} on this machine, and a private and a followed herd can't share a \
+             member's record and reports; pick another name"
+        )
     }
 
     /// This ledger giving only `only` of this machine's own records. Writes still reach every one.
@@ -714,6 +758,13 @@ impl Ledger for FileLedger {
         self.others.as_ref()?.get(name)?.host.as_deref()
     }
 
+    fn refuse_mixed_runs(&self, name: &str, herd: Option<&str>) -> Result<()> {
+        match self.place {
+            Some(_) => self.refuse_mixed(&self.load()?, name, herd),
+            None => Ok(()),
+        }
+    }
+
     /// Another host's record shows over this machine's retired one of the
     /// same name: that host reused the name since.
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
@@ -734,6 +785,7 @@ impl Ledger for FileLedger {
         }
         let _lock = self.lock()?;
         let mut entries = self.load()?;
+        self.refuse_mixed(&entries, &record.name, record.herd.as_deref())?;
         insert(&mut entries, record);
         self.save(&entries)
     }

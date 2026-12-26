@@ -1269,6 +1269,19 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Asked of every member here, as the herd a command is about may not be its caller's.
+    let hides_some = !matches!(route, Route::Joined)
+        || (hosts_members(&command).is_some() && names_members(&mut command));
+    if joined.is_some()
+        && hides_some
+        && let Some((name, why)) = refused_to_leads(&command)
+        && let Ok(everyone) = EmbeddedAuthority::from_env()
+        && !(matches!(command, Command::Update { .. }) && own_lead_installs(&everyone))
+        && let Err(e) = refuse_from_lead(&everyone, why, by_pane(&command), ledger_free(&command))
+    {
+        eprintln!("loopherd {name}: {e:#}");
+        return ExitCode::FAILURE;
+    }
     let (joined, own) = match route {
         Route::Joined => (joined, None),
         Route::Own(own) => (None, Some(own)),
@@ -1300,7 +1313,11 @@ fn run() -> ExitCode {
         (Some((joined, members)), _) if names_members(&mut command) => {
             hosting_followed(&joined.url, *members)
         }
-        (Some((joined, members)), _) => joined::hosting_from_env(&joined.url, *members),
+        (Some((joined, members)), _) => match joined::hosting_from_env(&joined.url, *members) {
+            // A followed herd's copy that can't be read stops no private member's hooks.
+            Err(e) if is_hook(&command) => private_from_env().map_err(|_| e),
+            hosting => hosting,
+        },
         (None, _) => EmbeddedAuthority::from_env(),
     }
     .context("ledger");
@@ -1608,6 +1625,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         let record = entries.get(name);
         record.is_some_and(|r| place.is_private_member(r))
     };
+    let own = own.joined_at(&place);
     let whole = |own: EmbeddedAuthority| Ok(Route::Own(Box::new(own)));
     if is_hook(command) {
         // It finds its own member, whose herd says what is queued. Only a
@@ -1631,9 +1649,16 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
     if asks_whose_pane(command)
         && let Some(lead) = lead()
     {
+        let side = match private(&lead) {
+            true => Side::Own,
+            false => Side::Followed,
+        };
         for name in member_names(command) {
-            if let Some((_, member)) = name.split_once('/') {
-                *name = member.to_string();
+            if let Some((herd, _)) = name.split_once('/') {
+                let herd = herd.to_string();
+                if pick_member(name, &place, &entries)? != side {
+                    bail!("refused: {herd} isn't this lead's herd");
+                }
             }
         }
         return match private(&lead) {
@@ -1686,6 +1711,9 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         {
             return whole(own);
         }
+        Command::Shepherd {
+            action: ShepherdAction::Claim { split, .. },
+        } if !split.is_empty() && split.iter().all(|herd| is_own(herd)) => return whole(own),
         Command::Watch { herds, .. } if !herds.is_empty() => {
             let (mine, theirs): (Vec<&String>, Vec<&String>) =
                 herds.iter().partition(|herd| is_own(herd));
@@ -1837,13 +1865,22 @@ fn pick_member(
     entries: &std::collections::BTreeMap<String, ledger::AgentRecord>,
 ) -> Result<Side> {
     if let Some((herd, member)) = name.split_once('/') {
-        let here = entries
-            .get(member)
-            .filter(|r| r.herd.as_deref() == Some(herd));
-        let side = match (place.follows(herd), here) {
-            (true, _) => Side::Followed,
-            (false, Some(_)) => Side::Own,
-            (false, None) => bail!("herd {herd} has no member {member} here"),
+        let here = entries.get(member).filter(|r| !place.is_private_member(r));
+        let here = match place.follows(herd) {
+            // The copy may not show this machine's newest member yet, nor that a name moved herds.
+            true => here.map_or_else(
+                || place.has_member(herd, member),
+                |r| r.herd.as_deref() == Some(herd),
+            ),
+            false => (entries.get(member)).is_some_and(|r| r.herd.as_deref() == Some(herd)),
+        };
+        let side = match (here, place.follows(herd)) {
+            (true, true) => Side::Followed,
+            (true, false) => Side::Own,
+            (false, true) => bail!(
+                "herd {herd} has no member {member}, as last synced; `loopherd status` syncs it"
+            ),
+            (false, false) => bail!("herd {herd} has no member {member} here"),
         };
         *name = member.to_string();
         return Ok(side);
@@ -1865,6 +1902,12 @@ fn pick_member(
 fn hosting_followed(url: &str, members: joined::Members) -> Result<EmbeddedAuthority> {
     let hosting = joined::hosting_from_env(url, members)?;
     Ok(hosting.followed_only(&joined::Place::from_env()?))
+}
+
+/// This machine's stores of its private herds alone.
+fn private_from_env() -> Result<EmbeddedAuthority> {
+    let place = joined::Place::from_env()?;
+    Ok(EmbeddedAuthority::from_env()?.private_only(&place))
 }
 
 /// Runs `command` on `own`, this machine's own herds, as an embedded machine
@@ -3211,13 +3254,22 @@ fn run_stats(
 /// `stats --json` of `own`'s herds and the followed ones, as one document.
 fn stats_json_of_both(own: EmbeddedAuthority, window: usage::Window) -> Result<i32> {
     let (mine, mut warnings) = stats_of(Ok(own), None, window, true)?;
-    let (theirs, more) = stats_of(joined_read(), None, window, true)?;
+    let theirs = stats_of(joined_read(), None, window, true);
+    let (theirs, code) = match theirs {
+        Ok((theirs, more)) => {
+            warnings.extend(more);
+            (theirs, 0)
+        }
+        Err(e) => {
+            eprintln!("loopherd stats: {e:#}");
+            (String::new(), 1)
+        }
+    };
     print!("{}", merged_json(&mine, &theirs)?);
-    warnings.extend(more);
     for warning in warnings {
         eprintln!("loopherd stats: warning: {warning}");
     }
-    Ok(0)
+    Ok(code)
 }
 
 /// What `stats` prints of `herd`, or of every herd `authority` holds, and its warnings.
@@ -6538,7 +6590,7 @@ fn refuse_followed_name(name: &str) -> Result<()> {
             joined.url
         );
     }
-    Ok(())
+    place.forget_unfollowed(name)
 }
 
 /// The members in the authority's ledger, none when it can't be opened.
