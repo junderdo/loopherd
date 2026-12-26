@@ -352,11 +352,36 @@ impl Place {
         synced.is_some_and(|synced| !synced.state["ledger"][name].is_null())
     }
 
+    /// Drops the copies kept from an earlier join to this authority of the
+    /// herds defined here, which came after it.
+    pub fn forget_defined(&self) -> Result<()> {
+        let names = match &self.definitions {
+            Some(herds) => herds.names()?,
+            None => vec![],
+        };
+        for herd in names.iter().filter(|herd| self.cursor(herd).exists()) {
+            self.forget(herd)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `herd`, which no herd file here defines, was synced from an
+    /// authority this machine joined other than this one.
+    pub fn left_behind(&self, herd: &str) -> bool {
+        self.synced_from(herd, |authority| authority != self.cursors) && !self.defines(herd)
+    }
+
     /// Whether this machine synced `herd` from any authority it was ever paired with.
     fn ever_followed(&self, herd: &str) -> bool {
+        self.synced_from(herd, |_| true)
+    }
+
+    /// Whether this machine synced `herd` from an authority whose cursors' folder is `among` these.
+    fn synced_from(&self, herd: &str, among: impl Fn(&Path) -> bool) -> bool {
         let authorities = self.cursors.parent().and_then(|dir| fs::read_dir(dir).ok());
-        let mut authorities = authorities.into_iter().flatten().flatten();
-        crate::herd::is_name(herd) && authorities.any(|dir| dir.path().join(herd).exists())
+        let authorities = authorities.into_iter().flatten().flatten();
+        let mut authorities = authorities.map(|dir| dir.path()).filter(|dir| among(dir));
+        crate::herd::is_name(herd) && authorities.any(|dir| dir.join(herd).exists())
     }
 
     fn save_synced(&self, at: SystemTime) -> Result<()> {

@@ -1285,9 +1285,9 @@ fn run() -> ExitCode {
     let (joined, own) = match route {
         Route::Joined => (joined, None),
         Route::Own(own) => (None, Some(own)),
-        Route::Both(own) => {
+        Route::Both(own, sides) => {
             let url = joined.expect("only a joined machine follows herds").url;
-            let (name, result) = own_then_followed(command, *own, &url);
+            let (name, result) = own_then_followed(command, *own, &sides, &url);
             return finish(name, result);
         }
     };
@@ -1589,8 +1589,9 @@ enum Route {
     Joined,
     /// This machine's own stores, as on an embedded machine, for a private herd.
     Own(Box<EmbeddedAuthority>),
-    /// This machine's own herds, then the followed ones: a command that names no herd.
-    Both(Box<EmbeddedAuthority>),
+    /// This machine's own herds, then the followed ones: a command that names
+    /// no herd, or `reports` naming members of both, each then with its side.
+    Both(Box<EmbeddedAuthority>, Vec<Side>),
 }
 
 /// Routes `command`, first turning each `<herd>/<member>` it names into the
@@ -1673,7 +1674,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
     if !sides.is_empty() {
         return match (sides.contains(&Side::Own), sides.contains(&Side::Followed)) {
             (true, false) => whole(own),
-            (true, true) => Ok(Route::Both(Box::new(own.private_only(&place)))),
+            (true, true) => Ok(Route::Both(Box::new(own.private_only(&place)), sides)),
             _ => Ok(Route::Joined),
         };
     }
@@ -1739,7 +1740,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         | Command::Status { .. }
         | Command::Reports { .. }
         | Command::Stats { .. } => match place.follows_any() {
-            true => Ok(Route::Both(Box::new(own))),
+            true => Ok(Route::Both(Box::new(own), vec![])),
             false => whole(own),
         },
         Command::Watch { .. }
@@ -1757,7 +1758,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
             }
             whole(own)
         }
-        Command::Revive { .. } => Ok(Route::Both(Box::new(own))),
+        Command::Revive { .. } => Ok(Route::Both(Box::new(own), vec![])),
         _ => Ok(Route::Joined),
     }
 }
@@ -1912,10 +1913,12 @@ fn private_from_env() -> Result<EmbeddedAuthority> {
 
 /// Runs `command` on `own`, this machine's own herds, as an embedded machine
 /// does, then on the followed ones, as a machine joined to `url` does.
-/// Whatever stops the second leaves the first's output out.
+/// Whatever stops the second leaves the first's output out. `sides` says whose
+/// each member `command` names is; it has one of each, or names none.
 fn own_then_followed(
     mut command: Command,
     mut own: EmbeddedAuthority,
+    sides: &[Side],
     url: &str,
 ) -> (&'static str, Result<i32>) {
     if let Command::Revive {
@@ -1975,8 +1978,11 @@ fn own_then_followed(
             tail,
             ..
         } => {
-            let entries = own.ledger().entries().unwrap_or_default();
-            let (mine, theirs) = (names.iter().cloned()).partition(|n| entries.contains_key(n));
+            let of = |side: Side| -> Vec<String> {
+                let named = names.iter().zip(sides).filter(|(_, of)| **of == side);
+                named.map(|(name, _)| name.clone()).collect()
+            };
+            let (mine, theirs) = (of(Side::Own), of(Side::Followed));
             *names = theirs;
             (
                 "reports",

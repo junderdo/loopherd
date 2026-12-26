@@ -2721,3 +2721,59 @@ fn a_herd_of_the_authoritys_made_after_one_here_of_its_name_isnt_followed_and_do
     assert!(out.contains("/laptops") && out.contains("alpha"), "{out}");
     assert_eq!(out.matches("beta  ").count(), 1, "{out}");
 }
+
+#[test]
+fn reports_naming_members_of_a_private_and_a_followed_herd_reads_each_from_its_own() {
+    let desktop = desktop_with_a_herd();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    members["lh-2"] = members["lh-1"].clone();
+    members["lh-2"]["name"] = "lh-2".into();
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    report_of(&desktop, "lh-2", "done", "nobody asked");
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    std::fs::write(laptop.config().join("herds/mine.toml"), "repo = \"/r\"\n").unwrap();
+    for name in ["lh-1", "my-2"] {
+        members[name] = members["lh-2"].clone();
+        members[name]["name"] = name.into();
+        members[name]["herd"] = "mine".into();
+        report_of(&laptop, name, "done", &format!("private {name}"));
+    }
+    members.as_object_mut().unwrap().remove("lh-2");
+    std::fs::write(laptop.state().join("ledger.json"), members.to_string()).unwrap();
+    status_reaches_the_laptop(&laptop, &["alpha", "mine"]);
+
+    for (names, theirs, mine) in [
+        (["alpha/lh-1", "my-2"], "PR #7 is up", "private my-2"),
+        (["mine/lh-1", "alpha/lh-2"], "nobody asked", "private lh-1"),
+    ] {
+        let args = ["reports", names[0], names[1], "--all"];
+        let (out, err, code) = laptop.run_loopherd(&args, "");
+        assert_eq!(code, Some(0), "{names:?}: {err}");
+        for text in [
+            "PR #7 is up",
+            "nobody asked",
+            "private my-2",
+            "private lh-1",
+        ] {
+            let asked = [theirs, mine].contains(&text);
+            assert_eq!(out.contains(text), asked, "{names:?} {text}: {out}");
+        }
+    }
+}
+
+/// Waits until `status` on `laptop` lists `herds`, ten seconds at most.
+fn status_reaches_the_laptop(laptop: &Machine, herds: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let (out, err, _) = laptop.run_loopherd(&["status"], "");
+        if herds.iter().all(|herd| out.contains(herd)) && out.contains("lh-2") {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

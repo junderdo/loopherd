@@ -522,6 +522,32 @@ fn rename_herd_in(
     Ok(held)
 }
 
+/// `name` had a run in `herd`, on the other side of a private herd and a
+/// followed one than the run asked for ([`Ledger::refuse_mixed_runs`]). Its
+/// text may name a private herd, so no answer to a request holds it.
+#[derive(Debug)]
+pub struct MixedRuns {
+    name: String,
+    herd: Option<String>,
+}
+
+impl std::fmt::Display for MixedRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let whose = match &self.herd {
+            Some(herd) => format!("herd {herd}'s"),
+            None => "in no herd".into(),
+        };
+        write!(
+            f,
+            "{} was {whose} on this machine, and a private and a followed herd can't share a \
+             member's record and reports; pick another name",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for MixedRuns {}
+
 /// A JSON file of entries keyed by agent name.
 #[derive(Clone)]
 pub struct FileLedger {
@@ -612,14 +638,11 @@ impl FileLedger {
         let Some(run) = runs.find(|r| private(r.herd.as_deref()) != private(herd)) else {
             return Ok(());
         };
-        let whose = match &run.herd {
-            Some(herd) => format!("herd {herd}'s"),
-            None => "in no herd".into(),
-        };
-        anyhow::bail!(
-            "{name} was {whose} on this machine, and a private and a followed herd can't share a \
-             member's record and reports; pick another name"
-        )
+        Err(MixedRuns {
+            name: name.into(),
+            herd: run.herd.clone(),
+        }
+        .into())
     }
 
     /// This ledger giving only `only` of this machine's own records. Writes still reach every one.

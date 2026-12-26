@@ -887,4 +887,130 @@ mod tests {
             checked.unwrap_or_else(|panic| resume_unwind(panic));
         });
     }
+
+    /// One pass of `loopherd host` on a laptop that follows alpha, with live
+    /// member pr-9, and has a private herd `topsecret`, with a live member
+    /// my-1 in pr-9's pane and a retired pr-7, while each of `asked`, a herd
+    /// and a request, waits in the authority's log. Returns the answers, code
+    /// and message, by herd, and the laptop's ledger after.
+    fn answers_of_a_host_with_a_private_herd(
+        asked: &[(&str, Value)],
+    ) -> (
+        Vec<(String, i64, String)>,
+        std::collections::BTreeMap<String, crate::ledger::AgentRecord>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(config.join("herds")).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let definition = format!(
+            "repo = {:?}\n[template.pr]\nparams = [\"n\"]\nprompt = \"review {{n}}\"\n",
+            repo.to_str().unwrap()
+        );
+        std::fs::write(config.join("herds/topsecret.toml"), &definition).unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        for herd in ["alpha", "topsecret"] {
+            let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+            log.append(herd, "authority:sync-1", defined).unwrap();
+        }
+        for (n, (herd, request)) in asked.iter().enumerate() {
+            let mut request = request.clone();
+            request["kind"] = json!("request");
+            request["host"] = json!("laptop");
+            request["actor"] = json!({"person": "p-olive", "device": "desk", "role": "owner"});
+            log.append(herd, &format!("desk:{n}"), request).unwrap();
+        }
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        for (name, herd, retired) in [
+            ("pr-9", "alpha", false),
+            ("my-1", "topsecret", false),
+            ("pr-7", "topsecret", true),
+        ] {
+            let record = serde_json::from_value(json!({
+                "name": name, "pane_id": PANE, "session_id": null, "repo": repo,
+                "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-19T00:00:00Z", "herd": herd, "host": "laptop",
+                "retired": retired,
+            }));
+            stores.ledger_mut().record(record.unwrap()).unwrap();
+        }
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_live_agent(Some("my-1"), None, PANE);
+        let paths = Paths::under(root.path());
+        let host = MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+        let mut fold = JoinedAuthority::new(host.log.clone(), &state, &host.key);
+        let mut requests = Requests::addressed(Writer::Device("laptop".into()), None);
+
+        let passed = host.pass(&mut fold, &mut requests, None, &mut false);
+
+        assert!(passed.failed.is_empty(), "{:?}", passed.failed);
+        let mut answers = vec![];
+        for herd in ["alpha", "topsecret"] {
+            let events = log.read_after(herd, 0).unwrap().into_iter();
+            for done in events.filter(|e| e.body["kind"] == "request.done") {
+                let message = done.body["message"].as_str().unwrap().to_string();
+                answers.push((herd.into(), done.body["code"].as_i64().unwrap(), message));
+            }
+        }
+        (answers, stores.ledger().entries().unwrap())
+    }
+
+    #[test]
+    fn a_members_host_refuses_a_request_in_the_log_of_a_herd_it_doesnt_follow() {
+        let retire = json!({"verb": "retire", "member": "my-1", "close": false, "force": true});
+
+        let (answers, ledger) = answers_of_a_host_with_a_private_herd(&[("topsecret", retire)]);
+
+        let refusal = "refused: this machine doesn't follow herd topsecret";
+        assert_eq!(answers, [("topsecret".into(), 2, refusal.into())]);
+        assert!(!ledger["my-1"].retired);
+    }
+
+    #[test]
+    fn no_answer_to_a_request_names_a_private_herd_or_member_it_didnt_ask_about() {
+        let add = |n: &str, dry_run: bool| json!({"verb": "add", "template": "pr", "params": [n], "dry_run": dry_run, "ready_timeout": 1});
+        let asked = [
+            add("7", false),
+            add("7", true),
+            json!({"verb": "tell", "member": "pr-9", "text": "rebase"}),
+            json!({"verb": "restart", "member": "pr-9", "force": true}),
+            json!({"verb": "retire", "member": "pr-9", "close": true, "force": true}),
+            json!({"verb": "release", "member": "pr-9", "keep_branch": false, "drop_branch": false}),
+        ]
+        .map(|request| ("alpha", request));
+
+        let (answers, ledger) = answers_of_a_host_with_a_private_herd(&asked);
+
+        assert_eq!(answers.len(), asked.len(), "{answers:#?}");
+        for (_, _, message) in &answers {
+            for name in ["topsecret", "my-1", "pr-7"] {
+                assert!(!message.contains(name), "{name}: {answers:#?}");
+            }
+        }
+        let taken = "refused: this machine can't give a member of herd alpha that name; pick \
+                     another name, or another host";
+        for add in &answers[..2] {
+            assert_eq!((add.1, add.2.as_str()), (2, taken), "{answers:#?}");
+        }
+        assert!(
+            answers[4].2.contains("pane belongs to [private]"),
+            "{answers:#?}"
+        );
+        assert!(ledger["pr-9"].retired && !ledger["my-1"].retired);
+    }
 }

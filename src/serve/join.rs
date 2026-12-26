@@ -82,25 +82,29 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         }
     }
     let url = authority_url(join.url)?;
+    let paired = paired_url(join.config_dir);
     if !join.host
-        && let Some(old) = (earlier.clone())
-            .or_else(|| paired_url(join.config_dir))
-            .filter(|old| *old != url)
+        && let Some(old) = (earlier.as_ref().or(paired.as_ref())).filter(|old| **old != url)
     {
-        refuse_followed_members(join, &old, &format!("joining {url}"))?;
+        refuse_followed_members(join, old, &format!("joining {url}"))?;
     }
     let pin = join
         .pin
         .map(|pin| unhex(pin).context("--pin takes the certificate's sha256"))
         .transpose()?;
+    let key = pin.unwrap_or_else(|| Sha256::digest(&url).into());
+    let place = Place::of(join.state, join.config_dir, Some(&key));
+    if !join.host && earlier.is_none() && paired.is_none() {
+        refuse_left_members(join, &place, &url)?;
+    }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
         bail!(
             "this machine serves an authority ([authority] in {}), so it doesn't join one",
             config.display()
         );
     }
-    if let Some(old) = earlier
-        && old != url
+    if let Some(old) = &earlier
+        && *old != url
     {
         writeln!(
             out,
@@ -147,11 +151,15 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         let log = RemoteLog::new(Address::of_url(&url)?, trusted, token.clone())?;
         match log.herds() {
             Ok(listed) => refuse_clashes(join, &url, device, &listed)?,
-            // A herd here that has a followed one's name is still the one used, and doctor names it.
+            // Of two herds with one name, the one this machine had first is used, and doctor names it.
             Err(e) => writeln!(
                 out,
                 "warning: {url}'s herds weren't checked for names this machine's own have: {e}"
             )?,
+        }
+        // Joined to it still, a copy says a followed herd came before the herd file here.
+        if earlier.as_ref() != Some(&url) || paired.as_ref() != Some(&url) {
+            place.forget_defined()?;
         }
     }
     let kept = KeptToken {
@@ -202,6 +210,27 @@ fn refuse_followed_members(join: &Join, url: &str, doing: &str) -> Result<()> {
     if !names.is_empty() {
         bail!(
             "this machine runs members of {url}'s herds: {}; retire them before {doing}",
+            names.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Fails while this machine, whose pairing was removed by hand, still runs
+/// members of herds it followed on another authority than `url`'s, `place`:
+/// a herd of `url`'s of the same name would take them for its own (D508).
+fn refuse_left_members(join: &Join, place: &Place, url: &str) -> Result<()> {
+    let left = |r: &&AgentRecord| {
+        let herd = r.herd.as_deref();
+        !r.retired && herd.is_some_and(|herd| place.left_behind(herd))
+    };
+    let names: Vec<&str> = (join.members.values().filter(left))
+        .map(|record| record.name.as_str())
+        .collect();
+    if !names.is_empty() {
+        bail!(
+            "this machine runs members of herds it followed on an authority it has left: {}; \
+             retire them before joining {url}",
             names.join(", ")
         );
     }

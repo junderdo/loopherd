@@ -269,12 +269,18 @@ follow = ["alpha"]
 **Two herds with one name.** `init` and `herd rename` refuse a followed
 herd's name. If a followed herd and a herd file here still come to share one,
 the one this machine had first is used, and `loopherd doctor` fails
-`herd <name> clash`, naming both.
+`herd <name> clash`, naming both. Joining an authority again after leaving it
+counts as new, so a herd made here in between is the one used.
 
 **One name, one side.** A name a private herd's member had, even a retired
 one, isn't given to a followed herd's member on the same machine, nor the
 other way round: a name's record and reports carry on from run to run, so the
-authority would see the private ones. `add`, `spawn` and `feed` refuse it.
+authority would see the private ones. `add` and `spawn` refuse it, and `feed`
+skips that task and goes on to the next.
+
+An answer this machine sends to another machine's request, such as
+`add --host`, goes in the herd's log, so it holds `[private]` in place of the
+name of a private herd or its member.
 
 **Two members with one name.** When a private herd here has a member
 `pr-7` and a followed herd has one on another machine, a command that names `pr-7` refuses, naming both herds.
@@ -338,7 +344,8 @@ token:
 No command undoes a `join`. On the joined machine:
 
 1. Retire the members it runs of the herds it follows, and stop its
-   `loopherd host` if one runs. Its own herds' members can stay.
+   `loopherd host` if one runs. Its own herds' members can stay. A later
+   `join` to another authority refuses while any it followed still run.
 2. Remove the `authority = "https://…"` line from `config.toml`.
 3. Delete `authority/client.json` and `authority/private/token.json` from
    the same config dir.

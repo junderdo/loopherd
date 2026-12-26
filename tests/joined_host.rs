@@ -1794,3 +1794,31 @@ fn a_shepherd_claim_splits_off_a_private_herd_but_not_a_followed_one() {
     let err = claim("mine");
     assert!(!err.contains(refusal), "{err}");
 }
+
+#[test]
+fn a_queues_name_a_followed_herds_member_had_is_skipped_and_the_next_one_starts() {
+    let laptop = with_a_private_herd(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "8"], ""));
+    succeeded(&laptop.run(&["retire", "pr-8"], ""));
+    succeeded(&laptop.run(&["release", "pr-8"], ""));
+    let source = "\"echo 8; echo 9\"";
+    succeeded(&laptop.run(&["herd", "set", "mine", "queue.source", source], ""));
+    let skipped = "skipped: pr-8 was herd alpha's on this machine, and a private and a followed \
+                   herd can't share a member's record and reports; pick another name\n";
+
+    let (_, err, code) = said(&laptop.run(&["add", "mine", "pr", "8", "--dry-run"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("pr-8 was herd alpha's"), "{err}");
+    let (out, err, code) = said(&laptop.run(&["feed", "mine", "--dry-run"], ""));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(skipped), "{out}");
+    assert!(out.contains("would add pr-9 "), "{out}");
+    assert!(!out.contains("would add pr-8"), "{out}");
+
+    let (out, err, code) = said(&laptop.run(&["feed", "mine"], ""));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(skipped), "{out}");
+    assert!(out.contains("added pr-9\n"), "{out}");
+    assert_eq!(laptop.ledger()["pr-9"]["herd"], "mine");
+    assert_eq!(laptop.ledger()["pr-8"]["herd"], "alpha");
+}

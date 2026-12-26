@@ -1,7 +1,7 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
 use crate::keeper::Roster;
-use crate::ledger::{AgentRecord, Outcome, Process};
+use crate::ledger::{AgentRecord, MixedRuns, Outcome, Process};
 use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
 use crate::process::Procs;
@@ -838,7 +838,13 @@ impl Requests {
                 )),
             };
             let (done, logged) = match refusal {
-                None => desk.run_caught(log, herd, &body),
+                None => {
+                    let (mut done, logged) = desk.run_caught(log, herd, &body);
+                    if let Some(place) = &self.followed {
+                        done.message = desk.naming_nothing_private(place, &body, &done.message);
+                    }
+                    (done, logged)
+                }
                 Some(message) => {
                     let refused = Done {
                         code: REFUSED,
@@ -1492,6 +1498,43 @@ impl Desk<'_> {
         })
     }
 
+    /// `said`, the answer to `body`, without the names of this machine's
+    /// private herds and their members, which every device that reads the
+    /// herd's log would see (D508). A name `body` holds stays, as cutting it
+    /// would tell its sender that it is one of them.
+    fn naming_nothing_private(
+        &self,
+        place: &crate::joined::Place,
+        body: &Value,
+        said: &str,
+    ) -> String {
+        let own = self.authority.with_own_members();
+        let Ok(entries) = own.ledger().entries() else {
+            return "what this machine said is left out, as it can't read its ledger to tell \
+                    which names in it are private"
+                .into();
+        };
+        let mut private: BTreeSet<String> = place.private_herds().into_iter().collect();
+        for record in entries.values() {
+            let runs = std::iter::once(record).chain(&record.earlier);
+            for run in runs.filter(|run| place.is_private_member(run)) {
+                private.extend(run.herd.clone());
+            }
+            // A followed herd's member of the same name, on any machine, is in its log already.
+            let elsewhere = self.authority.ledger().held_elsewhere(&record.name);
+            if place.is_private_member(record) && elsewhere.is_none() {
+                private.insert(record.name.clone());
+            }
+        }
+        let asked = body.to_string();
+        let unasked = private
+            .iter()
+            .filter(|name| without_name(&asked, name) == asked);
+        unasked.fold(said.to_string(), |said: String, name| {
+            without_name(&said, name)
+        })
+    }
+
     /// Runs `body`, a request in `herd`'s log, on this host.
     fn run(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         let request = match Request::parse(body) {
@@ -1582,9 +1625,19 @@ impl Desk<'_> {
                     code
                 }),
         };
-        let code = ran.unwrap_or_else(|e| {
-            kept.0.push(format!("{e:#}"));
-            1
+        let code = ran.unwrap_or_else(|e| match e.is::<MixedRuns>() {
+            // Whose the name was is this machine's alone to know.
+            true => {
+                kept.0.push(format!(
+                    "refused: this machine can't give a member of herd {herd} that name; pick \
+                     another name, or another host"
+                ));
+                REFUSED
+            }
+            false => {
+                kept.0.push(format!("{e:#}"));
+                1
+            }
         });
         let said = kept.0.join("\n");
         let done = Done {
@@ -2431,6 +2484,22 @@ impl Actor {
             sender.is_some() && sender == started_by
         }
     }
+}
+
+/// `text` with `[private]` for `name` wherever it stands whole, not as part
+/// of a longer name.
+fn without_name(text: &str, name: &str) -> String {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let (mut cut, mut kept) = (String::new(), 0);
+    for (start, _) in text.match_indices(name) {
+        let end = start + name.len();
+        if !text[..start].ends_with(in_name) && !text[end..].starts_with(in_name) {
+            cut += &text[kept..start];
+            cut += "[private]";
+            kept = end;
+        }
+    }
+    cut + &text[kept..]
 }
 
 /// Whether `mark` names a member's mark file and nothing beside it.
@@ -4465,6 +4534,15 @@ mod tests {
         let unknown = (2, "refused: lh-1 isn't a member of herd beta".to_string());
         assert_eq!(codes(&host, "beta"), [unknown.clone(), unknown]);
         untouched(&host, "lh-1");
+    }
+
+    #[test]
+    fn a_name_is_cut_out_whole_and_left_in_a_longer_one() {
+        let said = "pane belongs to my-1; kept /r-worktrees/my-1, my-10 and x-my-1 (my-1)";
+        assert_eq!(
+            without_name(said, "my-1"),
+            "pane belongs to [private]; kept /r-worktrees/[private], my-10 and x-my-1 ([private])"
+        );
     }
 
     #[test]

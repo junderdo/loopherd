@@ -1189,6 +1189,7 @@ fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> R
     }
     let inherited = ctx.inherited_workspace()?;
     if dry_run {
+        (ctx.ledger.refuse_mixed_runs(&planned.name, Some(&req.herd))).context("name")?;
         let plan = crate::herd::dry_run(ctx.herdr, ctx.paths, req, inherited.as_deref())?;
         sink.out(&plan);
         return Ok(0);
