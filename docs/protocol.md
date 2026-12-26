@@ -962,12 +962,13 @@ request without a paired device's token is `unauthorized` first.
   keeps the token in the browser's local storage for the page, and drops
   it on any `401`. Text typed for a member stays there too, with the write
   ID it was sent under, until a send of it answers with a `seq` or the
-  member or herd is gone from the state. An answer's write ID is dropped
+  state shows its herd without that member; a state that lacks the herd
+  changes nothing. An answer's write ID is dropped
   sooner, once the state's `question_id` is no longer the one it answered, so
   a later answer is a new write; a tell keeps its own while a question is
   open. A tab changes only its own drafts in storage, so a second tab's
   stay. A message for a shepherd is kept the same way, until it
-  is sent or no herd in the state names that shepherd.
+  is sent or cleared, whichever herds the state shows.
 - **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
   `now` being the host's clock and `herds` one entry per herd with a log,
   built from its snapshot:
