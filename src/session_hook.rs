@@ -25,8 +25,8 @@ pub struct Pane<'a> {
 /// member's name if it did. Once the member's Claude process is known, its
 /// session changes are adopted whatever the source and other processes' are
 /// not, nor are any while the firing Claude can't be found; until then only
-/// `clear` and `resume` are. A pane matched without an
-/// exact socket, one hosted on another machine, or a session another live
+/// `clear` and `resume` are. A member recorded without a socket or on another
+/// herdr's, one hosted on another machine, or a session another live
 /// member owns, changes nothing.
 /// Sessions are taken as `live_session` resolves them, and a recorded one
 /// that resolves elsewhere is moved there first, unless `backgrounded` names
@@ -52,7 +52,8 @@ pub fn session_hook(
     let Some(member) = live().find(|e| {
         e.hosted_elsewhere(here.as_deref()).is_none()
             && e.is_own_pane(pane.id, pane.lineage)
-            && e.socket.as_deref() == Some(socket)
+            && e.socket.is_some()
+            && e.on_herdr(Some(socket))
     }) else {
         return Ok(None);
     };
@@ -406,6 +407,29 @@ mod tests {
         );
         assert_eq!(run(&mut ledger, None, &start("clear", "new")), None);
         assert_eq!(session_of(&ledger, "lh-1").as_deref(), Some("old"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_on_another_spelling_of_this_herdrs_socket_is_adopted() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run_dir.path(), run_dir.path().join("link")).unwrap();
+        let linked = run_dir.path().join("link/herdr.sock");
+        let mut ledger = ledger(vec![
+            member("aaa-socketless", "w1:p1", None, "other"),
+            member("lh-1", "w1:p1", linked.to_str(), "old"),
+        ]);
+
+        let adopted = run(&mut ledger, socket.to_str(), &start("clear", "new"));
+
+        assert_eq!(adopted.as_deref(), Some("lh-1"));
+        assert_eq!(session_of(&ledger, "lh-1").as_deref(), Some("new"));
+        assert_eq!(
+            session_of(&ledger, "aaa-socketless").as_deref(),
+            Some("other")
+        );
     }
 
     #[test]
