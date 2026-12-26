@@ -258,8 +258,10 @@ A machine paired by an older loopherd keeps its token in
 pairing keeps working, and `loopherd doctor` warns until you replace the
 token:
 
-1. On a joined machine, retire the members it runs, since `join` refuses
-   while it has any. On a machine that hosts its herds there
+1. On a joined machine, quit each member's Claude, then retire it, since
+   `join` refuses while the machine has any; `retire` alone leaves the
+   Claude running with its old sandbox. Start its leads again with
+   `loopherd lead <herd>` after step 5. On a machine that hosts its herds there
    (`[authority] url`), quit each sandboxed member's Claude and run
    `loopherd revive --name <name>`, so its sandbox hides the new token.
    `restart` keeps the old sandbox.
