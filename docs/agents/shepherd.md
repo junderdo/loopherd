@@ -19,10 +19,14 @@ yourself.
 When `claude --version` is newer than D173's "Last passed on", run its
 upgrade check ([D173](../decisions/D173.md), end of Why). If the grep prints
 the WARN, the check passed: file an `impl:chore` card to bump "Last passed on"
-to that version, unless one is already open. If it prints nothing, leave the
-line alone and report it to the human with the version: D173's marker test
-comes next, since loopherd may be missing a settings file Claude Code now
-reads.
+to that version, unless one is already open. If it prints nothing, first
+confirm the session ran: `claude -p` replied `ok` and `$T/log` exists. The log
+alone isn't enough, since a signed-out session writes one too. If it didn't
+run, that says nothing about the WARN: fix the cause and rerun the check, or
+report the error to the human as a check that couldn't run. If it ran, leave
+the line alone and report the missing WARN to the human with the version:
+D173's marker test comes next, since loopherd may be missing a settings file
+Claude Code now reads.
 
 A small change the human asks for directly, with no card, goes to a subagent
 (D300): cut a worktree at `../worktrees/<branch-slug>` from the main checkout
