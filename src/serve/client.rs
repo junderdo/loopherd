@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rustls::client::WebPkiServerVerifier;
@@ -29,6 +29,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TRIES: u32 = 20;
 /// How long a followed socket may stay silent before it is pinged, and then how long the ping may go unanswered before the socket counts as dead.
+/// A host pings this often whatever it hears.
 const PING_AFTER: Duration = Duration::from_secs(15);
 const _: () = assert!(
     2 * PING_AFTER.as_millis() <= 30_000,
@@ -267,6 +268,20 @@ pub struct Follower {
 struct FollowedSocket {
     socket: Socket,
     pinged: bool,
+    /// When a host's next ping is due; `None` for a follow that pings only after silence.
+    ping_due: Option<Instant>,
+    ping_after: Duration,
+}
+
+impl FollowedSocket {
+    fn ping(&mut self) -> Result<(), LogError> {
+        self.socket.send(Message::text(PING)).map_err(transport)?;
+        self.pinged = true;
+        if let Some(due) = &mut self.ping_due {
+            *due = Instant::now() + self.ping_after;
+        }
+        Ok(())
+    }
 }
 
 impl Follower {
@@ -292,6 +307,8 @@ impl Follower {
                 self.socket.insert(FollowedSocket {
                     socket,
                     pinged: false,
+                    ping_due: self.hosting.then(|| Instant::now() + self.ping_after),
+                    ping_after: self.ping_after,
                 })
             }
         };
@@ -701,16 +718,24 @@ fn next(socket: &mut Socket) -> Result<Value, LogError> {
 
 /// The next frame that answers no ping. A socket silent for its read timeout
 /// is pinged; one that stays silent for another fails, as a dead one does.
+/// A host's is also pinged whenever its ping is due, however much it hears, so
+/// an authority that sends no pings can tell a dead host from a quiet one.
 fn next_pinging(followed: &mut FollowedSocket) -> Result<Value, LogError> {
     let mut awaiting_answer = false;
     loop {
+        if let Some(due) = followed.ping_due {
+            let mut left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                followed.ping()?;
+                awaiting_answer = true;
+                left = followed.ping_after;
+            }
+            let tcp = &followed.socket.get_ref().sock;
+            tcp.set_read_timeout(Some(left)).map_err(transport)?;
+        }
         match followed.socket.read() {
             Err(tungstenite::Error::Io(e)) if is_read_timeout(&e) && !awaiting_answer => {
-                followed
-                    .socket
-                    .send(Message::text(PING))
-                    .map_err(transport)?;
-                followed.pinged = true;
+                followed.ping()?;
                 awaiting_answer = true;
             }
             Err(e) => return Err(transport(e)),
