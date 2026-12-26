@@ -331,6 +331,7 @@ pub fn members_host_running(state: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Instant;
 
     use serde_json::{Value, json};
@@ -340,7 +341,7 @@ mod tests {
     use crate::herd::Paths;
     use crate::herd_log::InProcessLog;
     use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr, FakeSubscriber};
-    use crate::ledger::Process;
+    use crate::ledger::{AgentRecord, Process};
     use crate::process::Procs;
     use crate::subagent_view::screens::MAIN_VIEW;
     use crate::test_fakes::{Half, Panicking};
@@ -888,6 +889,9 @@ mod tests {
         });
     }
 
+    /// An answered request's herd, code and message.
+    type Answered = (String, i64, String);
+
     /// One pass of `loopherd host` on a laptop that follows alpha, with live
     /// member pr-9, and has a private herd `topsecret`, with a live member
     /// my-1 in pr-9's pane and a retired pr-7, while each of `asked`, a herd
@@ -897,10 +901,7 @@ mod tests {
     fn answers_of_a_host_with_a_private_herd(
         theirs: &[&str],
         asked: &[(&str, Value)],
-    ) -> (
-        Vec<(String, i64, String)>,
-        std::collections::BTreeMap<String, crate::ledger::AgentRecord>,
-    ) {
+    ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
         let root = tempfile::tempdir().unwrap();
         let (state, config) = (root.path().join("state"), root.path().join("config"));
         let repo = root.path().join("repo");
