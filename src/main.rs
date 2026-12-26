@@ -814,7 +814,7 @@ enum AuthorityAction {
     },
     /// Pair this machine with the authority at <url> (https://<host>:<port>):
     /// check its certificate, ask for the code `pair` printed there, keep the
-    /// token in the config dir's authority/client.json and set
+    /// token in the config dir's authority/private/token.json and set
     /// `authority = "<url>"` in config.toml. Without --pin the certificate
     /// must chain to a root this machine trusts; a self-signed one is refused.
     /// Refuses while this machine has live embedded herds.

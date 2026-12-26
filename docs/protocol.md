@@ -925,6 +925,8 @@ Keepalive is the client's job (D450). A client sends the exact text
   whatever it hears, and never less often than every 30 s. An authority that
   sends no pings can so tell a dead host, whose pings stop, from a quiet
   one; the frames it sends a host prove nothing ([D506](decisions/D506.md)).
+  A v0.3.1 host pings only after 15 s of silence, so missing pings from one
+  that is being sent frames don't show that it is dead.
 - **The cloud authority** sends no pings of its own, and answers the text
   ping without waking its herd object (D341).
 - **`serve`** also sends a WebSocket ping every 30 s, which keeps v0.3.0
