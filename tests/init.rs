@@ -10420,6 +10420,97 @@ fn herd_upgrade_shows_the_section_when_gh_fails_and_offers_it_again_whatever_the
     assert_eq!(docs(), as_init_writes);
 }
 
+#[test]
+fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_settling() {
+    let without_origin = |fixture: &Fixture| {
+        git(&fixture.repo(), &["remote", "remove", "origin"]);
+    };
+    let logged_in_as_another = |fixture: &Fixture| {
+        fixture.gh_json(
+            "auth.json",
+            r#"{"hosts": {"github.com": [{"login": "someone"}]}}"#,
+        );
+    };
+    // gh 2.46.0's answer, which has no `auth status --json`.
+    let logged_out_of_an_old_gh = |fixture: &Fixture| {
+        fixture.gh_json(
+            "auth-plain.err",
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
+        );
+        fixture.gh_json("auth-plain.status", "1");
+    };
+    let repo_gone = |fixture: &Fixture| {
+        let gone = FAKE_GH.replace(
+            "fixture=repo.json ;;",
+            "echo \"GraphQL: Could not resolve to a Repository with the name 'acme/widgets'. \
+             (repository)\" >&2; exit 1 ;;",
+        );
+        assert_ne!(gone, FAKE_GH);
+        executable(&fixture.gh_dir().join("gh"), &gone);
+    };
+    type Case = (&'static [&'static str], fn(&Fixture), &'static str);
+    let cases: [Case; 4] = [
+        (TRACKERS[1], without_origin, "has no origin remote"),
+        (
+            TRACKERS[0],
+            logged_in_as_another,
+            "gh has no logged-in account acme (found: someone)",
+        ),
+        (
+            TRACKERS[0],
+            logged_out_of_an_old_gh,
+            "You are not logged into any GitHub hosts",
+        ),
+        (
+            TRACKERS[0],
+            repo_gone,
+            "Could not resolve to a Repository with the name 'acme/widgets'",
+        ),
+    ];
+    for (tracker, breaks, why) in cases {
+        let fixture = Fixture::with_herd(tracker);
+        fixture.forget_wayfinding_setup();
+        breaks(&fixture);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "y\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains(why), "{shown}");
+        assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+        assert!(!shown.contains("once gh works"), "{shown}");
+        assert!(shown.contains("Stop offering this? [y/N]"), "{shown}");
+        assert!(
+            fixture
+                .herd_file()
+                .contains("declined = [\"wayfinding-setup\"]"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn herd_upgrade_names_the_labels_a_yes_may_create_when_it_cant_list_them() {
+    let fixture = Fixture::with_herd(TRACKERS[0]);
+    fixture.forget_wayfinding_setup();
+    fixture.gh_json("labels-fail", "HTTP 502: Bad gateway");
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    let offer = &shown[..shown.find("Apply?").expect(&shown)];
+    assert!(offer.contains("HTTP 502: Bad gateway"), "{shown}");
+    for label in ["research", "domain", "prototype"] {
+        let create = format!("gh label create wayfinding:{label} --repo acme/widgets");
+        assert!(offer.contains(&create), "{shown}");
+    }
+}
+
 /// What the wayfinding offer shows above its "Apply?".
 fn wayfinding_offer(shown: &str) -> &str {
     let from = &shown[shown.find("wayfinding — ").expect(shown)..];

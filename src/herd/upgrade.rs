@@ -55,8 +55,8 @@ pub struct RepoSetup {
     pub creates: Vec<(String, String)>,
     /// What the human must place, each a heading saying why over the text.
     pub by_hand: Vec<(String, String)>,
-    /// Whether gh failed while a doc lacks its section, so an answer to what
-    /// is shown by hand must not decline the section for good.
+    /// Whether gh failed, as may pass, while a doc lacks its section, so an
+    /// answer to what is shown by hand must not decline the section for good.
     pub ask_again: bool,
     /// Makes the change as the repo reads now, and says what it did or left.
     pub run: Box<dyn Fn() -> Vec<(String, String)>>,
@@ -3116,6 +3116,29 @@ merge = false # the human merges
             assert!(printed.contains(why), "{printed}");
             assert_eq!(text(&paths), OLD_NAME);
         }
+    }
+
+    /// Members no migration but a rename may ask for.
+    struct Unread;
+
+    impl Members for Unread {
+        fn unreleased(&self, _: &str, _: &str) -> Result<Vec<String>> {
+            panic!("read the members")
+        }
+
+        fn hold_feed(&self) -> Result<Held> {
+            panic!("held feed")
+        }
+    }
+
+    #[test]
+    fn a_migration_that_renames_nothing_reads_no_members() {
+        let (_dir, paths) = herds(LED);
+
+        let printed = renamed_with(&paths, &Unread);
+
+        assert!(printed.contains("Apply? [Y/n]"), "{printed}");
+        assert!(text(&paths).contains("follow_ups_ready = false"));
     }
 
     #[test]
