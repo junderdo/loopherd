@@ -141,6 +141,11 @@ impl LogError {
             LogError::AccountSuspended { .. } | LogError::ServicePaused { .. }
         )
     }
+
+    /// Whether the authority refused the write as one this device may not make.
+    pub fn forbidden(&self) -> bool {
+        matches!(self, LogError::Transport(message) if message.starts_with("forbidden:"))
+    }
 }
 
 impl std::fmt::Display for LogError {
