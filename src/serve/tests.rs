@@ -3176,8 +3176,9 @@ fn a_websocket_ping_restarts_the_silence_as_a_pong_does() {
     assert_restarts_the_silence(Message::Ping(Default::default()));
 }
 
-#[test]
-fn a_follow_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silences() {
+/// Asserts the follow `follow` opens pings a silent authority once, then
+/// reconnects when the ping goes unanswered, two silences in.
+fn assert_reconnects_after_two_silences(follow: impl Fn(&RemoteLog) -> Follower) {
     // Longer than SHORT_PING_AFTER, so a third silence stands out from a slow reconnect.
     let ping_after = Duration::from_secs(1);
     let dir = TempDir::new().unwrap();
@@ -3190,7 +3191,7 @@ fn a_follow_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silen
         counted.fetch_add(1, Ordering::SeqCst);
         None
     });
-    let mut follower = remote.follow("alpha", 0).pinging_after(ping_after);
+    let mut follower = follow(&remote).pinging_after(ping_after);
     assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
     let silent_from = Instant::now();
 
@@ -3202,6 +3203,85 @@ fn a_follow_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silen
     assert_eq!(unanswered.load(Ordering::SeqCst), 1);
     assert!(waited > ping_after * 3 / 2, "waited {waited:?}");
     assert!(waited < ping_after * 3, "waited {waited:?}");
+}
+
+#[test]
+fn a_follow_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silences() {
+    assert_reconnects_after_two_silences(|remote| remote.follow("alpha", 0));
+}
+
+#[test]
+fn a_host_whose_ping_goes_unanswered_pings_once_and_reconnects_after_two_silences() {
+    assert_reconnects_after_two_silences(|remote| remote.follow_as_host("alpha", 0));
+}
+
+/// The text pings an authority hears from the follow `follow` opens while it
+/// sends events about a tenth of a ping interval apart, for three intervals
+/// or, on coarse timers, more. Returns the whole intervals that passed too.
+fn pings_while_hearing_events(follow: impl Fn(&RemoteLog) -> Follower) -> (usize, usize) {
+    const EVENTS: usize = 30;
+    let ping_after = Duration::from_millis(500);
+    let dir = TempDir::new().unwrap();
+    let identity = super::Identity::load_or_create(dir.path()).unwrap();
+    let config = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pings = Arc::new(AtomicUsize::new(0));
+    let counted = pings.clone();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut socket = tungstenite::accept(rustls::StreamOwned::new(conn, tcp)).unwrap();
+        socket.read().unwrap();
+        let caught_up = text_message(&json!({"type": "caught_up", "cursor": 0}));
+        socket.send(caught_up).unwrap();
+        let tcp = &socket.get_ref().sock;
+        tcp.set_read_timeout(Some(ping_after / 10)).unwrap();
+        let mut sent = 0;
+        while sent < EVENTS {
+            match socket.read() {
+                Ok(message) => {
+                    assert_eq!(message.to_text().unwrap(), r#"{"type":"ping"}"#);
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let pong = text_message(&json!({"type": "pong"}));
+                    socket.send(pong).unwrap();
+                }
+                Err(_) => {
+                    sent += 1;
+                    socket.send(event(sent)).unwrap();
+                }
+            }
+        }
+    });
+    let pin = Certificate::Pinned(identity.fingerprint);
+    let remote = RemoteLog::new(addr.into(), pin, TOKEN).unwrap();
+    let started = Instant::now();
+    let mut follower = follow(&remote).pinging_after(ping_after);
+    assert_eq!(follower.next().unwrap(), Followed::CaughtUp(0));
+
+    while follower.cursor() < EVENTS as u64 {
+        follower.next().unwrap();
+    }
+
+    let intervals = started.elapsed().as_millis() / ping_after.as_millis();
+    (pings.load(Ordering::SeqCst), intervals as usize)
+}
+
+#[test]
+fn a_host_pings_on_schedule_while_it_keeps_hearing_events() {
+    let (pings, intervals) = pings_while_hearing_events(|remote| remote.follow_as_host("alpha", 0));
+
+    assert!(
+        (2..=intervals).contains(&pings),
+        "{pings} pings in {intervals} intervals"
+    );
+}
+
+#[test]
+fn a_follow_that_is_no_host_never_pings_while_it_keeps_hearing_events() {
+    let (pings, _) = pings_while_hearing_events(|remote| remote.follow("alpha", 0));
+
+    assert_eq!(pings, 0);
 }
 
 #[test]
