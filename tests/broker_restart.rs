@@ -9,7 +9,7 @@ mod fakes;
 
 #[cfg(target_os = "linux")]
 use brokers::holders_of;
-use brokers::{Broker, LEASH_ENV, held, leashed};
+use brokers::{Broker, LEASH_ENV, assert_stopped_promptly, held, leashed, wait_recorded};
 #[cfg(unix)]
 use fakes::copied;
 use fakes::{executable, path_with, sh_path, start_of};
@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 const SOCKET: &str = "/run/herdr-test.sock";
 
 /// How long a broker told to stop may take. It only catches a hang: on a busy disk, removing
-/// its pid file alone can take a broker seconds.
+/// its pid file alone can take a broker seconds. [`assert_stopped_promptly`] is what checks
+/// that a broker whose leash died doesn't linger.
 const STOPS_WITHIN: Duration = Duration::from_secs(30);
 
 /// lead-k leads herd k from pane w1:p1, with worker lh-1 in w1:p2, and a stub
@@ -1728,15 +1729,20 @@ impl Leash {
         self.0.id().to_string()
     }
 
-    fn kill(&mut self) {
+    /// Returns the moment just before it died.
+    fn kill(&mut self) -> Instant {
+        let dying = Instant::now();
         let _ = self.0.kill();
         let _ = self.0.wait();
+        dying
     }
 
-    /// SIGKILLs the leash and leaves it unreaped, as a stopped parent would.
+    /// SIGKILLs the leash and leaves it unreaped, as a stopped parent would, returning the
+    /// moment just before it died.
     #[cfg(unix)]
-    fn kill_leaving_a_zombie(&mut self) {
+    fn kill_leaving_a_zombie(&mut self) -> Instant {
         let pid = libc::pid_t::try_from(self.0.id()).unwrap();
+        let dying = Instant::now();
         // SAFETY: SIGKILL to a child this test spawned and has not reaped.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         let given_up = Instant::now() + Duration::from_secs(2);
@@ -1744,6 +1750,7 @@ impl Leash {
             assert!(Instant::now() < given_up, "the leash never became a zombie");
             std::thread::sleep(Duration::from_millis(10));
         }
+        dying
     }
 }
 
@@ -1757,7 +1764,9 @@ impl World {
     fn broker_leashed_to(&self, leash: &Leash) -> Broker {
         let mut loopherd = self.loopherd(None, &[]);
         loopherd.env(LEASH_ENV, leash.pid());
-        Broker::start(loopherd, &self.config(), "lead-k", "k")
+        let broker = Broker::start(loopherd, &self.config(), "lead-k", "k");
+        wait_recorded(&self.config(), "lead-k");
+        broker
     }
 
     fn stops_serving_within(&self, within: Duration) -> bool {
@@ -1782,8 +1791,9 @@ fn a_broker_exits_and_frees_its_lock_once_the_process_it_is_leashed_to_is_killed
         "served\n"
     );
 
-    leash.kill();
+    let died = leash.kill();
 
+    assert_stopped_promptly(&world.config(), "lead-k", died);
     assert!(broker.wait_exited(STOPS_WITHIN));
     assert!(!world.serving());
 }
@@ -1795,8 +1805,9 @@ fn a_broker_exits_once_the_process_it_is_leashed_to_dies_unreaped() {
     let mut leash = Leash::new();
     let mut broker = world.broker_leashed_to(&leash);
 
-    leash.kill_leaving_a_zombie();
+    let died = leash.kill_leaving_a_zombie();
 
+    assert_stopped_promptly(&world.config(), "lead-k", died);
     assert!(broker.wait_exited(STOPS_WITHIN));
     assert!(!world.serving());
 }
@@ -1809,7 +1820,7 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
     let mut broker = world.broker_leashed_to(&leash);
     let in_flight = world.read_in_flight(&started);
 
-    leash.kill();
+    let died = leash.kill();
     world.wait_refusing();
     assert!(
         !broker.wait_exited(Duration::ZERO),
@@ -1819,6 +1830,7 @@ fn a_request_in_flight_when_the_leash_dies_is_answered_before_the_broker_exits()
 
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert_eq!(stdout(&read), "served\n");
+    assert_stopped_promptly(&world.config(), "lead-k", died);
     assert!(broker.wait_exited(STOPS_WITHIN));
 }
 
@@ -1873,7 +1885,7 @@ fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarte
     let queued = world.start_read();
     world.wait_handed_to_lanes(2);
 
-    leash.kill();
+    let died = leash.kill();
     world.wait_refusing();
     fs::remove_file(&started).unwrap();
     fs::write(&release, "").unwrap();
@@ -1881,6 +1893,7 @@ fn a_request_queued_behind_one_in_flight_when_the_leash_dies_is_refused_unstarte
     let read = wait_with_timeout(in_flight, Duration::from_secs(10));
     assert_eq!(stdout(&read), "served\n");
     let refused = wait_with_timeout(queued, Duration::from_secs(10));
+    assert_stopped_promptly(&world.config(), "lead-k", died);
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("takes no new requests"),
         "{refused:?}"
@@ -1924,9 +1937,11 @@ fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
         .unwrap();
     let pid = pid_in(&stdout(&started), "\n");
     assert!(world.serving());
+    wait_recorded(&world.config(), "lead-k");
 
-    leash.kill();
+    let died = leash.kill();
 
+    assert_stopped_promptly(&world.config(), "lead-k", died);
     assert!(world.stops_serving_within(STOPS_WITHIN));
     let given_up = Instant::now() + STOPS_WITHIN;
     while !exited(pid) {

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,40 @@ impl Drop for Broker {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// How soon after its leash's death a broker with every request answered must have stopped:
+/// under the 5s grace (`LEASH_GRACE` in src/broker.rs) it gives only a request in flight.
+const PROMPTLY: Duration = Duration::from_millis(4500);
+
+/// Waits until lead `lead`'s broker has recorded its pid, which it does just after taking its
+/// lock, so that [`assert_stopped_promptly`] can't take a broker still starting for a stopped one.
+#[allow(dead_code)] // Not every test file that starts a broker kills its leash.
+pub fn wait_recorded(config: &Path, lead: &str) {
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while !pid_file(config, lead).exists() {
+        assert!(Instant::now() < given_up, "the broker never recorded a pid");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Fails unless `lead`'s broker, whose leash died at `died`, stops without waiting out the
+/// leash grace. Goes by its pid file, not its exit: the file is gone from view as soon as the
+/// broker starts removing it, but a busy disk can hold that removal, and so the exit, up for seconds.
+#[allow(dead_code)] // Not every test file that starts a broker kills its leash.
+pub fn assert_stopped_promptly(config: &Path, lead: &str, died: Instant) {
+    while pid_file(config, lead).exists() {
+        assert!(
+            died.elapsed() < PROMPTLY,
+            "the broker still serves {:?} after its leash died, with no request left to answer",
+            died.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_file(config: &Path, lead: &str) -> PathBuf {
+    config.join(format!("broker/{lead}.pid"))
 }
 
 /// Processes other than this test with `path` open.
