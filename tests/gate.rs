@@ -122,6 +122,7 @@ impl World {
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("PATH", fakes::path_with([self.root.path().join("bin")]))
             .env("HERDR_SOCKET_PATH", SOCKET)
+            .env_remove("HERDR_PANE_ID")
             .env_remove("CLAUDE_PID")
             .env_remove("LOOPHERD_BROKER_OF");
         cmd
