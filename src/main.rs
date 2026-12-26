@@ -2382,6 +2382,9 @@ fn run_shepherd_reply(
     if !known.contains(herd) {
         bail!("{} has no herd {herd}", pairing.url);
     }
+    if joined_url().is_some() && !joined::Place::from_env()?.takes(herd) {
+        bail!("refused: this machine doesn't follow herd {herd}");
+    }
     let request = Request::ShepherdReply {
         message: *seq,
         shepherd,
@@ -2769,6 +2772,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
         }
         HerdAction::Rename { old, new } => {
             let mut authority = authority?;
+            refuse_followed_name(&new)?;
             let stores = authority.clone();
             let ledger = authority.ledger_mut();
             for line in herd::rename(&paths, &CliHerdr, ledger, &stores, &old, &new)? {
@@ -5196,26 +5200,26 @@ fn run_doctor(
         }
     };
     if let Some(joined) = joined_url() {
-        checks.push(authority_check(&joined.url));
-        if let Ok(setup) = &setup {
+        let (check, listed) = authority_check(&joined.url);
+        checks.push(check);
+        if let (Ok(setup), Ok(place)) = (&setup, joined::Place::from_env()) {
+            let only = |clash: &joined::Clash| herd.as_ref().is_none_or(|h| *h == clash.herd);
+            let clashes = place.clashing(&listed).into_iter().filter(only);
+            checks.extend(clashes.map(|clash| doctor::clash_check(&joined.url, &clash)));
+            // This machine's own herds' members send the authority nothing.
+            let followed = setup.authority.followed_only(&place);
             let running = host_loop::members_host_running(&setup.paths.state);
-            checks.extend(doctor::members_host_check(
-                setup.authority.ledger(),
-                running,
-            ));
-            let place = joined::Place::from_env();
-            let refused = place.map_or(vec![], |place| {
-                host_loop::outbox::Outbox::following(place, &setup.paths.state).refused()
-            });
-            checks.extend(doctor::refused_writes_checks(refused));
+            checks.extend(doctor::members_host_check(followed.ledger(), running));
+            let outbox = host_loop::outbox::Outbox::following(place, &setup.paths.state);
+            checks.extend(doctor::refused_writes_checks(outbox.refused()));
             let locks = setup.authority.watch_locks();
             checks.extend(doctor::joined_lead_watch_checks(
-                setup.authority.ledger(),
+                followed.ledger(),
                 &|herd| locks.herd_watched(herd),
             ));
         }
         // The herd files and members `add` reads here, not the local herds folder.
-        let hosting = joined::hosting_from_env(&joined.url, joined::Members::Own);
+        let hosting = hosting_followed(&joined.url, joined::Members::Own);
         match hosting.and_then(|a| Ok((Paths::of(&a)?, a))) {
             Ok((paths, hosting)) => checks.extend(doctor::joined_account_checks(
                 &paths,
@@ -5270,12 +5274,14 @@ fn doctor_checks(
     Ok(checks)
 }
 
-/// Whether the authority this machine joined answers it, with its paired certificate and token.
-fn authority_check(url: &str) -> doctor::Check {
+/// Whether the authority this machine joined answers it, with its paired
+/// certificate and token, and the herds it lists.
+fn authority_check(url: &str) -> (doctor::Check, Vec<String>) {
     let reached = herd::config_dir_from_env()
         .context(dirs::Unset::Config)
         .and_then(|config| serve::joined(&config))
         .and_then(|pairing| Ok(herd_log::HerdLog::herds(&pairing.log)?));
+    let listed = reached.as_ref().map(Vec::clone).unwrap_or_default();
     let (status, detail, fix) = match reached {
         Ok(herds) => (
             doctor::Status::Ok,
@@ -5296,12 +5302,13 @@ fn authority_check(url: &str) -> doctor::Check {
             )),
         ),
     };
-    doctor::Check {
+    let check = doctor::Check {
         name: "authority".into(),
         status,
         detail,
         fix,
-    }
+    };
+    (check, listed)
 }
 
 fn run_update(
@@ -6493,6 +6500,7 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
             .ok()
             .and_then(|a| running_leads(a).ok())
             .unwrap_or_default(),
+        followed: &refuse_followed_name,
     };
     if args.diff {
         return Ok(match init::diff(&paths, req)? {
@@ -6507,6 +6515,30 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
         println!("{line}");
     }
     Ok(0)
+}
+
+/// Fails when this machine follows a herd `name` on the authority it joined,
+/// since one of its own couldn't be told apart (D508 item 7): as last synced,
+/// or as the authority lists its herds now, when it answers.
+fn refuse_followed_name(name: &str) -> Result<()> {
+    let Some(joined) = joined_url() else {
+        return Ok(());
+    };
+    let place = joined::Place::from_env()?;
+    let listed = || -> Result<Vec<String>> {
+        let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+        Ok(herd_log::HerdLog::herds(&serve::joined(&config)?.log)?)
+    };
+    let new = !place.defines(name) && place.may_follow(name);
+    let lists = || listed().is_ok_and(|herds| herds.iter().any(|herd| herd == name));
+    if place.follows(name) || (new && lists()) {
+        bail!(
+            "refused: this machine follows a herd {name} on {}; pick another name, or leave \
+             {name} out of `follow` in config.toml",
+            joined.url
+        );
+    }
+    Ok(())
 }
 
 /// The members in the authority's ledger, none when it can't be opened.

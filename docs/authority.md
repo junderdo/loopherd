@@ -27,7 +27,8 @@ members' records and sends them through `loopherd host`. The host must stay
 on and awake while other machines use it (see
 [Keep the host up](#keep-the-host-up)).
 
-A machine either hosts an authority or joins one, never both.
+A machine either hosts an authority or joins one, never both. One that
+joins keeps its own herds, [private](#your-own-herds-stay-private).
 
 ## 2. Set where it listens
 
@@ -214,14 +215,69 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   If the page can't check that pairing (no network, a server error, or no
   answer in 10 seconds), it says so above the pairing form, keeps the
   pairing, and offers **Check again**.
-- **Joining refuses** on a machine that has members still running in its
-  own herds (retire them first), and on a machine whose `config.toml` has
-  an `[authority]` table. A host started with only `serve --listen` and no
-  such table isn't caught, so don't run `join` there. Joining another URL
-  replaces the earlier join and says so. `join --host` refuses on a joined
-  machine with unretired members, whichever authority it names.
+- **Without `--device`** a machine keeps the label it has: `config.toml`'s
+  `host`, else the hostname. So a plain `join` never changes the label its
+  running members carry. A `--device` that would change it refuses while
+  unretired members carry it, naming them and the `--device` that works.
+- **Joining refuses**, changing nothing on this machine:
+  - while it has unretired members of herds it follows on another authority,
+    naming them. Its own herds' members don't count, nor members in no herd;
+  - when a herd on the authority has the name of a herd file here. Rename
+    this machine's with `loopherd herd rename`, or leave the other out of
+    [`follow`](#your-own-herds-stay-private). The code is spent by then, so
+    `revoke` the device on the host and `pair` again;
+  - on a machine whose `config.toml` has an `[authority]` table. A host
+    started with only `serve --listen` and no such table isn't caught, so
+    don't run `join` there.
+
+  Joining another URL replaces the earlier join and says so. `join --host`
+  refuses on a joined machine with unretired members of the herds it follows,
+  whichever authority it names.
 - **`serve` refuses on a paired machine**, joined or with `[authority] url`,
   even with `--listen`: a machine reaches one authority or serves its own.
+
+### Your own herds stay private
+
+Joining shares nothing. The herds defined on the machine that joins stay
+private: they go on exactly as before, their members keep running, and nobody
+else sees them ([D508](decisions/D508.md)). Each command goes by the herd it
+names, or its member's:
+
+- **A private herd**, one with a herd file here, runs as on a machine with no
+  authority, and with the authority down too. Its members' reports, hooks and
+  handoffs stay in this machine's state dir, `loopherd host` sends nothing
+  about it, and a request that names it from elsewhere is refused. `init`
+  makes a private herd.
+- **A followed herd**, one another machine publishes, works as
+  [below](#8-read-the-hosts-herds-from-the-joined-machine).
+
+On a machine with herds of its own, a command that names no herd does this:
+
+| Command | What it covers |
+|---|---|
+| `herds`, `status`, `reports`, `stats`, `revive` | This machine's own herds, then the followed ones |
+| `watch`, `view`, `herd upgrade` | This machine's own. Name the followed herds to watch those, in a watch of their own. |
+| `pause --all`, `resume --all` | This machine's own, naming the followed ones left alone |
+
+`follow` in `config.toml` says which of the authority's herds this machine
+follows. Without it, it follows every one; `[]` follows none:
+
+```toml
+follow = ["alpha"]
+```
+
+**Two herds with one name.** `init` and `herd rename` refuse a followed
+herd's name. If a followed herd and a herd file here still come to share one,
+the one this machine had first is used, and `loopherd doctor` fails
+`herd <name> clash`, naming both.
+
+**Two members with one name.** When a private herd and a followed one each
+have a member `pr-7`, a command that names `pr-7` refuses, naming both herds.
+Name it `<herd>/pr-7` to pick one:
+
+```bash
+loopherd tell alpha/pr-7 "rebase on main"
+```
 
 ## 6. List and revoke devices
 
@@ -259,11 +315,7 @@ A machine paired by an older loopherd keeps its token in
 pairing keeps working, and `loopherd doctor` warns until you replace the
 token:
 
-1. On a machine joined without `--host`, quit each member's Claude, then
-   retire it, since `join` refuses while the machine has any; `retire` alone
-   leaves the Claude running with its old sandbox. Start its leads again with
-   `loopherd lead <herd>` after step 5. On a machine that hosts its herds
-   there (`[authority] url`), quit each sandboxed member's Claude and run
+1. On the machine, quit each sandboxed member's Claude and run
    `loopherd revive --name <name>`, so its sandbox hides the new token.
    `restart` keeps the old sandbox.
 2. On the authority, `loopherd authority devices` shows whose machine it is.
@@ -280,7 +332,8 @@ token:
 
 No command undoes a `join`. On the joined machine:
 
-1. Retire the members it runs, and stop its `loopherd host` if one runs.
+1. Retire the members it runs of the herds it follows, and stop its
+   `loopherd host` if one runs. Its own herds' members can stay.
 2. Remove the `authority = "https://â€¦"` line from `config.toml`.
 3. Delete `authority/client.json` and `authority/private/token.json` from
    the same config dir.
@@ -390,6 +443,9 @@ attended member, or an owner, may `tell` it from a joined machine.
 
 ## 8. Read the host's herds from the joined machine
 
+This section is about the herds a joined machine follows. For its own, see
+[Your own herds stay private](#your-own-herds-stay-private).
+
 Once joined, these commands on the joined machine show the host's herds,
 live ([D322](decisions/D322.md)):
 
@@ -496,7 +552,7 @@ time ([D363](decisions/D363.md)):
   again ([D502](decisions/D502.md)).
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
-members of its own while no `loopherd host` runs.
+members of followed herds while no `loopherd host` runs.
 
 `retire`, `release` and `revive` run here for this machine's own members,
 offline too, and queue their writes for `loopherd host` to send
@@ -516,8 +572,8 @@ change herd files, run only on the host, and refuse here, naming the host:
 loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-The others are `view`, `init` and `herd set`, `unset`, `upgrade`, `remove`
-and `rename`.
+The others are `herd set`, `unset`, `upgrade`, `remove` and `rename`, and
+`view` on a machine with no herd of its own.
 
 `read` prints the screen of a member this machine hosts, offline too. A
 member's screen never leaves its host, so for one hosted elsewhere it
@@ -894,9 +950,9 @@ Other machines `join` the same authority as in step 5.
   while the laptop is off. Before that `serve` can't tell it from a laptop
   that is off, and they say `is not connected` and `unreachable since <T>`.
 
-- A machine either hosts herds of its own or runs members of another
-  host's, never both. `join --host` on a joined machine with unretired
-  members refuses, naming them, and changes nothing:
+- A machine that hosts its herds on an authority runs no members of
+  another host's. `join --host` on a joined machine with unretired members of
+  the herds it follows refuses, naming them, and changes nothing:
 
   ```text
   loopherd authority: this machine runs members of https://192.168.1.20:7443's herds: pr-7; retire them before hosting its own herds

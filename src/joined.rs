@@ -213,7 +213,7 @@ impl Place {
     }
 
     /// Whether `config.toml`'s `follow` lets this machine follow `herd`.
-    fn may_follow(&self, herd: &str) -> bool {
+    pub fn may_follow(&self, herd: &str) -> bool {
         self.follow.as_ref().is_none_or(|only| only.contains(herd))
     }
 
@@ -290,6 +290,20 @@ impl Place {
     pub fn clashes(&self, listed: &[String]) -> Vec<String> {
         let clashing = |herd: &&String| self.may_follow(herd) && self.defines(herd);
         listed.iter().filter(clashing).cloned().collect()
+    }
+
+    /// Each name both a herd file here and a herd of the authority's have,
+    /// among those followed and those it now lists as `listed`, sorted.
+    pub fn clashing(&self, listed: &[String]) -> Vec<Clash> {
+        let mut herds: BTreeSet<String> = self.clashes(listed).into_iter().collect();
+        let followed = self.followed_herds().into_iter();
+        herds.extend(followed.filter(|herd| self.defines(herd)));
+        let clash = |herd: String| Clash {
+            file: self.defined_in(&herd),
+            follows: self.follows(&herd),
+            herd,
+        };
+        herds.into_iter().map(clash).collect()
     }
 
     /// The herd file here that defines `herd`, as messages name it.
@@ -397,6 +411,14 @@ impl Place {
     pub fn save(&self, herd: &str, synced: &Synced) -> Result<()> {
         write_replacing(&self.cursor(herd), &serde_json::to_string(synced)?)
     }
+}
+
+/// A herd file here and a herd on the authority with one name between them.
+pub struct Clash {
+    pub herd: String,
+    pub file: PathBuf,
+    /// Whether the followed one came first, so the file is left unused.
+    pub follows: bool,
 }
 
 /// One watcher's cursor per herd: the last `seq` its watch woke on or passed.

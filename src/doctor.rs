@@ -3597,6 +3597,28 @@ pub fn members_host_check(
     })
 }
 
+/// On a machine joined to `url`: a herd of its own and one it follows, or
+/// would, that share a name, of which commands reach only one (D508 item 7).
+pub fn clash_check(url: &str, clash: &crate::joined::Clash) -> Check {
+    let (herd, file) = (&clash.herd, clash.file.display());
+    let unfollow = format!("leave {herd} out of `follow` in config.toml");
+    let (used, fix) = match clash.follows {
+        true => (
+            "the followed one is used, as this machine had it first, and the file is ignored",
+            format!("rename or remove {file}, or {unfollow}"),
+        ),
+        false => (
+            "this machine's own is used, as it had it first, and the authority's isn't followed",
+            format!("loopherd herd rename {herd} <name>, or {unfollow}"),
+        ),
+    };
+    failure(
+        &format!("herd {herd} clash"),
+        format!("{url} has a herd {herd}, and so does this machine, in {file}; {used}"),
+        fix,
+    )
+}
+
 /// On a machine whose `config.toml` serves an authority on `listen`: warns
 /// while its `serve`, per `running`, is down; `None` when it serves none.
 pub fn serve_check(listen: &[std::net::SocketAddr], running: Result<bool>) -> Option<Check> {

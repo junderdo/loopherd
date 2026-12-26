@@ -4311,6 +4311,34 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_host_refuses_a_request_naming_a_private_herd_or_its_member_in_any_log() {
+        use crate::joined::Place;
+        let host = Host::new();
+        let mut requests = joined_as_laptop(&host);
+        // Both herds are defined here; only beta was followed before its file came.
+        let place = Place::of(host.state(), host.state(), Some(&[3; 32]));
+        let state = json!({"herd": {"definition": "repo = \"/r\"\n"}, "ledger": {}});
+        let synced = serde_json::from_value(json!({"cursor": 1, "state": state})).unwrap();
+        place.save("beta", &synced).unwrap();
+        requests.follow(place);
+        for herd in ["alpha", "beta"] {
+            for (n, request) in [note_to("lh-1"), reap_of("lh-1")].into_iter().enumerate() {
+                host.send(herd, &format!("desk-{n}"), to_laptop_as("owner", request));
+            }
+        }
+        assert!(requests.pass(&*host.log, &remote_desk(&host)).is_empty());
+
+        let unfollowed = (
+            2,
+            "refused: this machine doesn't follow herd alpha".to_string(),
+        );
+        assert_eq!(codes(&host, "alpha"), [unfollowed.clone(), unfollowed]);
+        let unknown = (2, "refused: lh-1 isn't a member of herd beta".to_string());
+        assert_eq!(codes(&host, "beta"), [unknown.clone(), unknown]);
+        untouched(&host, "lh-1");
+    }
+
+    #[test]
     fn serve_refuses_an_operators_note_or_reap_by_the_people_it_reads_here() {
         let host = Host::new();
         with_people(&host);

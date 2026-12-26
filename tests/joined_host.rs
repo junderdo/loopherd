@@ -89,6 +89,16 @@ impl Laptop {
         laptop
     }
 
+    /// Marks the fold as a finished sync leaves it, so listings show it with the authority down.
+    fn synced(self) -> Laptop {
+        let key: [u8; 32] = Sha256::digest(URL).into();
+        let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let synced = self.state().join("authority/synced");
+        fs::create_dir_all(&synced).unwrap();
+        fs::write(synced.join(prefix), "2026-12-19T10:00:00Z").unwrap();
+        self
+    }
+
     /// The fold of herd `alpha` as a later sync leaves it, with `members`.
     fn sync_members(&self, members: Value) {
         let key: [u8; 32] = Sha256::digest(URL).into();
@@ -1227,9 +1237,14 @@ fn ran(laptop: &Laptop, args: &[&str]) -> (String, String, Option<i32>) {
     let cut = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes).replace(&root, "ROOT");
         let words = text.split_inclusive(char::is_whitespace);
-        let timeless = words.map(|word| match word.contains("202") && word.contains(':') {
-            true => "TIME ",
-            false => word,
+        let mut waited = false;
+        let timeless = words.map(|word| match word {
+            _ if std::mem::take(&mut waited) => "SECS ",
+            word if word.contains("202") && word.contains(':') => "TIME ",
+            word => {
+                waited = word.starts_with("\"so_far_secs\"");
+                word
+            }
         });
         timeless.collect::<String>()
     };
@@ -1297,4 +1312,316 @@ fn a_private_herds_commands_run_as_on_an_embedded_machine_with_the_authority_dow
     same(&["herd", "remove", "ours"]);
 
     assert_eq!(authority_files(&joined), before);
+}
+
+#[test]
+fn a_private_herds_lead_starts_and_its_worker_restarts_as_on_an_embedded_machine() {
+    let joined = with_a_private_herd(json!({}));
+    let embedded = embedded_with_the_herd();
+    let before = authority_files(&joined);
+    for laptop in [&joined, &embedded] {
+        laptop.define(
+            "mine",
+            "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"off\"\n",
+        );
+        laptop.make_repo_with_origin();
+    }
+    let same = |args: &[&str]| {
+        let (here, there) = (ran(&joined, args), ran(&embedded, args));
+        assert_eq!(here, there, "{args:?}");
+        here
+    };
+
+    let (out, err, code) = same(&["lead", "mine"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let lead = &joined.ledger()["lead-mine"];
+    assert_eq!(lead["herd"], "mine", "{lead}");
+    assert_eq!(lead["host"], embedded.ledger()["lead-mine"]["host"]);
+
+    same(&["add", "mine", "pr", "7"]);
+    for laptop in [&joined, &embedded] {
+        let handoffs = laptop.state().join("handoffs/pr-7");
+        fs::create_dir_all(&handoffs).unwrap();
+        fs::write(handoffs.join("handoff.md"), "step 3\n").unwrap();
+    }
+    let (_, err, _) = same(&["restart", "pr-7"]);
+    assert!(!err.contains("runs on the herd's host"), "{err}");
+    assert_eq!(authority_files(&joined), before);
+}
+
+/// A laptop with a member `name` of its private herd `mine` in its ledger,
+/// labelled as one started while `config.toml` named this host is.
+fn with_a_private_member(desktop_members: Value, name: &str) -> Laptop {
+    let laptop = with_a_private_herd(desktop_members);
+    let mut member = laptop_lead(Value::Null);
+    for (key, value) in [
+        ("name", json!(name)),
+        ("role", Value::Null),
+        ("herd", json!("mine")),
+        ("session_id", json!("s-mine")),
+        ("pane_id", json!("w1:p9")),
+    ] {
+        member[key] = value;
+    }
+    fs::create_dir_all(laptop.state()).unwrap();
+    fs::write(
+        laptop.state().join("ledger.json"),
+        json!({name: member}).to_string(),
+    )
+    .unwrap();
+    laptop
+}
+
+fn said(out: &Output) -> (String, String, Option<i32>) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    (text(&out.stdout), text(&out.stderr), out.status.code())
+}
+
+#[test]
+fn a_private_members_reports_and_hooks_never_enter_the_outbox_beside_a_followed_herds() {
+    let laptop = with_a_private_member(json!({}), "my-1");
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    assert!(!laptop.outbox().is_empty());
+
+    let in_member = [("HERDR_PANE_ID", "w1:p9")];
+    succeeded(&laptop.run_in(
+        &in_member,
+        &["report", "--kind", "done", "secret-words"],
+        "",
+    ));
+    let stop = json!({
+        "session_id": "s-mine", "hook_event_name": "Stop", "stop_hook_active": false,
+        "background_tasks": [], "session_crons": [],
+    });
+    succeeded(&laptop.run_in(&in_member, &["stop-hook"], &stop.to_string()));
+    succeeded(&laptop.run(&["report", "--as", "pr-7", "--kind", "done", "for-all"], ""));
+
+    let (out, _, _) = said(&laptop.run(&["reports", "my-1", "--all"], ""));
+    assert!(out.contains("secret-words"), "{out}");
+    let shared = |path: &PathBuf| path.starts_with(laptop.state().join("authority"));
+    let files = laptop.files().into_iter().filter(|(path, _)| shared(path));
+    let mut outbox = String::new();
+    for (path, bytes) in files {
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        for private in ["secret-words", "my-1", "s-mine", "\"mine\""] {
+            assert!(!text.contains(private), "{private} in {}", path.display());
+        }
+        assert!(!path.ends_with("mine.jsonl") && !path.ends_with("mine.queued"));
+        outbox += &text;
+    }
+    assert!(outbox.contains("for-all"));
+}
+
+#[test]
+fn a_member_in_both_a_private_and_a_followed_herd_is_refused_unless_its_herd_is_named() {
+    let laptop = with_a_private_member(desktop_member("pr-1"), "pr-1");
+    let herdr = herdr_showing("pr-1").replace("w1:p1", "w1:p9");
+    let herdr = herdr.replace("\"s1\"", "\"s-mine\"");
+    fakes::executable(&laptop.bin().join("herdr"), herdr);
+
+    let commands: [&[&str]; 8] = [
+        &["read"],
+        &["tell"],
+        &["prompt"],
+        &["retire"],
+        &["release"],
+        &["restart"],
+        &["reports"],
+        &["revive", "--name"],
+    ];
+    for command in commands {
+        let mut args = command.to_vec();
+        args.push("pr-1");
+        if command == ["tell"] {
+            args.push("hi");
+        }
+        let (out, err, code) = said(&laptop.run(&args, ""));
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{args:?}: {err}");
+        assert!(
+            err.contains("both mine, ") && err.contains(" and alpha, "),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("mine/pr-1 or alpha/pr-1"), "{args:?}: {err}");
+    }
+
+    let own = laptop.run(&["read", "mine/pr-1"], "");
+    succeeded(&own);
+    assert_eq!(said(&own).0, "running the tests\n");
+    let (_, err, code) = said(&laptop.run(&["read", "alpha/pr-1"], ""));
+    assert!(
+        err.contains("pr-1 runs on desktop.invalid; run it there"),
+        "{err}"
+    );
+    assert_eq!(code, Some(1));
+    let (_, err, code) = said(&laptop.run(&["read", "gamma/pr-1"], ""));
+    assert!(err.contains("herd gamma has no member pr-1 here"), "{err}");
+    assert_eq!(code, Some(1));
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows, so nothing reads the last sync
+#[test]
+fn a_listing_that_names_no_herd_shows_this_machines_own_then_the_followed_ones() {
+    let both = with_a_private_herd(desktop_member("pr-1")).synced();
+    let (own, followed) = (
+        embedded_with_the_herd(),
+        Laptop::new(desktop_member("pr-1")).synced(),
+    );
+    for laptop in [&both, &followed] {
+        hide_token(laptop);
+    }
+    for laptop in [&both, &own] {
+        succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+        succeeded(&laptop.run(&["report", "--as", "pr-7", "--kind", "done", "up"], ""));
+    }
+
+    for args in [&["herds"][..], &["status"], &["reports"], &["stats"]] {
+        let (all, _, code) = ran(&both, args);
+        let (mine, _, own_code) = ran(&own, args);
+        let (theirs, err, their_code) = ran(&followed, args);
+        assert!(!mine.is_empty(), "{args:?}");
+        assert!(!theirs.is_empty() || args == ["reports"], "{args:?}: {err}");
+        assert_eq!(all, mine + &theirs, "{args:?}");
+        assert_eq!(code, own_code.max(their_code), "{args:?}");
+    }
+    let json = |laptop: &Laptop| -> Value {
+        serde_json::from_str(&said(&laptop.run(&["status", "--json"], "")).0).unwrap()
+    };
+    let names = |status: Value| -> Vec<String> {
+        let herds = status["herds"].as_array().unwrap().clone();
+        let name = |herd: &Value| herd["name"].as_str().unwrap().to_string();
+        herds.iter().map(name).collect()
+    };
+    assert_eq!(names(json(&both)), ["mine", "alpha"]);
+    assert_eq!(names(json(&followed)), ["alpha"]);
+}
+
+#[test]
+fn a_watch_that_names_no_herd_covers_this_machines_own_and_one_cant_mix_the_two() {
+    let (joined, embedded) = (
+        with_a_private_herd(desktop_member("pr-1")),
+        embedded_with_the_herd(),
+    );
+    for laptop in [&joined, &embedded] {
+        succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+        succeeded(&laptop.run(&["report", "--as", "pr-7", "--kind", "done", "up"], ""));
+        let settings = laptop.root.path().join(".claude/settings.json");
+        let settings = settings.to_str().unwrap();
+        succeeded(&laptop.run(&["install-hook", "--settings", settings], ""));
+    }
+    let args = ["watch", "--timeout", "2"];
+    let woke = ran(&joined, &args);
+    assert_eq!(woke, ran(&embedded, &args));
+    assert!(woke.0.contains("pr-7"), "{woke:?}");
+
+    let (_, err, code) = said(&joined.run(&["watch", "mine", "alpha", "--timeout", "1"], ""));
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("this machine's own herds (mine) and the others (alpha)"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows, so nothing reads the last sync
+#[test]
+fn follow_says_which_of_the_authoritys_herds_this_machine_follows() {
+    let laptop = with_a_private_herd(desktop_member("pr-1")).synced();
+    hide_token(&laptop);
+    let config = laptop.config().join("config.toml");
+    let joined = fs::read_to_string(&config).unwrap();
+
+    for (follow, followed) in [
+        ("", true),
+        ("follow = [\"alpha\"]\n", true),
+        ("follow = [\"beta\"]\n", false),
+        ("follow = []\n", false),
+    ] {
+        fs::write(&config, format!("{follow}{joined}")).unwrap();
+        for args in [&["herds"][..], &["status", "--json"]] {
+            let (out, err, _) = ran(&laptop, args);
+            assert!(out.contains("mine"), "{follow} {args:?}: {out}{err}");
+            assert_eq!(out.contains("alpha"), followed, "{follow} {args:?}: {out}");
+        }
+        let (_, err, code) = ran(&laptop, &["lead", "alpha", "--dry-run"]);
+        assert_eq!(code, Some(1));
+        assert_eq!(
+            err.contains("alpha has no [lead]"),
+            followed,
+            "{follow}: {err}"
+        );
+        let (out, err, _) = ran(&laptop, &["pause", "--all"]);
+        assert!(!out.contains("alpha"), "{follow}: {out}");
+        assert_eq!(err.contains("alpha"), followed, "{follow}: {err}");
+        assert!(
+            laptop.state().join("paused/mine").exists(),
+            "{follow}: {err}"
+        );
+        assert!(!laptop.state().join("paused/alpha").exists());
+        ran(&laptop, &["resume", "--all"]);
+        assert!(!laptop.state().join("paused/mine").exists(), "{follow}");
+    }
+}
+
+#[test]
+fn init_and_rename_refuse_a_followed_herds_name() {
+    let laptop = with_a_private_herd(json!({}));
+    laptop.make_repo_with_origin();
+    let repo = laptop.repo();
+    let init = |herd: &str| {
+        let mut command = laptop.loopherd();
+        command.args([
+            "init",
+            "--herd",
+            herd,
+            "--tracker",
+            "local",
+            "--check",
+            "true",
+        ]);
+        command.current_dir(&repo).stdin(Stdio::null());
+        said(&command.output().unwrap())
+    };
+
+    let (_, err, code) = init("alpha");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&format!("this machine follows a herd alpha on {URL}")),
+        "{err}"
+    );
+    assert!(!laptop.config().join("herds/alpha.toml").exists());
+
+    let (_, err, code) = said(&laptop.run(&["herd", "rename", "mine", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&format!("this machine follows a herd alpha on {URL}")),
+        "{err}"
+    );
+    assert!(laptop.config().join("herds/mine.toml").exists());
+
+    // One repo's second herd takes more than a name.
+    succeeded(&laptop.run(&["herd", "remove", "mine"], ""));
+    let (out, err, code) = init("fresh");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(laptop.config().join("herds/fresh.toml").exists());
+}
+
+#[test]
+fn a_herd_file_made_after_the_herd_it_shares_a_name_with_was_followed_is_left_unused() {
+    let laptop = Laptop::new(desktop_member("pr-1")).synced();
+    laptop.define("alpha", "");
+
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    assert_eq!(laptop.ledger()["pr-7"]["host"], "laptop");
+    assert!(!laptop.outbox().is_empty());
+    let (out, _, code) = said(&laptop.run(&["doctor", "--json"], ""));
+    let checks: Value = serde_json::from_str(&out).unwrap();
+    let all = checks["checks"].as_array().unwrap();
+    let clash = all.iter().find(|c| c["name"] == "herd alpha clash");
+    let clash = clash.unwrap_or_else(|| panic!("no clash in {out}"));
+    assert_eq!(clash["status"], "failure");
+    let detail = clash["detail"].as_str().unwrap();
+    let file = laptop.config().join("herds/alpha.toml");
+    assert!(detail.contains(URL), "{detail}");
+    assert!(detail.contains(&file.display().to_string()), "{detail}");
+    assert!(detail.contains("the followed one is used"), "{detail}");
+    assert_eq!(code, Some(1));
 }

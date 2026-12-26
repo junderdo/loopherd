@@ -1821,6 +1821,39 @@ fn a_join_with_no_device_never_changes_the_label_private_members_carry_or_lack()
 }
 
 #[test]
+fn a_join_whose_device_would_change_the_label_private_members_carry_refuses_naming_them() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let pin = super::hex(&running.fingerprint());
+    let laptop = TempDir::new().unwrap();
+    let config = laptop.path().join("config.toml");
+    std::fs::write(&config, "host = \"desk-2\"\n").unwrap();
+    define_herd(laptop.path(), "alpha");
+    let join = |members: &BTreeMap<String, AgentRecord>, code: &str, device: &str| {
+        let device = Some(device);
+        let config = laptop.path();
+        joining_named(&running, config, members, code, false, Some(&pin), device)
+    };
+    let mut live = live_in(&["alpha", "loner"], Some("desk-2"));
+    live.get_mut("loner-1").unwrap().herd = None;
+
+    let (joined, said) = join(&live, "", "laptop-2");
+
+    assert_eq!(
+        format!("{:#}", joined.unwrap_err()),
+        "joining as laptop-2 would leave this machine's unretired members on desk-2 looking \
+         hosted elsewhere: alpha-1, loner-1; retire them, or join with --device desk-2"
+    );
+    assert_eq!(said, "");
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "host = \"desk-2\"\n"
+    );
+    let (joined, _) = join(&live, &typed_code(&dir), "desk-2");
+    joined.unwrap();
+}
+
+#[test]
 fn a_join_refuses_while_members_of_herds_followed_on_another_authority_run_here() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
