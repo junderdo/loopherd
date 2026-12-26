@@ -226,6 +226,33 @@ test("a herd re-created under the same name starts unread, and can be read", () 
   assert.equal(page.unread().hidden, true);
 });
 
+test("a reply read in one tab stays read after a tab that is behind saves", () => {
+  const stored = new Map();
+  const [ahead, behind] = [load(stored), load(stored)];
+  const earlier = [herd("alpha", { replies: [reply(2, at(2))] }), herd("beta", { replies: [reply(1, at(1))] })];
+  const later = [herd("alpha", { replies: [reply(2, at(2)), reply(3, at(3))] }), herd("beta")];
+  behind.render(earlier);
+  ahead.render(later);
+  ahead.showReplies();
+  behind.showReplies();
+  const reloaded = load(stored);
+  reloaded.render([later[0], earlier[1]]);
+  assert.equal(reloaded.unread().hidden, true, "alpha as read in one tab, beta as read in the other");
+});
+
+test("a tab that read a herd before it was re-created leaves the new herd's replies read", () => {
+  const stored = new Map();
+  const [old, fresh] = [load(stored), load(stored)];
+  old.render([herd("alpha", { replies: [reply(90, at(2))] })]);
+  const recreated = [herd("alpha", { replies: [reply(3, at(9))] })];
+  fresh.render(recreated);
+  fresh.showReplies();
+  old.showReplies();
+  const reloaded = load(stored);
+  reloaded.render(recreated);
+  assert.equal(reloaded.unread().hidden, true);
+});
+
 test("a draft outlives updates and page loads, and the box being typed in stays in place", () => {
   const stored = new Map();
   const page = load(stored);
