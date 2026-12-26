@@ -339,7 +339,7 @@ mod tests {
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herd::Paths;
     use crate::herd_log::InProcessLog;
-    use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
+    use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr, FakeSubscriber};
     use crate::ledger::Process;
     use crate::process::Procs;
     use crate::subagent_view::screens::MAIN_VIEW;
@@ -892,8 +892,10 @@ mod tests {
     /// member pr-9, and has a private herd `topsecret`, with a live member
     /// my-1 in pr-9's pane and a retired pr-7, while each of `asked`, a herd
     /// and a request, waits in the authority's log. Returns the answers, code
-    /// and message, by herd, and the laptop's ledger after.
+    /// and message, by herd, and the laptop's ledger after. The desktop runs
+    /// `theirs`, members of alpha.
     fn answers_of_a_host_with_a_private_herd(
+        theirs: &[&str],
         asked: &[(&str, Value)],
     ) -> (
         Vec<(String, i64, String)>,
@@ -915,6 +917,16 @@ mod tests {
             let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
             log.append(herd, "authority:sync-1", defined).unwrap();
         }
+        for name in theirs {
+            let record = json!({
+                "name": name, "pane_id": "w1:p1", "session_id": null, "repo": repo,
+                "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "desk",
+            });
+            let set = json!({"kind": "ledger.member_set", "member": name, "record": record});
+            log.append("alpha", &format!("desk:set-{name}"), set)
+                .unwrap();
+        }
         for (n, (herd, request)) in asked.iter().enumerate() {
             let mut request = request.clone();
             request["kind"] = json!("request");
@@ -922,6 +934,9 @@ mod tests {
             request["actor"] = json!({"person": "p-olive", "device": "desk", "role": "owner"});
             log.append(herd, &format!("desk:{n}"), request).unwrap();
         }
+        let herdr = FakeHerdr::new(&[("w9", "desk")]);
+        let pane = herdr.add_tab("w9", "my-1", &repo, false);
+        let herdr = herdr.with_live_agent(Some("my-1"), None, &pane);
         let mut stores = EmbeddedAuthority::new(&state, Some(&config));
         for (name, herd, retired) in [
             ("pr-9", "alpha", false),
@@ -929,14 +944,13 @@ mod tests {
             ("pr-7", "topsecret", true),
         ] {
             let record = serde_json::from_value(json!({
-                "name": name, "pane_id": PANE, "session_id": null, "repo": repo,
+                "name": name, "pane_id": pane, "session_id": null, "repo": repo,
                 "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
                 "created": "2026-12-19T00:00:00Z", "herd": herd, "host": "laptop",
-                "retired": retired,
+                "retired": retired, "socket": FAKE_SOCKET,
             }));
             stores.ledger_mut().record(record.unwrap()).unwrap();
         }
-        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_live_agent(Some("my-1"), None, PANE);
         let paths = Paths::under(root.path());
         let host = MembersHost {
             log: log.clone(),
@@ -974,7 +988,8 @@ mod tests {
     fn a_members_host_refuses_a_request_in_the_log_of_a_herd_it_doesnt_follow() {
         let retire = json!({"verb": "retire", "member": "my-1", "close": false, "force": true});
 
-        let (answers, ledger) = answers_of_a_host_with_a_private_herd(&[("topsecret", retire)]);
+        let (answers, ledger) =
+            answers_of_a_host_with_a_private_herd(&[], &[("topsecret", retire)]);
 
         let refusal = "refused: this machine doesn't follow herd topsecret";
         assert_eq!(answers, [("topsecret".into(), 2, refusal.into())]);
@@ -994,7 +1009,7 @@ mod tests {
         ]
         .map(|request| ("alpha", request));
 
-        let (answers, ledger) = answers_of_a_host_with_a_private_herd(&asked);
+        let (answers, ledger) = answers_of_a_host_with_a_private_herd(&[], &asked);
 
         assert_eq!(answers.len(), asked.len(), "{answers:#?}");
         for (_, _, message) in &answers {
@@ -1012,5 +1027,17 @@ mod tests {
             "{answers:#?}"
         );
         assert!(ledger["pr-9"].retired && !ledger["my-1"].retired);
+    }
+
+    #[test]
+    fn an_answer_keeps_a_private_members_name_that_a_followed_herds_member_elsewhere_has_too() {
+        let retire = json!({"verb": "retire", "member": "pr-9", "close": true, "force": true});
+
+        let (answers, _) = answers_of_a_host_with_a_private_herd(&["my-1"], &[("alpha", retire)]);
+
+        assert!(
+            answers[0].2.contains("pane belongs to my-1"),
+            "{answers:#?}"
+        );
     }
 }
