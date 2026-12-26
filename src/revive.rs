@@ -193,6 +193,7 @@ pub fn revive(
             ..
         } = &outcome
         {
+            let now = SystemTime::now();
             let restarted = ledger.update(&record.name, &mut |current| {
                 if let (Some(here), Some(there)) = (&here, &current.socket)
                     && !same_dir(here, there)
@@ -219,6 +220,9 @@ pub fn revive(
                 current.process = None;
                 current.unsandboxed = unsandboxed.clone();
                 current.sockets_unblocked = sockets_unblocked.clone();
+                if current.attended.is_some() {
+                    current.restarted_at = Some(humantime::format_rfc3339_nanos(now).to_string());
+                }
                 if let Some(args) = lead_args {
                     current.claude_args = args.clone();
                 }
@@ -237,7 +241,7 @@ pub fn revive(
                     if let Err(e) = restart::forget_clear(&*req.mailboxes, &record.name) {
                         warnings.push(format!("a timed-out restart's /clear stays noted: {e:#}"));
                     }
-                    match ledger.started(&*req.mailboxes, &record.name, SystemTime::now(), true) {
+                    match ledger.started(&*req.mailboxes, &record.name, now, true) {
                         Ok(uncleared) => warnings.extend(uncleared),
                         Err(e) => warnings.push(format!("no start entry in its mailbox: {e:#}")),
                     }
@@ -1835,6 +1839,7 @@ mod tests {
             process: None,
             role: None,
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,
@@ -3491,6 +3496,29 @@ mod tests {
             )
         );
         assert_eq!(ledger.0.0["a"].pane_id, "w1:p1");
+    }
+
+    #[test]
+    fn a_revive_records_when_it_restarted_an_attended_member() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = herdr();
+        let mut ledger = crate::ledger::NoMailbox(ledger([
+            AgentRecord {
+                attended: Some(Default::default()),
+                ..record("a", cwd.path())
+            },
+            record("b", cwd.path()),
+        ]));
+        let before = SystemTime::now();
+
+        revive(&herdr, &herdr_server(), &mut ledger, &request(), &|s| {
+            s.to_string()
+        })
+        .unwrap();
+
+        let at = ledger.0.0["a"].restarted_at.as_deref().unwrap();
+        assert!(humantime::parse_rfc3339(at).unwrap() >= before, "{at}");
+        assert_eq!(ledger.0.0["b"].restarted_at, None);
     }
 
     #[test]
