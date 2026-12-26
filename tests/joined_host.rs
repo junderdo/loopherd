@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use brokers::Broker;
@@ -188,7 +189,13 @@ impl Laptop {
             .spawn()
             .unwrap();
         feed_stdin(child.stdin.take().unwrap(), stdin.as_bytes());
-        child.wait_with_output().unwrap()
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || ended.send(child.wait_with_output()));
+        // Under nextest's own limit, whose report can't say which command hung.
+        match end.recv_timeout(Duration::from_secs(120)) {
+            Ok(out) => out.unwrap(),
+            Err(_) => panic!("{args:?} was still running after 120s"),
+        }
     }
 
     fn loopherd(&self) -> Command {
@@ -197,6 +204,8 @@ impl Laptop {
             .env_clear()
             .envs(fakes::base_env())
             .env("HOME", self.root.path())
+            // Windows takes the home from USERPROFILE, the real one.
+            .env("CLAUDE_CONFIG_DIR", self.root.path().join(".claude"))
             .env("LOOPHERD_CONFIG_DIR", self.config())
             .env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("HERDR_SOCKET_PATH", "/run/laptop/herdr.sock")
@@ -1232,10 +1241,16 @@ esac
 
 /// What `args` print and exit with on `laptop`, its own paths and the times cut out.
 fn ran(laptop: &Laptop, args: &[&str]) -> (String, String, Option<i32>) {
-    let out = laptop.run(args, "");
+    printed(laptop, &laptop.run(args, ""))
+}
+
+/// What `out` holds, `laptop`'s own paths and the times cut out.
+fn printed(laptop: &Laptop, out: &Output) -> (String, String, Option<i32>) {
     let root = laptop.root.path().display().to_string();
     let cut = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes).replace(&root, "ROOT");
+        // Git spells a Windows path with forward slashes.
+        let text = text.replace(&root.replace('\\', "/"), "ROOT");
         let words = text.split_inclusive(char::is_whitespace);
         let mut waited = false;
         let timeless = words.map(|word| match word {
@@ -1249,6 +1264,29 @@ fn ran(laptop: &Laptop, args: &[&str]) -> (String, String, Option<i32>) {
         timeless.collect::<String>()
     };
     (cut(&out.stdout), cut(&out.stderr), out.status.code())
+}
+
+/// What `loopherd view` prints and exits with where it has no terminal. Given
+/// one, even with its stdin and stdout piped, it opens there and stays.
+fn view_without_a_terminal(laptop: &Laptop) -> (String, String, Option<i32>) {
+    let mut command = laptop.loopherd();
+    command.arg("view").stdin(Stdio::null());
+    #[cfg(unix)]
+    // SAFETY: setsid is async-signal-safe; a new session has no controlling terminal.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x8;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    printed(laptop, &command.output().unwrap())
 }
 
 #[test]
@@ -1283,7 +1321,9 @@ fn a_private_herds_commands_run_as_on_an_embedded_machine_with_the_authority_dow
     same(&["tell", "pr-7", "hello"]);
     same(&["prompt", "pr-7"]);
     same(&["restart", "pr-7"]);
-    same(&["view"]);
+    let view = view_without_a_terminal(&joined);
+    assert_eq!(view, view_without_a_terminal(&embedded));
+    assert!(!view.1.contains("runs on the herd's host"), "{view:?}");
     for laptop in [&joined, &embedded] {
         fakes::executable(&laptop.bin().join("herdr"), HERDR);
     }
@@ -1619,7 +1659,7 @@ fn a_herd_file_made_after_the_herd_it_shares_a_name_with_was_followed_is_left_un
     let clash = clash.unwrap_or_else(|| panic!("no clash in {out}"));
     assert_eq!(clash["status"], "failure");
     let detail = clash["detail"].as_str().unwrap();
-    let file = laptop.config().join("herds/alpha.toml");
+    let file = laptop.config().join("herds").join("alpha.toml");
     assert!(detail.contains(URL), "{detail}");
     assert!(detail.contains(&file.display().to_string()), "{detail}");
     assert!(detail.contains("the followed one is used"), "{detail}");

@@ -2695,7 +2695,7 @@ fn a_herd_of_the_authoritys_made_after_one_here_of_its_name_isnt_followed_and_do
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
     std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
-    let file = laptop.config().join("herds/beta.toml");
+    let file = laptop.config().join("herds").join("beta.toml");
     std::fs::write(&file, "repo = \"/laptops\"\n").unwrap();
     std::fs::write(desktop.config().join("herds/beta.toml"), "repo = \"/r\"\n").unwrap();
 
