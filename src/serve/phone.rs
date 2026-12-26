@@ -11,6 +11,7 @@ use super::http::Failure;
 use super::socket::Hosts;
 use super::trust::{Holder, Role, Trust};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
+use crate::herd_state::mailboxes::{self, Asks};
 use crate::host_loop::requests::{Answerer, LastPublishers, Request, Writer, answers};
 use crate::keeper::Roster;
 use crate::shepherd_mail;
@@ -171,13 +172,12 @@ fn herd_view(name: &str, state: &Value, herd_host: Option<&str>) -> Value {
         if record["retired"] == true {
             continue;
         }
-        let mut question = None;
+        let mut question = mailboxes::cut_question(state, member).map(|(_, asked)| asked);
         for entry in &entries {
-            match entry["kind"].as_str().unwrap_or_default() {
-                "question" => question = Some(entry),
-                "answered" | "start" => question = None,
-                kind if REPORT_KINDS.contains(&kind) => question = None,
-                _ => {}
+            match mailboxes::asks(entry) {
+                Asks::Opens => question = Some(entry),
+                Asks::Closes => question = None,
+                Asks::Neither => {}
             }
         }
         members.push(json!({

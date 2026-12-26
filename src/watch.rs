@@ -3213,7 +3213,8 @@ fn stop_wakes(mailbox: &Mailbox, quiet: bool) -> Vec<String> {
             | Body::Moved {}
             | Body::Usage { .. }
             | Body::SubagentStart(_)
-            | Body::SubagentStop(_) => None,
+            | Body::SubagentStop(_)
+            | Body::Missing { .. } => None,
             Body::Stop(Stop {
                 error: Some(error), ..
             }) => {

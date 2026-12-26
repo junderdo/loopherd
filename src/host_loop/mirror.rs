@@ -436,7 +436,7 @@ mod tests {
     fn snapshot_is_the_stores(desk: &Desk) {
         let state = desk.log.snapshot("alpha").unwrap().state;
         let observed = herd_state::observe(&desk.authority, "alpha", desk.dir.path()).unwrap();
-        assert_eq!(Value::Object(state.as_object().unwrap().clone()), {
+        assert_eq!(herd_state::mailboxes::uncounted(&state), {
             let mut observed = observed;
             observed["panes"] = state["panes"].clone();
             observed
@@ -580,6 +580,78 @@ mod tests {
             )]
         );
         snapshot_is_the_stores(&desk);
+    }
+
+    fn done(text: &str) -> Entry {
+        Entry::new(std::time::UNIX_EPOCH, Body::Done { text: text.into() })
+    }
+
+    #[test]
+    fn a_cut_mailbox_is_published_no_further_until_an_entry_comes_and_its_file_stays_whole() {
+        let mut desk = Desk::new().with_member("ann");
+        let sent = desk.after(|a| {
+            for n in 0..510 {
+                a.mailboxes().append("ann", &done(&n.to_string())).unwrap();
+            }
+        });
+        let cut = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(cut["mailbox_cuts"]["ann"]["start"], 10);
+        assert!(sent.len() >= 510, "{}", sent.len());
+
+        assert_eq!(desk.after(|_| {}), []);
+        let one = desk.after(|a| a.mailboxes().append("ann", &done("510")).unwrap());
+
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!(one[0].1["index"], 510);
+        let (held, _) = desk.authority.mailboxes().history("ann").unwrap();
+        assert_eq!(held.len(), 511);
+        assert_eq!(held[0], done("0"));
+    }
+
+    /// Folds mailboxes as loopherd did before they had limits.
+    fn unlimited(state: &mut Value, event: &crate::herd_log::Event) {
+        if !state.is_object() {
+            *state = herd_state::empty();
+            let stores = state.as_object_mut().unwrap();
+            stores.remove("mailbox_cuts");
+            stores.remove("mailbox_sizes");
+        }
+        let member = event.body["member"].as_str().unwrap();
+        match event.body["kind"].as_str().unwrap() {
+            "ledger.member_set" => state["ledger"][member] = event.body["record"].clone(),
+            _ if state["mailboxes"][member].is_null() => {
+                state["mailboxes"][member] = json!([event.body["entry"]])
+            }
+            _ => {
+                let entries = state["mailboxes"][member].as_array_mut().unwrap();
+                entries.push(event.body["entry"].clone());
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_from_before_the_limits_is_cut_whether_or_not_it_was_compacted() {
+        for compacted in [0, 560] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let log = crate::serve::JournaledLog::open(dir.path(), unlimited).unwrap();
+                let set = json!({"kind": "ledger.member_set", "member": "ann", "record": {"name": "ann"}});
+                log.append("alpha", "authority:adopt-1", set).unwrap();
+                for index in 0..600 {
+                    let body = json!({"kind": "mailbox.appended", "member": "ann", "index": index, "entry": done(&index.to_string())});
+                    let id = format!("authority:sync-{index}");
+                    log.append("alpha", &id, body).unwrap();
+                }
+                log.compact("alpha", compacted).unwrap();
+            }
+
+            let log = crate::serve::JournaledLog::open(dir.path(), herd_state::fold).unwrap();
+            let state = log.snapshot("alpha").unwrap().state;
+
+            assert_eq!(state["mailbox_cuts"], json!({"ann": {"start": 100}}));
+            assert_eq!(state["mailboxes"]["ann"].as_array().unwrap().len(), 500);
+            assert_eq!(state["mailboxes"]["ann"][0]["text"], "100");
+        }
     }
 
     #[test]

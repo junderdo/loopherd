@@ -2,6 +2,8 @@
 //! from their logs, keeping its own cursors, and leaves the herds' host work
 //! to the desktop.
 
+mod copies;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -308,20 +310,24 @@ fn lock_briefly(path: &Path) -> Result<Lock> {
     Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
-/// A herd's state caught up from `synced`, or from a snapshot when there is
-/// none or the log refuses its cursor as another history's or compacted past.
-pub fn catch_up(log: &dyn HerdLog, herd: &str, synced: Option<Synced>) -> Result<Synced, LogError> {
+/// A herd's state caught up from `synced`, with the events that took, or from
+/// a snapshot when there is none or the log refuses its cursor as another
+/// history's or compacted past.
+fn catch_up(
+    log: &dyn HerdLog,
+    herd: &str,
+    synced: Option<Synced>,
+) -> Result<(Synced, Vec<Event>), LogError> {
+    let snapshot = || Ok((log.snapshot(herd)?.into(), vec![]));
     let Some(mut synced) = synced else {
-        return log.snapshot(herd).map(Synced::from);
+        return snapshot();
     };
     match log.read_after(herd, synced.cursor) {
         Ok(events) => {
             events.iter().for_each(|event| synced.apply(event));
-            Ok(synced)
+            Ok((synced, events))
         }
-        Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => {
-            log.snapshot(herd).map(Synced::from)
-        }
+        Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => snapshot(),
         Err(e) => Err(e),
     }
 }
@@ -476,13 +482,15 @@ impl JoinedAuthority {
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
             let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
             let read = || format!("read {herd} from the authority");
-            let mut synced = catch_up(&*log, &herd, stored).with_context(read)?;
+            let (mut synced, events) = catch_up(&*log, &herd, stored).with_context(read)?;
             if synced.publisher.is_none() {
                 let found = requests::last_publisher(&*log, &herd).with_context(read)?;
                 // A compaction may have dropped the events that named it.
                 synced.publisher = found.or(known);
             }
             synced.self_hosted = listing.self_hosted;
+            // First, as these events aren't read again once the cursor is saved.
+            self.place.copy_mailboxes(&events, &synced)?;
             self.place.save(&herd, &synced)?;
             herds.insert(herd, synced);
         }
@@ -494,9 +502,6 @@ impl JoinedAuthority {
             )
         });
         self.rebuild()?;
-        for synced in self.herds.values() {
-            copy_mailboxes(&self.place.mailboxes, &synced.state["mailboxes"])?;
-        }
         Ok(unsaved)
     }
 
@@ -548,6 +553,20 @@ impl JoinedAuthority {
     /// The device that publishes `herd`, unless the authority's own `serve` does.
     fn publishing_device(&self, herd: &str) -> Option<&str> {
         self.herds.get(herd)?.publishing_device()
+    }
+
+    /// The entries of `herd`'s members that syncs past event `seq` found cut
+    /// before they were copied here, each a `missing` one, by member.
+    fn missing_since(&self, herd: &str, seq: u64) -> Result<Vec<(String, Entry)>> {
+        let mut missing = vec![];
+        let members = self.ledger.entries.iter();
+        for (name, _) in members.filter(|(_, r)| r.herd.as_deref() == Some(herd)) {
+            let (entries, _) = self.mailboxes.history(name)?;
+            let found =
+                |e: &Entry| matches!(e.body, Body::Missing { seq: found, .. } if found > seq);
+            missing.extend(entries.into_iter().filter(found).map(|e| (name.clone(), e)));
+        }
+        Ok(missing)
     }
 
     /// What every herd's fold holds of its members' hosts.
@@ -832,38 +851,6 @@ pub fn url_host(url: &str) -> &str {
         .rsplit_once(':')
         .map_or(host_port, |(host, _)| host);
     host.trim_start_matches('[').trim_end_matches(']')
-}
-
-/// Brings each member's mailbox file in `dir` in step with the fold's,
-/// appending when the file is the start of it so the cursors into it stay
-/// good, and rewriting it otherwise.
-fn copy_mailboxes(dir: &Path, mailboxes: &Value) -> Result<()> {
-    for (name, entries) in mailboxes.as_object().into_iter().flatten() {
-        let text: String = entries
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| format!("{entry}\n"))
-            .collect();
-        let path = crate::report::local::mailbox(dir, name);
-        let held = fs::read_to_string(&path).unwrap_or_default();
-        if held == text {
-            continue;
-        }
-        match text.strip_prefix(held.as_str()) {
-            Some(more) => {
-                fs::create_dir_all(path.parent().expect("a mailbox is in a folder"))?;
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut file| file.write_all(more.as_bytes()))
-                    .with_context(|| format!("write {}", path.display()))?;
-            }
-            None => write_replacing(&path, &text)?,
-        }
-    }
-    Ok(())
 }
 
 /// Writes `text` to `path` through a `.new` file of its own beside it, so a
@@ -1843,13 +1830,8 @@ pub fn watch(
                 let left_to_lead = watcher.lead.is_none() && leads.handle(&herd, &event.body);
                 if left_to_lead && !woken.is_empty() {
                     woken.clear();
-                    // A lead with no cursor yet would start past this news and never see it.
-                    for lead in leads.of(&herd) {
-                        if !leads_elsewhere.contains_key(lead) {
-                            let cursors = authority.place().watch_cursors(Some(lead));
-                            cursors.load_or_start(&herd, event.seq - 1)?;
-                        }
-                    }
+                    let place = authority.place();
+                    leads.leave_to(place, &herd, event.seq - 1, &leads_elsewhere)?;
                 }
                 if let (Some(first), Some(host)) = (
                     woken.first_mut(),
@@ -1870,6 +1852,18 @@ pub fn watch(
             }
             Ok(Followed::Restarted(snapshot)) => {
                 leads.restart(&herd, &snapshot.state["ledger"]);
+                if let Some(warning) = authority.sync()? {
+                    eprintln!("loopherd watch: {warning}");
+                }
+                let passed = read[&herd].min(snapshot.cursor.saturating_sub(1));
+                lines.extend(missing_lines(
+                    authority,
+                    &herd,
+                    passed,
+                    watcher,
+                    &leads,
+                    &leads_elsewhere,
+                )?);
                 read.insert(herd, snapshot.cursor);
             }
             Err(e @ (LogError::CursorAhead { .. } | LogError::CursorCompacted { .. })) => {
@@ -1877,6 +1871,16 @@ pub fn watch(
                 if matches!(e, LogError::CursorAhead { .. }) {
                     cursors.move_back(&herd, started[&herd], head)?;
                 }
+                // A cursor ahead of the log is another log's, so only what this sync found counts.
+                let passed = read[&herd].min(head.saturating_sub(1));
+                lines.extend(missing_lines(
+                    authority,
+                    &herd,
+                    passed,
+                    watcher,
+                    &leads,
+                    &leads_elsewhere,
+                )?);
                 read.insert(herd.clone(), head);
                 start(&herd, head);
             }
@@ -1888,6 +1892,30 @@ pub fn watch(
             }
         }
     }
+}
+
+/// The lines telling `watcher` of the entries cut before this machine copied
+/// them, as syncs past event `passed` of `herd`'s log found. A shepherd's
+/// watch leaves those of a led herd's other members to its leads.
+fn missing_lines(
+    authority: &JoinedAuthority,
+    herd: &str,
+    passed: u64,
+    watcher: &Watcher,
+    leads: &Leads,
+    leads_elsewhere: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let missing = authority.missing_since(herd, passed)?;
+    let (left, told): (Vec<_>, Vec<_>) = missing
+        .iter()
+        .partition(|(member, _)| watcher.lead.is_none() && leads.handle_member(herd, member));
+    if !left.is_empty() {
+        leads.leave_to(authority.place(), herd, passed, leads_elsewhere)?;
+    }
+    let lines = told
+        .iter()
+        .flat_map(|(member, e)| crate::report::render(member, e));
+    Ok(lines.collect())
 }
 
 /// Each herd's unretired leads, on any machine.
@@ -1941,12 +1969,28 @@ impl Leads {
             body["kind"].as_str(),
             Some("mailbox.appended" | "pane.state")
         );
-        let member = body["member"].as_str().unwrap_or_default();
-        of_a_member
-            && self
-                .0
-                .get(herd)
-                .is_some_and(|leads| !leads.is_empty() && !leads.contains(member))
+        of_a_member && self.handle_member(herd, body["member"].as_str().unwrap_or_default())
+    }
+
+    /// Whether news of `member` is for `herd`'s lead, not the shepherd.
+    fn handle_member(&self, herd: &str, member: &str) -> bool {
+        let leads = self.0.get(herd);
+        leads.is_some_and(|leads| !leads.is_empty() && !leads.contains(member))
+    }
+
+    /// Starts each of `herd`'s leads here that has no watch cursor yet at
+    /// `seq`: from any later, it would never see news left to it after that.
+    fn leave_to(
+        &self,
+        place: &Place,
+        herd: &str,
+        seq: u64,
+        elsewhere: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        for lead in self.of(herd).filter(|lead| !elsewhere.contains_key(*lead)) {
+            place.watch_cursors(Some(lead)).load_or_start(herd, seq)?;
+        }
+        Ok(())
     }
 }
 
@@ -2361,6 +2405,182 @@ mod tests {
         let lines = unread(&later);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("second"), "{lines:?}");
+    }
+
+    /// Every line `member`'s mailbox holds on this machine, read or not.
+    fn all_lines(authority: &JoinedAuthority, member: &str) -> Vec<String> {
+        let names = [member.to_string()];
+        let filter = Filter {
+            names: &names,
+            herd: None,
+            all: true,
+            since: None,
+            tail: None,
+        };
+        let read = authority.mailboxes().reports(authority.ledger(), &filter);
+        read.unwrap().lines
+    }
+
+    fn joined_to(desktop: &Desktop, state: &TempDir) -> JoinedAuthority {
+        let mut joined = JoinedAuthority::new(desktop.log.clone(), state.path(), &PIN);
+        assert_eq!(joined.sync().unwrap(), None);
+        joined
+    }
+
+    fn notes(desktop: &Desktop, indexes: std::ops::Range<u64>) {
+        for n in indexes {
+            let entry = reported(Kind::Note, &format!("note-{n}."), n);
+            desktop.report("alpha", "lh-1", n, entry);
+        }
+    }
+
+    fn compact(desktop: &Desktop) {
+        let head = desktop.log.snapshot("alpha").unwrap().cursor;
+        desktop.log.compact("alpha", head).unwrap();
+    }
+
+    #[test]
+    fn entries_already_copied_stay_once_the_state_cuts_them_and_each_is_read_once() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..400);
+        let state = TempDir::new().unwrap();
+        let read = unread(&joined_to(&desktop, &state));
+        assert_eq!(read.len(), 400);
+
+        notes(&desktop, 400..800);
+        compact(&desktop);
+        let joined = joined_to(&desktop, &state);
+
+        assert_eq!(
+            joined.herds["alpha"].state["mailbox_cuts"]["lh-1"]["start"],
+            300
+        );
+        let read = unread(&joined);
+        assert_eq!(read.len(), 400, "{read:?}");
+        assert!(read[0].ends_with("note-400."), "{read:?}");
+        assert!(read[399].ends_with("note-799."), "{read:?}");
+        assert_eq!(all_lines(&joined, "lh-1").len(), 800);
+        assert_eq!(unread(&joined_to(&desktop, &state)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn entries_cut_from_the_state_but_still_in_the_log_are_all_copied() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..10);
+        let state = TempDir::new().unwrap();
+        assert_eq!(unread(&joined_to(&desktop, &state)).len(), 10);
+
+        notes(&desktop, 10..800);
+        let read = unread(&joined_to(&desktop, &state));
+
+        assert_eq!(read.len(), 790);
+        assert!(read[0].ends_with("note-10."), "{}", read[0]);
+    }
+
+    #[test]
+    fn a_machine_away_while_unread_entries_were_cut_is_told_how_many_once() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..10);
+        let state = TempDir::new().unwrap();
+        assert_eq!(unread(&joined_to(&desktop, &state)).len(), 10);
+
+        notes(&desktop, 10..630);
+        compact(&desktop);
+        let joined = joined_to(&desktop, &state);
+        let read = unread(&joined);
+
+        assert_eq!(read.len(), 501);
+        assert!(read[0].starts_with("lh-1 missing "), "{}", read[0]);
+        assert!(
+            read[0].ends_with(
+                " 120 entries cut from the herd's shared state before this machine read them; \
+                 the herd's host has them"
+            ),
+            "{}",
+            read[0]
+        );
+        assert!(read[1].ends_with("note-130."), "{}", read[1]);
+
+        notes(&desktop, 630..1200);
+        compact(&desktop);
+        let read = unread(&joined_to(&desktop, &state));
+        assert_eq!(read.len(), 501, "70 more were cut");
+        assert!(read[0].contains(" 70 entries "), "{}", read[0]);
+        assert!(read[1].ends_with("note-700."), "{}", read[1]);
+        assert_eq!(unread(&joined_to(&desktop, &state)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_question_open_where_a_mailbox_was_cut_is_still_read_here() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..10);
+        let state = TempDir::new().unwrap();
+        assert_eq!(unread(&joined_to(&desktop, &state)).len(), 10);
+
+        notes(&desktop, 10..20);
+        let question = reported(Kind::Question, "which base?", 20);
+        desktop.report("alpha", "lh-1", 20, question);
+        let stop = json!({"at": "2027-01-15T09:00:00Z", "kind": "blocked"});
+        for n in 21..530 {
+            desktop.report("alpha", "lh-1", n, stop.clone());
+        }
+        compact(&desktop);
+        let joined = joined_to(&desktop, &state);
+
+        let read = unread(&joined);
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert!(read[0].ends_with("which base?"), "{read:?}");
+        assert!(read[1].contains(" 10 entries cut "), "{read:?}");
+        assert!(read[2].contains(" 9 entries cut "), "{read:?}");
+
+        desktop.report("alpha", "lh-1", 530, reported(Kind::Done, "merged", 540));
+        let read = unread(&joined_to(&desktop, &state));
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert!(read[0].ends_with("merged"), "{read:?}");
+    }
+
+    #[test]
+    fn a_rewritten_mailbox_is_rewritten_here_from_its_first_changed_entry() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..600);
+        let state = TempDir::new().unwrap();
+        joined_to(&desktop, &state);
+
+        desktop.report("alpha", "lh-1", 550, reported(Kind::Note, "changed", 551));
+        let lines = all_lines(&joined_to(&desktop, &state), "lh-1");
+        // One line for the 100 cut before this machine ever synced.
+        assert_eq!(lines.len(), 1 + 451, "{}", lines[0]);
+        assert!(lines[450].ends_with("note-549."), "{}", lines[450]);
+        assert!(lines[451].ends_with("changed"), "{}", lines[451]);
+
+        desktop.report("alpha", "lh-1", 20, reported(Kind::Note, "earlier", 20));
+        let lines = all_lines(&joined_to(&desktop, &state), "lh-1");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(" 20 entries cut "), "{lines:?}");
+        assert!(lines[1].ends_with("earlier"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_older_sync_finishing_last_leaves_the_newer_copy_alone() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..5);
+        let state = TempDir::new().unwrap();
+        let older = joined_to(&desktop, &state);
+        notes(&desktop, 5..9);
+        let newer = joined_to(&desktop, &state);
+
+        older
+            .place
+            .copy_mailboxes(&[], &older.herds["alpha"])
+            .unwrap();
+
+        assert_eq!(all_lines(&newer, "lh-1").len(), 9);
     }
 
     #[test]
@@ -3154,6 +3374,138 @@ mod watch_tests {
             watched(&desktop, state.path(), &[]).unwrap(),
             ["lh-1 blocked (herd alpha)"]
         );
+    }
+
+    fn note(text: &str) -> Value {
+        entry(Body::Note { text: text.into() })
+    }
+
+    fn compact(desktop: &Desktop) {
+        let head = desktop.log.snapshot("alpha").unwrap().cursor;
+        desktop.log.compact("alpha", head).unwrap();
+    }
+
+    #[test]
+    fn a_mailbox_cut_between_two_watches_repeats_no_report_and_skips_none() {
+        let desktop = Desktop::new();
+        for n in 0..400 {
+            desktop.mailbox("alpha", "lh-1", n, note(&format!("note-{n}.")));
+        }
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+
+        for n in 400..1000 {
+            desktop.mailbox("alpha", "lh-1", n, note(&format!("note-{n}.")));
+        }
+        let cut = desktop.log.snapshot("alpha").unwrap().state;
+        assert_eq!(cut["mailbox_cuts"]["lh-1"]["start"], 500);
+        let lines = watched(&desktop, state.path(), &[]).unwrap();
+
+        assert_eq!(lines.len(), 600);
+        assert!(lines[0].ends_with("note-400."), "{}", lines[0]);
+        assert!(lines[599].ends_with("note-999."), "{}", lines[599]);
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    const MISSING: &str = "entries cut from the herd's shared state before this machine read them; \
+                           the herd's host has them";
+
+    /// lh-1's first 10 notes watched, then 120 cut unread and 500 kept, and the log compacted.
+    fn away_while_cut(desktop: &Desktop, state: &Path) {
+        for n in 0..10 {
+            desktop.mailbox("alpha", "lh-1", n, note("seen"));
+        }
+        assert_eq!(watched(desktop, state, &[]), None);
+        for n in 10..630 {
+            desktop.mailbox("alpha", "lh-1", n, note("unseen"));
+        }
+        compact(desktop);
+    }
+
+    #[test]
+    fn a_watch_away_while_unread_entries_were_cut_says_how_many_once() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        away_while_cut(&desktop, state.path());
+        // Another command syncs first, so the watch isn't the one to find it.
+        desktop.joined(state.path()).sync().unwrap();
+
+        let lines = watched(&desktop, state.path(), &[]).unwrap();
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("lh-1 missing "), "{lines:?}");
+        assert!(lines[0].ends_with(&format!(" 120 {MISSING}")), "{lines:?}");
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_watch_overtaken_by_compaction_while_it_waits_says_what_was_cut() {
+        let desktop = Arc::new(Desktop::new());
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        // The herd moves on between the watch's sync and its follow.
+        let behind = desktop.clone();
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            for n in 0..510 {
+                behind.mailbox("alpha", "lh-1", n, note("unseen"));
+            }
+            compact(&behind);
+            crate::test_fakes::restarting_follow(behind.log.clone(), herd, cursor)
+        });
+
+        let mut joined = desktop.joined(state.path());
+        let wake = watch(
+            &mut joined,
+            follows,
+            &[],
+            Some(Duration::from_secs(30)),
+            &ON_THE_LAPTOP,
+            None,
+            None,
+        );
+        let wake = wake.unwrap().unwrap();
+
+        assert_eq!(wake.lines.len(), 1, "{:?}", wake.lines);
+        assert!(
+            wake.lines[0].ends_with(&format!(" 10 {MISSING}")),
+            "{:?}",
+            wake.lines
+        );
+        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_led_herds_missing_entries_are_told_to_its_lead_and_not_the_shepherd() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        set_member(&desktop, "alpha", lead_record("lead-alpha", Some("laptop")));
+        let state = TempDir::new().unwrap();
+        away_while_cut(&desktop, state.path());
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        let lead = Watcher {
+            lead: Some("lead-alpha"),
+            ..ON_THE_LAPTOP
+        };
+        let lines = watched_by(&lead, &desktop, state.path(), &[]).unwrap();
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with(&format!(" 120 {MISSING}")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_machines_first_watch_of_a_herd_says_nothing_of_what_was_cut_before_it() {
+        let desktop = Desktop::new();
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        for n in 0..630 {
+            desktop.mailbox("alpha", "lh-1", n, note("before"));
+        }
+        let state = TempDir::new().unwrap();
+
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
     }
 
     /// Follows as `Polling` does until it has caught up, then fails.
