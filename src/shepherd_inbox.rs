@@ -37,6 +37,8 @@ pub type Connect = dyn Fn() -> Result<Connection> + Send + Sync;
 type Waiting = Mutex<BTreeMap<String, Vec<Message>>>;
 
 pub struct Inbox {
+    /// The herds this machine publishes, the only ones whose logs are asked for; `None` is every one.
+    only: Option<Box<dyn Fn(&str) -> bool + Send>>,
     connect: Arc<Connect>,
     /// Where each shepherd's claims not printed yet are kept.
     dir: PathBuf,
@@ -106,9 +108,18 @@ impl Inbox {
         Inbox {
             connect,
             dir,
+            only: None,
             waiting: Arc::default(),
             followed: RefCell::default(),
             claims: RefCell::default(),
+        }
+    }
+
+    /// This inbox asking for no log of a herd `only` leaves out, not even by name.
+    pub fn only(self, only: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        Inbox {
+            only: Some(Box::new(only)),
+            ..self
         }
     }
 
@@ -116,6 +127,9 @@ impl Inbox {
     /// `None` when nothing new was granted. A message still unanswered is
     /// asked about again on a later call.
     pub fn claim(&self, shepherd: &str, herds: &[String]) -> Result<Option<Claimed>> {
+        let asked = |herd: &&String| self.only.as_ref().is_none_or(|only| only(herd));
+        let herds: Vec<String> = herds.iter().filter(asked).cloned().collect();
+        let herds = &herds[..];
         for herd in herds {
             self.follow(herd);
         }

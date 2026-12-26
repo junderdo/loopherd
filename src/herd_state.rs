@@ -398,6 +398,15 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
             }),
         });
     }
+    // Before the members, so no reader sees a paused herd's members without the pause.
+    if folded["paused"] != observed["paused"] {
+        bodies.push(match &observed["paused"] {
+            Value::Null => json!({"kind": "paused.cleared"}),
+            pause => {
+                json!({"kind": "paused.set", "since": pause["since"], "reason": pause["reason"]})
+            }
+        });
+    }
     for (member, record) in entries(&observed["ledger"]) {
         if folded["ledger"][member] != *record {
             bodies.push(json!({"kind": "ledger.member_set", "member": member, "record": record}));
@@ -427,14 +436,6 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
         if !pane.is_null() && folded["panes"][member] != *pane {
             bodies.push(json!({"kind": "pane.state", "member": member, "state": pane}));
         }
-    }
-    if folded["paused"] != observed["paused"] {
-        bodies.push(match &observed["paused"] {
-            Value::Null => json!({"kind": "paused.cleared"}),
-            pause => {
-                json!({"kind": "paused.set", "since": pause["since"], "reason": pause["reason"]})
-            }
-        });
     }
     bodies.extend(gate_runs(&folded["gates"], &observed["gates"]));
     for (member, _) in entries(&folded["ledger"]) {

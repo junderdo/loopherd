@@ -123,7 +123,9 @@ pub struct Place {
     definitions: Option<Arc<FileHerds>>,
     /// `config.toml`'s `follow`: the only herds followed, `None` for every one.
     follow: Option<Arc<BTreeSet<String>>>,
-    /// Whether `config.toml` could be read for `follow`.
+    /// `config.toml`'s `[shared]`: those of the herds defined here that this machine publishes.
+    shared: Arc<BTreeSet<String>>,
+    /// Whether `config.toml` could be read for `follow` and `[shared]`.
     follow_known: bool,
     /// Whether this process could tell which authority this is, and so which herds it follows.
     known: bool,
@@ -182,6 +184,7 @@ impl Place {
             message_claims: authority.join("message-claims").join(prefix),
             definitions: None,
             follow: None,
+            shared: Arc::default(),
             follow_known: true,
             known: true,
         }
@@ -211,14 +214,41 @@ impl Place {
         Place {
             definitions: Some(Arc::new(FileHerds::new(config))),
             follow_known: file.is_ok(),
+            shared: (file.as_ref())
+                .map(|file| Arc::new(file.shared.keys().cloned().collect()))
+                .unwrap_or_default(),
             follow: file.ok().and_then(|file| file.follow).map(Arc::new),
             ..self
         }
     }
 
-    /// Whether `config.toml`'s `follow` lets this machine follow `herd`.
+    /// This place with every herd defined here private, as on another authority.
+    pub fn sharing_nothing(self) -> Self {
+        Place {
+            shared: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether `config.toml` lets this machine follow `herd`: `follow` names
+    /// it, or is unset, and it isn't one this machine shares.
     pub fn may_follow(&self, herd: &str) -> bool {
-        self.follow.as_ref().is_none_or(|only| only.contains(herd))
+        self.follow.as_ref().is_none_or(|only| only.contains(herd)) && !self.shares(herd)
+    }
+
+    /// Whether this machine publishes `herd` to the authority it joined (D508).
+    pub fn shares(&self, herd: &str) -> bool {
+        self.shared.contains(herd) && self.defines(herd)
+    }
+
+    /// Whether `[shared]` lists `herd`, defined here or not.
+    pub fn lists(&self, herd: &str) -> bool {
+        self.shared.contains(herd)
+    }
+
+    /// Whether `[shared]` lists any herd.
+    pub fn lists_any(&self) -> bool {
+        !self.shared.is_empty()
     }
 
     /// Whether a herd file here defines `herd`.
@@ -250,7 +280,7 @@ impl Place {
     /// lists `listed`, no longer has or `follow` leaves out, so the herd file
     /// here is used from then on.
     fn forget_unlisted(&self, listed: &[String]) -> Result<()> {
-        for herd in self.private_herds() {
+        for herd in self.own_herds() {
             self.forget_unfollowed(&herd)?;
         }
         for herd in self.saved()?.keys() {
@@ -275,23 +305,28 @@ impl Place {
         fs::remove_file(&cursor).with_context(|| format!("remove {}", cursor.display()))
     }
 
-    /// Whether `herd` is this machine's own, which nobody else sees (D508):
+    /// Whether `herd` is this machine's own, private or shared (D508):
     /// defined here and not followed, or left in its ledger by a herd file
     /// since removed, which no authority ever listed here.
-    pub fn is_private(&self, herd: &str) -> bool {
+    pub fn is_own(&self, herd: &str) -> bool {
         !self.follows(herd) && (self.defines(herd) || (self.known && !self.ever_followed(herd)))
     }
 
-    /// Whether `record` is a private herd's member's, or in no herd.
-    pub fn is_private_member(&self, record: &AgentRecord) -> bool {
-        (record.herd.as_deref()).is_none_or(|herd| self.is_private(herd))
+    /// Whether `herd` is this machine's own and not shared, so nobody else sees it (D508).
+    pub fn is_private(&self, herd: &str) -> bool {
+        self.is_own(herd) && !self.shares(herd)
+    }
+
+    /// Whether `record` is in one of this machine's own herds, or in none.
+    pub fn is_own_member(&self, record: &AgentRecord) -> bool {
+        (record.herd.as_deref()).is_none_or(|herd| self.is_own(herd))
     }
 
     /// The herds defined here that are this machine's own, sorted.
-    pub fn private_herds(&self) -> Vec<String> {
+    pub fn own_herds(&self) -> Vec<String> {
         let names = self.definitions.as_ref().and_then(|h| h.names().ok());
         let mut names = names.unwrap_or_default();
-        names.retain(|herd| self.is_private(herd));
+        names.retain(|herd| self.is_own(herd));
         names
     }
 

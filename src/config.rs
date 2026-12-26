@@ -89,6 +89,17 @@ impl TryFrom<toml::Value> for Share {
     }
 }
 
+impl serde::Serialize for Share {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Share::Since(at) => humantime::format_rfc3339_seconds(*at)
+                .to_string()
+                .serialize(to),
+            Share::Whole => true.serialize(to),
+        }
+    }
+}
+
 impl From<Share> for Value {
     fn from(share: Share) -> Value {
         match share {
@@ -241,7 +252,19 @@ pub fn hosted_authority(config: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Writes `[authority] url = "<url>"`, replacing an earlier join or host; refuses on a machine that serves.
+/// The URL of the remote authority this machine publishes herds to: the one an
+/// `[authority]` table hosts them on, or the one it joined once it shares any.
+pub fn publishing_authority(config: &Path) -> Result<Option<String>> {
+    let file = read(config)?;
+    Ok(match file.authority {
+        Some(AuthoritySetting::Hosts(url)) => Some(url),
+        Some(AuthoritySetting::Joined(url)) if !file.shared.is_empty() => Some(url),
+        _ => None,
+    })
+}
+
+/// Writes `[authority] url = "<url>"` as `join --host` did before D508, replacing an earlier join or host; refuses on a machine that serves.
+#[cfg(test)]
 pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
     edit(config, |doc| {
         if doc
@@ -375,13 +398,17 @@ fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option
     };
     edit(config, |doc| {
         let shared = doc.get_mut("shared").and_then(Item::as_table_like_mut);
+        let mut emptied = false;
         if let Some(shared) = shared {
             shared.remove(herd);
+            emptied = shared.is_empty();
         }
         match renamed {
-            Some(renamed) => share_in(doc, renamed, share),
-            None => Ok(()),
+            Some(renamed) => share_in(doc, renamed, share)?,
+            None if emptied => drop(doc.remove("shared")),
+            None => {}
         }
+        Ok(())
     })?;
     Ok(Some(share))
 }

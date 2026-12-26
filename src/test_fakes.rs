@@ -176,16 +176,30 @@ mod tests {
 pub(crate) struct RefusingLog {
     pub inner: crate::herd_log::InProcessLog,
     refusals: std::sync::Mutex<std::collections::VecDeque<crate::herd_log::LogError>>,
+    later: std::sync::Mutex<Option<(usize, crate::herd_log::LogError)>>,
     pub tries: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
 }
 
 impl RefusingLog {
     pub fn new(refusals: impl IntoIterator<Item = crate::herd_log::LogError>) -> Self {
+        RefusingLog::folding(crate::herd_log::bodies, refusals)
+    }
+
+    pub fn folding(
+        fold: crate::herd_log::Fold,
+        refusals: impl IntoIterator<Item = crate::herd_log::LogError>,
+    ) -> Self {
         RefusingLog {
-            inner: crate::herd_log::InProcessLog::new(crate::herd_log::bodies),
+            inner: crate::herd_log::InProcessLog::new(fold),
             refusals: std::sync::Mutex::new(refusals.into_iter().collect()),
+            later: std::sync::Mutex::default(),
             tries: std::sync::Mutex::default(),
         }
+    }
+
+    /// Refuses with `refusal` the append after the next `takes`.
+    pub fn refuse_after(&self, takes: usize, refusal: crate::herd_log::LogError) {
+        *self.later.lock().unwrap() = Some((takes, refusal));
     }
 
     pub fn tried_ids(&self) -> Vec<String> {
@@ -203,6 +217,13 @@ impl crate::herd_log::HerdLog for RefusingLog {
     ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
         let now = std::time::Instant::now();
         self.tries.lock().unwrap().push((write_id.to_string(), now));
+        let mut later = self.later.lock().unwrap();
+        if let Some((takes, refusal)) = later.take() {
+            match takes {
+                0 => return Err(refusal),
+                _ => *later = Some((takes - 1, refusal)),
+            }
+        }
         match self.refusals.lock().unwrap().pop_front() {
             Some(refusal) => Err(refusal),
             None => self.inner.append(herd, write_id, body),

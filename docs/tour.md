@@ -16,6 +16,7 @@ walks a repo's setup.
 | `herd upgrade [<herd>]` | Offer the herd, or every herd, each change newer `init` writes that it lacks, with a diff and `Apply? [Y/n]`; a no is kept in the herd file's `declined`. Without a terminal it changes nothing and lists each herd's pending ids. |
 | `herd remove <herd>` | Delete a finished herd's file, the prompt files it alone names in the herds dir, and every run of it in the ledger; a name holding another herd's run keeps that run and its files. |
 | `herd rename <old> <new>` | Rename a finished herd: its file and the prompt files named for it, its runs in the ledger, its pause and gate runs, and its lead's mailbox and handoffs, so `lead <new>` continues them. Refuses while a member isn't retired, and prints the steps left to you, such as relabeling its tasks. |
+| `herd share <herd>` | Publish one of this machine's herds to the authority it joined, leaving the others private: say what goes up, ask, and return once it is all there (`--yes` to skip the question, `--dry-run` to print the events). |
 | `shepherd claim` | Run at a shepherd session's start, in its pane: resolve which shepherd the session is, check no live shepherd holds that name, and name the pane; exits 3 when it can't tell (asks for `--name <name>`), 4 when a live one holds it (offers `--split <herd>… [--name <name>]`), 5 when herdr gave the name to another agent meanwhile (prints how to undo a split), 6 when herdr can't be read, claiming nothing (D336, D351, D456). |
 | `shepherd reply <herd>/<seq> "<text>"` | Answer a message from the phone page, or a cloud herd's web page, on that page (`--text-file <file>` for text with quotes or backticks), from the herd's host or a joined machine of its keeper; refused from a lead or a member, and for a message no watch has claimed (D409). |
 | `lead-defaults` | Show `config.toml`'s lead switches, on or off, for herds whose `[lead]` doesn't set them; `--set` writes them. |
@@ -29,7 +30,7 @@ walks a repo's setup.
 | `update` | Update loopherd the way it was installed, then run its `herd upgrade`, skipped for a `--version` older than v0.2.1, the first release with it (`--check` to only look and count herds' new features, `--version vX.Y.Z` for a release install). |
 | `authority serve` | Serve this machine's herds to paired machines on the addresses `[authority] listen` names (`--listen`). |
 | `authority pair` | Print a one-time pairing code and the `join … --pin …` command another machine runs, plus a QR for a phone (`--person` for someone else's device, `--url` for the address it reaches). |
-| `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` instead sets this machine up to publish its herds to a remote authority, which `loopherd host` then does. |
+| `authority join <url>` | Pair this machine with the authority at `<url>`; `--pin` pins `pair`'s certificate fingerprint, `--device` names this machine, and `--host` also prints how to share its herds, which stay private until `herd share`. |
 | `authority devices` / `authority revoke <device>` | List the paired devices, and unpair one at once. |
 | `authority people` / `authority people set <name>` | List the people devices belong to, or on a host on a remote authority that authority's people with their IDs; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
 | `authority remove-person <name>` | Revoke every device of a person's and mark them removed; refuses the last owner or a herd's keeper. |
@@ -47,7 +48,7 @@ A herd can span machines: one runs `serve` and the others `join` it. See
 | `spawn --name <name>` | Spawn a member without a herd file (`--repo`, `--worktree`, `--prompt`). |
 | `tell <name> "<text>"` | Message a live member, then confirm it went working (`--text-file`). |
 | `pause <herd>` / `resume <herd>` | Stop `feed` spawning for a herd (`--reason`, `--all`), and lift it. |
-| `host` | On a joined machine, send its members' writes and pane states to the authority; on a machine joined with `--host`, publish its herds and run other machines' requests. Runs until stopped. |
+| `host` | On a joined machine, publish the herds it shares and run other machines' requests to them; while it shares none, send its members' writes and pane states to the authority. Runs until stopped. |
 | `gate <sha>` | From a lead, run the herd file's `[lead] gate` commands on a pushed commit, in its broker outside the sandbox (`--base`). |
 | `land <pr> <sha>` | From a lead, wait for the PR's checks on that head, gate it, then merge it when `[lead] merge` is on, else ask the human; a failure wakes the lead with a `land` report. |
 | `lock <path>` | From a member's pane, take one more Git LFS lock, failing at once with its holder when it is held elsewhere. |

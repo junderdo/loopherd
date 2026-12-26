@@ -1134,8 +1134,31 @@ fn a_joined_machines_tell_is_addressed_to_the_host_the_members_record_names() {
     assert_eq!(err, "refused: host tower is not connected\n");
 }
 
-/// `laptop` hosting its herds on `desktop`'s `serve` as `alices`, its `loopherd host` running.
+/// `laptop` sharing herd `alpha` on `desktop`'s `serve` as `alices`, its `loopherd host` running.
 fn hosting_on(laptop: &Machine, desktop: &Machine, url: &str) -> Served {
+    join_to_share(laptop, desktop, url);
+    let hosting = start_hosting(laptop);
+    share(laptop, "alpha");
+    hosting
+}
+
+/// Shares `herd` of `machine`'s once its `loopherd host` is up; returns what that printed.
+fn share(machine: &Machine, herd: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let (out, err, code) = machine.run_loopherd(&["herd", "share", herd, "--yes"], "");
+        if code == Some(0) {
+            return out;
+        }
+        let starting = err.contains("no `loopherd host` runs") || err.contains("restart it");
+        assert!(starting, "{out}{err}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{out}{err}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Joins `laptop` as `alices` to `desktop`'s `serve` at `url`, sharing nothing yet.
+fn join_to_share(laptop: &Machine, desktop: &Machine, url: &str) {
     let (said, err, code) = desktop.run(&["pair"], "");
     assert_eq!(code, Some(0), "{err}");
     let pin = pin_in(&said);
@@ -1144,7 +1167,7 @@ fn hosting_on(laptop: &Machine, desktop: &Machine, url: &str) -> Served {
         &format!("{}\n", code_in(&said)),
     );
     assert_eq!(code, Some(0), "{said}{err}");
-    start_hosting(laptop)
+    assert!(said.contains("`loopherd herd share <herd>`"), "{said}");
 }
 
 fn start_hosting(laptop: &Machine) -> Served {
@@ -1155,6 +1178,217 @@ fn start_hosting(laptop: &Machine) -> Served {
         .spawn()
         .unwrap();
     Served(hosting)
+}
+
+/// Defines `herd` on `machine`, with no member.
+fn define(machine: &Machine, herd: &str) {
+    let file = machine.config().join(format!("herds/{herd}.toml"));
+    std::fs::write(file, "repo = \"/r\"\n").unwrap();
+}
+
+fn log_of(desktop: &Machine, herd: &str) -> PathBuf {
+    desktop
+        .state()
+        .join(format!("authority/log/{herd}.journal"))
+}
+
+fn config_of(machine: &Machine) -> String {
+    std::fs::read_to_string(machine.config().join("config.toml")).unwrap()
+}
+
+/// A `loopherd host` of `machine`'s whose stderr goes to the file returned, once that says `line`.
+fn hosting_until(machine: &Machine, line: &str) -> (Served, String) {
+    let file = machine.0.path().join("host.out");
+    let out = std::fs::File::create(&file).unwrap();
+    let hosting = machine
+        .loopherd(&["host"])
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let hosting = Served(hosting);
+    let start = Instant::now();
+    loop {
+        let said = std::fs::read_to_string(&file).unwrap();
+        if said.contains(line) {
+            return (hosting, said);
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn herd_share_publishes_one_herd_of_a_running_machine_and_no_other() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    define(&laptop, "beta");
+    join_to_share(&laptop, &desktop, &url);
+    let before = config_of(&laptop);
+    let ledger = std::fs::read(laptop.state().join("ledger.json")).unwrap();
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "share", "alpha", "--yes"], "");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("no `loopherd host` runs here"), "{err}");
+    let (_hosting, _) = hosting_until(&laptop, &url);
+    let (second, err, code) = laptop.run_loopherd(&["host"], "");
+    assert_eq!((second.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("another loopherd host"), "{err}");
+    let in_a_members_pane = laptop
+        .loopherd(&["herd", "share", "alpha", "--yes"])
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env_remove("HERDR_SOCKET_PATH")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&in_a_members_pane.stderr);
+    assert!(err.contains("sharing a herd is the human's"), "{err}");
+    let (out, err, code) = laptop.run_loopherd(&["herd", "share", "alpha"], "");
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.contains("No command undoes this yet"), "{out}");
+    assert!(err.contains("--yes"), "{err}");
+    let (events, err, code) = laptop.run_loopherd(&["herd", "share", "alpha", "--dry-run"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("ledger.member_set"))
+    );
+    assert_eq!(config_of(&laptop), before);
+    assert!(!log_of(&desktop, "alpha").exists());
+
+    let said = share(&laptop, "alpha");
+    assert!(said.contains(&format!("shared alpha on {url}")), "{said}");
+
+    let config = config_of(&laptop);
+    assert!(config.contains("[shared]\nalpha = \"20"), "{config}");
+    let logged = std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap();
+    assert!(logged.contains("lh-1"), "{logged}");
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    status_showing(&other, "host", "alices");
+    // The running host reads the table again: it now runs the herd's requests.
+    once_connected(&other, &["pause", "alpha"]);
+    assert!(laptop.state().join("paused/alpha").exists());
+    assert!(!log_of(&desktop, "beta").exists());
+    assert_eq!(
+        std::fs::read(laptop.state().join("ledger.json")).unwrap(),
+        ledger
+    );
+}
+
+#[test]
+fn a_shared_herd_is_renamed_and_removed_on_the_authority_too_and_a_new_one_starts_private() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("gamma is shared in its place"), "{out}");
+    once_written(&log_of(&desktop, "gamma"), 1);
+    let renamed = std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap();
+    assert!(renamed.contains("herd.removed"), "{renamed}");
+    let config = config_of(&laptop);
+    assert!(
+        config.contains("\ngamma = \"20") && !config.contains("alpha"),
+        "{config}"
+    );
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("published gamma's removal"), "{out}");
+    let removed = std::fs::read_to_string(log_of(&desktop, "gamma")).unwrap();
+    assert!(removed.contains("herd.removed"), "{removed}");
+    assert!(
+        !config_of(&laptop).contains("gamma"),
+        "{}",
+        config_of(&laptop)
+    );
+}
+
+/// `laptop`, which published `alpha` as `alices`, set up as `join --host`
+/// did before herds were shared one by one, with a herd `beta` since.
+fn set_up_before_sharing(laptop: &Machine, desktop: &Machine, url: &str) -> String {
+    drop(hosting_on(laptop, desktop, url));
+    define(laptop, "beta");
+    let config = format!("host = \"alices\"\n\n[authority]\nurl = {url:?}\n");
+    std::fs::write(laptop.config().join("config.toml"), &config).unwrap();
+    config
+}
+
+#[test]
+fn a_host_set_up_before_sharing_shares_what_it_published_and_leaves_the_rest_private() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+
+    let (_hosting, said) = hosting_until(&laptop, "sharing herds of this machine's");
+
+    assert!(said.contains("alpha = true"), "{said}");
+    assert!(
+        said.contains("`loopherd herd share beta` shares it"),
+        "{said}"
+    );
+    let config = config_of(&laptop);
+    for line in [
+        &format!("authority = {url:?}"),
+        "follow = []",
+        "[shared]\nalpha = true",
+    ] {
+        assert!(config.contains(line), "{line:?} isn't in {config}");
+    }
+    assert!(!log_of(&desktop, "beta").exists());
+}
+
+#[test]
+fn a_host_that_cant_reach_its_authority_converts_nothing_until_it_can() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let config = set_up_before_sharing(&laptop, &desktop, &url);
+    drop(served);
+
+    let (hosting, _) = hosting_until(&laptop, "until the next start can share them one by one");
+    assert_eq!(config_of(&laptop), config);
+    drop(hosting);
+
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let _hosting = hosting_until(&laptop, "sharing herds of this machine's");
+    let config = config_of(&laptop);
+    assert!(config.contains("[shared]\nalpha = true"), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_cant_write_its_config_publishes_every_herd_as_before() {
+    use std::os::unix::fs::PermissionsExt;
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let config = set_up_before_sharing(&laptop, &desktop, &url);
+    let writable = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(laptop.config(), mode).unwrap();
+    };
+    writable(0o555);
+    if std::fs::File::create(laptop.config().join("probe")).is_ok() {
+        // root writes anywhere
+        writable(0o755);
+        return;
+    }
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let warning = "until the next start can share them one by one";
+        let _hosting = hosting_until(&laptop, warning);
+        once_written(&log_of(&desktop, "beta"), 1);
+        assert_eq!(config_of(&laptop), config);
+    }));
+    writable(0o755);
+    ran.unwrap();
 }
 
 #[test]
@@ -1687,6 +1921,7 @@ fn on_a_cloud_authority_a_joined_machine_adds_to_and_feeds_a_herd_a_device_publi
     );
     paired_with(&desktop, &other, &cloud, false);
     status_showing(&other, "host", "alices");
+    once_connected(&other, &["herd", "get", "alpha", "repo"]);
 
     for args in [
         &["feed", "alpha", "--dry-run"][..],

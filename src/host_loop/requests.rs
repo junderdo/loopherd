@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::broker::{self, LiveSession, SpawnWaiter};
+use crate::config::Share;
 use crate::feed::{CheckedBy, ForLead, Reserved};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
@@ -26,6 +27,7 @@ use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
 use crate::serve::{Person, Role, Trust};
+use crate::share::Sharing;
 use crate::shepherd_mail::{self, State};
 
 /// The exit code of a request refused without running anything.
@@ -700,8 +702,13 @@ pub struct Requests {
     /// The event a request logs, until it lands: its answer in `unsent` goes after it.
     unlogged: BTreeMap<String, BTreeMap<u64, Unlogged>>,
     /// Which herds this machine follows; a request in any other's log is
-    /// refused (D508). `None` on the herds' own host.
+    /// refused (D508), and no answer names a private one. `None` on the
+    /// herds' own host.
     followed: Option<crate::joined::Place>,
+    /// The herds this machine shares, the only ones whose requests run; `None` runs every one's.
+    sharing: Option<Sharing>,
+    /// What `[shared]` held for each herd as of `read`.
+    shared: BTreeMap<String, Share>,
 }
 
 /// An event to log, kept as first made so sending it again repeats nothing.
@@ -729,6 +736,50 @@ struct Place {
     unsent: BTreeMap<u64, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unlogged: BTreeMap<u64, Unlogged>,
+    /// What `[shared]` held for the herd, whose earlier requests never run;
+    /// `None` in a place kept before herds were shared one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<Share>,
+}
+
+/// Has the requests runner that keeps its places in `store` skip what `herd`'s
+/// log holds now, written while the herd wasn't shared, once it is as `share`.
+pub(crate) fn start_from_now(
+    store: &Path,
+    log: &dyn HerdLog,
+    herd: &str,
+    share: Share,
+) -> Result<()> {
+    let place = Place::from_now(log, herd, share)?;
+    let path = store.join(format!("{herd}.json"));
+    crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
+}
+
+/// Forgets the place kept in `store` for `herd`, which isn't shared after all.
+pub(crate) fn forget_place(store: &Path, herd: &str) -> Result<()> {
+    let path = store.join(format!("{herd}.json"));
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Place {
+    /// The end of `herd`'s log, for a herd just shared as `share`.
+    fn from_now(log: &dyn HerdLog, herd: &str, share: Share) -> Result<Place> {
+        let cursor = match log.snapshot(herd) {
+            Ok(snapshot) => snapshot.cursor,
+            Err(LogError::UnknownHerd(_)) => 0,
+            Err(e) => return Err(anyhow!(e)),
+        };
+        Ok(Place {
+            cursor,
+            shared: Some(share),
+            ..Place::default()
+        })
+    }
 }
 
 impl Requests {
@@ -748,7 +799,14 @@ impl Requests {
             unsent: BTreeMap::new(),
             unlogged: BTreeMap::new(),
             followed: None,
+            sharing: None,
+            shared: BTreeMap::new(),
         }
+    }
+
+    /// Runs only the requests written to the herds of `sharing` since each was shared.
+    pub(super) fn sharing(self, sharing: Option<Sharing>) -> Self {
+        Requests { sharing, ..self }
     }
 
     /// Refuses the requests in the logs of herds `place` doesn't follow.
@@ -777,6 +835,9 @@ impl Requests {
 
     /// Runs what is waiting; returns each herd that failed, and why.
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
+        if let Some(sharing) = self.sharing.clone() {
+            return self.pass_shared(log, desk, &sharing);
+        }
         let herds = match log.herds() {
             Ok(herds) => herds,
             Err(e) => return vec![format!("the logs: {e}")],
@@ -786,13 +847,31 @@ impl Requests {
             failed.push(format!("the herd definitions: {e:#}"));
             vec![]
         });
-        defined.iter().for_each(|herd| self.publishers.forget(herd));
+        if self.unaddressed {
+            defined.iter().for_each(|herd| self.publishers.forget(herd));
+        }
         let stop = self.stop.clone();
         for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
+            let place = self.followed.as_ref();
+            if place.is_some_and(|place| place.is_own(herd)) {
+                if let Err(e) = self.unshared(herd, None) {
+                    failed.push(format!("{herd}: {e:#}"));
+                }
+                // The log of a herd this machine shared before gets no answer.
+                match self.published_here(log, herd) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        failed.push(format!("{herd}: {e}"));
+                        continue;
+                    }
+                }
+            }
             let theirs = match self.unaddressed && !defined.contains(herd) {
-                true => (self.publishers.others(&self.writer, log, herd)).map_err(|e| anyhow!(e)),
+                true => self.publishers.others(&self.writer, log, herd),
                 false => Ok(false),
             };
+            let theirs = theirs.map_err(|e| anyhow!(e));
             let ran = theirs.and_then(|theirs| match theirs {
                 true => Ok(vec![]),
                 false => self.herd(log, desk, herd),
@@ -803,6 +882,89 @@ impl Requests {
             }
         }
         failed
+    }
+
+    /// Whether this machine was the last to publish `herd`.
+    fn published_here(&self, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+        let known = self.publishers.known_own(&self.writer, herd);
+        Ok(known || !self.publishers.others(&self.writer, log, herd)?)
+    }
+
+    /// As [`Requests::pass`], for the herds of `sharing` alone. The log of any
+    /// other herd gets nothing, not even an answer to what waited in it.
+    fn pass_shared(&mut self, log: &dyn HerdLog, desk: &Desk, sharing: &Sharing) -> Vec<String> {
+        // The publisher says why `[shared]` can't be told.
+        let Ok(shares) = sharing.now() else {
+            return vec![];
+        };
+        let defined = match desk.authority.herds().names() {
+            Ok(names) => names,
+            Err(e) => return vec![format!("the herd definitions: {e:#}")],
+        };
+        let mut failed = vec![];
+        for herd in &defined {
+            let share = shares.get(herd);
+            if (share.is_none() || share != self.shared.get(herd))
+                && let Err(e) = self.unshared(herd, share)
+            {
+                failed.push(format!("{herd}: {e:#}"));
+            }
+        }
+        let listed = match log.herds() {
+            Ok(herds) => herds,
+            Err(e) => return vec![format!("the logs: {e}")],
+        };
+        self.followed = Some(crate::joined::Place::of(
+            &sharing.state,
+            &sharing.config_dir,
+            Some(&sharing.key),
+        ));
+        let stop = self.stop.clone();
+        let shared = listed.iter().filter(|herd| defined.contains(herd));
+        for herd in shared.take_while(|_| !stop.load(Ordering::SeqCst)) {
+            let Some(share) = shares.get(herd) else {
+                continue;
+            };
+            self.shared.insert(herd.clone(), *share);
+            let ran = match self.publishers.others(&self.writer, log, herd) {
+                Ok(false) => self.herd(log, desk, herd),
+                // Whoever publishes it answers, until this machine takes it over.
+                Ok(true) => {
+                    self.publishers.forget(herd);
+                    Ok(vec![])
+                }
+                Err(e) => Err(anyhow!(e)),
+            };
+            match ran {
+                Ok(dropped) => failed.extend(dropped.iter().map(|e| format!("{herd}: {e}"))),
+                Err(e) => failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        failed
+    }
+
+    /// Forgets `herd`'s place unless it was kept while the herd was shared as `share`.
+    fn unshared(&mut self, herd: &str, share: Option<&Share>) -> Result<()> {
+        self.shared.remove(herd);
+        self.read.remove(herd);
+        self.waiting.remove(herd);
+        self.unsent.remove(herd);
+        self.unlogged.remove(herd);
+        self.publishers.forget(herd);
+        let Some(path) = self.place_file(herd).filter(|path| path.exists()) else {
+            return Ok(());
+        };
+        let kept: Option<Place> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        // Before herds were shared one by one, every herd was shared whole.
+        let kept_as = kept.map(|place| place.shared.unwrap_or(Share::Whole));
+        match kept_as.as_ref() == share {
+            true => Ok(()),
+            false => {
+                std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
+            }
+        }
     }
 
     /// Runs `herd`'s waiting requests; returns why each answer refused for good was dropped.
@@ -827,7 +989,8 @@ impl Requests {
         {
             let body = asked.body;
             let verb = body["verb"].as_str().unwrap_or_default();
-            let follows = (self.followed.as_ref()).is_none_or(|place| place.follows(herd));
+            let follows = self.sharing.is_some()
+                || (self.followed.as_ref()).is_none_or(|place| place.follows(herd));
             let refusal = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
                 // Says nothing of whether it has a herd of that name of its own.
                 _ if !follows => Some(format!("refused: this machine doesn't follow herd {herd}")),
@@ -971,7 +1134,10 @@ impl Requests {
                     .with_context(|| format!("read {}", path.display()))?;
                 serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?
             }
-            _ => Place::default(),
+            _ => match self.shared.get(herd) {
+                Some(share) => Place::from_now(log, herd, *share)?,
+                None => Place::default(),
+            },
         };
         let publisher = match place.publisher {
             None if self.unaddressed && place.cursor > 0 => {
@@ -1001,6 +1167,7 @@ impl Requests {
             publisher: publisher.filter(|_| self.unaddressed).cloned(),
             unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
             unlogged: self.unlogged.get(herd).cloned().unwrap_or_default(),
+            shared: self.shared.get(herd).copied(),
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
     }
@@ -1405,7 +1572,7 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
 }
 
 /// A failure after which the write may or may not be in the log; a refusal is neither.
-fn may_not_have_landed(error: &LogError) -> bool {
+pub(super) fn may_not_have_landed(error: &LogError) -> bool {
     match error {
         LogError::Internal(_) | LogError::Undecodable(_) => true,
         LogError::Transport(message) => !["forbidden:", "unauthorized:"]
@@ -1514,15 +1681,18 @@ impl Desk<'_> {
                     which names in it are private"
                 .into();
         };
-        let mut private: BTreeSet<String> = place.private_herds().into_iter().collect();
+        let is_private =
+            |run: &AgentRecord| (run.herd.as_deref()).is_none_or(|herd| place.is_private(herd));
+        let mut private: BTreeSet<String> = place.own_herds().into_iter().collect();
+        private.retain(|herd| place.is_private(herd));
         for record in entries.values() {
             let runs = std::iter::once(record).chain(&record.earlier);
-            for run in runs.filter(|run| place.is_private_member(run)) {
+            for run in runs.filter(|run| is_private(run)) {
                 private.extend(run.herd.clone());
             }
             // A followed herd's member of the same name, on any machine, is in its log already.
             let elsewhere = self.authority.ledger().held_elsewhere(&record.name);
-            if place.is_private_member(record) && elsewhere.is_none() {
+            if is_private(record) && elsewhere.is_none() {
                 private.insert(record.name.clone());
             }
         }
@@ -2655,6 +2825,11 @@ mod tests {
         fn state(&self) -> &Path {
             self.dir.path()
         }
+
+        fn is_paused(&self, herd: &str) -> bool {
+            let paused = self.desk().authority.paused().read(herd);
+            paused.pause().is_some()
+        }
     }
 
     const NO_PRS: crate::github::fake::FakePrs =
@@ -2728,6 +2903,162 @@ mod tests {
                 })
             )]
         );
+    }
+
+    /// `host`'s machine joined as `laptop`, sharing what `shared` lists of its herds.
+    fn sharing(host: &Host, shared: &str) -> Sharing {
+        let url = "https://cloud.example:443";
+        let config = format!("authority = \"{url}\"\nhost = \"laptop\"\n[shared]\n{shared}\n");
+        std::fs::write(host.dir.path().join("config.toml"), config).unwrap();
+        Sharing {
+            config_dir: host.dir.path().into(),
+            state: host.dir.path().into(),
+            url: url.into(),
+            key: [0; 32],
+            device: "laptop".into(),
+        }
+    }
+
+    fn sharing_requests(host: &Host, sharing: &Sharing) -> Requests {
+        let laptop = Writer::Device("laptop".into());
+        Requests::new(laptop, Some(host.dir.path().join("places"))).sharing(Some(sharing.clone()))
+    }
+
+    fn published(host: &Host, herd: &str, write_id: &str) {
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        host.send(herd, write_id, defined);
+    }
+
+    fn pause_request() -> Value {
+        json!({"kind": "request", "verb": "pause"})
+    }
+
+    #[test]
+    fn a_request_in_the_log_of_a_private_herd_never_runs_even_once_the_herd_is_shared() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        let mut requests = sharing_requests(&host, &shares);
+        host.send("beta", "phone-1", pause_request());
+        host.pass(&mut requests);
+        assert_eq!(host.dones("beta"), []);
+
+        sharing(&host, "alpha = true\nbeta = \"2026-12-20T00:00:00Z\"");
+        host.pass(&mut requests);
+        published(&host, "beta", "laptop-sync-2");
+        host.pass(&mut requests);
+        assert_eq!(host.dones("beta"), []);
+        assert!(!host.is_paused("beta"));
+
+        host.send("beta", "phone-2", pause_request());
+        host.pass(&mut requests);
+        assert_eq!(host.dones("beta").len(), 1);
+        assert!(host.is_paused("beta"), "{:?}", host.dones("beta"));
+    }
+
+    #[test]
+    fn a_herd_no_longer_shared_gets_no_answer_and_shared_again_skips_what_came_meanwhile() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        let mut requests = sharing_requests(&host, &shares);
+        published(&host, "alpha", "laptop-adopt-1");
+        host.pass(&mut requests);
+
+        sharing(&host, "beta = true");
+        host.send("alpha", "phone-1", pause_request());
+        host.pass(&mut requests);
+        assert_eq!(host.dones("alpha"), []);
+
+        sharing(&host, "alpha = true");
+        host.pass(&mut requests);
+        host.pass(&mut sharing_requests(&host, &shares));
+        assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn a_restarted_host_runs_what_was_sent_while_it_was_away_once() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = \"2026-12-20T00:00:00Z\"");
+        published(&host, "alpha", "laptop-adopt-1");
+        host.pass(&mut sharing_requests(&host, &shares));
+        host.send("alpha", "phone-1", pause_request());
+        host.pass(&mut sharing_requests(&host, &shares));
+        host.pass(&mut sharing_requests(&host, &shares));
+        assert_eq!(host.dones("alpha").len(), 1);
+    }
+
+    #[test]
+    fn requests_sent_since_a_command_shared_the_herd_run_though_none_before_do() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        host.send("alpha", "phone-1", pause_request());
+        let places = host.dir.path().join("places");
+        start_from_now(&places, &*host.log, "alpha", Share::Whole).unwrap();
+        published(&host, "alpha", "laptop-sync-2");
+        host.send("alpha", "phone-2", pause_request());
+
+        host.pass(&mut sharing_requests(&host, &shares));
+
+        let dones = host.dones("alpha");
+        assert_eq!(dones.len(), 1, "{dones:?}");
+        assert_eq!(dones[0].1["request"], 3);
+    }
+
+    #[test]
+    fn a_shared_herds_requests_are_left_to_another_device_that_publishes_it() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        published(&host, "alpha", "tower-adopt-1");
+        host.send("alpha", "phone-1", pause_request());
+        host.pass(&mut sharing_requests(&host, &shares));
+        assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn a_shared_herds_answer_names_no_private_herd_or_member() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        let mut authority = EmbeddedAuthority::at(host.dir.path());
+        authority
+            .ledger_mut()
+            .record(member("pr-7", "beta"))
+            .unwrap();
+        published(&host, "alpha", "laptop-adopt-1");
+        let add = json!({
+            "kind": "request", "verb": "add", "template": "pr", "params": ["7"],
+            "dry_run": true, "ready_timeout": 1,
+            "actor": {"person": "p", "device": "phone", "role": "owner"},
+        });
+        let mut requests = sharing_requests(&host, &shares);
+        host.pass(&mut requests);
+        host.send("alpha", "phone-1", add);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while host.dones("alpha").is_empty() && Instant::now() < deadline {
+            host.pass(&mut requests);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (_, message) = done_of(&host, "alpha");
+        assert!(
+            !message.contains("beta") && !message.contains("pr-7"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_joined_machine_leaves_the_log_of_a_herd_it_shared_before_without_an_answer() {
+        let host = Host::new();
+        let shares = sharing(&host, "");
+        published(&host, "alpha", "laptop-adopt-1");
+        host.send("alpha", "phone-1", tell_to("laptop", "hello"));
+        let laptop = Writer::Device("laptop".into());
+        let mut requests = Requests::addressed(laptop, None);
+        requests.follow(crate::joined::Place::of(
+            &shares.state,
+            &shares.config_dir,
+            Some(&shares.key),
+        ));
+        host.pass(&mut requests);
+        assert_eq!(host.dones("alpha"), []);
     }
 
     /// The one `request.done` of `herd`'s log, as `(code, message)`.

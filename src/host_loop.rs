@@ -3,10 +3,12 @@
 //! (D328). On a machine joined to an authority, it sends its own members'
 //! writes instead.
 
-mod mirror;
+pub mod mirror;
 pub mod outbox;
 pub mod requests;
 
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
@@ -22,8 +24,9 @@ use crate::herd_log::HerdLog;
 use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
+use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
-use mirror::{Mirror, Published, PushedAgents};
+use mirror::{Mirror, Pass, Published, PushedAgents};
 use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
 
@@ -46,6 +49,10 @@ pub struct HostLoop<'a> {
     /// Where the runner keeps each herd's place between runs; `None` rereads every log from its start.
     pub places: Option<PathBuf>,
     pub request_poll: Duration,
+    /// The herds this machine shares, the only ones answered and published;
+    /// `None` for `serve` and for a machine hosting every herd of its own.
+    /// The loop ends once it shares none.
+    pub sharing: Option<Sharing>,
 }
 
 impl HostLoop<'_> {
@@ -54,15 +61,23 @@ impl HostLoop<'_> {
     /// stop comes finishes and is answered first. If either panics, the other
     /// stops and the panic goes on, so no client waits on a loop half dead.
     pub fn run(&self, stop: Arc<AtomicBool>) {
-        let mut requests =
-            Requests::new(self.label.clone(), self.places.clone()).stopping(stop.clone());
+        let mut requests = Requests::new(self.label.clone(), self.places.clone())
+            .stopping(stop.clone())
+            .sharing(self.sharing.clone());
         let (log, desk, poll) = (self.log, &self.desk, self.request_poll);
-        let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone());
+        let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone())
+            .sharing(self.sharing.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
-        let follow = |published: Vec<Published>| {
+        let passed = |pass: Pass| {
+            if let Some(shared) = &pass.shared {
+                followed.close_all_but(shared);
+                if shared.is_empty() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
             if let Some(hosting) = &self.hosting {
-                followed.open(published, hosting, poll);
+                followed.open(pass.published, hosting, poll);
             }
         };
         std::thread::scope(|scope| {
@@ -88,7 +103,7 @@ impl HostLoop<'_> {
                     &self.watch,
                     MIRROR_POLL,
                     &stop,
-                    &follow,
+                    &passed,
                 )
             }));
             stop.store(true, Ordering::SeqCst);
@@ -124,10 +139,9 @@ pub struct MembersHost<'a> {
 }
 
 impl MembersHost<'_> {
-    /// Passes every `poll`, and at once on a herdr push, until `stop` is
-    /// set; refuses while another holds this machine's host lock.
-    pub fn run(&self, stop: &AtomicBool) -> Result<()> {
-        let _held = take_host_lock(self.dirs.state)?;
+    /// Passes every `poll`, and at once on a herdr push, until `stop` is set
+    /// or this machine shares a herd, which [`HostLoop`] then publishes.
+    pub fn run(&self, stop: &AtomicBool) {
         let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
         let label = Writer::Device(
             self.desk
@@ -143,7 +157,7 @@ impl MembersHost<'_> {
         let mut rebased = false;
         let mut said: Vec<String> = vec![];
         let mut pushed = PushedAgents::default();
-        while !stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) && !self.shares() {
             let agents = pushed.read(self.desk.herdr);
             let Passed {
                 panes,
@@ -175,7 +189,11 @@ impl MembersHost<'_> {
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
             }
         }
-        Ok(())
+    }
+
+    fn shares(&self) -> bool {
+        crate::config::shares(&self.dirs.config.join("config.toml"))
+            .is_ok_and(|shares| !shares.is_empty())
     }
 
     /// Syncs the fold, runs the requests addressed here, queues what
@@ -255,8 +273,8 @@ struct Passed {
 /// thread each; the threads stop once [`Following::stopping`]'s guard drops.
 #[derive(Default)]
 struct Following {
-    herds: std::cell::RefCell<std::collections::BTreeSet<String>>,
-    stop: Arc<AtomicBool>,
+    /// Each herd's own stop.
+    herds: std::cell::RefCell<BTreeMap<String, Arc<AtomicBool>>>,
 }
 
 impl Following {
@@ -269,10 +287,12 @@ impl Following {
         poll: Duration,
     ) {
         for Published { herd, cursor } in herds {
-            if !self.herds.borrow_mut().insert(herd.clone()) {
-                continue;
-            }
-            let (hosting, stop) = (hosting.clone(), self.stop.clone());
+            let stop = Arc::new(AtomicBool::new(false));
+            match self.herds.borrow_mut().entry(herd.clone()) {
+                Entry::Occupied(_) => continue,
+                Entry::Vacant(free) => free.insert(stop.clone()),
+            };
+            let hosting = hosting.clone();
             // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
             std::thread::spawn(move || {
                 let mut follow = hosting(&herd, cursor);
@@ -285,23 +305,34 @@ impl Following {
         }
     }
 
-    fn stopping(&self) -> impl Drop + use<> {
-        struct Stop(Arc<AtomicBool>);
-        impl Drop for Stop {
+    /// Stops following each herd not in `herds`, so the authority refuses requests to it.
+    fn close_all_but(&self, herds: &BTreeSet<String>) {
+        self.herds.borrow_mut().retain(|herd, stop| {
+            let kept = herds.contains(herd);
+            stop.store(!kept, Ordering::SeqCst);
+            kept
+        });
+    }
+
+    fn stopping(&self) -> impl Drop + '_ {
+        struct Stop<'a>(&'a Following);
+        impl Drop for Stop<'_> {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+                self.0.close_all_but(&BTreeSet::new());
             }
         }
-        Stop(self.stop.clone())
+        Stop(self)
     }
 }
 
-/// `$STATE/authority/host.lock`, which [`MembersHost`] holds for its life.
-fn host_lock_path(state: &Path) -> PathBuf {
+/// `$STATE/authority/host.lock`, which `loopherd host` holds for its life.
+pub fn host_lock_path(state: &Path) -> PathBuf {
     state.join("authority").join("host.lock")
 }
 
-fn take_host_lock(state: &Path) -> Result<Lock> {
+/// Takes the one lock each `loopherd host` on the state in `state` holds,
+/// whichever herds it is for; refuses while another holds it.
+pub fn take_host_lock(state: &Path) -> Result<Lock> {
     let path = host_lock_path(state);
     std::fs::create_dir_all(path.parent().unwrap_or(state))
         .with_context(|| format!("create {}", state.display()))?;
@@ -316,9 +347,9 @@ fn take_host_lock(state: &Path) -> Result<Lock> {
     }
 }
 
-/// Whether a [`MembersHost`] runs for the state in `state`, probed with the
+/// Whether a `loopherd host` runs for the state in `state`, probed with the
 /// same non-blocking take it uses.
-pub fn members_host_running(state: &Path) -> Result<bool> {
+pub fn host_running(state: &Path) -> Result<bool> {
     let path = host_lock_path(state);
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -408,6 +439,7 @@ mod tests {
             watch: crate::tui::watcher::watch(FakeSubscriber::default()),
             places: None,
             request_poll: Duration::from_millis(10),
+            sharing: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -455,6 +487,7 @@ mod tests {
             watch: crate::tui::watcher::watch(FakeSubscriber::default()),
             places: None,
             request_poll: Duration::from_millis(10),
+            sharing: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let (ended, received) = std::sync::mpsc::channel();
@@ -572,7 +605,7 @@ mod tests {
             // A few more passes, so a member_set queued late would be sent too.
             std::thread::sleep(Duration::from_millis(100));
             stop.store(true, Ordering::SeqCst);
-            running.join().unwrap().unwrap();
+            running.join().unwrap();
         });
 
         let verbs: Vec<String> = requests(&log, "alpha")
@@ -584,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn a_joined_hosts_loop_sends_its_members_writes_once_and_holds_the_host_lock() {
+    fn a_joined_hosts_loop_sends_its_members_writes_once() {
         let root = tempfile::tempdir().unwrap();
         let (state, config) = (root.path().join("state"), root.path().join("config"));
         std::fs::create_dir_all(&config).unwrap();
@@ -624,20 +657,15 @@ mod tests {
                 let running = scope.spawn(|| host().run(&stop));
                 let deadline = Instant::now() + Duration::from_secs(20);
                 let sent = || requests(&log, "alpha").len() >= verbs;
-                while !(sent() && members_host_running(&state).unwrap())
-                    && Instant::now() < deadline
-                {
+                while !sent() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                let held = members_host_running(&state).unwrap();
-                let second = host().run(&AtomicBool::new(true));
                 stop.store(true, Ordering::SeqCst);
-                running.join().unwrap().unwrap();
-                (held, second)
+                running.join().unwrap();
             })
         };
 
-        let (held, second) = run_until_sent(2);
+        run_until_sent(2);
         let first = requests(&log, "alpha");
         publish_as_the_desktop(&log, "alpha");
         // A restart sends what was queued since, after what it sent before.
@@ -646,18 +674,27 @@ mod tests {
             crate::report::Body::report(crate::report::Kind::Done, "merged"),
         );
         stores.mailboxes().append("pr-7", &entry).unwrap();
-        let (held_again, _) = run_until_sent(3);
+        run_until_sent(3);
 
-        assert!(held && held_again);
-        let refused = format!("{:#}", second.unwrap_err());
-        assert!(refused.starts_with("another loopherd host"), "{refused}");
-        assert!(!members_host_running(&state).unwrap());
         let verbs: Vec<&str> = first.iter().map(|(_, verb)| verb.as_str()).collect();
         assert_eq!(verbs, ["member_set", "pane_state"]);
         let again = requests(&log, "alpha");
         assert_eq!(again[..2], first);
         assert_eq!(again[2].1, "mailbox_append");
         assert_eq!(again.len(), 3);
+    }
+
+    #[test]
+    fn one_host_holds_a_state_dirs_lock_and_a_second_is_refused_until_it_ends() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(!host_running(state.path()).unwrap());
+        let held = take_host_lock(state.path()).unwrap();
+        assert!(host_running(state.path()).unwrap());
+        let refused = format!("{:#}", take_host_lock(state.path()).unwrap_err());
+        assert!(refused.starts_with("another loopherd host"), "{refused}");
+        drop(held);
+        assert!(!host_running(state.path()).unwrap());
+        take_host_lock(state.path()).unwrap();
     }
 
     /// Whether a joined machine sends its member's `blocked` when herdr
@@ -743,7 +780,7 @@ mod tests {
             mends(&state);
             let blocked = within(Duration::from_secs(5), &|| sent("blocked"));
             stop.store(true, Ordering::SeqCst);
-            running.join().unwrap().unwrap();
+            running.join().unwrap();
             assert!(started && read, "started: {started}, read: {read}");
             blocked
         })
@@ -884,7 +921,7 @@ mod tests {
             });
             let checked = checking.join();
             stop.store(true, Ordering::SeqCst);
-            running.join().unwrap().unwrap();
+            running.join().unwrap();
             checked.unwrap_or_else(|panic| resume_unwind(panic));
         });
     }

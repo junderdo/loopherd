@@ -25,7 +25,7 @@ pub struct Join<'a> {
     pub state: &'a Path,
     /// This machine's ledger.
     pub members: &'a BTreeMap<String, AgentRecord>,
-    /// This machine hosts its herds on the authority, publishing them, rather than leaving them for another host.
+    /// Print how to share this machine's herds too.
     pub host: bool,
     /// `--pin`: the SHA-256 the authority's certificate must have, as 64 hex digits; without it the certificate must chain to a trusted root.
     pub pin: Option<&'a str>,
@@ -35,24 +35,11 @@ pub struct Join<'a> {
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
-    if !join.host
-        && let Some(url) = crate::config::hosted_authority(&config)?
-    {
-        bail!(
-            "this machine hosts its herds on {url} ([authority] in {}), so it doesn't join an authority; \
-             pass --host to host them on the one you name",
-            config.display()
-        );
-    }
-    let earlier = match crate::config::hosted_authority(&config)? {
-        Some(url) => Some(url),
+    let hosted = crate::config::hosted_authority(&config)?;
+    let earlier = match &hosted {
+        Some(url) => Some(url.clone()),
         None => crate::config::joined_authority(&config)?,
     };
-    if join.host
-        && let Some(url) = crate::config::joined_authority(&config)?
-    {
-        refuse_followed_members(join, &url, "hosting its own herds")?;
-    }
     let current = host_label(Some(join.config_dir));
     let device = match (join.device, &current) {
         (Some(device), _) => device.to_string(),
@@ -65,28 +52,22 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         (None, None) => default_device_name()?,
     };
     let device = device.as_str();
-    let label = match join.host {
-        true => file.host.as_deref().unwrap_or(device),
-        false => device,
-    };
-    if let Some(current) = current.filter(|current| current != label) {
+    if let Some(current) = current.filter(|current| current != device) {
         let relabelled: Vec<&str> = (join.members.values())
             .filter(|r| !r.retired && r.host.as_deref() == Some(current.as_str()))
             .map(|r| r.name.as_str())
             .collect();
         if !relabelled.is_empty() {
             bail!(
-                "joining as {label} would leave this machine's unretired members on {current} looking hosted elsewhere: {}; retire them, or join with --device {current}",
+                "joining as {device} would leave this machine's unretired members on {current} looking hosted elsewhere: {}; retire them, or join with --device {current}",
                 relabelled.join(", ")
             );
         }
     }
     let url = authority_url(join.url)?;
     let paired = paired_url(join.config_dir);
-    if !join.host
-        && let Some(old) = (earlier.as_ref().or(paired.as_ref())).filter(|old| **old != url)
-    {
-        refuse_followed_members(join, old, &format!("joining {url}"))?;
+    if let Some(old) = (earlier.as_ref().or(paired.as_ref())).filter(|old| **old != url) {
+        refuse_followed_members(join, old, &url)?;
     }
     let pin = join
         .pin
@@ -94,7 +75,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         .transpose()?;
     let key = pin.unwrap_or_else(|| Sha256::digest(&url).into());
     let place = Place::of(join.state, join.config_dir, Some(&key));
-    if !join.host && earlier.is_none() && paired.is_none() {
+    if earlier.is_none() && paired.is_none() {
         refuse_left_members(join, &place, &url)?;
     }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
@@ -146,21 +127,22 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
     let token = pairing
         .pair(code.trim(), device)
         .context("pair with the authority")?;
-    if !join.host {
-        let trusted = pin.map_or(Certificate::Public, Certificate::Pinned);
-        let log = RemoteLog::new(Address::of_url(&url)?, trusted, token.clone())?;
-        match log.herds() {
-            Ok(listed) => refuse_clashes(join, &url, device, &listed)?,
-            // Of two herds with one name, the one this machine had first is used, and doctor names it.
-            Err(e) => writeln!(
-                out,
-                "warning: {url}'s herds weren't checked for names this machine's own have: {e}"
-            )?,
-        }
-        // Joined to it still, a copy says a followed herd came before the herd file here.
-        if earlier.as_ref() != Some(&url) || paired.as_ref() != Some(&url) {
-            place.forget_defined()?;
-        }
+    let trusted = pin.map_or(Certificate::Public, Certificate::Pinned);
+    let log = RemoteLog::new(Address::of_url(&url)?, trusted, token.clone())?;
+    let rejoined = earlier.as_ref() == Some(&url);
+    match log.herds() {
+        // The herds an earlier `--host` publishes here are listed under their own names.
+        Ok(_) if hosted.is_some() && rejoined => {}
+        Ok(listed) => refuse_clashes(join, &url, device, &listed, rejoined)?,
+        // Of two herds with one name, the one this machine had first is used, and doctor names it.
+        Err(e) => writeln!(
+            out,
+            "warning: {url}'s herds weren't checked for names this machine's own have: {e}"
+        )?,
+    }
+    // Joined to it still, a copy says a followed herd came before the herd file here.
+    if !rejoined || paired.as_ref() != Some(&url) {
+        place.forget_defined()?;
     }
     let kept = KeptToken {
         url: url.clone(),
@@ -181,35 +163,40 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
     )?;
-    match join.host {
-        true => {
-            crate::config::set_hosted_authority(&config, &url)?;
-            writeln!(
-                out,
-                "joined {url} as {}, the host of this machine's herds; `loopherd host` publishes them",
-                device
-            )?;
-        }
-        false => {
-            crate::config::set_joined_authority(&config, &url)?;
-            crate::config::set_host(&config, device)?;
-            writeln!(out, "joined {url} as {device}")?;
-        }
+    let unshared = crate::config::set_joined_authority(&config, &url)?;
+    crate::config::set_host(&config, device)?;
+    writeln!(out, "joined {url} as {device}")?;
+    if !unshared.is_empty() {
+        writeln!(
+            out,
+            "emptied [shared] in {}: {} went up to the authority joined before, which keeps \
+             its copy, and {} private here until shared again",
+            config.display(),
+            unshared.join(", "),
+            if unshared.len() == 1 { "is" } else { "are" }
+        )?;
+    }
+    if join.host {
+        writeln!(out, "{HOW_TO_SHARE}")?;
     }
     Ok(())
 }
 
+/// What `join --host` prints of publishing a herd.
+const HOW_TO_SHARE: &str = "this machine's herds are private; to share one, keep `loopherd host` \
+                            running and run `loopherd herd share <herd>`";
+
 /// Fails while this machine runs members of the herds it follows at `url`,
-/// since `doing` it would leave no loop sending their writes (D399, D508).
+/// since joining `new` would leave no loop sending their writes (D399, D508).
 /// Its own herds' members aren't `url`'s, so they go on.
-fn refuse_followed_members(join: &Join, url: &str, doing: &str) -> Result<()> {
+fn refuse_followed_members(join: &Join, url: &str, new: &str) -> Result<()> {
     let key = pairing_key(join.config_dir).ok();
     let place = Place::of(join.state, join.config_dir, key.as_ref());
-    let followed = (join.members.values()).filter(|r| !r.retired && !place.is_private_member(r));
+    let followed = (join.members.values()).filter(|r| !r.retired && !place.is_own_member(r));
     let names: Vec<&str> = followed.map(|record| record.name.as_str()).collect();
     if !names.is_empty() {
         bail!(
-            "this machine runs members of {url}'s herds: {}; retire them before {doing}",
+            "this machine runs members of {url}'s herds: {}; retire them before joining {new}",
             names.join(", ")
         );
     }
@@ -240,8 +227,19 @@ fn refuse_left_members(join: &Join, place: &Place, url: &str) -> Result<()> {
 /// Fails when `url`, which lists `listed`, has a herd this machine would
 /// follow that a herd file here names too (D508 item 7). Nothing is kept of
 /// the pairing, which `device` holds on the authority until it's revoked.
-fn refuse_clashes(join: &Join, url: &str, device: &str, listed: &[String]) -> Result<()> {
+/// A herd shared here is this machine's own on `url` only once `rejoined`.
+fn refuse_clashes(
+    join: &Join,
+    url: &str,
+    device: &str,
+    listed: &[String],
+    rejoined: bool,
+) -> Result<()> {
     let place = Place::of(join.state, join.config_dir, None);
+    let place = match rejoined {
+        true => place,
+        false => place.sharing_nothing(),
+    };
     let clashes = place.clashes(listed);
     let Some(first) = clashes.first() else {
         return Ok(());

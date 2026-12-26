@@ -719,7 +719,7 @@ fn loopherd_host_refuses_on_a_machine_joined_to_no_authority() {
         "{err}"
     );
     assert!(
-        err.contains("`loopherd authority join <url> --host`"),
+        err.contains("`loopherd herd share <herd>` then publishes a herd"),
         "{err}"
     );
 }

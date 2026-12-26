@@ -173,9 +173,9 @@ A lead per machine has limits:
 - **Its own shepherd.** Keep a shepherd's `loopherd watch` over the herd
   running on that machine, as only it can revive the lead's pane; `doctor`
   warns there while none does ([D389](decisions/D389.md)).
-- **`join --host`.** The steps above are for a host that runs `serve`
-  itself. When a host instead publishes its herds to another machine's
-  `serve` with `join --host`, their members and lead run only on that host
+- **`herd share`.** The steps above are for a host that runs `serve`
+  itself. When a host instead publishes a herd to another machine's `serve`
+  with `loopherd herd share`, its members and lead run only on that host
   ([Host on a remote authority](authority.md#host-on-a-remote-authority)).
 
 [Hosting a herd's authority](authority.md) covers each step, [a joined
