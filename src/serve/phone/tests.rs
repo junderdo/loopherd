@@ -713,7 +713,8 @@ fn a_render_drops_gone_members_drafts_and_a_write_id_sent_for_another_question()
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "shownQuestions = questions;\n  settleDrafts(herds);\n  const fresh =",
-        "if (!herd) continue;\n    if (!herd.members.some(({ name }) => name === owner.member)) reviseDraft(key, () => delete drafts[key]);",
+        "if (owner && !herd) continue;",
+        "if (owner && !herd.members.some(({ name }) => name === owner.member)) reviseDraft(key, () => delete drafts[key]);",
         "answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);",
         "draft.question_id = shownQuestions.get(key);",
     ] {
@@ -753,7 +754,8 @@ fn run_under_node(test: &str) {
         .output();
     let out = match run {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
-            eprintln!("skipped: node isn't on PATH");
+            // `eprintln!` would be captured, and a passing test's captured output is never shown.
+            writeln!(std::io::stderr(), "skipped {test}: node isn't on PATH").unwrap();
             return;
         }
         run => run.expect("node runs"),
@@ -763,6 +765,26 @@ fn run_under_node(test: &str) {
         out.status.success(),
         "{said}{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn without_node_the_page_tests_say_they_were_skipped() {
+    let no_node = TempDir::new().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "serve::phone::tests::drafts_and_write_ids_outlive_questions_reloads_and_a_second_tab",
+        ])
+        .env("PATH", no_node.path())
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("skipped drafts_test.js: node isn't on PATH"),
+        "{out:?}"
     );
 }
 
