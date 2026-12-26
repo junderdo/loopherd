@@ -54,7 +54,8 @@ pub fn event_hook(
         .filter(|m| {
             !m.retired
                 && m.hosted_elsewhere(ledger.host()).is_none()
-                && m.socket.as_deref() == socket
+                && m.socket.is_some() == socket.is_some()
+                && m.on_herdr(socket)
                 && held_in(m) == Some(id)
         })
         .filter_map(|m| record_closed_gone(&*ledger, mailboxes, &m.name, closed, now).err())
@@ -1164,6 +1165,41 @@ mod tests {
 
         assert_eq!(kinds(dir.path()), vec![r#""gone""#]);
         assert!(laptop_mailbox_untouched(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tab_or_workspace_closing_records_gone_on_another_spelling_of_this_herdrs_socket() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run_dir.path(), run_dir.path().join("link")).unwrap();
+        let mut ledger = lh_1_in("w1:t1");
+        let mut socketless = ledger.0["lh-1"].clone();
+        socketless.name = "lh-0".into();
+        socketless.socket = None;
+        ledger.0.insert("lh-0".into(), socketless);
+        ledger.0.get_mut("lh-1").unwrap().socket = Some(run_dir.path().join("link/herdr.sock"));
+
+        for (event, data) in [
+            ("tab.closed", r#"{"tab_id":"w1:t1","workspace_id":"w1"}"#),
+            ("workspace.closed", r#"{"workspace_id":"w1"}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            event_hook(
+                &mut ledger,
+                &FileMailboxes::at(dir.path()),
+                event,
+                &format!(r#"{{"data":{data}}}"#),
+                Some(&socket),
+                SystemTime::now(),
+                &no_shell,
+            )
+            .unwrap();
+
+            assert_eq!(kinds(dir.path()), [r#""gone""#], "{event}");
+            assert!(!dir.path().join("lh-0/mailbox.jsonl").exists(), "{event}");
+        }
     }
 
     #[test]
