@@ -3116,6 +3116,41 @@ fn event(seq: usize) -> Message {
     text_message(&json!({"type": "event", "seq": seq, "write_id": format!("w-{seq}"), "body": seq}))
 }
 
+/// An authority that answers the first frame of its one connection with `answer`.
+fn authority_answering(dir: &Path, answer: &'static str) -> RemoteLog {
+    let identity = super::Identity::load_or_create(dir).unwrap();
+    let config = identity.server_config().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut socket = tungstenite::accept(rustls::StreamOwned::new(conn, tcp)).unwrap();
+        socket.read().unwrap();
+        socket.send(Message::text(answer)).unwrap();
+        while socket.read().is_ok() {}
+    });
+    let pin = Certificate::Pinned(identity.fingerprint);
+    RemoteLog::new(addr.into(), pin, TOKEN).unwrap()
+}
+
+#[test]
+fn a_read_whose_answer_cant_be_decoded_is_told_from_one_that_never_came() {
+    for answer in [
+        "not json",
+        r#"{"type": "surprise"}"#,
+        r#"{"type": "event", "write_id": "w-1", "body": 1}"#,
+        r#"{"type": "event", "seq": 1, "body": 1}"#,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let read = authority_answering(dir.path(), answer).read_after("alpha", 0);
+        assert!(
+            matches!(&read, Err(LogError::Undecodable(_))),
+            "{answer}: {read:?}"
+        );
+    }
+}
+
 const SHORT_PING_AFTER: Duration = Duration::from_millis(300);
 
 /// Follows an authority that answers three pings with `answer` and the fourth

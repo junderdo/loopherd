@@ -111,6 +111,9 @@ pub enum LogError {
     Internal(String),
     /// The authority couldn't be reached, or refused the client. Never sent on the wire.
     Transport(String),
+    /// The authority answered with something this client can't read, as asking
+    /// it again would. Never sent on the wire.
+    Undecodable(String),
 }
 
 impl LogError {
@@ -130,6 +133,7 @@ impl LogError {
             LogError::HostNotConnected(_) | LogError::HostOutOfDate(_) => "host_not_connected",
             LogError::Internal(_) => "internal",
             LogError::Transport(_) => "transport",
+            LogError::Undecodable(_) => "undecodable",
         }
     }
 
@@ -208,6 +212,9 @@ impl std::fmt::Display for LogError {
             ),
             LogError::Internal(message) => write!(f, "the authority failed: {message}"),
             LogError::Transport(message) => write!(f, "the authority is unreachable: {message}"),
+            LogError::Undecodable(message) => {
+                write!(f, "the authority sent what can't be decoded: {message}")
+            }
         }
     }
 }

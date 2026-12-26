@@ -97,7 +97,7 @@ impl Addressed {
             }
             let failed = format!("{failed}; {}", self.unreached);
             match e {
-                LogError::Transport(_) => Unreached(failed).into(),
+                LogError::Transport(_) | LogError::Undecodable(_) => Unreached(failed).into(),
                 _ => anyhow!(failed),
             }
         })
