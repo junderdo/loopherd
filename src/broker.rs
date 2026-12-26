@@ -4299,7 +4299,7 @@ impl Binary {
         let path = std::env::current_exe().ok()?;
         // /proc's is the running file even once a reinstall replaced its path. Only Linux has it:
         // Windows would look for a \proc folder on the current drive.
-        let file = cfg!(target_os = "linux")
+        let file = true
             .then(|| FileId::of(Path::new("/proc/self/exe")))
             .flatten()
             .or_else(|| FileId::of(&path))?;

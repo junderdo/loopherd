@@ -181,7 +181,7 @@ impl Drop for MappedDrive {
 }
 
 /// Windows resolves `/proc/self/exe` against the current drive, which for a
-/// broker is its home's.
+/// broker is its herd's repo's.
 #[cfg(windows)]
 #[test]
 fn a_file_at_proc_self_exe_on_the_brokers_drive_is_not_taken_for_its_binary() {
@@ -189,15 +189,21 @@ fn a_file_at_proc_self_exe_on_the_brokers_drive_is_not_taken_for_its_binary() {
     let planted = world.root.path().join("proc/self");
     fs::create_dir_all(&planted).unwrap();
     fs::write(planted.join("exe"), "not loopherd").unwrap();
-    fs::create_dir(world.root.path().join("home")).unwrap();
+    let repo = world.root.path().join("repo");
+    fs::create_dir(&repo).unwrap();
     let drive = MappedDrive::of(world.root.path());
-    let mut broker = world.command(Path::new(LOOPHERD));
-    broker.env("USERPROFILE", format!("{}\\home", drive.0));
-    let _broker = Broker::start(broker, &world.root.path().join("config"), "lead-k", "k");
+    let herds = world.root.path().join("config/herds");
+    fs::create_dir_all(&herds).unwrap();
+    let herd = format!("repo = '{}\\repo'\n", drive.0);
+    fs::write(herds.join("k.toml"), herd).unwrap();
+    let _broker = world.start_broker(Path::new(LOOPHERD));
 
     let check = world.broker_check();
 
     assert_eq!(check, None);
+    // Windows refuses to remove a process's working directory.
+    let removed = fs::remove_dir(&repo);
+    assert!(removed.is_err(), "the broker isn't on the mapped drive");
 }
 
 /// The broker looks for an install named `loopherd`, without `.exe`, so only
