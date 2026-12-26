@@ -3503,6 +3503,54 @@ mod tests {
     }
 
     #[test]
+    fn each_steering_verb_from_a_person_with_no_device_is_run_and_answered_on_a_remote_authority() {
+        let host = Host::new();
+        let people = crate::test_fakes::cloud_people();
+        let _paired = RemoteAuthority::hosting(host.paths.config_dir(), people, "p-dana");
+        requested_queue(&host);
+        let remote = Remote::over(&host);
+        let mut requests = hosting(&host);
+        let mut answer_to = |herd: &str, write_id: &str, mut request: Value| {
+            request["kind"] = json!("request");
+            request["actor"] = json!({"person": "p-bob", "role": "operator"});
+            // Past `Remote`, which would stamp a device on it.
+            let Appended::New(seq) = host.log.append(herd, write_id, request).unwrap() else {
+                panic!("{write_id} was written before");
+            };
+            let failed = requests.pass(&remote, &remote_desk(&host));
+            assert!(failed.is_empty(), "{failed:?}");
+            let publisher = Answerer::Publisher(Writer::Device("desktop".into()));
+            let events = host.log.read_after(herd, seq).unwrap();
+            let done = events.iter().find(|e| answered(e, &publisher) == Some(seq));
+            let done = &done.expect("the host's answer").body;
+            assert_eq!(done["code"], 0, "{done}");
+            done["verb"].as_str().unwrap().to_string()
+        };
+        let paused = || host.desk().authority.paused().read("alpha").pause();
+
+        let tell = json!({"verb": "tell", "member": "lh-1", "text": "rebase"});
+        assert_eq!(answer_to("alpha", "web-1", tell), "tell");
+        let told = ("lh-1".to_string(), "rebase".to_string());
+        assert_eq!(host.herdr.prompts(), [told]);
+
+        let pause = json!({"verb": "pause", "reason": "lunch"});
+        assert_eq!(answer_to("alpha", "web-2", pause), "pause");
+        assert_eq!(paused().unwrap().reason.as_deref(), Some("lunch"));
+
+        assert_eq!(
+            answer_to("alpha", "web-3", json!({"verb": "resume"})),
+            "resume"
+        );
+        assert!(paused().is_none());
+
+        let feed = json!({"verb": "feed", "dry_run": false, "ready_timeout": 5});
+        assert_eq!(answer_to("gamma", "web-4", feed), "feed");
+        let entries = host.desk().authority.ledger().entries().unwrap();
+        let started_by = entries["pr-7"].started_by.as_ref().unwrap();
+        assert_eq!(started_by.person, "p-bob");
+    }
+
+    #[test]
     fn a_request_reads_a_remote_authoritys_people_once_if_it_names_its_sender_else_never() {
         let host = Host::new();
         requested_queue(&host);
