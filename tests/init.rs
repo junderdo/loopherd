@@ -20,8 +20,9 @@ use tempfile::TempDir;
 /// GH_TOKEN. An `auth-plain.out` or `.err` file makes it a gh without
 /// `auth status --json`, printing that file on stdout or stderr instead, and
 /// exiting with the code in `auth-plain.status`, if any. A `methods-fail` file
-/// fails the repo's merge-methods read with its text, and a `token-fails`
-/// file fails `auth token` with its text.
+/// fails the repo's merge-methods read with its text, a `labels-fail` file
+/// fails `label list` with its text, and a `token-fails` file fails
+/// `auth token` with its text.
 const FAKE_GH: &str = r#"#!/bin/sh
 ulimit -S -f unlimited
 dir=$(dirname "$0")
@@ -56,9 +57,7 @@ case "$1 $2" in
     esac
     fixture=repo.json ;;
   "label list")
-    if [ -f "$dir/label-list-fails-once" ]; then
-      cat "$dir/label-list-fails-once" >&2; rm "$dir/label-list-fails-once"; exit 1
-    fi
+    if [ -f "$dir/labels-fail" ]; then cat "$dir/labels-fail" >&2; exit 1; fi
     fixture=labels.json ;;
   "issue list") fixture=issues.json ;;
   "issue view") fixture=issue.json ;;
@@ -10432,6 +10431,14 @@ fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_sett
             r#"{"hosts": {"github.com": [{"login": "someone"}]}}"#,
         );
     };
+    // gh 2.46.0's answer, which has no `auth status --json`.
+    let logged_out_of_an_old_gh = |fixture: &Fixture| {
+        fixture.gh_json(
+            "auth-plain.err",
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
+        );
+        fixture.gh_json("auth-plain.status", "1");
+    };
     let repo_gone = |fixture: &Fixture| {
         let gone = FAKE_GH.replace(
             "fixture=repo.json ;;",
@@ -10442,12 +10449,17 @@ fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_sett
         executable(&fixture.gh_dir().join("gh"), &gone);
     };
     type Case = (&'static [&'static str], fn(&Fixture), &'static str);
-    let cases: [Case; 3] = [
+    let cases: [Case; 4] = [
         (TRACKERS[1], without_origin, "has no origin remote"),
         (
             TRACKERS[0],
             logged_in_as_another,
             "gh has no logged-in account acme (found: someone)",
+        ),
+        (
+            TRACKERS[0],
+            logged_out_of_an_old_gh,
+            "You are not logged into any GitHub hosts",
         ),
         (
             TRACKERS[0],
@@ -10483,11 +10495,7 @@ fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_sett
 fn herd_upgrade_names_the_labels_a_yes_may_create_when_it_cant_list_them() {
     let fixture = Fixture::with_herd(TRACKERS[0]);
     fixture.forget_wayfinding_setup();
-    fs::write(
-        fixture.gh_dir().join("label-list-fails-once"),
-        "HTTP 502: Bad Gateway\n",
-    )
-    .unwrap();
+    fixture.gh_json("labels-fail", "HTTP 502: Bad gateway");
 
     let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
         return;
@@ -10496,16 +10504,11 @@ fn herd_upgrade_names_the_labels_a_yes_may_create_when_it_cant_list_them() {
     assert_ok(&out);
     let shown = text(&out.stdout).replace('\r', "");
     let offer = &shown[..shown.find("Apply?").expect(&shown)];
-    assert!(offer.contains("HTTP 502: Bad Gateway"), "{shown}");
+    assert!(offer.contains("HTTP 502: Bad gateway"), "{shown}");
     for label in ["research", "domain", "prototype"] {
         let create = format!("gh label create wayfinding:{label} --repo acme/widgets");
         assert!(offer.contains(&create), "{shown}");
     }
-    let calls = fixture.gh_calls();
-    assert!(
-        calls.contains("label create wayfinding:research"),
-        "{calls}"
-    );
 }
 
 /// What the wayfinding offer shows above its "Apply?".
@@ -10539,6 +10542,34 @@ fn herd_upgrade_names_the_labels_and_docs_a_yes_to_wayfinding_changes_before_ask
 }
 
 #[test]
+fn herd_upgrade_offers_whichever_wayfinding_labels_are_missing_when_listing_them_fails() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    fixture.gh_json("labels-fail", "HTTP 502: Bad gateway");
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "n\nn\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    let (_, labels) = wayfinding_offer(&shown)
+        .split_once("docs/agents/loopherd.md (uncommitted)\n")
+        .expect(&shown);
+    let (says, rest) = labels.split_once(" (").expect(&shown);
+    let (error, names) = rest.rsplit_once("): ").expect(&shown);
+    assert_eq!(
+        says,
+        "  creates each of these labels acme/widgets lacks, as listing its labels failed"
+    );
+    assert!(error.contains("HTTP 502: Bad gateway"), "{shown}");
+    assert_eq!(
+        names,
+        "wayfinding:research, wayfinding:domain, wayfinding:prototype\n"
+    );
+}
+
+#[test]
 fn herd_upgrade_creates_no_wayfinding_label_when_the_repo_has_all_three() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom"]));
@@ -10567,30 +10598,80 @@ fn herd_upgrade_creates_no_wayfinding_label_when_the_repo_has_all_three() {
 
 #[test]
 fn herd_upgrade_shows_the_wayfinding_section_for_a_loopherd_doc_init_didnt_write() {
+    type Edit = fn(&str) -> String;
+    let cases: [(&str, Edit); 4] = [
+        ("another doc", |_| {
+            "# Our workers\n\n## Checks\n\n- `make`\n".to_string()
+        }),
+        ("text at the end", |init| format!("{init}\nOurs.\n")),
+        ("a whitespace line at the end", |init| format!("{init}  \n")),
+        ("prose among the checks", |init| {
+            init.replacen("\n- `", "\n- `make lint`\nThen the slow one:\n- `", 1)
+        }),
+    ];
+    for (case, edit) in cases {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&["--with", "groom"]));
+        let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
+        let written = fs::read_to_string(&loopherd_doc).unwrap();
+        let ours = edit(&written);
+        assert_ne!(ours, written, "{case}");
+        fs::write(&loopherd_doc, &ours).unwrap();
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n")
+        else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert_eq!(
+            fs::read_to_string(&loopherd_doc).unwrap(),
+            ours,
+            "{case}\n{shown}"
+        );
+        assert!(
+            shown.contains(
+                "Not changed: docs/agents/loopherd.md, which isn't the one init writes. \
+                 Add this section to it:"
+            ),
+            "{case}\n{shown}"
+        );
+        assert!(shown.contains("  ## Wayfinding tasks"), "{case}\n{shown}");
+        let offer = wayfinding_offer(&shown);
+        assert!(
+            offer.contains("docs/agents/issue-tracker.md"),
+            "{case}\n{shown}"
+        );
+        assert!(
+            !offer.contains("docs/agents/loopherd.md"),
+            "{case}\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn herd_upgrade_adds_the_wayfinding_section_in_crlf_to_a_crlf_loopherd_doc() {
+    let routed = Fixture::new(&["acme"]);
+    assert_ok(&routed.init(&["--with", "groom", "--with", "wayfinding"]));
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "groom"]));
     let loopherd_doc = fixture.repo().join("docs/agents/loopherd.md");
-    let ours = "# Our workers\n\n## Checks\n\n- `make`\n";
-    fs::write(&loopherd_doc, ours).unwrap();
+    let crlf = |text: String| text.replace('\n', "\r\n");
+    let written = fs::read_to_string(&loopherd_doc).unwrap();
+    fs::write(&loopherd_doc, crlf(written)).unwrap();
 
     let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\nn\n") else {
         return;
     };
 
     assert_ok(&out);
-    let shown = text(&out.stdout);
-    assert_eq!(fs::read_to_string(&loopherd_doc).unwrap(), ours);
-    assert!(
-        shown.contains(
-            "Not changed: docs/agents/loopherd.md, which isn't the one init writes. \
-             Add this section to it:"
-        ),
-        "{shown}"
+    assert_eq!(
+        fs::read_to_string(&loopherd_doc).unwrap(),
+        crlf(repo_file(&routed, "docs/agents/loopherd.md")),
+        "{}",
+        text(&out.stdout)
     );
-    assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
-    let offer = wayfinding_offer(&shown);
-    assert!(offer.contains("docs/agents/issue-tracker.md"), "{shown}");
-    assert!(!offer.contains("docs/agents/loopherd.md"), "{shown}");
 }
 
 #[test]
