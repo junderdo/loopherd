@@ -3064,8 +3064,9 @@ fn browser_opener<'a>(os: &str, url: &'a str) -> Result<(&'static str, Vec<&'a s
     if !web {
         bail!("won't open {url}: only http(s) links open in the browser");
     }
-    // Windows re-quotes an argument holding whitespace or `"`, so rundll32
-    // would get a different string from the one checked.
+    // On Windows std quotes an argument only for a space, a tab or an empty
+    // argument, and backslash-escapes a `"` without quoting (D248). Either way
+    // rundll32 would get a different string from the one checked.
     if url
         .chars()
         .any(|c| c.is_whitespace() || c == '"' || c.is_control())
