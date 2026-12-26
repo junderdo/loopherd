@@ -114,7 +114,7 @@ fn live_agent_in(herdr: &dyn Herdr, dir: &Path) -> Result<Option<LiveAgent>> {
         return Ok(None);
     };
     let describe = |a: &Agent| {
-        let name = a.name.as_deref().unwrap_or("an agent");
+        let name = (a.name.as_deref()).map_or("an agent".into(), crate::private_names::member);
         format!("{name} in pane {}", a.pane_id)
     };
     let inside = |a: &&Agent| a.cwd.as_deref().is_some_and(|cwd| is_inside(cwd, &dir));

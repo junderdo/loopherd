@@ -2494,12 +2494,17 @@ fn one_default(paths: &Paths, herd: &str, file: &HerdFile) -> Result<()> {
     match other_defaults(paths, herd, file)?.as_slice() {
         [] => Ok(()),
         [other] => bail!(
-            "default: herd {other} also sets default = true for repo {}",
+            "default: herd {} also sets default = true for repo {}",
+            crate::private_names::herd(other),
             file.repo
         ),
         others => bail!(
             "default: herds {} also set default = true for repo {}",
-            others.join(", "),
+            others
+                .iter()
+                .map(|other| crate::private_names::herd(other))
+                .collect::<Vec<_>>()
+                .join(", "),
             file.repo
         ),
     }

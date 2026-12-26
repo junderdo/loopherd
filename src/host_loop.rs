@@ -892,13 +892,37 @@ mod tests {
     /// An answered request's herd, code and message.
     type Answered = (String, i64, String);
 
-    /// One pass of `loopherd host` on a laptop that follows alpha, with live
-    /// member pr-9, and has a private herd `topsecret`, with a live member
-    /// my-1 in pr-9's pane and a retired pr-7, while each of `asked`, a herd
-    /// and a request, waits in the authority's log. Returns the answers, code
-    /// and message, by herd, and the laptop's ledger after. The desktop runs
-    /// `theirs`, members of alpha.
+    /// What a laptop's private herd and its live member are called.
+    #[derive(Clone, Copy)]
+    struct Private<'a> {
+        herd: &'a str,
+        member: &'a str,
+        /// Whether that member and pr-9 share a worktree, a folder of the member's name.
+        shares_worktree: bool,
+    }
+
+    const TOPSECRET: Private = Private {
+        herd: "topsecret",
+        member: "my-1",
+        shares_worktree: false,
+    };
+
+    /// [`answers_beside`] the private herd `topsecret` and its member my-1.
     fn answers_of_a_host_with_a_private_herd(
+        theirs: &[&str],
+        asked: &[(&str, Value)],
+    ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
+        answers_beside(TOPSECRET, theirs, asked)
+    }
+
+    /// One pass of `loopherd host` on a laptop that follows alpha, with live
+    /// member pr-9, and has the herd of `private`, with its live member in
+    /// pr-9's pane and a retired pr-7, while each of `asked`, a herd and a
+    /// request, waits in the authority's log. Returns the answers, code and
+    /// message, by herd, with the laptop's folder as `<root>`, and its ledger
+    /// after. The desktop runs `theirs`, members of alpha.
+    fn answers_beside(
+        private: Private,
         theirs: &[&str],
         asked: &[(&str, Value)],
     ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
@@ -912,9 +936,15 @@ mod tests {
             "repo = {:?}\n[template.pr]\nparams = [\"n\"]\nprompt = \"review {{n}}\"\n",
             repo.to_str().unwrap()
         );
-        std::fs::write(config.join("herds/topsecret.toml"), &definition).unwrap();
+        let file = format!("herds/{}.toml", private.herd);
+        std::fs::write(config.join(file), &definition).unwrap();
+        let worktree = (private.shares_worktree)
+            .then(|| root.path().join("repo-worktrees").join(private.member));
+        if let Some(worktree) = &worktree {
+            std::fs::create_dir_all(worktree).unwrap();
+        }
         let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
-        for herd in ["alpha", "topsecret"] {
+        for herd in ["alpha", private.herd] {
             let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
             log.append(herd, "authority:sync-1", defined).unwrap();
         }
@@ -936,17 +966,17 @@ mod tests {
             log.append(herd, &format!("desk:{n}"), request).unwrap();
         }
         let herdr = FakeHerdr::new(&[("w9", "desk")]);
-        let pane = herdr.add_tab("w9", "my-1", &repo, false);
-        let herdr = herdr.with_live_agent(Some("my-1"), None, &pane);
+        let pane = herdr.add_tab("w9", private.member, &repo, false);
+        let herdr = herdr.with_live_agent(Some(private.member), None, &pane);
         let mut stores = EmbeddedAuthority::new(&state, Some(&config));
         for (name, herd, retired) in [
             ("pr-9", "alpha", false),
-            ("my-1", "topsecret", false),
-            ("pr-7", "topsecret", true),
+            (private.member, private.herd, false),
+            ("pr-7", private.herd, true),
         ] {
             let record = serde_json::from_value(json!({
                 "name": name, "pane_id": pane, "session_id": null, "repo": repo,
-                "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+                "worktree": worktree, "workspace": "w9", "prompt": null, "prompt_sent": true,
                 "created": "2026-12-19T00:00:00Z", "herd": herd, "host": "laptop",
                 "retired": retired, "socket": FAKE_SOCKET,
             }));
@@ -975,10 +1005,12 @@ mod tests {
 
         assert!(passed.failed.is_empty(), "{:?}", passed.failed);
         let mut answers = vec![];
-        for herd in ["alpha", "topsecret"] {
+        for herd in ["alpha", private.herd] {
             let events = log.read_after(herd, 0).unwrap().into_iter();
             for done in events.filter(|e| e.body["kind"] == "request.done") {
-                let message = done.body["message"].as_str().unwrap().to_string();
+                let message = done.body["message"].as_str().unwrap();
+                let message = message.replace(root.path().to_str().unwrap(), "<root>");
+                let message = message.replace('\\', "/");
                 answers.push((herd.into(), done.body["code"].as_i64().unwrap(), message));
             }
         }
@@ -1040,5 +1072,96 @@ mod tests {
             answers[0].2.contains("pane belongs to my-1"),
             "{answers:#?}"
         );
+    }
+
+    /// Names that are also words of loopherd's own answers.
+    const ORDINARY: [&str; 9] = [
+        "machine", "host", "herd", "member", "name", "main", "loopherd", "pane", "retire",
+    ];
+
+    /// Requests of each verb a joined machine runs, in runs of a pass each:
+    /// the refusals of a taken name first, and a retire of pr-9, whose pane
+    /// the private member has, after what needs it live.
+    fn one_of_each_verb() -> [Vec<(&'static str, Value)>; 3] {
+        let add = |dry_run: bool| json!({"verb": "add", "template": "pr", "params": ["7"], "dry_run": dry_run, "ready_timeout": 1});
+        let retire = |member: &str, close: bool| json!({"verb": "retire", "member": member, "close": close, "force": true});
+        let first = vec![
+            add(false),
+            add(true),
+            json!({"verb": "tell", "member": "pr-9", "text": "rebase"}),
+            json!({"verb": "restart", "member": "pr-9", "force": true}),
+            json!({"verb": "note", "member": "pr-9", "text": "done"}),
+            retire("pr-9", true),
+            json!({"verb": "release", "member": "pr-9", "keep_branch": false, "drop_branch": false}),
+            retire("pr-8", true),
+        ];
+        let reap = vec![json!({"verb": "reap", "member": "pr-9", "outcome": "merged"})];
+        [first, reap, vec![retire("pr-9", false)]]
+            .map(|run| run.into_iter().map(|request| ("alpha", request)).collect())
+    }
+
+    #[test]
+    fn an_answer_is_the_same_whatever_a_private_herd_or_member_is_called() {
+        let runs = one_of_each_verb();
+        let asked: std::collections::BTreeSet<&str> = (runs.iter().flatten())
+            .map(|(_, request)| request["verb"].as_str().unwrap())
+            .collect();
+        assert_eq!(asked, requests::MEMBER_HOST_VERBS.into());
+        let answers = |private: Private| -> Vec<Answered> {
+            let answered = |run: &Vec<_>| answers_beside(private, &[], run).0;
+            runs.iter().flat_map(answered).collect()
+        };
+        for shares_worktree in [false, true] {
+            let topsecret = Private {
+                shares_worktree,
+                ..TOPSECRET
+            };
+            let expected = answers(topsecret);
+            assert_eq!(expected.len(), runs.iter().flatten().count());
+            let taken = "refused: this machine can't give a member of herd alpha that name; pick \
+                         another name, or another host";
+            assert_eq!([&*expected[0].2, &*expected[1].2], [taken; 2]);
+            for (_, _, closed) in [&expected[5], &expected[8]] {
+                assert!(closed.contains("pane belongs to [private]"), "{closed}");
+                let kept = "kept <root>/repo-worktrees/[private]: in use by [private]";
+                assert_eq!(closed.contains(kept), shares_worktree, "{closed}");
+            }
+
+            for word in ORDINARY {
+                let herd = Private {
+                    herd: word,
+                    ..topsecret
+                };
+                let member = Private {
+                    member: word,
+                    ..topsecret
+                };
+                for (kind, private) in [("herd", herd), ("member", member)] {
+                    assert_eq!(answers(private), expected, "a private {kind} called {word}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_keeps_a_private_name_its_sender_typed_but_not_one_only_its_keys_hold() {
+        let retire =
+            |name: &str| json!({"verb": "retire", "member": name, "close": true, "force": true});
+        let called = |member| Private {
+            member,
+            ..TOPSECRET
+        };
+
+        let (typed, _) = answers_beside(called("my-1"), &[], &[("alpha", retire("my-1"))]);
+        let refused = "refused: my-1 isn't a member of herd alpha";
+        assert_eq!(typed, [("alpha".into(), 2, refused.into())]);
+
+        for key in [
+            "member", "retire", "force", "owner", "laptop", "desk", "p-olive", "request",
+        ] {
+            let (answers, _) = answers_beside(called(key), &[], &[("alpha", retire("pr-9"))]);
+            let said = &answers[0].2;
+            assert!(said.contains("pane belongs to [private]"), "{key}: {said}");
+        }
     }
 }

@@ -1,9 +1,10 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,6 +23,7 @@ use crate::keeper::Roster;
 use crate::ledger::{AgentRecord, MixedRuns, Outcome, Process};
 use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
+use crate::private_names::{self, Answer};
 use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
@@ -674,7 +676,7 @@ fn publisher(write_id: &str) -> Option<&str> {
 const MEMBER_VERBS: [&str; 6] = ["add", "retire", "release", "restart", "note", "reap"];
 
 /// The verbs a joined machine runs when addressed; the rest are the herd's host's.
-const MEMBER_HOST_VERBS: [&str; 7] = [
+pub(super) const MEMBER_HOST_VERBS: [&str; 7] = [
     "tell", "add", "retire", "release", "restart", "note", "reap",
 ];
 
@@ -839,11 +841,11 @@ impl Requests {
             };
             let (done, logged) = match refusal {
                 None => {
-                    let (mut done, logged) = desk.run_caught(log, herd, &body);
-                    if let Some(place) = &self.followed {
-                        done.message = desk.naming_nothing_private(place, &body, &done.message);
+                    let run = || desk.run_caught(log, herd, &body);
+                    match &self.followed {
+                        Some(place) => desk.naming_nothing_private(place, &body, run),
+                        None => run(),
                     }
-                    (done, logged)
                 }
                 Some(message) => {
                     let refused = Done {
@@ -1485,12 +1487,15 @@ impl Desk<'_> {
     /// failed, so the requests behind it still run.
     fn run_caught(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         catch_unwind(AssertUnwindSafe(|| self.run(log, herd, body))).unwrap_or_else(|panic| {
-            let why = panic_message(&*panic);
+            // Nothing tells which words of it are names, and this machine's stderr has it.
+            let why = match private_names::is_answering() {
+                true => "the machine's stderr says why".into(),
+                false => without_secrets(panic_message(&*panic)),
+            };
             let done = Done {
                 code: 1,
                 message: format!(
-                    "loopherd panicked running this request, which may have half run: {}",
-                    without_secrets(why)
+                    "loopherd panicked running this request, which may have half run: {why}"
                 ),
                 unreached: false,
             };
@@ -1498,41 +1503,25 @@ impl Desk<'_> {
         })
     }
 
-    /// `said`, the answer to `body`, without the names of this machine's
-    /// private herds and their members, which every device that reads the
-    /// herd's log would see (D508). A name `body` holds stays, as cutting it
-    /// would tell its sender that it is one of them.
+    /// What `run` answers to `body`, naming none of this machine's private
+    /// herds and their members but those the sender typed, since every
+    /// device that reads the herd's log would see it (D508).
     fn naming_nothing_private(
         &self,
         place: &crate::joined::Place,
         body: &Value,
-        said: &str,
-    ) -> String {
-        let own = self.authority.with_own_members();
-        let Ok(entries) = own.ledger().entries() else {
-            return "what this machine said is left out, as it can't read its ledger to tell \
-                    which names in it are private"
-                .into();
-        };
-        let mut private: BTreeSet<String> = place.private_herds().into_iter().collect();
-        for record in entries.values() {
-            let runs = std::iter::once(record).chain(&record.earlier);
-            for run in runs.filter(|run| place.is_private_member(run)) {
-                private.extend(run.herd.clone());
-            }
-            // A followed herd's member of the same name, on any machine, is in its log already.
-            let elsewhere = self.authority.ledger().held_elsewhere(&record.name);
-            if place.is_private_member(record) && elsewhere.is_none() {
-                private.insert(record.name.clone());
-            }
-        }
-        let asked = body.to_string();
-        let unasked = private
-            .iter()
-            .filter(|name| without_name(&asked, name) == asked);
-        unasked.fold(said.to_string(), |said: String, name| {
-            without_name(&said, name)
-        })
+        run: impl FnOnce() -> (Done, Option<Logged>),
+    ) -> (Done, Option<Logged>) {
+        let params = body["params"].as_array().into_iter().flatten();
+        let typed = ["member", "template", "text"].map(|key| &body[key]);
+        let typed = typed.into_iter().chain(params);
+        let typed = typed.filter_map(Value::as_str).map(str::to_string);
+        let folders = [self.paths.state.as_path(), self.paths.config_dir()];
+        let answer = Answer::new(&self.authority, place, folders, typed.collect());
+        let answer = Rc::new(answer);
+        let (mut done, logged) = private_names::answering(&answer, run);
+        done.message = answer.told(&done.message);
+        (done, logged)
     }
 
     /// Runs `body`, a request in `herd`'s log, on this host.
@@ -2484,22 +2473,6 @@ impl Actor {
             sender.is_some() && sender == started_by
         }
     }
-}
-
-/// `text` with `[private]` for `name` wherever it stands whole, not as part
-/// of a longer name.
-fn without_name(text: &str, name: &str) -> String {
-    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    let (mut cut, mut kept) = (String::new(), 0);
-    for (start, _) in text.match_indices(name) {
-        let end = start + name.len();
-        if !text[..start].ends_with(in_name) && !text[end..].starts_with(in_name) {
-            cut += &text[kept..start];
-            cut += "[private]";
-            kept = end;
-        }
-    }
-    cut + &text[kept..]
 }
 
 /// Whether `mark` names a member's mark file and nothing beside it.
@@ -4534,15 +4507,6 @@ mod tests {
         let unknown = (2, "refused: lh-1 isn't a member of herd beta".to_string());
         assert_eq!(codes(&host, "beta"), [unknown.clone(), unknown]);
         untouched(&host, "lh-1");
-    }
-
-    #[test]
-    fn a_name_is_cut_out_whole_and_left_in_a_longer_one() {
-        let said = "pane belongs to my-1; kept /r-worktrees/my-1, my-10 and x-my-1 (my-1)";
-        assert_eq!(
-            without_name(said, "my-1"),
-            "pane belongs to [private]; kept /r-worktrees/[private], my-10 and x-my-1 ([private])"
-        );
     }
 
     #[test]

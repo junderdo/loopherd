@@ -427,7 +427,11 @@ impl GhCli {
         };
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
-            bail!("{}: {}", shown(args), said.trim());
+            bail!(
+                "{}: {}",
+                shown(args),
+                crate::private_names::quoted(said.trim())
+            );
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -481,7 +485,7 @@ fn origin_url(repo: &Path) -> Result<String> {
     if !out.status.success() {
         bail!(
             "git config --get remote.origin.url: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -530,7 +534,7 @@ fn lookup_from(output: &Output) -> Result<PrLookup> {
                 "the GitHub CLI has no account logged in".into(),
             ));
         }
-        bail!("gh pr list: {said}");
+        bail!("gh pr list: {}", crate::private_names::quoted(said));
     }
     let prs: Vec<RawPr> =
         serde_json::from_slice(&output.stdout).context("read gh pr list's JSON")?;

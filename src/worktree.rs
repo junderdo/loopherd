@@ -78,7 +78,7 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf> {
     if !asked.status.success() {
         bail!(
             "git rev-parse --git-dir: {}",
-            String::from_utf8_lossy(&asked.stderr).trim()
+            crate::private_names::output(&asked.stderr)
         );
     }
     let dir = canonical(dir).with_context(|| format!("{} is not a directory", dir.display()))?;
@@ -595,7 +595,7 @@ fn why_other_origin(repo: &Path, theirs: &str) -> Result<Option<String>> {
     }
     let of = match theirs {
         "" => "a clone with no origin".to_string(),
-        theirs => format!("a clone of {theirs}"),
+        theirs => format!("a clone of {}", crate::private_names::quoted(theirs)),
     };
     Ok(Some(format!(
         "{of}, not of origin {ours}; once its work is pushed, delete it by hand"
@@ -992,12 +992,12 @@ pub enum RemoteDelete {
 /// origin's own rules do, rather than failing to reach origin.
 fn push_refused(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("failed to push some refs"))
+        .is_some_and(|failed| failed.said.contains("failed to push some refs"))
 }
 
 fn lease_refused(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("(stale info)"))
+        .is_some_and(|failed| failed.said.contains("(stale info)"))
 }
 
 /// Plans clearing the worktree at `worktree`, the one at the path
@@ -1033,7 +1033,7 @@ pub fn plan_clear(
         && let Some(path) = find_worktree(repo, b)?
         && !ours(&path)
     {
-        let shown = path.display();
+        let shown = crate::private_names::path(&path);
         return Ok(Plan::Taken(match listed_worktree(repo, &path)? {
             None => format!("{b} is checked out in the main checkout {shown}"),
             Some(_) => format!("{b} is checked out in {shown}, a worktree loopherd didn't make"),
@@ -1073,8 +1073,9 @@ pub fn plan_clear(
         };
         if let Some(user) = in_use(path) {
             return Ok(Plan::Taken(format!(
-                "{} is in use by {user}",
-                path.display()
+                "{} is in use by {}",
+                path.display(),
+                crate::private_names::member(&user)
             )));
         }
         worktrees.push(listed);
@@ -1123,7 +1124,7 @@ pub fn plan_clear(
         if let Some(reason) = &w.locked {
             let why = reason
                 .as_deref()
-                .map(|r| format!(" ({r})"))
+                .map(|r| format!(" ({})", crate::private_names::quoted(r)))
                 .unwrap_or_default();
             return Ok(Plan::Taken(format!("{} is locked{why}", w.path)));
         }
@@ -1373,7 +1374,9 @@ fn patches_in(repo: &Path, objects: &[PathBuf], base: &str, head: &str) -> Resul
 
 /// Why `merge-tree` failed: before git 2.38 it parsed `--write-tree` as a rev.
 fn merge_tree_failure(version: &str, stderr: &str) -> String {
-    match stderr.contains("--write-tree") {
+    let old_git = stderr.contains("--write-tree");
+    let stderr = crate::private_names::quoted(stderr);
+    match old_git {
         true => format!(
             "git merge-tree --write-tree, new in git 2.38, failed under {version}: {stderr}"
         ),
@@ -1391,7 +1394,7 @@ fn merge_base(repo: &Path, objects: &[PathBuf], a: &str, b: &str) -> Result<Opti
         Some(1) => Ok(None),
         _ => bail!(
             "git merge-base {a} {b}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         ),
     }
 }
@@ -1448,7 +1451,7 @@ fn driven_paths_in_base(
             return Ok(InBase::Unknown(format!(
                 "git check-attr failed under {}: {}",
                 version.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             )));
         }
         attrs = out.stdout;
@@ -1671,12 +1674,14 @@ impl LostRefs {
         }
         if !self.on_commits.is_empty() {
             let names = crate::init::and_list(&self.on_commits);
+            let names = crate::private_names::quoted(&names);
             kinds.push(format!(
                 "also holds {names}, {unpushed}; push or delete them"
             ));
         }
         if !self.on_no_commit.is_empty() {
             let names = crate::init::and_list(&self.on_no_commit);
+            let names = crate::private_names::quoted(&names);
             kinds.push(format!("also holds {names}, on no commit; delete them"));
         }
         (!kinds.is_empty()).then(|| format!("{}, then rerun", kinds.join(". It ")))
@@ -2001,7 +2006,7 @@ impl Borrowed {
         if !out.status.success() {
             bail!(
                 "git rev-list: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         let listed = String::from_utf8_lossy(&out.stdout);
@@ -2083,7 +2088,7 @@ impl Borrowed {
                 "git cat-file answered {} of {} refs: {}",
                 answers.len(),
                 refs.len(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         // An object that isn't, or doesn't peel to, a commit is "<line> missing".
@@ -2331,7 +2336,8 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn with_real_parent(path: &Path) -> PathBuf {
+/// `path` with the symlinks to its folder followed, even when it no longer exists.
+pub(crate) fn with_real_parent(path: &Path) -> PathBuf {
     match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(parent)), Some(name)) => parent.join(name),
         _ => path.to_path_buf(),
@@ -2415,7 +2421,10 @@ fn unclean_in(status: &str) -> Option<String> {
             return Some("uncommitted or untracked changes".into());
         };
         if !in_build_dir(ignored) {
-            return Some(format!("ignored file {ignored}"));
+            return Some(format!(
+                "ignored file {}",
+                crate::private_names::quoted(ignored)
+            ));
         }
     }
     None
@@ -2461,7 +2470,7 @@ fn checked_out_branch(repo: &Path, path: &Path) -> Result<Option<String>> {
         Some(1) => Ok(None),
         _ => bail!(
             "git symbolic-ref HEAD: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         ),
     }
 }
@@ -3415,7 +3424,7 @@ fn remote_git_retrying_lost_race(repo: &Path, args: &[&str], within: Duration) -
 
 fn lost_ref_lock_race(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("cannot lock ref"))
+        .is_some_and(|failed| failed.said.contains("cannot lock ref"))
 }
 
 fn remote_git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -3487,13 +3496,19 @@ fn run_remote(
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stderr = stderr.trim();
         let hint = (batch_mode && ssh_refused(stderr)).then_some(SSH_PROMPT_HINT);
-        let mut message = format!("git {}: {}", args.join(" "), last_lines(stderr));
+        let mut said = last_lines(stderr);
         // A pre-push hook's stdout lands on git's stdout.
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !stdout.trim().is_empty() {
-            message = format!("{message}\nstdout: {}", last_lines(stdout.trim()));
+            said = format!("{said}\nstdout: {}", last_lines(stdout.trim()));
         }
-        return Err(RemoteFailed { message, hint }.into());
+        let command = args.join(" ");
+        return Err(RemoteFailed {
+            command,
+            said,
+            hint,
+        }
+        .into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -3531,13 +3546,17 @@ fn ssh_refused(stderr: &str) -> bool {
 /// A remote call that ran and failed.
 #[derive(Debug)]
 struct RemoteFailed {
-    message: String,
+    /// git's arguments.
+    command: String,
+    /// What git and its hooks printed.
+    said: String,
     hint: Option<&'static str>,
 }
 
 impl std::fmt::Display for RemoteFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)?;
+        let said = crate::private_names::quoted(&self.said);
+        write!(f, "git {}: {said}", self.command)?;
         if let Some(hint) = self.hint {
             write!(f, "\n{hint}")?;
         }
@@ -3806,7 +3825,7 @@ fn config_values(file: &Path, args: &[&str]) -> Result<String> {
         bail!(
             "git config --file {}: {}",
             file.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -3860,7 +3879,7 @@ fn output_raw(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
         bail!(
             "git {}: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         );
     }
     Ok(out.stdout)
