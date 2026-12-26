@@ -888,8 +888,9 @@ impl Requests {
     fn send_unsent(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         let unsent = self.unsent.entry(herd.into()).or_default();
         let unlogged = self.unlogged.entry(herd.into()).or_default();
-        let may_yet_land =
-            |e: &LogError| may_not_have_landed(e) || matches!(e, LogError::RateLimited { .. });
+        let may_yet_land = |e: &LogError| {
+            may_not_have_landed(e) || e.turned_away() || matches!(e, LogError::RateLimited { .. })
+        };
         let mut dropped = vec![];
         while let Some(mut first) = unsent.first_entry() {
             let seq = *first.key();
@@ -1003,7 +1004,7 @@ pub fn send(
     let host = match to {
         Some(to) => Answerer::Host(to.into()),
         None => Answerer::Publisher(
-            publisher_of(log, herd).map_err(|e| anyhow!(e).context(format!("read herd {herd}")))?,
+            publisher_of(log, herd).map_err(|e| unheard(e, seq, format!("read herd {herd}")))?,
         ),
     };
     let deadline = Instant::now() + wait;
@@ -1045,7 +1046,7 @@ pub fn send(
                 next_look = Some(Instant::now());
             }
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(anyhow!(e).context(format!("follow herd {herd}"))),
+            Ok(Err(e)) => return Err(unheard(e, seq, format!("follow herd {herd}"))),
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
             Err(_) => return Err(unanswered(herd, seq, compacted).into()),
         }
@@ -1090,6 +1091,18 @@ fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<E
     match log.read_after(herd, cursor) {
         Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
         read => read,
+    }
+}
+
+/// The error of a sender that failed with `error` at `what`, after its request
+/// landed as `seq`. One turned away is no [`LogError`] any more, since its
+/// readers take that as the request itself refused.
+fn unheard(error: LogError, seq: u64, what: String) -> anyhow::Error {
+    match error.turned_away() {
+        true => anyhow!(
+            "{what}: request {seq} was sent and the host runs it once, but its answer can't be read: {error}"
+        ),
+        false => anyhow!(error).context(what),
     }
 }
 
@@ -1339,6 +1352,11 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
                 unsure += 1;
                 std::thread::sleep(Duration::from_millis(200) * unsure);
             }
+            // No [`LogError`], since its readers take that as nothing was sent.
+            Err(e) if unsure > 0 && e.turned_away() => bail!(
+                "the request to herd {herd} may have been sent, as an earlier try of it got no answer; \
+                 if it was, the host runs it once, so check `loopherd status` before sending it again: {e}"
+            ),
             Err(e) => return Err(anyhow!(e).context(format!("send the request to herd {herd}"))),
         }
     }
@@ -3419,7 +3437,7 @@ mod tests {
     /// `request.done` with the writing device, and drops answers while `refusing`.
     struct Remote {
         log: Arc<InProcessLog>,
-        refusal: std::sync::Mutex<Option<String>>,
+        refusal: std::sync::Mutex<Option<LogError>>,
     }
 
     impl Remote {
@@ -3432,7 +3450,8 @@ mod tests {
 
         /// Refuses each answer with `refusal`, a transport failure's message, until given `None`.
         fn refuse_answers(&self, refusal: Option<&str>) {
-            *self.refusal.lock().unwrap() = refusal.map(str::to_string);
+            let refusal = refusal.map(|why| LogError::Transport(why.into()));
+            *self.refusal.lock().unwrap() = refusal;
         }
     }
 
@@ -3446,8 +3465,7 @@ mod tests {
             let device = match body["kind"].as_str() {
                 Some("request") => write_id.split('-').next().unwrap_or_default(),
                 Some("request.done") if self.refusal.lock().unwrap().is_some() => {
-                    let refusal = self.refusal.lock().unwrap().clone().unwrap();
-                    return Err(LogError::Transport(refusal));
+                    return Err(self.refusal.lock().unwrap().clone().unwrap());
                 }
                 Some("request.done") => "desktop",
                 _ => return self.log.append(herd, write_id, body),
@@ -4657,6 +4675,131 @@ mod tests {
                 ("desktop-done-2".to_string(), json!(2)),
             ]
         );
+    }
+
+    fn turned_away() -> [LogError; 2] {
+        let message = "ask support".to_string();
+        [
+            LogError::AccountSuspended {
+                message: message.clone(),
+            },
+            LogError::ServicePaused {
+                message,
+                retry_after_ms: 60_000,
+            },
+        ]
+    }
+
+    /// A follow the authority turns away.
+    struct TurnedAway(LogError);
+
+    impl Follow for TurnedAway {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_host_turned_away_keeps_its_answer_and_sends_it_under_its_id_once_that_is_lifted() {
+        for refusal in turned_away() {
+            let host = Host::new();
+            let remote = Remote::over(&host);
+            remote.append("alpha", "laptop-1", tell("first")).unwrap();
+            *remote.refusal.lock().unwrap() = Some(refusal.clone());
+            let failed = hosting(&host).pass(&remote, &remote_desk(&host));
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].contains(&refusal.to_string()), "{failed:?}");
+            assert!(!failed[0].contains("dropped"), "{failed:?}");
+
+            remote.refuse_answers(None);
+            assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+
+            assert_eq!(host.herdr.prompts().len(), 1);
+            let dones = host.dones("alpha");
+            assert_eq!(dones.len(), 1, "{dones:?}");
+            assert_eq!(dones[0].0, "desktop-done-1");
+        }
+    }
+
+    #[test]
+    fn a_request_turned_away_fails_at_once_and_one_that_landed_says_it_still_runs() {
+        for refusal in turned_away() {
+            let log = crate::test_fakes::RefusingLog::new([refusal.clone()]);
+            let follow =
+                |_: &str, _: u64| -> Box<dyn Follow> { Box::new(TurnedAway(refusal.clone())) };
+            let wait = Duration::from_secs(10);
+            let sent = |id| {
+                let sent = send(&log, &follow, "alpha", id, &Request::Resume, None, wait);
+                format!("{:#}", sent.unwrap_err())
+            };
+
+            let refused = sent("w-1");
+            let unheard = sent("w-2");
+
+            assert_eq!(log.tried_ids(), ["w-1", "w-2"]);
+            assert_eq!(
+                refused,
+                format!("send the request to herd alpha: {refusal}")
+            );
+            assert!(unheard.contains("the host runs it once"), "{unheard}");
+            assert!(unheard.ends_with(&refusal.to_string()), "{unheard}");
+        }
+    }
+
+    #[test]
+    fn a_reply_turned_away_may_be_sent_again_but_not_one_that_landed() {
+        let wait = Duration::from_secs(10);
+        for refusal in turned_away() {
+            let refused = reply_through(Duration::ZERO, Some(refusal.clone()), wait);
+            assert!(!refused.contains(MAY_BE_SENT), "{refused}");
+            assert!(refused.contains(&refusal.to_string()), "{refused}");
+
+            let host = Host::new();
+            let reply = Request::ShepherdReply {
+                message: 1,
+                shepherd: "shepherd".into(),
+                text: "fed".into(),
+            };
+            let turned = refusal.clone();
+            let follow =
+                move |_: &str, _: u64| -> Box<dyn Follow> { Box::new(TurnedAway(turned.clone())) };
+            let sent = send_reply(host.log.clone(), follow, "alpha", "desk-1", reply, wait);
+            let landed = format!("{:#}", sent.unwrap_err());
+            assert!(landed.contains(MAY_BE_SENT), "{landed}");
+            assert!(landed.contains(&refusal.to_string()), "{landed}");
+        }
+    }
+
+    #[test]
+    fn a_request_turned_away_after_a_lost_ack_says_it_may_have_been_sent() {
+        let wait = Duration::from_secs(10);
+        for refusal in turned_away() {
+            let losing_an_ack = || {
+                let lost = LogError::Transport("connection reset".into());
+                crate::test_fakes::RefusingLog::new([lost, refusal.clone()])
+            };
+            let log = losing_an_ack();
+            let turned = refusal.clone();
+            let follow =
+                move |_: &str, _: u64| -> Box<dyn Follow> { Box::new(TurnedAway(turned.clone())) };
+
+            let sent = send(&log, &follow, "alpha", "w-1", &Request::Resume, None, wait);
+            let said = format!("{:#}", sent.unwrap_err());
+            let reply = Request::ShepherdReply {
+                message: 1,
+                shepherd: "shepherd".into(),
+                text: "fed".into(),
+            };
+            let log_of_reply = Arc::new(losing_an_ack());
+            let replied = send_reply(log_of_reply, follow, "alpha", "desk-1", reply, wait);
+            let replied = format!("{:#}", replied.unwrap_err());
+
+            assert_eq!(log.tried_ids(), ["w-1", "w-1"]);
+            assert!(said.contains("may have been sent"), "{said}");
+            assert!(said.ends_with(&refusal.to_string()), "{said}");
+            assert!(replied.contains(MAY_BE_SENT), "{replied}");
+            assert!(replied.contains(&refusal.to_string()), "{replied}");
+        }
     }
 
     /// A remote whose first ack of an answer is lost: the answer landed, but the host hears a failure.
@@ -6480,9 +6623,8 @@ mod tests {
             reply(seq, "shepherd", "p-dana", "laptop", "hunter2"),
         );
         let cloud = Flaky {
-            log: host.log.clone(),
-            first: None.into(),
             unheard: vec![shepherd_mail::REPLIED].into(),
+            ..Flaky::over(&host)
         };
         let mut requests = hosting(&host);
         assert_eq!(requests.pass(&cloud, &desk).len(), 1);
@@ -6713,16 +6855,36 @@ mod tests {
     }
 
     /// A cloud that logs `first`, a write ID and body, just before the first
-    /// shepherd's event the host writes, or loses its ack of each kind in `unheard` once.
+    /// shepherd's event the host writes, or loses its ack of each kind in `unheard` once,
+    /// or turns each kind in `away` away once, logging nothing.
     struct Flaky {
         log: Arc<InProcessLog>,
         first: std::sync::Mutex<Option<(&'static str, Value)>>,
         unheard: std::sync::Mutex<Vec<&'static str>>,
+        away: std::sync::Mutex<Vec<(&'static str, LogError)>>,
+        tried: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Flaky {
+        fn over(host: &Host) -> Flaky {
+            Flaky {
+                log: host.log.clone(),
+                first: None.into(),
+                unheard: vec![].into(),
+                away: vec![].into(),
+                tried: vec![].into(),
+            }
+        }
     }
 
     impl HerdLog for Flaky {
         fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
             let kind = body["kind"].as_str().unwrap_or_default().to_string();
+            self.tried.lock().unwrap().push(write_id.into());
+            let mut away = self.away.lock().unwrap();
+            if let Some(at) = away.iter().position(|(k, _)| *k == kind) {
+                return Err(away.remove(at).1);
+            }
             if kind.starts_with(shepherd_mail::KIND_PREFIX)
                 && let Some((id, body)) = self.first.lock().unwrap().take()
             {
@@ -6768,9 +6930,8 @@ mod tests {
                 reply(seq, "shepherd", "p-dana", "laptop", "fed"),
             );
             let cloud = Flaky {
-                log: host.log.clone(),
-                first: None.into(),
                 unheard: vec![shepherd_mail::CLAIMED, shepherd_mail::REPLIED].into(),
+                ..Flaky::over(&host)
             };
             let mut requests = hosting(&host);
             for _ in 0..2 {
@@ -6792,6 +6953,62 @@ mod tests {
             );
             let state = host.log.snapshot("alpha").unwrap().state;
             assert_eq!(shepherd_mail::replies(&state).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_claim_or_reply_turned_away_is_kept_and_sent_again_under_its_id_never_answered_as_failed() {
+        for (refusal, restarted) in turned_away()
+            .into_iter()
+            .flat_map(|e| [(e.clone(), false), (e, true)])
+        {
+            let (host, _remote) = on_a_cloud("");
+            let seq = cloud_sent(&host, "feed");
+            host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
+            host.send(
+                "alpha",
+                "r-1",
+                reply(seq, "shepherd", "p-dana", "laptop", "fed"),
+            );
+            let cloud = Flaky {
+                away: [shepherd_mail::CLAIMED, shepherd_mail::REPLIED]
+                    .map(|kind| (kind, refusal.clone()))
+                    .to_vec()
+                    .into(),
+                ..Flaky::over(&host)
+            };
+            let granted = [
+                (0, format!("claimed alpha/{seq} for laptop")),
+                (0, format!("replied to alpha/{seq}")),
+            ];
+            let mut requests = hosting(&host);
+            for answered in 0..2 {
+                let failed = requests.pass(&cloud, &remote_desk(&host));
+                assert_eq!(failed.len(), 1, "{failed:?}");
+                assert!(failed[0].contains(&refusal.to_string()), "{failed:?}");
+                assert_eq!(answers(&host, "alpha"), granted[..answered]);
+                if restarted {
+                    requests = hosting(&host);
+                }
+            }
+
+            assert!(requests.pass(&cloud, &remote_desk(&host)).is_empty());
+
+            assert_eq!(answers(&host, "alpha"), granted, "restarted: {restarted}");
+            let (claim, reply) = (sent_as(&host, "c-1"), sent_as(&host, "r-1"));
+            let claimed = format!("desktop-shepherd-claimed-{claim}");
+            let replied = format!("desktop-shepherd-replied-{reply}");
+            assert_eq!(
+                *cloud.tried.lock().unwrap(),
+                [
+                    claimed.clone(),
+                    claimed,
+                    format!("desktop-done-{claim}"),
+                    replied.clone(),
+                    replied,
+                    format!("desktop-done-{reply}"),
+                ]
+            );
         }
     }
 
@@ -6818,9 +7035,8 @@ mod tests {
             assert_eq!(cloud_sent(&host, "feed"), seq);
             host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
             let cloud = Flaky {
-                log: host.log.clone(),
                 first: Some(first).into(),
-                unheard: vec![].into(),
+                ..Flaky::over(&host)
             };
 
             let failed = hosting(&host).pass(&cloud, &remote_desk(&host));

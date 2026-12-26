@@ -275,6 +275,8 @@ impl Outbox {
                     | LogError::HostNotConnected(_)
                     | LogError::HostOutOfDate(_)),
                 ) => {
+                    // What held it before is no longer why it isn't sent.
+                    sent.held = None;
                     return Err(anyhow!(e).context(format!("write {write_id}")));
                 }
                 Err(refusal) => match Held::by(&write_id, &refusal, now) {
@@ -606,7 +608,8 @@ struct Held {
 
 impl Held {
     /// `write_id`, held at `now` by `refusal` when it refuses for now:
-    /// `rate_limited` or `quota_exceeded`. `None` for a refusal for good.
+    /// `rate_limited` or `quota_exceeded`, or by turning this machine away.
+    /// `None` for a refusal for good.
     fn by(write_id: &str, refusal: &LogError, now: SystemTime) -> Option<Held> {
         match refusal {
             LogError::RateLimited { retry_after_ms, .. } => {
@@ -624,6 +627,15 @@ impl Held {
                 why: format!(
                     "the authority refused write {write_id:?} with quota_exceeded: {message}; \
                      it's sent again each pass, and the writes queued after it wait"
+                ),
+                until_ms: None,
+            }),
+            // The log keeps the wait and answers without connecting until it's
+            // over. The answer may be an old one, so a wait counted from now would run past it.
+            LogError::ServicePaused { .. } | LogError::AccountSuspended { .. } => Some(Held {
+                why: format!(
+                    "{refusal}; write {write_id:?} and those queued after it are kept, \
+                     and sent once it takes them"
                 ),
                 until_ms: None,
             }),
@@ -899,6 +911,93 @@ mod tests {
         assert_eq!(ids.len(), 3, "{ids:?}");
         assert_eq!(ids[0], ids[1]);
         assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_write_turned_away_keeps_the_outbox_is_shown_and_goes_out_under_its_id_once_lifted() {
+        let suspended = LogError::AccountSuspended {
+            message: "ask support".into(),
+        };
+        let paused = LogError::ServicePaused {
+            message: "ask support".into(),
+            retry_after_ms: 60_000,
+        };
+        for refusal in [suspended, paused] {
+            let root = tempfile::tempdir().unwrap();
+            let outbox = two_queued(root.path());
+            let queued = queued_verbs(root.path());
+            let refusals = vec![refusal.clone(); 2];
+            let log = crate::test_fakes::RefusingLog::new(refusals);
+            let at = |secs| NOW + Duration::from_secs(secs);
+
+            let refused = outbox.send(&log, at(0));
+            let early = outbox.send(&log, at(59));
+            let held = outbox.held();
+            let kept = queued_verbs(root.path());
+            let after = outbox.send(&log, at(60));
+
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(refused[0].contains(&refusal.to_string()), "{refused:?}");
+            assert_eq!(early, refused);
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(held[0].contains(&refusal.to_string()), "{held:?}");
+            assert_eq!(kept, queued);
+            assert!(after.is_empty(), "{after:?}");
+            let ids = log.tried_ids();
+            assert_eq!(ids[0], ids[2], "{ids:?}");
+            assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
+            assert!(outbox.held().is_empty());
+            assert!(outbox.refused().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_write_first_refused_near_the_end_of_a_pause_is_sent_once_that_pause_is_over() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        // The answer that began the pause at 0, kept for all who ask before 60.
+        let paused = LogError::ServicePaused {
+            message: "ask support".into(),
+            retry_after_ms: 60_000,
+        };
+        let log = crate::test_fakes::RefusingLog::new([paused]);
+        let at = |secs| NOW + Duration::from_secs(secs);
+
+        let refused = outbox.send(&log, at(59));
+        let after = outbox.send(&log, at(60));
+
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(after.is_empty(), "{after:?}");
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
+        assert!(outbox.held().is_empty());
+    }
+
+    #[test]
+    fn a_write_that_fails_otherwise_after_a_suspension_is_no_longer_shown_as_suspended() {
+        for failure in [
+            LogError::HostNotConnected("desktop".into()),
+            LogError::HostOutOfDate("desktop".into()),
+            LogError::Transport("timed out".into()),
+            LogError::Internal("disk full".into()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let outbox = two_queued(root.path());
+            let queued = queued_verbs(root.path());
+            let suspended = LogError::AccountSuspended {
+                message: "ask support".into(),
+            };
+            let log = crate::test_fakes::RefusingLog::new([suspended, failure.clone()]);
+
+            outbox.send(&log, NOW);
+            let held = outbox.held();
+            let failed = outbox.send(&log, NOW);
+
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].contains(&failure.to_string()), "{failed:?}");
+            assert!(outbox.held().is_empty(), "{:?}", outbox.held());
+            assert_eq!(queued_verbs(root.path()), queued);
+        }
     }
 
     #[test]
