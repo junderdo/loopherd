@@ -161,7 +161,13 @@ impl MembersHost<'_> {
                 eprintln!("loopherd: {failure}");
             }
             said = failed;
-            self.watch.show(pushed.passed(panes, applied));
+            // One key for every herd here, as they are queued together.
+            let own = panes.map(|panes| (String::new(), panes));
+            let own = own.into_iter().collect();
+            self.watch.show(match applied {
+                true => pushed.passed(own, true),
+                false => pushed.failed(own),
+            });
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -201,12 +207,12 @@ impl MembersHost<'_> {
             Err(e) => failed.push(format!("run the requests addressed here: {e:#}")),
         }
         let outbox = Outbox::in_state(self.dirs.state);
-        let mut panes = vec![];
+        let mut panes = None;
         let queued = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Own).and_then(
             |hosting| {
                 let entries = hosting.ledger().entries()?;
                 let own = entries.values().filter(|r| !r.retired && r.herd.is_some());
-                panes = own.map(|r| r.pane_id.clone()).collect();
+                panes = Some(own.map(|r| r.pane_id.clone()).collect());
                 if synced.is_ok() && !*rebased {
                     let label = hosting
                         .ledger()
@@ -233,8 +239,8 @@ impl MembersHost<'_> {
 
 /// What one [`MembersHost::pass`] did.
 struct Passed {
-    /// The panes of this machine's unretired members.
-    panes: Vec<String>,
+    /// The panes of this machine's unretired members; `None` when its ledger couldn't be read.
+    panes: Option<Vec<String>>,
     /// Whether what changed was queued, herdr's answer included.
     applied: bool,
     failed: Vec<String>,
@@ -756,5 +762,124 @@ mod tests {
             },
             |state| std::fs::write(ids(state), &*kept.lock().unwrap()).unwrap(),
         ));
+    }
+
+    #[test]
+    fn a_joined_host_keeps_a_herd_current_while_a_later_one_is_unreadable() {
+        use crate::herdr::AgentStatus;
+        use crate::herdr::events::Subscription;
+        use crate::herdr::fake::Which;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        for herd in ["alpha", "beta"] {
+            let defined =
+                json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+            log.append(herd, "authority:sync-1", defined).unwrap();
+        }
+        let record = |name: &str, pane: &str, herd: &str| {
+            serde_json::from_value(json!({
+                "name": name, "pane_id": pane, "session_id": null, "repo": "/r",
+                "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+                "created": "2026-12-19T00:00:00Z", "herd": herd, "host": "laptop",
+            }))
+            .unwrap()
+        };
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        for (name, pane, herd) in [("pr-7", PANE, "alpha"), ("bobby", "w9:p5", "beta")] {
+            stores
+                .ledger_mut()
+                .record(record(name, pane, herd))
+                .unwrap();
+        }
+        let mailbox = state.join("reports/bobby/mailbox.jsonl");
+        std::fs::create_dir_all(&mailbox).unwrap();
+        let mut herdr = FakeHerdr::new(&[("w9", "desk")])
+            .with_live_agent(Some("pr-7"), None, PANE)
+            .with_live_agent(Some("pr-8"), None, "w9:p8")
+            .with_live_agent(Some("bobby"), None, "w9:p5");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        herdr.on_agents = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        for name in ["pr-7", "pr-8", "bobby"] {
+            herdr.set_status(name, AgentStatus::Working);
+        }
+        let subscriber = FakeSubscriber::default();
+        let paths = Paths::under(root.path());
+        let host = MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(subscriber.clone()),
+            poll: Duration::from_millis(10),
+        };
+        let until = |what: &str, holds: &dyn Fn() -> bool| {
+            let given_up = Instant::now() + Duration::from_secs(10);
+            while !holds() {
+                assert!(Instant::now() < given_up, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let sent = |herd: &str, member: &str, pane: &str| {
+            let events = log.read_after(herd, 0).unwrap();
+            events.iter().any(|e| {
+                e.body["verb"] == "pane_state"
+                    && e.body["member"] == member
+                    && e.body["state"] == pane
+            })
+        };
+        let watched = |panes: &[&str]| {
+            let status = |pane: &&str| Subscription::AgentStatusChanged(pane.to_string());
+            let panes: Vec<Subscription> = panes.iter().map(status).collect();
+            subscriber.open().contains(&panes)
+        };
+
+        let stop = AtomicBool::new(false);
+        let stopping = &stop;
+        std::thread::scope(|scope| {
+            let running = scope.spawn(move || host.run(stopping));
+            let checking = scope.spawn(|| {
+                until("pr-7 watched", &|| watched(&["w9:p5", PANE]));
+                until("working sent", &|| sent("alpha", "pr-7", "working"));
+                herdr.set_status("pr-7", AgentStatus::Blocked);
+                subscriber.push(Which::Status);
+                until("blocked sent", &|| sent("alpha", "pr-7", "blocked"));
+
+                stores
+                    .clone()
+                    .ledger_mut()
+                    .record(record("pr-8", "w9:p8", "alpha"))
+                    .unwrap();
+                until("pr-8 watched", &|| watched(&["w9:p5", "w9:p8", PANE]));
+                until("pr-8 sent", &|| sent("alpha", "pr-8", "working"));
+
+                std::thread::sleep(Duration::from_millis(100));
+                let before = asked.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(asked.load(Ordering::SeqCst), before, "read with no push");
+
+                assert!(!sent("beta", "bobby", "working"));
+                std::fs::remove_dir(&mailbox).unwrap();
+                until("bobby sent", &|| sent("beta", "bobby", "working"));
+            });
+            let checked = checking.join();
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap().unwrap();
+            checked.unwrap_or_else(|panic| resume_unwind(panic));
+        });
     }
 }
