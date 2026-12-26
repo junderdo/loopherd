@@ -847,8 +847,10 @@ pub struct ShepherdCheck<'a> {
     /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
     pub claude_dir: &'a Path,
     pub state: &'a Path,
-    /// The limit for the session's model; `None` skips the check.
-    pub limit: &'a dyn Fn(Option<&str>) -> Option<SessionLimit>,
+    /// The limit for the session's model; a failure skips the check.
+    pub limit: &'a dyn Fn(Option<&str>) -> Result<SessionLimit>,
+    /// Given a failed `limit`, once per session.
+    pub warn: &'a dyn Fn(String),
     /// `$HERDR_PANE_ID` and `$HERDR_SOCKET_PATH`, recorded with the handoff
     /// so a `/clear` there resumes the shepherd.
     pub pane: Option<&'a str>,
@@ -921,13 +923,36 @@ impl ShepherdLine {
 /// The lines the caller's Claude session is due and hasn't been told yet:
 /// `shepherd context limit …` when `limit` is [`Grown`], then `shepherd
 /// handoff <n>k over <limit>k` when it is past `limit`; none when the session
-/// or its transcript can't be found.
+/// or its transcript can't be found. Once both are marked, it reads neither the
+/// transcript nor `limit`.
 pub fn shepherd_lines(check: &ShepherdCheck) -> Vec<ShepherdLine> {
-    let Some((pid, session, turn)) = shepherd_turn(check) else {
+    shepherd_lines_from(check, &last_turn)
+}
+
+/// [`shepherd_lines`], reading the transcript with `last_turn`.
+fn shepherd_lines_from(
+    check: &ShepherdCheck,
+    last_turn: &dyn Fn(&Path) -> Option<Turn>,
+) -> Vec<ShepherdLine> {
+    let Some((pid, session)) = shepherd_session(check) else {
         return vec![];
     };
-    let Some(limit) = (check.limit)(turn.model.as_deref()) else {
+    let grown_marker = check.state.join("grown-noted").join(&session);
+    let marker = check.state.join("handoff-asked").join(&session);
+    let (grown_told, handoff_told) = (grown_marker.exists(), marker.exists());
+    if grown_told && handoff_told {
         return vec![];
+    }
+    let turn = transcript_of(check.claude_dir, &session).and_then(|t| last_turn(&t));
+    let Some(turn) = turn else {
+        return vec![];
+    };
+    let limit = match (check.limit)(turn.model.as_deref()) {
+        Ok(limit) => limit,
+        Err(e) => {
+            warn_failed_limit(check, &session, &e);
+            return vec![];
+        }
     };
     let place = || {
         Some(shepherd_resume::Place {
@@ -939,18 +964,16 @@ pub fn shepherd_lines(check: &ShepherdCheck) -> Vec<ShepherdLine> {
             },
         })
     };
-    let grown_marker = check.state.join("grown-noted").join(&session);
     let grown = limit
         .grown
-        .filter(|_| !grown_marker.exists())
+        .filter(|_| !grown_told)
         .map(|grown| ShepherdLine {
             line: format!("shepherd {}; {}", grown.detail(), grown.fix()),
             session: session.clone(),
             marker: grown_marker,
             resume: None,
         });
-    let marker = check.state.join("handoff-asked").join(&session);
-    let handoff = (turn.tokens > limit.tokens && !marker.exists()).then(|| ShepherdLine {
+    let handoff = (turn.tokens > limit.tokens && !handoff_told).then(|| ShepherdLine {
         line: format!(
             "shepherd handoff {}k over {}k",
             turn.tokens / 1000,
@@ -966,12 +989,26 @@ pub fn shepherd_lines(check: &ShepherdCheck) -> Vec<ShepherdLine> {
     grown.into_iter().chain(handoff).collect()
 }
 
-/// The caller's Claude, its session and that session's last turn.
-fn shepherd_turn(check: &ShepherdCheck) -> Option<(u32, String, Turn)> {
+/// Noted apart from a member's `limit-noted`: a watch may measure a member's
+/// session, whose Stop hook has its own note to give.
+fn warn_failed_limit(check: &ShepherdCheck, session: &str, error: &anyhow::Error) {
+    let noted = check.state.join("shepherd-limit-noted");
+    let warn = |text| {
+        (check.warn)(text);
+        Ok(())
+    };
+    if let Err(e) = note_once(&noted, session, format!("{error:#}"), &warn) {
+        (check.warn)(format!(
+            "{error:#}\nthe next watch warns of this again: {e:#}"
+        ));
+    }
+}
+
+/// The caller's Claude and its session.
+fn shepherd_session(check: &ShepherdCheck) -> Option<(u32, String)> {
     let pid = process::claude_pid(check.procs, check.claude_pid, check.me)?;
     let session = session_of(check.procs, pid, check.claude_dir)?;
-    let turn = last_turn(&transcript_of(check.claude_dir, &session)?)?;
-    Some((pid, session, turn))
+    Some((pid, session))
 }
 
 /// The pane's shell, when it is `claude` or an ancestor of it; a live
@@ -2503,7 +2540,8 @@ mod shepherd_tests {
                 me: 36,
                 claude_dir: &self.claude(),
                 state: &self.state(),
-                limit: &|_| fixed_limit(limit)(None).ok(),
+                limit: &|_| fixed_limit(limit)(None),
+                warn: &|w| panic!("{w}"),
                 pane: Some("w1:p1"),
                 socket: Some(Path::new("/run/herdr.sock")),
                 shell_pid: &|| Ok(self.shell_pid),
@@ -2609,7 +2647,8 @@ mod shepherd_tests {
                 me: 36,
                 claude_dir: &claude,
                 state: &state,
-                limit: &|_| fixed_limit(160_000)(None).ok(),
+                limit: &|_| fixed_limit(160_000)(None),
+                warn: &|w| panic!("{w}"),
                 pane: Some("w1:p1"),
                 socket: Some(Path::new("/run/herdr.sock")),
                 shell_pid: &shell_pid,
@@ -2648,7 +2687,8 @@ mod shepherd_tests {
                 me: 36,
                 claude_dir: &claude,
                 state: &state,
-                limit: &|_| fixed_limit(100_000)(None).ok(),
+                limit: &|_| fixed_limit(100_000)(None),
+                warn: &|w| panic!("{w}"),
                 pane,
                 socket,
                 shell_pid: &|| Ok(Some(20)),
@@ -2675,7 +2715,8 @@ mod shepherd_tests {
             me: 36,
             claude_dir: &claude,
             state: &state,
-            limit: &|_| fixed_limit(160_000)(None).ok(),
+            limit: &|_| fixed_limit(160_000)(None),
+            warn: &|w| panic!("{w}"),
             pane: Some("w1:p1"),
             socket: Some(Path::new("/run/herdr.sock")),
             shell_pid: &|| Ok(Some(20)),
@@ -2701,7 +2742,8 @@ mod shepherd_tests {
             me: 36,
             claude_dir: &s.claude(),
             state: &s.state(),
-            limit: &|_| shepherd_limit(&path, Some("claude-opus-5-6")).ok(),
+            limit: &|_| shepherd_limit(&path, Some("claude-opus-5-6")),
+            warn: &|w| panic!("{w}"),
             pane: None,
             socket: None,
             shell_pid: &|| Ok(None),
@@ -2766,6 +2808,83 @@ mod shepherd_tests {
     }
 
     #[test]
+    fn it_reads_the_transcript_and_the_limit_until_both_lines_are_marked() {
+        use std::cell::Cell;
+        let s = Shepherd::new(700_000);
+        let config = s.dir.path().join("config.toml");
+        fs::write(&config, "default_context_limit = \"65%\"\n").unwrap();
+        let (claude, state) = (s.claude(), s.state());
+        let (transcripts, limits) = (Cell::new(0), Cell::new(0));
+        let check = ShepherdCheck {
+            procs: &s.procs,
+            claude_pid: Some("30"),
+            me: 36,
+            claude_dir: &claude,
+            state: &state,
+            limit: &|_| {
+                limits.set(limits.get() + 1);
+                shepherd_limit(&config, Some("claude-opus-5-6"))
+            },
+            warn: &|w| panic!("{w}"),
+            pane: None,
+            socket: None,
+            shell_pid: &|| Ok(None),
+        };
+        let due = || {
+            shepherd_lines_from(&check, &|transcript| {
+                transcripts.set(transcripts.get() + 1);
+                last_turn(transcript)
+            })
+        };
+        let authority = EmbeddedAuthority::at(&state);
+        let mark = |line: ShepherdLine| {
+            line.mark(authority.shepherd(), &mut |w| panic!("{w}"))
+                .unwrap()
+        };
+
+        let mut lines = due();
+        assert_eq!(lines.len(), 2);
+        mark(lines.pop().unwrap());
+        let mut lines = due();
+        assert_eq!(lines.len(), 1, "the grown limit is still due");
+        mark(lines.pop().unwrap());
+        assert_eq!((transcripts.get(), limits.get()), (2, 2));
+
+        assert!(due().is_empty());
+        assert_eq!((transcripts.get(), limits.get()), (2, 2));
+    }
+
+    #[test]
+    fn a_failed_limit_warns_once_per_session_and_leaves_a_members_note_due() {
+        let s = Shepherd::new(170_000);
+        let (claude, state) = (s.claude(), s.state());
+        let warned = std::cell::RefCell::new(vec![]);
+        let told = || {
+            shepherd_lines(&ShepherdCheck {
+                procs: &s.procs,
+                claude_pid: Some("30"),
+                me: 36,
+                claude_dir: &claude,
+                state: &state,
+                limit: &|_| Err(anyhow::anyhow!("bad config")),
+                warn: &|w| warned.borrow_mut().push(w),
+                pane: None,
+                socket: None,
+                shell_pid: &|| Ok(None),
+            })
+        };
+
+        assert!(told().is_empty());
+        assert!(told().is_empty());
+        assert_eq!(*warned.borrow(), ["bad config"]);
+        assert!(!state.join("limit-noted").exists());
+        s.session_file(30, "after-clear", "300");
+        s.transcript("after-clear", 170_000);
+        told();
+        assert_eq!(warned.borrow().len(), 2);
+    }
+
+    #[test]
     fn at_or_under_the_limit_it_says_nothing_and_remembers_nothing() {
         let s = Shepherd::new(160_000);
         assert_eq!(s.check(160_000), None);
@@ -2782,7 +2901,8 @@ mod shepherd_tests {
             me: 36,
             claude_dir: &claude,
             state: &state,
-            limit: &|_| fixed_limit(100_000)(None).ok(),
+            limit: &|_| fixed_limit(100_000)(None),
+            warn: &|w| panic!("{w}"),
             pane: None,
             socket: None,
             shell_pid: &|| Ok(Some(20)),

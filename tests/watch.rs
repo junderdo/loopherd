@@ -673,6 +673,30 @@ fn a_bad_shepherd_limit_warns_and_says_nothing_more() {
 }
 
 #[test]
+fn a_broken_config_warns_the_shepherds_watch_of_its_limit_once_per_session() {
+    let sandbox = Sandbox::new();
+    sandbox.install_hook();
+    let config = sandbox.dir.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "default_context_limit = \n").unwrap();
+    let warnings = |session: &str| {
+        let pid = as_shepherds_claude(&sandbox, session, 170_000);
+        let out = sandbox
+            .loopherd(&["watch", "--timeout", "0"])
+            .env("CLAUDE_PID", &pid)
+            .output()
+            .unwrap();
+        stderr(&out).matches("default_context_limit").count()
+    };
+
+    let first = warnings("s1");
+    let again = warnings("s1");
+    let after_clear = warnings("s2");
+
+    assert_eq!((first, again, after_clear), (1, 0, 1));
+}
+
+#[test]
 fn a_leads_watch_over_the_shepherds_limit_says_nothing_more() {
     let sandbox = Sandbox::new();
     sandbox.install_hook();
