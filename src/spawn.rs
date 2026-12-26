@@ -369,6 +369,7 @@ pub fn spawn(
         process: None,
         role: req.member_of.as_ref().and_then(|m| m.role.clone()),
         attended: req.member_of.as_ref().and_then(|m| m.attended.clone()),
+        restarted_at: None,
         started_by: req.member_of.as_ref().and_then(|m| m.started_by.clone()),
         host: None,
         no_slot: req.member_of.as_ref().is_some_and(|m| m.no_slot),

@@ -1295,6 +1295,7 @@ mod tests {
             process: None,
             role,
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,

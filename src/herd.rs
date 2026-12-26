@@ -7478,6 +7478,7 @@ args = ["--model", "opus"]
             process: None,
             role: lead.then_some(crate::ledger::Role::Lead),
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,

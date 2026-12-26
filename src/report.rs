@@ -294,18 +294,25 @@ pub fn done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) ->
     None
 }
 
-/// Whether any report since `name`'s latest start, in the run spawned at
-/// `spawned`, is a done one; an unreadable mailbox says no. The run bounds the
-/// search because a failed start append leaves no mark.
-pub fn any_done_since_start(mailboxes: &dyn Mailboxes, name: &str, spawned: &str) -> bool {
-    let Ok((mut entries, _)) = mailboxes.history(name) else {
+/// Whether any report since `record`'s latest start is a done one; an
+/// unreadable mailbox says no. A failed start append leaves no mark, so the
+/// ledger's `created` and `restarted_at` bound the search too, and one that
+/// doesn't parse says no.
+pub fn any_done_since_start(mailboxes: &dyn Mailboxes, record: &AgentRecord) -> bool {
+    let parse = humantime::parse_rfc3339_weak;
+    let restarted = record.restarted_at.as_deref().unwrap_or(&record.created);
+    let (Ok(created), Ok(restarted)) = (parse(&record.created), parse(restarted)) else {
+        return false;
+    };
+    let since = created.max(restarted);
+    let Ok((mut entries, _)) = mailboxes.history(&record.name) else {
         return false;
     };
     // An older release may still append to the flat file, which reads first.
     entries.sort_by(|a, b| a.at.cmp(&b.at));
-    current_run(&entries, spawned)
-        .rev()
+    (entries.iter().rev())
         .take_while(|e| !matches!(e.body, Body::Start { .. }))
+        .filter(|e| parse(&e.at).is_ok_and(|at| at >= since))
         .any(|e| matches!(e.report(), Some((Kind::Done, _))))
 }
 
@@ -2330,6 +2337,7 @@ mod tests {
             process: None,
             role: None,
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,
