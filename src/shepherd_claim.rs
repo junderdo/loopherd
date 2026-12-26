@@ -151,7 +151,15 @@ fn split_off(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Result
             herd.herd, herd.shepherd
         ));
     }
-    let (herds, _) = crate::herd::shepherds(ground.paths)?;
+    let herds = match crate::herd::shepherds(ground.paths) {
+        Ok((herds, _)) => herds,
+        Err(e) => bail!(
+            "wrote {}, but can't read the herds back, so this pane isn't named {name}: {}{}",
+            lines.join("; "),
+            format!("{e:#}").trim_end(),
+            undo(ground, &name, &moving)
+        ),
+    };
     let (text, code) = take(ground, &herds, &name);
     lines.push(text);
     let undo = match code {
@@ -1275,6 +1283,43 @@ mod tests {
             "repo = \"/src/cards\"\nshepherd = \"both\"\n"
         );
         assert_eq!(file(&w, "docs"), "repo = \"/src/docs\"\n");
+        assert!(w.herdr.renames().is_empty());
+    }
+
+    #[test]
+    fn a_split_that_cant_read_the_herds_back_names_what_it_wrote_and_how_to_undo_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = a_live_default();
+        let (herds, _) = crate::herd::shepherds(&w.paths).unwrap();
+        let dir = w.paths.herds_dir();
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        // Its files can still be read and written, but not listed.
+        mode(0o300);
+        let moved = ["docs".to_string()];
+
+        let split = split_off(&w.ground("/src/docs"), &split(&moved, None), &herds);
+        mode(0o700);
+
+        let err = format!("{:#}", split.unwrap_err());
+        assert!(
+            err.starts_with(
+                "wrote docs: shepherd = \"docs\" (was shepherd), but can't read the herds back, \
+                 so this pane isn't named shepherd-docs: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(
+            err.ends_with(
+                "\nonly if the human confirms no live shepherd-docs should keep these herds, \
+                 undo the split with:\n  loopherd herd unset docs shepherd"
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            file(&w, "docs"),
+            "repo = \"/src/docs\"\nshepherd = \"docs\"\n"
+        );
         assert!(w.herdr.renames().is_empty());
     }
 
