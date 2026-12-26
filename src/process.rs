@@ -2,7 +2,11 @@
 //! macOS, or process handles on Windows. A hook's nearest Claude ancestor is
 //! the Claude that fired it; the ledger remembers which one is the member's.
 
+#[cfg(any(windows, test))]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -52,6 +56,8 @@ mod os {
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Instant;
 
     use windows_sys::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemProcessInformation,
@@ -80,7 +86,7 @@ mod os {
     use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-    use super::WorkingIn;
+    use super::{Unqueried, WorkingIn};
 
     struct Handle(HANDLE);
 
@@ -180,19 +186,35 @@ mod os {
 
     /// Whether `pid` runs; one this process may not open runs too while it holds
     /// handles, as EPERM says on Unix, though a pid another user reused still counts.
-    /// Where its handles can't be read it counts too, as a caller may stop on a false "ended".
+    /// Where its handles can't be read it counts too, as a caller may stop on a false "ended",
+    /// but only until they have kept failing to be read for [`super::UNQUERIED_BOUND`].
     pub fn alive(pid: u32) -> bool {
-        alive_by(pid, query_processes)
+        static UNQUERIED: Mutex<Unqueried> = Mutex::new(Unqueried::new());
+        alive_by(pid, query_processes, &UNQUERIED, Instant::now())
     }
 
-    /// `alive`, listing processes with `query` where `pid` refuses access.
-    pub(super) fn alive_by(pid: u32, query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS) -> bool {
-        match open(pid, 0) {
-            Ok(handle) => handle.is_some(),
-            Err(e) => {
-                e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                    && open_handles(pid, query).is_none_or(|handles| handles > 0)
+    /// `alive` at `now`, listing processes with `query` where `pid` refuses access,
+    /// and keeping in `unqueried` the pids whose listing fails.
+    pub(super) fn alive_by(
+        pid: u32,
+        query: impl FnMut(&mut [u64], &mut u32) -> NTSTATUS,
+        unqueried: &Mutex<Unqueried>,
+        now: Instant,
+    ) -> bool {
+        let answered = match open(pid, 0) {
+            Ok(handle) => Some(handle.is_some()),
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                open_handles(pid, query).map(|handles| handles > 0)
             }
+            Err(_) => Some(false),
+        };
+        let mut unqueried = unqueried.lock().unwrap_or_else(PoisonError::into_inner);
+        match answered {
+            Some(alive) => {
+                unqueried.answered(pid);
+                alive
+            }
+            None => unqueried.failed(pid, now),
         }
     }
 
@@ -847,6 +869,37 @@ pub struct WorkingIn {
 
 #[cfg(windows)]
 pub use os::{alive, working_in};
+
+/// How long a pid counts as alive while every query of its handles fails. Long, as a
+/// broker stops serving a lead it takes for ended, and only a leash is held up meanwhile.
+#[cfg(any(windows, test))]
+const UNQUERIED_BOUND: Duration = Duration::from_secs(5 * 60);
+
+/// Pids whose handles couldn't be queried when last asked for, with when that was
+/// first and last so. Failures further apart than [`UNQUERIED_BOUND`] don't add up:
+/// nothing says the query kept failing between them, or that the pid wasn't reused.
+#[cfg(any(windows, test))]
+struct Unqueried(BTreeMap<u32, (Instant, Instant)>);
+
+#[cfg(any(windows, test))]
+impl Unqueried {
+    const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Notes that `pid`'s query failed at `now`; whether `pid` still counts as alive.
+    fn failed(&mut self, pid: u32, now: Instant) -> bool {
+        self.0
+            .retain(|_, (_, last)| now.duration_since(*last) <= UNQUERIED_BOUND);
+        let (first, last) = self.0.entry(pid).or_insert((now, now));
+        *last = now;
+        now.duration_since(*first) < UNQUERIED_BOUND
+    }
+
+    fn answered(&mut self, pid: u32) {
+        self.0.remove(&pid);
+    }
+}
 
 /// What the clone-holder scan does with one process, given loopherd's
 /// session and the process's (`None` where it can't be read).
@@ -1519,6 +1572,8 @@ mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -2198,10 +2253,87 @@ mod tests {
         use windows_sys::Win32::Foundation::STATUS_INSUFFICIENT_RESOURCES;
         let (child, impersonating) = refusing_child();
 
-        let unqueried_alive = os::alive_by(child.0.id(), |_, _| STATUS_INSUFFICIENT_RESOURCES);
+        let mut queries = 0;
+        let unqueried_alive = os::alive_by(
+            child.0.id(),
+            |_, _| {
+                queries += 1;
+                STATUS_INSUFFICIENT_RESOURCES
+            },
+            &Mutex::new(Unqueried::new()),
+            Instant::now(),
+        );
         drop(impersonating);
 
         assert!(unqueried_alive);
+        assert_eq!(queries, 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_refuses_access_is_dead_once_its_handle_query_has_failed_for_the_bound() {
+        use windows_sys::Win32::Foundation::STATUS_INSUFFICIENT_RESOURCES;
+        let (child, impersonating) = refusing_child();
+        let unqueried = Mutex::new(Unqueried::new());
+        let start = Instant::now();
+        let mut queries = 0;
+
+        let alive = [0, 1, 2].map(|halves| {
+            os::alive_by(
+                child.0.id(),
+                |_, _| {
+                    queries += 1;
+                    STATUS_INSUFFICIENT_RESOURCES
+                },
+                &unqueried,
+                start + UNQUERIED_BOUND / 2 * halves,
+            )
+        });
+        drop(impersonating);
+
+        assert_eq!(alive, [true, true, false]);
+        assert_eq!(queries, 3);
+    }
+
+    #[test]
+    fn a_pid_whose_query_keeps_failing_stops_counting_as_alive_at_the_bound() {
+        let mut unqueried = Unqueried::new();
+        let start = Instant::now();
+        let half = UNQUERIED_BOUND / 2;
+        let just = Duration::from_millis(1);
+
+        assert!(unqueried.failed(7, start));
+        assert!(unqueried.failed(7, start + half));
+        assert!(unqueried.failed(8, start + half));
+        assert!(unqueried.failed(7, start + UNQUERIED_BOUND - just));
+        assert!(!unqueried.failed(7, start + UNQUERIED_BOUND));
+        assert!(!unqueried.failed(7, start + UNQUERIED_BOUND + half));
+        assert!(unqueried.failed(8, start + UNQUERIED_BOUND));
+    }
+
+    #[test]
+    fn an_answered_query_starts_a_pids_bound_over() {
+        let mut unqueried = Unqueried::new();
+        let start = Instant::now();
+        let half = UNQUERIED_BOUND / 2;
+
+        assert!(unqueried.failed(7, start));
+        unqueried.answered(7);
+        assert!(unqueried.failed(7, start + half));
+        assert!(unqueried.failed(7, start + UNQUERIED_BOUND));
+        assert!(!unqueried.failed(7, start + UNQUERIED_BOUND + half));
+    }
+
+    #[test]
+    fn failed_queries_further_apart_than_the_bound_do_not_add_up() {
+        let mut unqueried = Unqueried::new();
+        let start = Instant::now();
+        let apart = UNQUERIED_BOUND + Duration::from_millis(1);
+
+        assert!(unqueried.failed(7, start));
+        assert!(unqueried.failed(7, start + apart));
+        assert!(unqueried.failed(8, start + apart * 2));
+        assert_eq!(unqueried.0.keys().collect::<Vec<_>>(), [&8]);
     }
 
     #[test]
@@ -2212,7 +2344,7 @@ mod tests {
         let (child, impersonating) = refusing_child();
         let pid = child.0.id();
 
-        let exiting_alive = os::alive_by(pid, |buf, _| {
+        let list_exiting = |buf: &mut [u64], _: &mut u32| {
             // SAFETY: SYSTEM_PROCESS_INFORMATION is plain data, valid all zeroes.
             let mut exiting: SYSTEM_PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
             exiting.UniqueProcessId = pid as usize as _;
@@ -2226,7 +2358,13 @@ mod tests {
                     .write(exiting)
             };
             STATUS_SUCCESS
-        });
+        };
+        let exiting_alive = os::alive_by(
+            pid,
+            list_exiting,
+            &Mutex::new(Unqueried::new()),
+            Instant::now(),
+        );
         drop(impersonating);
 
         assert!(!exiting_alive);
