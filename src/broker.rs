@@ -12526,6 +12526,72 @@ mod tests {
         assert_eq!(held_at_start, Some(false));
     }
 
+    /// Fails unless a restart of lead-h's broker, whose lock the caller holds throughout,
+    /// fails soon after the [`START_TIMEOUT`] it waits on that lock. `start` stands in for
+    /// starting the new broker. Run on a thread of its own, so an endless wait fails the test.
+    fn fails_on_a_lock_never_let_go(
+        world: &World,
+        mut start: impl FnMut() -> Result<Started> + Send + 'static,
+    ) -> String {
+        let (done, restarted) = mpsc::channel();
+        let paths = world.paths.clone();
+        std::thread::spawn(move || {
+            let result = restart_broker_with(
+                &paths,
+                "lead-h",
+                &lead_h_broker(),
+                Duration::from_secs(10),
+                &std::env::current_exe().unwrap(),
+                None,
+                &mut Kept::default(),
+                &mut start,
+            );
+            let _ = done.send(result);
+        });
+        let err = restarted
+            .recv_timeout(START_TIMEOUT + Duration::from_secs(15))
+            .expect("the restart still waits on a lock nobody lets go")
+            .unwrap_err();
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn a_restart_gives_up_on_a_lock_held_throughout_with_no_pid_file() {
+        let world = World::new();
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+
+        let why = fails_on_a_lock_never_let_go(&world, || {
+            panic!("no new broker starts while the lock is held")
+        });
+
+        assert!(
+            why.contains("held by a process that recorded no pid"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_restart_gives_up_on_a_lock_still_held_once_the_old_brokers_pid_file_is_gone() {
+        let world = World::new();
+        // A lead's loopherd that takes the lock as the old broker lets go, and keeps it.
+        let _held = take_lock(&world.paths, "lead-h").unwrap().unwrap();
+        let (pid, stop) = (
+            pid_file(&world.paths, "lead-h"),
+            stop_file(&world.paths, "lead-h"),
+        );
+        std::fs::write(&pid, std::process::id().to_string()).unwrap();
+        let exiting = std::thread::spawn(move || {
+            wait_for("the restart to ask the broker to stop", || stop.exists());
+            std::fs::remove_file(&pid).unwrap();
+        });
+
+        let why = fails_on_a_lock_never_let_go(&world, || bail!("the lock is still held"));
+
+        exiting.join().unwrap();
+        assert!(why.contains("none started in its place"), "{why}");
+        assert!(why.ends_with("the lock is still held"), "{why}");
+    }
+
     #[test]
     fn a_restart_stays_owed_when_the_broker_it_stops_was_still_starting_as_it_began() {
         let world = World::new();
