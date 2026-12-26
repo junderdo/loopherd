@@ -14,6 +14,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 const INSTALL_SH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
 const DOCTOR_FAILS: &str = "doctor: 8 ok, 0 warnings, 1 failures";
@@ -1576,7 +1578,8 @@ fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_install
 const UNTIL_HERDR_IS_UPGRADED: &str = "until herdr is upgraded";
 const HERDR_OFFERS_SKIPPED_NO_TERMINAL: &str = "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again in a terminal to be asked";
 
-/// A pty's master, to keep open while its tty is in use, and that tty.
+/// A pty's master, to keep open while its tty is in use, and that tty. Neither
+/// is inherited: a child holding the master would keep the tty from hanging up.
 fn open_pty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut tty) = (-1, -1);
     // SAFETY: openpty fills in both fds, and takes null for the rest.
@@ -1590,8 +1593,39 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
         )
     };
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-    // SAFETY: openpty succeeded, so both fds are open and nothing else owns them.
+    for fd in [master, tty] {
+        // SAFETY: openpty succeeded, so fd is open.
+        let set = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    }
+    // SAFETY: both fds are open and nothing else owns them.
     unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(tty)) }
+}
+
+/// How long a program that should never read its terminal may run on one. Longer
+/// than the 15s install-extras gives a herdr that hangs.
+const HANGS_UP_AFTER: Duration = Duration::from_secs(30);
+
+/// Runs `cmd` with a terminal nobody types on for stdin. One still running after
+/// `HANGS_UP_AFTER`, say at a prompt, has its terminal hung up, which ends its
+/// read, and fails the test. The master stays open until then: a tty without
+/// one no longer passes for a terminal.
+fn output_on_a_silent_terminal(cmd: &mut Command) -> Output {
+    let (master, tty) = open_pty();
+    let (exited, exit) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let hung_up = exit.recv_timeout(HANGS_UP_AFTER) == Err(RecvTimeoutError::Timeout);
+        drop(master);
+        hung_up
+    });
+    let out = cmd.stdin(tty).output().unwrap();
+    drop(exited);
+    assert!(
+        !holder.join().unwrap(),
+        "still running after {HANGS_UP_AFTER:?}, as if waiting on the terminal: {}",
+        text(&out)
+    );
+    out
 }
 
 #[test]
@@ -1603,10 +1637,8 @@ fn with_a_terminal_for_stdin_the_too_old_herdr_skip_doesnt_ask_for_one() {
         .dir
         .path()
         .join("stage/v0.2.0/x86_64-unknown-linux-musl");
-    let (_master, tty) = open_pty();
-
-    let out = Command::new("bash")
-        .arg(shipped.join("scripts/install-extras"))
+    let mut cmd = Command::new("bash");
+    cmd.arg(shipped.join("scripts/install-extras"))
         .args(["offers", "no", "no", "ask", "ask", "no"])
         .arg(shipped.join("loopherd"))
         .env_clear()
@@ -1616,10 +1648,9 @@ fn with_a_terminal_for_stdin_the_too_old_herdr_skip_doesnt_ask_for_one() {
         .env(
             "LOOPHERD_EXTRAS_NO_TERMINAL",
             "run this installer again in a terminal to be asked",
-        )
-        .stdin(tty)
-        .output()
-        .unwrap();
+        );
+
+    let out = output_on_a_silent_terminal(&mut cmd);
 
     let said = text(&out);
     assert!(out.status.success(), "{said}");
