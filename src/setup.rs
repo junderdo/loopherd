@@ -183,6 +183,14 @@ fn over_cap(limit: Limit, window: u64) -> Option<String> {
     })
 }
 
+/// `text` as a token count config.toml can hold, so a window that's taken is
+/// never refused once setup has begun writing.
+fn window_tokens(key: &str, text: &str) -> Result<u64> {
+    let window = context::tokens(key, text)?;
+    config::as_i64(key, window)?;
+    Ok(window)
+}
+
 /// `--context`'s `window=<n>,limit=<n>,shepherd=<n>`, any subset, each checked.
 fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
     let mut context = Limits::default();
@@ -200,11 +208,7 @@ fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
     for part in &parts {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
         match name.trim() {
-            "window" => {
-                let window = context::tokens("context_window", value)?;
-                config::as_i64("context_window", window)?;
-                context.window = Some(window);
-            }
+            "window" => context.window = Some(window_tokens("context_window", value)?),
             "limit" => context.limit = Some(context::limit("default_context_limit", value)?),
             "shepherd" => context.shepherd = Some(context::limit("shepherd.context_limit", value)?),
             other => bail!(
@@ -439,7 +443,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
                 kept: current,
                 window: current,
                 capped: false,
-                parse: |key, text| context::tokens(key, text).map(Limit::Tokens),
+                parse: |key, text| window_tokens(key, text).map(Limit::Tokens),
             },
         )?
         .map(|w| w.of(current)),
