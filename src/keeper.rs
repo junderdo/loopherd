@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::serve::{Person, RemotePeople, Role, Trust, person_by_name_or_id, remote_people};
+use crate::serve::{Person, RemotePeople, Role, Trust, hosted_people, person_by_name_or_id};
 
 /// The people of the authority this machine's herds are on, read to resolve keepers and requesters.
 pub struct Roster {
@@ -45,8 +45,13 @@ impl Roster {
     /// The people of the remote authority `config_dir` hosts its herds on, if it hosts them on
     /// one whose people are known.
     pub fn remote(config_dir: &Path) -> Option<Roster> {
-        let RemotePeople { people, you, .. } = remote_people(config_dir)?;
-        Some(Roster { people, own: you })
+        Roster::hosted(config_dir).ok()
+    }
+
+    /// As [`Roster::remote`], failing with why those people aren't known.
+    pub fn hosted(config_dir: &Path) -> Result<Roster> {
+        let RemotePeople { people, you, .. } = hosted_people(config_dir)?;
+        Ok(Roster { people, own: you })
     }
 
     /// The people `trust` holds.

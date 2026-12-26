@@ -1320,8 +1320,10 @@ fn run() -> ExitCode {
                 },
         } => (
             "shepherd reply",
-            tell_text(text, text_file)
-                .and_then(|text| run_shepherd_reply(&state()?, &own_serve()?, &message, text)),
+            tell_text(text, text_file).and_then(|text| {
+                let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+                run_shepherd_reply(&state()?, &own_pairing(&config)?, &message, text)
+            }),
         ),
         Command::LeadDefaults { set } => ("lead-defaults", run_lead_defaults(set)),
         Command::Config { action } => ("config", run_config(action)),
@@ -4049,16 +4051,22 @@ fn run_watch(
     Ok(0)
 }
 
-/// Where this machine's watch claims phone messages, through the `serve` it
-/// runs; `None` on one publishing its herds to a remote authority, whose
-/// phone page can't reach its shepherd yet.
+/// Where this machine's watch claims its owner's messages: through the `serve`
+/// it runs, or the remote authority it publishes its herds to; `None`, after a
+/// warning, when its pairing with that one can't be read.
 fn own_inbox(paths: &Paths, state: &Path) -> Option<shepherd_inbox::Inbox> {
     let config = paths.config_dir().to_path_buf();
-    if publishes_elsewhere(&config).ok()? {
-        return None;
-    }
-    let connect = move || serve::local(&config).map(connection);
-    let claims = state.join("authority").join("message-claims").join("own");
+    let claims = match publishes_elsewhere(&config).ok()? {
+        false => state.join("authority").join("message-claims").join("own"),
+        true => match serve::joined(&config) {
+            Ok(pairing) => joined::Place::new(state, &pairing.key).message_claims,
+            Err(e) => {
+                eprintln!("loopherd watch: warning: phone messages go unclaimed here: {e:#}");
+                return None;
+            }
+        },
+    };
+    let connect = move || own_pairing(&config).map(connection);
     Some(shepherd_inbox::Inbox::new(
         std::sync::Arc::new(connect),
         claims,
@@ -4071,16 +4079,13 @@ fn publishes_elsewhere(config: &Path) -> Result<bool> {
     Ok(matches!(setting, Some(config::AuthoritySetting::Hosts(_))))
 }
 
-/// This machine's pairing with the `serve` it runs, whose phone page messages its shepherd.
-fn own_serve() -> Result<serve::Joined> {
-    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
-    if publishes_elsewhere(&config)? {
-        bail!(
-            "this host publishes its herds to a remote authority, whose phone page can't \
-             message its shepherd yet"
-        );
+/// This machine's pairing with the authority its herds are on, whose page
+/// messages its shepherd: the `serve` it runs, or the remote one it publishes to.
+fn own_pairing(config: &Path) -> Result<serve::Joined> {
+    match publishes_elsewhere(config)? {
+        true => serve::joined(config),
+        false => serve::local(config),
     }
-    serve::local(&config)
 }
 
 fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {

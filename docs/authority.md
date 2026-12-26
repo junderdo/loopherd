@@ -785,8 +785,10 @@ it once.
   machine of the herd's keeper. A lead or a worker is refused. With no answer
   from the host in 60 seconds it says the reply may still be sent, and not to
   send it again.
-- `loopherd tell` refuses a shepherd on every machine. On a
-  [remote authority](#host-on-a-remote-authority) messages aren't taken yet.
+- `loopherd tell` refuses a shepherd on every machine. A herd on a
+  [remote authority](#host-on-a-remote-authority) gets no messages from
+  `serve`'s phone page; on a cloud authority its owner sends them from its web
+  page.
 
 ### Drafts and links
 
@@ -912,6 +914,15 @@ Other machines `join` the same authority as in step 5.
   loopherd herd set cards keeper '"p-81d0e6b4a2c97f13"'
   ```
 
+- On a cloud authority an owner messages the herd's shepherd from the herd's
+  web page, once the cloud offers that ([D501](decisions/D501.md)). It works as
+  [on the phone page](#message-the-shepherd): a `loopherd watch` of the
+  keeper's shepherd, on this host or a joined machine, claims the message once
+  and prints it, `loopherd shepherd reply` answers it, and this host's
+  `[notify]` sends `shepherd_reply`. The cloud writes each message itself, so no
+  machine's token can forge one. Keep `loopherd host` running, as it grants the
+  claims. While it has no list of the authority's people it refuses them,
+  saying why, and the messages wait.
 - A request runs in the role the authority stamped on it, whatever the
   list says. An attended member takes a `tell` only from an owner. The
   authority also checks each sender's role against the verb.

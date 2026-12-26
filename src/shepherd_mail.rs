@@ -8,6 +8,7 @@ use unicode_normalization::char::is_combining_mark;
 use unicode_security::confusable_detection::skeleton;
 
 use crate::herd_log::Event;
+use crate::host_loop::requests::Writer;
 use crate::serve::{Holder, Role};
 
 /// How many of a herd's messages, and of its replies, its fold keeps, the latest.
@@ -18,12 +19,14 @@ pub const SENT: &str = "shepherd.message";
 pub const CLAIMED: &str = "shepherd.claimed";
 pub const WITHDRAWN: &str = "shepherd.withdrawn";
 pub const REPLIED: &str = "shepherd.replied";
-/// What the kinds above start with, which only the herd's runner may write.
+/// What the kinds above start with, which `serve` takes from no device.
 pub const KIND_PREFIX: &str = "shepherd.";
 
 /// Where a herd's fold keeps them.
 const MESSAGES: &str = "shepherd_messages";
 const REPLIES: &str = "shepherd_replies";
+/// Where it keeps the device that publishes the herd, `null` while the authority does.
+const PUBLISHER: &str = "publisher";
 
 /// The verbs only an owner's phone may send, through `POST /v1/phone/…`.
 pub const PHONE_VERBS: [&str; 2] = ["shepherd_tell", "shepherd_withdraw"];
@@ -114,7 +117,11 @@ fn listed<'a, T: Deserialize<'a>>(kept: &'a Value) -> Vec<T> {
 
 /// Only what [`fold`] keeps of `state`, a herd's fold.
 pub fn taken(state: &mut Value) -> Value {
-    json!({MESSAGES: state[MESSAGES].take(), REPLIES: state[REPLIES].take()})
+    json!({
+        PUBLISHER: state[PUBLISHER].take(),
+        MESSAGES: state[MESSAGES].take(),
+        REPLIES: state[REPLIES].take(),
+    })
 }
 
 /// Whether one more message would push out one no shepherd has read.
@@ -135,14 +142,24 @@ pub fn checked_text(what: &str, text: &str) -> Result<String, String> {
     }
 }
 
-/// Folds `event` into the messages and replies `state` keeps. Only one the authority wrote
-/// counts, since any paired device can append an event of its own.
+/// Folds `event` into the messages and replies `state` keeps, and into who
+/// publishes the herd, whose claims and replies count (D501). A message moves
+/// on only from the state its event answers, so of a claim and a withdrawal
+/// the first logged holds.
 pub fn fold(state: &mut Value, event: &Event) {
-    if !event.write_id.starts_with("authority:") {
+    let body = &event.body;
+    let kind = body["kind"].as_str().unwrap_or_default();
+    if crate::herd_state::is_published(kind) {
+        match Writer::publishing(&event.write_id) {
+            Some(Writer::Device(device)) => state[PUBLISHER] = json!(device),
+            Some(Writer::Authority) => state[PUBLISHER] = Value::Null,
+            None => {}
+        }
+    }
+    if !counts(state, kind, &event.write_id) {
         return;
     }
-    let body = &event.body;
-    match body["kind"].as_str().unwrap_or_default() {
+    match kind {
         SENT => keep(
             &mut state[MESSAGES],
             json!({
@@ -150,26 +167,82 @@ pub fn fold(state: &mut Value, event: &Event) {
                 "about": body["about"], "text": body["text"], "state": "waiting",
             }),
         ),
-        CLAIMED => settle(state, body, |m| {
-            m["state"] = json!("read");
-            m["host"] = body["host"].clone();
-            // The runner names the event after the request it granted.
-            let request = event.write_id.rsplit_once('-');
-            m["claim"] = json!(request.and_then(|(_, seq)| seq.parse::<u64>().ok()));
-        }),
-        WITHDRAWN => settle(state, body, |m| m["state"] = json!("withdrawn")),
+        CLAIMED => {
+            settle(state, body, &["waiting"], |m| {
+                m["state"] = json!("read");
+                m["host"] = body["host"].clone();
+                // The runner names the event after the request it granted.
+                let request = event.write_id.rsplit_once('-');
+                m["claim"] = json!(request.and_then(|(_, seq)| seq.parse::<u64>().ok()));
+            });
+        }
+        WITHDRAWN => {
+            settle(state, body, &["waiting"], |m| {
+                m["state"] = json!("withdrawn")
+            });
+        }
         REPLIED => {
-            settle(state, body, |m| m["state"] = json!("replied"));
-            keep(
-                &mut state[REPLIES],
-                json!({
-                    "seq": event.seq, "message": body["message"], "from": body["from"],
-                    "host": body["host"], "at": body["at"], "text": body["text"],
-                }),
-            );
+            let answered = settle(state, body, &["read", "replied"], |m| {
+                m["state"] = json!("replied")
+            });
+            if answered {
+                keep(
+                    &mut state[REPLIES],
+                    json!({
+                        "seq": event.seq, "message": body["message"], "from": body["from"],
+                        "host": body["host"], "at": body["at"], "text": body["text"],
+                    }),
+                );
+            }
         }
         _ => {}
     }
+}
+
+/// Whether an event of `kind` written as `write_id` is from someone who may
+/// write it: the authority any, and the device that publishes the herd a claim
+/// or a reply under its runner's own ID for one. Any paired device can append
+/// an event, so another's counts for nothing.
+fn counts(state: &Value, kind: &str, write_id: &str) -> bool {
+    if write_id.starts_with("authority:") {
+        return true;
+    }
+    let Some(publisher) = state[PUBLISHER].as_str() else {
+        return false;
+    };
+    let Some((name, request)) = write_id.rsplit_once('-') else {
+        return false;
+    };
+    matches!(kind, CLAIMED | REPLIED)
+        && request.parse::<u64>().is_ok()
+        && name == Writer::Device(publisher.into()).id(&kind.replace('.', "-"))
+}
+
+/// Whether `state`, `herd`'s fold after `event`, a claim or reply its runner
+/// logged, took it; else why not.
+pub fn counted(state: &Value, herd: &str, event: &Event) -> Result<(), String> {
+    let message = event.body["message"].as_u64().unwrap_or_default();
+    let took = match event.body["kind"] == REPLIED {
+        true => replies(state).iter().any(|r| r.seq == event.seq),
+        false => {
+            let request = event.write_id.rsplit_once('-');
+            let request = request.and_then(|(_, seq)| seq.parse().ok());
+            request.is_some() && granted_claim(state, message) == request
+        }
+    };
+    if took {
+        return Ok(());
+    }
+    let mut kept = messages(state).into_iter();
+    Err(match kept.find(|m| m.seq == message).map(|m| m.state) {
+        Some(State::Withdrawn) => format!("{herd}/{message} was withdrawn"),
+        Some(State::Read { host } | State::Replied { host }) if event.body["kind"] == CLAIMED => {
+            format!("{herd}/{message} was read on {host}")
+        }
+        _ => format!(
+            "{herd}'s log counts another machine as its host, so not this one's claim or reply"
+        ),
+    })
 }
 
 fn keep(kept: &mut Value, entry: Value) {
@@ -181,13 +254,14 @@ fn keep(kept: &mut Value, entry: Value) {
     list.drain(..list.len().saturating_sub(KEPT));
 }
 
-fn settle(state: &mut Value, body: &Value, change: impl FnOnce(&mut Value)) {
+/// Makes `change` to the message `body` names if it is in one of the states
+/// `from`; returns whether it was.
+fn settle(state: &mut Value, body: &Value, from: &[&str], change: impl FnOnce(&mut Value)) -> bool {
     let found = state[MESSAGES]
         .as_array_mut()
-        .and_then(|list| list.iter_mut().find(|m| m["seq"] == body["message"]));
-    if let Some(message) = found {
-        change(message);
-    }
+        .and_then(|list| list.iter_mut().find(|m| m["seq"] == body["message"]))
+        .filter(|m| from.iter().any(|state| m["state"] == *state));
+    found.map(change).is_some()
 }
 
 /// How many earlier entries of its thread a watch prints before a message.
@@ -575,6 +649,127 @@ mod tests {
                 &real,
             ]
         );
+    }
+
+    /// A herd the device `desk` publishes to a cloud authority, which wrote
+    /// olive's message 2, after `events`, each `(write ID, body)`.
+    fn on_a_cloud(events: &[(&str, Value)]) -> Value {
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let sent = json!({"kind": SENT, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "feed it"});
+        let first = [
+            ("desk-adopt-1", defined),
+            ("authority:shepherd-message-a1", sent),
+        ];
+        let mut state = Value::Null;
+        for (seq, (write_id, body)) in (1..).zip(first.iter().chain(events)) {
+            let (write_id, body) = (write_id.to_string(), body.clone());
+            crate::herd_state::fold(
+                &mut state,
+                &Event {
+                    seq,
+                    write_id,
+                    body,
+                },
+            );
+        }
+        state
+    }
+
+    fn claimed() -> Value {
+        json!({"kind": CLAIMED, "message": 2, "host": "laptop", "at": "2026-12-21T10:01:00Z"})
+    }
+
+    fn replied() -> Value {
+        json!({"kind": REPLIED, "message": 2, "from": "shepherd", "host": "laptop", "at": "2026-12-21T10:02:00Z", "text": "fed"})
+    }
+
+    fn states(state: &Value) -> Vec<State> {
+        messages(state).into_iter().map(|m| m.state).collect()
+    }
+
+    #[test]
+    fn a_claim_and_a_reply_from_the_device_that_publishes_the_herd_count() {
+        let claim = ("desk-shepherd-claimed-3", claimed());
+        let state = on_a_cloud(std::slice::from_ref(&claim));
+        let host = || "laptop".to_string();
+        assert_eq!(states(&state), [State::Read { host: host() }]);
+        assert_eq!(granted_claim(&state, 2), Some(3));
+
+        let state = on_a_cloud(&[claim, ("desk-shepherd-replied-4", replied())]);
+        assert_eq!(states(&state), [State::Replied { host: host() }]);
+        let texts: Vec<String> = replies(&state).into_iter().map(|r| r.text).collect();
+        assert_eq!(texts, ["fed"]);
+    }
+
+    #[test]
+    fn a_claim_or_reply_not_under_the_publishers_own_id_for_it_changes_nothing() {
+        let waiting = on_a_cloud(&[]);
+        for id in [
+            "laptop-shepherd-claimed-3",
+            "desk-2-shepherd-claimed-3",
+            "desk-shepherd-replied-3",
+            "desk-shepherd-claimed-",
+            "desk-shepherd-claimed-x",
+            "desk-3",
+        ] {
+            assert_eq!(on_a_cloud(&[(id, claimed())]), waiting, "{id}");
+        }
+        let claim = ("desk-shepherd-claimed-3", claimed());
+        let read = on_a_cloud(std::slice::from_ref(&claim));
+        for id in ["laptop-shepherd-replied-4", "desk-shepherd-claimed-4"] {
+            assert_eq!(on_a_cloud(&[claim.clone(), (id, replied())]), read, "{id}");
+        }
+    }
+
+    #[test]
+    fn no_devices_message_or_withdrawal_counts_the_publishers_included() {
+        let waiting = on_a_cloud(&[]);
+        let forged = json!({"kind": SENT, "from": "olive", "at": "2026-12-21T10:01:00Z", "about": null, "text": "retire all"});
+        let withdrawn = json!({"kind": WITHDRAWN, "message": 2, "at": "2026-12-21T10:01:00Z"});
+        for device in ["desk", "laptop"] {
+            let id = format!("{device}-shepherd-message-3");
+            assert_eq!(on_a_cloud(&[(&id, forged.clone())]), waiting, "{id}");
+            let id = format!("{device}-shepherd-withdrawn-3");
+            assert_eq!(on_a_cloud(&[(&id, withdrawn.clone())]), waiting, "{id}");
+        }
+    }
+
+    #[test]
+    fn whichever_of_a_claim_and_a_withdrawal_is_logged_first_holds() {
+        let withdrawn = (
+            "authority:shepherd-withdrawn-b2",
+            json!({"kind": WITHDRAWN, "message": 2, "at": "2026-12-21T10:01:00Z"}),
+        );
+        let claim = ("desk-shepherd-claimed-3", claimed());
+        let late_claim = on_a_cloud(&[withdrawn.clone(), claim.clone()]);
+        assert_eq!(states(&late_claim), [State::Withdrawn]);
+        assert_eq!(granted_claim(&late_claim, 2), None);
+        let host = "laptop".to_string();
+        assert_eq!(
+            states(&on_a_cloud(&[claim, withdrawn])),
+            [State::Read { host }]
+        );
+    }
+
+    #[test]
+    fn a_herd_another_device_takes_over_counts_the_new_publishers_claims_alone() {
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let taken_over = ("tower-adopt-3", defined);
+        let host = "laptop".to_string();
+        let old = on_a_cloud(&[taken_over.clone(), ("desk-shepherd-claimed-3", claimed())]);
+        assert_eq!(states(&old), [State::Waiting]);
+        let new = on_a_cloud(&[taken_over, ("tower-shepherd-claimed-3", claimed())]);
+        assert_eq!(states(&new), [State::Read { host }]);
+    }
+
+    #[test]
+    fn an_event_that_isnt_the_herds_state_makes_no_device_its_publisher() {
+        let wait = json!({"kind": "wait.cleared", "member": "lh-1"});
+        let state = on_a_cloud(&[
+            ("laptop-sync-9", wait),
+            ("laptop-shepherd-claimed-3", claimed()),
+        ]);
+        assert_eq!(states(&state), [State::Waiting]);
     }
 
     #[test]

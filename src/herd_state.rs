@@ -19,6 +19,7 @@ use crate::shepherd_mail;
 pub fn empty() -> Value {
     json!({
         "herd": null,
+        "publisher": null,
         "ledger": {},
         "mailboxes": {},
         "marks": {},
@@ -200,9 +201,9 @@ pub fn fold(state: &mut Value, event: &Event) {
                 remove(&mut state["reservations"], member);
             }
         }
-        kind if kind.starts_with(shepherd_mail::KIND_PREFIX) => shepherd_mail::fold(state, event),
         _ => {}
     }
+    shepherd_mail::fold(state, event);
 }
 
 fn is_retired(state: &Value, member: &str) -> bool {
