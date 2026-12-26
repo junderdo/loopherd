@@ -226,15 +226,17 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730dea�
     this machine's with `loopherd herd rename`, or leave the other out of
     [`follow`](#your-own-herds-stay-private). The code is spent by then, so
     `revoke` the device on the host and `pair` again;
-  - on a machine whose `config.toml` has an `[authority]` table. A host
-    started with only `serve --listen` and no such table isn't caught, so
-    don't run `join` there.
+  - on a machine that serves an authority, whose `config.toml` has
+    `[authority] listen`. A host started with only `serve --listen` and no
+    such setting isn't caught, so don't run `join` there.
 
-  Joining another URL replaces the earlier join and says so. `join --host`
-  refuses on a joined machine with unretired members of the herds it follows,
-  whichever authority it names.
-- **`serve` refuses on a paired machine**, joined or with `[authority] url`,
-  even with `--listen`: a machine reaches one authority or serves its own.
+  Joining another URL replaces the earlier join and says so. It also empties
+  `[shared]`, naming the herds it held: the earlier authority keeps what went
+  up, and nothing goes to the new one until you share again.
+- **`join --host`** does what `join` does, and prints how to
+  [share a herd](#share-a-herd).
+- **`serve` refuses on a paired machine**, even with `--listen`: a machine
+  reaches one authority or serves its own.
 
 ### Your own herds stay private
 
@@ -248,6 +250,9 @@ names, or its member's:
   handoffs stay in this machine's state dir, `loopherd host` sends nothing
   about it, and a request that names it from elsewhere is refused. `init`
   makes a private herd.
+- **A shared herd**, one with a herd file here that you
+  [shared](#share-a-herd), runs here the same way, and `loopherd host`
+  publishes it to the authority.
 - **A followed herd**, one another machine publishes, works as
   [below](#8-read-the-hosts-herds-from-the-joined-machine).
 
@@ -336,7 +341,7 @@ token:
    with the name from step 2. Without `--person` the code is the first
    owner's, and another person's machine is refused `device_name_taken`.
 4. On the machine, run the `join` command `pair` printed, adding
-   `--device <device>`, and `--host` if it hosts its herds there.
+   `--device <device>`. The herds it shares stay shared.
 5. Restart `loopherd host` on the machine.
 
 ### Leave an authority
@@ -346,7 +351,8 @@ No command undoes a `join`. On the joined machine:
 1. Retire the members it runs of the herds it follows, and stop its
    `loopherd host` if one runs. Its own herds' members can stay. A later
    `join` to another authority refuses while any it followed still run.
-2. Remove the `authority = "https://…"` line from `config.toml`.
+2. Remove the `authority = "https://…"` line and any `[shared]` table from
+   `config.toml`. The authority keeps its copy of the herds it lists.
 3. Delete `authority/client.json` and `authority/private/token.json` from
    the same config dir.
 
@@ -892,35 +898,111 @@ Pausing a single member and feeding a named card aren't on the page yet.
 
 ## Host on a remote authority
 
-A host can publish its herds to an authority it doesn't run, such as a
-cloud one or another machine's `serve`, instead of serving them itself
+A host can publish herds to an authority it doesn't run, such as a cloud one
+or another machine's `serve`, instead of serving them itself
 ([D279](decisions/D279.md), [D334](decisions/D334.md)). So a laptop can
 host a herd of its own on the desktop's `serve`, beside the desktop's herds
-([D399](decisions/D399.md)). The herds, their
-members and every command stay on the host; the authority only stores.
+([D399](decisions/D399.md)). Each herd is shared by itself, and the others
+stay private ([D508](decisions/D508.md)). A shared herd, its members and
+every command stay on the host; the authority only stores.
 
-On the host, pair with `--host`. It pairs even while herds are live, and
-sets `[authority] url` in config.toml instead of joining:
-
-```sh
-loopherd authority join https://<authority>:<port> --host
-```
-
-`--host` checks the certificate the same way: pass the `--pin` that
-`pair` printed for a self-signed authority, and none for one that chains
-to a trusted root.
-
-Then keep the host loop running, as you would `serve`:
+[Join](#5-join-join-on-the-other-machine) the authority with a code for an
+owner, then keep the host loop running, as you would `serve`:
 
 ```sh
 loopherd host
 ```
 
-It publishes the herds' state and members' pane states, and runs the
-`tell`, `feed`, `pause`, `resume`, `herd_get` and `mark_read` requests
-other machines send, each once, answering under this machine's device name.
-It keeps its place in the state dir, so a restart neither skips nor repeats
-a request.
+### Share a herd
+
+```sh
+loopherd herd share alpha
+```
+
+It prints what goes up, asks, and returns once all of it is published. The
+herd's lead and members keep running throughout.
+
+- `--dry-run` prints the exact events, one JSON object a line, and sends
+  nothing.
+- `--yes` skips the question. Without a terminal it refuses unless given it.
+- A lead or a worker can't run it.
+
+**What goes up**, now and as it changes:
+
+- the herd file and its prompt files, in full;
+- each member's whole prompt, parameters, launch arguments, branch, session
+  ID and full local paths;
+- every mailbox entry;
+- pause reasons, gate results, and when each handoff was written.
+
+**What never does:** handoff files, pane contents, transcripts,
+`config.toml`, `sandbox/` and credentials.
+
+**Who reads it:** everyone on the authority's account, from any device paired
+with it. Nothing is scanned for secrets or masked, so read the `--dry-run`
+first if a prompt or report may hold one. No command undoes a share yet.
+
+**What stays here:** members retired before you shared it, with their
+mailboxes, and gate runs that ended before then. Other herds' members never
+go up, nor what a name did in another herd.
+
+It refuses, changing nothing and saying what to do, when:
+
+- this machine isn't paired, or is paired as an operator's device;
+- no `loopherd host` runs here;
+- another device publishes a herd of that name. Rename this one with
+  `loopherd herd rename`;
+- an event is over 65,536 bytes, unless the authority is a machine's own
+  `serve`, which takes larger ones;
+- this machine has unretired members of herds it follows. For now a machine
+  either shares herds or runs members of followed ones, so `add`, `lead` and
+  `feed` for a followed herd refuse too while it shares one.
+
+If it stops partway it says whether anything went up. If nothing did, the
+herd is private again. Otherwise `loopherd host` goes on sending the rest,
+and running the command again waits for it.
+
+`config.toml` lists what this machine shares, each herd with when you shared
+it:
+
+```toml
+authority = "https://cloud.example"
+
+[shared]
+alpha = "2026-12-27T10:00:00Z"
+```
+
+`true` in place of the time also sends what had ended before the share.
+`loopherd host` reads the table again as it runs, and publishes nothing while
+`config.toml` can't be read. A herd you take off the list by hand stays on
+the authority as it was last published: nothing updates or removes it, and
+requests sent to it get no answer.
+
+- **Feeding a shared herd** needs the authority and `loopherd host`, since it
+  reserves each name there. A private herd's feed needs neither.
+- **`herd rename`** keeps the herd shared under its new name, and **`herd
+  remove`** publishes the removal, then takes it off the list. Both need the
+  authority, and change nothing without it.
+- **`init`** makes a private herd, and says so on a joined machine.
+
+### A host set up before herds were shared one by one
+
+An older `join --host` wrote `[authority] url`, which published every herd on
+the machine. The first `loopherd host` after the update rewrites it and
+prints what it wrote: `authority = "<url>"`, `follow = []`, and in `[shared]`
+each herd here that this machine already publishes, as `true`. A herd it
+never published becomes private, and is named with the command that shares it.
+When it can't reach the authority or write `config.toml`, it changes nothing,
+publishes every herd as before, and tries again at its next start.
+
+### What the host does
+
+`loopherd host` publishes the shared herds' state and members' pane states,
+and runs the `tell`, `feed`, `pause`, `resume`, `herd_get` and `mark_read`
+requests other machines send them, each once, answering under this machine's
+device name. It keeps its place in the state dir, so a restart neither skips
+nor repeats a request. One runs per state dir: a second refuses, naming the
+first.
 Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,
 starts no other, and exits. Only a crash during a run may repeat it.
 Other machines `join` the same authority as in step 5.
@@ -970,14 +1052,6 @@ Other machines `join` the same authority as in step 5.
   since `serve` started, and until its updated `loopherd host` connects, even
   while the laptop is off. Before that `serve` can't tell it from a laptop
   that is off, and they say `is not connected` and `unreachable since <T>`.
-
-- A machine that hosts its herds on an authority runs no members of
-  another host's. `join --host` on a joined machine with unretired members of
-  the herds it follows refuses, naming them, and changes nothing:
-
-  ```text
-  loopherd authority: this machine runs members of https://192.168.1.20:7443's herds: pr-7; retire them before hosting its own herds
-  ```
 
 - The host reads the authority's people from it
   ([D496](decisions/D496.md)): `keeper`, `{requested_by}`, `started_by` and
@@ -1051,8 +1125,8 @@ date is still to come, a machine's clock is wrong: check them first
 
 It logs each name it takes, so a `serve` started meanwhile grants that name
 to no other machine. A `serve` that runs but doesn't answer still stops the
-feed, and so does an authority a joined machine or an `[authority] url`
-host can't reach. `doctor` on the host warns while `[authority] listen` is
+feed, and so does an authority that a joined machine can't reach, for a herd
+it shares or follows. `doctor` on the host warns while `[authority] listen` is
 set and `serve` isn't running.
 
 - Turn off sleep on the host while you use it from elsewhere, or at least

@@ -621,7 +621,7 @@ impl EmbeddedAuthority {
     }
 
     /// This machine's stores giving only its own herds and their members, as
-    /// [`crate::joined::Place::is_private`] tells them, for a listing.
+    /// [`crate::joined::Place::is_own`] tells them, for a listing.
     pub fn private_only(&self, place: &crate::joined::Place) -> Self {
         let herds = match &self.config {
             Some(config) => Arc::new(FileHerds::private(config, place.clone())),
@@ -2994,6 +2994,9 @@ fn c() {}
         ("main.rs", "reserver"),
         // A host loop's place in each remote herd log, kept under this host's state dir.
         ("main.rs", "host_places"),
+        ("main.rs", "run_host"),
+        ("main.rs", "sharing_of"),
+        ("share.rs", "publishing"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
         // Which herds this host follows, by the folds under its state dir, for a join.

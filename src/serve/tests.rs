@@ -1968,7 +1968,7 @@ fn a_herd_made_here_since_an_earlier_join_stays_private_when_the_rejoin_cant_lis
     joined.unwrap();
     assert!(said.contains("herds weren't checked for names"), "{said}");
     let place = crate::joined::Place::of(laptop.path(), laptop.path(), Some(&key));
-    assert!(place.is_private("alpha") && !place.follows("alpha"));
+    assert!(place.is_own("alpha") && !place.follows("alpha"));
     assert!(kept.exists());
 
     // While joined, a copy means the followed herd came first, so a new token keeps it.
@@ -2014,41 +2014,98 @@ fn a_join_refuses_a_herd_of_the_authoritys_that_a_herd_file_here_names_and_keeps
 }
 
 #[test]
-fn a_machine_hosting_its_herds_on_an_authority_refuses_a_plain_join_before_asking_for_a_code() {
+fn rejoining_the_authority_an_earlier_loopherd_hosted_on_leaves_its_table_to_be_converted() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "laptop-2-adopt-1", json!({})).unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    for host in [false, true] {
+        let desktop = TempDir::new().unwrap();
+        define_herd(desktop.path(), "alpha");
+        let config = desktop.path().join("config.toml");
+        std::fs::write(&config, format!("[authority]\nurl = \"{url}\"\n")).unwrap();
+        let _ = trust(dir.path()).revoke("laptop-2");
+        let live = live_in(&["alpha"], None);
+
+        let (joined, _) = joining_as(&running, desktop.path(), &live, &typed_code(&dir), host);
+
+        joined.unwrap();
+        let hosted = crate::config::hosted_authority(&config).unwrap();
+        assert_eq!(hosted, Some(url.clone()), "host {host}");
+    }
+}
+
+#[test]
+fn joining_another_authority_than_the_one_hosted_on_replaces_the_table_and_shares_nothing() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let same = format!("https://{}", running.addrs()[0]);
-    for (hosted_on, unspent_on) in [
-        (same.as_str(), "phone"),
-        ("https://other.lan:7443", "tablet"),
-    ] {
-        let desktop = TempDir::new().unwrap();
-        let config = desktop.path().join("config.toml");
-        let client = desktop.path().join("authority/client.json");
-        let config_before = format!("[authority]\nurl = \"{hosted_on}\"\n");
-        let client_before =
-            json!({"url": hosted_on, "device": "laptop-2", "token": "t"}).to_string();
-        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
-        std::fs::write(&config, &config_before).unwrap();
-        std::fs::write(&client, &client_before).unwrap();
-        let code = trust(dir.path())
-            .issue(SystemTime::now(), None)
-            .unwrap()
-            .code;
+    let desktop = TempDir::new().unwrap();
+    define_herd(desktop.path(), "alpha");
+    let config = desktop.path().join("config.toml");
+    std::fs::write(&config, "[authority]\nurl = \"https://other.lan:7443\"\n").unwrap();
+    let live = live_in(&["alpha"], None);
 
-        let (joined, said) = joining(&running, desktop.path(), &[], &format!("{code}\n"));
+    let (joined, _) = joining_as(&running, desktop.path(), &live, &typed_code(&dir), true);
 
-        let refusal = format!("{:#}", joined.unwrap_err());
-        assert!(
-            refusal.contains(&format!("hosts its herds on {hosted_on}")),
-            "{refusal}"
-        );
-        assert!(refusal.contains("--host"), "{refusal}");
-        assert_eq!(said, "");
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), config_before);
-        assert_eq!(std::fs::read_to_string(&client).unwrap(), client_before);
-        pair(&running, &code, unspent_on).unwrap();
-    }
+    joined.unwrap();
+    let url = format!("https://{}", running.addrs()[0]);
+    assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
+    assert!(crate::config::shares(&config).unwrap().is_empty());
+}
+
+#[test]
+fn joining_another_url_empties_shared_naming_its_herds_and_rejoining_the_same_one_keeps_it() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let url = format!("https://{}", running.addrs()[0]);
+    let laptop = TempDir::new().unwrap();
+    define_herd(laptop.path(), "alpha");
+    let config = laptop.path().join("config.toml");
+    let shared = "\n[shared]\nalpha = true\n";
+    std::fs::write(
+        &config,
+        format!("authority = \"https://old.lan:7443\"\n{shared}"),
+    )
+    .unwrap();
+
+    let (joined, said) = joining(&running, laptop.path(), &["alpha"], &typed_code(&dir));
+
+    joined.unwrap();
+    assert!(
+        said.contains("emptied [shared]") && said.contains("alpha"),
+        "{said}"
+    );
+    assert!(crate::config::shares(&config).unwrap().is_empty());
+
+    crate::config::set_share(&config, "alpha", crate::config::Share::Whole).unwrap();
+    log.append("alpha", "laptop-2-adopt-1", json!({})).unwrap();
+    trust(dir.path()).revoke("laptop-2").unwrap();
+    let (joined, said) = joining(&running, laptop.path(), &["alpha"], &typed_code(&dir));
+    joined.unwrap();
+    assert!(!said.contains("emptied"), "{said}");
+    assert_eq!(crate::config::shares(&config).unwrap().len(), 1);
+    assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
+}
+
+#[test]
+fn a_shared_herd_clashes_with_one_of_that_name_on_another_url() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    log.append("alpha", "tower-adopt-1", json!({})).unwrap();
+    let laptop = TempDir::new().unwrap();
+    define_herd(laptop.path(), "alpha");
+    let config = laptop.path().join("config.toml");
+    let before = "authority = \"https://old.lan:7443\"\n\n[shared]\nalpha = true\n";
+    std::fs::write(&config, before).unwrap();
+
+    let (joined, _) = joining(&running, laptop.path(), &[], &typed_code(&dir));
+
+    let refusal = format!("{:#}", joined.unwrap_err());
+    assert!(
+        refusal.contains("has a herd alpha, and so does this machine"),
+        "{refusal}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
 }
 
 #[test]
@@ -2086,34 +2143,6 @@ fn a_rejoin_under_another_device_refuses_naming_the_members_that_carry_the_old_o
 }
 
 #[test]
-fn a_joined_machine_running_members_refuses_to_host_its_own_herds_naming_them() {
-    let dir = TempDir::new().unwrap();
-    let (_log, running) = served_log(dir.path());
-    let same = format!("https://{}", running.addrs()[0]);
-    for joined_to in [same.as_str(), "https://other.lan:7443"] {
-        let laptop = TempDir::new().unwrap();
-        let config = laptop.path().join("config.toml");
-        let before = format!("authority = \"{joined_to}\"\nhost = \"laptop-2\"\n");
-        std::fs::write(&config, &before).unwrap();
-        let mut members = live_in(&["alpha", "beta", "gamma"], Some("laptop-2"));
-        members.get_mut("gamma-1").unwrap().retired = true;
-
-        let (joined, said) = joining_as(&running, laptop.path(), &members, "", true);
-
-        assert_eq!(
-            format!("{:#}", joined.unwrap_err()),
-            format!(
-                "this machine runs members of {joined_to}'s herds: alpha-1, beta-1; \
-                 retire them before hosting its own herds"
-            )
-        );
-        assert_eq!(said, "");
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
-        assert!(!laptop.path().join("authority").exists());
-    }
-}
-
-#[test]
 fn rejoining_as_the_herds_host_leaves_its_laptops_members_alone() {
     let dir = TempDir::new().unwrap();
     let desktop = TempDir::new().unwrap();
@@ -2137,23 +2166,26 @@ fn rejoining_as_the_herds_host_leaves_its_laptops_members_alone() {
 }
 
 #[test]
-fn joining_as_the_host_of_live_herds_pairs_and_names_the_authority_as_the_one_it_hosts_on() {
+fn joining_as_a_host_does_what_a_plain_join_does_and_prints_how_to_share() {
     let dir = TempDir::new().unwrap();
-    let desktop = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());
-    let code = trust(dir.path())
-        .issue(SystemTime::now(), None)
-        .unwrap()
-        .code;
     let live = live_in(&["alpha"], None);
-    let (joined, said) = joining_as(&running, desktop.path(), &live, &format!("{code}\n"), true);
-    joined.unwrap();
-    assert!(said.contains("loopherd host"), "{said}");
-    let config = desktop.path().join("config.toml");
+    let mut configs = vec![];
+    for host in [false, true] {
+        let desktop = TempDir::new().unwrap();
+        let _ = trust(dir.path()).revoke("laptop-2");
+        let (joined, said) = joining_as(&running, desktop.path(), &live, &typed_code(&dir), host);
+        joined.unwrap();
+        assert_eq!(said.contains("loopherd herd share <herd>"), host, "{said}");
+        assert_eq!(super::joined(desktop.path()).unwrap().device, "laptop-2");
+        configs.push(std::fs::read_to_string(desktop.path().join("config.toml")).unwrap());
+    }
     let url = format!("https://{}", running.addrs()[0]);
-    assert_eq!(crate::config::hosted_authority(&config).unwrap(), Some(url));
-    assert_eq!(crate::config::joined_authority(&config).unwrap(), None);
-    assert_eq!(super::joined(desktop.path()).unwrap().device, "laptop-2");
+    assert_eq!(
+        configs[0],
+        format!("authority = \"{url}\"\nhost = \"laptop-2\"\n")
+    );
+    assert_eq!(configs[0], configs[1]);
 }
 
 /// Whom the host configured in `dir` takes the keeper `bob` for.
@@ -2179,6 +2211,8 @@ fn pairing_again_forgets_the_people_read_through_the_earlier_pairing() {
             true,
         );
         joined.unwrap();
+        let config = desktop.path().join("config.toml");
+        crate::config::set_share(&config, "alpha", crate::config::Share::Whole).unwrap();
     };
     trust(dir.path())
         .issue(SystemTime::now(), Some("bob"))
@@ -4208,6 +4242,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: Some(desk_dir.path().join("authority/host")),
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
 
     let laptop_state = TempDir::new().unwrap();
@@ -4418,6 +4453,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         watch: crate::tui::watcher::watch(FakeSubscriber::default()),
         places: None,
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
     let laptop_loop = HostLoop {
         log: &laptop,
@@ -4427,6 +4463,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         watch: crate::tui::watcher::watch(FakeSubscriber::default()),
         places: Some(laptop_dir.path().join("authority/host")),
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
 
     let tablet_state = TempDir::new().unwrap();
@@ -4548,6 +4585,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
 
     let laptop_dir = TempDir::new().unwrap();
@@ -4690,7 +4728,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
             std::thread::sleep(Duration::from_millis(10));
         }
         laptop_stop.store(true, Ordering::SeqCst);
-        hosting_laptop.join().unwrap().unwrap();
+        hosting_laptop.join().unwrap();
         on_laptop = reporting.mailboxes().history("pr-7").unwrap().0;
         let head = written(&*served, "alpha");
         std::fs::remove_file(state.join("authority/outbox/alpha.sent")).unwrap();
@@ -4993,7 +5031,7 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
             let elsewhere = tell("lh-1", "phone-2");
             (told, again, elsewhere)
         });
-        laptop.run(&stop).unwrap();
+        laptop.run(&stop);
         telling.join().unwrap()
     });
 
@@ -5311,6 +5349,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
     let elsewhere = Addressed::serving(
         desk_dir.path().to_path_buf(),
@@ -6067,10 +6106,7 @@ fn two_devices_after(
         format!("authority = {url:?}\nhost = \"laptop\"\n{laptop_config}"),
     )
     .unwrap();
-    let state = Some(laptop_dir.path().to_path_buf());
-    let through_pairing = crate::reserver_in(laptop_dir.path().to_path_buf(), state)
-        .unwrap()
-        .expect("a joined machine reserves");
+    let through_pairing = Addressed::joined(laptop_dir.path().to_path_buf(), "laptop".into());
     let mut devices = TwoDevices {
         desk: desk.clone(),
         laptop_dir,
@@ -6109,6 +6145,7 @@ fn two_devices_after(
         watch: crate::tui::watcher::watch(crate::herdr::fake::FakeSubscriber::default()),
         places: None,
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -6578,6 +6615,7 @@ fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_
         watch: crate::tui::watcher::watch(FakeSubscriber::default()),
         places: None,
         request_poll: Duration::from_millis(10),
+        sharing: None,
     };
     let feed = || {
         let follow =
