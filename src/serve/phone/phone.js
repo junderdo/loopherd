@@ -14,6 +14,7 @@ const UNREAD_AFTER_MS = 5 * 60 * 1000;
 const AGE_EVERY_MS = 15 * 1000;
 let hostAheadMs = 0;
 const ANSWER_WAIT_MS = 10 * 60 * 1000;
+const PAIRING_CHECK_MS = 10 * 1000;
 const main = document.getElementById("main");
 const drafts = saved(DRAFTS);
 // The last reply this phone has shown of each herd, by its `at` and `seq`: a herd re-created under the same name counts `seq` from 1 again.
@@ -108,9 +109,9 @@ function pairing(code, unchecked) {
 
 class Refused extends Error {}
 
-async function api(method, path, body) {
+async function api(method, path, body, signal) {
   const headers = { Authorization: "Bearer " + localStorage.getItem(TOKEN) };
-  const init = { method, headers, cache: "no-store" };
+  const init = { method, headers, cache: "no-store", signal };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -121,6 +122,8 @@ async function api(method, path, body) {
     localStorage.removeItem(TOKEN);
     throw new Unauthorized(json.message || "unauthorized");
   }
+  // Aborted while its body was read, a reply says nothing of what was asked.
+  signal?.throwIfAborted();
   if (!reply.ok) throw new Refused(json.message || "HTTP " + reply.status);
   return json;
 }
@@ -614,11 +617,15 @@ async function follow() {
 
 async function checkPairing() {
   if (!localStorage.getItem(TOKEN)) return "unpaired";
+  const stalled = new AbortController();
+  const timer = setTimeout(() => stalled.abort(), PAIRING_CHECK_MS);
   try {
-    await api("GET", "/v1/phone/state");
+    await api("GET", "/v1/phone/state", undefined, stalled.signal);
     return "paired";
   } catch (error) {
     return error instanceof Unauthorized ? "unpaired" : "unchecked";
+  } finally {
+    clearTimeout(timer);
   }
 }
 

@@ -634,7 +634,7 @@ fn a_scanned_code_is_offered_for_pairing_only_after_the_stored_token_is_checked(
     for wiring in [
         "const check = await checkPairing();",
         "if (check !== \"paired\") return pairing(code, check === \"unchecked\");",
-        "await api(\"GET\", \"/v1/phone/state\");",
+        "await api(\"GET\", \"/v1/phone/state\", undefined, stalled.signal);",
         "This phone is already paired as ",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
@@ -647,6 +647,8 @@ fn a_pairing_check_that_cannot_run_is_told_apart_from_a_refused_token_and_offers
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "return error instanceof Unauthorized ? \"unpaired\" : \"unchecked\";",
+        "const PAIRING_CHECK_MS = 10 * 1000;",
+        "setTimeout(() => stalled.abort(), PAIRING_CHECK_MS)",
         "couldn't be checked",
         "textContent: \"Check again\", onclick: start",
         "unchecked ? uncheckedPairing() : null",
@@ -1060,6 +1062,6 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
 }
 
 #[test]
-fn a_shepherds_thread_unread_count_and_drafts_hold_across_polls_and_page_loads() {
+fn a_shepherds_thread_and_drafts_hold_across_polls_and_a_stalled_pairing_check_gives_up() {
     run_under_node("page_test.js");
 }
