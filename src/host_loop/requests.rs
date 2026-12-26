@@ -1005,8 +1005,9 @@ impl Requests {
 /// have landed, and waits up to `wait` for that machine's `request.done`, or
 /// the herd's host's. A request sent before under `write_id` isn't run
 /// again: its answer comes back. A follow that compaction overtakes goes on,
-/// after looking for the answer among the events compaction left; a look that
-/// fails is taken again while the follow goes on.
+/// after looking for the answer among the events compaction left. A look that
+/// fails is taken again while the follow goes on, or ends the wait at once if
+/// its error can't clear.
 pub fn send(
     log: &dyn HerdLog,
     follow: &dyn Fn(&str, u64) -> Box<dyn Follow>,
@@ -1038,6 +1039,7 @@ pub fn send(
     let deadline = Instant::now() + wait;
     let mut compacted = false;
     let mut next_look: Option<Instant> = None;
+    let mut failed_look: Option<LogError> = None;
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
     let answerer = host.clone();
@@ -1059,9 +1061,14 @@ pub fn send(
                     if let Some(answer) = left.iter().find(|e| answers(e, seq, &host)) {
                         return Ok(Done::told_by(answer));
                     }
+                    failed_look = None;
                     None
                 }
-                Err(_) => Some(Instant::now() + LOOK_AGAIN_AFTER),
+                Err(e) if may_clear(&e) => {
+                    failed_look = Some(e);
+                    Some(Instant::now() + LOOK_AGAIN_AFTER)
+                }
+                Err(e) => return Err(unheard(e, seq, format!("read herd {herd}"))),
             };
         }
         let until = next_look.map_or(deadline, |at| at.min(deadline));
@@ -1076,7 +1083,7 @@ pub fn send(
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(unheard(e, seq, format!("follow herd {herd}"))),
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(_) => return Err(unanswered(herd, seq, compacted).into()),
+            Err(_) => return Err(unanswered(herd, seq, compacted, failed_look).into()),
         }
     }
 }
@@ -1123,23 +1130,24 @@ fn events_left_after(log: &dyn HerdLog, herd: &str, cursor: u64) -> Result<Vec<E
 }
 
 /// The error of a sender that failed with `error` at `what`, after its request
-/// landed as `seq`. One turned away is no [`LogError`] any more, since its
-/// readers take that as the request itself refused.
+/// landed as `seq`. It is no [`LogError`] any more, since its readers take a
+/// refusal as the request itself refused.
 fn unheard(error: LogError, seq: u64, what: String) -> anyhow::Error {
-    match error.turned_away() {
-        true => anyhow!(
-            "{what}: request {seq} was sent and the host runs it once, but its answer can't be read: {error}"
-        ),
-        false => anyhow!(error).context(what),
-    }
+    anyhow!(
+        "{what}: request {seq} was sent and the host runs it once, but its answer can't be read: {error}"
+    )
 }
 
-fn unanswered(herd: &str, seq: u64, compacted: bool) -> Unanswered {
+/// `failed_look` is the error of the last look for the answer, if that failed.
+fn unanswered(herd: &str, seq: u64, compacted: bool, failed_look: Option<LogError>) -> Unanswered {
+    let failed_look = failed_look.map_or(String::new(), |e| {
+        format!(", and the last read of what is left of it failed ({e})")
+    });
     Unanswered(match compacted {
         true => format!(
             "no answer to request {seq} in herd {herd} could be read: the herd's log was \
-             compacted meanwhile, which may have dropped it; the host runs the request once, \
-             and `loopherd status` shows the herd as it is now"
+             compacted meanwhile, which may have dropped it{failed_look}; the host runs the \
+             request once, and `loopherd status` shows the herd as it is now"
         ),
         false => format!(
             "the host hasn't answered request {seq} in herd {herd} yet; \
@@ -1393,11 +1401,20 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
 /// A failure after which the write may or may not be in the log; a refusal is neither.
 fn may_not_have_landed(error: &LogError) -> bool {
     match error {
-        LogError::Internal(_) => true,
+        LogError::Internal(_) | LogError::Undecodable(_) => true,
         LogError::Transport(message) => !["forbidden:", "unauthorized:"]
             .iter()
             .any(|code| message.starts_with(code)),
         _ => false,
+    }
+}
+
+/// Whether a read that failed with `error` may succeed if tried again soon.
+fn may_clear(error: &LogError) -> bool {
+    match error {
+        LogError::CursorCompacted { .. } | LogError::RateLimited { .. } => true,
+        LogError::Undecodable(_) => false,
+        _ => may_not_have_landed(error),
     }
 }
 
@@ -3238,17 +3255,26 @@ mod tests {
         assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
     }
 
-    /// `log`, failing its next `failures` reads after an event; one from the log's start succeeds.
+    /// `log`, failing its next `failures` reads after an event with `error`.
+    /// One from cursor 0 succeeds, since [`send`] makes one through
+    /// [`publisher_of`] before it follows, and would end there if it failed.
     struct FailingReads {
         log: Arc<InProcessLog>,
         failures: std::sync::atomic::AtomicU32,
+        error: LogError,
     }
 
     impl FailingReads {
         fn new(log: &Arc<InProcessLog>, failures: u32) -> Self {
+            let blip = LogError::Transport("a network blip".into());
+            FailingReads::with(log, failures, blip)
+        }
+
+        fn with(log: &Arc<InProcessLog>, failures: u32, error: LogError) -> Self {
             FailingReads {
                 log: log.clone(),
                 failures: failures.into(),
+                error,
             }
         }
     }
@@ -3266,7 +3292,7 @@ mod tests {
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, take_one)
                     .is_ok();
             match fails {
-                true => Err(LogError::Transport("a network blip".into())),
+                true => Err(self.error.clone()),
                 false => self.log.read_after(herd, cursor),
             }
         }
@@ -3306,22 +3332,125 @@ mod tests {
 
     #[test]
     fn an_answer_compaction_left_in_the_log_is_found_once_a_failed_read_of_it_is_retried() {
+        let compacted = LogError::CursorCompacted {
+            cursor: 1,
+            compacted: 2,
+        };
+        let rate_limited = LogError::RateLimited {
+            write_id: String::new(),
+            retry_after_ms: 1,
+        };
+        // A look reads twice when the first read says the log was compacted.
+        for (failures, error) in [
+            (1, LogError::Transport("a network blip".into())),
+            (1, LogError::Internal("disk full".into())),
+            (1, rate_limited),
+            (2, compacted),
+        ] {
+            let host = Host::new();
+            let log = FailingReads::with(&host.log, failures, error.clone());
+            let follow = |herd: &str, cursor: u64| {
+                host.send(herd, "phone-1", json!({"kind": "note"}));
+                let done = json!({
+                    "kind": "request.done", "request": 1, "verb": "resume",
+                    "code": 0, "message": "resumed",
+                });
+                host.send(herd, "authority:done-1", done);
+                host.log.compact(herd, 2).unwrap();
+                crate::test_fakes::restarting_follow(host.log.clone(), herd, cursor)
+            };
+            let wait = std::time::Duration::from_secs(10);
+            let resume = Request::Resume;
+            let done = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap();
+            let heard = (done.code, done.message.as_str());
+            assert_eq!(heard, (0, "resumed"), "{error}");
+        }
+    }
+
+    /// A follow of `log` that compaction overtakes at once, whose request is never answered.
+    fn overtaken(log: Arc<InProcessLog>) -> impl Fn(&str, u64) -> Box<dyn Follow> + Send {
+        move |herd: &str, cursor: u64| {
+            let note = json!({"kind": "note"});
+            log.append(herd, "phone-1", note).unwrap();
+            log.compact(herd, 2).unwrap();
+            crate::test_fakes::restarting_follow(log.clone(), herd, cursor)
+        }
+    }
+
+    #[test]
+    fn a_request_given_up_on_after_failed_reads_names_the_last_read_error() {
+        let host = Host::new();
+        let log = FailingReads::new(&host.log, u32::MAX);
+        let follow = overtaken(host.log.clone());
+        let wait = Duration::from_millis(50);
+        let resume = Request::Resume;
+        let error = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap_err();
+        assert!(error.is::<Unanswered>());
+        let error = error.to_string();
+        assert!(error.contains("compacted meanwhile"), "{error}");
+        assert!(error.contains("a network blip"), "{error}");
+    }
+
+    #[test]
+    fn a_request_given_up_on_once_its_read_succeeds_names_no_read_error() {
         let host = Host::new();
         let log = FailingReads::new(&host.log, 1);
-        let follow = |herd: &str, cursor: u64| {
-            host.send(herd, "phone-1", json!({"kind": "note"}));
-            let done = json!({
-                "kind": "request.done", "request": 1, "verb": "resume",
-                "code": 0, "message": "resumed",
-            });
-            host.send(herd, "authority:done-1", done);
-            host.log.compact(herd, 2).unwrap();
-            crate::test_fakes::restarting_follow(host.log.clone(), herd, cursor)
-        };
-        let wait = std::time::Duration::from_secs(10);
+        let follow = overtaken(host.log.clone());
+        let wait = LOOK_AGAIN_AFTER * 2;
         let resume = Request::Resume;
-        let done = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap();
-        assert_eq!((done.code, done.message.as_str()), (0, "resumed"));
+        let error = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("compacted meanwhile"), "{error}");
+        assert!(!error.contains("a network blip"), "{error}");
+    }
+
+    #[test]
+    fn a_read_error_that_cant_clear_ends_a_request_at_once_saying_the_host_still_runs_it() {
+        let [suspended, paused] = turned_away();
+        for error in [
+            LogError::UnknownHerd("alpha".into()),
+            LogError::Undecodable("unexpected frame {}".into()),
+            LogError::Transport("unauthorized: no such token".into()),
+            suspended,
+            paused,
+        ] {
+            let host = Host::new();
+            let log = FailingReads::with(&host.log, u32::MAX, error.clone());
+            let follow = overtaken(host.log.clone());
+            let wait = Duration::from_secs(20);
+            let started = Instant::now();
+            let resume = Request::Resume;
+            let failed = send(&log, &follow, "alpha", "laptop-1", &resume, None, wait).unwrap_err();
+            let failed = format!("{failed:#}");
+            assert!(started.elapsed() < wait / 2, "{failed}");
+            assert!(failed.starts_with("read herd alpha: "), "{failed}");
+            assert!(failed.contains("the host runs it once"), "{failed}");
+            assert!(failed.ends_with(&error.to_string()), "{failed}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_landed_says_not_to_resend_it_when_its_answers_read_cant_clear() {
+        let host = Host::new();
+        let unknown = LogError::UnknownHerd("alpha".into());
+        let log = Arc::new(FailingReads::with(&host.log, u32::MAX, unknown.clone()));
+        let reply = Request::ShepherdReply {
+            message: 1,
+            shepherd: "shepherd".into(),
+            text: "fed".into(),
+        };
+        let wait = Duration::from_secs(20);
+        let sent = send_reply(
+            log,
+            overtaken(host.log.clone()),
+            "alpha",
+            "desk-1",
+            reply,
+            wait,
+        );
+        let failed = format!("{:#}", sent.unwrap_err());
+        assert!(failed.contains(MAY_BE_SENT), "{failed}");
+        assert!(failed.contains(&unknown.to_string()), "{failed}");
     }
 
     #[test]

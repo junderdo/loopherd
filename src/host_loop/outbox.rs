@@ -292,6 +292,7 @@ impl Outbox {
                 }
                 Err(
                     e @ (LogError::Transport(_)
+                    | LogError::Undecodable(_)
                     | LogError::Internal(_)
                     | LogError::HostNotConnected(_)
                     | LogError::HostOutOfDate(_)),
@@ -1001,6 +1002,7 @@ mod tests {
             LogError::HostNotConnected("desktop".into()),
             LogError::HostOutOfDate("desktop".into()),
             LogError::Transport("timed out".into()),
+            LogError::Undecodable("unexpected frame {}".into()),
             LogError::Internal("disk full".into()),
         ] {
             let root = tempfile::tempdir().unwrap();

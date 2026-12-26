@@ -366,13 +366,15 @@ impl Follower {
 }
 
 impl Follow for Follower {
-    /// Transport failures reconnect; refusals, such as a cursor the log
+    /// Transport failures and unreadable frames reconnect; refusals, such as a cursor the log
     /// won't read after, come back as they are.
     fn next(&mut self) -> Result<Followed, LogError> {
         let mut tries = 0;
         loop {
             match self.read_frame_or_restart() {
-                Err(LogError::Transport(_)) if tries < RECONNECT_TRIES => {
+                Err(LogError::Transport(_) | LogError::Undecodable(_))
+                    if tries < RECONNECT_TRIES =>
+                {
                     self.socket = None;
                     tries += 1;
                     std::thread::sleep(RECONNECT_BACKOFF * tries);
@@ -435,7 +437,7 @@ impl HerdLog for RemoteLog {
         }
         let herds = reply.get("herds").ok_or_else(|| unexpected(&reply))?;
         Ok(Listing {
-            herds: serde_json::from_value(herds.clone()).map_err(transport)?,
+            herds: serde_json::from_value(herds.clone()).map_err(undecodable)?,
             self_hosted: reply["self_hosted"] == json!(true),
             published_by: serde_json::from_value(reply["published_by"].clone()).unwrap_or_default(),
             now: reply["now"]
@@ -760,7 +762,7 @@ fn frame_of(message: Message) -> Result<Option<Value>, LogError> {
     match message {
         Message::Text(text) => serde_json::from_str(text.as_str())
             .map(Some)
-            .map_err(transport),
+            .map_err(undecodable),
         Message::Close(close) => Err(closed(close)),
         _ => Ok(None),
     }
@@ -859,7 +861,11 @@ fn text_of(frame: &Value, key: &str) -> Result<String, LogError> {
 }
 
 fn unexpected(frame: &Value) -> LogError {
-    LogError::Transport(format!("unexpected frame {frame}"))
+    undecodable(format!("unexpected frame {frame}"))
+}
+
+fn undecodable(e: impl std::fmt::Display) -> LogError {
+    LogError::Undecodable(e.to_string())
 }
 
 fn transport(e: impl std::fmt::Display) -> LogError {
