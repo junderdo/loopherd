@@ -55,7 +55,11 @@ case "$1 $2" in
       *squashMergeAllowed*) [ -f "$dir/methods-fail" ] && { cat "$dir/methods-fail" >&2; exit 1; } ;;
     esac
     fixture=repo.json ;;
-  "label list") fixture=labels.json ;;
+  "label list")
+    if [ -f "$dir/label-list-fails-once" ]; then
+      cat "$dir/label-list-fails-once" >&2; rm "$dir/label-list-fails-once"; exit 1
+    fi
+    fixture=labels.json ;;
   "issue list") fixture=issues.json ;;
   "issue view") fixture=issue.json ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
@@ -10415,6 +10419,92 @@ fn herd_upgrade_shows_the_section_when_gh_fails_and_offers_it_again_whatever_the
     executable(&fixture.gh_dir().join("gh"), &working_gh);
     fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
     assert_eq!(docs(), as_init_writes);
+}
+
+#[test]
+fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_settling() {
+    let without_origin = |fixture: &Fixture| {
+        git(&fixture.repo(), &["remote", "remove", "origin"]);
+    };
+    let logged_in_as_another = |fixture: &Fixture| {
+        fixture.gh_json(
+            "auth.json",
+            r#"{"hosts": {"github.com": [{"login": "someone"}]}}"#,
+        );
+    };
+    let repo_gone = |fixture: &Fixture| {
+        let gone = FAKE_GH.replace(
+            "fixture=repo.json ;;",
+            "echo \"GraphQL: Could not resolve to a Repository with the name 'acme/widgets'. \
+             (repository)\" >&2; exit 1 ;;",
+        );
+        assert_ne!(gone, FAKE_GH);
+        executable(&fixture.gh_dir().join("gh"), &gone);
+    };
+    let cases: [(&[&str], &dyn Fn(&Fixture), &str); 3] = [
+        (TRACKERS[1], &without_origin, "has no origin remote"),
+        (
+            TRACKERS[0],
+            &logged_in_as_another,
+            "gh has no logged-in account acme (found: someone)",
+        ),
+        (
+            TRACKERS[0],
+            &repo_gone,
+            "Could not resolve to a Repository with the name 'acme/widgets'",
+        ),
+    ];
+    for (tracker, breaks, why) in cases {
+        let fixture = Fixture::with_herd(tracker);
+        fixture.forget_wayfinding_setup();
+        breaks(&fixture);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "y\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains(why), "{shown}");
+        assert!(shown.contains("  ## Wayfinding tasks"), "{shown}");
+        assert!(!shown.contains("once gh works"), "{shown}");
+        assert!(shown.contains("Stop offering this? [y/N]"), "{shown}");
+        assert!(
+            fixture
+                .herd_file()
+                .contains("declined = [\"wayfinding-setup\"]"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn herd_upgrade_names_the_labels_a_yes_may_create_when_it_cant_list_them() {
+    let fixture = Fixture::with_herd(TRACKERS[0]);
+    fixture.forget_wayfinding_setup();
+    fs::write(
+        fixture.gh_dir().join("label-list-fails-once"),
+        "HTTP 502: Bad Gateway\n",
+    )
+    .unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout).replace('\r', "");
+    let offer = &shown[..shown.find("Apply?").expect(&shown)];
+    assert!(offer.contains("HTTP 502: Bad Gateway"), "{shown}");
+    for label in ["research", "domain", "prototype"] {
+        let create = format!("gh label create wayfinding:{label} --repo acme/widgets");
+        assert!(offer.contains(&create), "{shown}");
+    }
+    let calls = fixture.gh_calls();
+    assert!(
+        calls.contains("label create wayfinding:research"),
+        "{calls}"
+    );
 }
 
 /// What the wayfinding offer shows above its "Apply?".

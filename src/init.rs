@@ -2269,7 +2269,7 @@ fn wayfinding_setup_by_hand(
         .filter(|doc| !has_section(doc))
         .map(|doc| section_not_added(doc, &format!("as {error:#}"), &section))
         .collect();
-    let ask_again = !by_hand.is_empty();
+    let ask_again = !by_hand.is_empty() && may_pass(error);
     let slug = recorded_slug(paths, herd, &repo).filter(|_| kind == tracker::Kind::GitHub);
     if let Some(slug) = slug {
         let account = recorded_account(paths, herd);
@@ -2430,7 +2430,7 @@ impl WayfindingSetup {
             }
         }
         let docs_by_hand = !by_hand.is_empty();
-        let mut labels_unread = false;
+        let mut ask_again = false;
         let mut creates = vec![];
         if let Some(github) = &self.github {
             let wanted = wayfinding_labels();
@@ -2440,8 +2440,17 @@ impl WayfindingSetup {
                     format!("Creates labels on {}, as:", github.slug),
                     label_creates(github, &missing),
                 )),
+                // `run` lists them again, so a yes to the docs may create them.
+                Err(e) if !edits.is_empty() => creates.push((
+                    format!(
+                        "Creates each of these labels {} lacks, as listing its labels failed \
+                         ({e:#}):",
+                        github.slug
+                    ),
+                    label_creates(github, &wanted),
+                )),
                 Err(e) => {
-                    labels_unread = true;
+                    ask_again = docs_by_hand && may_pass(&e);
                     let creates = label_creates(github, &wanted);
                     by_hand.push(labels_not_created(&github.slug, creates, &e));
                 }
@@ -2451,7 +2460,7 @@ impl WayfindingSetup {
             edits,
             creates,
             by_hand,
-            ask_again: labels_unread && docs_by_hand,
+            ask_again,
             run: Box::new(move || self.run()),
         }
     }
@@ -4037,8 +4046,8 @@ fn gh_logins_from(program: &Path, timeout: Duration) -> Result<Vec<String>> {
         let mut command = Command::new(program);
         command.args(args).env_remove("GH_TOKEN");
         crate::shell::run_tree_within(&mut command, timeout)
-            .context("run gh; is the GitHub CLI installed?")?
-            .with_context(|| format!("gh {} timed out after {timeout:?}", args.join(" ")))
+            .context(GhFailed(GH_NOT_RUN.into()))?
+            .with_context(|| GhFailed(format!("gh {} timed out after {timeout:?}", args.join(" "))))
     };
     let args = [
         "auth",
@@ -4058,7 +4067,7 @@ fn gh_logins_from(program: &Path, timeout: Duration) -> Result<Vec<String>> {
             .collect());
     }
     if !stderr.contains("unknown flag: --json") {
-        bail!("gh {}: {}", args.join(" "), stderr.trim());
+        return Err(gh_error(&args, &stderr));
     }
     // Plain auth status prints on stdout or stderr depending on the gh version,
     // and gh before 2.54 exits 0 even when every account fails, so the exit
@@ -4074,7 +4083,7 @@ fn gh_logins_from(program: &Path, timeout: Duration) -> Result<Vec<String>> {
         .map(String::from)
         .collect();
     if logins.is_empty() && !text.trim().is_empty() {
-        bail!("gh {}: {}", args.join(" "), text.trim());
+        return Err(gh_error(&args, &text));
     }
     Ok(logins)
 }
@@ -4099,13 +4108,39 @@ fn plain_login(line: &str) -> Option<&str> {
 fn gh(token: Option<&str>, args: &[&str]) -> Result<String> {
     let output = gh_output(token, args)?;
     if !output.status.success() {
-        bail!(
-            "gh {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        return Err(gh_error(args, &String::from_utf8_lossy(&output.stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// gh didn't run, or failed without GitHub's answer, so a later run may work.
+#[derive(Debug)]
+struct GhFailed(String);
+
+impl std::fmt::Display for GhFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GhFailed {}
+
+const GH_NOT_RUN: &str = "run gh; is the GitHub CLI installed?";
+
+/// The failure of `gh <args>` that said `said`: a [`GhFailed`], unless GitHub
+/// answered that the repo or the login isn't good.
+fn gh_error(args: &[&str], said: &str) -> anyhow::Error {
+    let error = format!("gh {}: {}", args.join(" "), said.trim());
+    let answers = ["Could not resolve to a Repository", "HTTP 401", "HTTP 404"];
+    match answers.iter().any(|answer| said.contains(answer)) {
+        true => anyhow::anyhow!(error),
+        false => GhFailed(error).into(),
+    }
+}
+
+/// Whether `error` came of gh failing, rather than of the herd's setup.
+fn may_pass(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GhFailed>().is_some()
 }
 
 fn gh_output(token: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
@@ -4115,9 +4150,7 @@ fn gh_output(token: Option<&str>, args: &[&str]) -> Result<std::process::Output>
         Some(token) => command.env("GH_TOKEN", token),
         None => command.env_remove("GH_TOKEN"),
     };
-    command
-        .output()
-        .context("run gh; is the GitHub CLI installed?")
+    command.output().context(GhFailed(GH_NOT_RUN.into()))
 }
 
 /// `value` as literal text inside the worker prompt, a `'''` TOML string
