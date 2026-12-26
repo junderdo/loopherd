@@ -1112,14 +1112,9 @@ fn readable_token_check(paths: &Paths) -> Option<Check> {
     }
     let device = crate::serve::token_members_could_read(config)?;
     let hosts = crate::config::hosted_authority(&crate::herd::config_file(paths));
-    // A joined machine's join refuses while it runs members (D211).
-    let (first, host) = match matches!(hosts, Ok(Some(_))) {
-        true => (
-            "quit each sandboxed member's Claude and run loopherd revive --name <name>, so its \
-             sandbox hides the new one",
-            "--host ",
-        ),
-        false => ("retire its members", ""),
+    let host = match matches!(hosts, Ok(Some(_))) {
+        true => "--host ",
+        false => "",
     };
     Some(warning(
         "authority token",
@@ -1128,8 +1123,9 @@ fn readable_token_check(paths: &Paths) -> Option<Check> {
              sandboxed members could read it and act as {device}"
         ),
         format!(
-            "replace it: {first}, then on the authority run loopherd authority devices to see \
-             whose {device} is, loopherd authority revoke {device} and loopherd authority pair \
+            "replace it: quit each sandboxed member's Claude and run loopherd revive --name <name>, \
+             so its sandbox hides the new one, then on the authority run loopherd authority devices \
+             to see whose {device} is, loopherd authority revoke {device} and loopherd authority pair \
              --person <that person>, here run the join command that prints with \
              {host}--device {device}, and restart loopherd host"
         ),

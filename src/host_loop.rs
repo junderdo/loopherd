@@ -152,6 +152,7 @@ impl MembersHost<'_> {
             } = self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
             let herds = self.log.herds().unwrap_or_default().into_iter();
+            let herds = herds.filter(|herd| fold.place().follows(herd));
             let herds = herds.map(|herd| Published {
                 cursor: synced(&herd),
                 herd,
@@ -188,6 +189,8 @@ impl MembersHost<'_> {
         rebased: &mut bool,
     ) -> Passed {
         let mut failed = vec![];
+        fold.configure(self.dirs.config);
+        requests.follow(fold.place().clone());
         let synced = fold.sync();
         match &synced {
             Ok(warning) => failed.extend(warning.clone()),
@@ -206,12 +209,14 @@ impl MembersHost<'_> {
             Ok(ran) => failed.extend(ran),
             Err(e) => failed.push(format!("run the requests addressed here: {e:#}")),
         }
-        let outbox = Outbox::in_state(self.dirs.state);
+        let place = fold.place().clone();
+        let outbox = Outbox::following(place.clone(), self.dirs.state);
         let mut panes = None;
         let queued = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Own).and_then(
             |hosting| {
                 let entries = hosting.ledger().entries()?;
-                let own = entries.values().filter(|r| !r.retired && r.herd.is_some());
+                let own = (entries.values())
+                    .filter(|r| !r.retired && r.herd.as_ref().is_some_and(|h| place.follows(h)));
                 panes = Some(own.map(|r| r.pane_id.clone()).collect());
                 if synced.is_ok() && !*rebased {
                     let label = hosting

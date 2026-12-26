@@ -134,6 +134,19 @@ impl Laptop {
         git(&["push", "-q", "-u", "origin", "main"]);
     }
 
+    /// Writes a herd file for `herd` on this machine, `rest` ending it.
+    fn define(&self, herd: &str, rest: &str) {
+        let herds = self.config().join("herds");
+        fs::create_dir_all(&herds).unwrap();
+        let repo = self.repo().display().to_string().replace('\\', "/");
+        let definition = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"true\"\n\
+             max = 1\n[worker]\nsandbox = \"off\"\n{rest}"
+        );
+        fs::write(herds.join(format!("{herd}.toml")), definition).unwrap();
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("config")
     }
@@ -1167,4 +1180,121 @@ fn a_joined_machine_reads_its_own_members_pane_and_refuses_a_desktop_members_nam
     );
     assert_eq!(desktops.status.code(), Some(1));
     assert!(desktops.stdout.is_empty());
+}
+
+/// A laptop joined to the desktop, with herd `mine` defined here too, private.
+fn with_a_private_herd(desktop_members: Value) -> Laptop {
+    let laptop = Laptop::new(desktop_members);
+    laptop.define("mine", "");
+    laptop
+}
+
+/// What a private herd's commands leave of the authority's files here.
+fn authority_files(laptop: &Laptop) -> Vec<PathBuf> {
+    let authority = laptop.state().join("authority");
+    let files = laptop.files().into_keys();
+    files.filter(|path| path.starts_with(&authority)).collect()
+}
+
+/// The same laptop with no authority, holding herd `mine` alone.
+fn embedded_with_the_herd() -> Laptop {
+    let laptop = with_a_private_herd(json!({}));
+    fs::remove_dir_all(laptop.config().join("authority")).unwrap();
+    fs::remove_dir_all(laptop.state().join("authority")).unwrap();
+    fs::write(laptop.config().join("config.toml"), "host = \"laptop\"\n").unwrap();
+    laptop
+}
+
+/// Herdr with `member` working in pane `w1:p1`, whose screen reads `running the tests`.
+fn herdr_showing(member: &str) -> String {
+    let agent = format!(
+        r#"{{"name": "{member}", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "agent_status": "working", "agent_session": {{"value": "s1"}}}}"#
+    );
+    let cases = format!(
+        r#"case "$1 $2" in
+  "agent list") echo '{{"result": {{"agents": [{agent}]}}}}'; exit ;;
+  "agent read") echo 'running the tests'; exit ;;
+esac
+"#
+    );
+    HERDR.replacen("case ", &format!("{cases}case "), 1)
+}
+
+/// What `args` print and exit with on `laptop`, its own paths and the times cut out.
+fn ran(laptop: &Laptop, args: &[&str]) -> (String, String, Option<i32>) {
+    let out = laptop.run(args, "");
+    let root = laptop.root.path().display().to_string();
+    let cut = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).replace(&root, "ROOT");
+        let words = text.split_inclusive(char::is_whitespace);
+        let timeless = words.map(|word| match word.contains("202") && word.contains(':') {
+            true => "TIME ",
+            false => word,
+        });
+        timeless.collect::<String>()
+    };
+    (cut(&out.stdout), cut(&out.stderr), out.status.code())
+}
+
+#[test]
+fn a_private_herds_commands_run_as_on_an_embedded_machine_with_the_authority_down() {
+    let (joined, embedded) = (with_a_private_herd(json!({})), embedded_with_the_herd());
+    let before = authority_files(&joined);
+    let same = |args: &[&str]| {
+        let (here, there) = (ran(&joined, args), ran(&embedded, args));
+        assert_eq!(here, there, "{args:?}");
+        here
+    };
+    let succeed = |args: &[&str]| {
+        let (out, err, code) = same(args);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        out
+    };
+    let show = |member: &str| {
+        for laptop in [&joined, &embedded] {
+            fakes::executable(&laptop.bin().join("herdr"), herdr_showing(member));
+        }
+    };
+
+    succeed(&["add", "mine", "pr", "7"]);
+    succeed(&["report", "--as", "pr-7", "--kind", "done", "up"]);
+    assert!(succeed(&["reports", "--herd", "mine", "--all"]).contains("up"));
+    assert!(succeed(&["reports", "pr-7", "--all"]).contains("up"));
+    succeed(&["stats", "--herd", "mine", "--json"]);
+    succeed(&["revive", "--name", "pr-7"]);
+    succeed(&["revive"]);
+    show("pr-7");
+    assert_eq!(succeed(&["read", "pr-7"]), "running the tests\n");
+    same(&["tell", "pr-7", "hello"]);
+    same(&["prompt", "pr-7"]);
+    same(&["restart", "pr-7"]);
+    same(&["view"]);
+    for laptop in [&joined, &embedded] {
+        fakes::executable(&laptop.bin().join("herdr"), HERDR);
+    }
+    succeed(&["pause", "mine", "--reason", "lunch"]);
+    assert!(joined.state().join("paused/mine").exists());
+    same(&["feed", "mine"]);
+    succeed(&["resume", "mine"]);
+    assert!(!joined.state().join("paused/mine").exists());
+    same(&["lead", "mine", "--dry-run"]);
+    assert_eq!(succeed(&["herd", "get", "mine", "workspace"]), "\"ws\"\n");
+    succeed(&["herd", "set", "mine", "queue.source", "\"echo 8\""]);
+    succeed(&["herd", "unset", "mine", "stalled_after"]);
+    succeed(&["herd", "upgrade", "mine"]);
+    same(&["watch", "mine", "--timeout", "1"]);
+    succeed(&["retire", "pr-7"]);
+    same(&["release", "pr-7"]);
+    // Feed starts the task with no authority to reserve its name with.
+    assert!(succeed(&["feed", "mine"]).contains("pr-8"));
+    assert_eq!(joined.ledger()["pr-8"]["herd"], "mine");
+    assert_eq!(
+        joined.ledger()["pr-8"]["host"],
+        embedded.ledger()["pr-8"]["host"]
+    );
+    succeed(&["retire", "pr-8"]);
+    same(&["herd", "rename", "mine", "ours"]);
+    same(&["herd", "remove", "ours"]);
+
+    assert_eq!(authority_files(&joined), before);
 }

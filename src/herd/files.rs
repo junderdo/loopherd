@@ -17,9 +17,12 @@ use crate::authority::{
 use crate::lock::Lock;
 
 /// `None` when the environment names no config dir, so every read fails with [`NoConfigDir`].
+#[derive(Debug)]
 pub struct FileHerds {
     dir: Option<PathBuf>,
     lock_wait: Duration,
+    /// Tells this machine's own herds from those it follows, whose files here aren't listed.
+    place: Option<crate::joined::Place>,
 }
 
 impl FileHerds {
@@ -28,6 +31,15 @@ impl FileHerds {
         FileHerds {
             dir: Some(config.join("herds")),
             lock_wait: crate::lock::BRIEF,
+            place: None,
+        }
+    }
+
+    /// [`FileHerds::new`] listing only the herds that are `place`'s machine's own.
+    pub fn private(config: &Path, place: crate::joined::Place) -> Self {
+        FileHerds {
+            place: Some(place),
+            ..FileHerds::new(config)
         }
     }
 
@@ -40,6 +52,7 @@ impl FileHerds {
         FileHerds {
             dir: None,
             lock_wait: crate::lock::BRIEF,
+            place: None,
         }
     }
 
@@ -65,7 +78,9 @@ impl Herds for FileHerds {
     fn names(&self) -> Result<Vec<String>> {
         let files = herd_files(self.dir()?)?;
         let stems = files.iter().filter_map(|f| f.file_stem());
-        Ok(stems.map(|s| s.to_string_lossy().into_owned()).collect())
+        let names = stems.map(|s| s.to_string_lossy().into_owned());
+        let own = |herd: &String| self.place.as_ref().is_none_or(|p| p.is_private(herd));
+        Ok(names.filter(own).collect())
     }
 
     fn read(&self, herd: &str) -> Result<String> {

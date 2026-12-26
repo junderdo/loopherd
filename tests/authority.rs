@@ -523,6 +523,8 @@ fn a_member_that_cant_read_the_token_of_a_machine_that_never_synced_is_told_so()
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
+    // As a join that couldn't reach the herds leaves it.
+    std::fs::remove_dir_all(laptop.state().join("authority")).unwrap();
 
     for member in hidden_from_members(&laptop) {
         let out = member(&["reports"]).output().unwrap();
@@ -600,7 +602,8 @@ fn doctors_steps_replace_the_token_of(person: &str) {
     );
     assert_eq!(
         check["fix"],
-        "replace it: retire its members, then on the authority run loopherd authority devices to \
+        "replace it: quit each sandboxed member's Claude and run loopherd revive --name <name>, \
+         so its sandbox hides the new one, then on the authority run loopherd authority devices to \
          see whose laptop is, loopherd authority revoke laptop and loopherd authority pair \
          --person <that person>, here run the join command that prints with --device laptop, and \
          restart loopherd host"
@@ -805,10 +808,9 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 7] = [
+    let refused: [&[&str]; 6] = [
         &["restart", "lh-1"],
         &["view"],
-        &["init"],
         &["herd", "set", "alpha", "repo", "/x"],
         &["herd", "unset", "alpha", "max"],
         &["herd", "upgrade", "alpha"],

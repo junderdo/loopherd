@@ -699,6 +699,9 @@ pub struct Requests {
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
     /// The event a request logs, until it lands: its answer in `unsent` goes after it.
     unlogged: BTreeMap<String, BTreeMap<u64, Unlogged>>,
+    /// Which herds this machine follows; a request in any other's log is
+    /// refused (D508). `None` on the herds' own host.
+    followed: Option<crate::joined::Place>,
 }
 
 /// An event to log, kept as first made so sending it again repeats nothing.
@@ -744,7 +747,13 @@ impl Requests {
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
             unlogged: BTreeMap::new(),
+            followed: None,
         }
+    }
+
+    /// Refuses the requests in the logs of herds `place` doesn't follow.
+    pub(super) fn follow(&mut self, place: crate::joined::Place) {
+        self.followed = Some(place);
     }
 
     /// Answers as `writer` only the requests addressed to this machine's
@@ -818,15 +827,22 @@ impl Requests {
         {
             let body = asked.body;
             let verb = body["verb"].as_str().unwrap_or_default();
-            let (done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
-                true => desk.run_caught(log, herd, &body),
-                false => {
+            let follows = (self.followed.as_ref()).is_none_or(|place| place.follows(herd));
+            let refusal = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
+                // Says nothing of whether it has a herd of that name of its own.
+                _ if !follows => Some(format!("refused: this machine doesn't follow herd {herd}")),
+                true => None,
+                false => Some(format!(
+                    "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
+                    MEMBER_HOST_VERBS.join(", ")
+                )),
+            };
+            let (done, logged) = match refusal {
+                None => desk.run_caught(log, herd, &body),
+                Some(message) => {
                     let refused = Done {
                         code: REFUSED,
-                        message: format!(
-                            "refused: a member's host runs only {} of the requests addressed to it, not {verb}",
-                            MEMBER_HOST_VERBS.join(", ")
-                        ),
+                        message,
                         unreached: false,
                     };
                     (refused, None)

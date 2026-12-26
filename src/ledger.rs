@@ -363,6 +363,11 @@ pub trait Ledger {
     fn host(&self) -> Option<&str> {
         None
     }
+    /// This machine's own records that [`Ledger::entries`] leaves out, which
+    /// a listing mustn't take for strays.
+    fn left_out(&self) -> Result<Vec<AgentRecord>> {
+        Ok(vec![])
+    }
     /// Whether this machine hosts members of another machine's herds, whose
     /// stores the authority keeps there.
     fn joined(&self) -> bool {
@@ -518,6 +523,26 @@ pub struct FileLedger {
     /// Other hosts' members, read-only, on a machine hosting members of an
     /// authority's herds; `None` where this machine hosts its herds itself.
     others: Option<Arc<BTreeMap<String, AgentRecord>>>,
+    /// Which of this machine's own records [`Ledger::entries`] gives, every one when `None`.
+    only: Option<Only>,
+}
+
+/// Some of the records in the ledger of a machine that joined an authority (D508).
+#[derive(Debug, Clone)]
+pub enum Only {
+    /// Private herds' members and those in no herd.
+    Private(crate::joined::Place),
+    /// Followed herds' members.
+    Followed(crate::joined::Place),
+}
+
+impl Only {
+    fn gives(&self, record: &AgentRecord) -> bool {
+        match self {
+            Only::Private(place) => place.is_private_member(record),
+            Only::Followed(place) => !place.is_private_member(record),
+        }
+    }
 }
 
 impl FileLedger {
@@ -532,6 +557,7 @@ impl FileLedger {
             path,
             host,
             others: None,
+            only: None,
         }
     }
 
@@ -548,6 +574,15 @@ impl FileLedger {
             path,
             host: Some(host),
             others: Some(Arc::new(others)),
+            only: None,
+        }
+    }
+
+    /// This ledger giving only `only` of this machine's own records. Writes still reach every one.
+    pub fn only(&self, only: Only) -> Self {
+        FileLedger {
+            only: Some(only),
+            ..self.clone()
         }
     }
 
@@ -660,6 +695,17 @@ impl Ledger for FileLedger {
         self.host.as_deref()
     }
 
+    fn left_out(&self) -> Result<Vec<AgentRecord>> {
+        let Some(only) = &self.only else {
+            return Ok(vec![]);
+        };
+        Ok(self
+            .load()?
+            .into_values()
+            .filter(|r| !only.gives(r))
+            .collect())
+    }
+
     fn joined(&self) -> bool {
         self.others.is_some()
     }
@@ -672,7 +718,8 @@ impl Ledger for FileLedger {
     /// same name: that host reused the name since.
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
         let mut entries = self.others.as_deref().cloned().unwrap_or_default();
-        for (name, own) in self.load()? {
+        let given = |r: &AgentRecord| self.only.as_ref().is_none_or(|only| only.gives(r));
+        for (name, own) in self.load()?.into_iter().filter(|(_, r)| given(r)) {
             if !own.retired || !entries.contains_key(&name) {
                 entries.insert(name, own);
             }
