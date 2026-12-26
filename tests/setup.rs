@@ -260,6 +260,41 @@ fn enter_on_an_unset_limit_shows_and_saves_tokens_at_a_set_window() {
 }
 
 #[test]
+fn enter_on_an_unset_limit_saves_a_percentage_only_where_the_cap_is_under_the_floor() {
+    for (window, shown, echoed, saved) in [
+        (10_000, "[80%]", "= 8,000 tokens", "80%"),
+        (12_499, "[80%]", "= 9,996 tokens", "80%"),
+        (12_500, "[10000]", "= 10,000 tokens", "10000"),
+    ] {
+        let config = Config::new(Some(&format!("context_window = {window}\n")));
+
+        let Some(out) = config.setup_on_terminal(&["--context"], "\n\n\n") else {
+            return;
+        };
+
+        let (_, limits) = out.split_once("default_context_limit: ").unwrap();
+        let (limit, shepherd) = limits.split_once("shepherd.context_limit: ").unwrap();
+        for question in [limit, shepherd] {
+            assert!(
+                question.contains(shown) && question.contains(echoed),
+                "{out}"
+            );
+        }
+        assert!(
+            out.contains(&format!("set default_context_limit = {saved}\n")),
+            "{out}"
+        );
+        let values = config.values();
+        let limit = &values["default_context_limit"];
+        match saved.parse() {
+            Ok(tokens) => assert_eq!(limit.as_integer(), Some(tokens)),
+            Err(_) => assert_eq!(limit.as_str(), Some(saved)),
+        }
+        assert_eq!(int(&values, "shepherd.context_limit"), None);
+    }
+}
+
+#[test]
 fn after_a_first_setup_taking_every_default_doctor_finds_the_context_limits_set() {
     let config = Config::new(None);
     let Some(out) = config.setup_on_terminal(&[], &"\n".repeat(20)) else {
