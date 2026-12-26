@@ -265,6 +265,40 @@ fn a_state_or_answer_asked_again_copies_only_the_events_since_the_last() {
 }
 
 #[test]
+fn a_question_whose_entry_was_cut_from_the_state_still_shows_until_it_is_answered() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let append = |index: usize, entry: Value| {
+        let body =
+            json!({"kind": "mailbox.appended", "member": "lh-1", "index": index, "entry": entry});
+        let id = format!("authority:sync-cut-{index}");
+        served.log.append("alpha", &id, body).unwrap();
+    };
+    let asked = || {
+        let member = get(&served, "/v1/phone/state").json()["herds"][0]["members"][0].clone();
+        (member["question"].clone(), member["question_id"].clone())
+    };
+    for index in 2..700 {
+        append(
+            index,
+            json!({"at": "2026-12-18T10:06:00Z", "kind": "subagent-start"}),
+        );
+    }
+    let state = served.log.snapshot("alpha").unwrap().state;
+    assert_eq!(state["mailbox_cuts"]["lh-1"]["start"], 200);
+
+    assert_eq!(
+        asked(),
+        (json!("merge or rebase?"), json!("2026-12-18T10:05:00Z"))
+    );
+    append(
+        700,
+        json!({"at": "2026-12-18T10:07:00Z", "kind": "answered"}),
+    );
+    assert_eq!(asked(), (Value::Null, Value::Null));
+}
+
+#[test]
 fn a_question_answered_or_followed_by_a_restart_is_no_longer_shown() {
     let served = served();
     herd_with_a_questioning_member(served.log.as_ref());

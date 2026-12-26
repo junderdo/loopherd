@@ -2411,7 +2411,7 @@ fn c() {}
         // The watch locks beside them.
         ("watch.rs", "in_state"),
         // A joined machine's copy of the mailboxes its authority serves.
-        ("joined.rs", "copy_mailboxes"),
+        ("joined/copies.rs", "copy"),
     ];
 
     #[test]

@@ -2,6 +2,8 @@
 //! that change it: the fold `serve` builds each herd's log with, and what it
 //! diffs the desktop's files against (D277, `docs/protocol.md` "Events").
 
+pub mod mailboxes;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -22,6 +24,8 @@ pub fn empty() -> Value {
         "publisher": null,
         "ledger": {},
         "mailboxes": {},
+        "mailbox_cuts": {},
+        "mailbox_sizes": {},
         "marks": {},
         "paused": null,
         "gates": [],
@@ -126,6 +130,7 @@ pub fn fold(state: &mut Value, event: &Event) {
     if !state.is_object() {
         *state = empty();
     }
+    mailboxes::cut_unlimited(state);
     let body = &event.body;
     let member = body["member"].as_str().unwrap_or_default();
     match body["kind"].as_str().unwrap_or_default() {
@@ -138,25 +143,16 @@ pub fn fold(state: &mut Value, event: &Event) {
             remove(&mut state["reservations"], member);
             if is_retired(state, member) {
                 remove(&mut state["waiting"], member);
+                mailboxes::retired(state, member);
             }
         }
         "ledger.member_removed" => {
-            for store in [
-                "ledger",
-                "mailboxes",
-                "marks",
-                "handoffs",
-                "panes",
-                "waiting",
-            ] {
+            let others = ["ledger", "marks", "handoffs", "panes", "waiting"];
+            for store in others.into_iter().chain(mailboxes::STORES) {
                 remove(&mut state[store], member);
             }
         }
-        "mailbox.appended" => put_at(
-            &mut state["mailboxes"][member],
-            &body["index"],
-            &body["entry"],
-        ),
+        "mailbox.appended" => mailboxes::append(state, member, &body["index"], &body["entry"]),
         "marks.set" => state["marks"][member][mark_of(body)] = body["text"].clone(),
         "marks.removed" => {
             remove(&mut state["marks"][member], mark_of(body));
@@ -411,7 +407,11 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
         if folded["ledger"][member] != *record {
             bodies.push(json!({"kind": "ledger.member_set", "member": member, "record": record}));
         }
-        let appended = appended(&folded["mailboxes"][member], &observed["mailboxes"][member]);
+        let appended = appended(
+            mailboxes::start(folded, member),
+            &folded["mailboxes"][member],
+            &observed["mailboxes"][member],
+        );
         bodies.extend(appended.map(|(index, entry)| {
             json!({"kind": "mailbox.appended", "member": member, "index": index, "entry": entry})
         }));
@@ -454,10 +454,19 @@ fn items(list: &Value) -> &[Value] {
     list.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// `observed`'s items from the first that differs from `folded`'s, with their indexes.
-fn appended<'a>(folded: &Value, observed: &'a Value) -> impl Iterator<Item = (usize, &'a Value)> {
+/// `observed`'s entries from the first that differs from `folded`'s, with
+/// their indexes. `folded` holds those from `start` on, so only they are
+/// compared; an `observed` that ends before it is another mailbox, sent whole.
+fn appended<'a>(
+    start: usize,
+    folded: &Value,
+    observed: &'a Value,
+) -> impl Iterator<Item = (usize, &'a Value)> {
     let (was, is) = (items(folded), items(observed));
-    let same = was.iter().zip(is).take_while(|(a, b)| a == b).count();
+    let same = match is.get(start..) {
+        Some(is) => start + was.iter().zip(is).take_while(|(a, b)| a == b).count(),
+        None => 0,
+    };
     is.iter().enumerate().skip(same)
 }
 
@@ -530,7 +539,7 @@ mod tests {
             body: bodies[0].clone(),
         };
         fold(&mut state, &next);
-        assert_eq!(state, after);
+        assert_eq!(mailboxes::uncounted(&state), after);
     }
 
     #[test]

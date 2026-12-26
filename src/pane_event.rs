@@ -491,7 +491,8 @@ fn gone_or_alive(body: &Body) -> bool {
         | Body::Answered {}
         | Body::Usage { .. }
         | Body::SubagentStart(_)
-        | Body::SubagentStop(_) => false,
+        | Body::SubagentStop(_)
+        | Body::Missing { .. } => false,
     }
 }
 
