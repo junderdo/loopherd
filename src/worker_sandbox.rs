@@ -1039,9 +1039,9 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
             }));
         }
     }
-    deny.extend(
-        crate::sandbox::serving_authority(config).map(|dir| crate::sandbox::read_rule(&dir)),
-    );
+    deny.push(crate::sandbox::read_rule(
+        &crate::sandbox::hidden_authority(config),
+    ));
     let mut allow = vec!["WebFetch(domain:*)".to_string()];
     allow.extend(own.iter().map(|dir| edit_rule(dir)));
     let paths_of = |list: &[PathBuf]| -> Vec<String> {
@@ -1291,6 +1291,47 @@ mod tests {
         let deny = strings(&settings["permissions"]["deny"]);
         let read = format!("Read(/{}/**)", authority.display());
         assert!(deny.contains(&read), "{deny:?}");
+    }
+
+    #[test]
+    fn a_worker_on_a_paired_machine_cant_read_its_token_even_one_written_before_the_file_exists() {
+        for config in [
+            "authority = \"https://desk:7443\"\n",
+            "[authority]\nurl = \"https://desk:7443\"\n",
+        ] {
+            let h = herd("sandbox = \"require\"");
+            std::fs::write(h.paths.config_dir().join("config.toml"), config).unwrap();
+            let worktree = h.repo.parent().unwrap().join("worktrees/feat-x");
+            let private = h.paths.config_dir().join("authority/private");
+            assert!(!private.exists());
+
+            prepare(
+                &h.paths,
+                "w1",
+                &member(Some(&worktree)),
+                ArgsFrom::Fresh,
+                &blocked,
+            )
+            .unwrap();
+
+            // The sandbox can cover only a dir that exists, so it is made now.
+            let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{config}");
+            let settings = read_json(&settings_file(&h.paths, "w1"));
+            let deny_read = strings(&settings["sandbox"]["filesystem"]["denyRead"]);
+            assert!(
+                deny_read.contains(&private.display().to_string()),
+                "{deny_read:?}"
+            );
+            let authority = h.paths.config_dir().join("authority");
+            assert!(
+                !deny_read.contains(&authority.display().to_string()),
+                "{deny_read:?}"
+            );
+            let deny = strings(&settings["permissions"]["deny"]);
+            let read = format!("Read(/{}/**)", private.display());
+            assert!(deny.contains(&read), "{deny:?}");
+        }
     }
 
     #[test]

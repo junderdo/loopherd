@@ -1265,9 +1265,12 @@ fn run() -> ExitCode {
         return finish(name, result);
     }
     let hosting = joined.zip(hosts_members(&command));
-    // A lead's feed runs in its broker, and `loopherd host` queues what that wrote; a read writes nothing.
-    let queues =
-        hosting.is_some() && !matches!(command, Command::Feed { .. } | Command::Read { .. });
+    // A lead's feed and tell run in its broker, and `loopherd host` queues what they wrote; a read writes nothing.
+    let queues = hosting.is_some()
+        && !matches!(
+            command,
+            Command::Feed { .. } | Command::Tell { .. } | Command::Read { .. }
+        );
     let authority = match &hosting {
         Some((joined, members)) => joined::hosting_from_env(&joined.url, *members),
         None => EmbeddedAuthority::from_env(),
@@ -1590,9 +1593,8 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             tail,
         } => (
             "reports",
-            joined_authority().and_then(|(a, _)| {
-                run_reports(&a, names.clone(), herd.clone(), *all, *since, *tail)
-            }),
+            joined_read()
+                .and_then(|a| run_reports(&a, names.clone(), herd.clone(), *all, *since, *tail)),
         ),
         Command::Stats {
             herd,
@@ -1602,7 +1604,7 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
         } => (
             "stats",
             run_stats(
-                joined_authority().map(|(a, _)| a),
+                joined_read(),
                 herd.clone(),
                 usage::Window {
                     since: *since,
@@ -1615,6 +1617,9 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "watch",
             run_joined_watch(herds, timeout.map(Duration::from_secs)),
         ),
+        // This machine's own lead feeds its own members here (D369), and tells
+        // through its broker, which reads the token its sandbox hides (D452).
+        Command::Feed { .. } | Command::Tell { .. } if in_own_lead(url) => return None,
         Command::Tell {
             name,
             text,
@@ -1623,8 +1628,6 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
             "tell",
             tell_text(text.clone(), text_file.clone()).and_then(|text| run_joined_tell(name, text)),
         ),
-        // This machine's own lead feeds its own members here (D369).
-        Command::Feed { .. } if in_own_lead(url) => return None,
         Command::Feed {
             herd,
             dry_run,
@@ -1695,7 +1698,8 @@ fn hosts_members(command: &Command) -> Option<joined::Members> {
         Command::Retire { .. }
         | Command::Release { .. }
         | Command::Revive { .. }
-        | Command::Read { .. } => Some(joined::Members::Every),
+        | Command::Read { .. }
+        | Command::Tell { .. } => Some(joined::Members::Every),
         Command::Report { .. } | Command::Handoff => Some(joined::Members::Own),
         // Only a member this machine hosts gets here; every other restart is the herd's host's.
         Command::Restart { .. } | Command::RestartWait { .. } => Some(joined::Members::Own),
@@ -1789,10 +1793,33 @@ fn joined_authority() -> Result<(joined::JoinedAuthority, serve::Joined)> {
 fn joined_unsynced() -> Result<(joined::JoinedAuthority, serve::Joined)> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let pairing = serve::joined(&config)?;
-    let log: std::sync::Arc<dyn herd_log::HerdLog> = std::sync::Arc::new(pairing.log.clone());
-    let authority = joined::JoinedAuthority::from_env(log, &pairing.key)?
+    let log = std::sync::Arc::new(pairing.log.clone());
+    let authority = joined::JoinedAuthority::from_env(Ok(log), &pairing.key)?
         .labelled(serve::host_label(Some(&config)));
     Ok((authority, pairing))
+}
+
+/// This machine's view of the authority it joined, for a command that only
+/// reads it: caught up, or in a sandbox that hides this machine's token as
+/// last synced, which stderr says.
+fn joined_read() -> Result<joined::JoinedAuthority> {
+    let mut authority = joined_read_unsynced()?;
+    if let Some(line) = authority.sync_or_last_synced()? {
+        eprintln!("loopherd: {line}");
+    }
+    Ok(authority)
+}
+
+/// [`joined_read`] before it syncs.
+fn joined_read_unsynced() -> Result<joined::JoinedAuthority> {
+    let hidden = match joined_unsynced() {
+        Ok((authority, _)) => return Ok(authority),
+        Err(e) => e.downcast::<serve::TokenHidden>()?,
+    };
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    let key = serve::pairing_key(&config)?;
+    let authority = joined::JoinedAuthority::from_env(Err(hidden), &key)?;
+    Ok(authority.labelled(serve::host_label(Some(&config))))
 }
 
 /// How long a joined machine waits for the host to answer a request.
@@ -1952,7 +1979,7 @@ fn run_shepherd_reply(
 }
 
 fn run_joined_herds(url: &str) -> Result<i32> {
-    let (authority, _) = joined_authority()?;
+    let authority = joined_read()?;
     let names = authority.herds().names()?;
     if names.is_empty() {
         println!("no herds on {url}");
@@ -1989,7 +2016,7 @@ fn run_joined_herds(url: &str) -> Result<i32> {
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     use std::io::IsTerminal;
-    let (mut authority, _) = joined_unsynced()?;
+    let mut authority = joined_read_unsynced()?;
     let format = match json {
         true => Format::Json,
         false => Format::Text {
@@ -4753,6 +4780,11 @@ fn authority_check(url: &str) -> doctor::Check {
             doctor::Status::Ok,
             format!("{url} answers, serving {} herds", herds.len()),
             None,
+        ),
+        Err(e) if e.is::<serve::TokenHidden>() => (
+            doctor::Status::Warning,
+            format!("not checked: {e:#}"),
+            Some("run loopherd doctor from your own shell".into()),
         ),
         Err(e) => (
             doctor::Status::Failure,

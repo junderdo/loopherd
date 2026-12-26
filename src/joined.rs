@@ -34,6 +34,7 @@ use crate::pause::{Pause, Reading};
 use crate::replace::{REPLACE_DENIED_WAIT, retry_denied};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{MailboxVersion, SinceHandoff, Skipped};
+use crate::serve::TokenHidden;
 use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
@@ -328,7 +329,8 @@ pub fn catch_up(log: &dyn HerdLog, herd: &str, synced: Option<Synced>) -> Result
 /// The remote [`Authority`]: each herd's state followed from the
 /// authority's log, its reads served from the fold.
 pub struct JoinedAuthority {
-    log: Arc<dyn HerdLog>,
+    /// Where the herds are read from, unless a sandbox hides this machine's token.
+    log: Result<Arc<dyn HerdLog>, TokenHidden>,
     /// This machine's state dir, which holds its outbox.
     state: PathBuf,
     /// This machine's host label, which its own members' records name.
@@ -347,12 +349,20 @@ pub struct JoinedAuthority {
 
 impl JoinedAuthority {
     pub fn new(log: Arc<dyn HerdLog>, state: &Path, key: &[u8; 32]) -> Self {
+        Self::reading(Ok(log), state, key)
+    }
+
+    /// Reads `log`, or in a sandbox that hides this machine's token what the
+    /// last sync left.
+    fn reading(log: Result<Arc<dyn HerdLog>, TokenHidden>, state: &Path, key: &[u8; 32]) -> Self {
         let place = Place::new(state, key);
         JoinedAuthority {
-            log,
             state: state.to_path_buf(),
             label: None,
-            mailboxes: CopiedMailboxes(FileMailboxes::at(&place.mailboxes)),
+            mailboxes: CopiedMailboxes {
+                files: FileMailboxes::at(&place.mailboxes),
+                marks_read: log.is_ok(),
+            },
             definitions: FoldHerds::default(),
             place,
             herds: BTreeMap::new(),
@@ -362,13 +372,18 @@ impl JoinedAuthority {
             paused: FoldPaused::default(),
             locks: HostLocks,
             gates: FoldGates::default(),
+            log,
         }
     }
 
-    /// Reads `log` into this machine's state dir.
-    pub fn from_env(log: Arc<dyn HerdLog>, key: &[u8; 32]) -> Result<Self> {
+    /// Reads `log` into this machine's state dir, as [`JoinedAuthority::reading`].
+    pub fn from_env(log: Result<Arc<dyn HerdLog>, TokenHidden>, key: &[u8; 32]) -> Result<Self> {
         let state = crate::authority::state_dir_from_env()?;
-        Ok(Self::new(log, &state, key))
+        Ok(Self::reading(log, &state, key))
+    }
+
+    fn log(&self) -> Result<Arc<dyn HerdLog>> {
+        Ok(self.log.clone()?)
     }
 
     /// This, read on the machine labelled `label`.
@@ -419,8 +434,9 @@ impl JoinedAuthority {
         to: Option<&str>,
         wait: Duration,
     ) -> Result<Done> {
+        let log = self.log()?;
         let refused_before = self.place.load_refused();
-        let sent = requests::send(&*self.log, follow, herd, write_id, request, to, wait);
+        let sent = requests::send(&*log, follow, herd, write_id, request, to, wait);
         let refusal = sent
             .as_ref()
             .err()
@@ -453,15 +469,16 @@ impl JoinedAuthority {
     /// the cursors, and brings the mailboxes' copy in step. Returns a
     /// warning when only the time of the sync couldn't be saved.
     pub fn sync(&mut self) -> Result<Option<String>> {
-        let listing = self.log.listing().context("list the authority's herds")?;
+        let log = self.log()?;
+        let listing = log.listing().context("list the authority's herds")?;
         let mut herds = BTreeMap::new();
         for herd in listing.herds {
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
             let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
             let read = || format!("read {herd} from the authority");
-            let mut synced = catch_up(&*self.log, &herd, stored).with_context(read)?;
+            let mut synced = catch_up(&*log, &herd, stored).with_context(read)?;
             if synced.publisher.is_none() {
-                let found = requests::last_publisher(&*self.log, &herd).with_context(read)?;
+                let found = requests::last_publisher(&*log, &herd).with_context(read)?;
                 // A compaction may have dropped the events that named it.
                 synced.publisher = found.or(known);
             }
@@ -477,11 +494,30 @@ impl JoinedAuthority {
             )
         });
         self.rebuild()?;
+        for synced in self.herds.values() {
+            copy_mailboxes(&self.place.mailboxes, &synced.state["mailboxes"])?;
+        }
         Ok(unsaved)
+    }
+
+    /// Syncs, or in a sandbox that hides this machine's token reads the
+    /// herds as last synced. Returns a line for the reader when it has one:
+    /// [`JoinedAuthority::sync`]'s warning, or that these are the last synced.
+    pub fn sync_or_last_synced(&mut self) -> Result<Option<String>> {
+        let Err(hidden) = &self.log else {
+            return self.sync();
+        };
+        let hidden = hidden.clone();
+        match self.read_saved()? {
+            Some(synced) => Ok(Some(last_synced(&hidden, &synced))),
+            None => Err(anyhow::Error::from(hidden)
+                .context("this machine hasn't synced its herds yet; start `loopherd host` here")),
+        }
     }
 
     /// Reads every herd's fold as last saved, for when the authority can't
     /// be reached; returns when they were synced, `None` when they never were.
+    /// Writes nothing, since a sandbox may keep this process from it.
     fn read_saved(&mut self) -> Result<Option<String>> {
         let Some(synced) = self.place.load_synced() else {
             return Ok(None);
@@ -525,9 +561,6 @@ impl JoinedAuthority {
 
     fn rebuild(&mut self) -> Result<()> {
         let folded = Folded::of(&self.herds, None)?;
-        for synced in self.herds.values() {
-            copy_mailboxes(&self.place.mailboxes, &synced.state["mailboxes"])?;
-        }
         self.ledger = FoldLedger {
             entries: folded.ledger,
             panes: folded.panes,
@@ -537,6 +570,11 @@ impl JoinedAuthority {
         self.gates = folded.gates;
         Ok(())
     }
+}
+
+/// What a reader is told of herds shown as last synced at `synced`, not as they are now.
+fn last_synced(hidden: &TokenHidden, synced: &str) -> String {
+    format!("showing the herds as last synced {synced}: {hidden}")
 }
 
 /// What the herds' folds hold, as a joined machine's stores read it.
@@ -955,11 +993,15 @@ impl Ledger for FoldLedger {
 
 /// The fold's mailboxes as files on this machine, read with its own cursors.
 #[derive(Debug, Clone)]
-pub struct CopiedMailboxes(FileMailboxes);
+pub struct CopiedMailboxes {
+    files: FileMailboxes,
+    /// Whether `reports` marks what it reads, which a sandbox keeps a member from.
+    marks_read: bool,
+}
 
 impl Mailboxes for CopiedMailboxes {
     fn has(&self, name: &str) -> bool {
-        self.0.has(name)
+        self.files.has(name)
     }
 
     fn append(&self, _: &str, _: &Entry) -> Result<()> {
@@ -971,35 +1013,38 @@ impl Mailboxes for CopiedMailboxes {
     }
 
     fn history(&self, name: &str) -> Result<(Vec<Entry>, Skipped)> {
-        self.0.history(name)
+        self.files.history(name)
     }
 
     fn version(&self, name: &str) -> Result<MailboxVersion> {
-        self.0.version(name)
+        self.files.version(name)
     }
 
     fn since_handoff(&self, name: &str) -> Result<SinceHandoff> {
-        self.0.since_handoff(name)
+        self.files.since_handoff(name)
     }
 
     fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
-        self.0.reports(ledger, filter)
+        match self.marks_read {
+            true => self.files.reports(ledger, filter),
+            false => self.files.reports_left_unread(ledger, filter),
+        }
     }
 
     fn peek_reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<(Read, Pending)> {
-        self.0.peek_reports(ledger, filter)
+        self.files.peek_reports(ledger, filter)
     }
 
     fn peek_dones(&self, names: &[String]) -> Result<(Read, Pending)> {
-        self.0.peek_dones(names)
+        self.files.peek_dones(names)
     }
 
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)> {
-        self.0.unread_wakes(names)
+        self.files.unread_wakes(names)
     }
 
     fn marks(&self) -> Box<dyn Marks + '_> {
-        self.0.marks()
+        self.files.marks()
     }
 
     fn shared(&self) -> Arc<dyn Mailboxes> {
@@ -1464,14 +1509,19 @@ pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format)
             }
         }
         Err(e) => {
-            let failed = format!("{e:#}\n");
+            let hidden = e.downcast_ref::<TokenHidden>();
+            let mut failed = format!("{e:#}\n");
             match authority.read_saved() {
                 Ok(Some(since)) => {
+                    if let Some(hidden) = hidden {
+                        failed = last_synced(hidden, &since) + "\n";
+                    }
                     let away = authority.away().stale(since);
                     let out = herds_status(authority, options, format, away)?;
                     Output {
                         stderr: failed + &out.stderr,
-                        code: 1,
+                        // A sandboxed member reads no newer copy, so that is no failure.
+                        code: i32::from(hidden.is_none()),
                         ..out
                     }
                 }
@@ -1649,7 +1699,7 @@ pub fn watch(
     }
     let cursors = authority.place().watch_cursors(watcher.lead);
     let shepherds_cursors = authority.place().watch_cursors(None);
-    let log = authority.log.clone();
+    let log = authority.log()?;
     let heads: BTreeMap<String, u64> = authority
         .states()
         .iter()

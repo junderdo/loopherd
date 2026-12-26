@@ -283,6 +283,9 @@ impl Addressed {
         if let Err(e) = pairing.log.herds() {
             bail!("reach {}: {e}; {}", pairing.url, self.unreached);
         }
+        // A joined machine reads a record naming no host as on its authority's
+        // address, which isn't the label `serve` answers to; it runs what names no host.
+        let to = to.filter(|to| !self.joined || *to != crate::joined::url_host(&pairing.url));
         let log = &pairing.log;
         let follow =
             |herd: &str, cursor: u64| Box::new(log.follow(herd, cursor)) as Box<dyn Follow>;

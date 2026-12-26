@@ -1,5 +1,7 @@
 //! `loopherd authority pair|join|devices|revoke` through the binary, against a running `serve`.
 
+#[cfg(unix)] // only a test of a sandboxed lead starts one
+mod brokers;
 mod common;
 mod fakes;
 #[allow(dead_code)]
@@ -371,6 +373,273 @@ fn status_showing(laptop: &Machine, key: &str, value: &str) -> Value {
         assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Runs loopherd with some arguments as a sandboxed member does.
+#[cfg(unix)] // no sandbox hides the token on Windows
+type AsMember<'a> = Box<dyn Fn(&[&str]) -> Command + 'a>;
+
+/// loopherd on `laptop` in a sandbox as Linux makes one, which mounts an empty
+/// directory over the token's and leaves only `writable` writable; `None`
+/// where `bwrap` can't make it.
+#[cfg(unix)] // no sandbox hides the token on Windows
+fn in_bwrap<'a>(laptop: &'a Machine, writable: &[PathBuf]) -> Option<AsMember<'a>> {
+    let private = laptop.config().join("authority/private");
+    let mut bwrap = vec!["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"];
+    bwrap.extend(["--unshare-pid", "--tmpfs", private.to_str().unwrap()]);
+    for dir in writable {
+        bwrap.extend(["--bind", dir.to_str().unwrap(), dir.to_str().unwrap()]);
+    }
+    let bwrap: Vec<String> = bwrap.into_iter().map(String::from).collect();
+    let made = Command::new("bwrap").args(&bwrap).arg("true").output();
+    if !made.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: bwrap can't make a sandbox here");
+        return None;
+    }
+    Some(Box::new(move |args| {
+        let member = laptop.loopherd(args);
+        let mut command = Command::new("bwrap");
+        command.args(&bwrap).arg("--").arg(member.get_program());
+        command.args(member.get_args());
+        for (name, value) in member.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }))
+}
+
+/// The ways a sandbox keeps `laptop`'s token from a command: as on Linux,
+/// and unreadable, as on macOS.
+#[cfg(unix)] // no sandbox hides the token on Windows
+fn hidden_from_members(laptop: &Machine) -> Vec<AsMember<'_>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut ways: Vec<AsMember> = in_bwrap(laptop, &[]).into_iter().collect();
+    ways.push(Box::new(move |args| {
+        let token = laptop.config().join("authority/private/token.json");
+        std::fs::set_permissions(token, std::fs::Permissions::from_mode(0o000)).unwrap();
+        laptop.loopherd(args)
+    }));
+    ways
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_joined_laptops_sandboxed_lead_tells_a_desktop_member_through_its_broker() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    let lead = "lead-alpha-laptop";
+    let record = serde_json::json!({lead: {
+        "name": lead, "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
+        "socket": laptop.0.path().join("no-herdr.sock"),
+    }});
+    std::fs::write(laptop.state().join("ledger.json"), record.to_string()).unwrap();
+    let requests = laptop.state().join("broker").join(lead).join("requests");
+    std::fs::create_dir_all(&requests).unwrap();
+    let _broker = brokers::Broker::start(laptop.loopherd(&[]), &laptop.config(), lead, "alpha");
+    let sandboxed = in_bwrap(&laptop, &[requests]);
+    let plain: AsMember = Box::new(|args| laptop.loopherd(args));
+
+    for member in sandboxed.into_iter().chain([plain]) {
+        let mut tell = member(&["tell", "lh-1", "rebase"]);
+        let out = tell.env("HERDR_PANE_ID", "w1:p-lead").output().unwrap();
+
+        // The desktop ran it: only its own herdr, whose fake reads no pane, says this.
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("read lh-1's pane w1:p1"), "{err}");
+    }
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_member_that_cant_read_the_token_reads_the_last_synced_herds_and_sends_nothing() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    report(&desktop, "done", "PR #8 is up");
+    let said = |command: &mut Command| {
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (text(&out.stdout), text(&out.stderr), out.status.code())
+    };
+
+    for member in hidden_from_members(&laptop) {
+        let hidden = "a sandboxed member can't read this machine's token for it";
+        for (args, shown) in [
+            // Twice, since what a member reads stays unread.
+            (&["reports"][..], "PR #7 is up"),
+            (&["reports"], "PR #7 is up"),
+            (&["reports", "--all"], "PR #7 is up"),
+            (&["herds"], "alpha"),
+            (&["status"], "lh-1"),
+            (&["stats"], "alpha"),
+        ] {
+            let (out, err, code) = said(&mut member(args));
+            assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+            assert!(out.contains(shown), "{args:?}: {out}{err}");
+            assert!(!out.contains("PR #8"), "{args:?}: {out}");
+            let line = "showing the herds as last synced 20";
+            assert_eq!(err.matches(line).count(), 1, "{args:?}: {err}");
+            assert!(err.contains(hidden), "{args:?}: {err}");
+        }
+        for args in [
+            &["tell", "lh-1", "rebase"][..],
+            &["feed", "alpha"],
+            &["pause", "alpha"],
+            &["herd", "get", "alpha", "queue.max"],
+            &["watch", "--timeout", "1"],
+        ] {
+            let (out, err, code) = said(&mut member(args));
+            assert_eq!(code, Some(1), "{args:?}: {out}{err}");
+            assert!(
+                err.contains(&format!("can't reach {url}: ")),
+                "{args:?}: {err}"
+            );
+            assert!(err.contains(hidden), "{args:?}: {err}");
+            assert!(!err.contains("os error"), "{args:?}: {err}");
+        }
+        let (out, _, _) = said(&mut member(&["doctor", "--json"]));
+        let checks: Value = serde_json::from_str(&out).unwrap();
+        let check = check_named(&checks, "authority");
+        assert_eq!(check["status"], "warning", "{check}");
+        assert_eq!(check["fix"], "run loopherd doctor from your own shell");
+    }
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_member_that_cant_read_the_token_of_a_machine_that_never_synced_is_told_so() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+
+    for member in hidden_from_members(&laptop) {
+        let out = member(&["reports"]).output().unwrap();
+
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("this machine hasn't synced its herds yet; start `loopherd host` here"),
+            "{err}"
+        );
+        assert!(err.contains("a sandboxed member can't read"), "{err}");
+    }
+}
+
+#[cfg(unix)] // only tests of a hidden token use it
+fn check_named<'a>(checks: &'a Value, name: &str) -> &'a Value {
+    let mut all = checks["checks"].as_array().unwrap().iter();
+    all.find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {checks}"))
+}
+
+/// Keeps `laptop`'s token in `client.json`, as a `join` did before the token had its own file.
+#[cfg(unix)] // only tests of a hidden token use it
+fn paired_by_an_older_loopherd(laptop: &Machine) {
+    let authority = laptop.config().join("authority");
+    let token = read_json(&authority.join("private/token.json"));
+    let mut client = read_json(&authority.join("client.json"));
+    client["token"] = token["token"].clone();
+    std::fs::write(authority.join("client.json"), client.to_string()).unwrap();
+    std::fs::remove_dir_all(authority.join("private")).unwrap();
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows, so doctor has nothing to replace
+#[test]
+fn a_laptop_paired_with_its_token_in_client_json_works_until_doctors_steps_replace_it() {
+    doctors_steps_replace_the_token_of("dana");
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows, so doctor has nothing to replace
+#[test]
+fn doctors_steps_replace_the_token_of_a_laptop_that_isnt_the_first_owners() {
+    doctors_steps_replace_the_token_of("bob");
+}
+
+/// Pairs a laptop of `person`'s as an older loopherd did, then follows doctor's steps on it.
+#[cfg(unix)] // only tests of a hidden token use it
+fn doctors_steps_replace_the_token_of(person: &str) {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    joined_with(&desktop, &laptop, &url, true, &["pair", "--person", person]);
+    let doctor = || {
+        let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+        serde_json::from_str::<Value>(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"))
+    };
+    let warned = |checks: &Value| {
+        let mut all = checks["checks"].as_array().unwrap().iter();
+        all.any(|check| check["name"] == "authority token")
+    };
+    assert!(!warned(&doctor()));
+    paired_by_an_older_loopherd(&laptop);
+
+    let (out, err, code) = laptop.run_loopherd(&["reports"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("PR #7 is up") && err.is_empty(), "{out}{err}");
+    let checks = doctor();
+    let check = check_named(&checks, "authority token");
+    assert_eq!(check["status"], "warning");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sandboxed members could read it"),
+        "{check}"
+    );
+    assert_eq!(
+        check["fix"],
+        "replace it: retire its members, then on the authority run loopherd authority devices to \
+         see whose laptop is, loopherd authority revoke laptop and loopherd authority pair \
+         --person <that person>, here run the join command that prints with --device laptop, and \
+         restart loopherd host"
+    );
+
+    let (devices, _, _) = desktop.run(&["devices"], "");
+    let listed = devices.lines().find(|l| l.starts_with("laptop ")).unwrap();
+    let whose = listed.split_whitespace().nth(1).unwrap();
+    assert_eq!(whose, person);
+    let (_, err, code) = desktop.run(&["revoke", "laptop"], "");
+    assert_eq!(code, Some(0), "{err}");
+    joined_with(&desktop, &laptop, &url, true, &["pair", "--person", whose]);
+
+    assert!(!warned(&doctor()));
+    let client = read_json(&laptop.config().join("authority/client.json"));
+    assert_eq!(client.get("token"), None, "{client}");
+    let (_, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!((err.as_str(), code), ("", Some(0)));
+}
+
+#[test]
+fn a_token_kept_for_another_pairing_is_sent_nowhere() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    let file = laptop.config().join("authority/private/token.json");
+    let mut kept = read_json(&file);
+    kept["url"] = "https://other.lan:7443".into();
+    std::fs::write(&file, kept.to_string()).unwrap();
+
+    let (_, err, code) = laptop.run_loopherd(&["herds"], "");
+
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("holds laptop's token for https://other.lan:7443, but this machine is paired")
+            && err.contains("pair again"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1169,7 +1438,18 @@ impl TestRoot {
 
 /// Pairs `laptop` with `desktop`, passing `pair`'s `--pin` when `pinned`; what `join` said.
 fn paired_with(desktop: &Machine, laptop: &Machine, url: &str, pinned: bool) -> String {
-    let (said, err, code) = desktop.run(&["pair"], "");
+    joined_with(desktop, laptop, url, pinned, &["pair"])
+}
+
+/// [`paired_with`], with the code that `pair` prints on `desktop`.
+fn joined_with(
+    desktop: &Machine,
+    laptop: &Machine,
+    url: &str,
+    pinned: bool,
+    pair: &[&str],
+) -> String {
+    let (said, err, code) = desktop.run(pair, "");
     assert_eq!(code, Some(0), "{err}");
     let pin = pin_in(&said);
     let mut args = vec!["join", url, "--device", "laptop"];

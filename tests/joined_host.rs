@@ -59,8 +59,12 @@ impl Laptop {
             format!("authority = {URL:?}\nhost = \"laptop\"\n"),
         )
         .unwrap();
-        let client = json!({"url": URL, "device": "laptop", "token": "t"});
-        fs::write(config.join("authority/client.json"), client.to_string()).unwrap();
+        let mut pairing = json!({"url": URL, "device": "laptop"});
+        fs::write(config.join("authority/client.json"), pairing.to_string()).unwrap();
+        pairing["token"] = json!("t");
+        fs::create_dir(config.join("authority/private")).unwrap();
+        let token = config.join("authority/private/token.json");
+        fs::write(token, pairing.to_string()).unwrap();
         fs::create_dir_all(laptop.repo()).unwrap();
         fs::create_dir_all(laptop.bin()).unwrap();
         fakes::executable(&laptop.bin().join("herdr"), HERDR);
@@ -228,6 +232,14 @@ impl Laptop {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
+}
+
+/// Keeps everyone out of `laptop`'s token, as a sandboxed member's Bash is.
+#[cfg(unix)]
+fn hide_token(laptop: &Laptop) {
+    use std::os::unix::fs::PermissionsExt;
+    let token = laptop.config().join("authority/private/token.json");
+    fs::set_permissions(token, fs::Permissions::from_mode(0o000)).unwrap();
 }
 
 fn succeeded(out: &Output) -> String {
@@ -516,6 +528,55 @@ fn a_hook_or_report_in_a_pane_the_desktops_member_also_has_writes_nothing_for_it
 
     assert_eq!(laptop.files_of("pr-1"), Vec::<PathBuf>::new());
     assert_eq!(laptop.outbox(), Vec::<Value>::new());
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_member_that_cant_read_the_token_still_reports_hands_off_and_runs_its_hooks() {
+    let hosted = format!("host = \"laptop\"\n[authority]\nurl = {URL:?}\n");
+    let joined = format!("authority = {URL:?}\nhost = \"laptop\"\n");
+    for config in [joined, hosted] {
+        let laptop = Laptop::new(json!({}));
+        succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+        fs::write(laptop.config().join("config.toml"), &config).unwrap();
+        hide_token(&laptop);
+        let pane = [("HERDR_PANE_ID", "w1:p1")];
+
+        let reported = laptop.run_in(&pane, &["report", "--kind", "note", "half done"], "");
+        let handed_off = laptop.run_in(&pane, &["handoff"], "step 3\n");
+        let stop = r#"{"session_id": "s1", "stop_hook_active": false}"#;
+        let stopped = laptop.run_in(&pane, &["stop-hook"], stop);
+        let session = r#"{"session_id": "s1", "cwd": "/", "source": "startup"}"#;
+        let started = laptop.run_in(&pane, &["session-hook"], session);
+
+        for out in [&reported, &handed_off, &stopped, &started] {
+            assert_eq!(succeeded(out), "", "{config}");
+        }
+        let mailbox = laptop.state().join("reports/pr-7/mailbox.jsonl");
+        let mailbox = fs::read_to_string(mailbox).unwrap();
+        assert!(mailbox.contains("half done"), "{config}: {mailbox}");
+        assert!(mailbox.contains(r#""kind":"stop""#), "{config}: {mailbox}");
+        let handoff = laptop.state().join("handoffs/pr-7/handoff.md");
+        assert_eq!(fs::read_to_string(handoff).unwrap(), "step 3\n", "{config}");
+    }
+}
+
+#[test]
+fn tell_in_this_machines_lead_goes_to_its_broker_here() {
+    let laptop = Laptop::new(json!({}));
+    fs::create_dir_all(laptop.state()).unwrap();
+    let lead = json!({"lead-alpha-laptop": laptop_lead(alive())});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+
+    let pane = [("HERDR_PANE_ID", "w1:p-lead")];
+    let out = laptop.run_in(&pane, &["tell", "pr-7", "rebase"], "");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("no broker is running for lead-alpha-laptop, so it can't tell"),
+        "{err}"
+    );
 }
 
 #[test]
