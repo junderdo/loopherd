@@ -239,14 +239,22 @@ function carryOldDraft(key, draft, questionTexts) {
   });
 }
 
+// The herd and member a draft is for; null for a shepherd's. A herd's name may hold a colon, a member's can't.
+function draftOwner(key) {
+  const [, herd, member] = key.match(/^(?:answer|tell):(.*):([^:]*)$/s) ?? [];
+  return member === undefined ? null : { herd, member };
+}
+
+// A poll may lack a herd that isn't gone, so a member's draft is left alone until its herd is shown, and a shepherd's stays until it is sent or cleared.
 // A send whose reply was lost may have landed, so an answer's write ID is good only for the question it answered: under a later one the authority would take the resend as a duplicate.
 function settleDrafts(herds) {
-  const members = new Set(herds.flatMap((herd) => herd.members.flatMap(({ name }) => [`answer:${herd.name}:${name}`, `tell:${herd.name}:${name}`])));
-  const shepherds = new Set(shepherdDraftKeys(herds));
   const questionTexts = new Map(herds.flatMap((herd) => herd.members.map((member) => [draftKey(herd.name, member), member.question])));
   for (const [key, draft] of Object.entries(drafts)) {
+    const owner = draftOwner(key);
+    const herd = owner && herds.find(({ name }) => name === owner.herd);
+    if (owner && !herd) continue;
     carryOldDraft(key, draft, questionTexts);
-    if (!members.has(key) && !shepherds.has(key)) reviseDraft(key, () => delete drafts[key]);
+    if (owner && !herd.members.some(({ name }) => name === owner.member)) reviseDraft(key, () => delete drafts[key]);
     else if (draft.write_id && answersAnotherQuestion(key, draft)) reviseDraft(key, () => delete draft.write_id);
   }
 }
