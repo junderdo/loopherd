@@ -2286,7 +2286,6 @@ fn a_joined_machines_lead_wakes_on_its_worker_and_its_shepherd_only_on_the_leads
 }
 
 /// A `loopherd watch` in `machine`'s lead pane, once it holds the lead's lock, within ten seconds.
-#[cfg(unix)]
 fn watching_in_the_lead(machine: &Machine, lead: &str) -> Served {
     let watch = machine
         .loopherd(&["watch"])
@@ -2309,7 +2308,6 @@ fn watching_in_the_lead(machine: &Machine, lead: &str) -> Served {
     watch
 }
 
-#[cfg(unix)]
 #[test]
 fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
     let desktop = desktop_with_a_herd();

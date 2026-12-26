@@ -1583,7 +1583,7 @@ fn herds_status(
         now: SystemTime::now(),
     };
     let ledger = authority.shown_ledger();
-    crate::status::status(
+    let mut out = crate::status::status(
         &PaneStates::of(&ledger),
         &ledger,
         &pauses,
@@ -1600,7 +1600,36 @@ fn herds_status(
             herds: authority.herds(),
             checks: None,
         }),
-    )
+    )?;
+    if format == Format::Json {
+        out.stdout = with_hosts(&out.stdout, &authority.ledger)?;
+    }
+    Ok(out)
+}
+
+/// `status`'s JSON with `host` on each member whose record in `ledger` names
+/// one, this machine's own included, which [`JoinedAuthority::shown_ledger`]
+/// leaves out so their states show.
+fn with_hosts(stdout: &str, ledger: &FoldLedger) -> Result<String> {
+    let mut shown: Value = serde_json::from_str(stdout)?;
+    let name_hosts = |members: &mut Value| {
+        for member in members.as_array_mut().into_iter().flatten() {
+            let record = member["name"].as_str().and_then(|n| ledger.entries.get(n));
+            if let Some(host) = record.and_then(|record| record.host.as_deref()) {
+                member["host"] = json!(host);
+            }
+        }
+    };
+    let herds = shown.get_mut("herds").and_then(Value::as_array_mut);
+    for herd in herds.into_iter().flatten() {
+        name_hosts(&mut herd["members"]);
+    }
+    for group in ["ungrouped", "retired"] {
+        if let Some(members) = shown.get_mut(group) {
+            name_hosts(members);
+        }
+    }
+    Ok(serde_json::to_string_pretty(&shown)? + "\n")
 }
 
 /// The watches of this machine's own leads. Their locks are host-local
@@ -4068,13 +4097,8 @@ mod status_tests {
         );
     }
 
-    /// `lead-alpha`'s row in `status` on the laptop, whose state dir is `state`:
-    /// idle since a paused stop long ago, and hosted on `host`.
-    fn parked_lead_row(state: &Path, host: Option<&str>, more: &[Value]) -> String {
-        let log = Arc::new(InProcessLog::new(herd_state::fold));
-        let mut lead = record("lead-alpha");
-        lead["role"] = json!("lead");
-        lead["host"] = json!(host);
+    /// The mailbox entry of a paused stop long ago.
+    fn stop_long_ago() -> Value {
         let working = Background {
             subagents: 1,
             ..Default::default()
@@ -4089,11 +4113,26 @@ mod status_tests {
             window: None,
         });
         let long_ago = humantime::parse_rfc3339("2026-12-17T10:00:00Z").unwrap();
-        let stop = serde_json::to_value(Entry::new(long_ago, stopped)).unwrap();
+        serde_json::to_value(Entry::new(long_ago, stopped)).unwrap()
+    }
+
+    /// `status` on the laptop, whose state dir is `state`, with `lead-alpha`
+    /// idle since a paused stop long ago, and hosted on `host`.
+    fn parked_lead_status(
+        state: &Path,
+        host: Option<&str>,
+        more: &[Value],
+        options: Options,
+        format: Format,
+    ) -> String {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let mut lead = record("lead-alpha");
+        lead["role"] = json!("lead");
+        lead["host"] = json!(host);
         let events = [
             json!({"kind": "ledger.member_set", "member": "lead-alpha", "record": lead}),
             json!({"kind": "pane.state", "member": "lead-alpha", "state": "idle"}),
-            json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": stop}),
+            json!({"kind": "mailbox.appended", "member": "lead-alpha", "index": 0, "entry": stop_long_ago()}),
         ];
         for (n, event) in events.iter().chain(more).enumerate() {
             log.append("alpha", &format!("authority:sync-{n}"), event.clone())
@@ -4101,10 +4140,54 @@ mod status_tests {
         }
         let mut joined =
             JoinedAuthority::new(log, state, &[1; 32]).labelled(Some("laptop".to_string()));
+        status(&mut joined, options, format).unwrap().stdout
+    }
+
+    /// `lead-alpha`'s row in [`parked_lead_status`]'s text.
+    fn parked_lead_row(state: &Path, host: Option<&str>, more: &[Value]) -> String {
         let format = Format::Text { color: false };
-        let out = status(&mut joined, Options::default(), format).unwrap();
-        let row = out.stdout.lines().find(|l| l.contains("lead-alpha"));
+        let shown = parked_lead_status(state, host, more, Options::default(), format);
+        let row = shown.lines().find(|l| l.contains("lead-alpha"));
         row.unwrap().to_string()
+    }
+
+    #[test]
+    fn status_json_names_the_host_of_this_machines_members_beside_their_state() {
+        let mut worker = record("lh-1");
+        worker["host"] = json!("laptop");
+        let mut retired = record("lh-2");
+        retired["host"] = json!("laptop");
+        retired["retired"] = json!(true);
+        let mut ungrouped = record("solo");
+        ungrouped["host"] = json!("laptop");
+        ungrouped["herd"] = Value::Null;
+        let more = [
+            json!({"kind": "ledger.member_set", "member": "lh-1", "record": worker}),
+            json!({"kind": "pane.state", "member": "lh-1", "state": "idle"}),
+            json!({"kind": "mailbox.appended", "member": "lh-1", "index": 0, "entry": stop_long_ago()}),
+            json!({"kind": "ledger.member_set", "member": "lh-2", "record": retired}),
+            json!({"kind": "ledger.member_set", "member": "solo", "record": ungrouped}),
+            json!({"kind": "ledger.member_set", "member": "lh-3", "record": record("lh-3")}),
+        ];
+        let options = Options {
+            all: true,
+            ..Options::default()
+        };
+        let state = TempDir::new().unwrap();
+
+        let shown = parked_lead_status(state.path(), Some("laptop"), &more, options, Format::Json);
+
+        let json: Value = serde_json::from_str(&shown).unwrap();
+        let members = json["herds"][0]["members"].as_array().unwrap();
+        let named = |name: &str| members.iter().find(|m| m["name"] == name).unwrap();
+        assert_eq!(named("lead-alpha")["host"], "laptop", "{shown}");
+        assert_eq!(named("lead-alpha")["status"], "idle", "{shown}");
+        assert!(named("lead-alpha")["stalled"].is_u64(), "{shown}");
+        assert_eq!(named("lh-1")["host"], "laptop", "{shown}");
+        assert!(named("lh-1")["stalled"].is_u64(), "{shown}");
+        assert_eq!(named("lh-3").get("host"), None, "{shown}");
+        assert_eq!(json["retired"][0]["host"], "laptop", "{shown}");
+        assert_eq!(json["ungrouped"][0]["host"], "laptop", "{shown}");
     }
 
     #[test]
