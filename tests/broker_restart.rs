@@ -755,7 +755,8 @@ fn file_id(path: &Path) -> (u64, u64) {
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 /// One copy of this build, some 200 MB, that the running tests hard-link their
-/// first install to. It goes once no test holds it.
+/// first install to, or copy where hard links are refused. It goes once no test
+/// holds it.
 struct SharedBuild(tempfile::TempDir);
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
@@ -777,13 +778,67 @@ impl SharedBuild {
 }
 
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+/// Hard-links `source` at `dest`, where no file is yet, or copies it there if
+/// the filesystem refuses hard links, as some FUSE and network mounts do.
+fn linked_or_copied(source: &Path, dest: &Path) {
+    let Err(refused) = fs::hard_link(source, dest) else {
+        return;
+    };
+    let (from, to) = (source.display(), dest.display());
+    // A copy would write over the file already there.
+    assert!(
+        refused.kind() != std::io::ErrorKind::AlreadyExists,
+        "hard-linking {from} to {to}: {refused}"
+    );
+    // By `cp`, as `copied` does, but keeping what it says for the panic.
+    let copy = Command::new("cp").arg(source).arg(dest).output().unwrap();
+    assert!(
+        copy.status.success(),
+        "hard-linking {from} to {to}: {refused}; then copying it: {}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")] // /proc is a filesystem no other can hard-link from
+#[test]
+fn an_install_is_copied_where_its_hard_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, dest) = (Path::new("/proc/version"), dir.path().join("loopherd"));
+    assert!(fs::hard_link(source, &dest).is_err());
+
+    linked_or_copied(source, &dest);
+
+    assert_eq!(fs::read(&dest).unwrap(), fs::read(source).unwrap());
+}
+
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
+#[test]
+fn an_install_that_can_be_neither_linked_nor_copied_names_its_paths_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, dest) = (dir.path().join("missing"), dir.path().join("loopherd"));
+    let refused = fs::hard_link(&source, &dest).unwrap_err().to_string();
+
+    let panic = std::panic::catch_unwind(|| linked_or_copied(&source, &dest)).unwrap_err();
+
+    let said = panic.downcast_ref::<String>().unwrap();
+    for part in [
+        source.to_str().unwrap(),
+        dest.to_str().unwrap(),
+        &refused,
+        "cp: ",
+    ] {
+        assert!(said.contains(part), "no {part:?} in {said:?}");
+    }
+}
+
+#[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 impl World {
     /// Puts this build as `loopherd` on the broker's PATH, where none is yet,
     /// and returns its path.
     fn install(&self) -> std::path::PathBuf {
         let installed = self.root.path().join("bin/loopherd");
         let build = self.first_build.get_or_init(SharedBuild::get);
-        fs::hard_link(build.path(), &installed).unwrap();
+        linked_or_copied(&build.path(), &installed);
         installed
     }
 
