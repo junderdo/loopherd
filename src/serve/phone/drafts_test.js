@@ -53,9 +53,12 @@ function tab(localStorage) {
     clearTimeout() {},
   });
   vm.runInContext(script, page);
+  const herd = (name, members) => ({ name, paused: null, queue: { templates: [], max: null }, members, mailbox: [] });
   return {
     type: (key, text) => page.setDraft(key, { text }),
-    show: (...members) => page.render([{ name: "alpha", paused: null, queue: { templates: [], max: null }, members, mailbox: [] }]),
+    show: (...members) => page.render([herd("alpha", members)]),
+    /** Renders a poll that lacks alpha, the herd every draft here is for. */
+    miss: () => page.render([herd("beta", [])]),
     async send(key, { replyLost = false } = {}) {
       online = !replyLost;
       const from = sent.length;
@@ -149,6 +152,27 @@ test("a render drops a gone member's drafts from storage", () => {
   assert.deepEqual(storage.drafts(), {});
 });
 
+test("a member's drafts survive a poll that lacks its herd", () => {
+  const storage = browser();
+  const page = tab(storage);
+  page.show(quiet);
+  page.type(TELL, "rebase first");
+  page.type(ANSWER, "yes");
+  page.miss();
+  page.show(quiet);
+  assert.deepEqual(storage.drafts(), { [TELL]: { text: "rebase first" }, [ANSWER]: { text: "yes" } });
+});
+
+test("an answer resent after a poll that lacked its herd reuses its write ID", async () => {
+  const page = tab(browser());
+  page.show(asking("q1"));
+  page.type(ANSWER, "yes");
+  const first = await page.send(ANSWER, { replyLost: true });
+  page.miss();
+  page.show(asking("q1"));
+  assert.equal(await page.send(ANSWER), first);
+});
+
 test("an answer resent to the question it was sent for reuses its write ID", async () => {
   const page = tab(browser());
   page.show(asking("q1"));
@@ -181,6 +205,13 @@ test("an old page's answer draft keeps its write ID for the question it was sent
   assert.equal(await page.send(ANSWER, { replyLost: true }), "phone-old-1");
   page.show(asking("q2"));
   assert.notEqual(await page.send(ANSWER), "phone-old-1");
+});
+
+test("an old page's answer draft keeps its write ID though the first poll lacks its herd", async () => {
+  const { page } = upgraded("merge?");
+  page.miss();
+  page.show(asking("q1"));
+  assert.equal(await page.send(ANSWER), "phone-old-1");
 });
 
 test("an old page's answer draft loses its write ID under another question", async () => {
