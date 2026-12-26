@@ -3311,7 +3311,8 @@ fn plugin_links_enabled_into_an_isolated_herdr_home() {
 
 /// A herdr server of its own, run with a throwaway home so a plugin linked
 /// through it registers there, unlike through the dev server, which runs as
-/// the human. Its panes find the built `loopherd` first on `PATH`. Stopped on drop.
+/// the human. Its panes run the built `loopherd`, first on `PATH` and, over a
+/// `.bashrc` that puts another ahead of it, as a bash function. Stopped on drop.
 struct IsolatedServer {
     home: tempfile::TempDir,
     socket: PathBuf,
@@ -3332,12 +3333,19 @@ impl IsolatedServer {
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_loopherd"), bin.join("loopherd")).unwrap();
+        // Bash imports this as a function, which wins over any `PATH`.
+        // Finding it by name keeps its argv as typed, which tests match.
+        let function = format!(
+            "() {{ PATH='{}':\"$PATH\" command loopherd \"$@\"; }}",
+            bin.display()
+        );
         let path = std::env::join_paths(
             std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
         let env: Vec<(String, std::ffi::OsString)> = [
             ("PATH", path),
+            ("BASH_FUNC_loopherd%%", function.into()),
             (
                 "LOOPHERD_CONFIG_DIR",
                 home.path().join("loopherd-config").into(),
@@ -3531,6 +3539,62 @@ impl Drop for IsolatedServer {
         let _ = self.server.kill();
         let _ = self.server.wait();
     }
+}
+
+#[test]
+fn an_isolated_servers_panes_run_the_built_loopherd_over_one_bashrc_puts_first() {
+    if !live_enabled() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let installed = home.path().join("installed");
+    std::fs::create_dir(&installed).unwrap();
+    let other = installed.join("loopherd");
+    std::fs::write(&other, "#!/bin/sh\necho installed\n").unwrap();
+    let runnable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&other, runnable).unwrap();
+    std::fs::write(
+        home.path().join(".bashrc"),
+        format!("export PATH=\"{}:$PATH\"\n", installed.display()),
+    )
+    .unwrap();
+    let server = IsolatedServer::start_with(&[
+        ("HOME", home.path().as_os_str()),
+        ("SHELL", "/bin/bash".as_ref()),
+    ]);
+    server.ok(&[
+        "workspace",
+        "create",
+        "--cwd",
+        home.path().to_str().unwrap(),
+    ]);
+
+    server.ok(&[
+        "pane",
+        "run",
+        "w1:p1",
+        "which loopherd > onpath; loopherd --version > ran; touch finished",
+    ]);
+
+    let given_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !home.path().join("finished").exists() {
+        assert!(
+            std::time::Instant::now() < given_up,
+            "the pane ran no command"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let read = |file: &str| std::fs::read_to_string(home.path().join(file)).unwrap();
+    assert_eq!(
+        read("onpath").trim(),
+        other.to_str().unwrap(),
+        "the pane never read .bashrc"
+    );
+    let built = Command::new(env!("CARGO_BIN_EXE_loopherd"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(read("ran"), String::from_utf8_lossy(&built.stdout));
 }
 
 /// Waits for `child` to exit by `deadline`; past it, kills and reaps it and returns `None`.
