@@ -12173,46 +12173,154 @@ fn herd_upgrade_has_a_batch_herds_older_grill_prompt_leave_batch_tasks_as_inits_
     );
 }
 
+/// Init's flags for each tracker whose batch grill is worded its own way, and
+/// the grill-batch prompt it wrote there before `grill-batch-non-answers`.
+const BEFORE_NON_ANSWERS: [(&[&str], &str); 2] = [
+    (
+        &[],
+        include_str!("fixtures/upgrade/github-grill-batch-prompt-before-non-answers.md"),
+    ),
+    (
+        &["--tracker", "local"],
+        include_str!("fixtures/upgrade/local-grill-batch-prompt-before-non-answers.md"),
+    ),
+];
+
+/// A herd up to date but for its grill-batch prompt, which holds `prompt`;
+/// and that prompt as init writes it now.
+fn grill_batch_herd(tracker: &[&str], prompt: &str) -> (Fixture, String) {
+    let fixture = Fixture::new(&["acme"]);
+    let with = [
+        "--with",
+        "groom",
+        "--with",
+        "wayfinding",
+        "--with",
+        "grill-batch",
+    ];
+    assert_ok(&fixture.init(&[tracker, &with].concat()));
+    let current = grill_batch_prompt(&fixture);
+    fs::write(fixture.herds().join("widgets-grill-batch.md"), prompt).unwrap();
+    (fixture, current)
+}
+
+#[track_caller]
+fn assert_only_non_answers_is_offered(fixture: &Fixture) {
+    let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    assert_ok(&listed);
+    assert!(
+        text(&listed.stdout).contains("widgets: 1 new feature: grill-batch-non-answers\n"),
+        "{}",
+        text(&listed.stdout)
+    );
+}
+
 #[test]
 fn herd_upgrade_rewords_an_older_grill_batch_prompt_to_inits_now() {
-    let trackers: [(&[&str], &str); 2] = [
-        (&[], "github-grill-batch-prompt-before-non-answers.md"),
-        (
-            &["--tracker", "local"],
-            "local-grill-batch-prompt-before-non-answers.md",
-        ),
-    ];
-    for (tracker, older) in trackers {
-        let fixture = Fixture::new(&["acme"]);
-        let with = [
-            "--with",
-            "groom",
-            "--with",
-            "wayfinding",
-            "--with",
-            "grill-batch",
-        ];
-        assert_ok(&fixture.init(&[tracker, &with].concat()));
-        let current = grill_batch_prompt(&fixture);
-        let older = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/upgrade")
-            .join(older);
-        fs::copy(older, fixture.herds().join("widgets-grill-batch.md")).unwrap();
-        let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+    for (tracker, older) in BEFORE_NON_ANSWERS {
+        let (fixture, current) = grill_batch_herd(tracker, older);
+        assert_only_non_answers_is_offered(&fixture);
 
         let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
             return;
         };
 
         assert_ok(&out);
-        assert!(
-            text(&listed.stdout).contains("widgets: 1 new feature: grill-batch-non-answers\n"),
-            "{}",
-            text(&listed.stdout)
-        );
         assert_eq!(grill_batch_prompt(&fixture), current);
         let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
         assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
+    }
+}
+
+#[test]
+fn herd_upgrade_shows_a_hand_edited_grill_batch_prompt_the_non_answers_wording_and_leaves_it() {
+    let [(github, github_older), (local, local_older)] = BEFORE_NON_ANSWERS;
+    let no_answer = (
+        "- **No answer after it:** comment",
+        "- **Silence:** comment",
+    );
+    let closing = ("to take a question back out.\"", "to reopen one.\"");
+    let github_report = "reply there with accept all, an override by number \
+                         (3: <your answer>) or discuss <n>, then tell the shepherd";
+    let local_report = "no recognized answer to round <k> in {path} on {branch}; answer with";
+    let github_place = "in place of its batch's closing words and its No answer branch";
+    let local_place = "in place of its No answer branch";
+    for (tracker, older, (was, mine), place, report) in [
+        (github, github_older, no_answer, github_place, github_report),
+        (github, github_older, closing, github_place, github_report),
+        (local, local_older, no_answer, local_place, local_report),
+    ] {
+        assert_eq!(older.matches(was).count(), 1, "{was}");
+        let edited = older.replace(was, mine);
+        let (fixture, _) = grill_batch_herd(tracker, &edited);
+        let herd = fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap();
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        let prompt = fixture.herds().join("widgets-grill-batch.md");
+        let prompt = prompt.display();
+        assert!(
+            shown.contains(&format!(
+                "Not applied: a sentence it rewords is not in {prompt}. \
+                 It belongs in {prompt}, {place}:"
+            )),
+            "{shown}"
+        );
+        assert!(shown.contains(report), "{shown}");
+        assert!(!shown.contains("Apply?"), "{shown}");
+        assert_eq!(grill_batch_prompt(&fixture), edited);
+        assert_eq!(
+            fs::read_to_string(fixture.herds().join("widgets.toml")).unwrap(),
+            herd
+        );
+        assert_only_non_answers_is_offered(&fixture);
+    }
+}
+
+#[test]
+fn a_no_to_grill_batch_non_answers_declines_it_and_upgrade_stops_offering_it() {
+    for (tracker, older) in BEFORE_NON_ANSWERS {
+        let (fixture, _) = grill_batch_herd(tracker, older);
+        assert_only_non_answers_is_offered(&fixture);
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "n\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        assert_eq!(grill_batch_prompt(&fixture), older);
+        let declined = &herd_toml(&fixture)["declined"];
+        let declined: Vec<_> = (declined.as_array().unwrap().iter())
+            .filter_map(|id| id.as_str())
+            .collect();
+        assert_eq!(declined, ["grill-batch-non-answers"]);
+        let again = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+        assert_eq!(text(&again.stdout), "herd widgets is up to date\n");
+    }
+}
+
+#[test]
+fn herd_upgrade_offers_no_non_answers_wording_to_a_herd_whose_tracker_doc_cant_be_read() {
+    for (tracker, older) in BEFORE_NON_ANSWERS {
+        let (fixture, _) = grill_batch_herd(tracker, older);
+        assert_only_non_answers_is_offered(&fixture);
+        // Not UTF-8, so it fails to read whoever runs the test.
+        let doc = fixture.repo().join("docs/agents/issue-tracker.md");
+        fs::write(&doc, b"# Issue tracker: \xff\n").unwrap();
+
+        let out = fixture.loopherd(&["herd", "upgrade", "widgets"]);
+
+        assert_ok(&out);
+        assert!(
+            !text(&out.stdout).contains("grill-batch-non-answers"),
+            "{}",
+            text(&out.stdout)
+        );
+        assert_eq!(grill_batch_prompt(&fixture), older);
     }
 }
 
