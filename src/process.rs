@@ -635,12 +635,14 @@ mod os {
 
 /// argv from a `KERN_PROCARGS2` buffer: `argc` as a native `int`, the exec
 /// path, NUL padding, then `argc` NUL-terminated arguments and the environment.
+/// XNU's `exec_extract_strings` pads a 64-bit process's path, with its NUL, to
+/// a multiple of 8 bytes, so a NUL past that is an empty argument.
 #[cfg(any(target_os = "macos", test))]
 fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let (argc, rest) = buf.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
-    let after_exec = &rest[rest.iter().position(|b| *b == 0)?..];
-    let args = &after_exec[after_exec.iter().position(|b| *b != 0)?..];
+    let exec_len = rest.iter().position(|b| *b == 0)?;
+    let args = rest.get((exec_len + 1).next_multiple_of(8)..)?;
     let args: Vec<String> = args
         .split_inclusive(|b| *b == 0)
         .map_while(|a| a.strip_suffix(&[0]))
@@ -2311,7 +2313,7 @@ mod tests {
     fn procargs2(argc: i32, exec: &str, rest: &[&str]) -> Vec<u8> {
         let mut buf = argc.to_ne_bytes().to_vec();
         buf.extend_from_slice(exec.as_bytes());
-        buf.extend_from_slice(&[0; 5]);
+        buf.resize(4 + (exec.len() + 1).next_multiple_of(8), 0);
         for arg in rest {
             buf.extend_from_slice(arg.as_bytes());
             buf.push(0);
@@ -2342,11 +2344,30 @@ mod tests {
     }
 
     #[test]
+    fn procargs2_keeps_an_empty_argv0_after_any_padding() {
+        let rest = ["", "/bin/x", "broker", "lead-h"];
+        for exec in (1..=16).map(|n| "x".repeat(n)) {
+            assert_eq!(
+                parse_procargs2(&procargs2(3, &exec, &rest)),
+                Some(rest[..3].iter().map(|a| a.to_string()).collect()),
+                "exec path of {} bytes",
+                exec.len()
+            );
+        }
+        assert_eq!(
+            parse_procargs2(&procargs2(2, "/bin/x", &["", "", "HOME=/"])),
+            Some(vec![String::new(); 2])
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_childs_empty_args_are_read_as_it_was_given_them() {
-        let args = ["-c", "echo up; read line", "", "broker", "lead-h", ""];
+        use std::os::unix::process::CommandExt;
+        let args = ["", "-c", "echo up; read line", "", "broker", "lead-h", ""];
         let mut child = std::process::Command::new("sh")
-            .args(args)
+            .arg0(args[0])
+            .args(&args[1..])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2359,7 +2380,7 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(read.unwrap()[1..], args);
+        assert_eq!(read.unwrap(), args);
     }
 
     #[test]
