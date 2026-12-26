@@ -20,6 +20,7 @@ use crate::herd_log::{
     Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
     herd_log_conformance,
 };
+use crate::host_loop::requests::Writer;
 use crate::keeper::{Keeper, Roster};
 use crate::ledger::AgentRecord;
 use crate::platform;
@@ -2769,6 +2770,133 @@ fn a_devices_runner_ids_publish_only_the_kinds_its_runner_writes() {
     }
 }
 
+/// IDs that end as a publisher's do, whichever device they name, if any.
+const PUBLISHERS_IDS: [&str; 9] = [
+    "evil-sync-1",
+    "evil-adopt-1",
+    "laptop-sync-9",
+    "laptop-adopt-9",
+    "desk-sync-1",
+    "desk-adopt-1",
+    "sync-1",
+    "xsync-1",
+    "-sync-1",
+];
+
+#[test]
+fn no_operators_write_makes_a_device_a_herds_publisher() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
+    let _follow = hosting(&laptop, "alpha");
+    let token = paired(&running, dir.path(), Some("alice"), "desk");
+    let operator = client(&running, &token);
+    let before = written(&*log, "alpha");
+
+    for id in PUBLISHERS_IDS {
+        let sent = operator.append("alpha", id, request("tell"));
+        assert_eq!(
+            crate::host_loop::requests::publisher_of(&*log, "alpha"),
+            Ok(Writer::Device("laptop".into())),
+            "after a tell sent as {id}"
+        );
+        assert_forbidden(sent);
+        let wait = json!({"kind": "wait.cleared", "member": "ann"});
+        assert_forbidden(operator.append("alpha", id, wait));
+    }
+    assert_eq!(written(&*log, "alpha"), before);
+}
+
+#[test]
+fn no_owners_write_but_its_own_state_goes_under_a_publishers_id() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop
+        .append("alpha", "laptop-adopt-1", defined.clone())
+        .unwrap();
+    let desk = paired(&running, dir.path(), None, "desk");
+    let desk = client(&running, &desk);
+
+    for id in PUBLISHERS_IDS {
+        for body in [
+            request("add"),
+            json!({"kind": "request.done", "request": 1}),
+            json!({"kind": "a.kind.added.later"}),
+            json!({"no": "kind"}),
+            json!("text"),
+        ] {
+            assert_forbidden(desk.append("alpha", id, body));
+        }
+        if !id.starts_with("desk-") {
+            assert_forbidden(desk.append("alpha", id, defined.clone()));
+        }
+    }
+    assert_eq!(written(&*log, "alpha"), 1);
+}
+
+#[test]
+fn a_second_owners_device_takes_a_herd_over_by_publishing_its_state() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let desk = paired(&running, dir.path(), None, "desk");
+    let (laptop, desk) = (client(&running, TOKEN), client(&running, &desk));
+    let publisher = || crate::host_loop::requests::publisher_of(&*log, "alpha").unwrap();
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    let paused = json!({"kind": "paused.set", "since": "T1", "reason": null});
+
+    laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
+    laptop
+        .append("alpha", "laptop-sync-2", paused.clone())
+        .unwrap();
+    assert_eq!(publisher(), Writer::Device("laptop".into()));
+
+    desk.append("alpha", "desk-sync-3", paused).unwrap();
+    assert_eq!(publisher(), Writer::Device("desk".into()));
+}
+
+#[test]
+fn a_device_named_like_a_publishing_id_keeps_every_id_its_clients_make() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let token = paired(&running, dir.path(), None, "my-sync");
+    let device = client(&running, &token);
+    let mut made = crate::host_loop::requests::WriteIds::new("my-sync");
+
+    // A client's random part is hex, so it may be all digits.
+    for id in [made.next_id(), "my-sync-12345678-0001".into()] {
+        let sent = device.append(
+            "alpha",
+            &id,
+            json!({"kind": "wait.cleared", "member": "ann"}),
+        );
+        assert!(sent.is_ok(), "{id}: {sent:?}");
+    }
+    for name in [
+        "done",
+        "reservation",
+        "shepherd-claimed",
+        "shepherd-replied",
+        "pane",
+        "handoff",
+    ] {
+        let id = Writer::Device("my-sync".into()).id(&format!("{name}-4"));
+        let body = match name {
+            "pane" => json!({"kind": "pane.state", "member": "ann", "state": "idle"}),
+            "handoff" => json!({"kind": "handoff.set_aside", "member": "ann"}),
+            _ => json!({"kind": "request.done", "request": 1}),
+        };
+        let sent = device.append("alpha", &id, body);
+        assert!(sent.is_ok(), "{id}: {sent:?}");
+    }
+    let state = json!({"kind": "herd.removed"});
+    let published = device.append("alpha", "my-sync-sync-9", state);
+    assert!(published.is_ok(), "{published:?}");
+}
+
 #[test]
 fn a_write_of_any_kind_sent_right_after_its_device_is_revoked_is_refused() {
     for body in [
@@ -3527,6 +3655,18 @@ fn serve_passes_the_conformance_check_that_no_device_messages_the_shepherd() {
     let (_log, running) = served_log(dir.path());
     let phone = paired(&running, dir.path(), Some("alice"), "phone");
     crate::herd_log::conformance::a_message_to_the_shepherd_is_refused_from_every_device(
+        &client(&running, TOKEN),
+        "laptop",
+        &client(&running, &phone),
+    );
+}
+
+#[test]
+fn serve_passes_the_conformance_check_on_the_ids_that_name_a_publisher() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "phone");
+    crate::herd_log::conformance::an_id_naming_a_publisher_is_refused_but_for_its_devices_own_state(
         &client(&running, TOKEN),
         "laptop",
         &client(&running, &phone),

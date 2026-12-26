@@ -625,16 +625,28 @@ impl Writer {
     /// runner's `pane-<seq>` for `pane.state` and `handoff-<seq>` for
     /// `handoff.` kinds, for a member on another machine.
     pub fn writes_state_as(&self, write_id: &str, kind: &str) -> bool {
+        if let Some(prefix) = publisher(write_id) {
+            return prefix == self.id("");
+        }
         let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
         numbered.len() < write_id.len()
             && [
-                ("adopt-", true),
-                ("sync-", true),
                 ("pane-", kind == "pane.state"),
                 ("handoff-", kind.starts_with("handoff.")),
             ]
             .iter()
             .any(|(name, allowed)| *allowed && self.id(name) == numbered)
+    }
+
+    /// Why this writer may not write an event of `kind` as `write_id`, if the
+    /// ID ends as a publisher's: a herd's publisher is read from write IDs
+    /// alone, so only its own state events go under one (D505).
+    pub fn refused_as_publisher(&self, write_id: &str, kind: &str) -> Option<&'static str> {
+        let own_state =
+            || crate::herd_state::is_published(kind) && self.writes_state_as(write_id, kind);
+        (publisher(write_id).is_some() && !own_state()).then_some(
+            "only a herd's state is written as adopt-<n> or sync-<n>, under its publisher's own name",
+        )
     }
 
     /// The writer that published the event written as `write_id`, `None` for any other event.

@@ -383,6 +383,14 @@ the `handoff.` kinds, for a member another machine hosts. It is `forbidden` too
 when the authority publishes the herd itself: it defines the herd, or the log
 holds an event it published.
 
+The reverse holds too, as a herd's publisher is read from write IDs alone
+([D505](decisions/D505.md)). A socket write whose ID ends in `adopt-<n>` or
+`sync-<n>` is `forbidden`, from an owner's device or an operator's, unless the
+ID is the sending device's own `<device>-adopt-<n>` or `<device>-sync-<n>` and
+the kind is one of those above. Only the ending counts, so `sync-1`, `xsync-1`
+and `-sync-1` are refused as well. A phone's request under such an ID is
+`forbidden` whatever it names.
+
 - **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
   events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
   pass numbers its events on from the last `seq` its snapshot held, so an ID
@@ -897,6 +905,9 @@ socket that never reads:
 {"type": "write", "write_id": "laptop-7f3c9a1e-0005", "body": {"kind": "…"}}
 ```
 
+An ID ending in `adopt-<n>` or `sync-<n>` is only for a publisher's own state
+events ([Herd state](#herd-state)).
+
 The server answers each write with
 `{"type": "ack", "write_id": "…", "seq": 43, "duplicate": false}` or an
 error naming the `write_id`. The writer also receives its own event on the
@@ -1102,7 +1113,7 @@ either.
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
 | `bad_write_id` | | frame, socket stays open | Write ID empty, too long, not printable ASCII, or starting with `authority:` |
 | `write_id_reused` | | frame, socket stays open | Write ID applied before with a different body |
-| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event the authority doesn't take from that device ([Messages to the shepherd](#messages-to-the-shepherd)), or one of a herd's state from a device that isn't its publisher |
+| `forbidden` | 403 | frame, socket stays open | A `request` whose verb, or an event whose kind, the device's person's role doesn't allow, a phone's token on a path outside `/v1/phone/`, a `shepherd_tell` or `shepherd_withdraw` from anything but an owner's phone, a socket write of a `shepherd.` event the authority doesn't take from that device ([Messages to the shepherd](#messages-to-the-shepherd)), one of a herd's state from a device that isn't its publisher, or anything else under a write ID ending in `adopt-<n>` or `sync-<n>`, from the phone page too ([Herd state](#herd-state)) |
 | `host_not_connected` | | frame naming the `write_id`, socket stays open | A `request` addressed to a `host` that isn't connected to the herd, or to no host while the device that publishes the herd isn't; carries `host`, and `out_of_date: true` when that host looks out of date ([Host states](#host-states)) |
 | `quota_exceeded` | 403 | frame naming the `write_id`, socket stays open | The write, the socket being opened or the device being paired would go over a cap; not retried. A pairing code refused this way isn't spent |
 | `rate_limited` | 429 | frame naming the `write_id`, socket stays open | Writes, or a client's pairing attempts, come faster than the authority takes them; carries `retry_after_ms`, and the write is sent again under its write ID after it |
@@ -1142,13 +1153,15 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. Three more
+The test is skipped unless both are set, and fails if only one is. Four more
 checks use an owner's device and an operator's. One asserts that the
 authority stamps an owner's `request.done` with its device's `actor` and
 refuses an operator's, without which a host's answers count for nothing
 (D334). Another asserts that a `shepherd.message` and a `shepherd.withdrawn`
 are `forbidden` from both, though the owner's publishes the herd
-([D501](decisions/D501.md)). The last asserts that both get the same
+([D501](decisions/D501.md)). A third asserts that a write ID ending in
+`adopt-<n>` or `sync-<n>` is `forbidden` from both, except the owner's own on a
+herd's state ([D505](decisions/D505.md)). The last asserts that both get the same
 [people list](#the-people-list), with its fields and no others, and that each
 one's `you` is on it in their role, the owner's with the ID the authority
 stamps as `actor.person` (D496). They need two more variables, and fail when
