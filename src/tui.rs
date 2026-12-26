@@ -3419,6 +3419,49 @@ max = 3
     }
 
     #[test]
+    fn a_pr_a_fed_again_name_linked_in_an_earlier_run_leaves_its_reviewer_to_the_current_linker() {
+        let mut ledger = ledger();
+        let mut lead = entry("lead", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert(lead.name.clone(), lead);
+        ledger.0.get_mut("b").unwrap().created = "2026-11-02T00:00:00Z".into();
+        let herdr = herdr().with_raw_agent(agent(Some("lead"), "w1:plead", AgentStatus::Idle));
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        let link = || done("https://github.com/o/r/pull/900");
+        post_at(mail.path(), "b", "2026-11-01T09:00:00Z", link());
+        let start = Body::Start { resumed: false };
+        post_at(mail.path(), "b", "2026-11-02T00:00:01Z", start);
+        post(mail.path(), "a", link());
+        post(
+            mail.path(),
+            "lead",
+            Body::SubagentStart(report::Subagent {
+                id: "r1".into(),
+                agent_type: "reviewer".into(),
+                description: Some("Review PR 900".into()),
+                session: Some("sess-lead".into()),
+                meta: None,
+            }),
+        );
+
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let rows = text(&render_at(&app, now, 120, 30));
+
+        let row = |start: &str| {
+            rows.iter()
+                .find(|r| r.starts_with(start))
+                .unwrap_or_else(|| panic!("{start} in {rows:#?}"))
+        };
+        assert!(
+            row("↳ reviewer").starts_with("↳ reviewer  Review PR 900 → a  0s"),
+            "{rows:#?}"
+        );
+        assert!(row("⠋ a").contains(" · reviewer running "), "{rows:#?}");
+        assert!(!row("⚠ b").contains("reviewer running"), "{rows:#?}");
+    }
+
+    #[test]
     fn a_reviewers_sub_row_and_its_members_mark_go_once_its_subagent_stop_lands() {
         let mut ledger = ledger();
         let mut lead = entry("lead", Some("prs"));
