@@ -56,6 +56,42 @@ pub fn long_paths_enabled() -> Option<bool> {
     }
 }
 
+/// Points this process's stderr, and that of children it starts later, at the
+/// null device, closing what it was open on. Call while no other thread writes
+/// to stderr or starts a child.
+pub fn silence_stderr() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let null = OpenOptions::new().write(true).open("/dev/null")?;
+        // SAFETY: `null` is open, and dup2 leaves descriptor 2 open whether or not it fails.
+        match unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+        let null = OpenOptions::new().write(true).open("NUL")?;
+        // SAFETY: `null` is open, and stays so once it is the std handle. The old
+        // handle is closed once, after nothing can look it up any more.
+        unsafe {
+            let old = GetStdHandle(STD_ERROR_HANDLE);
+            if SetStdHandle(STD_ERROR_HANDLE, null.as_raw_handle()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = null.into_raw_handle();
+            if !old.is_null() && old != INVALID_HANDLE_VALUE {
+                CloseHandle(old);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// This process's parent; on Windows `None` once it has ended.
 pub fn parent_id() -> Option<u32> {
     #[cfg(unix)]

@@ -1157,6 +1157,88 @@ fn a_broker_that_fails_at_start_says_why_to_whoever_started_it() {
     );
 }
 
+/// Waits until `done` returns None, failing with what it last returned after 10s.
+fn wait_until_none(mut done: impl FnMut() -> Option<String>) {
+    let given_up = Instant::now() + Duration::from_secs(10);
+    while let Some(left) = done() {
+        assert!(Instant::now() < given_up, "{left}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What process `pid`'s stderr is open on.
+#[cfg(target_os = "linux")] // /proc
+fn stderr_of(pid: u32) -> std::path::PathBuf {
+    fs::read_link(format!("/proc/{pid}/fd/2")).unwrap()
+}
+
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn a_started_broker_lets_go_of_its_start_errors_file_once_it_serves() {
+    let world = World::new();
+    drop(world.broker());
+    let started = stdout(&world.run(None, &["broker-restart", "lead-k"]));
+    let pid = pid_in(&started, "\n");
+    let dir = world.config().canonicalize().unwrap().join("broker");
+
+    wait_until_none(|| {
+        let unnamed: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+            .filter(|file| file.starts_with(&dir) && file.to_string_lossy().ends_with(" (deleted)"))
+            .collect();
+        (!unnamed.is_empty()).then(|| format!("the broker still has {unnamed:?} open"))
+    });
+
+    assert_eq!(stderr_of(pid), Path::new("/dev/null"));
+    assert!(world.serving());
+}
+
+/// An open one shows there only on Windows, where it is deleted as its last handle closes.
+#[test]
+fn a_serving_broker_leaves_no_start_errors_file_in_its_dir() {
+    let world = World::new();
+    drop(world.broker());
+    stdout(&world.run(None, &["broker-restart", "lead-k"]));
+
+    wait_until_none(|| {
+        let left: Vec<_> = fs::read_dir(world.config().join("broker"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        (!left.is_empty()).then(|| format!("{left:?} left in the broker's dir"))
+    });
+
+    assert!(world.serving());
+}
+
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn a_broker_run_by_hand_keeps_its_stderr_once_it_serves() {
+    let world = World::new();
+    drop(world.broker());
+    // Left by the killed broker, it would pass for the next one's.
+    let _ = fs::remove_file(world.config().join("broker/lead-k.pid"));
+    let log = world.root.path().canonicalize().unwrap().join("said");
+    let mut broker = world
+        .loopherd(None, &["broker", "lead-k"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    wait_recorded(&world.config(), "lead-k");
+    // Answered only once it takes requests, past where a started one lets go of its stderr.
+    let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
+    let stderr = stderr_of(broker.id());
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+
+    assert_eq!(stdout(&read), "served\n");
+    assert_eq!(stderr, log);
+}
+
 #[cfg(unix)] // a broker follows a reinstall by exec, only on Unix
 #[test]
 fn an_install_that_exits_at_once_is_noted_once_and_the_old_broker_serves_until_the_next_install() {

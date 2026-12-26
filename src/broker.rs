@@ -1689,6 +1689,9 @@ pub struct Host<'a> {
     /// a request still running [`LEASH_GRACE`] later makes [`serve`] exit the process, with
     /// status [`LEASH_ABANDONED`].
     pub leash: Option<u32>,
+    /// Whether its stderr is the [`errors_file`] its starter reads, which it
+    /// lets go of once it serves.
+    pub start_errors: bool,
     /// The `PATH` the broker took on from its lead's launch record as it
     /// started. It pays off a restart owed for that `PATH`, or for none named.
     pub path: Option<String>,
@@ -1794,6 +1797,11 @@ pub fn serve<A: Authority + Clone + Send>(
         host,
         paths,
     };
+    // Nothing past here fails a start, and what it and its children say over
+    // days would pile up in a file nobody can read. Before any lane starts a child.
+    if host.start_errors {
+        let _ = crate::platform::silence_stderr();
+    }
     let broker_stopping = AtomicBool::new(false);
     let notes = HeldNotes::new(replies.clone());
     std::thread::scope(|scope| {
@@ -3659,6 +3667,19 @@ pub fn leave_callers_dir(paths: &Paths, lead: &str) -> Result<()> {
     std::env::set_current_dir(&dir).with_context(|| format!("enter {}", dir.display()))
 }
 
+/// Set for a broker whose stderr is its starter's [`errors_file`], not one a person gave it.
+const START_ERRORS_ENV: &str = "LOOPHERD_BROKER_START_ERRORS";
+
+/// Whether this broker's stderr is its starter's [`errors_file`], as
+/// [`START_ERRORS_ENV`] says, which this removes so nothing it starts sees it.
+/// Call before any thread starts.
+pub fn says_start_errors() -> bool {
+    let set = std::env::var_os(START_ERRORS_ENV).is_some();
+    // SAFETY: no thread runs yet to read the environment.
+    unsafe { std::env::remove_var(START_ERRORS_ENV) };
+    set
+}
+
 /// Starts `loopherd broker <lead>` detached and waits until it, or another, serves.
 fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
     let said = errors_file(paths);
@@ -3667,6 +3688,7 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
     command
         .args(["broker", lead])
         .env_remove("HERDR_PANE_ID")
+        .env(START_ERRORS_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(stderr.map_or_else(std::process::Stdio::null, Into::into));
@@ -3688,6 +3710,7 @@ fn spawn(paths: &Paths, lead: &str, exe: &Path) -> Result<Started> {
 /// An unnamed file for a broker's stderr, as a pipe would break its writes once
 /// its starter exits. It is beside the broker's lock, not in the temp dir: a
 /// full disk under it panics the broker's warnings, and that one stops it anyway.
+/// The broker lets go of it once it serves.
 /// None if it can't be made, which costs only the reason a start failed.
 fn errors_file(paths: &Paths) -> Option<std::fs::File> {
     let dir = dir(paths);
@@ -5621,6 +5644,7 @@ mod tests {
             lfs: &crate::lfs_lock::GitLfs,
             follow: None,
             leash: None,
+            start_errors: false,
             path: None,
             elsewhere: None,
             reserve: None,
@@ -15063,6 +15087,7 @@ mod windows_tests {
                 gates: &MemGates::default(),
                 follow: None,
                 leash: None,
+                start_errors: false,
                 path: None,
                 elsewhere: None,
                 reserve: None,
