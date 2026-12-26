@@ -4467,14 +4467,22 @@ const RECORD_READ_SIZE: usize = 64 * 1024;
 /// The record for its ASCII lines alone: bytes that aren't UTF-8 can only sit
 /// in other lines, so they are replaced rather than read again.
 fn read_ascii_lines(read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
-    let bytes = read_until_agreed(read, |_| true)?;
+    let bytes = read_until_agreed(&mut crate::watch::RealClock::start(), read, |_| true)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The record as text, `None` if it still isn't UTF-8 at [`RECORD_GIVEN_UP`]:
 /// a read torn inside a multibyte character, as of a non-ASCII path, isn't.
 fn read_until_settled(read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
-    let bytes = read_until_agreed(read, |bytes| std::str::from_utf8(bytes).is_ok())?;
+    read_until_settled_on(&mut crate::watch::RealClock::start(), read)
+}
+
+/// As [`read_until_settled`], timed by `clock`.
+fn read_until_settled_on(
+    clock: &mut dyn crate::watch::Clock,
+    read: impl FnMut() -> Option<Vec<u8>>,
+) -> Option<String> {
+    let bytes = read_until_agreed(clock, read, |bytes| std::str::from_utf8(bytes).is_ok())?;
     String::from_utf8(bytes).ok()
 }
 
@@ -4483,24 +4491,25 @@ fn read_until_settled(read: impl FnMut() -> Option<Vec<u8>>) -> Option<String> {
 /// through the new record, alike for as long as the writer stalls. Past
 /// [`RECORD_SETTLES_WITHIN`] two agreeing back-to-back usable reads suffice,
 /// whole or not, with a millisecond between pairs; past [`RECORD_GIVEN_UP`]
-/// the last read does, unchecked.
+/// the last read does, unchecked. `clock` times the bounds.
 fn read_until_agreed(
+    clock: &mut dyn crate::watch::Clock,
     mut read: impl FnMut() -> Option<Vec<u8>>,
     usable: fn(&[u8]) -> bool,
 ) -> Option<Vec<u8>> {
-    let started = Instant::now();
+    let started = clock.elapsed();
     let mut text = read()?;
     loop {
         let again = read()?;
         // An older broker's record is one unterminated line, as `300`.
         let whole = again.ends_with(b"\n") || !again.contains(&b'\n');
-        let waited = started.elapsed();
+        let waited = clock.elapsed().saturating_sub(started);
         let agree = again == text && usable(&again);
         if (agree && (whole || waited >= RECORD_SETTLES_WITHIN)) || waited >= RECORD_GIVEN_UP {
             return Some(again);
         }
         text = if waited >= RECORD_SETTLES_WITHIN {
-            std::thread::sleep(Duration::from_millis(1));
+            clock.sleep(Duration::from_millis(1));
             read()?
         } else {
             again
@@ -11639,18 +11648,35 @@ mod tests {
         );
     }
 
+    /// A clock that moves only when a test's reader or a sleep moves it.
+    struct Stepped<'a>(&'a std::cell::Cell<Duration>);
+
+    impl crate::watch::Clock for Stepped<'_> {
+        fn elapsed(&self) -> Duration {
+            self.0.get()
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.0.set(self.0.get() + duration);
+        }
+        fn now(&self) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + self.0.get()
+        }
+    }
+
     #[test]
     fn a_read_torn_mid_character_past_the_settle_bound_is_still_read_again() {
-        let started = Instant::now();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        // Each read takes 10 ms, so the record stays torn for twice the bound.
         let read = || {
-            Some(match started.elapsed() < RECORD_SETTLES_WITHIN * 2 {
+            elapsed.set(elapsed.get() + Duration::from_millis(10));
+            Some(match elapsed.get() <= RECORD_SETTLES_WITHIN * 2 {
                 true => b"30\nbinary /zo\xc3".to_vec(),
                 false => "30\nbinary /zo\u{eb}\n".into(),
             })
         };
 
         assert_eq!(
-            read_until_settled(read).as_deref(),
+            read_until_settled_on(&mut Stepped(&elapsed), read).as_deref(),
             Some("30\nbinary /zo\u{eb}\n")
         );
     }
