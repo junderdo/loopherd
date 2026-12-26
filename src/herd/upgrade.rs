@@ -165,7 +165,7 @@ enum Change {
     },
 }
 
-static MIGRATIONS: [Migration; 17] = [
+static MIGRATIONS: [Migration; 18] = [
     Migration {
         id: "lead-review-rounds",
         explanation: "Writes the lead's review-round limit into its prompt where init puts it,\n\
@@ -223,11 +223,11 @@ static MIGRATIONS: [Migration; 17] = [
         state: wayfinding_order,
     },
     Migration {
-        id: WAYFINDING_NAME,
+        id: WAYFINDING_RENAME.migration,
         explanation: "Names a local tracker's wayfinding members <herd>-<id>-research, which no plain\n\
                       issue's name can be, so feed never skips one of the two as existing.",
         lead_reads_at_start: false,
-        state: wayfinding_name,
+        state: |herd| local_rename(herd, &WAYFINDING_RENAME),
     },
     Migration {
         id: "wayfinding-setup",
@@ -242,6 +242,13 @@ static MIGRATIONS: [Migration; 17] = [
                       to it; its worker answers the grill itself and posts one batch for the human.",
         lead_reads_at_start: false,
         state: grill_batch,
+    },
+    Migration {
+        id: GRILL_BATCH_RENAME.migration,
+        explanation: "Names a local tracker's batch-grill members <herd>-<id>-grill-batch, which no plain\n\
+                      issue's name can be, so feed never skips one of the two as existing.",
+        lead_reads_at_start: false,
+        state: |herd| local_rename(herd, &GRILL_BATCH_RENAME),
     },
     Migration {
         id: SQUASH_MERGE,
@@ -603,27 +610,51 @@ fn ordered_wayfinding(source: &Value) -> Option<Value> {
 
 const GRILL_BATCH_STEP: &str = "grill-batch";
 const GRILL_LEAVES_BATCH_STEP: &str = "grill-leaves-batch";
-const WAYFINDING_NAME: &str = "wayfinding-name";
-/// The name init gave a local wayfinding template before D359, and gives it now.
-const OLD_LOCAL_WAYFINDING_NAME: &str = "{herd}-research-{id}";
-const LOCAL_WAYFINDING_NAME: &str = "{herd}-{id}-research";
 
-fn wayfinding_name(herd: &Herd) -> State {
-    let name = table_at(herd.doc, &["template", "wayfinding"])
+/// A local template whose name init once ended in the id, as a plain issue's
+/// does, so the two could be equal.
+struct LocalRename {
+    migration: &'static str,
+    template: &'static str,
+    /// The name init gave the template first, and gives it now.
+    old: &'static str,
+    new: &'static str,
+}
+
+/// From D359.
+static WAYFINDING_RENAME: LocalRename = LocalRename {
+    migration: "wayfinding-name",
+    template: "wayfinding",
+    old: "{herd}-research-{id}",
+    new: "{herd}-{id}-research",
+};
+
+/// From D461.
+static GRILL_BATCH_RENAME: LocalRename = LocalRename {
+    migration: "grill-batch-name",
+    template: "grill-batch",
+    old: "{herd}-grill-batch-{id}",
+    new: "{herd}-{id}-grill-batch",
+};
+
+static LOCAL_RENAMES: [&LocalRename; 2] = [&WAYFINDING_RENAME, &GRILL_BATCH_RENAME];
+
+fn local_rename(herd: &Herd, rename: &'static LocalRename) -> State {
+    let name = table_at(herd.doc, &["template", rename.template])
         .and_then(|t| t.get("name"))
         .and_then(Item::as_str);
-    if name != Some(OLD_LOCAL_WAYFINDING_NAME) || local_tracker(herd) != Some(true) {
+    if name != Some(rename.old) || local_tracker(herd) != Some(true) {
         return State::Current;
     }
     State::Pending(
         vec![Change::Herd(Box::new(|doc| {
             let name = (doc.get_mut("template"))
-                .and_then(|t| t.get_mut("wayfinding"))
+                .and_then(|t| t.get_mut(rename.template))
                 .and_then(|t| t.get_mut("name"))
                 .and_then(Item::as_value_mut);
             if let Some(name) = name {
                 let decor = name.decor().clone();
-                *name = Value::from(LOCAL_WAYFINDING_NAME);
+                *name = Value::from(rename.new);
                 *name.decor_mut() = decor;
             }
         }))],
@@ -631,11 +662,11 @@ fn wayfinding_name(herd: &Herd) -> State {
     )
 }
 
-/// Why `herd`'s wayfinding template can't be renamed now: feed knows a task
-/// has a member only by the member's name.
-fn keeps_old_wayfinding_name(members: &dyn Members, herd: &str) -> Option<String> {
-    let old_form = format!("{herd}-research-");
-    let holding = match members.unreleased(herd, "wayfinding") {
+/// Why `rename` can't be made in `herd` now: feed knows a task has a member
+/// only by the member's name.
+fn keeps_old_name(members: &dyn Members, herd: &str, rename: &LocalRename) -> Option<String> {
+    let old_form = rename.old.replace("{herd}", herd).replace("{id}", "");
+    let holding = match members.unreleased(herd, rename.template) {
         Ok(mut names) => {
             names.retain(|name| name.starts_with(&old_form));
             names
@@ -1280,15 +1311,15 @@ fn upgrade_herd(
                     }
                     continue;
                 }
-                let renames = migration.id == WAYFINDING_NAME;
-                let kept = || keeps_old_wayfinding_name(how.members, herd).filter(|_| renames);
+                let rename = LOCAL_RENAMES.iter().find(|r| r.migration == migration.id);
+                let kept = || rename.and_then(|r| keeps_old_name(how.members, herd, r));
                 if let Some(why) = kept() {
                     writeln!(out, "Not applied: {why}.")?;
                     continue;
                 }
                 if ask(input, out, "Apply?", true)? {
                     // Held through the edit, so no feed that read the old name starts a member.
-                    let held = renames.then(|| how.members.hold_feed()).transpose();
+                    let held = rename.map(|_| how.members.hold_feed()).transpose();
                     let _feed = match held {
                         Ok(held) => held,
                         Err(e) => {
