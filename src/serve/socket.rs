@@ -388,9 +388,12 @@ impl Session<'_> {
             return self.reply(&error_frame("forbidden", &message, Some(write_id)));
         }
         let kind = body["kind"].as_str().unwrap_or_default();
+        let writer = Writer::Device(holder.device.clone());
+        if let Some(why) = writer.refused_as_publisher(write_id, kind) {
+            return self.reply(&error_frame("forbidden", why, Some(write_id)));
+        }
         if herd_state::is_published(kind) {
-            let own_id = Writer::Device(holder.device.clone()).writes_state_as(write_id, kind);
-            let refused = match own_id {
+            let refused = match writer.writes_state_as(write_id, kind) {
                 false => Some("only a herd's publisher writes its state"),
                 true => match self.authority_publishes() {
                     Ok(true) => Some("the authority publishes this herd's state itself"),
@@ -417,7 +420,7 @@ impl Session<'_> {
         }
         match self.log.append(self.herd, write_id, body) {
             Ok(outcome) => {
-                if Writer::publishing(write_id) == Some(Writer::Device(holder.device.clone())) {
+                if Writer::publishing(write_id) == Some(writer) {
                     self.hosts
                         .published(&holder.device, self.herd, SystemTime::now());
                 }

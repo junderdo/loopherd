@@ -249,6 +249,10 @@ pub fn request(
     holder
         .stamp(&mut body)
         .map_err(|why| Failure::new(403, "forbidden", why))?;
+    let writer = Writer::Device(holder.device.clone());
+    if let Some(why) = writer.refused_as_publisher(write_id, "request") {
+        return Err(Failure::new(403, "forbidden", why));
+    }
     if let Some(refusal) = hosts
         .refusal(log, herd, write_id, &body)
         .map_err(log_failure)?

@@ -674,6 +674,59 @@ pub mod conformance {
         assert_eq!(seqs(&owner.read_after(&herd, 0).unwrap()), [1]);
     }
 
+    /// That one authority keeps the write IDs that name a herd's publisher for
+    /// publishing: any ID ending in `adopt-<n>` or `sync-<n>` is refused to an
+    /// owner's device named `device` and an operator's, except the owner's own
+    /// on a herd's state. A herd's publisher is read from write IDs alone, so a
+    /// device could otherwise pose as it, or make another seem it (D505).
+    pub fn an_id_naming_a_publisher_is_refused_but_for_its_devices_own_state(
+        owner: &dyn HerdLog,
+        device: &str,
+        operator: &dyn HerdLog,
+    ) {
+        let herd = format!("alpha{}", fresh_suffix());
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let own = |name: &str| format!("{device}-{name}");
+        assert_eq!(append(owner, &herd, &own("adopt-1"), defined.clone()), 1);
+
+        let others = [
+            own("other-sync-2"),
+            own("other-adopt-2"),
+            "sync-2".into(),
+            "xsync-2".into(),
+            "xadopt-2".into(),
+            "-sync-2".into(),
+        ];
+        let tell = json!({"kind": "request", "verb": "tell", "member": "ann", "text": "hi"});
+        let done =
+            json!({"kind": "request.done", "request": 1, "verb": "tell", "code": 0, "message": ""});
+        let wait = json!({"kind": "wait.cleared", "member": "ann"});
+        let later = json!({"kind": "a.kind.added.later"});
+        for (from, log) in [("an owner", owner), ("an operator", operator)] {
+            for id in others.iter().chain(&[own("sync-2"), own("adopt-2")]) {
+                for body in [&tell, &done, &wait, &later, &defined] {
+                    let own_state = from == "an owner" && body == &defined && !others.contains(id);
+                    if own_state {
+                        continue;
+                    }
+                    let refused = log.append(&herd, id, body.clone());
+                    assert!(
+                        matches!(&refused, Err(LogError::Transport(why)) if why.starts_with("forbidden")),
+                        "a {} from {from} as {id}: {refused:?}",
+                        body["kind"].as_str().unwrap()
+                    );
+                }
+            }
+        }
+
+        append(owner, &herd, &own("sync-2"), defined);
+        // The authority may add its own events meanwhile, such as the host's state.
+        let events = owner.read_after(&herd, 0).unwrap();
+        let ids = events.iter().map(|e| e.write_id.as_str());
+        let by_devices: Vec<_> = ids.filter(|id| !id.starts_with("authority:")).collect();
+        assert_eq!(by_devices, [own("adopt-1"), own("sync-2")], "{events:?}");
+    }
+
     /// That one authority gives an owner's device named `device` and an
     /// operator's the same people, `owners` and `operators` as each got them:
     /// everyone with an ID, a name, a role and nothing else but a login and a
@@ -1139,6 +1192,16 @@ mod tests {
         let log = InProcessLog::new(super::bodies);
         let lax = Lax { log, stamps: false };
         conformance::a_message_to_the_shepherd_is_refused_from_every_device(&lax, "laptop", &lax);
+    }
+
+    #[test]
+    #[should_panic(expected = "a request from an owner as laptop-other-sync-2: Ok(New(2))")]
+    fn an_authority_that_takes_a_request_under_a_publishers_id_fails_the_conformance_check() {
+        let log = InProcessLog::new(super::bodies);
+        let lax = Lax { log, stamps: false };
+        conformance::an_id_naming_a_publisher_is_refused_but_for_its_devices_own_state(
+            &lax, "laptop", &lax,
+        );
     }
 
     /// Runs the check of an authority's people on one that lists `people` to

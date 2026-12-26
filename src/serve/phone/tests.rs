@@ -852,6 +852,40 @@ fn only_an_owners_phone_messages_the_shepherd_and_every_other_sender_is_forbidde
 }
 
 #[test]
+fn a_phones_request_never_goes_under_an_id_that_names_a_publisher() {
+    let served = served();
+    herd_with_a_questioning_member(served.log.as_ref());
+    let written = || super::super::tests::written(served.log.as_ref(), "alpha");
+    let before = written();
+    let owner = phone_of(&served, None, "pocket", true);
+    let operator = phone_of(&served, Some("alice"), "tablet", true);
+    for token in [&owner, &operator] {
+        for id in [
+            "evil-sync-1",
+            "evil-adopt-1",
+            "pocket-sync-1",
+            "tablet-adopt-1",
+            "sync-1",
+            "xsync-1",
+            "-sync-1",
+        ] {
+            let reply = message_as(&served, token, id, json!({"verb": "pause"}));
+            assert_eq!(reply.status, 403, "{id}: {}", reply.body);
+            assert_eq!(reply.json()["code"], json!("forbidden"));
+        }
+    }
+    assert_eq!(written(), before);
+
+    let sent = message_as(
+        &served,
+        &operator,
+        "tablet-0a1b2c3d-1",
+        json!({"verb": "pause"}),
+    );
+    assert_eq!(sent.status, 200, "{}", sent.body);
+}
+
+#[test]
 fn a_phone_revoked_while_its_request_arrives_writes_nothing() {
     let served = served();
     herd_with_a_questioning_member(served.log.as_ref());
