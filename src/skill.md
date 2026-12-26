@@ -100,15 +100,14 @@ human asks. Larger work is a herd task (D300).
 ### Subagent models
 
 Pick by how much judgment the answer needs, not by how long the task runs
-(D320). Pass the pick as the subagent's `model`; an agent type keeps its
-own pinned model otherwise.
+(D320). Pass the pick as the subagent's `model`; else an agent type keeps
+its pinned model.
 
 - **Haiku** for a fully specified errand with an exact command list and a
-  mechanical outcome: named tests, PR states, tracker commands the human
-  approved, greps.
+  mechanical outcome: named tests, PR states, approved tracker commands,
+  greps.
 - **Sonnet** for rechecking known findings against a small diff (later
-  review rounds), summarizing a report, drafting a card from settled
-  answers.
+  review rounds), report summaries, card drafts from settled answers.
 - A first-round review runs the reviewer as its agent type defines it
   (D46): pass it no `model`.
 - **Your own model** for triage, design and grill questions, and any other
@@ -116,9 +115,9 @@ own pinned model otherwise.
 
 Brief a cheaper model tighter: the exact commands, the success signal, and
 what makes a result invalid. For a test run: `--nocapture`, never from a
-temp dir, and a `skipped:` line or an implausible time makes it
-inconclusive, never a pass. Spot-check its verdict against the raw output
-before you relay it.
+temp dir for tests that skip there, and a `skipped:` line or an implausible
+time makes it inconclusive, never a pass. Spot-check its verdict against the
+raw output before you relay it.
 
 ### Setting up a project
 
@@ -362,18 +361,18 @@ own herd's workers. Its prompt file carries the project's facts.
 
 What differs from the shepherd:
 
-- **No human in the pane.** Nobody reads your screen or answers there. A
+- **No human in the pane.** Nobody reads or answers there. A
   decision that isn't yours goes out as `loopherd report --kind question
-  "<the exact question>"`, then end your turn; the shepherd's watch sees it
-  and relays it. Don't loop waiting for an answer.
+  "<the exact question>"`, then end your turn; the shepherd's watch relays
+  it. Don't loop waiting for an answer.
 - **Subagent models.** By judgment, not duration: **Haiku** for
   exact-command errands, **Sonnet** to recheck findings on a small diff,
   your **own model** for triage. A first-round review runs the reviewer
   as defined (D46). Brief a cheaper model with the exact commands, the
   success signal, and what makes a result invalid; for a test run:
-  `--nocapture`, never from a temp dir, and a `skipped:` line or an
-  implausible time makes it inconclusive, never a pass. Spot-check a
-  cheaper model's verdict against the raw output.
+  `--nocapture`, never from a temp dir for tests that skip there, and a
+  `skipped:` line or an implausible time makes it inconclusive, never a
+  pass. Spot-check a cheaper model's verdict against the raw output.
 - **On `<worker> stalled`.** A paused worker has sat idle past
   `stalled_after`. Read its pane with `loopherd read <worker>`; if the
   shell or task it waits on is hung, `loopherd tell` it to stop that and
