@@ -38,11 +38,12 @@ A `no_broker` is sent once per outage of a lead's broker, by whichever
 watch sees it first: the lead's own, or yours, which prints `<lead> no
 broker`. Any watch seeing the broker run again re-arms it.
 
-A `shepherd_reply` is sent for each of your replies to a message from the
-phone page (D409), only when `kinds` names it: it isn't in the default. The
+A `shepherd_reply` is sent for each of your replies to a phone message
+(D409), only when `kinds` names it: it isn't in the default. The
 herd's host sends it, by its own `config.toml`, whichever machine replied.
 `{member}` is your name, `{herd}` the herd the message is about, empty when
-none, and `{text}` always `replied on the phone page`, never the reply.
+none, and `{text}` always `replied on the phone page`, or `replied on the
+herd's page` on a remote authority, never the reply.
 
 Keeping a lead with `merge` off from merging, and its merge alert:
 `loopherd docs merge-guard`.

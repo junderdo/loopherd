@@ -3439,6 +3439,18 @@ fn serve_passes_the_conformance_check_on_whose_answers_it_stamps_and_refuses() {
     );
 }
 
+#[test]
+fn serve_passes_the_conformance_check_that_no_device_messages_the_shepherd() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let phone = paired(&running, dir.path(), Some("alice"), "phone");
+    crate::herd_log::conformance::a_message_to_the_shepherd_is_refused_from_every_device(
+        &client(&running, TOKEN),
+        "laptop",
+        &client(&running, &phone),
+    );
+}
+
 /// The suite as `tests/cloud_conformance.rs` runs it: every check the socket
 /// carries, through the client, on herd names of its own, against one
 /// authority that all of them share. The race runs only above, on reused

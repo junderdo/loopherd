@@ -3,8 +3,8 @@
 //! token is `LOOPHERD_CLOUD_TOKEN`, each check on herd names of its own.
 //! Skipped unless both are set:
 //! `LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<token> cargo test --test cloud_conformance`.
-//! The checks that answers are stamped and that people are listed also need `LOOPHERD_CLOUD_DEVICE`, the
-//! name of that device, which must be an owner's, and
+//! The checks that answers are stamped, that people are listed and that no
+//! device messages the shepherd also need `LOOPHERD_CLOUD_DEVICE`, the name of that device, which must be an owner's, and
 //! `LOOPHERD_CLOUD_OPERATOR_TOKEN`, an operator's device's token; it fails
 //! without them rather than leave such an authority uncaught.
 //!
@@ -103,6 +103,19 @@ fn the_people_are_listed_alike_to_an_owner_and_an_operator() {
         &also("LOOPHERD_CLOUD_DEVICE"),
         owner.people().unwrap(),
         operator.people().unwrap(),
+    );
+}
+
+#[test]
+fn a_message_to_the_shepherd_is_refused_from_every_device() {
+    if !cloud_is_set() {
+        return;
+    }
+    let (url, token) = cloud().unwrap();
+    herd_log::conformance::a_message_to_the_shepherd_is_refused_from_every_device(
+        &cloud_as(&url, token),
+        &also("LOOPHERD_CLOUD_DEVICE"),
+        &cloud_as(&url, also("LOOPHERD_CLOUD_OPERATOR_TOKEN")),
     );
 }
 

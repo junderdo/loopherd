@@ -18,6 +18,7 @@ use crate::feed::{CheckedBy, ForLead, Reserved};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
+use crate::keeper::Roster;
 use crate::ledger::{AgentRecord, Outcome, Process};
 use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
@@ -684,6 +685,15 @@ pub struct Requests {
     waiting: BTreeMap<String, BTreeMap<u64, Asked>>,
     /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
+    /// The event a request logs, until it lands: its answer in `unsent` goes after it.
+    unlogged: BTreeMap<String, BTreeMap<u64, Unlogged>>,
+}
+
+/// An event to log, kept as first made so sending it again repeats nothing.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Unlogged {
+    write_id: String,
+    body: Value,
 }
 
 /// A request waiting to run, and who published its herd when it was sent.
@@ -702,6 +712,8 @@ struct Place {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publisher: Option<Writer>,
     unsent: BTreeMap<u64, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unlogged: BTreeMap<u64, Unlogged>,
 }
 
 impl Requests {
@@ -719,6 +731,7 @@ impl Requests {
             publisher: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
+            unlogged: BTreeMap::new(),
         }
     }
 
@@ -787,13 +800,13 @@ impl Requests {
             .get_or_insert_with(|| desk.authority.ledger().host().map(str::to_string))
             .clone();
         self.read_new(log, herd, label.as_deref())?;
-        let mut dropped = self.send_unsent(log, herd)?;
+        let mut dropped = self.send_unsent(log, desk, herd)?;
         while !self.stop.load(Ordering::SeqCst)
             && let Some((seq, asked)) = self.waiting.entry(herd.into()).or_default().pop_first()
         {
             let body = asked.body;
             let verb = body["verb"].as_str().unwrap_or_default();
-            let (mut done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
+            let (done, logged) = match self.unaddressed || MEMBER_HOST_VERBS.contains(&verb) {
                 true => desk.run_caught(log, herd, &body),
                 false => {
                     let refused = Done {
@@ -807,18 +820,10 @@ impl Requests {
                     (refused, None)
                 }
             };
-            if let Some(logged) = logged {
-                let id = self.writer.id(&format!("{}-{seq}", logged.name));
-                match log.append(herd, &id, logged.body.clone()) {
-                    Ok(_) => desk.notify_of_reply(log, herd, seq, &logged.body),
-                    Err(e) => {
-                        done = Done {
-                            code: 1,
-                            message: format!("append {id}: {e}"),
-                            unreached: false,
-                        }
-                    }
-                }
+            if let Some(Logged { name, body }) = logged {
+                let write_id = self.writer.id(&format!("{name}-{seq}"));
+                let unlogged = self.unlogged.entry(herd.into()).or_default();
+                unlogged.insert(seq, Unlogged { write_id, body });
             }
             let done = done_body(seq, &body, &done);
             self.unsent
@@ -826,7 +831,7 @@ impl Requests {
                 .or_default()
                 .insert(seq, done);
             self.save(herd)?;
-            dropped.extend(self.send_unsent(log, herd)?);
+            dropped.extend(self.send_unsent(log, desk, herd)?);
         }
         Ok(dropped)
     }
@@ -876,20 +881,46 @@ impl Requests {
         Ok(())
     }
 
-    /// Sends the answers not yet sent, stopping at one that may yet land; one
-    /// refused for good is dropped, so it can't hold up the rest, and returned.
-    fn send_unsent(&mut self, log: &dyn HerdLog, herd: &str) -> Result<Vec<String>> {
+    /// Sends the answers not yet sent, each after the event its request logs,
+    /// stopping at a write that may yet land. An answer refused for good is
+    /// dropped, so it can't hold up the rest, and returned; an event refused
+    /// for good, or one that changed nothing, turns its answer into a failure.
+    fn send_unsent(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         let unsent = self.unsent.entry(herd.into()).or_default();
+        let unlogged = self.unlogged.entry(herd.into()).or_default();
+        let may_yet_land =
+            |e: &LogError| may_not_have_landed(e) || matches!(e, LogError::RateLimited { .. });
         let mut dropped = vec![];
-        while let Some((&seq, done)) = unsent.first_key_value() {
+        while let Some(mut first) = unsent.first_entry() {
+            let seq = *first.key();
+            let done = first.get_mut();
+            if let Some(Unlogged { write_id, body }) = unlogged.get(&seq) {
+                let logged = match log.append(herd, write_id, body.clone()) {
+                    Ok(Appended::New(at) | Appended::Duplicate(at)) => {
+                        desk.took_effect(log, herd, at, write_id, body)?
+                    }
+                    Err(e) if may_yet_land(&e) => {
+                        return Err(anyhow!(e).context(format!("log {write_id}")));
+                    }
+                    Err(e) => Err((1, format!("append {write_id}: {e}"))),
+                };
+                match logged {
+                    Ok(()) => desk.notify_of_reply(log, herd, seq, body),
+                    Err((code, why)) => {
+                        done["code"] = json!(code);
+                        done["message"] = json!(why);
+                    }
+                }
+                unlogged.remove(&seq);
+            }
             match log.append(herd, &self.writer.id(&format!("done-{seq}")), done.clone()) {
                 Ok(_) => {}
-                Err(e) if may_not_have_landed(&e) || matches!(e, LogError::RateLimited { .. }) => {
+                Err(e) if may_yet_land(&e) => {
                     return Err(anyhow!(e).context(format!("answer request {seq}")));
                 }
                 Err(e) => dropped.push(format!("answer request {seq}, dropped: {e}")),
             }
-            unsent.pop_first();
+            first.remove();
         }
         Ok(dropped)
     }
@@ -916,6 +947,7 @@ impl Requests {
         (self.publisher).insert(herd.into(), publisher.unwrap_or(Writer::Authority));
         self.read.insert(herd.into(), place.cursor);
         self.unsent.insert(herd.into(), place.unsent);
+        self.unlogged.insert(herd.into(), place.unlogged);
         Ok(())
     }
 
@@ -933,6 +965,7 @@ impl Requests {
             cursor: first_waiting.map_or(read, |(seq, _)| seq - 1),
             publisher: publisher.filter(|_| self.unaddressed).cloned(),
             unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
+            unlogged: self.unlogged.get(herd).cloned().unwrap_or_default(),
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&place)?)
     }
@@ -1900,6 +1933,7 @@ impl Desk<'_> {
         if body["actor"].is_null() {
             return Ok(Actor {
                 requester: Asker::host(self.paths.config_dir()),
+                person: None,
                 role: Role::Owner,
                 device,
             });
@@ -1907,11 +1941,13 @@ impl Desk<'_> {
         let Some(id) = id.filter(|_| self.people == People::Local) else {
             let role = serde_json::from_value(body["actor"]["role"].clone());
             let config_dir = self.paths.config_dir().to_path_buf();
-            let id = id.map(str::to_string);
+            let person = id.map(str::to_string);
+            let id = person.clone();
             return Ok(Actor {
                 requester: Asker::lazily(move || {
                     Requester::through_remote(&config_dir, id.as_deref())
                 }),
+                person,
                 role: role.unwrap_or(Role::Operator),
                 device,
             });
@@ -1923,6 +1959,7 @@ impl Desk<'_> {
             .ok_or_else(|| anyhow!("no person has ID {id}, which sent the request"))?;
         Ok(Actor {
             requester: Requester::of(person).into(),
+            person: Some(person.id.clone()),
             role: person.role,
             device,
         })
@@ -1996,9 +2033,10 @@ impl Desk<'_> {
         request: Request,
         actor: &Actor,
     ) -> Result<Result<(String, Logged), String>> {
-        if self.people == People::Remote {
+        if self.people == People::Remote && shepherd_mail::PHONE_VERBS.contains(&request.verb()) {
             return Ok(Err(format!(
-                "{herd}'s host publishes it to a remote authority, so the phone page can't reach its shepherd yet"
+                "{herd}'s host publishes it to a remote authority, which takes no message to its \
+                 shepherd, or withdrawal of one, as a request"
             )));
         }
         let Some(device) = actor.device.as_deref() else {
@@ -2036,9 +2074,19 @@ impl Desk<'_> {
         };
         let kept_by_sender = |does: &str| -> Result<Result<(), String>> {
             let setting = crate::herd::keeper(self.paths, herd)?;
-            let roster = crate::keeper::Roster::read(self.paths.config_dir())?;
+            let config_dir = self.paths.config_dir();
+            let roster = match self.people {
+                People::Local => Roster::read(config_dir)?,
+                // Without its people this host can't tell the keeper's devices from another's.
+                People::Remote => match Roster::hosted(config_dir) {
+                    Ok(roster) => roster,
+                    Err(e) => {
+                        return Ok(Err(format!("who keeps {herd} can't be told: {e:#}")));
+                    }
+                },
+            };
             let keeper = roster.acting_keeper(setting.as_deref());
-            if keeper.map(|p| &p.id) == actor.requester.get().person.as_ref() {
+            if keeper.is_some_and(|p| actor.person.as_ref() == Some(&p.id)) {
                 return Ok(Ok(()));
             }
             let keeper = keeper.map_or("its keeper", |p| &p.name);
@@ -2118,6 +2166,35 @@ impl Desk<'_> {
         })
     }
 
+    /// Whether the event `body`, logged as `write_id` at `seq`, did what its
+    /// request was answered with; else the code and message to answer instead.
+    /// Between a claim's check and its event, a cloud authority may have
+    /// logged a withdrawal, or another machine may have taken the herd over.
+    fn took_effect(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        seq: u64,
+        write_id: &str,
+        body: &Value,
+    ) -> Result<Result<(), (i32, String)>> {
+        let kind = body["kind"].as_str().unwrap_or_default();
+        if ![shepherd_mail::CLAIMED, shepherd_mail::REPLIED].contains(&kind) {
+            return Ok(Ok(()));
+        }
+        let state = match log.snapshot(herd) {
+            Ok(snapshot) => snapshot.state,
+            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
+        };
+        let event = Event {
+            seq,
+            write_id: write_id.into(),
+            body: body.clone(),
+        };
+        let counted = shepherd_mail::counted(&state, herd, &event);
+        Ok(counted.map_err(|why| (REFUSED, format!("refused: {why}"))))
+    }
+
     /// Sends the `shepherd_reply` notification of `logged`, when request
     /// `seq` logged a reply. It leaves the reply's text out, since the
     /// notify command may go through an outside service (D409 item 8).
@@ -2136,7 +2213,10 @@ impl Desk<'_> {
             herd: about,
             member: logged["from"].as_str().unwrap_or_default().into(),
             kind: notify::Kind::ShepherdReply,
-            text: "replied on the phone page".into(),
+            text: match self.people {
+                People::Local => "replied on the phone page".into(),
+                People::Remote => "replied on the herd's page".into(),
+            },
             at: Some(format!("{herd}/{seq}")),
         };
         let config = self.paths.config_dir().join("config.toml");
@@ -2268,6 +2348,8 @@ impl crate::feed::Reserve for Arbiter<'_> {
 struct Actor {
     /// Looked up only by a request that names them, as it may wait on a remote authority.
     requester: Asker,
+    /// The ID its authority stamped on the request, if any.
+    person: Option<String>,
     role: Role,
     /// The device its authority stamped on the request, if any.
     device: Option<String>,
@@ -6329,6 +6411,42 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_on_a_cloud_herd_notifies_as_on_serve_once_though_its_ack_was_lost() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<(String, String)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (host, _remote) = on_a_cloud("");
+        let desk = Desk {
+            notify: |waiting, _, _| {
+                let told = waiting.iter().map(|w| (w.member.clone(), w.text.clone()));
+                TOLD.with_borrow_mut(|all| all.extend(told));
+            },
+            ..remote_desk(&host)
+        };
+        let seq = cloud_sent(&host, "feed");
+        host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
+        host.send(
+            "alpha",
+            "r-1",
+            reply(seq, "shepherd", "p-dana", "laptop", "hunter2"),
+        );
+        let cloud = Flaky {
+            log: host.log.clone(),
+            first: None.into(),
+            unheard: vec![shepherd_mail::REPLIED].into(),
+        };
+        let mut requests = hosting(&host);
+        assert_eq!(requests.pass(&cloud, &desk).len(), 1);
+        for _ in 0..2 {
+            assert!(requests.pass(&cloud, &desk).is_empty());
+        }
+
+        let told = ("shepherd".into(), "replied on the herd's page".into());
+        assert_eq!(TOLD.take(), [told]);
+    }
+
+    #[test]
     fn a_reply_notifies_naming_the_shepherd_and_what_the_message_is_about_never_its_text() {
         thread_local! {
             static TOLD: std::cell::RefCell<Vec<(Option<String>, String, String)>> =
@@ -6398,24 +6516,270 @@ mod tests {
         );
     }
 
+    /// Herd `alpha`, which this host, the device `desktop`, publishes to a
+    /// cloud authority with [`crate::test_fakes::cloud_people`], dana's device.
+    fn on_a_cloud(definition: &str) -> (Host, RemoteAuthority) {
+        let host = Host::new();
+        let remote = RemoteAuthority::hosting(
+            host.paths.config_dir(),
+            crate::test_fakes::cloud_people(),
+            "p-dana",
+        );
+        published_to_a_cloud(&host, definition);
+        (host, remote)
+    }
+
+    fn published_to_a_cloud(host: &Host, definition: &str) {
+        let authority = EmbeddedAuthority::at(host.state());
+        let text = authority.herds().read("alpha").unwrap();
+        let text = format!("{definition}{text}");
+        let written = text.clone();
+        (authority.herds())
+            .update("alpha", Box::new(move |_, _| Ok(Some(written))))
+            .unwrap();
+        let body = json!({"kind": "herd.defined", "definition": text, "prompts": {}});
+        host.send("alpha", "desktop-adopt-1", body);
+    }
+
+    /// Has the cloud write dana's message `text` to `alpha`'s shepherd, from
+    /// her session; returns its `seq`.
+    fn cloud_sent(host: &Host, text: &str) -> u64 {
+        let body = json!({
+            "kind": shepherd_mail::SENT, "from": "dana", "at": "2026-12-21T10:00:00Z",
+            "about": null, "text": text,
+        });
+        let id = format!("authority:shepherd-message-{text}");
+        host.send("alpha", &id, body);
+        sent_as(host, &id)
+    }
+
     #[test]
-    fn a_host_on_a_remote_authority_takes_no_message_for_its_shepherd() {
-        let host = mailed("");
-        let desk = Desk {
-            people: People::Remote,
-            ..host.desk()
-        };
-        host.send("alpha", "phone-1", shepherd_tell("hi"));
-        assert!(
-            Requests::new(Writer::Authority, None)
-                .pass(&*host.log, &desk)
-                .is_empty()
+    fn a_host_on_a_cloud_authority_grants_a_claim_once_and_a_reply_to_the_keepers_devices() {
+        for (keeper, theirs) in [("", "p-dana"), ("keeper = \"p-bob\"\n", "p-bob")] {
+            let (host, _remote) = on_a_cloud(keeper);
+            let seq = cloud_sent(&host, "feed");
+            for (id, request) in [
+                ("c-1", claim(seq, "shepherd", "p-alice", "tower")),
+                ("c-2", claim(seq, "shepherd", theirs, "laptop")),
+                ("c-3", claim(seq, "shepherd", theirs, "desk")),
+                ("r-1", reply(seq, "shepherd", "p-alice", "tower", "no")),
+                ("r-2", reply(seq, "shepherd", theirs, "desk", "fed")),
+            ] {
+                host.send("alpha", id, request);
+            }
+
+            let failed = hosting(&host).pass(&*host.log, &remote_desk(&host));
+
+            assert_eq!(failed, Vec::<String>::new());
+            let name = theirs.strip_prefix("p-").unwrap();
+            assert_eq!(
+                answers(&host, "alpha"),
+                [
+                    (
+                        2,
+                        format!(
+                            "refused: {name} keeps alpha, so only their devices read its messages"
+                        )
+                    ),
+                    (0, format!("claimed alpha/{seq} for laptop")),
+                    (2, format!("refused: alpha/{seq} was read on laptop")),
+                    (
+                        2,
+                        format!(
+                            "refused: {name} keeps alpha, so only their devices reply to its messages"
+                        )
+                    ),
+                    (0, format!("replied to alpha/{seq}")),
+                ]
+            );
+            let (claimed, replied) = (sent_as(&host, "c-2"), sent_as(&host, "r-2"));
+            assert_eq!(
+                messages(&host),
+                [
+                    json!({"seq": seq, "from": "dana", "about": null, "text": "feed", "state": "replied", "host": "laptop", "claim": claimed})
+                ]
+            );
+            sent_as(&host, &format!("desktop-shepherd-claimed-{claimed}"));
+            sent_as(&host, &format!("desktop-shepherd-replied-{replied}"));
+        }
+    }
+
+    #[test]
+    fn a_host_on_a_remote_authority_takes_no_message_or_withdrawal_as_a_request() {
+        let (host, _remote) = on_a_cloud("");
+        let seq = cloud_sent(&host, "feed");
+        for (id, mut request) in [("phone-1", shepherd_tell("hi")), ("phone-2", withdraw(seq))] {
+            request["actor"] = json!({"person": "p-dana", "device": "desk", "role": "owner"});
+            host.send("alpha", id, request);
+        }
+
+        let failed = hosting(&host).pass(&*host.log, &remote_desk(&host));
+
+        assert_eq!(failed, Vec::<String>::new());
+        let why = "refused: alpha's host publishes it to a remote authority, which takes no \
+                   message to its shepherd, or withdrawal of one, as a request";
+        assert_eq!(answers(&host, "alpha"), [(2, why.into()), (2, why.into())]);
+        let states: Vec<Value> = messages(&host).iter().map(|m| m["state"].clone()).collect();
+        assert_eq!(states, ["waiting"]);
+    }
+
+    #[test]
+    fn a_host_that_cant_read_its_authoritys_people_refuses_claims_and_replies_saying_why() {
+        let host = Host::new();
+        let remote = crate::test_fakes::HangsUp::hosting(host.paths.config_dir());
+        published_to_a_cloud(&host, "");
+        let seq = cloud_sent(&host, "feed");
+        host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
+        host.send(
+            "alpha",
+            "r-1",
+            reply(seq, "shepherd", "p-dana", "laptop", "ok"),
         );
-        let (code, why) = answers(&host, "alpha")[0].clone();
-        assert_eq!(code, 2);
-        assert!(
-            why.contains("the phone page can't reach its shepherd yet"),
-            "{why}"
-        );
+
+        let failed = hosting(&host).pass(&*host.log, &remote_desk(&host));
+
+        assert_eq!(failed, Vec::<String>::new());
+        for (code, why) in answers(&host, "alpha") {
+            let said =
+                "refused: who keeps alpha can't be told: read the people of https://127.0.0.1:";
+            assert!(code == 2 && why.starts_with(said), "{code} {why}");
+        }
+        assert_eq!(remote.reads(), 2, "one read each");
+        let states: Vec<Value> = messages(&host).iter().map(|m| m["state"].clone()).collect();
+        assert_eq!(states, ["waiting"]);
+    }
+
+    #[test]
+    fn a_claim_during_an_outage_of_the_people_list_goes_by_the_last_one_read() {
+        let (host, mut remote) = on_a_cloud("keeper = \"p-bob\"\n");
+        crate::keeper::Roster::read(host.paths.config_dir()).unwrap();
+        remote.stop();
+        let seq = cloud_sent(&host, "feed");
+        host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "desk"));
+        host.send("alpha", "c-2", claim(seq, "shepherd", "p-bob", "laptop"));
+
+        hosting(&host).pass(&*host.log, &remote_desk(&host));
+
+        let codes: Vec<i64> = answers(&host, "alpha").iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [2, 0]);
+    }
+
+    /// A cloud that logs `first`, a write ID and body, just before the first
+    /// shepherd's event the host writes, or loses its ack of each kind in `unheard` once.
+    struct Flaky {
+        log: Arc<InProcessLog>,
+        first: std::sync::Mutex<Option<(&'static str, Value)>>,
+        unheard: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl HerdLog for Flaky {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let kind = body["kind"].as_str().unwrap_or_default().to_string();
+            if kind.starts_with(shepherd_mail::KIND_PREFIX)
+                && let Some((id, body)) = self.first.lock().unwrap().take()
+            {
+                self.log.append(herd, id, body)?;
+            }
+            let appended = self.log.append(herd, write_id, body)?;
+            let mut unheard = self.unheard.lock().unwrap();
+            match unheard.iter().position(|k| *k == kind) {
+                Some(at) => {
+                    unheard.remove(at);
+                    Err(LogError::Transport("connection reset".into()))
+                }
+                None => Ok(appended),
+            }
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn a_claim_or_reply_whose_ack_was_lost_is_sent_again_and_answered_as_granted() {
+        for restarted in [false, true] {
+            let (host, _remote) = on_a_cloud("");
+            let seq = cloud_sent(&host, "feed");
+            host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
+            host.send(
+                "alpha",
+                "r-1",
+                reply(seq, "shepherd", "p-dana", "laptop", "fed"),
+            );
+            let cloud = Flaky {
+                log: host.log.clone(),
+                first: None.into(),
+                unheard: vec![shepherd_mail::CLAIMED, shepherd_mail::REPLIED].into(),
+            };
+            let mut requests = hosting(&host);
+            for _ in 0..2 {
+                assert_eq!(requests.pass(&cloud, &remote_desk(&host)).len(), 1);
+                if restarted {
+                    requests = hosting(&host);
+                }
+            }
+
+            assert!(requests.pass(&cloud, &remote_desk(&host)).is_empty());
+
+            assert_eq!(
+                answers(&host, "alpha"),
+                [
+                    (0, format!("claimed alpha/{seq} for laptop")),
+                    (0, format!("replied to alpha/{seq}")),
+                ],
+                "restarted: {restarted}"
+            );
+            let state = host.log.snapshot("alpha").unwrap().state;
+            assert_eq!(shepherd_mail::replies(&state).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_claim_that_lost_to_a_withdrawal_or_a_new_publisher_is_refused() {
+        let withdrawn = |seq: u64| json!({"kind": shepherd_mail::WITHDRAWN, "message": seq, "at": "2026-12-21T10:01:00Z"});
+        // `alpha`'s definition is its first event.
+        let seq = 2;
+        let taken_over = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        for (first, why, state) in [
+            (
+                ("tower-adopt-1", taken_over),
+                "alpha's log counts another machine as its host, so not this one's claim or reply"
+                    .to_string(),
+                "waiting",
+            ),
+            (
+                ("authority:shepherd-withdrawn-1", withdrawn(seq)),
+                format!("alpha/{seq} was withdrawn"),
+                "withdrawn",
+            ),
+        ] {
+            let (host, _remote) = on_a_cloud("");
+            assert_eq!(cloud_sent(&host, "feed"), seq);
+            host.send("alpha", "c-1", claim(seq, "shepherd", "p-dana", "laptop"));
+            let cloud = Flaky {
+                log: host.log.clone(),
+                first: Some(first).into(),
+                unheard: vec![].into(),
+            };
+
+            let failed = hosting(&host).pass(&cloud, &remote_desk(&host));
+
+            assert_eq!(failed, Vec::<String>::new());
+            assert_eq!(answers(&host, "alpha"), [(2, format!("refused: {why}"))]);
+            assert_eq!(messages(&host)[0]["state"], state);
+        }
     }
 }
