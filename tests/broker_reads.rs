@@ -6,12 +6,12 @@
 mod brokers;
 mod fakes;
 
-use brokers::{Broker, LEASH_ENV};
+use brokers::{Broker, LEASH_ENV, assert_stopped_promptly};
 use fakes::{executable, own_start, path_with, sh_path};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SOCKET: &str = "/run/herdr-test.sock";
 
@@ -350,10 +350,13 @@ fn a_broker_exits_once_the_process_it_is_leashed_to_is_killed() {
     let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
     assert_eq!(stdout(&read), "one\ntwo\n");
 
+    let died = Instant::now();
     leash.kill().unwrap();
     leash.wait().unwrap();
 
-    assert!(world.broker.wait_exited(Duration::from_secs(5)));
+    assert_stopped_promptly(&world.root.path().join("config"), "lead-k", died);
+    // Only catches a hang: on a busy disk, removing its pid file can take a broker seconds.
+    assert!(world.broker.wait_exited(Duration::from_secs(30)));
 }
 
 /// A process that runs until killed and starts nothing that could outlive it.
