@@ -2800,6 +2800,32 @@ fn a_context_limit_over_80_percent_of_the_window_names_the_cap() {
 }
 
 #[test]
+fn at_a_window_whose_cap_is_under_the_floor_init_takes_a_percentage_up_to_80() {
+    let fixture = Fixture::new(&["acme"]);
+    let config = fixture.config().join("config.toml");
+    fs::write(&config, "context_window = 12499\n").unwrap();
+
+    for limit in ["81%", "10000"] {
+        let out = fixture.init(&["--context-limit", limit]);
+        assert_eq!(out.status.code(), Some(1), "{limit}");
+        assert_eq!(
+            text(&out.stderr),
+            format!(
+                "loopherd init: context_limit {limit} is over 9996, 80% of the 12499-token \
+                 context window\n"
+            )
+        );
+        assert!(!fixture.herds().exists());
+    }
+
+    assert_ok(&fixture.init(&["--context-limit", "80%"]));
+    assert_eq!(
+        herd_toml(&fixture)["template"]["issue"]["context_limit"].as_str(),
+        Some("80%")
+    );
+}
+
+#[test]
 fn a_context_limit_under_the_minimum_is_refused() {
     let fixture = Fixture::new(&["acme"]);
 

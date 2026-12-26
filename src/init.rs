@@ -1229,7 +1229,7 @@ fn ask_context_limit(
             if unchanged {
                 return Ok(Some(limit));
             }
-            if limit.of(cap.window) > cap.limit {
+            if limit.over_cap(cap.window) {
                 bail!(
                     "context_limit {limit} is over {}, 80% of the {}-token context window",
                     cap.limit,

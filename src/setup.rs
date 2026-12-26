@@ -165,12 +165,7 @@ fn cap(window: u64) -> u64 {
 }
 
 fn over_cap(limit: Limit, window: u64) -> Option<String> {
-    let over = match limit {
-        // Not by its tokens: under 12,500 the floor alone is over the cap.
-        Limit::Percent(percent) => percent > 80,
-        Limit::Tokens(tokens) => tokens > cap(window),
-    };
-    over.then(|| {
+    limit.over_cap(window).then(|| {
         let cap = cap(window);
         let accepted = if cap < MIN_TOKENS {
             "80% or less".to_string()

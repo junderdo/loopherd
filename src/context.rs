@@ -401,6 +401,15 @@ impl Limit {
             }
         }
     }
+
+    /// Whether this limit is over 80% of a `window`-token context window.
+    pub fn over_cap(self, window: u64) -> bool {
+        match self {
+            // Not by its tokens: under 12,500 the floor alone is over the cap.
+            Limit::Percent(percent) => percent > 80,
+            Limit::Tokens(tokens) => tokens > window / 5 * 4,
+        }
+    }
 }
 
 impl fmt::Display for Limit {
