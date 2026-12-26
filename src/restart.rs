@@ -60,7 +60,9 @@ pub struct RestartRequest<'a> {
 /// idle or done. With `resume_only` it sends no `/clear` and keeps the
 /// session the ledger has, for a pane a timed-out restart already cleared;
 /// without `force` it refuses unless something shows a `/clear` came first,
-/// and it warns when the ledger still has the session from before it.
+/// and it warns when the ledger still has the session from before it. An
+/// attended member's ledger entry records the restart first, and nothing is
+/// sent when it can't.
 pub fn restart(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
@@ -183,6 +185,19 @@ pub fn restart(
         &format!("run loopherd restart {name} again"),
     )?;
     let lead = lead.as_ref();
+    // Before the /clear, since the start entry after it may fail to append.
+    if record.attended.is_some() {
+        ledger
+            .update(name, &mut |current| {
+                current.restarted_at = Some(humantime::format_rfc3339_nanos(now).to_string());
+                Ok(())
+            })
+            .with_context(|| {
+                format!(
+                    "{name} is attended and its ledger entry can't record this restart, so nothing was sent to it"
+                )
+            })?;
+    }
     let new = match req.resume_only {
         true => None,
         false => Some(clear(
@@ -964,6 +979,7 @@ mod tests {
             process: None,
             role: None,
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,
@@ -988,6 +1004,7 @@ mod tests {
         continued: Option<&'static str>,
         recorded: Option<String>,
         fails_update: bool,
+        fails_start: bool,
         /// The state dir whose reports `started` writes, as the file ledger there would.
         state: &'a Path,
         /// Runs at restart's first ledger read, after a waiter's own checks.
@@ -1052,6 +1069,9 @@ mod tests {
             at: SystemTime,
             resumed: bool,
         ) -> Result<Option<String>> {
+            if self.fails_start {
+                bail!("disk full");
+            }
             self.ledger.started(mailboxes, n, at, resumed)?;
             FileLedger::new(self.state.join("ledger.json")).started(mailboxes, n, at, resumed)
         }
@@ -1064,6 +1084,8 @@ mod tests {
         caller: Option<&'static str>,
         /// Whether the ledger refuses every update, as a read-only ledger.json does.
         fails_update: bool,
+        /// Whether a start can't be appended to the mailbox.
+        fails_start: bool,
         native_windows: bool,
         procs: crate::process::FakeProcs,
         resume_only: std::sync::atomic::AtomicBool,
@@ -1087,6 +1109,7 @@ mod tests {
                 herdr: FakeHerdr::new(&[("w1", "loopherd")]).with_agent("lh-1"),
                 caller: None,
                 fails_update: false,
+                fails_start: false,
                 native_windows: false,
                 procs: crate::process::FakeProcs::pane(),
                 resume_only: Default::default(),
@@ -1179,6 +1202,7 @@ mod tests {
                 follows,
                 continued,
                 fails_update: self.fails_update,
+                fails_start: self.fails_start,
                 state: self.state.path(),
                 before_restart: Default::default(),
                 clears_before: self
@@ -1292,6 +1316,7 @@ mod tests {
                 continued: None,
                 clears_before: 0,
                 fails_update,
+                fails_start: self.fails_start,
                 state: self.state.path(),
                 before_restart: before_restart.into(),
             };
@@ -1506,6 +1531,54 @@ mod tests {
         );
         assert_eq!(w.herdr.prompts().len(), 2);
         assert!(!w.state.path().join("handoffs/lh-1/handoff.md").exists());
+    }
+
+    fn attend(r: &mut AgentRecord) {
+        r.attended = Some(Default::default());
+    }
+
+    #[test]
+    fn an_attended_member_s_done_from_before_a_restart_doesn_t_count_when_its_start_append_fails() {
+        for resume_only in [false, true] {
+            let mut w = World::new();
+            w.fails_start = true;
+            w.resume_only = resume_only.into();
+            w.put(Body::report(crate::report::Kind::Done, "PR 7 is up"));
+            w.handed_off();
+
+            let (result, ledger) = w.restart_as(true, true, None, &attend);
+
+            let out = result.unwrap();
+            assert!(
+                out.contains("warning: no start entry in its mailbox: disk full"),
+                "{out}"
+            );
+            let mailboxes = FileMailboxes::in_state(w.state.path());
+            let done = || crate::report::any_done_since_start(&mailboxes, &ledger.0["lh-1"]);
+            assert!(!done(), "resume_only: {resume_only}");
+            w.put_at(
+                "2026-11-02T10:01:00Z",
+                Body::report(crate::report::Kind::Done, "PR 7 is up"),
+            );
+            assert!(done(), "resume_only: {resume_only}");
+        }
+    }
+
+    #[test]
+    fn an_attended_member_whose_restart_the_ledger_can_t_record_isn_t_cleared() {
+        let mut w = World::new();
+        w.fails_update = true;
+        w.handed_off();
+
+        let (result, _) = w.restart_as(false, true, None, &attend);
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "lh-1 is attended and its ledger entry can't record this restart, so nothing was sent \
+             to it: the ledger is read-only"
+        );
+        assert!(w.herdr.prompts().is_empty());
+        assert!(w.state.path().join("handoffs/lh-1/handoff.md").exists());
     }
 
     #[test]

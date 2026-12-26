@@ -94,6 +94,10 @@ pub struct AgentRecord {
     /// Set on a member of an attended template, whose pane the human sits in (D112).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<Attended>,
+    /// When an attended member was last restarted or revived, kept here because
+    /// its start may never reach its mailbox (D250). RFC 3339, UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarted_at: Option<String>,
     /// Set on a member of a `slot = false` template, which holds no `max` slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_slot: bool,
@@ -931,6 +935,7 @@ mod tests {
             process: None,
             role: None,
             attended: None,
+            restarted_at: None,
             no_slot: false,
             fold: false,
             after_merge: None,

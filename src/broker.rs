@@ -2485,7 +2485,7 @@ impl Broker<'_> {
             Some(_)
                 if record.attended.is_some()
                     && matches!(op, Op::Tell { .. })
-                    && !crate::report::any_done_since_start(mailboxes, target, &record.created) =>
+                    && !crate::report::any_done_since_start(mailboxes, record) =>
             {
                 Some(format!(
                     "{target} is attended and hasn't reported done since its start; tell it only \
@@ -6868,6 +6868,52 @@ mod tests {
         assert_eq!(own.unwrap().2, 0);
         world.retire("lead-h");
         serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_lead_s_broker_counts_no_done_from_before_an_attended_member_s_recorded_restart() {
+        let world = World::new();
+        with_grill(&world);
+        let mut restarted = grill("lh-1");
+        restarted.restarted_at = Some("2027-01-15T08:02:00Z".into());
+        world.add(restarted);
+        post(&world, "lh-1", 0, Body::Start { resumed: false });
+        post(&world, "lh-1", 1, done());
+        let serving = world.serve(telling_herdr());
+
+        let unmarked = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+        post(&world, "lh-1", 3, done());
+        let own = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+        assert_eq!(format!("{:#}", unmarked.unwrap_err()), UNDONE);
+        assert_eq!(own.unwrap().2, 0);
+        world.retire("lead-h");
+        serving.join().unwrap().0.unwrap();
+    }
+
+    #[test]
+    fn a_lead_s_broker_refuses_to_tell_an_attended_member_whose_start_times_it_can_t_read() {
+        for (created, restarted_at) in [
+            ("later", None),
+            ("2026-11-01T00:00:00Z", Some("later".to_string())),
+        ] {
+            let world = World::new();
+            with_grill(&world);
+            let mut unreadable = grill("lh-1");
+            unreadable.created = created.into();
+            unreadable.restarted_at = restarted_at;
+            world.add(unreadable);
+            post(&world, "lh-1", 0, Body::Start { resumed: false });
+            post(&world, "lh-1", 1, done());
+            let serving = world.serve(telling_herdr());
+
+            let told = world.client().call(&tell("lh-1", "CI fails on PR 7"));
+
+            world.retire("lead-h");
+            let (_, herdr) = serving.join().unwrap();
+            assert_eq!(format!("{:#}", told.unwrap_err()), UNDONE, "{created}");
+            assert_eq!(herdr.calls(), 0);
+        }
     }
 
     #[test]
