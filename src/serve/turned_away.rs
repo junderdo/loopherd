@@ -39,7 +39,8 @@ pub fn paused_wait_ms(asked: Option<u64>) -> u64 {
 }
 
 impl Pairing {
-    /// The answer that turned this pairing away, while its wait lasts.
+    /// The answer that turned this pairing away, while its wait lasts. The
+    /// wait it names is still the whole one, counted from when it came.
     pub fn told(&self) -> Option<LogError> {
         let told = TOLD.lock().unwrap();
         let now = Instant::now();

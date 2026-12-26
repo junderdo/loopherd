@@ -1013,7 +1013,9 @@ traffic from anyone. Only their admin can lift either.
   takes it as the same answer, with no `message` and no wait named.
 - **Nothing is lost.** The token stays good and the log keeps its numbering
   and write IDs. An authority sends the ack of each write it applied before
-  either answer, so a write still unanswered then wasn't applied. Neither
+  either answer, so a write that gets the answer on its own socket wasn't
+  applied. One whose socket dropped with no answer may have been, whatever a
+  later try of it hears; sent again under its write ID, it applies once. Neither
   answer means `unauthorized`: a client never drops its token over them, and
   pairs again only if it is later told `unauthorized`.
 - **When a client asks again.** After `service_paused`, once
@@ -1028,7 +1030,10 @@ What loopherd's own clients do on either answer:
 |---|---|
 | `loopherd host`, joined or publishing its own herds | Keeps running, with its token, cursors, outbox and unsent answers, and asks again after the wait. Once let in, it follows on from its cursors and sends what was queued under the same write IDs |
 | A joined machine's `status` | Shows the herds as last synced and exits 1, saying which answer it got; a queued write that was turned away has a line of its own |
-| Any other command | Fails at once, saying which answer it got. A write of its own wasn't applied and isn't kept; one that landed before its answer could be read is said to run still |
+| `status` on a machine that publishes its own herds | Shows them, warning that it can't read which hosts are connected and which answer it got; that alone doesn't change its exit code |
+| `feed` run on the herd's host or in a joined machine's lead | Warns the same way and goes on, but stops with an error at a name it has to reserve with the authority |
+| A joined machine's command that only queues its writes, such as `report`, `handoff`, `retire` or `release` | Queues them and succeeds, as it does offline; `loopherd host` sends them once let in |
+| A command that needs the authority's answer, such as a joined machine's `tell` or `pause` | Fails at once, saying which answer it got. A request that wasn't applied isn't kept. One that landed before its answer could be read is said to run still, and one an earlier try may have landed is said to have maybe been sent |
 | `loopherd watch` on a joined machine | Ends as a failed command does, its cursors kept |
 
 `loopherd authority serve` has no accounts and no pause, and never sends

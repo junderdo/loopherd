@@ -464,6 +464,34 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+#[test]
+fn a_write_queued_during_a_pause_is_sent_as_soon_as_its_client_may_ask_again() {
+    use crate::host_loop::outbox::Outbox;
+
+    let cloud = Cloud::start();
+    let state = TempDir::new().unwrap();
+    let outbox = state.path().join("authority/outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let write = json!({"write_id": "laptop-1", "body": {"kind": "request", "verb": "mark_set"}});
+    std::fs::write(outbox.join("alpha.jsonl"), format!("{write}\n")).unwrap();
+    let send = || Outbox::in_state(state.path()).send(&cloud.client(), SystemTime::now());
+    cloud.refuse(paused());
+    cloud.client().herds().unwrap_err();
+    cloud.lift();
+    std::thread::sleep(Duration::from_millis(PAUSE_MS / 2));
+
+    let during = send();
+    wait_for("let the client ask again", || {
+        cloud.client().herds().is_ok()
+    });
+    let after = send();
+
+    assert_eq!(during.len(), 1, "{during:?}");
+    assert!(during[0].contains(paused().says()), "{during:?}");
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(ids_of(&cloud, |_| true), ["laptop-1"]);
+}
+
 /// Refuses `cloud`'s clients for long enough that each may try again once,
 /// and returns how many connections they made meanwhile.
 fn refused_through_one_wait(cloud: &Cloud, refusing: &Refusing, change: impl FnOnce()) -> usize {

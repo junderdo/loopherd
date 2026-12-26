@@ -1322,6 +1322,11 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
                 unsure += 1;
                 std::thread::sleep(Duration::from_millis(200) * unsure);
             }
+            // No [`LogError`], since its readers take that as nothing was sent.
+            Err(e) if unsure > 0 && e.turned_away() => bail!(
+                "the request to herd {herd} may have been sent, as an earlier try of it got no answer; \
+                 if it was, the host runs it once, so check `loopherd status` before sending it again: {e}"
+            ),
             Err(e) => return Err(anyhow!(e).context(format!("send the request to herd {herd}"))),
         }
     }
@@ -4683,6 +4688,38 @@ mod tests {
             let landed = format!("{:#}", sent.unwrap_err());
             assert!(landed.contains(MAY_BE_SENT), "{landed}");
             assert!(landed.contains(&refusal.to_string()), "{landed}");
+        }
+    }
+
+    #[test]
+    fn a_request_turned_away_after_a_lost_ack_says_it_may_have_been_sent() {
+        let wait = Duration::from_secs(10);
+        for refusal in turned_away() {
+            let losing_an_ack = || {
+                let lost = LogError::Transport("connection reset".into());
+                crate::test_fakes::RefusingLog::new([lost, refusal.clone()])
+            };
+            let log = losing_an_ack();
+            let turned = refusal.clone();
+            let follow =
+                move |_: &str, _: u64| -> Box<dyn Follow> { Box::new(TurnedAway(turned.clone())) };
+
+            let sent = send(&log, &follow, "alpha", "w-1", &Request::Resume, None, wait);
+            let said = format!("{:#}", sent.unwrap_err());
+            let reply = Request::ShepherdReply {
+                message: 1,
+                shepherd: "shepherd".into(),
+                text: "fed".into(),
+            };
+            let log_of_reply = Arc::new(losing_an_ack());
+            let replied = send_reply(log_of_reply, follow, "alpha", "desk-1", reply, wait);
+            let replied = format!("{:#}", replied.unwrap_err());
+
+            assert_eq!(log.tried_ids(), ["w-1", "w-1"]);
+            assert!(said.contains("may have been sent"), "{said}");
+            assert!(said.ends_with(&refusal.to_string()), "{said}");
+            assert!(replied.contains(MAY_BE_SENT), "{replied}");
+            assert!(replied.contains(&refusal.to_string()), "{replied}");
         }
     }
 
