@@ -381,6 +381,23 @@ fn a_percentage_over_the_cap_is_asked_again() {
 }
 
 #[test]
+fn a_window_too_big_to_save_is_asked_again() {
+    let config = Config::new(Some("context_window = 1000000\n"));
+
+    let Some(out) = config.setup_on_terminal(&["--context"], "9999999999999999999\n2M\n\n\n")
+    else {
+        return;
+    };
+
+    assert!(
+        out.contains("context_window: 9999999999999999999 is too big"),
+        "{out}"
+    );
+    assert!(out.contains("= 2,000,000 tokens"), "{out}");
+    assert_eq!(int(&config.values(), "context_window"), Some(2_000_000));
+}
+
+#[test]
 fn the_context_flag_takes_k_m_separators_and_percentages() {
     let config = Config::new(None);
 
@@ -855,6 +872,46 @@ fn lead_default_answers_that_would_invalidate_a_herd_are_refused_and_change_noth
     assert!(!out.status.success(), "{out:?}");
     assert_names_the_herd_and_its_fix(&shown(&out));
     assert_eq!(config.text().unwrap(), MERGE_ON);
+}
+
+#[test]
+fn input_ending_while_refused_answers_are_asked_again_changes_nothing() {
+    let config = Config::new(Some(MERGE_ON));
+    config.add_open_sockets_herd();
+    let args = ["--context", "limit=100000", "--lead-defaults"];
+
+    // Merge no is refused; merge yes would pass, but the input ends right after it.
+    let Some(out) = run_on_terminal(&setup_command(&args), "n\n\n\n\n\n\n\ny\n", |cmd| {
+        config.env(cmd)
+    }) else {
+        return;
+    };
+
+    assert!(!out.status.success(), "{out:?}");
+    assert_names_the_herd_and_its_fix(&shown(&out));
+    assert_eq!(config.text().unwrap(), MERGE_ON);
+}
+
+#[test]
+fn refused_lead_default_answers_are_asked_again_with_those_answers_as_defaults() {
+    let config = Config::new(Some(MERGE_ON));
+    config.add_open_sockets_herd();
+    let args = ["--context", "limit=100000", "--lead-defaults"];
+
+    // merge no, install yes, Enter for the other five; then merge yes, Enter for the other six.
+    let answers = "n\ny\n\n\n\n\n\ny\n\n\n\n\n\n\n";
+    let Some(out) = config.setup_on_terminal(&args, answers) else {
+        return;
+    };
+
+    assert_names_the_herd_and_its_fix(&out);
+    assert_eq!(out.matches("merge a PR its reviewer").count(), 2, "{out}");
+    let values = config.values();
+    assert_eq!(on(&values, "merge"), Some(true));
+    assert_eq!(on(&values, "install"), Some(true));
+    assert_eq!(on(&values, "new_tasks"), Some(true));
+    assert_eq!(on(&values, "rebase"), Some(false));
+    assert_eq!(int(&values, "default_context_limit"), Some(100_000));
 }
 
 #[test]

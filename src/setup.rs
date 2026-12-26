@@ -64,8 +64,8 @@ struct Limits {
 
 /// Sets what the flags give, then asks the groups `req` wants on `tty`, or
 /// without one names the flags for those still unset. Refuses, changing
-/// nothing, lead defaults that would make a valid herd invalid. Returns lines
-/// to print.
+/// nothing, lead defaults that would make a valid herd invalid; ones answered
+/// on `tty` it asks again until its input ends. Returns lines to print.
 pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
     let config = &herd::config_file(req.paths);
     let file = config::read(config)?;
@@ -97,14 +97,19 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
     };
     let mut term = tty.map(|tty| Terminal { tty, ended: false });
     let lead_list = match (&req.lead_defaults, &mut term) {
-        (Some(Some(list)), _) => Some(list.trim().to_string()),
-        (_, Some(term)) if ask_lead => Some(ask_lead_defaults(term, file.lead_defaults.as_ref())?),
+        (Some(Some(list)), _) => {
+            let list = list.trim().to_string();
+            let defaults = config::lead_defaults_after_set(config, &list)?;
+            herd::refuse_breaking_lead_defaults(req.paths, &defaults)?;
+            Some(list)
+        }
+        (_, Some(term)) if ask_lead => Some(ask_lead_defaults_until_accepted(
+            term,
+            req.paths,
+            file.lead_defaults,
+        )?),
         _ => None,
     };
-    if let Some(list) = &lead_list {
-        let defaults = config::lead_defaults_after_set(config, list)?;
-        herd::refuse_breaking_lead_defaults(req.paths, &defaults)?;
-    }
     let mut lines = vec![];
     if config::rename_new_cards(config)? {
         lines.push(format!(
@@ -178,6 +183,14 @@ fn over_cap(limit: Limit, window: u64) -> Option<String> {
     })
 }
 
+/// `text` as a token count config.toml can hold, so a window that's taken is
+/// never refused once setup has begun writing.
+fn window_tokens(key: &str, text: &str) -> Result<u64> {
+    let window = context::tokens(key, text)?;
+    config::as_i64(key, window)?;
+    Ok(window)
+}
+
 /// `--context`'s `window=<n>,limit=<n>,shepherd=<n>`, any subset, each checked.
 fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
     let mut context = Limits::default();
@@ -195,11 +208,7 @@ fn context_flag(flag: &str, file: &ConfigFile) -> Result<Limits> {
     for part in &parts {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
         match name.trim() {
-            "window" => {
-                let window = context::tokens("context_window", value)?;
-                config::as_i64("context_window", window)?;
-                context.window = Some(window);
-            }
+            "window" => context.window = Some(window_tokens("context_window", value)?),
             "limit" => context.limit = Some(context::limit("default_context_limit", value)?),
             "shepherd" => context.shepherd = Some(context::limit("shepherd.context_limit", value)?),
             other => bail!(
@@ -272,6 +281,38 @@ impl Terminal<'_> {
 
     fn say(&mut self, line: &str) -> Result<()> {
         Ok(writeln!(self.tty.output, "{line}")?)
+    }
+}
+
+/// The lead defaults answered, asked again after each refusal with the refused
+/// answers as the defaults. Input that ends once some were refused, whose
+/// missing answers would count as Enter, gives the refusal instead.
+fn ask_lead_defaults_until_accepted(
+    term: &mut Terminal,
+    paths: &Paths,
+    mut current: Option<SwitchValues>,
+) -> Result<String> {
+    let mut refused: Option<String> = None;
+    loop {
+        let list = ask_lead_defaults(term, current.as_ref())?;
+        if term.ended
+            && let Some(refusal) = refused
+        {
+            bail!(refusal);
+        }
+        let defaults = config::lead_defaults_after_set(&herd::config_file(paths), &list)?;
+        let Some(refusal) = herd::breaking_lead_defaults(paths, &defaults)? else {
+            return Ok(list);
+        };
+        if term.ended {
+            bail!(refusal);
+        }
+        term.say(&format!("  {refusal}"))?;
+        term.say(
+            "Asking again, with your answers as the defaults; Ctrl+D stops, changing nothing.",
+        )?;
+        refused = Some(refusal);
+        current = Some(defaults);
     }
 }
 
@@ -402,7 +443,7 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
                 kept: current,
                 window: current,
                 capped: false,
-                parse: |key, text| context::tokens(key, text).map(Limit::Tokens),
+                parse: |key, text| window_tokens(key, text).map(Limit::Tokens),
             },
         )?
         .map(|w| w.of(current)),

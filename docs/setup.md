@@ -219,8 +219,10 @@ The member prefix starts each member's name: with `mgh`, issue 12's worker is
 `--member-prefix <prefix>` sets it off a terminal. Init refuses one that is
 over 13 characters, that another herd's templates use, or that reads as a
 shepherd's or lead's name. It is written into each template's `name`, so
-change an existing herd's there; init and `herd upgrade` leave those names as
-they are.
+change an existing herd's there. `herd upgrade`, or init run again on a
+terminal, offers to change only an older one that could clash with another
+member's: a local herd's research members ([D463](decisions/D463.md)) and
+batch grills ([D504](decisions/D504.md)).
 
 Its printed steps also cover adding an origin remote and writing by hand a
 repo file init left alone (a symlinked `AGENTS.md`, a doc that would land
