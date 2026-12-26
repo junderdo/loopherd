@@ -24,6 +24,8 @@ use crate::host_loop::requests::Writer;
 use crate::keeper::{Keeper, Roster};
 use crate::ledger::AgentRecord;
 use crate::platform;
+#[cfg(windows)]
+use crate::replace::REPLACE_DENIED_WAIT;
 
 mod turned_away;
 
@@ -916,18 +918,25 @@ fn a_pairing_waits_out_a_brief_reader_of_the_devices_file() {
     let (_log, running) = served_log(dir.path());
     let issued = trust(dir.path()).issue(SystemTime::now(), None).unwrap();
     let reader = std::fs::File::open(dir.path().join("authority/devices.json")).unwrap();
-    let held_for = Duration::from_millis(500);
-    let started = Instant::now();
 
-    let token = std::thread::scope(|s| {
-        s.spawn(move || {
-            std::thread::sleep(held_for);
+    let (token, paired_at, let_go_at) = std::thread::scope(|s| {
+        let holder = s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let let_go_at = Instant::now();
             drop(reader);
+            let_go_at
         });
-        pair(&running, &issued.code, "phone").unwrap()
+        let token = pair(&running, &issued.code, "phone").unwrap();
+        // Read before the join, which waits for the holder whatever pairing did.
+        let paired_at = Instant::now();
+        (token, paired_at, holder.join().unwrap())
     });
 
-    assert!(started.elapsed() >= held_for, "{:?}", started.elapsed());
+    assert!(
+        paired_at >= let_go_at,
+        "paired {:?} before the reader let go",
+        let_go_at - paired_at
+    );
     assert!(client(&running, &token).herds().is_ok());
 }
 
@@ -940,8 +949,12 @@ fn a_pairing_refused_by_a_lasting_reader_names_the_devices_file_and_keeps_the_co
     let before = devices_json(dir.path());
     let reader = std::fs::File::open(dir.path().join("authority/devices.json")).unwrap();
 
+    let started = Instant::now();
     let refused = pair(&running, &issued.code, "phone").unwrap_err();
+    let took = started.elapsed();
 
+    let margin = Duration::from_millis(500);
+    assert!(took >= REPLACE_DENIED_WAIT - margin, "{took:?}");
     assert_eq!(refused.code, "internal");
     assert!(refused.message.contains("devices.json"), "{refused}");
     assert!(refused.message.contains("os error 5"), "{refused}");
