@@ -1322,7 +1322,7 @@ fn a_private_herds_lead_starts_and_its_worker_restarts_as_on_an_embedded_machine
     for laptop in [&joined, &embedded] {
         laptop.define(
             "mine",
-            "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"off\"\n",
+            "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n",
         );
         laptop.make_repo_with_origin();
     }
