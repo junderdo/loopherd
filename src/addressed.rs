@@ -188,7 +188,8 @@ fn stopped_with_only_own_herds(dir: &Path) -> bool {
 /// Ends each herd's reservation of `member` in `log` that is no longer live,
 /// writing as `label`. Its age is judged by the earlier of `now`, this
 /// machine's clock, and the authority's, so neither running fast ends one
-/// just made, and one dated ahead of that is left.
+/// just made, and one dated ahead of that is left. So is one the authority
+/// refuses to clear, as an authority that doesn't send its clock may (D476).
 fn clear_in(
     log: &dyn HerdLog,
     label: &str,
@@ -204,15 +205,18 @@ fn clear_in(
         let Some(reserved) = herd_state::reservation(&state, member, now) else {
             continue;
         };
-        let clearing = match (reserved.live, reserved.dated_ahead) {
+        let mut clearing = match (reserved.live, reserved.dated_ahead) {
             (true, _) => Clearing::Live,
             (false, true) => Clearing::DatedAhead(reserved.at.into()),
             (false, false) => Clearing::Cleared,
         };
         if clearing == Clearing::Cleared {
             let cleared = herd_state::reservation_cleared(&state, member);
-            log.append(&herd, &ids.next_id(), cleared)
-                .map_err(|e| anyhow!(e))?;
+            match log.append(&herd, &ids.next_id(), cleared) {
+                Ok(_) => {}
+                Err(e) if e.forbidden() => clearing = Clearing::StillLive,
+                Err(e) => return Err(anyhow!(e)),
+            }
         }
         found.push(Unrecorded {
             host: reserved.host.into(),
@@ -339,6 +343,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::herd_log::{Appended, Event, InProcessLog, Snapshot};
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{Ledger, MemLedger};
 
@@ -512,6 +517,70 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(desk.reserve().unwrap().0, Reserved::HeldBy("laptop".into()));
+    }
+
+    /// An authority's log as an operator's device reaches it, which refuses
+    /// what `serve` does but doesn't send its clock, as one from before D483.
+    struct ByOperator(InProcessLog);
+
+    impl HerdLog for ByOperator {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            mut body: Value,
+        ) -> Result<Appended, LogError> {
+            let operator = serve::Holder {
+                person: Some("p-1".into()),
+                device: "laptop".into(),
+                role: serve::Role::Operator,
+                phone: false,
+            };
+            operator
+                .stamp(&mut body)
+                .map_err(|why| LogError::Transport(format!("forbidden: {why}")))?;
+            self.0.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.0.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            self.0.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.0.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.0.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn a_clear_the_authority_refuses_leaves_that_reservation_and_clears_the_later_ones() {
+        let log = InProcessLog::new(herd_state::fold);
+        for (herd, age) in [("alpha", 25 * MINUTE), ("beta", 31 * MINUTE)] {
+            log.append(herd, "w-1", reserved_by("desk", age)).unwrap();
+        }
+        let authority = ByOperator(log);
+        let fast = SystemTime::now() + 10 * MINUTE;
+
+        let found = clear_in(&authority, "laptop", "pr-7", fast).unwrap();
+
+        let clearings: Vec<_> = found
+            .iter()
+            .map(|r| (r.herd.as_str(), r.clearing.clone()))
+            .collect();
+        assert_eq!(
+            clearings,
+            [("alpha", Clearing::StillLive), ("beta", Clearing::Cleared)]
+        );
+        let reserved = |herd| authority.snapshot(herd).unwrap().state["reservations"].clone();
+        assert_eq!(reserved("alpha")["pr-7"]["host"], "desk");
+        assert_eq!(reserved("beta"), json!({}));
     }
 
     #[test]

@@ -219,6 +219,12 @@ impl Unrecorded {
                 "{host} reserved {name} less than 30 minutes ago, so it may be starting it; \
                  release it after that"
             )),
+            Clearing::StillLive => Some(format!(
+                "the authority still counts {host}'s reservation of {name} in {} live by its own \
+                 clock, so {host} may be starting it; check this machine's clock against the \
+                 authority's, then release it again once 30 minutes have passed there",
+                self.herd
+            )),
             Clearing::DatedAhead(at) => Some(format!(
                 "{host}'s reservation of {name} is dated {at}, which is still to come, so a \
                  machine's clock is wrong and {host} may be starting it; check the clocks on this \
@@ -237,6 +243,9 @@ pub enum Clearing {
     Live,
     /// Left, as it is dated this time, still to come, so its age can't be told.
     DatedAhead(String),
+    /// Left, as the authority refused to clear it: by its clock, unlike this
+    /// machine's, the host may still be starting the member.
+    StillLive,
 }
 
 /// Has the machine that hosts a member run a request for it, through the
@@ -5859,6 +5868,7 @@ mod tests {
         let starting = release(&Sends::reserved_by_laptop(Clearing::Live));
         let ahead = Clearing::DatedAhead("2026-12-19T10:00:00Z".into());
         let dated_ahead = release(&Sends::reserved_by_laptop(ahead));
+        let still_live = release(&Sends::reserved_by_laptop(Clearing::StillLive));
         let unknown = release(&Sends::answering(0, ""));
 
         assert_eq!(
@@ -5872,6 +5882,12 @@ mod tests {
              to come, so a machine's clock is wrong and laptop may be starting it; check the \
              clocks on this machine, laptop and the authority, then release it again; if they \
              are right and it isn't running there, `loopherd add` starts it"
+        );
+        assert_eq!(
+            still_live,
+            "refused: the authority still counts laptop's reservation of lh-1 in h live by its own \
+             clock, so laptop may be starting it; check this machine's clock against the \
+             authority's, then release it again once 30 minutes have passed there"
         );
         assert_eq!(unknown, "lh-1 is not in the ledger");
     }
@@ -5887,6 +5903,10 @@ mod tests {
             (
                 ahead,
                 "laptop's reservation of lh-1 is dated 2026-12-19T10:00:00Z",
+            ),
+            (
+                Clearing::StillLive,
+                "the authority still counts laptop's reservation of lh-1 in h live",
             ),
         ] {
             let world = World::new();
