@@ -86,7 +86,9 @@ impl SandboxProbe {
     fn herds(&self, paths: &Paths) -> Vec<String> {
         let mut herds = paths.definitions.names().unwrap_or_default();
         if let Some(repo) = &self.repo {
-            herds.retain(|herd| crate::herd::repo(paths, herd).is_ok_and(|r| r == *repo));
+            herds.retain(|herd| {
+                crate::herd::repo(paths, herd).is_ok_and(|r| crate::worktree::same_dir(&r, repo))
+            });
         }
         herds
     }
@@ -317,7 +319,7 @@ pub fn probe_sandboxes(
 ) -> Vec<SandboxProbe> {
     let repos = match setup {
         Ok(setup) => herd_repos(&setup.paths, herd),
-        Err(_) => BTreeSet::new(),
+        Err(_) => vec![],
     };
     let several = repos.len() > 1;
     if repos.is_empty() {
@@ -335,17 +337,28 @@ pub fn probe_sandboxes(
         .collect()
 }
 
-/// The distinct repos on this machine of `herd`, or of every herd.
-fn herd_repos(paths: &Paths, herd: Option<&str>) -> BTreeSet<PathBuf> {
+/// The distinct repos on this machine of `herd`, or of every herd. One reached
+/// by several paths, such as a symlink to it, keeps the first in path order.
+fn herd_repos(paths: &Paths, herd: Option<&str>) -> Vec<PathBuf> {
     let herds = match herd {
         Some(herd) => vec![herd.to_string()],
         None => paths.definitions.names().unwrap_or_default(),
     };
-    herds
+    let named: BTreeSet<PathBuf> = herds
         .iter()
         .filter_map(|herd| crate::herd::repo(paths, herd).ok())
         .filter(|repo| crate::dirs::runs_commands(repo))
-        .collect()
+        .collect();
+    let mut repos: Vec<PathBuf> = vec![];
+    for repo in named {
+        if !repos
+            .iter()
+            .any(|kept| crate::worktree::same_dir(kept, &repo))
+        {
+            repos.push(repo);
+        }
+    }
+    repos
 }
 
 fn sandbox_checks(install: &Install, setup: &Result<Setup>) -> Vec<Check> {
@@ -6881,6 +6894,56 @@ mod tests {
                     "failure sandbox {}: can't start: bubblewrap not installed; fix: install \
                      bubblewrap",
                     led.display()
+                ),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_and_a_symlink_to_it_are_probed_once() {
+        let m = machine(&ALL);
+        let repo = m.herd("h");
+        let link = m.dir.path().join("link");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        m.herd_file("linked", &format!("repo = {:?}\n", link.to_str().unwrap()));
+
+        let probes = probe_sandboxes(&m.setup, None, |_| Ok(Sockets::Blocked));
+
+        assert_eq!(probes, everywhere(Ok(Sockets::Blocked)));
+    }
+
+    /// `a-link` sorts first, so the check carries the leadless herd's path.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_named_by_a_symlink_still_counts_the_lead_on_the_checkout_itself() {
+        let mut m = machine(&ALL);
+        let led = m.herd("led");
+        m.herd_file(
+            "led",
+            &format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\nmerge = true\n",
+                led.to_str().unwrap()
+            ),
+        );
+        let link = m.dir.path().join("a-link");
+        std::os::unix::fs::symlink(&led, &link).unwrap();
+        m.herd_file("linked", &format!("repo = {:?}\n", link.to_str().unwrap()));
+        let other = m.herd("other");
+        m.install.sandboxes = probe_sandboxes(&m.setup, None, |_| Err(no_bubblewrap()));
+
+        assert_eq!(
+            problems(&m, &herdr()),
+            [
+                format!(
+                    "failure sandbox {}: can't start: bubblewrap not installed; fix: install \
+                     bubblewrap",
+                    link.display()
+                ),
+                format!(
+                    "warning sandbox {}: can't start: bubblewrap not installed; no herd on this \
+                     repo has a lead to run in it yet; fix: install bubblewrap",
+                    other.display()
                 ),
             ]
         );
