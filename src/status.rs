@@ -3289,7 +3289,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         use crate::worktree::testing::git_in;
         for object_format in ["sha1", "sha256"] {
             let root = tempfile::tempdir().unwrap();
-            let repo = reftable_repo(root.path(), object_format);
+            let Some(repo) = reftable_repo(root.path(), object_format) else {
+                return;
+            };
             let linked = linked_worktree(&repo, &root.path().join("linked"));
             let branch = |dir: &Path| {
                 let branches = Branches::default();
@@ -3312,7 +3314,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     #[test]
     fn a_reftable_checkout_with_no_head_in_its_tables_shows_no_branch() {
         let root = tempfile::tempdir().unwrap();
-        let repo = reftable_repo(root.path(), "sha1");
+        let Some(repo) = reftable_repo(root.path(), "sha1") else {
+            return;
+        };
         std::fs::write(repo.join(".git/reftable/tables.list"), "").unwrap();
         let branches = Branches::default();
 
@@ -3324,7 +3328,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     #[test]
     fn a_reftable_checkout_with_a_fifo_for_a_ref_file_shows_no_branch_without_blocking() {
         let root = tempfile::tempdir().unwrap();
-        let repo = reftable_repo(root.path(), "sha1");
+        let Some(repo) = reftable_repo(root.path(), "sha1") else {
+            return;
+        };
         let tables = repo.join(".git/reftable");
         let list = tables.join("tables.list");
         let first = std::fs::read_to_string(&list).unwrap();
@@ -3340,7 +3346,9 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     #[test]
     fn a_reftable_checkout_whose_config_is_a_fifo_shows_its_branch_without_blocking() {
         let root = tempfile::tempdir().unwrap();
-        let repo = reftable_repo(root.path(), "sha1");
+        let Some(repo) = reftable_repo(root.path(), "sha1") else {
+            return;
+        };
         let config = repo.join(".git/config");
         std::fs::remove_file(&config).unwrap();
         make_fifo(&config);
@@ -3351,16 +3359,111 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         assert_eq!(refusals, Vec::<String>::new());
     }
 
-    /// A repo on `main` with one commit, its refs in the reftable format.
-    fn reftable_repo(root: &Path, object_format: &str) -> std::path::PathBuf {
-        use crate::worktree::testing::{commit, git_in};
+    #[cfg(unix)]
+    const REFTABLE_TESTS: [&str; 4] = [
+        "status::tests::a_reftable_checkout_shows_its_branch_as_it_moves",
+        "status::tests::a_reftable_checkout_with_no_head_in_its_tables_shows_no_branch",
+        "status::tests::a_reftable_checkout_with_a_fifo_for_a_ref_file_shows_no_branch_without_blocking",
+        "status::tests::a_reftable_checkout_whose_config_is_a_fifo_shows_its_branch_without_blocking",
+    ];
+
+    /// What git 2.43 says to `git init --ref-format=reftable`, before its usage.
+    #[cfg(unix)]
+    const UNKNOWN_REF_FORMAT: &str = "error: unknown option `ref-format=reftable'";
+
+    /// Runs `test` alone, with `CI` as given and a git that fails every
+    /// command as it does on bad usage, saying `says`.
+    #[cfg(unix)]
+    fn run_with_failing_git(test: &str, says: &str, ci: Option<&str>) -> std::process::Output {
+        let bin = tempfile::tempdir().unwrap();
+        let script = format!("#!/bin/sh\ncat >&2 <<'END'\n{says}\nEND\nexit 129\n");
+        crate::test_fakes::executable(&bin.path().join("git"), &script);
+        let path = std::env::join_paths([bin.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", test])
+            .env("PATH", path.unwrap())
+            .env_remove("CI");
+        if let Some(ci) = ci {
+            run.env("CI", ci);
+        }
+        run.output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_a_git_too_old_for_reftable_the_reftable_tests_say_they_were_skipped() {
+        for test in REFTABLE_TESTS {
+            let out = run_with_failing_git(test, UNKNOWN_REF_FORMAT, None);
+
+            assert!(out.status.success(), "{out:?}");
+            let ran = String::from_utf8_lossy(&out.stdout);
+            assert!(ran.contains("1 passed"), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                said.contains("skipped: git can't make a reftable repo: error: unknown option"),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_ci_a_git_too_old_for_reftable_fails_the_reftable_tests() {
+        for test in REFTABLE_TESTS {
+            let out = run_with_failing_git(test, UNKNOWN_REF_FORMAT, Some("true"));
+
+            assert!(!out.status.success(), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("git can't make a reftable repo"), "{out:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_other_git_init_failure_fails_the_reftable_tests() {
+        // A newer git's usage names the option too.
+        let other =
+            "error: unknown option `object-format=sha1'\nusage: git init [--ref-format=<format>]";
+        for test in REFTABLE_TESTS {
+            let out = run_with_failing_git(test, other, None);
+
+            assert!(!out.status.success(), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("git init: error: unknown option"), "{out:?}");
+        }
+    }
+
+    /// A repo on `main` with one commit, its refs in the reftable format, or
+    /// `None`, saying the test is skipped, when git is too old to make one.
+    /// CI must have a git that can.
+    fn reftable_repo(root: &Path, object_format: &str) -> Option<std::path::PathBuf> {
+        use std::io::Write;
         let repo = root.join("reftable");
         std::fs::create_dir(&repo).unwrap();
-        let format = format!("--object-format={object_format}");
-        let init = ["init", "--quiet", "-b", "main", "--ref-format=reftable"];
-        git_in(&repo, &[&init[..], &[format.as_str()]].concat());
-        commit(&repo, "one");
-        repo
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet", "-b", "main", "--ref-format=reftable"])
+            .arg(format!("--object-format={object_format}"))
+            // Keeps the message matched below in English.
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&init.stderr);
+        if said.contains("unknown option `ref-format") {
+            let reason = format!(
+                "git can't make a reftable repo: {}",
+                said.lines().next().unwrap()
+            );
+            assert!(std::env::var_os("CI").is_none(), "{reason}");
+            // `eprintln!` would be captured, and a passing test's captured output is never shown.
+            let mut stderr = std::io::stderr();
+            writeln!(stderr, "skipped: {reason}").unwrap();
+            return None;
+        }
+        assert!(init.status.success(), "git init: {said}");
+        crate::worktree::testing::commit(&repo, "one");
+        Some(repo)
     }
 
     #[cfg(unix)]
