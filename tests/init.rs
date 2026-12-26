@@ -13570,6 +13570,30 @@ fn a_herd_whose_prompts_name_the_account_itself_still_diffs_clean() {
     assert_eq!(text(&out.stdout), "");
 }
 
+/// D352 item 4: `init --diff` shows a herd naming the account itself no HTTPS-only
+/// note in its herd file and prompts until it takes the `gh-account` offer, then
+/// one for each push there.
+#[test]
+fn a_herd_naming_the_account_itself_is_shown_the_https_only_note_once_upgraded() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+    let notes = |text: &str| text.matches("over HTTPS only;").count();
+    let written_now = notes(&fixture.herd_files());
+    assert!(written_now > 0);
+    fixture.write_herd_fixture("github-before-gh-account.txt");
+    assert_eq!(notes(&text(&fixture.init(&["--diff"]).stdout)), 0);
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n\n\n")
+    else {
+        return;
+    };
+    assert_ok(&out);
+
+    let out = fixture.init(&["--diff"]);
+
+    let shown = text(&out.stdout);
+    assert_eq!(notes(&shown), written_now, "{shown}");
+}
+
 #[test]
 fn a_rerun_moves_the_account_named_in_prompts_written_before_gh_account() {
     let fixture = Fixture::new(&["acme", "bob"]);
