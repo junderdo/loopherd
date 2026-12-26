@@ -4127,11 +4127,16 @@ impl std::error::Error for GhFailed {}
 
 const GH_NOT_RUN: &str = "run gh; is the GitHub CLI installed?";
 
-/// The failure of `gh <args>` that said `said`: a [`GhFailed`], unless GitHub
-/// answered that the repo or the login isn't good.
+/// The failure of `gh <args>` that said `said`: a [`GhFailed`], unless gh has
+/// no login or GitHub answered that the repo or the login isn't good.
 fn gh_error(args: &[&str], said: &str) -> anyhow::Error {
     let error = format!("gh {}: {}", args.join(" "), said.trim());
-    let answers = ["Could not resolve to a Repository", "HTTP 401", "HTTP 404"];
+    let answers = [
+        "You are not logged into any",
+        "Could not resolve to a Repository",
+        "HTTP 401",
+        "HTTP 404",
+    ];
     match answers.iter().any(|answer| said.contains(answer)) {
         true => anyhow::anyhow!(error),
         false => GhFailed(error).into(),
