@@ -1423,7 +1423,7 @@ mod tests {
         let root = setup.root.display();
         let deny = settings["permissions"]["deny"].as_array_mut().unwrap();
         assert_eq!(deny.split_off(deny.len() - 2), ["Artifact", "mcp__*"]);
-        let by_platform = serde_json::Value::from(deny.split_off(25));
+        let by_platform = serde_json::Value::from(deny.split_off(26));
         assert_eq!(
             deny.pop(),
             Some(serde_json::json!(format!(
@@ -1507,6 +1507,7 @@ mod tests {
                         format!("Edit(/{root}/proj/worktrees/lead-h/.git/hooks/**)"),
                         format!("Edit(/{root}/proj/worktrees/lead-h/.git/config)"),
                         format!("Edit(/{root}/state/reports/**)"),
+                        format!("Edit(/{root}/state/authority/**)"),
                         format!("Edit(/{root}/state/paused/**)"),
                         format!("Edit(/{root}/state/shepherd.json)"),
                         format!("Edit(/{root}/state/shepherd.json.lock)"),
@@ -1692,6 +1693,12 @@ mod tests {
     #[test]
     fn a_lead_cant_unpause_its_herd() {
         assert_denied("paused", true);
+    }
+
+    /// `loopherd host` sends what is in there with the machine's token.
+    #[test]
+    fn a_lead_cant_write_its_joined_machines_outbox_or_synced_copies() {
+        assert_denied("authority", true);
     }
 
     #[test]

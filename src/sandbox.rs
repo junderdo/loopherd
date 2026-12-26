@@ -2414,13 +2414,12 @@ pub fn check_running(
     let switched = on_disk.as_ref().map(|s| switch_settings(s, paths));
     let current = switch_settings(&current, paths);
     if switched.as_ref() != Some(&current) {
-        let cause =
-            match switched.and_then(|s| older_loopherds_lack(&s, &current, paths.config_dir())) {
-                Some(lack) => {
-                    format!("{name}'s settings were written by an older loopherd, without {lack}")
-                }
-                None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
-            };
+        let cause = match switched.and_then(|s| older_loopherds_lack(&s, &current, paths)) {
+            Some(lack) => {
+                format!("{name}'s settings were written by an older loopherd, without {lack}")
+            }
+            None => format!("{name}'s sandbox was set before herd {herd}'s current switches"),
+        };
         warnings.push(format!(
             "{cause}, which reach it only when its Claude starts again; {resume}"
         ));
@@ -2521,10 +2520,12 @@ const PROTECTED_IN_CLAUDE: [(&str, bool); 12] = [
 /// What in the state dir is the human's or the shepherd's, denied by name
 /// to the file tools, which the sandbox doesn't cover. `true` marks a
 /// directory. Every mailbox and watch file is in `reports/`, which the
-/// lead's report and watch write from outside its sandbox. The globs are
-/// named shepherds' records.
-const KEPT_FROM_FILE_TOOLS: [(&str, bool); 8] = [
+/// lead's report and watch write from outside its sandbox. `authority/` holds
+/// the outbox `loopherd host` sends with the machine's token, and the herds as
+/// last synced. The globs are named shepherds' records.
+const KEPT_FROM_FILE_TOOLS: [(&str, bool); 9] = [
     ("reports", true),
+    ("authority", true),
     ("paused", true),
     ("shepherd.json", false),
     ("shepherd.json.lock", false),
@@ -2883,7 +2884,8 @@ fn routine_allows() -> Vec<String> {
 
 /// What an older loopherd left out of `written`, a lead's settings, when that is
 /// all that sets them apart from `current`.
-fn older_loopherds_lack(written: &Value, current: &Value, config: &Path) -> Option<String> {
+fn older_loopherds_lack(written: &Value, current: &Value, paths: &Paths) -> Option<String> {
+    let config = paths.config_dir();
     let denies_built_ins = |settings: &Value| {
         settings["permissions"]["deny"]
             .as_array()
@@ -2920,6 +2922,13 @@ fn older_loopherds_lack(written: &Value, current: &Value, config: &Path) -> Opti
             deny.retain(|denied| *denied != path);
         }
         lack.push("the denies that keep the authority's token from it");
+    }
+    let outbox = json!(edit_rule(&paths.state.join("authority")));
+    if let Some(deny) = new["permissions"]["deny"].as_array_mut()
+        && !(written["permissions"]["deny"].as_array()).is_some_and(|deny| deny.contains(&outbox))
+    {
+        deny.retain(|denied| *denied != outbox);
+        lack.push("the deny that keeps its file tools from what loopherd host sends");
     }
     (old == new).then(|| lack.join(" or "))
 }
