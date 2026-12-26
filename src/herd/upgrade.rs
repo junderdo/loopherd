@@ -982,7 +982,7 @@ fn place_inline(doc: &mut DocumentMut, at: &[&str], edit: &dyn PromptEdit) {
     }
 }
 
-/// Says why a yes wrote nothing to `file`, found changed since it was offered.
+/// Says why nothing is written to `file`, found changed since its change was worked out.
 fn not_applied(out: &mut dyn Write, file: &Path, why: &str) -> Result<()> {
     writeln!(out, "Not applied: {} {why}.", file.display())?;
     Ok(())
@@ -990,20 +990,27 @@ fn not_applied(out: &mut dyn Write, file: &Path, why: &str) -> Result<()> {
 
 const NO_LONGER_TAKES: &str = "changed and no longer takes it";
 
-/// Prompt file `file` as it reads now and with `edit` made; none when it can't be.
+/// Why a prompt found changed since it was offered isn't edited, `placed` being
+/// the edit on it as it reads now.
+fn why_not_placed(placed: &Placed<String>) -> &'static str {
+    match placed {
+        Placed::Has => "already has this change",
+        _ => NO_LONGER_TAKES,
+    }
+}
+
+/// Prompt file `file` as it reads now and `edit` placed in it.
 fn placed_in_file(
     paths: &Paths,
     file: &Path,
     edit: &dyn PromptEdit,
-) -> Result<Option<(String, String)>> {
+) -> Result<(String, Placed<String>)> {
     let was = paths
         .definitions
         .read_prompt(file)
         .with_context(|| format!("read {}", paths.definitions.prompt_location(file).display()))?;
-    Ok(match edit.place(&was) {
-        Placed::Edited(now) => Some((was, now)),
-        _ => None,
-    })
+    let placed = edit.place(&was);
+    Ok((was, placed))
 }
 
 fn follow_ups_ready(herd: &Herd) -> State {
@@ -1239,6 +1246,8 @@ fn upgrade_herd(
                     )?;
                 }
                 let mut offered = vec![];
+                // Prompt files changed since the state above was read.
+                let mut dropped = vec![];
                 for change in changes {
                     let (shown, was, now) = match &change {
                         Change::Herd(change) => {
@@ -1247,11 +1256,13 @@ fn upgrade_herd(
                             (file.clone(), doc.to_string(), after.to_string())
                         }
                         Change::Prompt { file, edit } => {
+                            let path = paths.definitions.prompt_location(file);
                             match placed_in_file(paths, file, edit.as_ref())? {
-                                Some((was, now)) => {
-                                    (paths.definitions.prompt_location(file), was, now)
+                                (was, Placed::Edited(now)) => (path, was, now),
+                                (_, placed) => {
+                                    dropped.push((path, why_not_placed(&placed)));
+                                    continue;
                                 }
-                                None => continue,
                             }
                         }
                     };
@@ -1264,6 +1275,9 @@ fn upgrade_herd(
                     by_hand.show(out, "Left for a hand edit")?;
                 }
                 if offered.is_empty() {
+                    for (path, why) in dropped {
+                        not_applied(out, &path, why)?;
+                    }
                     continue;
                 }
                 let renames = migration.id == WAYFINDING_NAME;
@@ -1549,7 +1563,7 @@ fn apply(
             }
         }
         Change::Prompt { file, edit } => {
-            let mut has = false;
+            let mut why = NO_LONGER_TAKES;
             let applied = paths.definitions.update_prompt(
                 &file,
                 Box::new(|was, _| match edit.place(was) {
@@ -1558,18 +1572,13 @@ fn apply(
                         Ok(Some(now))
                     }
                     placed => {
-                        has = placed == Placed::Has;
+                        why = why_not_placed(&placed);
                         Ok(None)
                     }
                 }),
             )?;
             if !applied {
                 let path = paths.definitions.prompt_location(&file);
-                let why = if has {
-                    "already has this change"
-                } else {
-                    NO_LONGER_TAKES
-                };
                 not_applied(out, &path, why)?;
             }
         }
@@ -3725,31 +3734,123 @@ merge = false # the human merges
         assert_eq!(after["template"]["issue"]["prompt"].as_str(), Some(prompt));
     }
 
+    const TWO_LOGINS: &str =
+        "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
+
+    /// A herd init wrote whose only pending change is `gh-account`: `issue`
+    /// holds its issue template's prompt, and its lead's names two logins.
+    fn led_as_two_logins(issue: &str) -> (tempfile::TempDir, Paths) {
+        let (dir, paths) = led_by_file(&format!("{LEAD_OPENING}{TWO_LOGINS}"));
+        let herd = text(&paths).replace("prompt = \"work {number}\"\n", issue);
+        let herd = format!("{BY_INIT}{ACME_RECORDED}{herd}");
+        fs::write(paths.herds_dir().join("h.toml"), herd).unwrap();
+        (dir, paths)
+    }
+
+    /// The note `led_as_two_logins` gets for its lead's prompt.
+    fn lead_left_for_a_hand_edit(paths: &Paths) -> String {
+        format!(
+            "Left for a hand edit: it names a gh account other than acme, or more than one, \
+             or its quoting can't hold the change. It belongs in {}:\n  \
+             {{gh_account}}, in place of acme where a command runs gh as it\n",
+            paths.herds_dir().join("h-lead.md").display()
+        )
+    }
+
     #[test]
     fn a_prompt_gh_account_cannot_place_is_shown_with_the_offer_for_those_it_can() {
-        let two_logins = "Push with `gh auth token --user acme)` or `gh auth token --user bot)`.\n";
         for answer in ["y\n", "n\n"] {
-            let (_dir, paths) = herds(&format!(
-                "{BY_INIT}{ACME_RECORDED}{}\n[lead]\nprompt_file = \"h-lead.md\"\n\
-                 follow_ups_ready = false\n",
-                issue_herd(PUSH_AS_ACME, MERGED_AS_PLACEHOLDER)
-            ));
-            let lead_prompt = format!("{LEAD_OPENING}{two_logins}");
-            fs::write(paths.herds_dir().join("h-lead.md"), &lead_prompt).unwrap();
+            let (_dir, paths) = led_as_two_logins(&format!("prompt = '''\n{PUSH_AS_ACME}'''\n"));
+            let herd = text(&paths);
+            let lead_prompt = lead_prompt_text(&paths);
 
-            let shown = answered(&paths, Some("h"), &answer.repeat(10), &[]);
+            let shown = answered(&paths, Some("h"), answer, &[]);
 
             let (_, offer) = shown.split_once("gh-account — ").expect(&shown);
             let (offer, _) = offer.split_once("Apply?").expect(&shown);
             assert!(offer.contains("+Push as {gh_account} with"), "{shown}");
-            let by_hand = format!(
-                "Left for a hand edit: it names a gh account other than acme, or more than one, \
-                 or its quoting can't hold the change. It belongs in {}:\n  \
-                 {{gh_account}}, in place of acme where a command runs gh as it\n",
-                paths.herds_dir().join("h-lead.md").display()
+            assert!(
+                offer.contains(&lead_left_for_a_hand_edit(&paths)),
+                "{shown}"
             );
-            assert!(offer.contains(&by_hand), "{shown}");
             assert_eq!(lead_prompt_text(&paths), lead_prompt);
+            let after = text(&paths);
+            if answer == "y\n" {
+                let placed = "Push as {gh_account} with \
+                              `GH_TOKEN=$(gh auth token --user {gh_account}) git push`.\n";
+                assert_eq!(after, herd.replace(PUSH_AS_ACME, placed));
+            } else {
+                let declined = "declined = [\"gh-account\"]\n";
+                assert!(after.contains(declined), "{after}");
+                assert_eq!(after.replacen(declined, "", 1), herd);
+            }
+        }
+    }
+
+    /// Collects what is printed, running `meanwhile` once `at` has been, as a
+    /// hand edit made while an offer is built.
+    struct MeanwhilePrinting<F: FnMut()> {
+        at: &'static str,
+        meanwhile: Option<F>,
+        printed: Vec<u8>,
+    }
+
+    impl<F: FnMut()> Write for MeanwhilePrinting<F> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.printed.extend_from_slice(buf);
+            if String::from_utf8_lossy(&self.printed).contains(self.at)
+                && let Some(mut meanwhile) = self.meanwhile.take()
+            {
+                meanwhile();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_offer_whose_prompt_files_all_changed_while_it_was_built_says_so_and_asks_nothing() {
+        let placed = "Push as {gh_account} with `gh auth token --user {gh_account}`.\n";
+        for (now, why) in [
+            (placed, "already has this change"),
+            (TWO_LOGINS, "changed and no longer takes it"),
+        ] {
+            let (_dir, paths) = led_as_two_logins("prompt_file = \"h-issue.md\"\n");
+            let issue = paths.herds_dir().join("h-issue.md");
+            fs::write(&issue, PUSH_AS_ACME).unwrap();
+            let herd = text(&paths);
+            let mut out = MeanwhilePrinting {
+                at: "gh-account — ",
+                meanwhile: Some(|| fs::write(&issue, now).unwrap()),
+                printed: vec![],
+            };
+            let how = Upgrade {
+                running_leads: &BTreeSet::new(),
+                now: at("2026-11-24T10:00:00Z"),
+                terminal: Some(&mut std::io::empty()),
+                render: &render,
+                local_tracker: &|_| Some(false),
+                members: &NoMembers,
+                lacks_wayfinding_setup: &|_| false,
+                wayfinding_setup: &|_| bail!("nothing lacking"),
+            };
+
+            upgrade(&paths, Some("h"), how, &mut out).unwrap();
+
+            let printed = String::from_utf8(out.printed).unwrap();
+            assert!(
+                printed.ends_with(&format!(
+                    "{}Not applied: {} {why}.\n",
+                    lead_left_for_a_hand_edit(&paths),
+                    issue.display()
+                )),
+                "{printed}"
+            );
+            assert_eq!(text(&paths), herd);
+            assert_eq!(fs::read_to_string(&issue).unwrap(), now);
         }
     }
 
