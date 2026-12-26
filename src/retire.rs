@@ -1873,8 +1873,13 @@ mod tests {
 
         assert_eq!(out.last().unwrap(), &format!("removed {}", wt.display()));
         assert!(trusted_projects(&repo).get(key).is_none());
+        // Its record waits for a feed, which removes the entry again if an
+        // exiting Claude puts it back.
         let record = trust_dir(&repo).join("trusted.json");
-        assert_eq!(std::fs::read_to_string(record).unwrap().trim(), "[]");
+        let recorded = || std::fs::read_to_string(&record).unwrap();
+        assert!(recorded().contains(key), "{}", recorded());
+        trust_beside(&repo).forget_gone().unwrap();
+        assert_eq!(recorded().trim(), "[]");
     }
 
     #[test]

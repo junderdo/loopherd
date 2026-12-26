@@ -2,7 +2,7 @@
 //! `projects` map of the human's `.claude.json`.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ pub struct Trust {
     /// How long an entry that held must go on holding: another Claude may
     /// still save what it read before the write.
     settle: Duration,
+    /// How long after an entry's removal its record is kept, for a sweep to
+    /// find the entry if a Claude still exiting puts it back.
+    linger: Duration,
     keys: Keys,
 }
 
@@ -106,6 +109,40 @@ impl Misspelling {
 pub struct Grant {
     pub dir: String,
     pub config: PathBuf,
+    /// When loopherd last removed the entry of a dir that was gone, in seconds
+    /// since the epoch. None while the grant stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_at: Option<u64>,
+}
+
+impl Grant {
+    fn standing(dir: String, config: PathBuf) -> Grant {
+        Grant {
+            dir,
+            config,
+            removed_at: None,
+        }
+    }
+
+    fn removed(dir: String, config: PathBuf) -> Grant {
+        Grant {
+            dir,
+            config,
+            removed_at: Some(epoch_secs()),
+        }
+    }
+
+    /// Whether the entry, missing now, was removed under `linger` ago. A
+    /// removal in the future, by a clock since set back, was not.
+    fn lingers(&self, linger: Duration) -> bool {
+        let age = (self.removed_at).and_then(|at| epoch_secs().checked_sub(at));
+        age.is_some_and(|age| age < linger.as_secs())
+    }
+}
+
+fn epoch_secs() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
 }
 
 /// One entry of the record. A bare dir was recorded before grants named
@@ -120,6 +157,12 @@ enum Recorded {
 impl Recorded {
     fn is_gone(&self) -> bool {
         gone(Path::new(self.dir()))
+    }
+
+    /// Whether something was made at the dir after loopherd removed its entry.
+    /// It isn't loopherd's, as a grant there would have cleared the removal.
+    fn is_reused(&self) -> bool {
+        matches!(self, Recorded::Grant(g) if g.removed_at.is_some() && Path::new(&g.dir).exists())
     }
 
     fn dir(&self) -> &str {
@@ -143,6 +186,13 @@ const SETTLE: Duration = match cfg!(test) {
     false => Duration::from_secs(1),
 };
 
+/// [`Trust::linger`]: long enough for a Claude whose tab was closed to exit,
+/// however soon the next feeds come. Unit tests that need it set their own.
+const LINGER: Duration = match cfg!(test) {
+    true => Duration::ZERO,
+    false => Duration::from_secs(600),
+};
+
 /// Why [`Trust::grant`] couldn't make trust hold.
 #[derive(Debug)]
 pub struct Untrusted(pub String);
@@ -163,6 +213,7 @@ impl Trust {
             record: paths.state.join("trusted.json"),
             home: Some(paths.home.clone()),
             settle: SETTLE,
+            linger: LINGER,
             keys: Keys::HOST,
         }
     }
@@ -199,6 +250,7 @@ impl Trust {
             record: root.join("trusted.json"),
             home: None,
             settle: Duration::ZERO,
+            linger: Duration::ZERO,
             keys: Keys::HOST,
         }
     }
@@ -243,8 +295,19 @@ impl Trust {
         let _config = lock(&self.config)?;
         let mut recorded = self.recorded()?;
         let comparable = |k: &str| self.keys.comparable(k);
-        let same = |r: &Recorded| matches!(r, Recorded::Grant(g) if comparable(&g.dir) == comparable(&key) && g.config == self.config);
-        if !recorded.iter().any(same) {
+        let same = recorded.iter_mut().find_map(|r| match r {
+            Recorded::Grant(g)
+                if comparable(&g.dir) == comparable(&key) && g.config == self.config =>
+            {
+                Some(g)
+            }
+            _ => None,
+        });
+        if let Some(grant) = same {
+            if grant.removed_at.take().is_some() {
+                self.write_record(&recorded)?;
+            }
+        } else {
             let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
             if recorded.iter().any(of_dir)
                 && !self.regranted(&recorded, &key)
@@ -252,10 +315,8 @@ impl Trust {
             {
                 recorded.retain(|r| !of_dir(r));
             }
-            recorded.push(Recorded::Grant(Grant {
-                dir: key.clone(),
-                config: self.config.clone(),
-            }));
+            let grant = Grant::standing(key.clone(), self.config.clone());
+            recorded.push(Recorded::Grant(grant));
             self.write_record(&recorded)?;
         }
         for _ in 0..WRITES {
@@ -286,15 +347,17 @@ impl Trust {
 
     /// Removes `dir`'s whole `projects` entry, from each file it was granted
     /// in, and loopherd's record of it, when loopherd recorded it; any other
-    /// entry is the human's, left alone. A record naming no file is kept, for
-    /// a sweep under its own, unless the running file held its own entry.
+    /// entry is the human's, left alone. The record of a `dir` that is gone is
+    /// kept, marked removed, for [`Trust::forget_gone`]: a Claude still exiting
+    /// can put the entry back. A record naming no file is kept as it is, for a
+    /// sweep under its own, unless the running file held its own entry.
     pub fn revoke(&self, dir: &Path) -> Result<()> {
         let key = self.key(dir)?;
         if !self.record.exists() {
             return Ok(());
         }
         let _lock = self.lock_record()?;
-        let mut recorded = self.recorded()?;
+        let recorded = self.recorded()?;
         // A record from before keys were made comparable may be spelled otherwise.
         let comparable = |k: &str| self.keys.comparable(k);
         let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
@@ -304,18 +367,28 @@ impl Trust {
             in_running |= removed && file == self.config;
         }
         let own_entry = in_running && !self.regranted(&recorded, &key);
-        let before = recorded.len();
-        recorded.retain(|r| !of_dir(r) || matches!(r, Recorded::Dir(_)) && !own_entry);
-        if recorded.len() == before {
+        let is_gone = gone(Path::new(&key));
+        let kept: Vec<Recorded> = (recorded.iter())
+            .filter_map(|r| {
+                if !of_dir(r) || matches!(r, Recorded::Dir(_)) && !own_entry {
+                    return Some(r.clone());
+                }
+                let config = r.config(&self.config).to_path_buf();
+                is_gone.then(|| Recorded::Grant(Grant::removed(r.dir().to_string(), config)))
+            })
+            .collect();
+        if kept == recorded {
             return Ok(());
         }
-        self.write_record(&recorded)
+        self.write_record(&kept)
     }
 
     /// Removes the whole `projects` entry of each recorded dir that is gone,
     /// from the file it was granted in, and the record of one whose entry was
-    /// already gone: a Claude saving what it read earlier can put an entry
-    /// back, for the next call to remove. A file is written only when it held
+    /// already gone, once [`Trust::linger`] has passed since loopherd removed
+    /// it: a Claude saving what it read earlier can put an entry back, for a
+    /// later call to remove. The record of a removed entry whose dir is there
+    /// again is dropped, its entry left alone. A file is written only when it held
     /// such an entry. A record naming no file is never dropped on a miss, as
     /// its entry may be in another file; one whose own entry is found is named.
     pub fn forget_gone(&self) -> Result<()> {
@@ -327,9 +400,6 @@ impl Trust {
         let gone_at: Vec<usize> = (0..recorded.len())
             .filter(|&i| recorded[i].is_gone())
             .collect();
-        if gone_at.is_empty() {
-            return Ok(());
-        }
         let mut found: Vec<Option<bool>> = vec![None; recorded.len()];
         let mut failed = None;
         for file in self.configs(gone_at.iter().map(|&i| &recorded[i])) {
@@ -349,13 +419,15 @@ impl Trust {
         }
         let kept: Vec<Recorded> = (recorded.iter().zip(found))
             .filter_map(|(r, found)| match (r, found) {
-                (Recorded::Grant(_), Some(false)) => None,
-                (Recorded::Dir(dir), Some(true)) if !self.regranted(&recorded, dir) => {
-                    Some(Recorded::Grant(Grant {
-                        dir: dir.clone(),
-                        config: self.config.clone(),
-                    }))
-                }
+                (Recorded::Grant(g), Some(false)) if !g.lingers(self.linger) => None,
+                (Recorded::Grant(g), Some(true)) => Some(Recorded::Grant(Grant::removed(
+                    g.dir.clone(),
+                    g.config.clone(),
+                ))),
+                (Recorded::Dir(dir), Some(true)) if !self.regranted(&recorded, dir) => Some(
+                    Recorded::Grant(Grant::removed(dir.clone(), self.config.clone())),
+                ),
+                (r, None) if r.is_reused() => None,
                 _ => Some(r.clone()),
             })
             .collect();
@@ -390,10 +462,7 @@ impl Trust {
                 (gone_dirs.iter())
                     .filter(|r| r.config(&self.config) == file)
                     .flat_map(|r| entry_keys(projects, r.dir(), self.keys))
-                    .map(|dir| Grant {
-                        dir,
-                        config: file.clone(),
-                    }),
+                    .map(|dir| Grant::standing(dir, file.clone())),
             );
         }
         Ok(left)
@@ -786,6 +855,7 @@ mod tests {
                 record: root.path().join(format!("state-{n}/trusted.json")),
                 home: None,
                 settle: Duration::ZERO,
+                linger: Duration::ZERO,
                 keys: Keys::HOST,
             })
             .collect();
@@ -861,15 +931,17 @@ mod tests {
     fn revoking_removes_a_granted_dirs_whole_entry_and_its_record() {
         let root = tempfile::tempdir().unwrap();
         let trust = trust(root.path());
-        trust.grant(Path::new("/w/a")).unwrap();
-        trust.grant(Path::new("/w/b")).unwrap();
+        let (a, b) = (clone_in(root.path(), "a"), clone_in(root.path(), "b"));
+        trust.grant(&a).unwrap();
+        trust.grant(&b).unwrap();
 
-        trust.revoke(Path::new("/w/a")).unwrap();
+        trust.revoke(&a).unwrap();
 
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
         let projects = &config(root.path())["projects"];
-        assert!(projects.get("/w/a").is_none(), "{projects}");
-        assert_eq!(projects["/w/b"]["hasTrustDialogAccepted"], true);
-        assert_eq!(dirs(&trust.recorded().unwrap()), ["/w/b"]);
+        assert!(projects.get(a).is_none(), "{projects}");
+        assert_eq!(projects[b]["hasTrustDialogAccepted"], true);
+        assert_eq!(dirs(&trust.recorded().unwrap()), [b]);
     }
 
     #[test]
@@ -991,6 +1063,105 @@ mod tests {
         assert_eq!(dirs(&trust.recorded().unwrap()), [gone.to_str().unwrap()]);
     }
 
+    /// A clone granted, removed and revoked, with what a Claude read of the
+    /// file while the grant stood.
+    fn revoked_gone_clone(root: &Path, trust: &Trust) -> (PathBuf, String) {
+        let clone = clone_in(root, "clone");
+        trust.grant(&clone).unwrap();
+        let read_earlier = std::fs::read_to_string(&trust.config).unwrap();
+        std::fs::remove_dir(&clone).unwrap();
+        trust.revoke(&clone).unwrap();
+        (clone, read_earlier)
+    }
+
+    fn lingering(root: &Path) -> Trust {
+        Trust {
+            linger: Duration::from_secs(600),
+            ..trust(root)
+        }
+    }
+
+    #[test]
+    fn an_entry_put_back_after_a_revoke_and_a_sweep_that_missed_it_is_still_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, read_earlier) = revoked_gone_clone(root.path(), &trust);
+        let key = clone.to_str().unwrap();
+        assert!(config(root.path())["projects"].get(key).is_none());
+
+        trust.forget_gone().unwrap();
+        std::fs::write(&trust.config, read_earlier).unwrap();
+        assert_eq!(trust.left_behind().unwrap().len(), 1);
+        trust.forget_gone().unwrap();
+
+        assert!(config(root.path())["projects"].get(key).is_none());
+        assert!(trust.left_behind().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_gone_clones_record_is_dropped_once_its_entry_has_stayed_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, _) = revoked_gone_clone(root.path(), &trust);
+        trust.forget_gone().unwrap();
+        assert_eq!(dirs(&trust.recorded().unwrap()), [clone.to_str().unwrap()]);
+
+        let removed_ago = |secs: u64| {
+            let mut recorded = trust.recorded().unwrap();
+            let Recorded::Grant(grant) = &mut recorded[0] else {
+                panic!("{recorded:?}");
+            };
+            grant.removed_at = Some(epoch_secs() - secs);
+            trust.write_record(&recorded).unwrap();
+        };
+        removed_ago(300);
+        trust.forget_gone().unwrap();
+        assert_eq!(trust.recorded().unwrap().len(), 1);
+        removed_ago(600);
+        trust.forget_gone().unwrap();
+        assert!(trust.recorded().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dir_the_human_trusts_at_a_revoked_clones_path_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, theirs) = revoked_gone_clone(root.path(), &trust);
+
+        std::fs::create_dir(&clone).unwrap();
+        std::fs::write(&trust.config, &theirs).unwrap();
+        trust.forget_gone().unwrap();
+        assert!(trust.recorded().unwrap().is_empty());
+        std::fs::remove_dir(&clone).unwrap();
+        trust.forget_gone().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&trust.config).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_grant_at_a_revoked_clones_path_stands_through_sweeps() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, _) = revoked_gone_clone(root.path(), &trust);
+        let key = clone.to_str().unwrap();
+
+        std::fs::create_dir(&clone).unwrap();
+        trust.grant(&clone).unwrap();
+        trust.forget_gone().unwrap();
+
+        assert_eq!(
+            config(root.path())["projects"][key]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            trust.recorded().unwrap(),
+            [Recorded::Grant(Grant::standing(
+                key.to_string(),
+                trust.config.clone()
+            ))]
+        );
+    }
+
     /// A [`Trust`] recording in `root`, granting in `config_dir`'s
     /// `.claude.json` as `CLAUDE_CONFIG_DIR` would, else in `root`'s.
     fn trust_with_config_dir(root: &Path, config_dir: Option<&Path>) -> Trust {
@@ -1000,6 +1171,7 @@ mod tests {
             record: root.join("trusted.json"),
             home: None,
             settle: Duration::ZERO,
+            linger: Duration::ZERO,
             keys: Keys::HOST,
         }
     }
@@ -1066,10 +1238,10 @@ mod tests {
 
         assert_eq!(
             left,
-            [Grant {
-                dir: gone.to_str().unwrap().to_string(),
-                config: config_dir.join(".claude.json"),
-            }]
+            [Grant::standing(
+                gone.to_str().unwrap().to_string(),
+                config_dir.join(".claude.json")
+            )]
         );
     }
 
@@ -1114,10 +1286,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             left,
-            [Grant {
-                dir: gone.to_string(),
-                config: config_dir.join(".claude.json"),
-            }]
+            [Grant::standing(
+                gone.to_string(),
+                config_dir.join(".claude.json")
+            )]
         );
     }
 
@@ -1137,12 +1309,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(granted["projects"].get(gone).is_none(), "{granted}");
-        assert_eq!(
-            under_config_dir.recorded().unwrap(),
-            [Recorded::Grant(Grant {
-                dir: gone.to_string(),
-                config: config_dir.join(".claude.json"),
-            })]
+        let recorded = under_config_dir.recorded().unwrap();
+        assert!(
+            matches!(&recorded[..], [Recorded::Grant(g)] if g.dir == gone && g.config == config_dir.join(".claude.json")),
+            "{recorded:?}"
         );
 
         trust_with_config_dir(root.path(), None)
@@ -1268,10 +1438,10 @@ mod tests {
         trust.grant(&clone).unwrap();
         assert_eq!(
             trust.recorded().unwrap(),
-            [Recorded::Grant(Grant {
-                dir: key.to_string(),
-                config: root.path().join(".claude.json"),
-            })]
+            [Recorded::Grant(Grant::standing(
+                key.to_string(),
+                root.path().join(".claude.json")
+            ))]
         );
         trust.revoke(&clone).unwrap();
         assert!(trust.recorded().unwrap().is_empty());
@@ -1338,10 +1508,10 @@ mod tests {
 
         granting.grant(&clone).unwrap();
 
-        let named = Recorded::Grant(Grant {
-            dir: clone.to_str().unwrap().to_string(),
-            config: config_dir.join(".claude.json"),
-        });
+        let named = Recorded::Grant(Grant::standing(
+            clone.to_str().unwrap().to_string(),
+            config_dir.join(".claude.json"),
+        ));
         assert!(granting.recorded().unwrap().contains(&named));
     }
 

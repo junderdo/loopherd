@@ -4083,6 +4083,36 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_removes_trust_an_exiting_claude_puts_back_after_its_clones_revoke() {
+        let setup = Setup::new("true", 1);
+        let root = tempfile::tempdir().unwrap();
+        let paths = setup.paths();
+        let clone = root.path().canonicalize().unwrap().join("clone");
+        fs::create_dir(&clone).unwrap();
+        fs::write(
+            &paths.claude_json,
+            r#"{"projects": {"/w/mine": {"hasTrustDialogAccepted": true}}}"#,
+        )
+        .unwrap();
+        let trust = crate::trust::Trust::of(&paths);
+        trust.grant(&clone).unwrap();
+        let read_earlier = fs::read_to_string(&paths.claude_json).unwrap();
+        fs::remove_dir(&clone).unwrap();
+        trust.revoke(&clone).unwrap();
+        let key = clone.to_str().unwrap();
+        assert!(trusted(&paths)["projects"].get(key).is_none());
+
+        fs::write(&paths.claude_json, read_earlier).unwrap();
+        setup
+            .feed(&herdr(), &mut MemLedger::default(), false)
+            .unwrap();
+
+        let projects = &trusted(&paths)["projects"];
+        assert!(projects.get(key).is_none(), "{projects}");
+        assert_eq!(projects["/w/mine"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
     fn a_paused_feed_still_removes_trust_left_for_a_gone_clone() {
         let setup = Setup::new("true", 1);
         let root = tempfile::tempdir().unwrap();
