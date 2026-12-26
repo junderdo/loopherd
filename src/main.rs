@@ -3395,6 +3395,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
     // Before anything slow: an install landing during startup renames over this image's path.
     let origin = broker::origin();
     let inherited = broker::inherited_lock();
+    let start_errors = broker::says_start_errors();
     let paths = paths_of(&authority).context("herd")?;
     let mut env =
         broker::lead_env(&paths, lead).with_context(|| format!("{lead}'s broker can't start"))?;
@@ -3447,6 +3448,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         gates: authority.gates(),
         follow: cfg!(unix).then_some(follow),
         leash: broker::leash(),
+        start_errors,
         path,
         elsewhere: elsewhere
             .as_ref()

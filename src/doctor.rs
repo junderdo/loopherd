@@ -7833,6 +7833,7 @@ mod tests {
                 lfs: &crate::lfs_lock::GitLfs,
                 follow: None,
                 leash: None,
+                start_errors: false,
                 path: None,
                 elsewhere: None,
                 reserve: None,
