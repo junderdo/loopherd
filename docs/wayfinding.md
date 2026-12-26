@@ -511,6 +511,7 @@ says; it checks open PRs.
 | [D500](decisions/D500.md) | From LH-1737, completes D452. A lead's file tools are denied `$STATE/authority/`, so it can't forge a line in the outbox `loopherd host` sends or change the synced copies; its Bash already couldn't write there. `loopherd host` doesn't check who queued a line, and a sandboxed member's `report` and `handoff` are queued by its next hook or by `loopherd host`. |
 | [D502](decisions/D502.md) | From LH-1779, builds D279 item 5. A suspended account is answered `account_suspended` (403, close `4403`) and a paused service `service_paused` (503, close `4503`, with `retry_after_ms`); neither drops a token, a cursor or a queued write. Clients ask a paused service again after its wait and a suspended account's once a minute, one wait for all of a process's clients of that pairing; `loopherd host` outlasts both, and a command that needs the authority's answer fails at once, saying which. |
 | [D503](decisions/D503.md) | From LH-1787, amends D261. In `setup`, an unset `default_context_limit` shows and saves `80%` at a `context_window` under 12,500 tokens, where 80% of it in tokens is below the 10,000 minimum; from 12,500 up it stays tokens. |
+| [D504](decisions/D504.md) | From LH-1803, amends D461 and shares D463's guard: `herd upgrade` offers `grill-batch-name`, a local `[template.grill-batch]`'s rename from `{herd}-grill-batch-{id}` to `{herd}-{id}-grill-batch`, not applied while a member not yet released, retired or not, has the old name. |
 
 ## Emerging model
 
