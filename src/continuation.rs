@@ -166,8 +166,8 @@ pub fn file_id(_: &fs::Metadata) -> Option<FileId> {
 
 /// Transcripts already read. Claude only appends to them, so a watch tick
 /// reads just what was added since the last one, while the file is the same
-/// one, its modified time hasn't gone back and the bytes before the new ones
-/// are still those read last time.
+/// one, its modified time hasn't gone back and the last [`TAIL_LEN`] bytes
+/// read are still in place. A rewrite of only earlier bytes goes unseen (D217).
 static SEEN: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
 
 /// The session the last `continued-in` record names, when it is a plain file
@@ -596,6 +596,28 @@ mod tests {
         rewrite_keeping_mtime(&a, &text);
 
         assert_eq!(live_session(c.dir(), "a"), "b");
+    }
+
+    #[test]
+    fn a_short_transcript_appended_to_twice_is_read_only_past_what_was_read() {
+        let c = Claude::new();
+        let a = c.transcript("a", Some("b"));
+        c.transcript("b", None);
+        c.transcript("c", None);
+        assert_eq!(live_session(c.dir(), "a"), "b");
+
+        // The kept tail covers the whole file, so no edit to the file tells an
+        // append from a whole read. Only an append keeps what the cache holds.
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.get_mut(&a).unwrap().last = Some(Some("c".into()));
+        drop(seen);
+
+        for _ in 0..2 {
+            let text = std::fs::read_to_string(&a).unwrap();
+            assert!(text.len() < TAIL_LEN, "{} bytes", text.len());
+            rewrite_keeping_mtime(&a, &(text + r#"{"type":"cost-state"}"# + "\n"));
+            assert_eq!(live_session(c.dir(), "a"), "c");
+        }
     }
 
     /// Longer than [`Claude::transcript`]'s, and its last line spans where
