@@ -55,10 +55,10 @@ write IDs. Clients act on the desktop through `request` events (below).
 | `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)) |
 | `/v1/people` | `GET` | The authority's people, and which of them is asking ([The people list](#the-people-list)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
-| `/v1/phone/state` | `GET` | Every herd as the phone page shows it ([The phone page](#the-phone-page)) |
-| `/v1/phone/herds/<herd>/requests` | `POST` | Write a request from the phone page |
-| `/v1/phone/herds/<herd>/requests/<seq>` | `GET` | The answer to a request |
-| `/phone`, `/phone.js`, `/phone.css` | `GET` | The phone page itself (no bearer token) |
+| `/v1/phone/state` | `GET` | `serve` only: every herd as the phone page shows it ([The phone page](#the-phone-page)) |
+| `/v1/phone/herds/<herd>/requests` | `POST` | `serve` only: write a request from the phone page |
+| `/v1/phone/herds/<herd>/requests/<seq>` | `GET` | `serve` only: the answer to a request |
+| `/phone`, `/phone.js`, `/phone.css` | `GET` | `serve` only: the phone page itself (no bearer token) |
 
 ## Devices and tokens
 
@@ -91,7 +91,9 @@ write IDs. Clients act on the desktop through `request` events (below).
   adds `"phone": true` to its `POST /v1/pair`, which `devices.json` keeps as
   the device's `phone`; any other path then answers `forbidden` (403). A
   device paired without it, as a phone was before the field existed, has a
-  full token until it is revoked and paired again (D332).
+  full token until it is revoked and paired again (D332). An authority
+  without the phone page refuses to pair a phone ([The phone
+  page](#the-phone-page)).
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
 - `loopherd authority join https://<host>:<port> [--pin <sha256>]`
@@ -202,6 +204,17 @@ beside the devices:
   host itself, runs as the host's owner. The events
   `serve` writes from the desktop's files carry `"actor": "host"`, since a
   file change can't say who made it.
+- **A signed-in person.** An authority may have pages of its own that people
+  sign in to, as the cloud's web app does ([D457](decisions/D457.md)). A
+  request sent from one comes from no device, so the authority stamps its
+  `actor` as `{"person": <person id>, "role": "owner"|"operator"}`, with no
+  `device`. The host runs it in that role, as it does a device's. These verbs
+  need a device, and the host refuses them with `code` 2 when the `actor`
+  names none: `reserve`, the eight host verbs, and `shepherd_tell`,
+  `shepherd_withdraw`, `shepherd_claim` and `shepherd_reply`. Every other
+  verb runs without one, `tell`, `feed`, `pause` and `resume` included. A
+  `request.done` from a host on a remote authority always needs its
+  `actor.device`, or it answers nothing ([Requests](#requests)).
 
 ### The people list
 
@@ -875,6 +888,14 @@ A browser can't set `Authorization` on a WebSocket, so the phone page
 reads and writes over plain HTTPS requests that carry the bearer token,
 and never opens the log socket (D332).
 
+The page and its API, `/phone` and `/v1/phone/`, are `serve`'s. Another
+authority needn't have them, and the cloud doesn't: it shows herds in its own
+signed-in pages instead ([D457](decisions/D457.md)). An authority without them
+answers `not_found` (404) on those paths, whatever the method, and refuses a
+`POST /v1/pair` with `"phone": true` as `bad_message` (400), leaving the code
+good, so a phone never gets a full token there. As on any path, a `/v1/phone/`
+request without a paired device's token is `unauthorized` first.
+
 - **The page** (`/phone` and its script and style) holds no herd data and
   needs no token. It is served with a `Content-Security-Policy` that loads
   only its own files. Opened with `#code=<code>`, it asks for a device name
@@ -979,9 +1000,9 @@ The cloud authority refuses an event body over 65,536 bytes of JSON with
 | `device_exists` | 409 | | Pairing with a device name already in use |
 | `device_name_taken` | 409 | | Pairing with the name of a revoked device whose person the code isn't for; `message` names them |
 | `bad_herd_name` | 400 | frame, socket stays open | The path's herd isn't a herd name; on the socket or a phone request, a new herd differing only in case from a held one (carries `held`) |
-| `not_found` | 404 | | No such path |
+| `not_found` | 404 | | No such path, `/phone` and `/v1/phone/` included on an authority without the phone page |
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
-| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` with an optional boolean `phone`, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
+| `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` with an optional boolean `phone`, one with `"phone": true` on an authority without the phone page, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
 | `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
