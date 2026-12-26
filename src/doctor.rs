@@ -7557,10 +7557,16 @@ mod tests {
         runs_another_build(&lock);
         let own = BrokersOwn::of(&m.install);
         let read_lock = crate::broker::record_reader(m.paths(), "lead-h");
-        let torn = std::cell::Cell::new(true);
-        let read = || match torn.replace(false) {
-            true => Some(b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3".to_vec()),
-            false => read_lock(),
+        // Ends its line, as where the rewrite meets the old record's newline, so
+        // only its not being text keeps two agreeing reads from settling it.
+        let torn = b"300\nmarks\nversion 0.0.1\nbinary /old/zo\xc3\n";
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1..=5 => Some(torn.to_vec()),
+                _ => read_lock(),
+            }
         };
 
         let recorded = recorded_after_moving(&read, &own);
