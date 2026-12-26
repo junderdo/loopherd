@@ -1585,6 +1585,14 @@ fn lead_defaults_or_off(paths: &Paths) -> SwitchValues {
 /// Refuses `defaults` as `config.toml`'s new `[lead_defaults]` when a herd
 /// that passes `herds`' checks now would fail them under `defaults`.
 pub fn refuse_breaking_lead_defaults(paths: &Paths, defaults: &SwitchValues) -> Result<()> {
+    match breaking_lead_defaults(paths, defaults)? {
+        Some(refusal) => bail!(refusal),
+        None => Ok(()),
+    }
+}
+
+/// The refusal [`refuse_breaking_lead_defaults`] gives `defaults`, if it does.
+pub fn breaking_lead_defaults(paths: &Paths, defaults: &SwitchValues) -> Result<Option<String>> {
     let herds = &*paths.definitions;
     let mut broken = vec![];
     for herd in herds.names()? {
@@ -1595,18 +1603,18 @@ pub fn refuse_breaking_lead_defaults(paths: &Paths, defaults: &SwitchValues) -> 
         }
     }
     if broken.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let fixes: Vec<_> = (broken.iter())
         .map(|herd| format!("loopherd herd set {herd} lead.merge true"))
         .collect();
-    bail!(
+    Ok(Some(format!(
         "refused, {} is unchanged: the new lead defaults would make {} {} invalid; run {} first",
         config_file(paths).display(),
         if broken.len() == 1 { "herd" } else { "herds" },
         broken.join(", "),
         fixes.join(" and ")
-    )
+    )))
 }
 
 impl LeadFile {
