@@ -52,6 +52,8 @@ Outcome:
 - Comment a three-line summary of the outcome on LH-{card}.
 - Push and open the PR only when the human asks. Push as your account, {gh_account}:
   `GH_TOKEN=$(gh auth token --user {gh_account}) git -c credential.helper= -c credential.helper='!gh auth git-credential' push -u origin HEAD`.
+  Your push runs as the account over HTTPS only;
+  over SSH, git uses the machine's SSH key.
   Open it as your account too:
   `GH_TOKEN=$(gh auth token --user {gh_account}) gh pr create --assignee @me --title "docs(LH-{card}): <summary>" --body-file <file>`,
   the body's first line the card URL. Comment the PR link on the card and move the
