@@ -380,13 +380,15 @@ fn grouped(n: u64) -> String {
 }
 
 /// How a limit shows at `window` and what it comes to: one over the cap as
-/// the cap, an unset one as the tokens of [`DEFAULT_LIMIT`].
+/// the cap, an unset one as the tokens of [`DEFAULT_LIMIT`], or as 80% where
+/// the cap in tokens is under [`MIN_TOKENS`], too few to save (D503).
 fn shown_at(limit: Option<Limit>, window: u64) -> (Limit, u64) {
     let kept = limit
         .map_or(DEFAULT_LIMIT, |l| l.of(window))
         .min(cap(window));
     let shown = match limit {
         Some(Limit::Percent(percent)) => Limit::Percent(percent.min(80)),
+        None if cap(window) < MIN_TOKENS => Limit::Percent(80),
         Some(Limit::Tokens(_)) | None => Limit::Tokens(kept),
     };
     (shown, kept)
