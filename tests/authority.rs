@@ -2141,3 +2141,22 @@ fn a_joined_watch_warns_of_a_lead_whose_mailbox_it_cant_read_and_asks_of_the_oth
     let warning = "loopherd watch: warning: lead-alpha-laptop goes unchecked for a restart: ";
     assert!(err.contains(warning), "{err}");
 }
+
+#[test]
+fn a_joined_watch_whose_no_start_mark_is_a_directory_warns_and_asks_of_every_lead() {
+    let joined = LaptopWithOverdueLeads::new();
+    let mark = (joined.laptop.state()).join("reports/lead-alpha-laptop.no-start");
+    std::fs::create_dir(&mark).unwrap();
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, format!("{ALPHA_OVERDUE}{BETA_OVERDUE}"), "{err}");
+    let warning = "loopherd watch: warning: lead-alpha-laptop's no-start mark is taken as absent: ";
+    assert!(err.contains(warning), "{err}");
+
+    let (out, err, code) = joined.watch(&[]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(out, ALPHA_OVERDUE, "beta's was marked asked: {err}");
+}

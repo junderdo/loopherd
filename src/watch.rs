@@ -235,7 +235,10 @@ impl Wake {
                 .into_iter()
                 .try_for_each(|line| line.mark(&*shepherd, warn))?;
         }
-        self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
+        if let Some(no_starts) = self.no_starts {
+            no_starts.save(&mut |w| warn(w.to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -3241,11 +3244,15 @@ struct Restarts {
     warned: HashSet<(String, String)>,
     /// Each lead whose last check failed, with why, so a lasting failure warns once.
     failing: HashMap<String, Option<String>>,
+    /// Why each lead's mark of a kind was last unreadable, warned once a streak.
+    unreadable_marks: HashMap<(String, &'static str), Option<String>>,
+    /// Why each lead's unreadable-handoff mark was last not cleared, warned once a streak.
+    uncleared: HashMap<String, Option<String>>,
 }
 
 impl Restarts {
     /// The overdue handoffs not yet asked about, once a check is due. A lead
-    /// whose mailbox or marks can't be read is warned of and skipped.
+    /// whose mailbox can't be read is warned of and skipped.
     fn overdue(
         &mut self,
         mailboxes: &dyn Mailboxes,
@@ -3297,6 +3304,10 @@ impl Restarts {
         warn: &mut dyn FnMut(&str),
     ) -> Result<Option<String>> {
         let (history, _) = mailboxes.history(lead)?;
+        let last_handoff = (history.iter().rev()).find(|e| matches!(e.body, Body::Handoff { .. }));
+        if last_handoff.is_some_and(|e| humantime::parse_rfc3339(&e.at).is_ok()) {
+            self.clear_unreadable_handoff(marks, lead, warn);
+        }
         let last = history
             .iter()
             .rev()
@@ -3305,7 +3316,7 @@ impl Restarts {
             return Ok(None);
         };
         let Ok(handed_off) = humantime::parse_rfc3339(&handoff.at) else {
-            let marked = marks.read(lead, UNREADABLE_HANDOFF_MARK)?;
+            let marked = self.read_mark(marks, lead, UNREADABLE_HANDOFF_MARK, warn);
             if marked.as_deref() != Some(handoff.at.as_str())
                 && self.warned.insert((lead.to_string(), handoff.at.clone()))
             {
@@ -3320,8 +3331,42 @@ impl Restarts {
             return Ok(None);
         };
         let unasked = now >= handed_off + RESTART_GRACE
-            && marks.read(lead, NO_START_MARK)?.as_deref() != Some(handoff.at.as_str());
+            && (self.read_mark(marks, lead, NO_START_MARK, warn)).as_deref()
+                != Some(handoff.at.as_str());
         Ok(unasked.then(|| handoff.at.clone()))
+    }
+
+    /// `lead`'s `kind` mark, one that can't be read warned of and taken as absent.
+    fn read_mark(
+        &mut self,
+        marks: &dyn Marks,
+        lead: &str,
+        kind: &'static str,
+        warn: &mut dyn FnMut(&str),
+    ) -> Option<String> {
+        let read = marks.read(lead, kind);
+        let problem = (read.as_ref().err())
+            .map(|e| format!("warning: {lead}'s {kind} mark is taken as absent: {e:#}"));
+        let last = (self.unreadable_marks)
+            .entry((lead.to_string(), kind))
+            .or_default();
+        warn_once(last, problem, warn);
+        read.ok().flatten()
+    }
+
+    /// Forgets the unreadable handoff time `lead` was last warned of, so a
+    /// later handoff with the same one warns again.
+    fn clear_unreadable_handoff(
+        &mut self,
+        marks: &dyn Marks,
+        lead: &str,
+        warn: &mut dyn FnMut(&str),
+    ) {
+        self.warned.retain(|(warned, _)| warned != lead);
+        let cleared = marks.remove(lead, UNREADABLE_HANDOFF_MARK);
+        let problem = cleared.err().map(|e| format!("warning: {e:#}"));
+        let last = self.uncleared.entry(lead.to_string()).or_default();
+        warn_once(last, problem, warn);
     }
 }
 
@@ -3409,9 +3454,15 @@ impl NoStarts {
         (self.handoffs.iter()).map(|(lead, _)| format!("{lead} {}", line::NO_START))
     }
 
-    pub fn save(&self) -> Result<()> {
+    /// Marks each handoff asked. One that can't be marked is warned of, and
+    /// the next watch asks about it again.
+    pub fn save(&self, warn: &mut dyn FnMut(&str)) {
         let marks = self.mailboxes.marks();
-        (self.handoffs.iter()).try_for_each(|(lead, at)| marks.write(lead, NO_START_MARK, at))
+        for (lead, at) in &self.handoffs {
+            if let Err(e) = marks.write(lead, NO_START_MARK, at) {
+                warn(&format!("{lead}'s handoff isn't marked asked about: {e:#}"));
+            }
+        }
     }
 }
 
@@ -10784,6 +10835,177 @@ mod tests {
         );
     }
 
+    /// A herd's lead, checked for a restart by one watch run at a time.
+    struct RestartWorld {
+        dir: tempfile::TempDir,
+        ledger: MemLedger,
+        mailboxes: FileMailboxes,
+    }
+
+    impl RestartWorld {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            RestartWorld {
+                ledger: ledger(vec![lead("lead-cards", "w9:p0", "cards")]),
+                mailboxes: FileMailboxes::at(dir.path()),
+                dir,
+            }
+        }
+
+        /// The lead hands off at `at`, a time or not.
+        fn hand_off_at(&self, at: &str) {
+            let handoff = Entry {
+                at: at.into(),
+                body: Body::report(Kind::Handoff, "step 3"),
+            };
+            self.mailboxes.append("lead-cards", &handoff).unwrap();
+        }
+
+        /// Puts a directory at the path of the lead's `kind` file.
+        fn block(&self, kind: &str) {
+            fs::create_dir(self.dir.path().join(format!("lead-cards.{kind}"))).unwrap();
+        }
+
+        /// What a new watch run asks and warns over its checks, `before` run ahead of each.
+        fn watch_run(&self, before: &[&dyn Fn()]) -> (Vec<String>, Vec<String>) {
+            let herds = ["cards".to_string()];
+            let paused = crate::authority::Unpaused;
+            let mut restarts = OwnRestarts::new(&self.mailboxes, &self.ledger, &paused, &herds);
+            let (mut lines, mut warnings) = (vec![], vec![]);
+            for before in before {
+                before();
+                restarts.restarts.next = Duration::ZERO;
+                let no_starts = restarts.poll(&mut |w| warnings.push(w.to_string()));
+                lines.extend(no_starts.iter().flat_map(NoStarts::lines));
+            }
+            (lines, warnings)
+        }
+    }
+
+    fn not_a_time(at: &str) -> String {
+        format!(
+            "warning: lead-cards's handoff at {at:?} isn't a time, so its restart goes unchecked"
+        )
+    }
+
+    #[test]
+    fn an_unreadable_no_start_mark_warns_and_its_handoff_is_still_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        send(&ledger, dir.path(), "lead-cards", Kind::Handoff, "step 3");
+        assert!(run(&herdr, &ledger, dir.path(), &ONCE, &mut steps(|_| {})).is_some());
+        let mark = dir.path().join("lead-cards.no-start");
+        fs::create_dir(&mark).unwrap();
+        let every_check = Request {
+            poll: CHECK_EVERY,
+            timeout: Some(RESTART_GRACE * 2),
+            ..ONCE
+        };
+        let mut warnings = vec![];
+
+        let wake = watch(
+            &herdr,
+            &ledger,
+            &FileMailboxes::at(dir.path()),
+            &WatchLocks::in_dir(dir.path()),
+            &every_check,
+            &mut steps(|_| {}),
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(wake.lines, ["lead-cards no start after handoff"]);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let absent = "warning: lead-cards's no-start mark is taken as absent: ";
+        assert!(warnings[0].starts_with(absent), "{warnings:#?}");
+        assert!(
+            warnings[0].contains(&mark.display().to_string()),
+            "{warnings:#?}"
+        );
+        let mut unsaved = vec![];
+        wake.mark_read(&MemShepherd::default(), &mut |w| unsaved.push(w))
+            .unwrap();
+        assert_eq!(unsaved.len(), 1, "{unsaved:#?}");
+    }
+
+    #[test]
+    fn an_unreadable_unreadable_handoff_mark_warns_once_a_run_and_the_handoff_is_still_warned_of() {
+        let world = RestartWorld::new();
+        world.hand_off_at("not a time");
+        world.block("unreadable-handoff");
+
+        for _ in 0..2 {
+            let (lines, warnings) = world.watch_run(&[&|| {}, &|| {}]);
+
+            assert_eq!(lines, [""; 0]);
+            assert_eq!(warnings.len(), 3, "{warnings:#?}");
+            let absent = "warning: lead-cards's unreadable-handoff mark is taken as absent: ";
+            assert!(warnings[0].starts_with(absent), "{warnings:#?}");
+            assert_eq!(warnings[1], not_a_time("not a time"));
+            assert!(warnings[2].starts_with("warning: write "), "{warnings:#?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_of_the_unreadable_handoff_mark_warns_once_per_watch_run() {
+        let world = RestartWorld::new();
+        world.hand_off_at("not a time");
+        world.block("unreadable-handoff.new");
+
+        for _ in 0..2 {
+            let (_, warnings) = world.watch_run(&[&|| {}, &|| {}, &|| {}]);
+
+            assert_eq!(warnings.len(), 2, "{warnings:#?}");
+            assert_eq!(warnings[0], not_a_time("not a time"));
+            assert!(
+                warnings[1].contains("lead-cards.unreadable-handoff.new"),
+                "{warnings:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handoff_whose_time_reads_fine_lets_the_same_unreadable_time_warn_again() {
+        let bad = |world: &RestartWorld| world.hand_off_at("");
+        let good = |world: &RestartWorld| world.hand_off_at("2026-11-01T09:00:00Z");
+
+        let world = RestartWorld::new();
+        bad(&world);
+        assert_eq!(world.watch_run(&[&|| {}]).1, [not_a_time("")]);
+        good(&world);
+        assert_eq!(world.watch_run(&[&|| {}]).1, [""; 0]);
+        bad(&world);
+        assert_eq!(
+            world.watch_run(&[&|| {}]).1,
+            [not_a_time("")],
+            "a later run"
+        );
+
+        let world = RestartWorld::new();
+        let (_, warnings) =
+            world.watch_run(&[&|| bad(&world), &|| good(&world), &|| bad(&world), &|| {}]);
+        assert_eq!(warnings, [not_a_time(""), not_a_time("")], "the same run");
+    }
+
+    #[test]
+    fn a_handoff_already_started_from_still_lets_the_same_unreadable_time_warn_again() {
+        let world = RestartWorld::new();
+        world.hand_off_at("");
+        assert_eq!(world.watch_run(&[&|| {}]).1, [not_a_time("")]);
+        world.hand_off_at("2026-11-01T09:00:00Z");
+        let start = Body::Start { resumed: false };
+        put_at(
+            world.dir.path(),
+            "lead-cards",
+            "2026-11-01T09:01:00Z",
+            start,
+        );
+        assert_eq!(world.watch_run(&[&|| {}]), (vec![], vec![]));
+        world.hand_off_at("");
+        assert_eq!(world.watch_run(&[&|| {}]).1, [not_a_time("")]);
+    }
+
     #[test]
     fn a_ledger_that_cant_be_read_is_warned_of_once_and_leaves_the_leads_unasked() {
         let dir = tempfile::tempdir().unwrap();
@@ -10829,7 +11051,9 @@ mod tests {
         let asked = |restarts: &mut OwnRestarts| {
             let no_starts = restarts.poll(&mut |w| panic!("{w}"));
             let lines: Vec<String> = no_starts.iter().flat_map(NoStarts::lines).collect();
-            no_starts.as_ref().map(NoStarts::save).transpose().unwrap();
+            if let Some(no_starts) = &no_starts {
+                no_starts.save(&mut |w| panic!("{w}"));
+            }
             lines
         };
 

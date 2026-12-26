@@ -1585,10 +1585,13 @@ pub struct Wake {
 impl Wake {
     /// Moves the watcher's own cursor past what woke it, the desktop's
     /// untouched, and marks the overdue handoffs it named asked.
-    pub fn mark_read(&self) -> Result<()> {
+    pub fn mark_read(&self, warn: &mut dyn FnMut(&str)) -> Result<()> {
         self.messages.as_ref().map_or(Ok(()), Printed::save)?;
         self.cursors.save_all(&self.read)?;
-        self.no_starts.as_ref().map_or(Ok(()), NoStarts::save)
+        if let Some(no_starts) = &self.no_starts {
+            no_starts.save(warn);
+        }
+        Ok(())
     }
 }
 
@@ -2452,7 +2455,7 @@ mod watch_tests {
             None,
         )
         .unwrap()?;
-        wake.mark_read().unwrap();
+        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
         Some(wake.lines)
     }
 
@@ -2566,7 +2569,7 @@ mod watch_tests {
             None,
         )
         .unwrap()?;
-        wake.mark_read().unwrap();
+        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
         Some(wake.lines)
     }
 
@@ -2705,7 +2708,7 @@ mod watch_tests {
             )
         });
         let wake = wake.unwrap().unwrap();
-        wake.mark_read().unwrap();
+        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
         assert_eq!(
             wake.lines,
             [format!(
@@ -2987,7 +2990,7 @@ mod watch_tests {
                 None,
             )
             .unwrap()?;
-            wake.mark_read().unwrap();
+            wake.mark_read(&mut |w| panic!("{w}")).unwrap();
             Some(wake.lines)
         };
 
