@@ -230,11 +230,11 @@ function answersAnotherQuestion(key, draft) {
   return key.startsWith("answer:") && shownQuestions.get(key) !== draft.question_id;
 }
 
-// A draft the page stored before `question_id` names its question by text; one sent for the question on show takes its ID, keeping its write ID.
+// A draft the page stored before `question_id` names its question by text; one sent for the question on show takes its ID, keeping its write ID. Beside a `question_id` the text is stale.
 function carryOldDraft(key, draft, questionTexts) {
   if (!("question" in draft)) return;
   reviseDraft(key, () => {
-    if (draft.write_id && draft.question && draft.question === questionTexts.get(key)) draft.question_id = shownQuestions.get(key);
+    if (draft.write_id && !draft.question_id && draft.question && draft.question === questionTexts.get(key)) draft.question_id = shownQuestions.get(key);
     delete draft.question;
   });
 }
