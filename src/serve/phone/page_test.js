@@ -1,6 +1,6 @@
 "use strict";
 
-// Runs phone.js as the browser would, against just enough of a DOM for `render`.
+// Runs phone.js as the browser would, against just enough of a DOM for `render` and the pairing check.
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -80,8 +80,8 @@ class FakeNode {
   }
 }
 
-/** The page as loaded in a browser whose localStorage is `stored`. */
-function load(stored = new Map()) {
+/** The page as loaded in a browser whose localStorage is `stored`, at a URL ending in `hash`, its requests answered by `fetch`. */
+function load(stored = new Map(), { hash = "", fetch } = {}) {
   const main = new FakeNode("main");
   const others = { toast: new FakeNode("div"), live: new FakeNode("div") };
   const document = {
@@ -108,14 +108,20 @@ function load(stored = new Map()) {
     setItem: (key, value) => stored.set(key, String(value)),
     removeItem: (key) => stored.delete(key),
   };
+  const timers = new Map();
+  let timersSet = 0;
   const page = vm.createContext({
-    document, localStorage, IntersectionObserver, URLSearchParams,
+    document, localStorage, IntersectionObserver, URLSearchParams, AbortController, fetch,
     crypto: require("node:crypto").webcrypto,
-    location: { hash: "" },
+    location: { hash },
+    history: { replaceState() {} },
     scrollBy() {},
     setInterval() {},
-    setTimeout() {},
-    clearTimeout() {},
+    setTimeout: (run, ms = 0) => {
+      timers.set(++timersSet, { run, ms });
+      return timersSet;
+    },
+    clearTimeout: (id) => timers.delete(id),
   });
   vm.runInContext(SCRIPT, page);
   return {
@@ -133,6 +139,13 @@ function load(stored = new Map()) {
       await new Promise(setImmediate);
       return sent;
     },
+    /** Runs each timer set for `ms` or less, and what follows from it. */
+    elapse: async (ms) => {
+      for (const [id, timer] of [...timers]) if (timer.ms <= ms && timers.delete(id)) timer.run();
+      await new Promise(setImmediate);
+    },
+    said: () => main.querySelectorAll("p").map((node) => node.textContent).join("\n"),
+    button: (text) => main.querySelectorAll("button").find((node) => node.textContent === text),
     toast: () => others.toast.textContent,
     headings: () => main.querySelectorAll(".shepherd").map((section) => section.querySelector("h2").textContent),
     threadOf: page.threadOf,
@@ -293,4 +306,49 @@ test("a message to a shepherd whose last herd left while it was typed isn't sent
   const page = typingWhile([herd("api")], "", [herd("api", { keeper: bob })]);
   assert.deepEqual(await page.send(0, "pause everything"), []);
   assert.match(page.toast(), /shepherd has no herd here any more/);
+});
+
+const scanned = () => new Map([["loopherd-token", "t"], ["loopherd-device", "olive's phone"]]);
+/** A request or body read that ends only by `signal`. */
+const stall = (signal) =>
+  new Promise((_, fail) => {
+    if (signal?.aborted) fail(signal.reason);
+    signal?.addEventListener("abort", () => fail(signal.reason));
+  });
+const answered = (status, json) => ({ ok: status === 200, status, json });
+
+/** A fetch answering each request with the next of `answers`, then stalling. */
+function answering(...answers) {
+  return async (_path, { signal }) => (answers.length ? answers.shift()(signal) : stall(signal));
+}
+
+for (const [stalled, answer] of [
+  ["connection", stall],
+  ["reply body", (signal) => answered(200, () => stall(signal))],
+]) {
+  test(`a pairing check whose ${stalled} stalls gives up after 10 s and offers Check again`, async () => {
+    const stored = scanned();
+    const herds = async () => ({ version: 1, now: at(0), herds: [] });
+    const page = load(stored, { hash: "#code=c", fetch: answering(answer, () => answered(200, herds)) });
+    await page.elapse(9_999);
+    assert.match(page.said(), /Checking this phone's pairing/);
+
+    await page.elapse(10_000);
+    assert.match(page.said(), /pairing as olive's phone couldn't be checked/);
+    assert.ok(page.button("Pair"), "the pairing form is offered too");
+    assert.equal(stored.get("loopherd-token"), "t", "the pairing is kept");
+
+    page.button("Check again").onclick();
+    await page.elapse(0);
+    assert.match(page.toast(), /already paired as olive's phone/);
+  });
+}
+
+test("a token refused in a reply whose body stalls is still a refusal", async () => {
+  const stored = scanned();
+  const page = load(stored, { hash: "#code=c", fetch: answering((signal) => answered(401, () => stall(signal))) });
+  await page.elapse(10_000);
+  assert.ok(page.button("Pair"));
+  assert.equal(page.button("Check again"), undefined);
+  assert.equal(stored.has("loopherd-token"), false);
 });

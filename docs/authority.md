@@ -211,8 +211,9 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   `pair --person <name>`.
   A paired phone that scans a new code keeps its pairing: the page opens
   its herds, says which name it is paired as, and leaves the code unspent.
-  If the page can't check that pairing (no network, or a server error), it
-  says so above the pairing form, keeps the pairing, and offers **Check again**.
+  If the page can't check that pairing (no network, a server error, or no
+  answer in 10 seconds), it says so above the pairing form, keeps the
+  pairing, and offers **Check again**.
 - **Joining refuses** on a machine that has members still running in its
   own herds (retire them first), and on a machine whose `config.toml` has
   an `[authority]` table. A host started with only `serve --listen` and no
@@ -258,11 +259,11 @@ A machine paired by an older loopherd keeps its token in
 pairing keeps working, and `loopherd doctor` warns until you replace the
 token:
 
-1. On a joined machine, quit each member's Claude, then retire it, since
-   `join` refuses while the machine has any; `retire` alone leaves the
-   Claude running with its old sandbox. Start its leads again with
-   `loopherd lead <herd>` after step 5. On a machine that hosts its herds there
-   (`[authority] url`), quit each sandboxed member's Claude and run
+1. On a machine joined without `--host`, quit each member's Claude, then
+   retire it, since `join` refuses while the machine has any; `retire` alone
+   leaves the Claude running with its old sandbox. Start its leads again with
+   `loopherd lead <herd>` after step 5. On a machine that hosts its herds
+   there (`[authority] url`), quit each sandboxed member's Claude and run
    `loopherd revive --name <name>`, so its sandbox hides the new token.
    `restart` keeps the old sandbox.
 2. On the authority, `loopherd authority devices` shows whose machine it is.
