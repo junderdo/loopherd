@@ -1,9 +1,9 @@
 //! `loopherd authority join`: pair this machine with an authority, trusting its certificate through this machine's roots or pinning it to `--pin`, and point `config.toml` at it (D277, D370).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -26,7 +26,7 @@ pub struct Join<'a> {
     pub pin: Option<&'a str>,
 }
 
-/// Pairs with the authority at `join.url`: checks its certificate against `join.pin`, or without one through this machine's roots, before reading the code from `input`, then writes the token, any pin and the device name to `authority/client.json` and the URL to `config.toml`.
+/// Pairs with the authority at `join.url`: checks its certificate against `join.pin`, or without one through this machine's roots, before reading the code from `input`, then writes the token to its own file, the URL, any pin and the device name to `authority/client.json`, and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
@@ -125,11 +125,21 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
     let token = pairing
         .pair(code.trim(), join.device)
         .context("pair with the authority")?;
-    let mut client = json!({ "url": url, "device": join.device, "token": token });
+    let kept = KeptToken {
+        url: url.clone(),
+        device: join.device.to_string(),
+        token,
+    };
+    let mut client = json!({ "url": url, "device": join.device });
     if let Some(pin) = pin {
         client["pin"] = json!(hex(&pin));
     }
     super::people::forget(join.config_dir)?;
+    // First, so a join cut short between the two leaves a pairing that names another token, never one sent to the wrong authority.
+    write_private(
+        &token_file(join.config_dir),
+        &serde_json::to_string_pretty(&kept)?,
+    )?;
     write_private(
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
@@ -180,12 +190,105 @@ pub struct Joined {
     pub log: RemoteLog,
 }
 
+/// What `client.json` keeps, which every member may read; `local.json` holds its token too.
 #[derive(serde::Deserialize)]
 pub(super) struct Client {
     pub url: String,
     device: String,
-    pub token: String,
+    /// In a `client.json`, from a `join` before the token had a file of its own (D452).
+    token: Option<String>,
     pin: Option<String>,
+}
+
+/// The token's own file, naming the pairing it belongs to.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptToken {
+    url: String,
+    device: String,
+    token: String,
+}
+
+/// The directory of `config_dir`'s that holds a paired machine's token and
+/// that every sandbox hides (D452). A directory, since a deny on the file
+/// alone would end in a running sandbox once `join` replaces it.
+pub fn token_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("authority").join("private")
+}
+
+fn token_file(config_dir: &Path) -> PathBuf {
+    token_dir(config_dir).join("token.json")
+}
+
+/// This process can't read the paired machine's token, as in every sandboxed member (D452).
+#[derive(Debug, Clone)]
+pub struct TokenHidden {
+    file: PathBuf,
+    url: String,
+}
+
+impl std::fmt::Display for TokenHidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "can't reach {}: a sandboxed member can't read this machine's token for it, in {}; \
+             run this outside the sandbox",
+            self.url,
+            self.file.display()
+        )
+    }
+}
+
+impl std::error::Error for TokenHidden {}
+
+/// The token of `client`, `config_dir`'s pairing. Fails as [`TokenHidden`] where a sandbox hides it.
+pub(super) fn token(config_dir: &Path, client: &Client) -> Result<String> {
+    if let Some(token) = &client.token {
+        return Ok(token.clone());
+    }
+    let file = token_file(config_dir);
+    let again = || format!("read {}; {PAIR_AGAIN}", file.display());
+    let text = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied || is_covered(&token_dir(config_dir)) => {
+            let url = client.url.clone();
+            return Err(TokenHidden { file, url }.into());
+        }
+        text => text.with_context(again)?,
+    };
+    let kept: KeptToken = serde_json::from_str(&text).with_context(again)?;
+    if (&kept.url, &kept.device) != (&client.url, &client.device) {
+        bail!(
+            "{} holds {}'s token for {}, but this machine is paired as {} with {}; {PAIR_AGAIN}",
+            file.display(),
+            kept.device,
+            kept.url,
+            client.device,
+            client.url
+        );
+    }
+    Ok(kept.token)
+}
+
+/// Whether something is mounted over `dir`, as the Linux sandbox does with a directory it hides.
+fn is_covered(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+        let over = device(dir);
+        over.is_some() && over != dir.parent().and_then(device)
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// The device whose token `config_dir`'s `client.json` still holds, from a
+/// `join` before the token had a file of its own, so every member could read it.
+pub fn token_members_could_read(config_dir: &Path) -> Option<String> {
+    let (client, _, _) = client(config_dir).ok()?;
+    client.token.map(|_| client.device)
 }
 
 /// `config_dir`'s pairing, as [`join`] kept it, with the certificate it
@@ -213,7 +316,17 @@ fn client_in(path: &Path, fix: &str) -> Result<(Client, Certificate, [u8; 32])> 
 /// The authority `config_dir`'s `authority/client.json` pairs this machine with.
 pub fn joined(config_dir: &Path) -> Result<Joined> {
     let (client, certificate, key) = client(config_dir)?;
-    let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, client.token)?;
+    let token = token(config_dir, &client)?;
+    reached(client, certificate, key, token)
+}
+
+fn reached(
+    client: Client,
+    certificate: Certificate,
+    key: [u8; 32],
+    token: String,
+) -> Result<Joined> {
+    let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, token)?;
     Ok(Joined {
         url: client.url,
         device: client.device,
@@ -226,14 +339,11 @@ pub fn joined(config_dir: &Path) -> Result<Joined> {
 /// keeps in `authority/local.json` from its start.
 pub fn local(config_dir: &Path) -> Result<Joined> {
     let path = config_dir.join("authority").join(LOCAL);
-    let (client, certificate, key) = client_in(&path, "start `loopherd authority serve`")?;
-    let log = RemoteLog::new(Address::of_url(&client.url)?, certificate, client.token)?;
-    Ok(Joined {
-        url: client.url,
-        device: client.device,
-        key,
-        log,
-    })
+    let start = "start `loopherd authority serve`";
+    let (mut client, certificate, key) = client_in(&path, start)?;
+    let token = (client.token.take())
+        .with_context(|| format!("{} holds no token; {start}", path.display()))?;
+    reached(client, certificate, key, token)
 }
 
 /// Pairs the serving machine's own CLI with the `serve` listening at
