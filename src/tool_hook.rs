@@ -232,7 +232,8 @@ pub fn lead_in(ledger: &dyn Ledger, pane: &Pane) -> Result<Option<AgentRecord>> 
         .filter(|e| {
             e.hosted_elsewhere(ledger.host()).is_none()
                 && e.is_own_pane(pane.id, pane.lineage)
-                && e.socket.as_deref() == Some(socket)
+                && e.socket.is_some()
+                && e.on_herdr(Some(socket))
         })
         .partition(|e| !e.retired);
     Ok(match live.into_iter().next() {
@@ -1236,6 +1237,28 @@ mod tests {
             run_with(&ledger(vec![elsewhere]), Some(SOCKET), &merge, &off),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_on_another_spelling_of_this_herdrs_socket_is_gated() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let socket = run_dir.path().join("herdr.sock");
+        std::fs::write(&socket, "").unwrap();
+        std::os::unix::fs::symlink(run_dir.path(), run_dir.path().join("link")).unwrap();
+        let mut linked = lead();
+        linked.socket = Some(run_dir.path().join("link/herdr.sock"));
+        let mut socketless = entry("aaa-socketless", None);
+        socketless.socket = None;
+
+        let denied = run_with(
+            &ledger(vec![socketless, linked]),
+            socket.to_str(),
+            &input("gh pr merge 1"),
+            &|_| Ok(Switches::default()),
+        );
+
+        assert!(denied.is_some());
     }
 
     #[test]
