@@ -1417,6 +1417,21 @@ impl TestRoot {
         std::fs::write(machine.roots(), self.0.pem()).unwrap();
     }
 
+    /// A TLS client's config that trusts only this root.
+    fn trusting(&self) -> std::sync::Arc<rustls::ClientConfig> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let mut roots = rustls::RootCertStore::empty();
+        let trusted = CertificateDer::from_pem_slice(self.0.pem().as_bytes()).unwrap();
+        roots.add(trusted).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        std::sync::Arc::new(config)
+    }
+
     /// Gives `desktop`'s `serve` a fresh certificate signed by this root, valid only for
     /// 127.0.0.1, the name tests join by, so a check against any other name fails.
     fn certify(&self, desktop: &Machine) {
@@ -1461,33 +1476,31 @@ fn joined_with(
     said
 }
 
-/// A cloud authority's URL: `desktop`'s `serve` at `url`, reached through a
-/// relay that hides that a machine serves it. Its certificate is `serve`'s,
-/// which `root` signed.
-fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
-    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+/// A TLS server's config with the certificate of `desktop`'s `serve`.
+fn certified_as(desktop: &Machine) -> std::sync::Arc<rustls::ServerConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-    let provider = tls::provider();
     let authority = desktop.config().join("authority");
     let cert = CertificateDer::from_pem_file(authority.join("cert.pem")).unwrap();
     let key = PrivateKeyDer::from_pem_file(authority.join("key.pem")).unwrap();
-    let shown = ServerConfig::builder_with_provider(provider.clone())
+    let config = rustls::ServerConfig::builder_with_provider(tls::provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
-    let shown = std::sync::Arc::new(shown);
-    let mut roots = RootCertStore::empty();
-    let trusted = CertificateDer::from_pem_slice(root.0.pem().as_bytes()).unwrap();
-    roots.add(trusted).unwrap();
-    let trusting = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let trusting = std::sync::Arc::new(trusting);
+    std::sync::Arc::new(config)
+}
+
+/// A cloud authority's URL: `desktop`'s `serve` at `url`, reached through a
+/// relay that hides that a machine serves it. Its certificate is `serve`'s,
+/// which `root` signed.
+fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConnection, ServerConnection};
+
+    let shown = certified_as(desktop);
+    let trusting = root.trusting();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let cloud = format!("https://{}", listener.local_addr().unwrap());
@@ -1540,7 +1553,8 @@ fn relay(
         }
         match waiting(server.read(&mut buffer)) {
             Ok(Some(read)) if read > 0 => client.write_all(&unmarking.pass(&buffer[..read]))?,
-            Ok(None) => {}
+            // An idle server may have ended its reply, so the client gets what is held.
+            Ok(None) => client.write_all(&unmarking.rest())?,
             _ => {
                 client.write_all(&unmarking.rest())?;
                 client.conn.send_close_notify();
@@ -1560,7 +1574,7 @@ impl Unmarking {
     const MARK: &[u8] = br#""self_hosted":true"#;
     const BLANKED: &[u8] = br#""self_hosted":null"#;
 
-    /// `bytes` after any held before, but for an ending that may begin the mark, held until more come.
+    /// `bytes` after any held before, but for an ending that may begin the mark, held for the next call.
     fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut ready = self.rest();
         ready.extend_from_slice(bytes);
@@ -1608,6 +1622,39 @@ fn the_cloud_relay_passes_on_a_reply_that_ends_partway_through_the_mark() {
     let mut passed = unmarking.pass(br#"{"self_hosted":"#);
     passed.extend(unmarking.rest());
     assert_eq!(passed, br#"{"self_hosted":"#);
+}
+
+#[test]
+fn the_cloud_relay_sends_a_reply_s_held_end_while_the_server_stays_open() {
+    use std::io::{Read, Write};
+
+    let reply = br#"{"self_hosted":"#;
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    root.certify(&desktop);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let config = certified_as(&desktop);
+    std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        stream.write_all(reply).unwrap();
+        stream.flush().unwrap();
+        // Stays open until the relay hangs up.
+        let _ = stream.read(&mut [0]);
+    });
+
+    let cloud = cloud_in_front_of(&desktop, &root, &url);
+    let tcp = TcpStream::connect(listen_address(&cloud)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let name = "127.0.0.1".try_into().unwrap();
+    let conn = rustls::ClientConnection::new(root.trusting(), name).unwrap();
+    let mut client = rustls::StreamOwned::new(conn, tcp);
+    let mut got = vec![0; reply.len()];
+    let read = client.read_exact(&mut got);
+    assert!(read.is_ok(), "the reply's end never came: {read:?}");
+    assert_eq!(got, reply);
 }
 
 #[test]
