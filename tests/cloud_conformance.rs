@@ -37,6 +37,8 @@ mod herd_log;
 mod client;
 #[path = "../src/serve/tls.rs"]
 mod tls;
+#[path = "../src/serve/turned_away.rs"]
+mod turned_away;
 
 use client::{Address, Certificate, RemoteLog};
 use herd_log::HerdLog;

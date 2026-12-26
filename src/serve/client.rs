@@ -141,7 +141,7 @@ impl RemoteLog {
         })
     }
 
-    /// Asks a suspended account's authority again after `wait`, not [`turned_away::SUSPENDED_WAIT`].
+    /// Has a suspended account wait `suspended_wait`, not [`turned_away::SUSPENDED_WAIT`], before it asks again.
     #[cfg(test)]
     pub fn asking_again_after(self, suspended_wait: Duration) -> Self {
         RemoteLog {

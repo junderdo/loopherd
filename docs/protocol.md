@@ -1030,7 +1030,6 @@ What loopherd's own clients do on either answer:
 | A joined machine's `status` | Shows the herds as last synced and exits 1, saying which answer it got; a queued write that was turned away has a line of its own |
 | Any other command | Fails at once, saying which answer it got. A write of its own wasn't applied and isn't kept; one that landed before its answer could be read is said to run still |
 | `loopherd watch` on a joined machine | Ends as a failed command does, its cursors kept |
-| The phone page | Keeps its token and drafts, and asks again every 2 s, showing `reconnecting…` |
 
 `loopherd authority serve` has no accounts and no pause, and never sends
 either.

@@ -4606,6 +4606,15 @@ mod tests {
         ]
     }
 
+    /// A follow the authority turns away.
+    struct TurnedAway(LogError);
+
+    impl Follow for TurnedAway {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            Err(self.0.clone())
+        }
+    }
+
     #[test]
     fn a_host_turned_away_keeps_its_answer_and_sends_it_under_its_id_once_that_is_lifted() {
         for refusal in turned_away() {
@@ -4630,12 +4639,6 @@ mod tests {
 
     #[test]
     fn a_request_turned_away_fails_at_once_and_one_that_landed_says_it_still_runs() {
-        struct TurnedAway(LogError);
-        impl Follow for TurnedAway {
-            fn next(&mut self) -> Result<Followed, LogError> {
-                Err(self.0.clone())
-            }
-        }
         for refusal in turned_away() {
             let log = crate::test_fakes::RefusingLog::new([refusal.clone()]);
             let follow =
@@ -4667,12 +4670,6 @@ mod tests {
             assert!(!refused.contains(MAY_BE_SENT), "{refused}");
             assert!(refused.contains(&refusal.to_string()), "{refused}");
 
-            struct TurnedAway(LogError);
-            impl Follow for TurnedAway {
-                fn next(&mut self) -> Result<Followed, LogError> {
-                    Err(self.0.clone())
-                }
-            }
             let host = Host::new();
             let reply = Request::ShepherdReply {
                 message: 1,
