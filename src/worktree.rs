@@ -3853,7 +3853,7 @@ fn config_values(file: &Path, args: &[&str]) -> Result<String> {
     if !out.status.success() && out.status.code() != Some(1) {
         bail!(
             "git config --file {}: {}",
-            file.display(),
+            crate::private_names::path(file),
             crate::private_names::output(&out.stderr)
         );
     }
@@ -7884,6 +7884,26 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_a_clone_whose_config_git_cant_read() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = root.path().join("machine/pr");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::write(clone.join(".git/config"), "[").unwrap();
+
+        let said = answered("machine", "name", || {
+            format!("{:#}", is_clone(&repo, &clone).unwrap_err())
+        });
+
+        let said = said.replace('\\', "/");
+        assert!(
+            said.contains("/[private]/pr/.git/config: fatal: "),
+            "{said}"
+        );
+        assert!(!said.contains("machine"), "{said}");
     }
 
     #[cfg(unix)]

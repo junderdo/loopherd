@@ -1651,7 +1651,7 @@ fn temp_dir_exposure(worktree: &Path, root: Option<&Path>) -> Option<String> {
     Some(format!(
         "its worktree {} is inside {}, which Claude Code's sandbox opens to writes, so the \
          herd's other worktrees and main checkout there are writable",
-        worktree.display(),
+        private_names::path(worktree),
         private_names::path(root)
     ))
 }
