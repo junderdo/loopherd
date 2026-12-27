@@ -2855,6 +2855,16 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 false => shared_as(&paths, &herd)?,
             };
             let stores = authority.clone();
+            // Only while [shared] lists it can its rename be run again.
+            if shared.is_some()
+                && stores.herds().stored(&herd)?.is_none()
+                && let Some(new) = stores.herds().unfinished_rename(&herd)?
+            {
+                bail!(
+                    "refused: renaming {herd} to {new} was interrupted; finish it first: \
+                     loopherd herd rename {herd} {new}"
+                );
+            }
             let publishing = shared.as_ref().map(|s| s.ground(&stores));
             let publishing = publishing
                 .as_ref()

@@ -349,6 +349,13 @@ impl Herds for FileHerds {
             _locks: [_all, _prompts, _file],
         }))
     }
+
+    fn unfinished_rename(&self, old: &str) -> Result<Option<String>> {
+        let begun = Unfinished::read(self.dir()?)?;
+        Ok(begun
+            .filter(|begun| begun.old == old)
+            .map(|begun| begun.new))
+    }
 }
 
 /// The rename begun in a herds folder and not finished, kept there so a

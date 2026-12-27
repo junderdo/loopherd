@@ -1336,6 +1336,104 @@ fn a_rename_and_a_remove_interrupted_before_they_were_published_finish_when_run_
     assert!(!config_of(&laptop).contains("gamma"));
 }
 
+/// Leaves `laptop` as a kill does that stops the rename of its shared herd
+/// `alpha` to `gamma` once the files moved, `prompts` among them.
+fn interrupt_rename(laptop: &Machine, url: &str, prompts: &[&str]) {
+    let herds = laptop.config().join("herds");
+    let pairs = prompts.iter().map(|prompt| {
+        let (from, to) = (format!("alpha-{prompt}"), format!("gamma-{prompt}"));
+        (herds.join(from), herds.join(to))
+    });
+    let pairs: Vec<(PathBuf, PathBuf)> = pairs.collect();
+    for (from, to) in &pairs {
+        std::fs::rename(from, to).unwrap();
+    }
+    std::fs::rename(herds.join("alpha.toml"), herds.join("gamma.toml")).unwrap();
+    let left = serde_json::json!({"old": "alpha", "new": "gamma", "prompts": pairs});
+    std::fs::write(herds.join(".renaming.json"), left.to_string()).unwrap();
+    let begun = serde_json::json!({"old": "alpha", "new": "gamma", "url": url});
+    let note = laptop.state().join("authority/renaming.json");
+    std::fs::write(note, begun.to_string()).unwrap();
+}
+
+#[test]
+fn a_shared_herds_rename_stopped_before_its_clean_up_is_cleaned_up_when_run_again() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    define(&laptop, "omega");
+    let paused = |herd: &str| laptop.state().join("paused").join(herd);
+    std::fs::create_dir_all(laptop.state().join("paused")).unwrap();
+    for herd in ["alpha", "gamma"] {
+        std::fs::write(paused(herd), r#"{"since":"2026-12-01T00:00:00Z"}"#).unwrap();
+    }
+    interrupt_rename(&laptop, &url, &[]);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("gamma is shared in its place"), "{out}");
+    assert!(!laptop.config().join("herds/.renaming.json").exists());
+    assert!(!paused("alpha").exists() && paused("gamma").exists());
+    assert!(config_of(&laptop).contains("\ngamma = \"20"));
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "omega", "delta"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+#[test]
+fn a_shared_herds_rename_stopped_before_its_file_was_edited_edits_it_when_run_again() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let herds = laptop.config().join("herds");
+    let definition = "repo = \"/r\"\n[lead]\nprompt_file = \"alpha-lead.md\"\n";
+    std::fs::write(herds.join("alpha.toml"), definition).unwrap();
+    std::fs::write(herds.join("alpha-lead.md"), "lead\n").unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    interrupt_rename(&laptop, &url, &["lead.md"]);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        std::fs::read_to_string(herds.join("gamma.toml")).unwrap(),
+        definition.replace("alpha", "gamma")
+    );
+    assert!(herds.join("gamma-lead.md").exists());
+    assert!(!herds.join(".renaming.json").exists());
+    assert!(config_of(&laptop).contains("\ngamma = \"20"));
+}
+
+#[test]
+fn a_shared_herd_whose_rename_was_interrupted_is_not_removed_by_its_old_name() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    interrupt_rename(&laptop, &url, &[]);
+    let before = config_of(&laptop);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "alpha"], "");
+
+    // Off [shared], `alpha` would leave nothing that can finish the rename.
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    let finish = "finish it first: loopherd herd rename alpha gamma";
+    assert!(err.contains(finish), "{err}");
+    assert_eq!(config_of(&laptop), before);
+    for args in [
+        ["rename", "alpha", "gamma"].as_slice(),
+        &["remove", "gamma"],
+    ] {
+        let (out, err, code) = laptop.run_loopherd(&[&["herd"], args].concat(), "");
+        assert_eq!(code, Some(0), "{out}{err}");
+    }
+    assert!(!laptop.config().join("herds/.renaming.json").exists());
+}
+
 #[test]
 fn renaming_a_shared_herd_whose_file_is_gone_to_a_private_one_shares_nothing() {
     let desktop = Machine::new();

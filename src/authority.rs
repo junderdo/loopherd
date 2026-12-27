@@ -163,6 +163,12 @@ pub trait Herds: Send + Sync {
     fn renaming(&self, old: &str, _new: &str, _home: &Path) -> Result<Box<dyn Renaming + '_>> {
         anyhow::bail!("this store can't rename {old}")
     }
+
+    /// The name an interrupted rename was giving `old`, while running that
+    /// rename again still has work to do here.
+    fn unfinished_rename(&self, _old: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A herd's rename as [`Herds::renaming`] readied it, holding the

@@ -254,13 +254,16 @@ impl<'a> Moving<'a> {
         crate::joined::write_replacing(&file, &serde_json::to_string(&self.renaming(new))?)
     }
 
-    /// Whether a rename to `new` was begun here and got as far as leaving
-    /// nothing under the herd's own name, so only its publishing is left.
+    /// Whether a rename to `new` was begun here and finished but for its
+    /// publishing. One interrupted sooner, or whose clean-up failed, is still
+    /// [`crate::herd::rename`]'s to resume, even with nothing left under the
+    /// herd's own name.
     pub fn left_unpublished(&self, new: &str) -> Result<bool> {
         let authority = self.ground.authority;
         let begun = Renaming::read(&self.ground.sharing.state);
         let has_runs = |r: &crate::ledger::AgentRecord| r.herd.as_deref() == Some(self.herd);
         Ok(begun == Some(self.renaming(new))
+            && authority.herds().unfinished_rename(self.herd)?.is_none()
             && authority.herds().stored(self.herd)?.is_none()
             && authority.herds().stored(new)?.is_some()
             && !authority.ledger().entries()?.values().any(has_runs))
