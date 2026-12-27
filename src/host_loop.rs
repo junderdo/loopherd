@@ -332,6 +332,7 @@ pub fn members_host_running(state: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use serde_json::{Value, json};
@@ -892,13 +893,59 @@ mod tests {
     /// An answered request's herd, code and message.
     type Answered = (String, i64, String);
 
-    /// One pass of `loopherd host` on a laptop that follows alpha, with live
-    /// member pr-9, and has a private herd `topsecret`, with a live member
-    /// my-1 in pr-9's pane and a retired pr-7, while each of `asked`, a herd
-    /// and a request, waits in the authority's log. Returns the answers, code
-    /// and message, by herd, and the laptop's ledger after. The desktop runs
-    /// `theirs`, members of alpha.
+    /// What a laptop's private herd and its live member are called.
+    #[derive(Clone, Copy)]
+    struct Private<'a> {
+        herd: &'a str,
+        member: &'a str,
+        /// Whether that member and pr-9 share a worktree, a folder of the member's name.
+        shares_worktree: bool,
+    }
+
+    const TOPSECRET: Private = Private {
+        herd: "topsecret",
+        member: "my-1",
+        shares_worktree: false,
+    };
+
+    /// [`answers_beside`] the private herd `topsecret` and its member my-1.
     fn answers_of_a_host_with_a_private_herd(
+        theirs: &[&str],
+        asked: &[(&str, Value)],
+    ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
+        answers_beside(TOPSECRET, theirs, asked)
+    }
+
+    /// [`answers_of`] a laptop as it comes.
+    fn answers_beside(
+        private: Private,
+        theirs: &[&str],
+        asked: &[(&str, Value)],
+    ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
+        answers_of(private, |_| {}, theirs, asked)
+    }
+
+    /// A laptop before it runs anything, for a test to change.
+    struct Laptop<'a> {
+        root: &'a Path,
+        repo: &'a Path,
+        /// The herd file of alpha and of the private herd.
+        definition: &'a mut String,
+        herdr: &'a mut FakeHerdr,
+        /// pr-9's pane, when not the private member's.
+        own_pane: &'a mut Option<String>,
+    }
+
+    /// One pass of `loopherd host` on a laptop that follows alpha, with live
+    /// member pr-9, and has the herd of `private`, with its live member in
+    /// pr-9's pane and a retired pr-7, while each of `asked`, a herd and a
+    /// request, waits in the authority's log. Returns the answers, code and
+    /// message, by herd, with the laptop's folder as `<root>`, and its ledger
+    /// after. The desktop runs `theirs`, members of alpha, and `arrange`
+    /// changes the laptop first.
+    fn answers_of(
+        private: Private,
+        arrange: impl FnOnce(Laptop),
         theirs: &[&str],
         asked: &[(&str, Value)],
     ) -> (Vec<Answered>, BTreeMap<String, AgentRecord>) {
@@ -908,13 +955,28 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(config.join("herds")).unwrap();
         std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
-        let definition = format!(
+        let mut definition = format!(
             "repo = {:?}\n[template.pr]\nparams = [\"n\"]\nprompt = \"review {{n}}\"\n",
             repo.to_str().unwrap()
         );
-        std::fs::write(config.join("herds/topsecret.toml"), &definition).unwrap();
+        let mut herdr = FakeHerdr::new(&[("w9", "desk")]);
+        let mut own_pane = None;
+        arrange(Laptop {
+            own_pane: &mut own_pane,
+            root: root.path(),
+            repo: &repo,
+            definition: &mut definition,
+            herdr: &mut herdr,
+        });
+        let file = format!("herds/{}.toml", private.herd);
+        std::fs::write(config.join(file), &definition).unwrap();
+        let worktree = (private.shares_worktree)
+            .then(|| root.path().join("repo-worktrees").join(private.member));
+        if let Some(worktree) = &worktree {
+            std::fs::create_dir_all(worktree).unwrap();
+        }
         let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
-        for herd in ["alpha", "topsecret"] {
+        for herd in ["alpha", private.herd] {
             let defined = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
             log.append(herd, "authority:sync-1", defined).unwrap();
         }
@@ -935,18 +997,21 @@ mod tests {
             request["actor"] = json!({"person": "p-olive", "device": "desk", "role": "owner"});
             log.append(herd, &format!("desk:{n}"), request).unwrap();
         }
-        let herdr = FakeHerdr::new(&[("w9", "desk")]);
-        let pane = herdr.add_tab("w9", "my-1", &repo, false);
-        let herdr = herdr.with_live_agent(Some("my-1"), None, &pane);
+        let pane = herdr.add_tab("w9", private.member, &repo, false);
+        let herdr = herdr.with_live_agent(Some(private.member), None, &pane);
         let mut stores = EmbeddedAuthority::new(&state, Some(&config));
         for (name, herd, retired) in [
             ("pr-9", "alpha", false),
-            ("my-1", "topsecret", false),
-            ("pr-7", "topsecret", true),
+            (private.member, private.herd, false),
+            ("pr-7", private.herd, true),
         ] {
+            let pane = match &own_pane {
+                Some(own) if name == "pr-9" => own,
+                _ => &pane,
+            };
             let record = serde_json::from_value(json!({
                 "name": name, "pane_id": pane, "session_id": null, "repo": repo,
-                "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+                "worktree": worktree, "workspace": "w9", "prompt": null, "prompt_sent": true,
                 "created": "2026-12-19T00:00:00Z", "herd": herd, "host": "laptop",
                 "retired": retired, "socket": FAKE_SOCKET,
             }));
@@ -975,10 +1040,12 @@ mod tests {
 
         assert!(passed.failed.is_empty(), "{:?}", passed.failed);
         let mut answers = vec![];
-        for herd in ["alpha", "topsecret"] {
+        for herd in ["alpha", private.herd] {
             let events = log.read_after(herd, 0).unwrap().into_iter();
             for done in events.filter(|e| e.body["kind"] == "request.done") {
-                let message = done.body["message"].as_str().unwrap().to_string();
+                let message = done.body["message"].as_str().unwrap();
+                let message = message.replace(root.path().to_str().unwrap(), "<root>");
+                let message = message.replace('\\', "/");
                 answers.push((herd.into(), done.body["code"].as_i64().unwrap(), message));
             }
         }
@@ -1039,6 +1106,258 @@ mod tests {
         assert!(
             answers[0].2.contains("pane belongs to my-1"),
             "{answers:#?}"
+        );
+    }
+
+    /// Names that are also words of loopherd's own answers.
+    const ORDINARY: [&str; 9] = [
+        "machine", "host", "herd", "member", "name", "main", "loopherd", "pane", "retire",
+    ];
+
+    /// Requests of each verb a joined machine runs, in runs of a pass each:
+    /// the refusals of a taken name first, and a retire of pr-9, whose pane
+    /// the private member has, after what needs it live.
+    fn one_of_each_verb() -> [Vec<(&'static str, Value)>; 3] {
+        let add = |dry_run: bool| json!({"verb": "add", "template": "pr", "params": ["7"], "dry_run": dry_run, "ready_timeout": 1});
+        let retire = |member: &str, close: bool| json!({"verb": "retire", "member": member, "close": close, "force": true});
+        let first = vec![
+            add(false),
+            add(true),
+            json!({"verb": "tell", "member": "pr-9", "text": "rebase"}),
+            json!({"verb": "restart", "member": "pr-9", "force": true}),
+            json!({"verb": "note", "member": "pr-9", "text": "done"}),
+            retire("pr-9", true),
+            json!({"verb": "release", "member": "pr-9", "keep_branch": false, "drop_branch": false}),
+            retire("pr-8", true),
+        ];
+        let reap = vec![json!({"verb": "reap", "member": "pr-9", "outcome": "merged"})];
+        [first, reap, vec![retire("pr-9", false)]]
+            .map(|run| run.into_iter().map(|request| ("alpha", request)).collect())
+    }
+
+    #[test]
+    fn an_answer_is_the_same_whatever_a_private_herd_or_member_is_called() {
+        let runs = one_of_each_verb();
+        let asked: std::collections::BTreeSet<&str> = (runs.iter().flatten())
+            .map(|(_, request)| request["verb"].as_str().unwrap())
+            .collect();
+        assert_eq!(asked, requests::MEMBER_HOST_VERBS.into());
+        let answers = |private: Private| -> Vec<Answered> {
+            let answered = |run: &Vec<_>| answers_beside(private, &[], run).0;
+            runs.iter().flat_map(answered).collect()
+        };
+        for shares_worktree in [false, true] {
+            let topsecret = Private {
+                shares_worktree,
+                ..TOPSECRET
+            };
+            let expected = answers(topsecret);
+            assert_eq!(expected.len(), runs.iter().flatten().count());
+            let taken = "refused: this machine can't give a member of herd alpha that name; pick \
+                         another name, or another host";
+            assert_eq!([&*expected[0].2, &*expected[1].2], [taken; 2]);
+            for (_, _, closed) in [&expected[5], &expected[8]] {
+                assert!(closed.contains("pane belongs to [private]"), "{closed}");
+                let kept = "kept <root>/repo-worktrees/[private]: in use by [private]";
+                assert_eq!(closed.contains(kept), shares_worktree, "{closed}");
+            }
+
+            for word in ORDINARY {
+                let herd = Private {
+                    herd: word,
+                    ..topsecret
+                };
+                let member = Private {
+                    member: word,
+                    ..topsecret
+                };
+                for (kind, private) in [("herd", herd), ("member", member)] {
+                    assert_eq!(answers(private), expected, "a private {kind} called {word}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_keeps_a_private_name_its_sender_typed_but_not_one_only_its_keys_hold() {
+        let retire =
+            |name: &str| json!({"verb": "retire", "member": name, "close": true, "force": true});
+        let called = |member| Private {
+            member,
+            ..TOPSECRET
+        };
+
+        let (typed, _) = answers_beside(called("my-1"), &[], &[("alpha", retire("my-1"))]);
+        let refused = "refused: my-1 isn't a member of herd alpha";
+        assert_eq!(typed, [("alpha".into(), 2, refused.into())]);
+
+        for key in [
+            "member", "retire", "force", "owner", "laptop", "desk", "p-olive", "request",
+        ] {
+            let (answers, _) = answers_beside(called(key), &[], &[("alpha", retire("pr-9"))]);
+            let said = &answers[0].2;
+            assert!(said.contains("pane belongs to [private]"), "{key}: {said}");
+        }
+    }
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_the_worktree_an_add_would_use_unless_it_was_typed() {
+        let prompted = Arc::new(Mutex::new(vec![]));
+        let answers = |folder: &str| {
+            let arrange = |laptop: Laptop| {
+                use crate::worktree::testing::{git, repo_with_origin_main_file};
+                repo_with_origin_main_file(laptop.repo, "a", "a");
+                let worktree = laptop.root.join(folder).join("pr-12");
+                let args = ["worktree", "add", "--quiet", "-b", "pr-12"];
+                let args = [&args[..], &[worktree.to_str().unwrap()]].concat();
+                git(laptop.repo, &args).unwrap();
+                let prompt = "review {n} in {worktree}\"\nbranch = \"pr-{n}";
+                let changed = laptop.definition.replace("review {n}", prompt);
+                let changed = format!("workspace = \"desk\"\n{changed}");
+                *laptop.definition = changed.replace("[\"n\"]", "[\"n\", \"why\"]");
+                let prompted = prompted.clone();
+                laptop.herdr.on_prompt = Some(Box::new(move |text| {
+                    prompted.lock().unwrap().push(text.replace('\\', "/"));
+                }));
+            };
+            let add = |why: &str, dry_run: bool| json!({"verb": "add", "template": "pr", "params": ["12", why], "dry_run": dry_run, "ready_timeout": 5});
+            let asked = [add("a", true), add("topsecret", true), add("a", false)];
+            let asked = asked.map(|request| ("alpha", request));
+            answers_of(TOPSECRET, arrange, &[], &asked).0
+        };
+
+        let told = answers("topsecret");
+
+        // The last one ran, so the herd's log has the new member's whole record,
+        // its worktree included; a cut there would say which part is private.
+        for (at, folder) in [(0, "[private]"), (1, "topsecret"), (2, "topsecret")] {
+            let said = &told[at].2;
+            let works_in = format!("/{folder}/pr-12");
+            let worktree = said.lines().find(|line| line.starts_with("worktree "));
+            assert!(worktree.unwrap().ends_with(&works_in), "{at}: {told:#?}");
+            let prompt = said.lines().find(|line| line.starts_with("review 12 in "));
+            assert_eq!(prompt.is_some(), at < 2, "{at}: {told:#?}");
+            assert!(
+                prompt.is_none_or(|line| line.ends_with(&works_in)),
+                "{told:#?}"
+            );
+        }
+        // The member itself is told where it works.
+        let prompted = prompted.lock().unwrap();
+        assert!(prompted[0].contains("/topsecret/pr-12"), "{prompted:?}");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_this_machines_herdr_session() {
+        let retire = json!({"verb": "retire", "member": "pr-9", "close": false, "force": false});
+        let arrange = |laptop: Laptop| {
+            let session = "/home/me/.config/herdr/sessions/topsecret/herdr.sock";
+            laptop.herdr.socket = Some(session.into());
+        };
+
+        let (answers, _) = answers_of(TOPSECRET, arrange, &[], &[("alpha", retire)]);
+
+        let said = &answers[0].2;
+        let here = "not this one (/home/me/.config/herdr/sessions/[private]/herdr.sock)";
+        assert!(said.contains(here), "{said}");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_longer_folder_name() {
+        let retire = json!({"verb": "retire", "member": "pr-9", "close": true, "force": true});
+        for (folder, cut) in [
+            ("topsecret.io", "[private].io"),
+            ("topsecret-worktrees", "[private]-worktrees"),
+            ("my-1.d", "[private].d"),
+        ] {
+            let cwd = |laptop: Laptop| {
+                let folder = laptop.root.join(folder);
+                *laptop.own_pane = Some(laptop.herdr.add_tab("w9", "pr-9", &folder, true));
+            };
+
+            let (answers, _) = answers_of(TOPSECRET, cwd, &[], &[("alpha", retire.clone())]);
+
+            let said = &answers[0].2;
+            assert!(said.contains(&format!("is in <root>/{cut})")), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_config_no_one_can_parse_gets_the_same_answer_whatever_a_private_herd_is_called() {
+        let answers = |herd: &'static str| {
+            let add = json!({"verb": "add", "template": "pr", "params": ["12"], "dry_run": true, "ready_timeout": 1});
+            let break_config = |laptop: Laptop| {
+                // Only a paired machine must read its config.toml to add.
+                let paired = laptop.root.join("config/authority");
+                std::fs::create_dir_all(&paired).unwrap();
+                let client = json!({"url": "https://desk:7443"}).to_string();
+                std::fs::write(paired.join("client.json"), client).unwrap();
+                let config = "host = \"laptop\"\nhots = 1\n[shepherd]\nself_restart_quiet = 99\n";
+                std::fs::write(laptop.root.join("config/config.toml"), config).unwrap();
+            };
+            let private = Private { herd, ..TOPSECRET };
+            answers_of(private, break_config, &[], &[("alpha", add)]).0
+        };
+
+        let expected = answers("topsecret");
+
+        assert!(
+            expected[0].2.contains("config.toml: it can't be used"),
+            "{expected:#?}"
+        );
+        for herd in ["host", "minutes", "expected", "one", "authority", "machine"] {
+            assert_eq!(answers(herd), expected, "{herd}");
+        }
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_its_request_holds_in_a_key_its_verb_doesnt_read() {
+        let mut retire = json!({"verb": "retire", "member": "pr-9", "close": true, "force": true});
+        for (key, words) in [
+            ("text", json!("alice my-1 topsecret")),
+            ("template", json!("my-1")),
+            ("params", json!(["my-1"])),
+        ] {
+            retire[key] = words;
+        }
+
+        let (answers, _) = answers_beside(TOPSECRET, &[], &[("alpha", retire)]);
+
+        let said = &answers[0].2;
+        assert!(said.contains("pane belongs to [private]"), "{said}");
+    }
+    #[test]
+    fn an_answer_cuts_a_private_herds_name_an_agent_in_the_members_pane_has() {
+        let retire = json!({"verb": "retire", "member": "pr-9", "close": true, "force": true});
+        let arrange = |laptop: Laptop| {
+            let pane = laptop.herdr.add_tab("w9", "pr-9", laptop.repo, false);
+            let herdr = std::mem::replace(laptop.herdr, FakeHerdr::new(&[]));
+            *laptop.herdr = herdr.with_live_agent(Some("topsecret"), None, &pane);
+            *laptop.own_pane = Some(pane);
+        };
+
+        let (answers, _) = answers_of(TOPSECRET, arrange, &[], &[("alpha", retire)]);
+
+        let said = &answers[0].2;
+        assert!(said.contains("pane hosts agent [private]"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_the_repo_this_machine_gives_a_followed_herd() {
+        let add = json!({"verb": "add", "template": "pr", "params": ["12"], "dry_run": true, "ready_timeout": 1});
+        let arrange = |laptop: Laptop| {
+            let repo = laptop.root.join("topsecret/app");
+            let config = format!(
+                "authority = \"https://desk:7443\"\nhost = \"laptop\"\n[repos]\nalpha = {repo:?}\n"
+            );
+            std::fs::write(laptop.root.join("config/config.toml"), config).unwrap();
+        };
+
+        let (answers, _) = answers_of(TOPSECRET, arrange, &[], &[("alpha", add)]);
+
+        let said = &answers[0].2;
+        assert!(
+            said.contains("alpha's repo <root>/[private]/app isn't on"),
+            "{said}"
         );
     }
 }

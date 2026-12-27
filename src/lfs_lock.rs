@@ -254,8 +254,8 @@ fn output_of(mut command: Command, args: &[&str], stdin: Option<Vec<u8>>) -> Res
     if !output.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::private_names::command(args, 1),
+            crate::private_names::output(&output.stderr)
         );
     }
     Ok(output.stdout)
@@ -353,11 +353,17 @@ fn listed_locks(stdout: &str) -> Result<Vec<ServerLock>> {
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
         let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
         let [path, owner, id] = fields[..] else {
-            bail!("can't read git lfs locks' line {line:?}");
+            bail!(
+                "can't read git lfs locks' line {:?}",
+                crate::private_names::quoted(line)
+            );
         };
-        let id = id
-            .strip_prefix("ID:")
-            .with_context(|| format!("can't read git lfs locks' line {line:?}"))?;
+        let id = id.strip_prefix("ID:").with_context(|| {
+            format!(
+                "can't read git lfs locks' line {:?}",
+                crate::private_names::quoted(line)
+            )
+        })?;
         locks.push(ServerLock {
             id: id.to_string(),
             path: path.to_string(),
@@ -374,11 +380,11 @@ impl GitLfsAt {
         command.arg("lfs").args(args);
         let timeout = crate::worktree::remote_timeout()?;
         crate::shell::run_within(&mut command, timeout)
-            .with_context(|| format!("run git lfs {}", args.join(" ")))?
+            .with_context(|| format!("run git lfs {}", crate::private_names::command(args, 1)))?
             .with_context(|| {
                 format!(
                     "git lfs {} timed out after {}",
-                    args.join(" "),
+                    crate::private_names::command(args, 1),
                     humantime::format_duration(timeout)
                 )
             })
@@ -389,8 +395,8 @@ impl GitLfsAt {
         if !output.status.success() {
             bail!(
                 "git lfs {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::private_names::command(args, 1),
+                crate::private_names::output(&output.stderr)
             );
         }
         Ok(output.stdout)
@@ -415,7 +421,10 @@ impl LockServer for GitLfsAt {
             return Ok(Locked::Taken(taken_lock(&output.stdout, &user)?));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let why = format!("git lfs lock {path}: {}", stderr.trim());
+        let why = format!(
+            "git lfs lock {path}: {}",
+            crate::private_names::quoted(stderr.trim())
+        );
         match self.list(path)?.into_iter().next() {
             Some(lock) => Ok(Locked::Held { lock, why }),
             None => bail!(why),
@@ -456,7 +465,7 @@ impl LockServer for GitLfsAt {
         if !output.status.success() {
             bail!(
                 "git config lfs.locksverify: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::private_names::output(&output.stderr)
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -1731,6 +1740,25 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + NOW
+    }
+
+    #[test]
+    fn an_answer_shows_of_an_lfs_calls_arguments_only_the_command() {
+        let root = committed_repo(&[("a", "x")]);
+        let repo = root.path().to_path_buf();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+
+        let said = crate::private_names::answering(&answer, || {
+            let lfs = GitLfsAt { repo: repo.clone() };
+            let locks = lfs.lfs_ok(&["nonsense", "machine/x"]).unwrap_err();
+            let listed = git_output(&repo, &["cat-file", "blob", "machine"], None).unwrap_err();
+            format!("{locks:#}\n{listed:#}")
+        });
+
+        assert!(said.starts_with("git lfs nonsense: "), "{said}");
+        assert!(said.contains("\ngit cat-file: fatal: "), "{said}");
+        assert!(!said.contains("machine"), "{said}");
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

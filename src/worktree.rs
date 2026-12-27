@@ -78,7 +78,7 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf> {
     if !asked.status.success() {
         bail!(
             "git rev-parse --git-dir: {}",
-            String::from_utf8_lossy(&asked.stderr).trim()
+            crate::private_names::output(&asked.stderr)
         );
     }
     let dir = canonical(dir).with_context(|| format!("{} is not a directory", dir.display()))?;
@@ -595,10 +595,11 @@ fn why_other_origin(repo: &Path, theirs: &str) -> Result<Option<String>> {
     }
     let of = match theirs {
         "" => "a clone with no origin".to_string(),
-        theirs => format!("a clone of {theirs}"),
+        theirs => format!("a clone of {}", crate::private_names::quoted(theirs)),
     };
     Ok(Some(format!(
-        "{of}, not of origin {ours}; once its work is pushed, delete it by hand"
+        "{of}, not of origin {}; once its work is pushed, delete it by hand",
+        crate::private_names::quoted(&ours)
     )))
 }
 
@@ -992,12 +993,12 @@ pub enum RemoteDelete {
 /// origin's own rules do, rather than failing to reach origin.
 fn push_refused(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("failed to push some refs"))
+        .is_some_and(|failed| failed.printed("failed to push some refs"))
 }
 
 fn lease_refused(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("(stale info)"))
+        .is_some_and(|failed| failed.printed("(stale info)"))
 }
 
 /// Plans clearing the worktree at `worktree`, the one at the path
@@ -1033,7 +1034,7 @@ pub fn plan_clear(
         && let Some(path) = find_worktree(repo, b)?
         && !ours(&path)
     {
-        let shown = path.display();
+        let shown = crate::private_names::path(&path);
         return Ok(Plan::Taken(match listed_worktree(repo, &path)? {
             None => format!("{b} is checked out in the main checkout {shown}"),
             Some(_) => format!("{b} is checked out in {shown}, a worktree loopherd didn't make"),
@@ -1073,8 +1074,9 @@ pub fn plan_clear(
         };
         if let Some(user) = in_use(path) {
             return Ok(Plan::Taken(format!(
-                "{} is in use by {user}",
-                path.display()
+                "{} is in use by {}",
+                path.display(),
+                crate::private_names::member(&user)
             )));
         }
         worktrees.push(listed);
@@ -1123,7 +1125,7 @@ pub fn plan_clear(
         if let Some(reason) = &w.locked {
             let why = reason
                 .as_deref()
-                .map(|r| format!(" ({r})"))
+                .map(|r| format!(" ({})", crate::private_names::quoted(r)))
                 .unwrap_or_default();
             return Ok(Plan::Taken(format!("{} is locked{why}", w.path)));
         }
@@ -1290,6 +1292,7 @@ fn remote_branch_head(repo: &Path, branch: &str, within: Duration) -> Result<Opt
 fn unmerged(repo: &Path, branch: &str, head: &str) -> Result<Option<String>> {
     fetch(repo)?;
     let base = default_branch(repo)?;
+    let branch = crate::private_names::quoted(branch);
     Ok(match all_in(repo, &[], &[head], &base)? {
         InBase::All => None,
         InBase::Not => Some(format!("{branch}'s changes aren't all in {base}")),
@@ -1373,7 +1376,9 @@ fn patches_in(repo: &Path, objects: &[PathBuf], base: &str, head: &str) -> Resul
 
 /// Why `merge-tree` failed: before git 2.38 it parsed `--write-tree` as a rev.
 fn merge_tree_failure(version: &str, stderr: &str) -> String {
-    match stderr.contains("--write-tree") {
+    let old_git = stderr.contains("--write-tree");
+    let stderr = crate::private_names::quoted(stderr);
+    match old_git {
         true => format!(
             "git merge-tree --write-tree, new in git 2.38, failed under {version}: {stderr}"
         ),
@@ -1391,7 +1396,7 @@ fn merge_base(repo: &Path, objects: &[PathBuf], a: &str, b: &str) -> Result<Opti
         Some(1) => Ok(None),
         _ => bail!(
             "git merge-base {a} {b}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         ),
     }
 }
@@ -1448,7 +1453,7 @@ fn driven_paths_in_base(
             return Ok(InBase::Unknown(format!(
                 "git check-attr failed under {}: {}",
                 version.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             )));
         }
         attrs = out.stdout;
@@ -1670,17 +1675,30 @@ impl LostRefs {
             ));
         }
         if !self.on_commits.is_empty() {
-            let names = crate::init::and_list(&self.on_commits);
+            let names = refs_named(&self.on_commits);
             kinds.push(format!(
                 "also holds {names}, {unpushed}; push or delete them"
             ));
         }
         if !self.on_no_commit.is_empty() {
-            let names = crate::init::and_list(&self.on_no_commit);
+            let names = refs_named(&self.on_no_commit);
             kinds.push(format!("also holds {names}, on no commit; delete them"));
         }
         (!kinds.is_empty()).then(|| format!("{}, then rerun", kinds.join(". It ")))
     }
+}
+
+/// A ref git named, or [`DETACHED_HEAD`], as a message shows it.
+fn ref_named(name: &str) -> std::borrow::Cow<'_, str> {
+    match name {
+        DETACHED_HEAD => name.into(),
+        name => crate::private_names::quoted(name),
+    }
+}
+
+fn refs_named(refs: &[String]) -> String {
+    let named = |name: &String| ref_named(name).into_owned();
+    crate::init::and_list(&refs.iter().map(named).collect::<Vec<_>>())
 }
 
 /// A clone's state, read by git through a git dir loopherd makes: copies of
@@ -1907,18 +1925,25 @@ impl Borrowed {
             match in_base {
                 _ if held => {}
                 InBase::Unknown(why) => {
+                    let branch = ref_named(&branch);
                     return Ok(Some(format!(
                         "can't tell whether {branch}'s changes are all in {base}: {why}"
                     )));
                 }
                 _ if patches_in(repo, &objects, &base, &head)? => {}
-                _ => return Ok(Some(format!("{branch}'s changes aren't all in {base}"))),
+                _ => {
+                    let branch = ref_named(&branch);
+                    return Ok(Some(format!("{branch}'s changes aren't all in {base}")));
+                }
             }
         }
         let unheld = self.unheld(repo, self.other_refs()?, &[], None, &mut origin_tips)?;
         Ok(unheld.first().map(|(name, commit)| match commit {
-            Some(_) => format!("{name} is on commits {NOT_HELD}"),
-            None => format!("{name} is on no commit, so only deleting it lets the clone go"),
+            Some(_) => format!("{} is on commits {NOT_HELD}", ref_named(name)),
+            None => format!(
+                "{} is on no commit, so only deleting it lets the clone go",
+                ref_named(name)
+            ),
         }))
     }
 
@@ -2001,7 +2026,7 @@ impl Borrowed {
         if !out.status.success() {
             bail!(
                 "git rev-list: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         let listed = String::from_utf8_lossy(&out.stdout);
@@ -2083,7 +2108,7 @@ impl Borrowed {
                 "git cat-file answered {} of {} refs: {}",
                 answers.len(),
                 refs.len(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::private_names::output(&out.stderr)
             );
         }
         // An object that isn't, or doesn't peel to, a commit is "<line> missing".
@@ -2239,11 +2264,11 @@ fn copy_regular(from: &Path, to: &Path) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(to, std::fs::read(from)?)
-                .with_context(|| format!("copy {}", from.display()))
+                .with_context(|| format!("copy {}", crate::private_names::path(from)))
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("read {}", from.display())),
+        Err(e) => Err(e).with_context(|| format!("read {}", crate::private_names::path(from))),
     }
 }
 
@@ -2253,7 +2278,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", from.display())),
+        Err(e) => {
+            return Err(e).with_context(|| format!("read {}", crate::private_names::path(from)));
+        }
     };
     for entry in entries {
         let entry = entry?;
@@ -2331,7 +2358,8 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn with_real_parent(path: &Path) -> PathBuf {
+/// `path` with the symlinks to its folder followed, even when it no longer exists.
+pub(crate) fn with_real_parent(path: &Path) -> PathBuf {
     match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(parent)), Some(name)) => parent.join(name),
         _ => path.to_path_buf(),
@@ -2415,7 +2443,10 @@ fn unclean_in(status: &str) -> Option<String> {
             return Some("uncommitted or untracked changes".into());
         };
         if !in_build_dir(ignored) {
-            return Some(format!("ignored file {ignored}"));
+            return Some(format!(
+                "ignored file {}",
+                crate::private_names::quoted(ignored)
+            ));
         }
     }
     None
@@ -2461,7 +2492,7 @@ fn checked_out_branch(repo: &Path, path: &Path) -> Result<Option<String>> {
         Some(1) => Ok(None),
         _ => bail!(
             "git symbolic-ref HEAD: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::output(&out.stderr)
         ),
     }
 }
@@ -2670,7 +2701,8 @@ impl InTheWay {
         let kind = if self.ignored { "ignored" } else { "untracked" };
         format!(
             "has {kind} file {} where {base} tracks {}",
-            self.file, self.tracked
+            crate::private_names::quoted(&self.file),
+            self.tracked
         )
     }
 }
@@ -3325,7 +3357,8 @@ fn require_fetched(repo: &Path, remote: &str) -> Result<()> {
     }
     let branch = remote.strip_prefix("origin/").unwrap_or(remote);
     let refspecs = git(repo, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
-    let refspecs = refspecs.lines().collect::<Vec<_>>().join(", ");
+    let refspecs = refspecs.lines().map(crate::private_names::quoted);
+    let refspecs = refspecs.collect::<Vec<_>>().join(", ");
     bail!(
         "origin's default branch is {branch}, but this clone's fetch refspec \
          ({refspecs}) doesn't fetch it; add it with \
@@ -3415,7 +3448,7 @@ fn remote_git_retrying_lost_race(repo: &Path, args: &[&str], within: Duration) -
 
 fn lost_ref_lock_race(err: &anyhow::Error) -> bool {
     err.downcast_ref::<RemoteFailed>()
-        .is_some_and(|failed| failed.message.contains("cannot lock ref"))
+        .is_some_and(|failed| failed.printed("cannot lock ref"))
 }
 
 fn remote_git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -3478,22 +3511,22 @@ fn run_remote(
             "git {}: origin didn't answer within {}; \
              check your credentials, ssh agent and network, or raise the \
              limit with {TIMEOUT_VAR}=<seconds>",
-            args.join(" "),
+            crate::private_names::command(args, 1),
             humantime::format_duration(timeout)
         ))
         .into());
     };
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        let hint = (batch_mode && ssh_refused(stderr)).then_some(SSH_PROMPT_HINT);
-        let mut message = format!("git {}: {}", args.join(" "), last_lines(stderr));
-        // A pre-push hook's stdout lands on git's stdout.
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if !stdout.trim().is_empty() {
-            message = format!("{message}\nstdout: {}", last_lines(stdout.trim()));
+        let printed = |bytes| String::from_utf8_lossy(bytes).trim().to_string();
+        let stderr = printed(&out.stderr);
+        let hint = (batch_mode && ssh_refused(&stderr)).then_some(SSH_PROMPT_HINT);
+        return Err(RemoteFailed {
+            command: crate::private_names::command(args, 1),
+            stderr,
+            stdout: printed(&out.stdout),
+            hint,
         }
-        return Err(RemoteFailed { message, hint }.into());
+        .into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -3531,13 +3564,28 @@ fn ssh_refused(stderr: &str) -> bool {
 /// A remote call that ran and failed.
 #[derive(Debug)]
 struct RemoteFailed {
-    message: String,
+    /// git's arguments.
+    command: String,
+    /// What git and its hooks printed, uncut: callers match on it.
+    stderr: String,
+    /// A pre-push hook's stdout lands here.
+    stdout: String,
     hint: Option<&'static str>,
+}
+
+impl RemoteFailed {
+    fn printed(&self, text: &str) -> bool {
+        self.stderr.contains(text) || self.stdout.contains(text)
+    }
 }
 
 impl std::fmt::Display for RemoteFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)?;
+        let last = |printed| last_lines(&crate::private_names::quoted(printed));
+        write!(f, "git {}: {}", self.command, last(&self.stderr))?;
+        if !self.stdout.is_empty() {
+            write!(f, "\nstdout: {}", last(&self.stdout))?;
+        }
         if let Some(hint) = self.hint {
             write!(f, "\n{hint}")?;
         }
@@ -3755,29 +3803,29 @@ const CONFIG_WORKTREE_MAX: u64 = 1 << 20;
 /// two still blocks it.
 fn refuse_config_worktree(git_dir: &Path, refusal: &str) -> Result<()> {
     let file = git_dir.join("config.worktree");
+    let shown = crate::private_names::path(&file);
     let mut text = Vec::new();
     match crate::report::plain_file_to_read(&file) {
         Ok(read) => {
             let mut past_max = std::io::Read::take(read, CONFIG_WORKTREE_MAX + 1);
             std::io::Read::read_to_end(&mut past_max, &mut text)
-                .with_context(|| format!("read {}", file.display()))?
+                .with_context(|| format!("read {shown}"))?
         }
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => bail!("{}: {e}; {refusal}", file.display()),
+        Err(e) => bail!("{shown}: {e}; {refusal}"),
     };
     if text.len() as u64 > CONFIG_WORKTREE_MAX {
         bail!(
-            "{} is over {CONFIG_WORKTREE_MAX} bytes, too big to check for what a sandboxed \
-             lead could have written; {refusal}",
-            file.display()
+            "{shown} is over {CONFIG_WORKTREE_MAX} bytes, too big to check for what a sandboxed \
+             lead could have written; {refusal}"
         );
     }
     let keys = config_values_in(&text, &["--name-only", "--list"])
-        .with_context(|| format!("read {}", file.display()))?;
+        .with_context(|| format!("read {shown}"))?;
     if let Some(key) = keys.lines().find(|key| !SPARSE_KEYS.contains(key)) {
         bail!(
-            "{} sets {key}, which a sandboxed lead could have written; {refusal}",
-            file.display()
+            "{shown} sets {}, which a sandboxed lead could have written; {refusal}",
+            crate::private_names::quoted(key)
         );
     }
     Ok(())
@@ -3805,8 +3853,8 @@ fn config_values(file: &Path, args: &[&str]) -> Result<String> {
     if !out.status.success() && out.status.code() != Some(1) {
         bail!(
             "git config --file {}: {}",
-            file.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::path(file),
+            crate::private_names::output(&out.stderr)
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -3859,8 +3907,8 @@ fn output_raw(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
     if !out.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::private_names::command(args, 1),
+            crate::private_names::output(&out.stderr)
         );
     }
     Ok(out.stdout)
@@ -7636,6 +7684,251 @@ mod tests {
             )
         );
         assert!(!has_branch(&repo, "feat/new"));
+    }
+
+    /// What `run` says in an answer on a machine with the private herd
+    /// `herd` and its member `member`.
+    fn answered(herd: &str, member: &str, run: impl FnOnce() -> String) -> String {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), herd, member, "");
+        crate::private_names::answering(&answer, run)
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_the_fetch_refspec() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = single_branch_repo(root.path());
+        move_origin_default(root.path(), "staging");
+        let refspec = "+refs/heads/machine:refs/remotes/origin/machine";
+        git_in(&repo, &["config", "--add", "remote.origin.fetch", refspec]);
+        // git finds no such branch on origin.
+        git_in(
+            &root.path().join("origin.git"),
+            &["branch", "machine", "main"],
+        );
+
+        let said = answered("machine", "name", || {
+            format!(
+                "{:#}",
+                ensure_worktree(&repo, "feat/new", None).unwrap_err()
+            )
+        });
+
+        assert!(
+            said.contains(
+                "(+refs/heads/main:refs/remotes/origin/main, \
+                 +refs/heads/[private]:refs/remotes/origin/[private]) doesn't fetch it"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_anothers_worktree_config() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        linked_worktree(&repo, "machine");
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let admin = repo.join(".git/worktrees/machine/config.worktree");
+        std::fs::write(&admin, "[branch \"machine\"]\n\tdescription = x\n").unwrap();
+        let said = || {
+            let run = || format!("{:#}", super::git(&repo, &["status"]).unwrap_err());
+            answered("machine", "name", run).replace('\\', "/")
+        };
+
+        let sets = said();
+        assert!(
+            sets.contains("/worktrees/[private]/config.worktree sets branch.[private].description"),
+            "{sets}"
+        );
+
+        std::fs::write(&admin, vec![b'#'; CONFIG_WORKTREE_MAX as usize + 1]).unwrap();
+        let big = said();
+        assert!(
+            big.contains("/worktrees/[private]/config.worktree is over"),
+            "{big}"
+        );
+    }
+
+    #[test]
+    fn an_answer_shows_of_gits_arguments_only_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let said = answered("machine", "name", || {
+            let branch = "refs/heads/machine";
+            let local = super::git(&repo, &["rev-parse", "--verify", branch]).unwrap_err();
+            let remote = remote_git(&repo, &["fetch", "--quiet", "origin", branch]).unwrap_err();
+            origin_runs(&repo, "sleep 30");
+            let moment = std::time::Duration::from_millis(300);
+            let slow = remote_git_within(&repo, &["fetch", "origin", branch], moment);
+            format!("{local:#}\n{remote:#}\n{:#}", slow.unwrap_err())
+        });
+
+        assert!(said.starts_with("git rev-parse: fatal: "), "{said}");
+        assert!(said.contains("\ngit fetch: fatal: "), "{said}");
+        assert!(
+            said.contains("\ngit fetch: origin didn't answer within"),
+            "{said}"
+        );
+        assert!(!said.contains("machine"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_cuts_no_word_of_loopherds_own_from_a_failed_remote_call() {
+        let failed = RemoteFailed {
+            command: "push".into(),
+            stderr: "stdout lines\n".repeat(KEPT_LINES + 2).trim().into(),
+            stdout: "earlier".into(),
+            hint: None,
+        };
+
+        let said = answered("lines", "stdout", || failed.to_string());
+
+        assert!(
+            said.starts_with("git push: [2 earlier lines cut]\n[private] [private]\n"),
+            "{said}"
+        );
+        assert!(said.ends_with("[private]\nstdout: earlier"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_cuts_no_word_of_loopherds_own_from_the_refs_a_clone_would_lose() {
+        let named = |names: [&str; 2]| names.map(String::from).to_vec();
+        let lost = LostRefs {
+            on_commits: named(["and", "topic"]),
+            on_no_commit: named(["machine", "refs/tags/and"]),
+            ..LostRefs::default()
+        };
+
+        let said = answered("and", "machine", || lost.refusal().unwrap());
+
+        assert!(
+            said.contains("also holds [private] and topic, with"),
+            "{said}"
+        );
+        assert!(
+            said.contains("also holds [private] and refs/tags/[private], on"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_branch_a_kept_clone_or_worktree_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let kept = |wt: &Path| {
+            let run = || format!("{:?}", remove_if_merged(&repo, wt).unwrap());
+            answered("machine", "detached", run)
+        };
+
+        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+        git_in(&clone, &["checkout", "--quiet", "-b", "machine"]);
+        commit_file(&clone, "f", "one\n");
+        git_in(&clone, &["checkout", "--quiet", "feat/x"]);
+        let said = kept(&clone);
+        assert!(
+            said.contains("[private]'s changes aren't all in origin/main"),
+            "{said}"
+        );
+
+        let tagged = ensure_worktree(&repo, "feat/y", None).unwrap();
+        git_in(&tagged, &["checkout", "--quiet", "--detach"]);
+        commit_file(&tagged, "f", "two\n");
+        git_in(&tagged, &["tag", "machine"]);
+        git_in(&tagged, &["checkout", "--quiet", "feat/y"]);
+        let said = kept(&tagged);
+        assert!(said.contains("refs/tags/[private] is on commits"), "{said}");
+
+        let detached = ensure_worktree(&repo, "feat/z", None).unwrap();
+        git_in(&detached, &["checkout", "--quiet", "--detach"]);
+        commit_file(&detached, "f", "three\n");
+        let said = kept(&detached);
+        assert!(said.contains("its detached HEAD's changes"), "{said}");
+
+        let linked = linked_worktree(&repo, "machine");
+        commit_file(&linked, "f", "four\n");
+        let said = kept(&linked);
+        assert!(
+            said.contains("[private]'s changes aren't all in origin/main"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_file_or_an_origin_in_the_way() {
+        let in_the_way = InTheWay {
+            file: "notes/machine/x".into(),
+            tracked: "notes".into(),
+            ignored: false,
+        };
+        assert_eq!(
+            answered("machine", "name", || in_the_way.describe("main")),
+            "has untracked file notes/[private]/x where main tracks notes"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git_in(
+            &repo,
+            &["remote", "set-url", "origin", "/srv/machine/app.git"],
+        );
+        let why = || {
+            why_other_origin(&repo, "/srv/name/app.git")
+                .unwrap()
+                .unwrap()
+        };
+        let said = answered("machine", "name", why);
+        assert!(
+            said.starts_with(
+                "a clone of /srv/[private]/app.git, not of origin /srv/[private]/app.git;"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_a_clone_whose_config_git_cant_read() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = root.path().join("machine/pr");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::write(clone.join(".git/config"), "[").unwrap();
+
+        let said = answered("machine", "name", || {
+            format!("{:#}", is_clone(&repo, &clone).unwrap_err())
+        });
+
+        let said = said.replace('\\', "/");
+        assert!(
+            said.contains("/[private]/pr/.git/config: fatal: "),
+            "{said}"
+        );
+        assert!(!said.contains("machine"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_ref_that_cant_be_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let heads = root.path().join("refs/machine");
+        std::fs::create_dir_all(&heads).unwrap();
+        std::fs::write(heads.join("a"), "x").unwrap();
+        let to = root.path().join("to");
+        std::fs::create_dir_all(to.join("a")).unwrap();
+
+        let said = answered("machine", "name", || {
+            format!("{:#}", copy_tree(&heads, &to).unwrap_err())
+        });
+
+        assert!(said.contains("/refs/[private]/a: "), "{said}");
+
+        // A path through a file, and a file read as a folder.
+        let inside = heads.join("a/machine");
+        for copy in [copy_regular, copy_tree] {
+            let run = || format!("{:#}", copy(&inside, &to).unwrap_err());
+            let said = answered("machine", "name", run);
+            assert!(said.contains("/refs/[private]/a/[private]: "), "{said}");
+        }
     }
 
     /// Points origin at an `ext::` command, which git runs in place of a transport.

@@ -114,7 +114,7 @@ fn live_agent_in(herdr: &dyn Herdr, dir: &Path) -> Result<Option<LiveAgent>> {
         return Ok(None);
     };
     let describe = |a: &Agent| {
-        let name = a.name.as_deref().unwrap_or("an agent");
+        let name = (a.name.as_deref()).map_or("an agent".into(), crate::private_names::member);
         format!("{name} in pane {}", a.pane_id)
     };
     let inside = |a: &&Agent| a.cwd.as_deref().is_some_and(|cwd| is_inside(cwd, &dir));
@@ -312,7 +312,7 @@ pub fn spawn(
         .context("tab")?;
 
     let prompt = match template {
-        Some(t) => match render_prompt(&t, req, cwd, &tab) {
+        Some(t) => match render_prompt(&t, req, &cwd.display().to_string(), &tab) {
             Ok(text) => Some(text),
             Err(e) => return Err(close_after_failure(herdr, &tab, e.context("prompt"))),
         },
@@ -518,7 +518,7 @@ pub fn preview(
         pane_id: "{pane}".into(),
     };
     let prompt = template
-        .map(|t| render_prompt(&t, req, cwd, &unborn))
+        .map(|t| render_prompt(&t, req, &crate::private_names::path(cwd), &unborn))
         .transpose()
         .context("prompt")?;
     Ok(Preview {
@@ -572,15 +572,14 @@ fn member_values(req: &SpawnRequest) -> HashMap<&str, &str> {
 fn render_prompt(
     template: &Template,
     req: &SpawnRequest,
-    cwd: &Path,
+    worktree: &str,
     tab: &NewTab,
 ) -> Result<String> {
-    let worktree = cwd.display().to_string();
     let mut values = member_values(req);
     values.extend([
         ("name", req.name.as_str()),
         ("branch", req.branch().unwrap_or("")),
-        ("worktree", worktree.as_str()),
+        ("worktree", worktree),
         ("pane", tab.pane_id.as_str()),
     ]);
     // A herd member's shepherd comes with its herd's values; a member in no herd is its adder's.

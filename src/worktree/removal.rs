@@ -276,6 +276,7 @@ mod restart_manager {
                     let name = &info.strAppName;
                     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     let app = String::from_utf16_lossy(&name[..len]);
+                    let app = crate::private_names::quoted(&app);
                     format!("{app} (pid {})", info.Process.dwProcessId)
                 })
                 .collect(),

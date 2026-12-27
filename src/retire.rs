@@ -110,7 +110,7 @@ pub fn refuse_unfinished(
             Some(here) => bail!(
                 "{name} is on herdr session {}, not this one ({}){there}",
                 theirs.display(),
-                here.display()
+                crate::private_names::path(here)
             ),
             None if running => {
                 return Err(unknown(
@@ -338,7 +338,11 @@ pub fn retire_and_close(
     out.extend(guard.forget_launch(&record, here && tab_open.is_none()));
     if let Some(path) = &record.worktree {
         if let Some(other) = other_user(ledger, name, path)? {
-            out.push(format!("kept {}: in use by {other}", path.display()));
+            out.push(format!(
+                "kept {}: in use by {}",
+                path.display(),
+                crate::private_names::member(&other)
+            ));
             return Ok(());
         }
         let refusal = guard
@@ -359,14 +363,19 @@ pub fn retire_and_close(
                 return Ok(());
             }
             Some(Gone::Locked { reason }) => {
-                let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                let reason = reason
+                    .map(|r| format!(" ({})", crate::private_names::quoted(&r)))
+                    .unwrap_or_default();
                 out.push(format!("kept {}: locked{reason}", path.display()));
                 return Ok(());
             }
             Some(Gone::Removed { kept_branch }) => {
                 out.push(format!("removed {} (already gone)", path.display()));
                 if let Some((branch, reason)) = kept_branch {
-                    out.push(format!("kept branch {branch}: {reason}"));
+                    out.push(format!(
+                        "kept branch {}: {reason}",
+                        crate::private_names::quoted(&branch)
+                    ));
                 }
                 return Ok(());
             }
@@ -828,7 +837,11 @@ fn confirmed(
             // A member is retired only on its own host, so its host names here.
             let here = record.host.as_deref();
             if let Some(other) = member_in(others, &pane.id, socket.as_deref(), here) {
-                let why = format!("pane {} belongs to {}", pane.id, other.name);
+                let why = format!(
+                    "pane {} belongs to {}",
+                    pane.id,
+                    crate::private_names::member(&other.name)
+                );
                 return Err(not_its(&tab_id, &why));
             }
             let agent = agents.iter().find(|a| a.pane_id == pane.id);
@@ -873,7 +886,7 @@ fn pane_elsewhere(
                 PaneUse::Held(reason) => Elsewhere::NotIts { tab_id, reason },
                 PaneUse::Unidentified => Elsewhere::Unidentified { tab_id },
                 PaneUse::Free | PaneUse::Busy => Elsewhere::Maybe {
-                    label: ws.label,
+                    label: crate::private_names::quoted(&ws.label).into_owned(),
                     tab_id,
                 },
             },
@@ -885,7 +898,7 @@ fn pane_elsewhere(
 fn shown_cwd(pane: &Pane) -> String {
     pane.cwd
         .as_ref()
-        .map_or("unknown".into(), |c| c.display().to_string())
+        .map_or("unknown".into(), |c| crate::private_names::path(c))
 }
 
 /// Whether the recorded pane may be someone else's after a restart reused
@@ -921,17 +934,24 @@ fn pane_use(
         herdr.socket().as_deref(),
         record.host.as_deref(),
     ) {
-        return Ok(PaneUse::Held(format!("pane belongs to {}", other.name)));
+        return Ok(PaneUse::Held(format!(
+            "pane belongs to {}",
+            crate::private_names::member(&other.name)
+        )));
     }
     if let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id) {
         let session_of =
             |e: &&AgentRecord| e.session_id.is_some() && e.session_id == agent.session_id;
         return Ok(match &agent.name {
             _ if same_session(agent, record) => PaneUse::Free,
-            _ if let Some(other) = others.values().find(session_of) => {
-                PaneUse::Held(format!("pane hosts {}'s session", other.name))
-            }
-            Some(name) => PaneUse::Held(format!("pane hosts agent {name}")),
+            _ if let Some(other) = others.values().find(session_of) => PaneUse::Held(format!(
+                "pane hosts {}'s session",
+                crate::private_names::member(&other.name)
+            )),
+            Some(name) => PaneUse::Held(format!(
+                "pane hosts agent {}",
+                crate::private_names::quoted(name)
+            )),
             None if session_conflict(agent, record) => {
                 PaneUse::Held("pane hosts another agent".into())
             }
@@ -944,7 +964,8 @@ fn pane_use(
     {
         return Ok(PaneUse::Held(format!(
             "it is labeled {}, not {}",
-            tab.label, record.name
+            crate::private_names::quoted(&tab.label),
+            record.name
         )));
     }
     Ok(match herdr.at_shell_prompt(pane_id)? {
@@ -3394,6 +3415,24 @@ mod tests {
         );
         assert!(!worktree_list(&repo).contains("feat-new"));
         assert!(!has_branch(&repo, "feat/new"));
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_the_branch_a_deleted_worktree_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_linked_worktree(root.path(), "machine");
+        let wt = root.path().join("proj/worktrees/machine");
+        commit_file(&wt, "f", "unpushed");
+        std::fs::remove_dir_all(&wt).unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+
+        let out = crate::private_names::answering(&answer, || close(&herdr, &mut ledger));
+
+        assert_eq!(
+            out[3],
+            "kept branch [private]: [private]'s changes aren't all in origin/main"
+        );
     }
 
     #[test]

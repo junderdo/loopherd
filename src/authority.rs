@@ -3068,6 +3068,8 @@ fn c() {}
         // The clones this host's `.claude.json` was told to trust.
         ("trust.rs", "of"),
         ("herd.rs", "locks"),
+        // Compared with the paths an answer names, whose shared folders are no secret.
+        ("host_loop/requests.rs", "naming_nothing_private"),
     ];
 
     #[test]
