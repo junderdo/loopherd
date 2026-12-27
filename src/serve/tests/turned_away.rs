@@ -641,6 +641,7 @@ fn host_outlasts(refusing: &Refusing) {
         places: Some(dir.path().join("places")),
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
     let paused = |body: &Value| body["kind"] == "paused.set";
     let stop = Arc::new(AtomicBool::new(false));

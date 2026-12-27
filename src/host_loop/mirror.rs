@@ -16,7 +16,7 @@ use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
-use crate::share::{self, Sharing};
+use crate::share::{self, Hosted, Left, Sharing};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -167,6 +167,8 @@ pub struct Mirror<'a> {
     mailboxes: RefCell<MailboxCache>,
     /// The herds this machine shares, the only ones published; `None` publishes every one.
     sharing: Option<Sharing>,
+    /// What lets this machine publish every herd, where `config.toml` does.
+    hosted: Option<Hosted>,
     /// How many events were sent, each landed or possibly landed.
     sent: Cell<u64>,
 }
@@ -189,6 +191,8 @@ pub struct Pass {
     pub failed: Vec<String>,
     /// The herds `[shared]` lists, where that says which are published and could be read.
     pub shared: Option<BTreeSet<String>>,
+    /// Whether `config.toml` no longer publishes every herd here, as it did.
+    pub over: bool,
 }
 
 impl<'a> Mirror<'a> {
@@ -206,6 +210,7 @@ impl<'a> Mirror<'a> {
             publishers: LastPublishers::default(),
             mailboxes: RefCell::default(),
             sharing: None,
+            hosted: None,
             sent: Cell::new(0),
         }
     }
@@ -213,6 +218,20 @@ impl<'a> Mirror<'a> {
     /// Publishes only the herds of `sharing`, each cut to what goes up.
     pub fn sharing(self, sharing: Option<Sharing>) -> Self {
         Mirror { sharing, ..self }
+    }
+
+    /// Publishes every herd only while `hosted` says so.
+    pub fn hosted(self, hosted: Option<Hosted>) -> Self {
+        Mirror { hosted, ..self }
+    }
+
+    /// Fails when `config.toml`, read again, no longer lets `herd` be published.
+    fn check(&self, herd: &str) -> Result<()> {
+        match (&self.sharing, &self.hosted) {
+            (Some(sharing), _) => sharing.check(herd),
+            (None, Some(hosted)) => hosted.check(),
+            (None, None) => Ok(()),
+        }
     }
 
     /// Appends each herd's differences from its log's fold: every defined
@@ -227,6 +246,17 @@ impl<'a> Mirror<'a> {
                 pass.failed.push(format!("nothing is published: {e:#}"));
             }
             return pass;
+        }
+        match self.hosted.as_ref().map_or(Ok(true), Hosted::now) {
+            Ok(true) => {}
+            Ok(false) => {
+                pass.over = true;
+                return pass;
+            }
+            Err(e) => {
+                pass.failed.push(format!("nothing is published: {e:#}"));
+                return pass;
+            }
         }
         let mut herds = BTreeSet::new();
         match self.authority.herds().names() {
@@ -272,8 +302,8 @@ impl<'a> Mirror<'a> {
         pass
     }
 
-    /// As [`Mirror::pass`], for the herds of `sharing` alone. A failure means
-    /// none could be told, so none was published.
+    /// As [`Mirror::pass`], for the herds of `sharing` alone, read again before
+    /// each. A failure means they can't be told, so no more were published.
     fn pass_shared(
         &self,
         sharing: &Sharing,
@@ -281,15 +311,18 @@ impl<'a> Mirror<'a> {
         pass: &mut Pass,
     ) -> Result<()> {
         let _held = sharing.publishing()?;
-        let shares = sharing.now()?;
-        pass.shared = Some(shares.keys().cloned().collect());
+        let listed = |shares: BTreeMap<String, Share>| Some(shares.into_keys().collect());
+        pass.shared = listed(sharing.now()?);
         let defined = self.authority.herds().names()?;
         let observer = Observer::new(self.authority, self.home)?;
         for herd in defined {
-            let Some(share) = shares.get(&herd) else {
+            let shares = sharing.now()?;
+            let share = shares.get(&herd).copied();
+            pass.shared = listed(shares);
+            let Some(share) = share else {
                 continue;
             };
-            match self.sync_shared(&observer, &herd, *share, agents, Pace::Fails) {
+            match self.sync_shared(&observer, &herd, share, agents, Pace::Fails) {
                 Ok(Some(Synced { panes, cursor, .. })) => {
                     pass.panes.insert(herd.clone(), panes);
                     pass.published.push(Published { herd, cursor });
@@ -354,21 +387,23 @@ impl<'a> Mirror<'a> {
         self.sent.get()
     }
 
-    /// The events that would bring `herd`'s log, holding `folded`, in step, as they'd be sent.
+    /// The events that would bring `herd`'s log, holding `folded`, in step, as
+    /// they'd be sent, with the stores they come from and what stays here.
     pub fn first_events(
         &self,
         herd: &str,
         share: Share,
         folded: &Value,
         agents: Option<&[Agent]>,
-    ) -> Result<(Value, Vec<Value>)> {
+    ) -> Result<(Vec<Value>, Value, Left)> {
         let observer = Observer::new(self.authority, self.home)?;
-        let (observed, _) = self.observe_shared(&observer, herd, share, folded, agents)?;
+        let (observed, _, left) = self.observe_shared(&observer, herd, share, folded, agents)?;
         let bodies = herd_state::diff(folded, &observed).into_iter();
-        Ok((observed, bodies.map(as_host).collect()))
+        Ok((bodies.map(as_host).collect(), observed, left))
     }
 
-    /// `herd`'s stores as they go up shared as `share`, and its unretired members' panes.
+    /// `herd`'s stores as they go up shared as `share`, its unretired
+    /// members' panes, and what stays here.
     fn observe_shared(
         &self,
         observer: &Observer,
@@ -376,13 +411,13 @@ impl<'a> Mirror<'a> {
         share: Share,
         folded: &Value,
         agents: Option<&[Agent]>,
-    ) -> Result<(Value, Vec<String>)> {
+    ) -> Result<(Value, Vec<String>, Left)> {
         let mut observed = observer.observe(herd, &mut self.mailboxes.borrow_mut())?;
         let here = self.authority.ledger().host();
         let marks = self.authority.mailboxes().marks();
-        share::cut(&mut observed, folded, herd, share, here, &*marks)?;
+        let left = share::cut(&mut observed, folded, herd, share, here, &*marks)?;
         let panes = add_panes(&mut observed, folded, agents, here);
-        Ok((observed, panes))
+        Ok((observed, panes, left))
     }
 
     /// Brings shared herd `herd`'s log in step; `None` for one no longer
@@ -403,7 +438,7 @@ impl<'a> Mirror<'a> {
                  rename this one (`loopherd herd rename {herd} <name>`)"
             ));
         }
-        let (observed, panes) = self.observe_shared(observer, herd, share, &folded, agents)?;
+        let (observed, panes, _) = self.observe_shared(observer, herd, share, &folded, agents)?;
         if observed["herd"].is_null() {
             return Ok(None);
         }
@@ -445,19 +480,22 @@ impl<'a> Mirror<'a> {
         }
     }
 
-    /// Appends `bodies` to `herd`'s log, whose last event is `head`; returns how many there were.
+    /// Appends `bodies` to `herd`'s log, whose last event is `head`; returns
+    /// how many there were. Stops once `config.toml` no longer publishes it.
     fn append(&self, herd: &str, head: u64, bodies: Vec<Value>, pace: Pace) -> Result<usize> {
         let prefix = if head == 0 { "adopt" } else { "sync" };
         let count = bodies.len();
         for (n, body) in (head + 1..).zip(bodies) {
             let id = self.writer.id(&format!("{prefix}-{n}"));
             let body = as_host(body);
+            self.check(herd)?;
             let mut appended = self.log.append(herd, &id, body.clone());
             while pace == Pace::Waits
                 && let Err(LogError::RateLimited { retry_after_ms, .. }) = appended
                 && let Some(wait) = rate_limited_wait(retry_after_ms)
             {
                 std::thread::sleep(wait);
+                self.check(herd)?;
                 appended = self.log.append(herd, &id, body.clone());
             }
             let landed = match &appended {
@@ -1573,16 +1611,18 @@ mod tests {
         }
 
         fn mirror(&self) -> Mirror<'_> {
+            self.mirror_to(&self.log)
+        }
+
+        fn mirror_to<'a>(&'a self, log: &'a dyn HerdLog) -> Mirror<'a> {
             let laptop = Writer::Device("laptop".into());
-            Mirror::new(&self.authority, &self.log, self.dir.path(), laptop).sharing(Some(
-                Sharing {
-                    config_dir: self.dir.path().into(),
-                    state: self.dir.path().into(),
-                    url: URL.into(),
-                    key: [0; 32],
-                    device: "laptop".into(),
-                },
-            ))
+            Mirror::new(&self.authority, log, self.dir.path(), laptop).sharing(Some(Sharing {
+                config_dir: self.dir.path().into(),
+                state: self.dir.path().into(),
+                url: URL.into(),
+                key: [0; 32],
+                device: "laptop".into(),
+            }))
         }
 
         fn state(&self, herd: &str) -> Value {
@@ -1801,6 +1841,148 @@ mod tests {
         assert_eq!(events_in(&laptop.log).len(), before + 2);
         mirror.pass(None);
         assert_eq!(events_in(&laptop.log).len(), before + 2);
+    }
+
+    #[test]
+    fn a_run_begun_and_ended_while_its_herd_was_private_stays_here_though_its_name_was_up() {
+        let laptop = Laptop::sharing("alpha = true");
+        let first = json!({"name": "y", "created": "2026-12-10T00:00:00Z"});
+        laptop.record(first.clone());
+        laptop.say("y", "2026-12-10T10:00:00Z", "shared work");
+        let mirror = laptop.mirror();
+        mirror.pass(None);
+
+        laptop.share("");
+        let mut ended = first;
+        ended["retired"] = true.into();
+        ended["retired_at"] = "2026-12-12T00:00:00Z".into();
+        laptop.record(ended);
+        laptop.record(json!({
+            "name": "y", "created": "2026-12-13T00:00:00Z", "prompt": "secret plan",
+            "retired": true, "retired_at": "2026-12-14T00:00:00Z",
+        }));
+        laptop.say("y", "2026-12-13T10:00:00Z", "secret work");
+        laptop.share("alpha = \"2026-12-20T00:00:00Z\"");
+        assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+
+        assert_eq!(laptop.texts("y"), ["shared work"]);
+        let up = laptop.state("alpha")["ledger"]["y"].clone();
+        assert_eq!(up["created"], "2026-12-10T00:00:00Z");
+        assert_eq!(up["retired_at"], "2026-12-12T00:00:00Z");
+        let events = events_in(&laptop.log);
+        assert!(!format!("{events:?}").contains("secret"), "{events:?}");
+        mirror.pass(None);
+        assert_eq!(events_in(&laptop.log).len(), events.len());
+
+        // Its next life goes up, with the one before it still left out.
+        laptop.record(json!({"name": "y", "created": "2026-12-21T00:00:00Z"}));
+        laptop.say("y", "2026-12-21T10:00:00Z", "again");
+        mirror.pass(None);
+        assert_eq!(laptop.texts("y"), ["shared work", "again"]);
+        let events = events_in(&laptop.log);
+        assert!(!format!("{events:?}").contains("secret"), "{events:?}");
+        let earlier = laptop.state("alpha")["ledger"]["y"]["earlier"].clone();
+        assert_eq!(earlier.as_array().unwrap().len(), 1, "{earlier}");
+        mirror.pass(None);
+        assert_eq!(events_in(&laptop.log).len(), events.len());
+    }
+
+    #[test]
+    fn a_member_already_up_that_ended_while_its_herd_was_private_adds_only_its_retirement() {
+        let laptop = Laptop::sharing("alpha = true");
+        laptop.record(json!({"name": "x", "created": "2026-12-10T00:00:00Z"}));
+        for n in 0..510 {
+            laptop.say("x", "2026-12-10T10:00:00Z", &n.to_string());
+        }
+        let mirror = laptop.mirror();
+        mirror.pass(None);
+        let before = events_in(&laptop.log).len();
+
+        laptop.share("");
+        for n in 0..5 {
+            laptop.say("x", "2026-12-11T10:00:00Z", &format!("secret {n}"));
+        }
+        let marks = laptop.authority.mailboxes().marks();
+        marks.write("x", "blocked", "secret").unwrap();
+        laptop.record(json!({
+            "name": "x", "created": "2026-12-10T00:00:00Z", "prompt": "secret",
+            "retired": true, "retired_at": "2026-12-12T00:00:00Z",
+        }));
+        laptop.share("alpha = \"2026-12-20T00:00:00Z\"");
+        mirror.pass(None);
+        let events = events_in(&laptop.log);
+        assert_eq!(kinds(&events[before..]), ["ledger.member_set"]);
+        assert!(!format!("{events:?}").contains("secret"));
+        assert_eq!(laptop.state("alpha")["ledger"]["x"]["retired"], true);
+
+        // The log dropped its oldest entries, so the ones left out can't be told by their count.
+        laptop.record(json!({"name": "x", "created": "2026-12-21T00:00:00Z"}));
+        for text in ["again", "and again"] {
+            laptop.say("x", "2026-12-21T10:00:00Z", text);
+            let before = events_in(&laptop.log).len();
+            mirror.pass(None);
+            let sent = events_in(&laptop.log).split_off(before);
+            let entries = sent.iter().map(|(_, body)| &body["entry"]);
+            let entries: Vec<&Value> = entries.filter(|entry| !entry.is_null()).collect();
+            assert_eq!(entries.len(), 1, "{sent:?}");
+            assert_eq!(entries[0]["text"], text);
+        }
+        let settled = events_in(&laptop.log).len();
+        mirror.pass(None);
+        assert_eq!(events_in(&laptop.log).len(), settled);
+    }
+
+    #[test]
+    fn a_config_that_cant_be_read_or_lists_a_herd_no_more_stops_the_next_event() {
+        for (then, up) in [
+            ("not toml".to_string(), vec!["alpha"]),
+            (
+                format!("authority = \"{URL}\"\n[shared]\nbeta = true\n"),
+                vec!["alpha", "beta"],
+            ),
+        ] {
+            let laptop = Laptop::sharing("alpha = true\nbeta = true");
+            laptop.define("beta");
+            laptop.record(json!({"name": "x"}));
+            let config = laptop.dir.path().join("config.toml");
+            let log = crate::test_fakes::ToldLog {
+                inner: &laptop.log,
+                appended: Box::new(|herd, _| {
+                    if herd == "alpha" {
+                        std::fs::write(&config, &then).unwrap();
+                    }
+                }),
+                asked: Box::new(|_| {}),
+            };
+
+            laptop.mirror_to(&log).pass(None);
+
+            assert_eq!(laptop.log.herds().unwrap(), up);
+            assert_eq!(kinds(&events_in(&laptop.log)), ["herd.defined"]);
+        }
+    }
+
+    #[test]
+    fn a_host_of_every_herd_publishes_none_once_its_config_says_otherwise() {
+        let laptop = Laptop::sharing("alpha = true");
+        let config = laptop.dir.path().join("config.toml");
+        std::fs::write(&config, format!("[authority]\nurl = \"{URL}\"\n")).unwrap();
+        let device = Writer::Device("laptop".into());
+        let every = Mirror::new(&laptop.authority, &laptop.log, laptop.dir.path(), device);
+        let mirror = every.hosted(Some(Hosted {
+            config_dir: laptop.dir.path().into(),
+            url: URL.into(),
+        }));
+        let pass = mirror.pass(None);
+        assert_eq!((pass.over, pass.published.len()), (false, 1));
+
+        laptop.define("gamma");
+        std::fs::write(&config, "not toml").unwrap();
+        let pass = mirror.pass(None);
+        assert!(!pass.over && pass.failed[0].starts_with("nothing is published: "));
+        laptop.share("alpha = true");
+        assert!(mirror.pass(None).over);
+        assert_eq!(laptop.log.herds().unwrap(), ["alpha"]);
     }
 
     #[test]

@@ -1318,6 +1318,8 @@ fn a_rename_and_a_remove_interrupted_before_they_were_published_finish_when_run_
     let _hosting = hosting_on(&laptop, &desktop, &url);
     let file = |herd: &str| laptop.config().join(format!("herds/{herd}.toml"));
     std::fs::rename(file("alpha"), file("gamma")).unwrap();
+    let begun = serde_json::json!({"old": "alpha", "new": "gamma", "url": url}).to_string();
+    std::fs::write(laptop.state().join("authority/renaming.json"), begun).unwrap();
 
     let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
     assert_eq!(code, Some(0), "{out}{err}");
@@ -1332,6 +1334,60 @@ fn a_rename_and_a_remove_interrupted_before_they_were_published_finish_when_run_
     let removed = std::fs::read_to_string(log_of(&desktop, "gamma")).unwrap();
     assert!(removed.contains("herd.removed"), "{removed}");
     assert!(!config_of(&laptop).contains("gamma"));
+}
+
+#[test]
+fn renaming_a_shared_herd_whose_file_is_gone_to_a_private_one_shares_nothing() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    define(&laptop, "beta");
+    std::fs::remove_file(laptop.config().join("herds/alpha.toml")).unwrap();
+    let before = config_of(&laptop);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "beta"], "");
+
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("no herd alpha"), "{err}");
+    assert_eq!(config_of(&laptop), before);
+    assert!(!log_of(&desktop, "beta").exists());
+}
+
+#[test]
+fn a_refused_init_or_rename_leaves_a_name_listed_and_one_that_goes_on_takes_it_off() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    join_to_share(&laptop, &desktop, &url);
+    let listed = format!("{}\n[shared]\nold = true\n", config_of(&laptop));
+    std::fs::write(laptop.config().join("config.toml"), &listed).unwrap();
+    let repo = laptop.0.path().join("repo");
+    let made = Command::new("git").arg("init").arg(&repo).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let init = laptop
+        .loopherd(&["init", "--herd", "old", "--tracker", "local"])
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&init.stderr);
+    assert!(
+        !init.status.success() && err.contains("no origin remote"),
+        "{err}"
+    );
+    assert_eq!(config_of(&laptop), listed);
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "old"], "");
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert_eq!(config_of(&laptop), listed);
+
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "old"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("took old off [shared]"), "{out}");
+    assert!(!config_of(&laptop).contains("[shared]"));
 }
 
 /// `laptop`, which published `alpha` as `alices`, set up as `join --host`
@@ -1385,6 +1441,33 @@ fn a_host_that_cant_reach_its_authority_converts_nothing_until_it_can() {
     let _hosting = hosting_until(&laptop, "sharing herds of this machine's");
     let config = config_of(&laptop);
     assert!(config.contains("[shared]\nalpha = true"), "{config}");
+}
+
+#[test]
+fn a_host_that_converted_nothing_shares_herd_by_herd_once_its_config_does() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    drop(served);
+    let (_hosting, _) = hosting_until(&laptop, "until the next start can share them one by one");
+
+    let config = format!("host = \"alices\"\nauthority = {url:?}\n[shared]\nalpha = true\n");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    define(&laptop, "gamma");
+
+    // Two changes, so the pass that published the first went on to every other herd.
+    for (command, event) in [("pause", "paused.set"), ("resume", "paused.cleared")] {
+        let (out, err, code) = laptop.run_loopherd(&[command, "alpha"], "");
+        assert_eq!(code, Some(0), "{out}{err}");
+        let start = Instant::now();
+        while !(std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap()).contains(event) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {event}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(!log_of(&desktop, "beta").exists() && !log_of(&desktop, "gamma").exists());
 }
 
 #[cfg(unix)]

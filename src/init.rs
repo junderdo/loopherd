@@ -412,6 +412,8 @@ pub struct Request<'a> {
     pub members: &'a dyn herd::Members,
     /// Fails for a name this machine follows a herd of on an authority (D508).
     pub followed: &'a dyn Fn(&str) -> Result<()>,
+    /// Told a new herd's name once init is about to write its files.
+    pub writing: &'a dyn Fn(&str) -> Result<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -558,6 +560,7 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
     if let Some(name) = rerun_of(paths, &repo, req.herd)? {
         return rerun::rerun(paths, repo, name, req, &ask);
     }
+    let writing = req.writing;
     let herd = settle(paths, repo, req, &ask, Mode::Write)?;
     if ask.terminal {
         eprint!("{}", summary(&herd));
@@ -576,7 +579,7 @@ pub fn init(paths: &Paths, req: Request) -> Result<Vec<String>> {
     if ask.terminal && !ask.yes("Write this herd?", "", None, true)? {
         bail!("nothing written");
     }
-    write(paths, herd)
+    write(paths, herd, writing)
 }
 
 fn non_default_note(paths: &Paths, herd: &Herd) -> Result<String> {
@@ -2122,6 +2125,7 @@ fn settle_existing(paths: &Paths, herd: &str, with: &[Template]) -> Result<Herd>
         running_leads: &BTreeSet::new(),
         members: &NoMembers,
         followed: &|_| Ok(()),
+        writing: &|_| Ok(()),
     };
     let ask = ask::Asker { terminal: false };
     let repo = ask_repo(&repo, &ask)?;
@@ -3386,7 +3390,7 @@ fn groom(herd: &Herd, values: &[(&str, &str)]) -> Result<String> {
     Ok(fill(GROOM, &values))
 }
 
-fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
+fn write(paths: &Paths, herd: Herd, writing: &dyn Fn(&str) -> Result<()>) -> Result<Vec<String>> {
     let Herd {
         repo,
         name,
@@ -3420,7 +3424,7 @@ fn write(paths: &Paths, herd: Herd) -> Result<Vec<String>> {
         .find(|(path, _)| *path == herd_file)
         .map(|(_, text)| text.as_str())
         .context("init renders no herd file")?;
-    let created = herd::create(paths, name, definition, &prompts)?;
+    let created = herd::create(paths, name, definition, &prompts, &|| writing(name))?;
     let mut written = herd::NewFiles::default();
     for doc in &herd.docs {
         let done = match doc.append {

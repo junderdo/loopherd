@@ -251,6 +251,51 @@ impl crate::herd_log::HerdLog for RefusingLog {
     }
 }
 
+type Appending<'a> = dyn Fn(&str, &str) + Send + Sync + 'a;
+
+/// `inner`, telling `appended` the herd and write ID of each event it takes,
+/// and `asked` each herd whose log is read by name.
+pub(crate) struct ToldLog<'a> {
+    pub inner: &'a dyn crate::herd_log::HerdLog,
+    pub appended: Box<Appending<'a>>,
+    pub asked: Box<dyn Fn(&str) + Send + Sync + 'a>,
+}
+
+impl crate::herd_log::HerdLog for ToldLog<'_> {
+    fn append(
+        &self,
+        herd: &str,
+        write_id: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        let appended = self.inner.append(herd, write_id, body)?;
+        (self.appended)(herd, write_id);
+        Ok(appended)
+    }
+
+    fn read_after(
+        &self,
+        herd: &str,
+        cursor: u64,
+    ) -> Result<Vec<crate::herd_log::Event>, crate::herd_log::LogError> {
+        (self.asked)(herd);
+        self.inner.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, crate::herd_log::LogError> {
+        (self.asked)(herd);
+        self.inner.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, crate::herd_log::LogError> {
+        self.inner.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), crate::herd_log::LogError> {
+        self.inner.compact(herd, through)
+    }
+}
+
 /// A follow of a host that has answered whatever request it is asked to follow, with code 0.
 pub(crate) fn answered(_herd: &str, seq: u64) -> Box<dyn crate::herd_log::Follow> {
     struct Answered(u64);

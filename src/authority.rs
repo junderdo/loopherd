@@ -3044,6 +3044,8 @@ fn c() {}
         ("doctor.rs", "state_checks"),
         ("main.rs", "run_herd"),
         ("main.rs", "run_view"),
+        // The note of a shared herd's rename this host began and didn't finish.
+        ("main.rs", "unlist_undefined"),
         // The broker's restart claims and the request dirs its lead's
         // sandboxed process opens.
         ("broker.rs", "carry_out"),

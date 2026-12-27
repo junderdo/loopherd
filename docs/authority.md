@@ -943,8 +943,11 @@ with it. Nothing is scanned for secrets or masked, so read the `--dry-run`
 first if a prompt or report may hold one. No command undoes a share yet.
 
 **What stays here:** members retired before you shared it, with their
-mailboxes, and gate runs that ended before then. Other herds' members never
-go up, nor what a name did in another herd.
+mailboxes, and gate runs that ended before then. That goes by each run of a
+name: when a herd was shared, then private, then shared again, a run that
+ended in between stays here, and one that was up already adds only that it
+retired. `herd share` counts what stays. Other herds' members never go up,
+nor what a name did in another herd.
 
 It refuses, changing nothing and saying what to do, when:
 
@@ -973,8 +976,8 @@ alpha = "2026-12-27T10:00:00Z"
 ```
 
 `true` in place of the time also sends what had ended before the share.
-`loopherd host` reads the table again as it runs, and publishes nothing while
-`config.toml` can't be read. A herd you take off the list by hand stays on
+`loopherd host` reads the table again before each event it sends and each
+request it runs, and publishes nothing while `config.toml` can't be read. A herd you take off the list by hand stays on
 the authority as it was last published: nothing updates or removes it, and
 requests sent to it get no answer.
 
@@ -982,7 +985,8 @@ requests sent to it get no answer.
   reserves each name there. A private herd's feed needs neither.
 - **`herd rename`** keeps the herd shared under its new name, and **`herd
   remove`** publishes the removal, then takes it off the list. Both need the
-  authority, and change nothing without it.
+  authority, and change nothing without it. If either is interrupted, run it
+  again to finish.
 - **`init`** makes a private herd, and says so on a joined machine.
 
 ### A host set up before herds were shared one by one
@@ -993,7 +997,8 @@ prints what it wrote: `authority = "<url>"`, `follow = []`, and in `[shared]`
 each herd here that this machine already publishes, as `true`. A herd it
 never published becomes private, and is named with the command that shares it.
 When it can't reach the authority or write `config.toml`, it changes nothing,
-publishes every herd as before, and tries again at its next start.
+publishes every herd as before, and tries again at its next start. If you
+rewrite `config.toml` yourself meanwhile, it goes by the new form at once.
 
 ### What the host does
 

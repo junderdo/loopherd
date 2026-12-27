@@ -4243,6 +4243,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         places: Some(desk_dir.path().join("authority/host")),
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
 
     let laptop_state = TempDir::new().unwrap();
@@ -4454,6 +4455,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         places: None,
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
     let laptop_loop = HostLoop {
         log: &laptop,
@@ -4464,6 +4466,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         places: Some(laptop_dir.path().join("authority/host")),
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
 
     let tablet_state = TempDir::new().unwrap();
@@ -4586,6 +4589,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         places: None,
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
 
     let laptop_dir = TempDir::new().unwrap();
@@ -5350,6 +5354,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         places: None,
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
     let elsewhere = Addressed::serving(
         desk_dir.path().to_path_buf(),
@@ -6146,6 +6151,7 @@ fn two_devices_after(
         places: None,
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -6616,6 +6622,7 @@ fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_
         places: None,
         request_poll: Duration::from_millis(10),
         sharing: None,
+        hosted: None,
     };
     let feed = || {
         let follow =

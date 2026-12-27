@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::Sharing;
+use super::{Left, Sharing};
 use crate::authority::Authority;
 use crate::config::Share;
 use crate::herd_log::HerdLog;
@@ -44,7 +44,7 @@ pub struct Ground<'a> {
 impl<'a> Ground<'a> {
     fn mirror(&self) -> Mirror<'a> {
         let device = requests::Writer::Device(self.sharing.device.clone());
-        Mirror::new(self.authority, self.log, self.home, device)
+        Mirror::new(self.authority, self.log, self.home, device).sharing(Some(self.sharing.clone()))
     }
 
     fn config(&self) -> PathBuf {
@@ -106,7 +106,7 @@ pub fn share(
         );
     }
     let share = listed.unwrap_or_else(|| Share::Since(SystemTime::now()));
-    let (observed, events) = mirror.first_events(herd, share, &folded, ground.agents)?;
+    let (events, observed, left) = mirror.first_events(herd, share, &folded, ground.agents)?;
     if !listing.self_hosted {
         refuse_oversized(herd, url, &events)?;
     }
@@ -129,8 +129,7 @@ pub fn share(
             "{herd} is listed in [shared] already; sending what {url} lacks of it"
         )?;
     } else {
-        let left_out = left_out(ground, herd, &observed)?;
-        say_what_goes_up(herd, url, people, &observed, left_out, out)?;
+        say_what_goes_up(herd, url, people, &observed, left, out)?;
         if !how.yes {
             if !how.terminal {
                 bail!(
@@ -177,6 +176,40 @@ pub fn share(
     Ok(())
 }
 
+/// `$STATE/authority/renaming.json`: the rename of a shared herd begun here
+/// whose publishing isn't done, which alone tells that `new` is the herd
+/// agreed to be shared as `old`, and not one of this machine's private ones.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct Renaming {
+    old: String,
+    new: String,
+    /// The authority it was shared on.
+    url: String,
+}
+
+impl Renaming {
+    fn file(state: &Path) -> PathBuf {
+        state.join("authority").join("renaming.json")
+    }
+
+    fn read(state: &Path) -> Option<Renaming> {
+        let text = std::fs::read_to_string(Renaming::file(state)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// Forgets the rename begun that names `herd`, which is another herd's name
+/// from now on, or nobody's.
+pub fn forget_renaming(state: &Path, herd: &str) -> Result<()> {
+    match Renaming::read(state).is_some_and(|begun| begun.old == herd || begun.new == herd) {
+        true => {
+            let file = Renaming::file(state);
+            std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))
+        }
+        false => Ok(()),
+    }
+}
+
 /// A shared herd being removed or renamed here, whose log follows. Holds off
 /// `loopherd host`'s writes meanwhile.
 pub struct Moving<'a> {
@@ -206,6 +239,33 @@ impl<'a> Moving<'a> {
         })
     }
 
+    fn renaming(&self, new: &str) -> Renaming {
+        Renaming {
+            old: self.herd.into(),
+            new: new.into(),
+            url: self.ground.sharing.url.clone(),
+        }
+    }
+
+    /// Notes that the herd is about to become `new` here, for
+    /// [`Moving::left_unpublished`] once that is interrupted.
+    pub fn renames_to(&self, new: &str) -> Result<()> {
+        let file = Renaming::file(&self.ground.sharing.state);
+        crate::joined::write_replacing(&file, &serde_json::to_string(&self.renaming(new))?)
+    }
+
+    /// Whether a rename to `new` was begun here and got as far as leaving
+    /// nothing under the herd's own name, so only its publishing is left.
+    pub fn left_unpublished(&self, new: &str) -> Result<bool> {
+        let authority = self.ground.authority;
+        let begun = Renaming::read(&self.ground.sharing.state);
+        let has_runs = |r: &crate::ledger::AgentRecord| r.herd.as_deref() == Some(self.herd);
+        Ok(begun == Some(self.renaming(new))
+            && authority.herds().stored(self.herd)?.is_none()
+            && authority.herds().stored(new)?.is_some()
+            && !authority.ledger().entries()?.values().any(has_runs))
+    }
+
     /// Fails when another device publishes `new`.
     pub fn refuse_taken(&self, new: &str) -> Result<()> {
         let url = &self.ground.sharing.url;
@@ -226,6 +286,7 @@ impl<'a> Moving<'a> {
             "run `loopherd herd remove {herd}` again to finish"
         ))?;
         crate::config::remove_share(&self.ground.config(), herd)?;
+        forget_renaming(&self.ground.sharing.state, herd)?;
         Ok(format!(
             "published {herd}'s removal to {url} and took it off [shared]"
         ))
@@ -243,6 +304,7 @@ impl<'a> Moving<'a> {
                 .context(finish)?;
         }
         crate::config::rename_share(&self.ground.config(), herd, new)?;
+        forget_renaming(&self.ground.sharing.state, herd)?;
         Ok(format!(
             "published {herd}'s removal to {url}; {new} is shared in its place, and `loopherd \
              host` publishes it"
@@ -359,20 +421,12 @@ fn refuse_oversized(herd: &str, url: &str, events: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// How many of `herd`'s members `observed` leaves out, as retired before the share.
-fn left_out(ground: &Ground, herd: &str, observed: &Value) -> Result<usize> {
-    let entries = ground.authority.ledger().entries()?;
-    let members = entries.values().filter(|r| r.herd.as_deref() == Some(herd));
-    let left = members.filter(|r| observed["ledger"][&r.name].is_null());
-    Ok(left.count())
-}
-
 fn say_what_goes_up(
     herd: &str,
     url: &str,
     people: usize,
     observed: &Value,
-    left_out: usize,
+    left: Left,
     out: &mut dyn Write,
 ) -> Result<()> {
     let len = |value: &Value| match value {
@@ -411,12 +465,12 @@ fn say_what_goes_up(
         len(&observed["gates"]),
         len(&observed["handoffs"]),
     )?;
-    if left_out > 0 {
+    if left != Left::default() {
         writeln!(
             out,
-            "{} retired before now stay here, with their mailboxes, as do gate runs that ended \
-             before now.",
-            counted(left_out, "member", "members")
+            "What had ended before now stays here: {} of its members, {}, and its gate runs.",
+            counted(left.runs, "run", "runs"),
+            counted(left.entries, "mailbox entry", "mailbox entries"),
         )?;
     }
     writeln!(
@@ -669,7 +723,7 @@ mod tests {
                 "1 member: whole prompts, parameters, launch arguments, branches, session IDs",
                 "2 mailbox entries, in full",
                 "pause reasons (not paused now), gate results (0 so far) and handoff times (0 so far)",
-                "1 member retired before now stay here",
+                "What had ended before now stays here: 1 run of its members, 0 mailbox entries, and its gate runs",
                 "Handoff files, pane contents, transcripts, config.toml, sandbox/ and credentials never go up",
                 "Nothing is scanned for secrets or masked",
                 "No command undoes this yet",
@@ -683,6 +737,60 @@ mod tests {
         }
         desk.share(at_a_terminal, "y\n").0.unwrap();
         assert_eq!(desk.log.herds().unwrap(), ["alpha"]);
+    }
+
+    #[test]
+    fn sharing_again_counts_what_ended_while_the_herd_was_private_as_staying_here() {
+        let desk = Desk::new();
+        let say = |at: &str, text: &str| {
+            let at = humantime::parse_rfc3339(at).unwrap();
+            let entry = Entry::new(at, Body::Done { text: text.into() });
+            desk.authority.mailboxes().append("lh-1", &entry).unwrap();
+        };
+        desk.record(json!({}));
+        say("2026-12-17T10:00:00Z", "up");
+        desk.share(YES, "").0.unwrap();
+        crate::config::remove_share(&desk.config(), "alpha").unwrap();
+        say("2026-12-17T11:00:00Z", "private");
+        desk.record(json!({"retired": true, "retired_at": "2026-12-17T12:00:00Z"}));
+        desk.record(json!({
+            "created": "2026-12-17T13:00:00Z", "retired": true, "retired_at": "2026-12-17T15:00:00Z",
+        }));
+        say("2026-12-17T14:00:00Z", "private too");
+
+        let (shared, said) = desk.share(YES, "");
+        shared.unwrap();
+
+        for what in [
+            "1 member: whole prompts",
+            "1 mailbox entry, in full",
+            "stays here: 1 run of its members, 2 mailbox entries, and its gate runs",
+        ] {
+            assert!(said.contains(what), "{what:?} isn't in {said}");
+        }
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert!(!state.to_string().contains("private"), "{state}");
+    }
+
+    #[test]
+    fn only_a_rename_begun_here_is_finished_by_publishing_it() {
+        let desk = Desk::new();
+        desk.share(YES, "").0.unwrap();
+        let left = |new: &str| {
+            desk.with(|ground| {
+                let moving = Moving::begin(ground, "alpha").unwrap();
+                moving.left_unpublished(new).unwrap()
+            })
+        };
+        std::fs::remove_file(desk.dir.path().join("herds/alpha.toml")).unwrap();
+        assert!(!left("beta"), "beta is private, and was never alpha");
+        desk.with(|ground| {
+            let moving = Moving::begin(ground, "alpha").unwrap();
+            moving.renames_to("beta").unwrap();
+        });
+        assert!(left("beta") && !left("gamma"));
+        forget_renaming(desk.dir.path(), "beta").unwrap();
+        assert!(!left("beta"));
     }
 
     #[test]

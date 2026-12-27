@@ -2475,17 +2475,20 @@ fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
 }
 
 /// Writes a new herd as [`Herds::create`] does, refusing a second default on
-/// its repo (D280).
+/// its repo (D280). Runs `writing` once nothing is left to refuse, before the
+/// first write.
 pub fn create(
     paths: &Paths,
     herd: &str,
     definition: &str,
     prompts: &[(&Path, &str)],
+    writing: &dyn Fn() -> Result<()>,
 ) -> Result<Created> {
     let file: HerdFile =
         toml::from_str(definition).with_context(|| shown(&*paths.definitions, herd))?;
     paths.definitions.create(herd, definition, prompts, &|| {
-        one_default(paths, herd, &file)
+        one_default(paths, herd, &file)?;
+        writing()
     })
 }
 
@@ -5838,7 +5841,10 @@ args = ["--model", "opus"]
             let start = std::sync::Barrier::new(2);
             let create_default = |herd: &str| {
                 start.wait();
-                create(&paths, herd, &herd_on("/r", "default = true"), &[]).map(|_| ())
+                create(&paths, herd, &herd_on("/r", "default = true"), &[], &|| {
+                    Ok(())
+                })
+                .map(|_| ())
             };
 
             let (a, b) = std::thread::scope(|threads| {
@@ -5874,12 +5880,23 @@ args = ["--model", "opus"]
             "b",
             &herd_on("/r", "default = true"),
             &[(prompt, "lead\n")],
+            &|| Ok(()),
         );
 
         assert!(refused.is_err());
         assert!(!paths.definitions.has_prompt(prompt));
-        create(&paths, "b", &herd_on("/r", "default = false"), &[]).unwrap();
-        create(&paths, "c", &herd_on("/other", "default = true"), &[]).unwrap();
+        create(&paths, "b", &herd_on("/r", "default = false"), &[], &|| {
+            Ok(())
+        })
+        .unwrap();
+        create(
+            &paths,
+            "c",
+            &herd_on("/other", "default = true"),
+            &[],
+            &|| Ok(()),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
 use crate::serve::{Person, Role, Trust};
-use crate::share::Sharing;
+use crate::share::{Hosted, Sharing};
 use crate::shepherd_mail::{self, State};
 
 /// The exit code of a request refused without running anything.
@@ -707,6 +707,8 @@ pub struct Requests {
     followed: Option<crate::joined::Place>,
     /// The herds this machine shares, the only ones whose requests run; `None` runs every one's.
     sharing: Option<Sharing>,
+    /// What lets every herd's requests run, where `config.toml` does.
+    hosted: Option<Hosted>,
     /// What `[shared]` held for each herd as of `read`.
     shared: BTreeMap<String, Share>,
 }
@@ -800,6 +802,7 @@ impl Requests {
             unlogged: BTreeMap::new(),
             followed: None,
             sharing: None,
+            hosted: None,
             shared: BTreeMap::new(),
         }
     }
@@ -807,6 +810,25 @@ impl Requests {
     /// Runs only the requests written to the herds of `sharing` since each was shared.
     pub(super) fn sharing(self, sharing: Option<Sharing>) -> Self {
         Requests { sharing, ..self }
+    }
+
+    /// Runs requests only while `hosted` says so.
+    pub(super) fn hosted(self, hosted: Option<Hosted>) -> Self {
+        Requests { hosted, ..self }
+    }
+
+    /// Whether `herd`'s requests still run and get answers here, by
+    /// `config.toml` read again; the publisher says why when it can't be read.
+    fn answers_for(&self, herd: &str) -> bool {
+        match (&self.sharing, &self.hosted) {
+            (Some(sharing), _) => {
+                let shares = sharing.now().unwrap_or_default();
+                let share = shares.get(herd);
+                share.is_some() && share == self.shared.get(herd)
+            }
+            (None, Some(hosted)) => hosted.now().unwrap_or(false),
+            (None, None) => true,
+        }
     }
 
     /// Refuses the requests in the logs of herds `place` doesn't follow.
@@ -837,6 +859,9 @@ impl Requests {
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
         if let Some(sharing) = self.sharing.clone() {
             return self.pass_shared(log, desk, &sharing);
+        }
+        if (self.hosted.as_ref()).is_some_and(|hosted| !hosted.now().unwrap_or(false)) {
+            return vec![];
         }
         let herds = match log.herds() {
             Ok(herds) => herds,
@@ -926,6 +951,11 @@ impl Requests {
                 continue;
             };
             self.shared.insert(herd.clone(), *share);
+            // An earlier herd's request may have run long enough for the table to change.
+            if !self.answers_for(herd) {
+                self.shared.remove(herd);
+                continue;
+            }
             let ran = match self.publishers.others(&self.writer, log, herd) {
                 Ok(false) => self.herd(log, desk, herd),
                 // Whoever publishes it answers, until this machine takes it over.
@@ -984,7 +1014,9 @@ impl Requests {
             .clone();
         self.read_new(log, herd, label.as_deref())?;
         let mut dropped = self.send_unsent(log, desk, herd)?;
+        // Again before each, as the one before may have run for long.
         while !self.stop.load(Ordering::SeqCst)
+            && self.answers_for(herd)
             && let Some((seq, asked)) = self.waiting.entry(herd.into()).or_default().pop_first()
         {
             let body = asked.body;
@@ -1082,14 +1114,32 @@ impl Requests {
     /// stopping at a write that may yet land. An answer refused for good is
     /// dropped, so it can't hold up the rest, and returned; an event refused
     /// for good, or one that changed nothing, turns its answer into a failure.
+    /// None is sent, but each kept, while the herd gets none from here.
     fn send_unsent(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
-        let unsent = self.unsent.entry(herd.into()).or_default();
-        let unlogged = self.unlogged.entry(herd.into()).or_default();
+        let mut unsent = self.unsent.remove(herd).unwrap_or_default();
+        let mut unlogged = self.unlogged.remove(herd).unwrap_or_default();
+        let sent = self.send_each(log, desk, herd, &mut unsent, &mut unlogged);
+        self.unsent.insert(herd.into(), unsent);
+        self.unlogged.insert(herd.into(), unlogged);
+        sent
+    }
+
+    fn send_each(
+        &self,
+        log: &dyn HerdLog,
+        desk: &Desk,
+        herd: &str,
+        unsent: &mut BTreeMap<u64, Value>,
+        unlogged: &mut BTreeMap<u64, Unlogged>,
+    ) -> Result<Vec<String>> {
         let may_yet_land = |e: &LogError| {
             may_not_have_landed(e) || e.turned_away() || matches!(e, LogError::RateLimited { .. })
         };
         let mut dropped = vec![];
         while let Some(mut first) = unsent.first_entry() {
+            if !self.answers_for(herd) {
+                break;
+            }
             let seq = *first.key();
             let done = first.get_mut();
             if let Some(Unlogged { write_id, body }) = unlogged.get(&seq) {
@@ -2973,6 +3023,75 @@ mod tests {
         host.pass(&mut requests);
         host.pass(&mut sharing_requests(&host, &shares));
         assert_eq!(host.dones("alpha"), []);
+    }
+
+    #[test]
+    fn herds_taken_off_the_list_after_one_answer_get_no_other_in_that_pass() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true\nbeta = true");
+        let mut requests = sharing_requests(&host, &shares);
+        for herd in ["alpha", "beta"] {
+            published(&host, herd, "laptop-adopt-1");
+        }
+        host.pass(&mut requests);
+        for herd in ["alpha", "beta"] {
+            host.send(herd, "phone-1", pause_request());
+            host.send(herd, "phone-2", pause_request());
+        }
+        let log = crate::test_fakes::ToldLog {
+            inner: &*host.log,
+            appended: Box::new(|_, _| drop(sharing(&host, ""))),
+            asked: Box::new(|_| {}),
+        };
+
+        assert_eq!(requests.pass(&log, &host.desk()), Vec::<String>::new());
+
+        assert_eq!(host.dones("alpha").len(), 1);
+        assert_eq!(host.dones("beta"), []);
+        assert!(!host.is_paused("beta"));
+    }
+
+    #[test]
+    fn a_config_unreadable_during_a_pass_leaves_the_rest_waiting_until_it_reads_again() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        let mut requests = sharing_requests(&host, &shares);
+        published(&host, "alpha", "laptop-adopt-1");
+        host.pass(&mut requests);
+        host.send("alpha", "phone-1", pause_request());
+        host.send("alpha", "phone-2", pause_request());
+        let config = host.dir.path().join("config.toml");
+        let log = crate::test_fakes::ToldLog {
+            inner: &*host.log,
+            appended: Box::new(|_, _| std::fs::write(&config, "not toml").unwrap()),
+            asked: Box::new(|_| {}),
+        };
+        requests.pass(&log, &host.desk());
+        assert_eq!(host.dones("alpha").len(), 1);
+
+        sharing(&host, "alpha = true");
+        host.pass(&mut requests);
+        assert_eq!(host.dones("alpha").len(), 2);
+    }
+
+    #[test]
+    fn a_host_of_every_herd_runs_no_request_once_its_config_says_otherwise() {
+        let host = Host::new();
+        let shares = sharing(&host, "alpha = true");
+        let laptop = Writer::Device("laptop".into());
+        let mut requests = Requests::new(laptop, None).hosted(Some(Hosted {
+            config_dir: shares.config_dir.clone(),
+            url: shares.url.clone(),
+        }));
+        published(&host, "beta", "laptop-adopt-1");
+        host.send("beta", "phone-1", pause_request());
+        host.pass(&mut requests);
+        assert_eq!(host.dones("beta"), []);
+
+        let hosted = format!("[authority]\nurl = \"{}\"\n", shares.url);
+        std::fs::write(host.dir.path().join("config.toml"), hosted).unwrap();
+        host.pass(&mut requests);
+        assert_eq!(host.dones("beta").len(), 1);
     }
 
     #[test]

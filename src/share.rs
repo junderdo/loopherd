@@ -53,6 +53,15 @@ impl Sharing {
         Ok(file.shared)
     }
 
+    /// Fails unless `herd` is shared now, read again so that a herd taken off
+    /// the list, or a `config.toml` that can't be read, stops the next write.
+    pub fn check(&self, herd: &str) -> Result<()> {
+        match self.now()?.contains_key(herd) {
+            true => Ok(()),
+            false => bail!("it is no longer listed in [shared]"),
+        }
+    }
+
     /// Held for each write of a shared herd's state, so `loopherd host` and a
     /// command publishing one herd never number their events alike.
     pub fn publishing(&self) -> Result<Lock> {
@@ -61,6 +70,31 @@ impl Sharing {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    }
+}
+
+/// A machine still on `[authority] url`, which publishes every herd here to
+/// that authority until `config.toml` says otherwise (D508 item 14).
+#[derive(Clone)]
+pub struct Hosted {
+    pub config_dir: PathBuf,
+    pub url: String,
+}
+
+impl Hosted {
+    /// Whether `config.toml` still says so. Fails while it can't be read, when
+    /// nothing is published.
+    pub fn now(&self) -> Result<bool> {
+        let hosted = crate::config::hosted_authority(&self.config_dir.join("config.toml"))?;
+        Ok(hosted.as_deref() == Some(&*self.url))
+    }
+
+    /// Fails unless [`Hosted::now`].
+    pub fn check(&self) -> Result<()> {
+        match self.now()? {
+            true => Ok(()),
+            false => bail!("config.toml no longer publishes every herd to {}", self.url),
+        }
     }
 }
 
@@ -126,11 +160,32 @@ pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
     Ok(())
 }
 
+/// What of a herd's own [`cut`] kept on this machine.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Left {
+    /// Runs of its members.
+    pub runs: usize,
+    /// Mailbox entries written in its runs.
+    pub entries: usize,
+}
+
+/// Where a run goes when its herd is shared.
+#[derive(Clone, Copy, PartialEq)]
+enum Goes {
+    /// As it is here.
+    Up,
+    /// Nowhere: it ended before the share, or was another herd's.
+    Nowhere,
+    /// As its log holds it: it went up before, and ended before this share.
+    AsHeld,
+}
+
 /// Takes out of `observed`, `herd`'s stores in the fold's shape, what stays
 /// on this machine: with a time, what had ended before `share`; always, what
 /// other herds left under a name `herd` uses since, in its earlier runs,
-/// mailbox, marks and handoff. What `folded`, its log's state, holds already
-/// stays, so nothing published is ever taken back.
+/// mailbox, marks and handoff. Each run of a name is told apart, as a herd
+/// may have been private between two of them. What `folded`, its log's state,
+/// holds already stays, so nothing published is ever taken back.
 pub fn cut(
     observed: &mut Value,
     folded: &Value,
@@ -138,7 +193,8 @@ pub fn cut(
     share: Share,
     here: Option<&str>,
     marks: &dyn Marks,
-) -> Result<()> {
+) -> Result<Left> {
+    let mut left = Left::default();
     let ended = |run: &Value| match share {
         Share::Whole => false,
         // A run without its time ended before retiring recorded one.
@@ -149,77 +205,102 @@ pub fn cut(
     for name in names(&observed["ledger"]) {
         let held = &folded["ledger"][&name];
         let record = observed["ledger"][&name].clone();
-        if held.is_null() && ended(&record) {
-            for store in ["ledger", "mailboxes", "marks", "handoffs"] {
-                remove(&mut observed[store], &name);
-            }
-            continue;
-        }
-        let published = |run: &Value| {
-            let is = |other: &Value| other["created"] == run["created"];
-            !held.is_null() && (is(held) || list(&held["earlier"]).iter().any(is))
+        let goes = |run: &Value| match (held_run(held, run).is_some(), ended(run)) {
+            (true, true) => Goes::AsHeld,
+            (false, true) => Goes::Nowhere,
+            (false, false) if run["herd"] != herd => Goes::Nowhere,
+            (_, false) => Goes::Up,
         };
-        // Each run of the name, oldest first, and whether it goes up.
-        let mut runs: Vec<(Option<SystemTime>, bool)> = vec![];
-        let mut earlier = vec![];
-        for run in list(&record["earlier"]) {
-            let up = published(run) || (run["herd"] == herd && !ended(run));
-            runs.push((time(&run["created"]), up));
-            if up {
-                earlier.push(run.clone());
+        // Each run of the name, oldest first.
+        let runs: Vec<Run> = (list(&record["earlier"]).iter())
+            .chain([&record])
+            .map(|run| Run {
+                begun: time(&run["created"]),
+                goes: goes(run),
+                own: run["herd"] == herd,
+            })
+            .collect();
+        left.runs += (runs.iter())
+            .filter(|run| run.own && run.goes == Goes::Nowhere)
+            .count();
+        let newest = runs.last().map_or(Goes::Nowhere, |run| run.goes);
+        observed["ledger"][&name] = match newest {
+            Goes::Up => {
+                let mut up = record.clone();
+                let earlier: Vec<Value> = (list(&record["earlier"]).iter().zip(&runs))
+                    .filter_map(|(run, Run { goes, .. })| match goes {
+                        Goes::Up => Some(run.clone()),
+                        Goes::Nowhere => None,
+                        Goes::AsHeld => held_run(held, run).map(|held| retired_as(held, run)),
+                    })
+                    .collect();
+                match earlier.is_empty() {
+                    true => remove(&mut up, "earlier"),
+                    false => up["earlier"] = earlier.into(),
+                }
+                up
             }
-        }
-        runs.push((time(&record["created"]), true));
-        match earlier.is_empty() {
-            true => remove(&mut observed["ledger"][&name], "earlier"),
-            false => observed["ledger"][&name]["earlier"] = earlier.into(),
-        }
-        // Its own machine keeps its mailbox, and numbers the entries by it.
-        let elsewhere = record["host"].as_str().is_some_and(|h| Some(h) != here);
-        if elsewhere {
-            continue;
-        }
+            // Whichever of its runs the log holds last, which may be an earlier one here.
+            Goes::Nowhere | Goes::AsHeld => {
+                let same = |run: &&Value| run["created"] == held["created"];
+                let ours = list(&record["earlier"]).iter().chain([&record]).find(same);
+                ours.map_or(held.clone(), |run| retired_as(held.clone(), run))
+            }
+        };
         // What was written in a run goes where the run does; before the first, nowhere.
-        let goes = |at: Option<SystemTime>| {
-            let begun = |run: &&(Option<SystemTime>, bool)| run.0 <= at;
-            at.is_none() || runs.iter().rfind(begun).is_some_and(|(_, up)| *up)
+        let run_at = |at: Option<SystemTime>| match at {
+            None => runs.last(),
+            at => runs.iter().rfind(|run| run.begun <= at),
         };
-        let entries = &mut observed["mailboxes"][&name];
-        if let Some(entries) = entries.as_array_mut() {
-            let sent = list(&folded["mailboxes"][&name]);
-            // A log that dropped its oldest entries still numbers the rest from the first (D509).
-            let start = crate::herd_state::mailboxes::start(folded, &name);
-            let from_the_first = !sent.is_empty()
-                && (entries.get(start..)).is_some_and(|rest| rest.starts_with(sent));
-            let mut index = 0;
-            entries.retain(|entry| {
-                index += 1;
-                (from_the_first && index <= start)
-                    || goes(time(&entry["at"]))
-                    || sent.contains(entry)
-            });
+        let goes_up = |at| run_at(at).is_some_and(|run| run.goes == Goes::Up);
+        let elsewhere = record["host"].as_str().is_some_and(|h| Some(h) != here);
+        match elsewhere {
+            // Its own machine keeps its mailbox, and numbers the entries by it.
+            true if newest == Goes::Up => continue,
+            true => remove(&mut observed["mailboxes"], &name),
+            false => {
+                let written = list(&observed["mailboxes"][&name]);
+                let sent = list(&folded["mailboxes"][&name]);
+                // A log that dropped its oldest entries still numbers the rest from the first (D509).
+                let start = crate::herd_state::mailboxes::start(folded, &name);
+                let goes_up = |entry: &Value| goes_up(time(&entry["at"]));
+                let going = entries_going(written, sent, start, share, &goes_up);
+                let others = |entry: &&Value| {
+                    run_at(time(&entry["at"])).is_none_or(|run| !run.own)
+                        && !goes_up(entry)
+                        && !sent.contains(entry)
+                };
+                let others = written.iter().filter(others).count();
+                left.entries += written.len().saturating_sub(going.len() + others);
+                observed["mailboxes"][&name] = going.into();
+            }
         }
-        if observed["mailboxes"][&name]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-        {
-            remove(&mut observed["mailboxes"], &name);
+        let held_marks = &folded["marks"][&name];
+        if newest != Goes::Up {
+            observed["marks"][&name] = held_marks.clone();
+            observed["handoffs"][&name] = folded["handoffs"][&name].clone();
         }
         for kind in names(&observed["marks"][&name]) {
             let made = marks.stamp(&name, &kind)?.map(|stamp| stamp.modified);
-            if !goes(made) && folded["marks"][&name][&kind].is_null() {
-                remove(&mut observed["marks"][&name], &kind);
+            if newest != Goes::Up || goes_up(made) {
+                continue;
+            }
+            match held_marks[&kind].is_null() {
+                true => remove(&mut observed["marks"][&name], &kind),
+                false => observed["marks"][&name][&kind] = held_marks[&kind].clone(),
             }
         }
-        if names(&observed["marks"][&name]).is_empty() {
-            remove(&mut observed["marks"], &name);
-        }
         let written = time(&observed["handoffs"][&name]["written_at"]);
-        if written.is_some() && !goes(written) && folded["handoffs"][&name].is_null() {
-            remove(&mut observed["handoffs"], &name);
+        if written.is_some() && !goes_up(written) {
+            observed["handoffs"][&name] = folded["handoffs"][&name].clone();
         }
-        for store in ["mailboxes", "marks", "handoffs"] {
-            if observed[store][&name].is_null() {
+        for store in ["ledger", "mailboxes", "marks", "handoffs"] {
+            let empty = match &observed[store][&name] {
+                Value::Array(list) => list.is_empty(),
+                Value::Object(object) => object.is_empty(),
+                other => other.is_null(),
+            };
+            if empty {
                 remove(&mut observed[store], &name);
             }
         }
@@ -228,7 +309,75 @@ pub fn cut(
         let sent = list(&folded["gates"]);
         runs.retain(|run| time(&run["ended"]).is_some_and(|at| at >= since) || sent.contains(run));
     }
-    Ok(())
+    Ok(left)
+}
+
+/// One run of a member's name, as [`cut`] sorts them.
+struct Run {
+    begun: Option<SystemTime>,
+    goes: Goes,
+    /// Whether it was the shared herd's.
+    own: bool,
+}
+
+/// `run` as `held`, its name's record in the herd's log, holds it.
+fn held_run(held: &Value, run: &Value) -> Option<Value> {
+    if held.is_null() {
+        return None;
+    }
+    let mut newest = held.clone();
+    remove(&mut newest, "earlier");
+    let mut runs = list(&held["earlier"]).iter().chain([&newest]);
+    (runs.find(|other| other["created"] == run["created"])).cloned()
+}
+
+/// `held`, a run as its herd's log holds it, with how `run`, the same one
+/// here, ended since.
+fn retired_as(mut held: Value, run: &Value) -> Value {
+    if held["retired"] != true && run["retired"] == true {
+        for key in ["retired", "retired_at", "outcome"] {
+            if !run[key].is_null() {
+                held[key] = run[key].clone();
+            }
+        }
+    }
+    held
+}
+
+/// The mailbox that brings a log holding `sent`, its entries from `start` on,
+/// in step with `written`: what `goes_up`, and what the log holds already.
+/// Entries the log dropped may stand as `null`, as only their number counts.
+fn entries_going(
+    written: &[Value],
+    sent: &[Value],
+    start: usize,
+    share: Share,
+    goes_up: &dyn Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let holds = |entries: &[Value]| {
+        let from_start = entries.get(start..);
+        !sent.is_empty() && from_start.is_some_and(|rest| rest.starts_with(sent))
+    };
+    if holds(written) {
+        let (up, since) = written.split_at(start + sent.len());
+        let since = since.iter().filter(|entry| goes_up(entry));
+        return up.iter().chain(since).cloned().collect();
+    }
+    let kept = |entry: &&Value| goes_up(entry) || sent.contains(entry);
+    let kept: Vec<Value> = written.iter().filter(kept).cloned().collect();
+    if sent.is_empty() || share == Share::Whole || holds(&kept) {
+        return kept;
+    }
+    // What stayed here lies between the entries the log holds, and some of
+    // those it dropped would stay here now, so the log's own count is what holds.
+    let mut rest = written.iter();
+    match sent.iter().all(|entry| rest.any(|other| other == entry)) {
+        true => (std::iter::repeat_n(Value::Null, start))
+            .chain(sent.iter().cloned())
+            .chain(rest.filter(|entry| goes_up(entry)).cloned())
+            .collect(),
+        false => kept,
+    }
 }
 
 fn time(at: &Value) -> Option<SystemTime> {
