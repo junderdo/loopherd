@@ -110,9 +110,14 @@ pub struct Grant {
     pub dir: String,
     pub config: PathBuf,
     /// When loopherd last removed the entry of a dir that was gone, in seconds
-    /// since the epoch. None while the grant stands.
+    /// since the epoch. A sweep's removal alone doesn't end the grant: a
+    /// member's clone can be moved away and back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed_at: Option<u64>,
+    /// When [`Trust::revoke`] ended the grant of a dir that was gone: anything
+    /// made at the dir since isn't loopherd's. None while the grant stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<u64>,
 }
 
 impl Grant {
@@ -121,14 +126,23 @@ impl Grant {
             dir,
             config,
             removed_at: None,
+            revoked_at: None,
         }
     }
 
-    fn removed(dir: String, config: PathBuf) -> Grant {
+    /// This grant, its entry removed now.
+    fn removed(self) -> Grant {
         Grant {
-            dir,
-            config,
             removed_at: Some(epoch_secs()),
+            ..self
+        }
+    }
+
+    /// This grant, its entry removed now and ended, unless it already was.
+    fn revoked(self) -> Grant {
+        Grant {
+            revoked_at: self.revoked_at.or_else(|| Some(epoch_secs())),
+            ..self.removed()
         }
     }
 
@@ -159,10 +173,10 @@ impl Recorded {
         gone(Path::new(self.dir()))
     }
 
-    /// Whether something was made at the dir after loopherd removed its entry.
-    /// It isn't loopherd's, as a grant there would have cleared the removal.
+    /// Whether something was made at the dir after its grant was revoked. It
+    /// isn't loopherd's, as a grant there would have cleared the revoke.
     fn is_reused(&self) -> bool {
-        matches!(self, Recorded::Grant(g) if g.removed_at.is_some() && Path::new(&g.dir).exists())
+        matches!(self, Recorded::Grant(g) if g.revoked_at.is_some() && Path::new(&g.dir).exists())
     }
 
     fn dir(&self) -> &str {
@@ -304,7 +318,8 @@ impl Trust {
             _ => None,
         });
         if let Some(grant) = same {
-            if grant.removed_at.take().is_some() {
+            let ended = grant.removed_at.take().is_some() | grant.revoked_at.take().is_some();
+            if ended {
                 self.write_record(&recorded)?;
             }
         } else {
@@ -348,8 +363,9 @@ impl Trust {
     /// Removes `dir`'s whole `projects` entry, from each file it was granted
     /// in, and loopherd's record of it, when loopherd recorded it; any other
     /// entry is the human's, left alone. The record of a `dir` that is gone is
-    /// kept, marked removed, for [`Trust::forget_gone`]: a Claude still exiting
-    /// can put the entry back. A record naming no file is kept as it is, for a
+    /// kept, marked revoked, for [`Trust::forget_gone`]: a Claude still exiting
+    /// can put the entry back. Revoking again leaves what was made there since
+    /// alone, as that does. A record naming no file is kept as it is, for a
     /// sweep under its own, unless the running file held its own entry.
     pub fn revoke(&self, dir: &Path) -> Result<()> {
         let key = self.key(dir)?;
@@ -362,9 +378,20 @@ impl Trust {
         let comparable = |k: &str| self.keys.comparable(k);
         let of_dir = |r: &Recorded| comparable(r.dir()) == comparable(&key);
         let mut in_running = false;
+        let mut not_ours = vec![];
         for file in self.configs(recorded.iter().filter(|r| of_dir(r))) {
-            let removed = remove_entries(&file, &[&key], self.keys)?[0];
-            in_running |= removed && file == self.config;
+            let reused =
+                |r: &Recorded| of_dir(r) && r.config(&self.config) == file && r.is_reused();
+            let entry = if recorded.iter().any(reused) {
+                Entry::NotOurs
+            } else {
+                let revoked_at = self.revoked_at(&recorded, &key, &file);
+                remove_entries(&file, &[(&key, revoked_at)], self.keys)?[0]
+            };
+            in_running |= entry == Entry::Removed && file == self.config;
+            if entry == Entry::NotOurs {
+                not_ours.push(file);
+            }
         }
         let own_entry = in_running && !self.regranted(&recorded, &key);
         let is_gone = gone(Path::new(&key));
@@ -373,8 +400,12 @@ impl Trust {
                 if !of_dir(r) || matches!(r, Recorded::Dir(_)) && !own_entry {
                     return Some(r.clone());
                 }
-                let config = r.config(&self.config).to_path_buf();
-                is_gone.then(|| Recorded::Grant(Grant::removed(r.dir().to_string(), config)))
+                let grant = match r {
+                    Recorded::Grant(g) => g.clone(),
+                    Recorded::Dir(dir) => Grant::standing(dir.clone(), self.config.clone()),
+                };
+                let kept = is_gone && !not_ours.contains(&grant.config);
+                kept.then(|| Recorded::Grant(grant.revoked()))
             })
             .collect();
         if kept == recorded {
@@ -387,8 +418,9 @@ impl Trust {
     /// from the file it was granted in, and the record of one whose entry was
     /// already gone, once [`Trust::linger`] has passed since loopherd removed
     /// it: a Claude saving what it read earlier can put an entry back, for a
-    /// later call to remove. The record of a removed entry whose dir is there
-    /// again is dropped, its entry left alone. A file is written only when it held
+    /// later call to remove. The record of a revoked grant is dropped, and the
+    /// entry left alone, once the dir is there again or the entry is of a
+    /// session started since the revoke. A file is written only when it held
     /// such an entry. A record naming no file is never dropped on a miss, as
     /// its entry may be in another file; one whose own entry is found is named.
     pub fn forget_gone(&self) -> Result<()> {
@@ -400,13 +432,16 @@ impl Trust {
         let gone_at: Vec<usize> = (0..recorded.len())
             .filter(|&i| recorded[i].is_gone())
             .collect();
-        let mut found: Vec<Option<bool>> = vec![None; recorded.len()];
+        let mut found: Vec<Option<Entry>> = vec![None; recorded.len()];
         let mut failed = None;
         for file in self.configs(gone_at.iter().map(|&i| &recorded[i])) {
             let at: Vec<usize> = (gone_at.iter().copied())
                 .filter(|&i| recorded[i].config(&self.config) == file)
                 .collect();
-            let dirs: Vec<&str> = at.iter().map(|&i| recorded[i].dir()).collect();
+            let dirs: Vec<(&str, Option<u64>)> = (at.iter())
+                .map(|&i| recorded[i].dir())
+                .map(|dir| (dir, self.revoked_at(&recorded, dir, &file)))
+                .collect();
             match remove_entries(&file, &dirs, self.keys) {
                 Ok(removed) => at
                     .iter()
@@ -419,14 +454,15 @@ impl Trust {
         }
         let kept: Vec<Recorded> = (recorded.iter().zip(found))
             .filter_map(|(r, found)| match (r, found) {
-                (Recorded::Grant(g), Some(false)) if !g.lingers(self.linger) => None,
-                (Recorded::Grant(g), Some(true)) => Some(Recorded::Grant(Grant::removed(
-                    g.dir.clone(),
-                    g.config.clone(),
-                ))),
-                (Recorded::Dir(dir), Some(true)) if !self.regranted(&recorded, dir) => Some(
-                    Recorded::Grant(Grant::removed(dir.clone(), self.config.clone())),
-                ),
+                (Recorded::Grant(_), Some(Entry::NotOurs)) => None,
+                (Recorded::Grant(g), Some(Entry::Missing)) if !g.lingers(self.linger) => None,
+                (Recorded::Grant(g), Some(Entry::Removed)) => {
+                    Some(Recorded::Grant(g.clone().removed()))
+                }
+                (Recorded::Dir(dir), Some(Entry::Removed)) if !self.regranted(&recorded, dir) => {
+                    let grant = Grant::standing(dir.clone(), self.config.clone());
+                    Some(Recorded::Grant(grant.removed()))
+                }
                 (r, None) if r.is_reused() => None,
                 _ => Some(r.clone()),
             })
@@ -447,8 +483,20 @@ impl Trust {
             .any(|r| matches!(r, Recorded::Grant(g) if self.keys.comparable(&g.dir) == dir))
     }
 
-    /// Each recorded dir that is gone while its entry remains in the file it
-    /// was granted in, named by its `projects` key.
+    /// When the grant of `dir` in `file` was revoked, if it was.
+    fn revoked_at(&self, recorded: &[Recorded], dir: &str, file: &Path) -> Option<u64> {
+        let dir = self.keys.comparable(dir);
+        recorded.iter().find_map(|r| match r {
+            Recorded::Grant(g) if g.config == file && self.keys.comparable(&g.dir) == dir => {
+                g.revoked_at
+            }
+            _ => None,
+        })
+    }
+
+    /// Each recorded dir that is gone while the entry [`Trust::forget_gone`]
+    /// would remove remains in the file it was granted in, named by its
+    /// `projects` key.
     pub fn left_behind(&self) -> Result<Vec<Grant>> {
         let recorded = self.recorded()?;
         let gone_dirs: Vec<&Recorded> = recorded.iter().filter(|r| r.is_gone()).collect();
@@ -461,7 +509,12 @@ impl Trust {
             left.extend(
                 (gone_dirs.iter())
                     .filter(|r| r.config(&self.config) == file)
-                    .flat_map(|r| entry_keys(projects, r.dir(), self.keys))
+                    .flat_map(|r| {
+                        let revoked_at = self.revoked_at(&recorded, r.dir(), &file);
+                        let mut keys = entry_keys(projects, r.dir(), self.keys);
+                        keys.retain(|key| !started_since(&projects[key], revoked_at));
+                        keys
+                    })
                     .map(|dir| Grant::standing(dir, file.clone())),
             );
         }
@@ -515,31 +568,58 @@ impl Trust {
     }
 }
 
-/// Removes the entries of `dirs` from `file`, under every spelling, writing
-/// it only when one was there, and says for each whether one was there. A
-/// file that no longer exists holds none and is not made again.
-fn remove_entries(file: &Path, dirs: &[&str], keys: Keys) -> Result<Vec<bool>> {
+/// What [`remove_entries`] did about one dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Removed,
+    Missing,
+    /// Left alone: a session started there since the grant was revoked.
+    NotOurs,
+}
+
+/// Whether `entry` is of a session started after `revoked_at`, so not one that
+/// a Claude exiting at the revoke saved: Claude notes the session's start in
+/// the entry as the session ends. One that notes none can't be told.
+fn started_since(entry: &Value, revoked_at: Option<u64>) -> bool {
+    let started_ms = entry["lastStartTime"].as_f64();
+    (revoked_at.zip(started_ms)).is_some_and(|(at, ms)| ms >= (at + 1) as f64 * 1000.0)
+}
+
+/// Removes the entries of `dirs`, each with when its grant was revoked, from
+/// `file`, under every spelling, writing it only when it removes one, and says
+/// what it did for each. A file that no longer exists holds none and is not
+/// made again.
+fn remove_entries(file: &Path, dirs: &[(&str, Option<u64>)], keys: Keys) -> Result<Vec<Entry>> {
     if gone(file) {
-        return Ok(vec![false; dirs.len()]);
+        return Ok(vec![Entry::Missing; dirs.len()]);
     }
     let _lock = lock(file)?;
     let mut config = read_config(file)?;
     let Some(projects) = config.get_mut("projects").and_then(Value::as_object_mut) else {
-        return Ok(vec![false; dirs.len()]);
+        return Ok(vec![Entry::Missing; dirs.len()]);
     };
-    let found: Vec<Vec<String>> = (dirs.iter())
-        .map(|dir| entry_keys(projects, dir, keys))
+    let mut ours: Vec<String> = vec![];
+    let entries = (dirs.iter())
+        .map(|&(dir, revoked_at)| {
+            let (theirs, own): (Vec<String>, Vec<String>) = entry_keys(projects, dir, keys)
+                .into_iter()
+                .partition(|key| started_since(&projects[key], revoked_at));
+            let entry = match (theirs.is_empty(), own.is_empty()) {
+                (false, _) => Entry::NotOurs,
+                (true, false) => Entry::Removed,
+                (true, true) => Entry::Missing,
+            };
+            ours.extend(own);
+            entry
+        })
         .collect();
-    for key in found.iter().flatten() {
+    for key in &ours {
         projects.remove(key);
     }
-    if found.iter().any(|spellings| !spellings.is_empty()) {
+    if !ours.is_empty() {
         write_json(file, &config)?;
     }
-    Ok(found
-        .iter()
-        .map(|spellings| !spellings.is_empty())
-        .collect())
+    Ok(entries)
 }
 
 fn read_config(file: &Path) -> Result<Value> {
@@ -1160,6 +1240,111 @@ mod tests {
                 trust.config.clone()
             ))]
         );
+    }
+
+    #[test]
+    fn a_members_clone_away_for_one_feed_keeps_its_record_so_its_retire_removes_the_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let clone = clone_in(root.path(), "clone");
+        let key = clone.to_str().unwrap();
+        trust.grant(&clone).unwrap();
+        let held_by_its_claude = std::fs::read_to_string(&trust.config).unwrap();
+        let aside = root.path().join("aside");
+        std::fs::rename(&clone, &aside).unwrap();
+        trust.forget_gone().unwrap();
+
+        std::fs::rename(&aside, &clone).unwrap();
+        std::fs::write(&trust.config, held_by_its_claude).unwrap();
+        trust.forget_gone().unwrap();
+        assert_eq!(dirs(&trust.recorded().unwrap()), [key]);
+        assert_eq!(
+            config(root.path())["projects"][key]["hasTrustDialogAccepted"],
+            true
+        );
+
+        std::fs::remove_dir(&clone).unwrap();
+        trust.revoke(&clone).unwrap();
+        assert!(config(root.path())["projects"].get(key).is_none());
+    }
+
+    /// An entry for `clone` as Claude leaves it once a session that started
+    /// `secs` from now has ended there.
+    fn entry_of_a_session_started(trust: &Trust, clone: &Path, secs: i64) -> String {
+        let started = (epoch_secs() as i64 + secs) * 1000;
+        let projects = serde_json::json!({"projects": { clone.to_str().unwrap(): {
+            "hasTrustDialogAccepted": true,
+            "allowedTools": ["Bash(ls)"],
+            "lastStartTime": started,
+        }}})
+        .to_string();
+        std::fs::write(&trust.config, &projects).unwrap();
+        projects
+    }
+
+    #[test]
+    fn an_entry_whose_session_started_after_the_revoke_is_the_humans_though_its_dir_is_gone() {
+        for again in [Trust::forget_gone, |t: &Trust| {
+            t.revoke(&t.record.with_file_name("clone"))
+        }] {
+            let root = tempfile::tempdir().unwrap();
+            let trust = lingering(root.path());
+            let (clone, _) = revoked_gone_clone(root.path(), &trust);
+            let theirs = entry_of_a_session_started(&trust, &clone, 60);
+
+            assert!(trust.left_behind().unwrap().is_empty());
+            again(&trust).unwrap();
+
+            assert_eq!(std::fs::read_to_string(&trust.config).unwrap(), theirs);
+            assert!(trust.recorded().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_session_started_between_a_revoke_and_a_sweep_that_removed_a_late_save_is_the_humans() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, read_earlier) = revoked_gone_clone(root.path(), &trust);
+        let mut recorded = trust.recorded().unwrap();
+        let Recorded::Grant(grant) = &mut recorded[0] else {
+            panic!("{recorded:?}");
+        };
+        grant.revoked_at = Some(epoch_secs() - 300);
+        trust.write_record(&recorded).unwrap();
+        std::fs::write(&trust.config, read_earlier).unwrap();
+        trust.forget_gone().unwrap();
+
+        let theirs = entry_of_a_session_started(&trust, &clone, -100);
+        trust.forget_gone().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&trust.config).unwrap(), theirs);
+    }
+
+    #[test]
+    fn an_entry_whose_session_started_before_the_revoke_is_a_late_save() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, _) = revoked_gone_clone(root.path(), &trust);
+        entry_of_a_session_started(&trust, &clone, -60);
+
+        assert_eq!(trust.left_behind().unwrap().len(), 1);
+        trust.forget_gone().unwrap();
+
+        assert_eq!(config(root.path())["projects"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn revoking_again_leaves_a_dir_the_human_trusts_at_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let trust = lingering(root.path());
+        let (clone, theirs) = revoked_gone_clone(root.path(), &trust);
+        std::fs::create_dir(&clone).unwrap();
+        std::fs::write(&trust.config, &theirs).unwrap();
+
+        trust.revoke(&clone).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&trust.config).unwrap(), theirs);
+        assert!(trust.recorded().unwrap().is_empty());
     }
 
     /// A [`Trust`] recording in `root`, granting in `config_dir`'s
