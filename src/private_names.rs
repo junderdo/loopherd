@@ -320,7 +320,7 @@ fn replaced(text: &str, name: &str, new: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod testing {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -361,20 +361,15 @@ pub(crate) mod testing {
             typed,
         ))
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn answer(root: &Path, typed: &str) -> Rc<Answer> {
-        testing::answer(root, "machine", "name", typed)
+    fn answer_of_machine(root: &Path, typed: &str) -> Rc<Answer> {
+        answer(root, "machine", "name", typed)
     }
 
     #[test]
     fn only_a_private_names_own_place_is_cut_and_anothers_output_word_by_word() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "rebase");
+        let answer = answer_of_machine(root.path(), "rebase");
 
         let said = answering(&answer, || {
             format!(
@@ -398,10 +393,12 @@ mod tests {
         );
     }
 
+    // Windows calls none of these paths absolute.
+    #[cfg(unix)]
     #[test]
     fn a_machines_own_path_is_cut_whoever_names_it_and_so_is_a_longer_one_in_it() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "");
+        let answer = answer_of_machine(root.path(), "");
         let mut authority = answer.authority.clone();
         let mut record = authority.ledger().entries().unwrap()["name"].clone();
         record.worktree = Some("/srv/machine/app-worktrees/name".into());
@@ -420,7 +417,7 @@ mod tests {
 
         assert_eq!(command(&args, 1), args.join(" "));
         assert_eq!(
-            answering(&answer(root.path(), ""), || command(&args, 1)),
+            answering(&answer_of_machine(root.path(), ""), || command(&args, 1)),
             "clone"
         );
     }
@@ -428,7 +425,7 @@ mod tests {
     #[test]
     fn a_name_the_sender_typed_stays() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "tell the machine");
+        let answer = answer_of_machine(root.path(), "tell the machine");
 
         let said = answering(&answer, || [herd("machine"), member("name")].join(" "));
 
@@ -438,7 +435,7 @@ mod tests {
     #[test]
     fn an_answer_says_nothing_when_the_ledger_cant_be_read() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "");
+        let answer = answer_of_machine(root.path(), "");
         std::fs::write(root.path().join("state/ledger.json"), "not json").unwrap();
 
         let said = answering(&answer, || member("pr-9").into_owned());
@@ -454,7 +451,7 @@ mod tests {
     #[test]
     fn a_panic_ends_the_answer() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "");
+        let answer = answer_of_machine(root.path(), "");
 
         let run = || answering(&answer, || panic!("half run"));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
@@ -518,7 +515,7 @@ mod tests {
     #[test]
     fn a_finished_answer_holds_no_unmarked_name_that_cant_be_loopherds_own_word() {
         let root = tempfile::tempdir().unwrap();
-        let answer = answer(root.path(), "");
+        let answer = answer_of_machine(root.path(), "");
         let mut authority = answer.authority.clone();
         for name in ["lh-2111", "w9"] {
             let mut record = authority.ledger().entries().unwrap()["name"].clone();

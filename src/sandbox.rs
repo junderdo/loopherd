@@ -3368,7 +3368,7 @@ mod tests {
     #[test]
     fn an_answer_cuts_a_private_name_from_each_setting_that_loosens_a_sandbox() {
         let root = tempfile::tempdir().unwrap();
-        let answer = private_names::testing::answer(root.path(), "topsecret", "bobby", "");
+        let answer = private_names::tests::answer(root.path(), "topsecret", "bobby", "");
         let claude_dir = root.path().join("topsecret/.claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
         let settings = serde_json::json!({
@@ -3422,7 +3422,7 @@ mod tests {
     #[test]
     fn an_answer_cuts_a_private_name_from_a_claude_version_and_a_temp_dir() {
         let root = tempfile::tempdir().unwrap();
-        let answer = private_names::testing::answer(root.path(), "machine", "name", "");
+        let answer = private_names::tests::answer(root.path(), "machine", "name", "");
         let temp = root.path().join("machine");
         let worktree = temp.join("wt");
         std::fs::create_dir_all(&worktree).unwrap();

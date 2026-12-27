@@ -3425,7 +3425,7 @@ mod tests {
         commit_file(&wt, "f", "unpushed");
         std::fs::remove_dir_all(&wt).unwrap();
         let machine = tempfile::tempdir().unwrap();
-        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
 
         let out = crate::private_names::answering(&answer, || close(&herdr, &mut ledger));
 

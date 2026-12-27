@@ -7690,7 +7690,7 @@ mod tests {
     /// `herd` and its member `member`.
     fn answered(herd: &str, member: &str, run: impl FnOnce() -> String) -> String {
         let machine = tempfile::tempdir().unwrap();
-        let answer = crate::private_names::testing::answer(machine.path(), herd, member, "");
+        let answer = crate::private_names::tests::answer(machine.path(), herd, member, "");
         crate::private_names::answering(&answer, run)
     }
 

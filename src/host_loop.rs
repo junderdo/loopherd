@@ -1231,10 +1231,15 @@ mod tests {
         // its worktree included; a cut there would say which part is private.
         for (at, folder) in [(0, "[private]"), (1, "topsecret"), (2, "topsecret")] {
             let said = &told[at].2;
-            let worktree = format!("worktree <root>/{folder}/pr-12\n");
-            assert!(said.contains(&worktree), "{at}: {told:#?}");
-            let prompt = format!("review 12 in <root>/{folder}/pr-12");
-            assert_eq!(said.contains(&prompt), at < 2, "{at}: {told:#?}");
+            let works_in = format!("/{folder}/pr-12");
+            let worktree = said.lines().find(|line| line.starts_with("worktree "));
+            assert!(worktree.unwrap().ends_with(&works_in), "{at}: {told:#?}");
+            let prompt = said.lines().find(|line| line.starts_with("review 12 in "));
+            assert_eq!(prompt.is_some(), at < 2, "{at}: {told:#?}");
+            assert!(
+                prompt.is_none_or(|line| line.ends_with(&works_in)),
+                "{told:#?}"
+            );
         }
         // The member itself is told where it works.
         let prompted = prompted.lock().unwrap();

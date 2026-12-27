@@ -1747,7 +1747,7 @@ mod tests {
         let root = committed_repo(&[("a", "x")]);
         let repo = root.path().to_path_buf();
         let machine = tempfile::tempdir().unwrap();
-        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
 
         let said = crate::private_names::answering(&answer, || {
             let lfs = GitLfsAt { repo: repo.clone() };

@@ -659,7 +659,7 @@ mod tests {
         let url = ["remote", "set-url", "origin", "/srv/machine/app.git"];
         crate::worktree::testing::git(&repo, &url).unwrap();
         let machine = tempfile::tempdir().unwrap();
-        let answer = crate::private_names::testing::answer(machine.path(), "machine", "name", "");
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
 
         let said = crate::private_names::answering(&answer, || {
             format!("{:#}", github_com_origin(&repo).map(drop).unwrap_err())

@@ -1792,7 +1792,7 @@ exit 1
         let Some(root) = std::env::var_os(QUOTING_HERDR) else {
             return;
         };
-        let answer = private_names::testing::answer(Path::new(&root), "machine", "name", "");
+        let answer = private_names::tests::answer(Path::new(&root), "machine", "name", "");
         let second = Duration::from_secs(1);
         private_names::answering(&answer, || {
             let args = ["--add-dir".to_string(), "/srv/machine".to_string()];
