@@ -339,6 +339,15 @@ fn definition(herds: &dyn Herds, herd: &str, home: &Path) -> Result<Value> {
     Ok(json!({"definition": text, "prompts": prompts}))
 }
 
+/// All the text `herd`'s publisher sends of its definition and prompt files.
+pub fn defined_text(herds: &dyn Herds, herd: &str, home: &Path) -> String {
+    let defined = definition(herds, herd, home).unwrap_or_default();
+    let prompts = defined["prompts"].as_object().into_iter().flatten();
+    let prompts = prompts.flat_map(|(file, text)| [Some(file.as_str()), text.as_str()]);
+    let texts = [defined["definition"].as_str()].into_iter().chain(prompts);
+    texts.flatten().collect::<Vec<_>>().join("\n")
+}
+
 fn prompt_files(definition: &str) -> Vec<String> {
     let Ok(table) = definition.parse::<toml::Table>() else {
         return vec![];

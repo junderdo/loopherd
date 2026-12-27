@@ -332,6 +332,18 @@ impl Place {
         names
     }
 
+    /// The herds defined here that are [private](Place::is_private), sorted.
+    pub fn private_herds(&self) -> Vec<String> {
+        let mut names = self.own_herds();
+        names.retain(|herd| self.is_private(herd));
+        names
+    }
+
+    /// Whether `record` is in a [private](Place::is_private) herd, or in none.
+    pub fn is_private_member(&self, record: &AgentRecord) -> bool {
+        (record.herd.as_deref()).is_none_or(|herd| self.is_private(herd))
+    }
+
     /// Whether this process could read the pairing that says which herds it
     /// follows; a sandbox written before the join hides it.
     pub fn knows_its_authority(&self) -> bool {

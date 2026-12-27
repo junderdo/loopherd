@@ -1,9 +1,10 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
@@ -23,6 +24,7 @@ use crate::keeper::Roster;
 use crate::ledger::{AgentRecord, MixedRuns, Outcome, Process};
 use crate::notify::{self, Waiting, without_secrets};
 use crate::pause;
+use crate::private_names::{self, Answer};
 use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
@@ -275,6 +277,49 @@ impl Request {
             | Request::ShepherdWithdraw { .. }
             | Request::ShepherdClaim { .. }
             | Request::ShepherdReply { .. } => None,
+        }
+    }
+
+    /// What its sender typed that an answer may repeat: a private name in it
+    /// stays there, as cutting it would tell the sender that it is one. Only
+    /// what the verb reads, so a request can't list words to try.
+    fn typed(&self) -> Vec<&str> {
+        match self {
+            Request::Add {
+                template, params, ..
+            } => [template].into_iter().chain(params).map(|s| &**s).collect(),
+            Request::Tell { member, text } | Request::Note { member, text, .. } => {
+                vec![member, text]
+            }
+            Request::HerdGet { key } => vec![key],
+            Request::MemberSet { member, record } => [member.as_str(), &record.name]
+                .into_iter()
+                .chain(record.host.as_deref())
+                .collect(),
+            Request::MarkSet { member, mark, .. } | Request::MarkRemoved { member, mark } => {
+                vec![member, mark]
+            }
+            Request::Reserve { member, card } => vec![member, card],
+            Request::ShepherdClaim { shepherd, .. } | Request::ShepherdReply { shepherd, .. } => {
+                vec![shepherd]
+            }
+            Request::Retire { member, .. }
+            | Request::Release { member, .. }
+            | Request::Restart { member, .. }
+            | Request::Reap { member, .. }
+            | Request::MemberRemoved { member }
+            | Request::MailboxAppend { member, .. }
+            | Request::HandoffWritten { member, .. }
+            | Request::HandoffSetAside { member }
+            | Request::PaneState { member, .. } => vec![member],
+            // A pause's reason is published once it holds, and no answer repeats
+            // what the shepherd is told.
+            Request::Feed { .. }
+            | Request::Pause { .. }
+            | Request::Resume
+            | Request::MarkRead
+            | Request::ShepherdTell { .. }
+            | Request::ShepherdWithdraw { .. } => vec![],
         }
     }
 
@@ -676,7 +721,7 @@ fn publisher(write_id: &str) -> Option<&str> {
 const MEMBER_VERBS: [&str; 6] = ["add", "retire", "release", "restart", "note", "reap"];
 
 /// The verbs a joined machine runs when addressed; the rest are the herd's host's.
-const MEMBER_HOST_VERBS: [&str; 7] = [
+pub(super) const MEMBER_HOST_VERBS: [&str; 7] = [
     "tell", "add", "retire", "release", "restart", "note", "reap",
 ];
 
@@ -1034,11 +1079,11 @@ impl Requests {
             };
             let (done, logged) = match refusal {
                 None => {
-                    let (mut done, logged) = desk.run_caught(log, herd, &body);
-                    if let Some(place) = &self.followed {
-                        done.message = desk.naming_nothing_private(place, &body, &done.message);
+                    let run = || desk.run_caught(log, herd, &body);
+                    match &self.followed {
+                        Some(place) => desk.naming_nothing_private(place, herd, &body, run),
+                        None => run(),
                     }
-                    (done, logged)
                 }
                 Some(message) => {
                     let refused = Done {
@@ -1702,12 +1747,15 @@ impl Desk<'_> {
     /// failed, so the requests behind it still run.
     fn run_caught(&self, log: &dyn HerdLog, herd: &str, body: &Value) -> (Done, Option<Logged>) {
         catch_unwind(AssertUnwindSafe(|| self.run(log, herd, body))).unwrap_or_else(|panic| {
-            let why = panic_message(&*panic);
+            // Nothing tells which words of it are names, and this machine's stderr has it.
+            let why = match private_names::is_answering() {
+                true => "the machine's stderr says why".into(),
+                false => without_secrets(panic_message(&*panic)),
+            };
             let done = Done {
                 code: 1,
                 message: format!(
-                    "loopherd panicked running this request, which may have half run: {}",
-                    without_secrets(why)
+                    "loopherd panicked running this request, which may have half run: {why}"
                 ),
                 unreached: false,
             };
@@ -1715,44 +1763,46 @@ impl Desk<'_> {
         })
     }
 
-    /// `said`, the answer to `body`, without the names of this machine's
-    /// private herds and their members, which every device that reads the
-    /// herd's log would see (D508). A name `body` holds stays, as cutting it
-    /// would tell its sender that it is one of them.
+    /// What `run` answers to `body`, naming none of this machine's private
+    /// herds and their members but those the sender typed, since every
+    /// device that reads the herd's log would see it (D508).
     fn naming_nothing_private(
         &self,
         place: &crate::joined::Place,
+        herd: &str,
         body: &Value,
-        said: &str,
-    ) -> String {
-        let own = self.authority.with_own_members();
-        let Ok(entries) = own.ledger().entries() else {
-            return "what this machine said is left out, as it can't read its ledger to tell \
-                    which names in it are private"
-                .into();
+        run: impl FnOnce() -> (Done, Option<Logged>),
+    ) -> (Done, Option<Logged>) {
+        // The refusal of one that can't be parsed holds only its sender's words.
+        let Ok(request) = Request::parse(body) else {
+            return run();
         };
-        let is_private =
-            |run: &AgentRecord| (run.herd.as_deref()).is_none_or(|herd| place.is_private(herd));
-        let mut private: BTreeSet<String> = place.own_herds().into_iter().collect();
-        private.retain(|herd| place.is_private(herd));
-        for record in entries.values() {
-            let runs = std::iter::once(record).chain(&record.earlier);
-            for run in runs.filter(|run| is_private(run)) {
-                private.extend(run.herd.clone());
-            }
-            // A followed herd's member of the same name, on any machine, is in its log already.
-            let elsewhere = self.authority.ledger().held_elsewhere(&record.name);
-            if is_private(record) && elsewhere.is_none() {
-                private.insert(record.name.clone());
-            }
+        let typed = request.typed().into_iter().map(str::to_string).collect();
+        let mut folders = vec![
+            self.paths.state.clone(),
+            self.paths.config_dir().to_path_buf(),
+        ];
+        folders.extend(crate::herd::published_repos(self.paths, place));
+        let mut own = crate::herd::local_repos(self.paths);
+        own.extend(self.paths.user_claude_dirs());
+        own.push(self.paths.claude_json.clone());
+        let answer = Rc::new(Answer::new(&self.authority, place, folders, own, typed));
+        let (mut done, logged) = private_names::answering(&answer, || {
+            // The herd's log has who sent it, and its definition.
+            private_names::public(body["actor"]["device"].as_str().unwrap_or_default());
+            private_names::public(&crate::herd_state::defined_text(
+                self.authority.herds(),
+                herd,
+                &self.paths.home,
+            ));
+            run()
+        });
+        // The value stands in the herd's file, which its log holds, and its reader parses it.
+        let is_value = matches!(request, Request::HerdGet { .. }) && done.code == 0;
+        if !is_value {
+            done.message = answer.told(&done.message);
         }
-        let asked = body.to_string();
-        let unasked = private
-            .iter()
-            .filter(|name| without_name(&asked, name) == asked);
-        unasked.fold(said.to_string(), |said: String, name| {
-            without_name(&said, name)
-        })
+        (done, logged)
     }
 
     /// Runs `body`, a request in `herd`'s log, on this host.
@@ -2305,6 +2355,9 @@ impl Desk<'_> {
         let paused = self.authority.paused();
         let herds = pause::Herds::One(herd);
         let done = pause::pause(self.paths, paused, herds, reason, SystemTime::now())?;
+        // The reason, which an earlier pause may have given, is published with it.
+        let held = paused.read(herd).pause().and_then(|pause| pause.reason);
+        private_names::public(&held.unwrap_or_default());
         kept.0.extend(done.lines);
         Ok(done.code)
     }
@@ -2345,6 +2398,7 @@ impl Desk<'_> {
         }
         let now = SystemTime::now();
         if let Some(holder) = self.holder(log, member, Some(device), now)? {
+            private_names::public(&holder);
             kept.0.push(reserved_by(member, &holder));
             return Ok((REFUSED, None));
         }
@@ -2385,6 +2439,7 @@ impl Desk<'_> {
             return Ok(Err(format!("{herd}'s file can't be read for its shepherd")));
         };
         let shepherd = crate::context::shepherd_named(key.as_deref());
+        private_names::public(&shepherd);
         let messages = match log.snapshot(herd) {
             Ok(snapshot) => shepherd_mail::messages(&snapshot.state),
             Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
@@ -2397,6 +2452,7 @@ impl Desk<'_> {
         let waiting = |seq: u64| match state_of(seq)? {
             State::Waiting => Ok(()),
             State::Read { host } | State::Replied { host } => {
+                private_names::public(host);
                 Err(format!("{herd}/{seq} was read on {host}"))
             }
             State::Withdrawn => withdrawn(seq),
@@ -2426,6 +2482,7 @@ impl Desk<'_> {
                 return Ok(Ok(()));
             }
             let keeper = keeper.map_or("its keeper", |p| &p.name);
+            private_names::public(keeper);
             Ok(Err(format!(
                 "{keeper} keeps {herd}, so only their devices {does} its messages"
             )))
@@ -2704,22 +2761,6 @@ impl Actor {
             sender.is_some() && sender == started_by
         }
     }
-}
-
-/// `text` with `[private]` for `name` wherever it stands whole, not as part
-/// of a longer name.
-fn without_name(text: &str, name: &str) -> String {
-    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    let (mut cut, mut kept) = (String::new(), 0);
-    for (start, _) in text.match_indices(name) {
-        let end = start + name.len();
-        if !text[..start].ends_with(in_name) && !text[end..].starts_with(in_name) {
-            cut += &text[kept..start];
-            cut += "[private]";
-            kept = end;
-        }
-    }
-    cut + &text[kept..]
 }
 
 /// Whether `mark` names a member's mark file and nothing beside it.
@@ -3131,36 +3172,6 @@ mod tests {
         host.send("alpha", "phone-1", pause_request());
         host.pass(&mut sharing_requests(&host, &shares));
         assert_eq!(host.dones("alpha"), []);
-    }
-
-    #[test]
-    fn a_shared_herds_answer_names_no_private_herd_or_member() {
-        let host = Host::new();
-        let shares = sharing(&host, "alpha = true");
-        let mut authority = EmbeddedAuthority::at(host.dir.path());
-        authority
-            .ledger_mut()
-            .record(member("pr-7", "beta"))
-            .unwrap();
-        published(&host, "alpha", "laptop-adopt-1");
-        let add = json!({
-            "kind": "request", "verb": "add", "template": "pr", "params": ["7"],
-            "dry_run": true, "ready_timeout": 1,
-            "actor": {"person": "p", "device": "phone", "role": "owner"},
-        });
-        let mut requests = sharing_requests(&host, &shares);
-        host.pass(&mut requests);
-        host.send("alpha", "phone-1", add);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while host.dones("alpha").is_empty() && Instant::now() < deadline {
-            host.pass(&mut requests);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let (_, message) = done_of(&host, "alpha");
-        assert!(
-            !message.contains("beta") && !message.contains("pr-7"),
-            "{message}"
-        );
     }
 
     #[test]
@@ -4984,15 +4995,6 @@ mod tests {
         let unknown = (2, "refused: lh-1 isn't a member of herd beta".to_string());
         assert_eq!(codes(&host, "beta"), [unknown.clone(), unknown]);
         untouched(&host, "lh-1");
-    }
-
-    #[test]
-    fn a_name_is_cut_out_whole_and_left_in_a_longer_one() {
-        let said = "pane belongs to my-1; kept /r-worktrees/my-1, my-10 and x-my-1 (my-1)";
-        assert_eq!(
-            without_name(said, "my-1"),
-            "pane belongs to [private]; kept /r-worktrees/[private], my-10 and x-my-1 ([private])"
-        );
     }
 
     #[test]

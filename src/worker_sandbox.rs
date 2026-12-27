@@ -11,6 +11,7 @@ use crate::handoff;
 use crate::herd::{self, Paths};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger};
+use crate::private_names;
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{
     ALLOWED_ARGS, Sockets, Unavailable, UnixSockets, confine_credentials, disallowed_warning,
@@ -749,9 +750,12 @@ impl Fresh {
         removed.with_context(|| match &self.branch {
             Some(branch) => format!(
                 "its new worktree {} or branch {branch} is left",
-                self.dir.display()
+                private_names::path(&self.dir)
             ),
-            None => format!("its new worktree {} is left", self.dir.display()),
+            None => format!(
+                "its new worktree {} is left",
+                private_names::path(&self.dir)
+            ),
         })
     }
 }
@@ -2928,6 +2932,45 @@ mod tests {
             )
         );
         assert!(!h.paths.config_dir().join("sandbox").exists());
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_the_worktree_a_refused_worker_would_have_had() {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(machine.path(), "topsecret", "bobby", "");
+        let h = with_fake_claude_tmp(herd("sandbox = \"require\""));
+        let worktree = |folder: &str| fake_claude_tmp().join(folder).join("pr");
+        let planned = member(Some(&worktree("topsecret")));
+
+        let refused = private_names::answering(&answer, || {
+            prepare(&h.paths, "w1", &planned, ArgsFrom::Fresh, &blocked).unwrap_err()
+        });
+
+        let refused = refused.to_string();
+        let cut = exposure(&worktree("[private]"));
+        assert!(refused.contains(&cut), "{refused}");
+
+        let repo = crate::worktree::testing::repo_with_origin(machine.path());
+        let git = |args: &[&str]| crate::worktree::testing::git_in(&repo, args);
+        let dir = machine.path().join("topsecret/pr");
+        let path = dir.to_str().unwrap();
+        git(&["worktree", "add", "--quiet", "-b", "pr", path]);
+        git(&["worktree", "lock", path]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (branch, or_branch) in [(None, ""), (Some("pr".to_string()), " or branch pr")] {
+            let dir = dir.clone();
+
+            let left = private_names::answering(&answer, || {
+                let left = Fresh { dir, branch }.remove(&repo).unwrap_err();
+                format!("{left:#}")
+            });
+
+            let cut = machine.path().join("[private]/pr");
+            let named = format!("its new worktree {}{or_branch} is left: ", cut.display());
+            assert!(left.starts_with(&named), "{left}");
+            assert!(left.contains("locked working tree"), "{left}");
+            assert!(!left.contains("topsecret"), "{left}");
+        }
     }
 
     #[test]

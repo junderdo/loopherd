@@ -49,6 +49,7 @@ mod pause;
 mod permission_hook;
 mod platform;
 mod pr_link;
+mod private_names;
 mod process;
 mod prompt;
 mod read;

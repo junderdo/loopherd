@@ -3079,6 +3079,8 @@ fn c() {}
         // The clones this host's `.claude.json` was told to trust.
         ("trust.rs", "of"),
         ("herd.rs", "locks"),
+        // Compared with the paths an answer names, whose folders are no secret.
+        ("host_loop/requests.rs", "naming_nothing_private"),
     ];
 
     #[test]
@@ -3600,12 +3602,14 @@ unsafe impl Portrait for Paths {
     ];
 
     /// Modules that may name herd paths: the embedded herd definitions, and the
-    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files.
+    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files,
+    /// and files that are only tests.
     const HERD_PATH_MODULES: &[&str] = &[
         "herd/files.rs",
         "serve.rs",
         "serve/phone.rs",
         "serve/phone/tests.rs",
+        "host_loop/shared_answers.rs",
     ];
 
     #[test]

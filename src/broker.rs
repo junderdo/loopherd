@@ -1163,7 +1163,12 @@ fn feed(
             .downcast_ref::<&str>()
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-        format!("the feed panicked: {}", text.unwrap_or("no message"))
+        // Nothing tells which words of it are names, and this machine's stderr has it.
+        let text = match crate::private_names::is_answering() {
+            true => "the machine's stderr says why",
+            false => text.unwrap_or("no message"),
+        };
+        format!("the feed panicked: {text}")
     });
     let failed = match (&ran, &panicked) {
         (Ok(Ok(_)), _) => None,
@@ -1184,6 +1189,7 @@ fn feed(
 
 fn add(ctx: &mut Ctx, req: &AddRequest, dry_run: bool, sink: &mut dyn Sink) -> Result<i32> {
     let planned = crate::herd::planned(ctx.paths, req)?;
+    crate::private_names::own_member(&planned.name);
     if let Some(why) = ctx.guard().spawn_refusal(&planned, &*ctx.ledger)? {
         bail!("refused: {why}");
     }

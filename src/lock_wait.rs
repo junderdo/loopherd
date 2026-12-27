@@ -51,7 +51,9 @@ impl Wait {
     pub fn held(&self) -> String {
         format!(
             "{} is held by {} since {}",
-            self.path, self.holder, self.since
+            self.path,
+            crate::private_names::holder(&self.holder),
+            self.since
         )
     }
 }

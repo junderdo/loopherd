@@ -718,7 +718,7 @@ pub fn plan(
     inherited_workspace: Option<&str>,
 ) -> Result<(Vec<String>, String)> {
     let plan = preview(herdr, req, inherited_workspace)?;
-    let worktree = plan.worktree.map(|p| p.display().to_string());
+    let worktree = plan.worktree.map(|p| crate::private_names::path(&p));
     let args: Vec<String> = req.claude_args.iter().map(|a| quote(a)).collect();
     let facts = vec![
         format!("name {}", req.name),
@@ -1343,6 +1343,32 @@ pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
     let file = load_unchecked(paths, herd)?;
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
     Ok(local_repo(paths, &local, herd, &file.repo))
+}
+
+/// Each repo `config.toml` gives a herd on this machine, with the folder of
+/// its worktrees.
+pub fn local_repos(paths: &Paths) -> Vec<PathBuf> {
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    let repos = local.repos.values();
+    repos.flat_map(|repo| with_worktrees(repo, paths)).collect()
+}
+
+/// The repo each herd `place` says is shared names in its herd file, which
+/// goes up whole, with the folder of its worktrees.
+pub fn published_repos(paths: &Paths, place: &crate::joined::Place) -> Vec<PathBuf> {
+    let shared = (place.own_herds().into_iter()).filter(|herd| place.shares(herd));
+    shared
+        .filter_map(|herd| load_unchecked(paths, &herd).ok())
+        .flat_map(|file| with_worktrees(&file.repo, paths))
+        .collect()
+}
+
+/// `repo` with a leading `~` expanded, and the folder of its worktrees.
+fn with_worktrees(repo: &str, paths: &Paths) -> Vec<PathBuf> {
+    let repo = expand_home(repo, &paths.home);
+    let beside = crate::worktree::worktree_path(&repo, "x");
+    let worktrees = beside.parent().map(Path::to_path_buf);
+    worktrees.into_iter().chain([repo]).collect()
 }
 
 /// `herd`'s repo on this machine: `[repos] <herd>` in `config.toml`, else
@@ -2497,12 +2523,17 @@ fn one_default(paths: &Paths, herd: &str, file: &HerdFile) -> Result<()> {
     match other_defaults(paths, herd, file)?.as_slice() {
         [] => Ok(()),
         [other] => bail!(
-            "default: herd {other} also sets default = true for repo {}",
+            "default: herd {} also sets default = true for repo {}",
+            crate::private_names::herd(other),
             file.repo
         ),
         others => bail!(
             "default: herds {} also set default = true for repo {}",
-            others.join(", "),
+            others
+                .iter()
+                .map(|other| crate::private_names::herd(other))
+                .collect::<Vec<_>>()
+                .join(", "),
             file.repo
         ),
     }

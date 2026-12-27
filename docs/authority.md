@@ -284,8 +284,32 @@ authority would see the private ones. `add` and `spawn` refuse it, and `feed`
 skips that task and goes on to the next.
 
 An answer this machine sends to another machine's request, such as
-`add --host`, goes in the herd's log, so it holds `[private]` in place of the
-name of a private herd or its member.
+`add --host`, or to any request about a herd it shares, goes in the herd's
+log, so it holds `[private]` in place of the name of a private herd or its
+member. A herd this machine shares isn't private, so its name and its
+members' stay:
+
+- In loopherd's own words, only where a message names that herd or member, or
+  a folder or file named for one. A private herd called `machine` leaves the
+  word "machine" in every message as it is, so nothing gives the name away. A
+  name with a digit in it, such as `lh-7`, is cut wherever it stands, as no
+  word of loopherd's own has one.
+- In what another program printed (git, `gh`, herdr, a herd's own command) and
+  the answer quotes, word by word: every whole word that is such a name is
+  cut, even one that program meant otherwise. What a Claude settings file
+  holds is cut the same way. Of a failed git or herdr command, the answer
+  shows only which command it was, not its arguments.
+- What a followed herd's member records, such as its worktree and its herdr
+  session, stays, as the herd's log already holds it.
+- A name the request's sender typed stays: the member it names, a template or
+  its params, a message's or note's text, `herd get`'s key. A key the
+  request's verb doesn't read doesn't count.
+- What the log or the herd's file holds anyway stays: the file's text and its
+  prompt files', the repo it names, a pause's reason, who sent the request,
+  and the name of a member the answer is about, whoever had it before. The
+  value `herd get` prints is never cut.
+- A name a followed herd's member on another machine has too stays, as the
+  herd's log already holds it.
 
 **Two members with one name.** When a private herd here has a member
 `pr-7` and a followed herd has one on another machine, a command that names `pr-7` refuses, naming both herds.

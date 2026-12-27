@@ -459,6 +459,7 @@ mod os {
                 super::Scan::Unread => working.unread += 1,
                 super::Scan::Walk => match cwd(pid) {
                     Some(cwd) if within(&cwd, &dir, &roots) => {
+                        let image = crate::private_names::quoted(&image);
                         working.named.push(format!("{image} (pid {pid})"))
                     }
                     Some(_) => {}
