@@ -304,7 +304,8 @@ impl<'a> Moving<'a> {
         let share = self.ground.sharing.now()?.get(herd).copied();
         if let Some(share) = share {
             requests::start_from_now(self.ground.places, self.ground.log, new, share)
-                .context(finish)?;
+                .context(finish.clone())?;
+            forget_what_was_known(self.ground.sharing, new).context(finish)?;
         }
         crate::config::rename_share(&self.ground.config(), herd, new)?;
         forget_renaming(&self.ground.sharing.state, herd)?;
@@ -322,6 +323,12 @@ impl<'a> Moving<'a> {
     }
 }
 
+/// Has feed wait for `loopherd host` to read which names are granted in
+/// `herd`: any known from when it was last shared may be out of date (D510).
+fn forget_what_was_known(sharing: &Sharing, herd: &str) -> Result<()> {
+    crate::grants::Grants::new(&sharing.state, &sharing.url).doubt(herd)
+}
+
 /// Lists `herd` in `[shared]` as of now, so that no request its log holds
 /// already ever runs; returns the entry as written.
 fn list(ground: &Ground, herd: &str) -> Result<Share> {
@@ -329,6 +336,7 @@ fn list(ground: &Ground, herd: &str) -> Result<Share> {
     let share = Share::Since(SystemTime::now());
     requests::start_from_now(ground.places, ground.log, herd, share)
         .with_context(|| format!("read where {herd}'s log ends; nothing went up"))?;
+    forget_what_was_known(sharing, herd)?;
     let listed = crate::config::set_share(&ground.config(), herd, share);
     if let Err(e) = listed {
         requests::forget_place(ground.places, herd)?;
@@ -480,8 +488,7 @@ fn say_what_goes_up(
         out,
         "Handoff files, pane contents, transcripts, config.toml, sandbox/ and credentials never \
          go up. Nothing is scanned for secrets or masked.\n\
-         No command undoes this yet. Feeding {herd} will need {url} reachable and `loopherd \
-         host` running here."
+         No command undoes this yet."
     )?;
     Ok(())
 }
@@ -730,10 +737,10 @@ mod tests {
                 "Handoff files, pane contents, transcripts, config.toml, sandbox/ and credentials never go up",
                 "Nothing is scanned for secrets or masked",
                 "No command undoes this yet",
-                "Feeding alpha will need https://cloud.example:443 reachable and `loopherd host` running",
             ] {
                 assert!(said.contains(what), "{what:?} isn't in {said}");
             }
+            assert!(!said.contains("Feeding"), "{said}");
             assert_eq!(desk.config_text(), CONFIG);
             assert!(desk.log.herds().unwrap().is_empty());
             assert_eq!(*desk.asked.lock().unwrap(), [""; 0], "its name was sent");

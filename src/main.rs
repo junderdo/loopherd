@@ -18,6 +18,7 @@ mod feed;
 mod file_hook;
 mod gate_runs;
 mod github;
+mod grants;
 mod handoff;
 mod herd;
 mod herd_log;
@@ -6613,7 +6614,8 @@ fn elsewhere(authority: &EmbeddedAuthority) -> Option<Box<dyn broker::Elsewhere 
     match on_own_herds(authority) {
         true => {
             let label = serve::host_label(Some(&config))?;
-            Some(Box::new(addressed::OwnHerds::new(config, label)))
+            let state = authority::state_dir_from_env().ok()?;
+            Some(Box::new(addressed::OwnHerds::new(config, state, label)))
         }
         false => elsewhere_in(config, authority::state_dir_from_env().ok()),
     }
@@ -6635,7 +6637,7 @@ fn elsewhere_in(
             Box::new(addressed::Addressed::joined(config, label))
         }
         Ok(Some(config::AuthoritySetting::Hosts(_))) => {
-            Box::new(addressed::OwnHerds::new(config, label))
+            Box::new(addressed::OwnHerds::new(config, state?, label))
         }
         _ => {
             let log = serve::log_dir(&state?);
@@ -6652,32 +6654,42 @@ fn reserver(authority: &EmbeddedAuthority) -> Result<Option<Box<dyn feed::Reserv
         return Ok(None);
     };
     if on_own_herds(authority) {
-        return Ok(own_reserver(config));
+        return own_reserver(config, authority::state_dir_from_env().ok());
     }
     reserver_in(config, authority::state_dir_from_env().ok())
 }
 
 /// Reserves for this machine's own herds, a broker's as each is shared or not by then.
-fn own_reserver(config: PathBuf) -> Option<Box<dyn feed::Reserve + Sync>> {
-    let label = serve::host_label(Some(&config))?;
-    Some(Box::new(addressed::OwnHerds::new(config, label)))
+fn own_reserver(
+    config: PathBuf,
+    state: Option<PathBuf>,
+) -> Result<Option<Box<dyn feed::Reserve + Sync>>> {
+    let Some(label) = serve::host_label(Some(&config)) else {
+        return Ok(None);
+    };
+    let state = state.context(NOWHERE_TO_RESERVE)?;
+    Ok(Some(Box::new(addressed::OwnHerds::new(
+        config, state, label,
+    ))))
 }
+
+const NOWHERE_TO_RESERVE: &str =
+    "feed can't tell where to reserve names: this machine has no host label or state dir";
 
 fn reserver_in(
     config: PathBuf,
     state: Option<PathBuf>,
 ) -> Result<Option<Box<dyn feed::Reserve + Sync>>> {
-    const UNKNOWN: &str =
-        "feed can't tell where to reserve names: this machine has no host label or state dir";
     let file = config::read(&config.join("config.toml"))
         .context("feed can't tell where to reserve names")?;
-    let label = || serve::host_label(Some(&config)).context(UNKNOWN);
+    let label = || serve::host_label(Some(&config)).context(NOWHERE_TO_RESERVE);
     Ok(Some(match file.authority {
         // It may join an authority and share the herd while a broker runs.
-        None | Some(config::AuthoritySetting::Embedded) => return Ok(own_reserver(config)),
+        None | Some(config::AuthoritySetting::Embedded) => return own_reserver(config, state),
         Some(config::AuthoritySetting::Hosts(_)) => {
             let label = label()?;
-            Box::new(addressed::OwnHerds::new(config, label))
+            let state = state.context(NOWHERE_TO_RESERVE)?;
+            Box::new(addressed::OwnHerds::new(config, state, label))
         }
         Some(config::AuthoritySetting::Joined(_)) => {
             let label = label()?;
@@ -6685,7 +6697,7 @@ fn reserver_in(
         }
         Some(config::AuthoritySetting::Serves(_)) => {
             let label = label()?;
-            let log = serve::log_dir(&state.context(UNKNOWN)?);
+            let log = serve::log_dir(&state.context(NOWHERE_TO_RESERVE)?);
             Box::new(addressed::Addressed::serving(config, log, label))
         }
     }))
