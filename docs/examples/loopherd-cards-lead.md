@@ -70,8 +70,10 @@ asks the human for you. It wakes you when:
   gate was interrupted: land the same head again;
 - GitHub or the base's tip couldn't be read, checks hadn't finished after
   6h, workflow runs were cancelled before any check started, your broker
-  refused the gate, no broker took the gate or question for 6h, land
-  couldn't start, or the merge failed: fix the cause, then land it again;
+  refused the gate, the gate passed without naming its base (the shepherd's
+  `loopherd broker-restart <lead>` puts your broker on the installed
+  loopherd), no broker took the gate or question for 6h, land couldn't
+  start, or the merge failed: fix the cause, then land it again;
 - your broker refused to file the merge question: ask it yourself;
 - the herd sets no `[lead] gate`, so none ran: have the shepherd gate it as
   below, then merge, or with merge off ask;
