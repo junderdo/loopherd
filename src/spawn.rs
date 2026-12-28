@@ -8,7 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::context::SHEPHERD;
 use crate::herdr::{
-    Agent, AgentStatus, Herdr, NewTab, StartOutcome, WaitOutcome, Workspace, wait_for_shell_prompt,
+    Agent, AgentStatus, Herdr, NewTab, StartOutcome, WaitOutcome, Workspace, wait_for_session,
+    wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Attended, Ledger, Process, Role};
 use crate::prompt::{Unsubmitted, ensure_submitted};
@@ -26,9 +27,6 @@ pub const BLOCKED_EXIT: i32 = 3;
 pub const UNCONFIRMED_EXIT: i32 = 5;
 
 const SHELL_POLL: Duration = Duration::from_millis(50);
-const SESSION_POLL: Duration = Duration::from_millis(200);
-/// How long a ready agent's session gets to show in herdr, within `ready_timeout`.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_LATER: &str = "the Stop hook records it at the member's first stop";
 
 /// How long a new tab's shell gets to run its rc files, apart from `ready_timeout`.
@@ -709,32 +707,9 @@ fn start_until_ready(herdr: &dyn Herdr, req: &SpawnRequest, tab: &NewTab) -> Res
     }
 }
 
-/// herdr can call an agent ready a moment before it has read the agent's
-/// session id, so poll for it a while. Without herdr's Claude integration it
-/// never comes, and a failed read must not fail a spawn whose agent is ready.
-fn with_session(herdr: &dyn Herdr, name: &str, mut agent: Agent, deadline: Instant) -> Readiness {
-    let limit = deadline
-        .saturating_duration_since(Instant::now())
-        .min(SESSION_TIMEOUT);
-    let until = Instant::now() + limit;
-    while agent.session_id.is_none() {
-        if Instant::now() >= until {
-            let why = format!(
-                "herdr reported no session within {}s",
-                limit.as_millis().div_ceil(1000)
-            );
-            return Readiness::Ready(Box::new(agent), Some(why));
-        }
-        std::thread::sleep(SESSION_POLL);
-        match herdr.agent(name) {
-            Ok(read) => agent = read,
-            Err(e) => {
-                let why = format!("could not read its session from herdr: {e:#}");
-                return Readiness::Ready(Box::new(agent), Some(why));
-            }
-        }
-    }
-    Readiness::Ready(Box::new(agent), None)
+fn with_session(herdr: &dyn Herdr, name: &str, agent: Agent, deadline: Instant) -> Readiness {
+    let (agent, no_session) = wait_for_session(herdr, name, agent, deadline);
+    Readiness::Ready(Box::new(agent), no_session)
 }
 
 fn close_after_failure(herdr: &dyn Herdr, tab: &NewTab, err: anyhow::Error) -> anyhow::Error {
