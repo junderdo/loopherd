@@ -5,8 +5,8 @@ pub mod command;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -27,10 +27,68 @@ pub struct Sharing {
     pub key: [u8; 32],
     /// The device this machine publishes as there.
     pub device: String,
-    /// While `config.toml` has the old `[authority] url`, which lists none,
-    /// the herds published from here already: they alone are shared, whole,
-    /// until it is converted (D508 item 14).
-    pub hosted: Option<Arc<BTreeSet<String>>>,
+    /// While `config.toml` has the old `[authority] url`, what stands for the
+    /// list it lacks.
+    pub hosted: Option<Arc<Hosting>>,
+}
+
+/// A `config.toml` with the old `[authority] url`, and the herds published
+/// from here already: they alone are shared, whole, until it is converted
+/// (D508 item 14).
+pub struct Hosting {
+    config: PathBuf,
+    url: String,
+    published: Mutex<BTreeSet<String>>,
+    /// The file's text while it neither hosts nor joins, and since when.
+    neither: Mutex<Option<(String, Instant)>>,
+}
+
+impl Hosting {
+    /// How long a file that names no authority holds still before it counts as
+    /// written so, not as caught while someone rewrites it.
+    const HELD_STILL: Duration = Duration::from_secs(2);
+
+    pub fn new(config: PathBuf, url: String, published: BTreeSet<String>) -> Hosting {
+        Hosting {
+            config,
+            url,
+            published: Mutex::new(published),
+            neither: Mutex::default(),
+        }
+    }
+
+    pub fn published(&self) -> BTreeSet<String> {
+        self.published.lock().unwrap().clone()
+    }
+
+    pub fn publish_only(&self, published: BTreeSet<String>) {
+        *self.published.lock().unwrap() = published;
+    }
+
+    /// Takes off `herd`, whose removal is published, so that one made under
+    /// its name later is private.
+    pub fn forget(&self, herd: &str) {
+        self.published.lock().unwrap().remove(herd);
+    }
+
+    /// Whether the file has another form for good: it joins an authority, or
+    /// has held still without hosting on this one. Asked again and again.
+    pub fn over(&self) -> bool {
+        let mut neither = self.neither.lock().unwrap();
+        let text = std::fs::read_to_string(&self.config).unwrap_or_default();
+        match crate::config::read(&self.config).map(|file| file.authority) {
+            Ok(Some(AuthoritySetting::Joined(_))) => return true,
+            Ok(Some(AuthoritySetting::Hosts(url))) if url == self.url => *neither = None,
+            Err(_) => *neither = None,
+            Ok(_) => match &*neither {
+                Some((seen, since)) if *seen == text => {
+                    return since.elapsed() >= Hosting::HELD_STILL;
+                }
+                _ => *neither = Some((text, Instant::now())),
+            },
+        }
+        false
+    }
 }
 
 impl Sharing {
@@ -43,9 +101,9 @@ impl Sharing {
         let file = crate::config::read(&config)?;
         let shares = match (file.authority, &self.hosted) {
             (Some(AuthoritySetting::Joined(url)), None) if url == self.url => file.shared,
-            (Some(AuthoritySetting::Hosts(url)), Some(published)) if url == self.url => {
-                let whole = |herd: &String| (herd.clone(), Share::Whole);
-                published.iter().map(whole).collect()
+            (Some(AuthoritySetting::Hosts(url)), Some(hosting)) if url == self.url => {
+                let published = hosting.published().into_iter();
+                published.map(|herd| (herd, Share::Whole)).collect()
             }
             (_, Some(_)) => bail!("{} no longer hosts on {}", config.display(), self.url),
             (_, None) => bail!(
@@ -65,20 +123,16 @@ impl Sharing {
         Ok(shares)
     }
 
-    /// Whether what this was read from is gone: `config.toml` no longer has
-    /// the old form this stands in for.
+    /// Whether what this was read from is gone, by [`Hosting::over`].
     pub fn over(&self) -> bool {
-        let config = self.config_dir.join("config.toml");
-        self.hosted.is_some()
-            && crate::config::hosted_authority(&config)
-                .is_ok_and(|hosted| hosted.as_deref() != Some(&*self.url))
+        self.hosted.as_ref().is_some_and(|hosting| hosting.over())
     }
 
     /// This machine's place on that authority, every herd here private but these.
     pub fn place(&self) -> Place {
         let place = Place::of(&self.state, &self.config_dir, Some(&self.key));
         match &self.hosted {
-            Some(published) => place.hosting(published.clone()),
+            Some(hosting) => place.hosting(hosting.published()),
             None => place,
         }
     }

@@ -1525,7 +1525,8 @@ pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, L
 }
 
 /// Whether `writer` publishes `herd` already, on an authority that lists the
-/// herds `listed`: it lists the herd, and `writer` was the last to publish it
+/// herds `listed`: it lists the herd, `writer` was the last to publish it, and
+/// it wasn't removed since, as a herd made under its name then is another
 /// (D508 item 14). Asks about none by name that isn't listed.
 pub fn published_by(
     writer: &Writer,
@@ -1534,7 +1535,8 @@ pub fn published_by(
     herd: &str,
 ) -> Result<bool, LogError> {
     Ok(listed.iter().any(|name| name == herd)
-        && last_publisher(log, herd)?.as_ref() == Some(writer))
+        && last_publisher(log, herd)?.as_ref() == Some(writer)
+        && !log.snapshot(herd)?.state["herd"].is_null())
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -3116,9 +3118,13 @@ mod tests {
     #[test]
     fn on_the_old_form_only_a_published_herds_requests_run_and_only_while_it_lasts() {
         let host = Host::new();
+        let shares = sharing(&host, "alpha = true\nbeta = true");
+        let config = shares.config_dir.join("config.toml");
+        let hosting =
+            crate::share::Hosting::new(config, shares.url.clone(), ["beta".to_string()].into());
         let shares = Sharing {
-            hosted: Some(Arc::new(["beta".to_string()].into())),
-            ..sharing(&host, "alpha = true\nbeta = true")
+            hosted: Some(Arc::new(hosting)),
+            ..shares
         };
         let mut requests = sharing_requests(&host, &shares);
         let places = host.dir.path().join("places");
@@ -5901,6 +5907,18 @@ mod tests {
             publishes(&log, write_id);
             assert_published_by(&log, &LastPublishers::default(), &publisher);
         }
+    }
+
+    #[test]
+    fn a_herd_removed_since_its_writer_published_it_is_published_by_nobody() {
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let laptop = Writer::Device("laptop".into());
+        let listed = ["gamma".to_string()];
+        publishes(&log, "laptop-adopt-1");
+        assert!(published_by(&laptop, &log, &listed, "gamma").unwrap());
+        let removed = json!({"kind": "herd.removed"});
+        log.append("gamma", "laptop-sync-2", removed).unwrap();
+        assert!(!published_by(&laptop, &log, &listed, "gamma").unwrap());
     }
 
     #[test]

@@ -1665,10 +1665,7 @@ fn before_the_conversion_only_a_published_herds_rename_is_refused_and_it_works_a
     let (served, url) = serve(&desktop);
     let laptop = desktop_with_a_herd();
     let config = set_up_before_sharing(&laptop, &desktop, &url);
-    let retired = std::fs::read_to_string(laptop.state().join("ledger.json")).unwrap();
-    let retired = retired.replacen("\"herd\"", "\"retired\": true, \"herd\"", 1);
-    std::fs::write(laptop.state().join("ledger.json"), retired).unwrap();
-    no_agents(&laptop);
+    retire_all(&laptop);
     let rename = |old: &str, new: &str| laptop.run_loopherd(&["herd", "rename", old, new], "");
 
     let (out, err, code) = rename("alpha", "omega");
@@ -1698,6 +1695,223 @@ fn before_the_conversion_only_a_published_herds_rename_is_refused_and_it_works_a
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(config_of(&laptop).contains("[shared]\nomega = true"));
     once_written(&log_of(&desktop, "omega"), 1);
+}
+
+#[test]
+fn before_the_conversion_only_a_published_herds_removal_is_refused_and_it_works_after() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let remove = |herd: &str| laptop.run_loopherd(&["herd", "remove", herd], "");
+
+    let (_, err, code) = remove("beta");
+    assert_eq!(code, Some(0), "{err}");
+    let (out, err, code) = remove("alpha");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(
+        err.contains("refused: ") && err.contains("start `loopherd host`"),
+        "{err}"
+    );
+    let address = listen_address(&url).to_string();
+    drop(served);
+    let (_, err, code) = remove("alpha");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("can't tell"), "{err}");
+    assert!(laptop.config().join("herds/alpha.toml").exists());
+
+    let (_served, _) = serve_on(&desktop, &address);
+    let (_hosting, _) = hosting_until(&laptop, "sharing herds of this machine's");
+    let (out, err, code) = remove("alpha");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(logged(&desktop, "alpha").contains("herd.removed"));
+}
+
+#[test]
+fn a_published_herds_file_deleted_while_the_authority_is_down_is_removed_there_before_converting() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    drop(served);
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
+    std::fs::remove_file(laptop.config().join("herds/alpha.toml")).unwrap();
+
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+    let said = host_saying(&laptop, "one by one");
+
+    assert!(said.contains("published alpha's removal"), "{said}");
+    assert!(logged(&desktop, "alpha").contains("herd.removed"));
+    assert!(!config_of(&laptop).contains("alpha"));
+    // Nothing of it is left to tell.
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_herd_made_under_a_removed_published_ones_name_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let file = laptop.config().join("herds/alpha.toml");
+    let writable = |mode| {
+        std::fs::set_permissions(laptop.config(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o555);
+    if std::fs::File::create(laptop.config().join("probe")).is_ok() {
+        // root writes anywhere
+        writable(0o755);
+        return;
+    }
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_hosting, _) = hosting_until(&laptop, "publishing alpha on");
+        std::fs::remove_file(&file).unwrap();
+        host_saying(&laptop, "published alpha's removal");
+        // The same host is still running.
+        std::fs::write(&file, "repo = \"/secret-client\"\n").unwrap();
+        std::thread::sleep(Duration::from_secs(6));
+        writable(0o755);
+        let said = host_saying(&laptop, "one by one");
+        assert!(said.contains("`loopherd herd share alpha`"), "{said}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!config_of(&laptop).contains("alpha = true"));
+        assert!(!logged(&desktop, "alpha").contains("secret-client"));
+    }));
+    writable(0o755);
+    ran.unwrap();
+}
+
+#[test]
+fn a_host_that_keeps_trying_converts_once_its_machine_is_paired_again_after_a_revoke() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    let (_, err, code) = desktop.run(&["revoke", "alices"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
+
+    let (said, code) = pair_again(&laptop, &desktop, &url);
+    assert_eq!(code, Some(0), "{said}");
+
+    host_saying(&laptop, "one by one");
+    alpha_is_published(&laptop, &desktop);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_publishing_on_the_old_form_goes_on_through_a_new_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let config = set_up_before_sharing(&laptop, &desktop, &url);
+    let writable = |mode| {
+        std::fs::set_permissions(laptop.config(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o555);
+    if std::fs::File::create(laptop.config().join("probe")).is_ok() {
+        // root writes anywhere
+        writable(0o755);
+        return;
+    }
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_hosting, _) = hosting_until(&laptop, "publishing alpha on");
+        let (_, err, code) = desktop.run(&["revoke", "alices"], "");
+        assert_eq!(code, Some(0), "{err}");
+        // It keeps the pairing first, and then fails to write config.toml.
+        let (said, code) = pair_again(&laptop, &desktop, &url);
+        assert!(code == Some(1) && said.contains("config.toml"), "{said}");
+
+        alpha_is_published(&laptop, &desktop);
+        assert_eq!(config_of(&laptop), config);
+        writable(0o755);
+        host_saying(&laptop, "one by one");
+        alpha_is_published(&laptop, &desktop);
+    }));
+    writable(0o755);
+    ran.unwrap();
+}
+
+/// The watch reports members too, so it can't wait for an authority that hangs.
+#[cfg(unix)]
+#[test]
+fn before_the_conversion_a_shepherds_watch_ends_in_time_while_the_authority_hangs() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    // Nothing to print, so that the watch waits its time out.
+    std::fs::remove_dir_all(laptop.state().join("reports")).unwrap();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    no_agents(&laptop);
+    let settings = laptop.claude().join("settings.json");
+    let settings = settings.to_str().unwrap();
+    let (out, err, code) = laptop.run_loopherd(&["install-hook", "--settings", settings], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let pid = served.0.id().to_string();
+    let signal = |s: &str| Command::new("kill").args([s, &pid]).status().unwrap();
+
+    signal("-STOP");
+    let start = Instant::now();
+    let said = laptop.run_loopherd(&["watch", "--timeout", "3"], "");
+    let took = start.elapsed();
+    signal("-CONT");
+
+    assert!(took < Duration::from_secs(20), "{took:?}: {said:?}");
+}
+
+#[test]
+fn a_config_toml_that_is_empty_while_its_rewritten_doesnt_end_the_host() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    drop(served);
+    let (mut hosting, _) = hosting_until(&laptop, KEEPS_URL);
+    let file = laptop.config().join("config.toml");
+
+    for half in ["", "host = \"alices\"\n"] {
+        std::fs::write(&file, half).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let joined = format!("host = \"alices\"\nauthority = {url:?}\n[shared]\nalpha = true\n");
+    std::fs::write(&file, joined).unwrap();
+
+    host_saying(&laptop, "sharing herds of this machine's");
+    assert_eq!(hosting.0.try_wait().unwrap(), None);
+}
+
+/// What `desktop`'s log of `herd` holds.
+fn logged(desktop: &Machine, herd: &str) -> String {
+    std::fs::read_to_string(log_of(desktop, herd)).unwrap()
+}
+
+/// Pairs `laptop` with `desktop` as `alices` anew; returns what the join said and its exit code.
+fn pair_again(laptop: &Machine, desktop: &Machine, url: &str) -> (String, Option<i32>) {
+    let (said, err, code) = desktop.run(&["pair"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (pin, typed) = (pin_in(&said), format!("{}\n", code_in(&said)));
+    let args = ["join", url, "--device", "alices", "--pin", &pin];
+    let (out, err, code) = laptop.run(&args, &typed);
+    (format!("{out}{err}"), code)
+}
+
+/// Retires `machine`'s one member, whose tab is gone.
+fn retire_all(machine: &Machine) {
+    let ledger = machine.state().join("ledger.json");
+    let retired = std::fs::read_to_string(&ledger).unwrap();
+    let retired = retired.replacen("\"herd\"", "\"retired\": true, \"herd\"", 1);
+    std::fs::write(&ledger, retired).unwrap();
+    no_agents(machine);
 }
 
 /// Makes `machine`'s herdr one with no agent running.

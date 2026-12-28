@@ -234,9 +234,9 @@ impl Place {
 
     /// This place on a machine whose `config.toml` has the old `[authority]
     /// url`, which follows nobody's herds and publishes only `published`.
-    pub fn hosting(self, published: Arc<BTreeSet<String>>) -> Self {
+    pub fn hosting(self, published: BTreeSet<String>) -> Self {
         Place {
-            shared: published,
+            shared: Arc::new(published),
             follow: Some(Arc::default()),
             ..self
         }

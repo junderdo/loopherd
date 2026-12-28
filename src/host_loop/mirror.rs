@@ -299,28 +299,20 @@ impl<'a> Mirror<'a> {
         pass.shared = listed(sharing.now()?);
         let defined = self.authority.herds().names()?;
         let observer = Observer::new(self.authority, self.home)?;
-        for herd in &defined {
+        for herd in defined {
             let shares = sharing.now()?;
-            let share = shares.get(herd).copied();
+            let share = shares.get(&herd).copied();
             pass.shared = listed(shares);
             let Some(share) = share else {
                 continue;
             };
-            match self.sync_shared(&observer, herd, share, agents, Pace::Fails) {
+            match self.sync_shared(&observer, &herd, share, agents, Pace::Fails) {
                 Ok(Some(Synced { panes, cursor, .. })) => {
                     pass.panes.insert(herd.clone(), panes);
-                    let herd = herd.clone();
                     pass.published.push(Published { herd, cursor });
                 }
                 Ok(None) => {}
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
-            }
-        }
-        // On the old form no command publishes a removal, as one does of a listed herd.
-        let hosted = sharing.hosted.iter().flat_map(|published| published.iter());
-        for herd in hosted.filter(|herd| !defined.contains(herd)) {
-            if let Err(e) = self.publish_removed(herd, 1) {
-                pass.failed.push(format!("{herd}: {e:#}"));
             }
         }
         Ok(())
@@ -615,6 +607,8 @@ mod tests {
     use crate::herd_log::InProcessLog;
     use crate::ledger::AgentRecord;
     use crate::report::{Body, Entry};
+    use crate::share::Hosting;
+    use std::sync::Arc;
 
     const DEFINITION: &str = "repo = \"/src/app\"\n";
 
@@ -1612,7 +1606,11 @@ mod tests {
 
         /// One that goes by `[shared]`, or on the old form by the herds `hosted`.
         fn mirror_of<'a>(&'a self, log: &'a dyn HerdLog, hosted: Option<&[&str]>) -> Mirror<'a> {
-            let hosted = hosted.map(|herds| herds.iter().map(|h| h.to_string()).collect());
+            let config = self.dir.path().join("config.toml");
+            let hosted = hosted.map(|herds| {
+                let published = herds.iter().map(|h| h.to_string()).collect();
+                Arc::new(Hosting::new(config, URL.into(), published))
+            });
             let laptop = Writer::Device("laptop".into());
             Mirror::new(&self.authority, log, self.dir.path(), laptop).sharing(Some(Sharing {
                 config_dir: self.dir.path().into(),
@@ -1620,7 +1618,7 @@ mod tests {
                 url: URL.into(),
                 key: [0; 32],
                 device: "laptop".into(),
-                hosted: hosted.map(std::sync::Arc::new),
+                hosted,
             }))
         }
 
@@ -1981,24 +1979,6 @@ mod tests {
         laptop.share("alpha = true");
         assert!(mirror.pass(None).over);
         assert_eq!(laptop.log.herds().unwrap(), ["alpha"]);
-    }
-
-    #[test]
-    fn on_the_old_form_a_published_herd_removed_here_is_removed_on_the_authority_too() {
-        let laptop = Laptop::sharing("");
-        let old_form = format!("[authority]\nurl = \"{URL}\"\n");
-        std::fs::write(laptop.dir.path().join("config.toml"), old_form).unwrap();
-        let mirror = laptop.mirror_of(&laptop.log, Some(&["alpha"]));
-        mirror.pass(None);
-        assert!(!laptop.state("alpha")["herd"].is_null());
-
-        std::fs::remove_file(laptop.dir.path().join("herds/alpha.toml")).unwrap();
-        for _ in 0..2 {
-            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
-        }
-
-        let events = events_in(&laptop.log);
-        assert_eq!(kinds(&events), ["herd.defined", "herd.removed"]);
     }
 
     #[test]

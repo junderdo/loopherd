@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -182,6 +182,17 @@ pub struct OwnHerds {
     config: PathBuf,
     shared: Addressed,
     hosted: Mutex<Option<Hosted>>,
+    asked: Mutex<Asked>,
+}
+
+/// What [`OwnHerds::shares_so_far`] asks in the background, and was told.
+#[derive(Default)]
+struct Asked {
+    /// The authority asked, on the old `[authority] url`.
+    url: String,
+    /// Whether each herd asked about is published from here, as last told.
+    herds: BTreeMap<String, bool>,
+    asking: bool,
 }
 
 /// What an authority said of the herds a machine still on the old `[authority]
@@ -210,6 +221,9 @@ impl Hosted {
     }
 }
 
+/// How often [`OwnHerds::shares_so_far`]'s thread looks again, mostly at what is kept.
+const ASK_AGAIN: Duration = Duration::from_millis(500);
+
 impl OwnHerds {
     pub fn new(config: PathBuf, label: String) -> Self {
         let shared = Addressed::paired(config.clone(), label);
@@ -217,6 +231,57 @@ impl OwnHerds {
             config,
             shared,
             hosted: Mutex::default(),
+            asked: Mutex::default(),
+        }
+    }
+
+    /// As [`OwnHerds::shares`], without ever waiting for the authority: what
+    /// it was found to say so far, and false until then. A thread asks it as
+    /// long as this is kept.
+    pub fn shares_so_far(self: &Arc<Self>, herd: &str) -> bool {
+        let file = crate::config::read(&self.config.join("config.toml"));
+        let url = match file.map(|file| file.authority) {
+            Ok(Some(AuthoritySetting::Hosts(url))) => url,
+            // Told by the file alone.
+            _ => return self.shares(herd).unwrap_or(false),
+        };
+        let mut asked = self.asked.lock().unwrap();
+        if asked.url != url {
+            asked.herds.clear();
+            asked.url = url;
+        }
+        let known = *asked.herds.entry(herd.into()).or_insert(false);
+        if !asked.asking {
+            let own = Arc::downgrade(self);
+            let ask = move || {
+                while let Some(own) = own.upgrade() {
+                    own.ask_of_each();
+                    drop(own);
+                    std::thread::sleep(ASK_AGAIN);
+                }
+            };
+            // One that can't start is tried again at the next ask.
+            asked.asking = std::thread::Builder::new().spawn(ask).is_ok();
+        }
+        known
+    }
+
+    /// Finds out about each herd [`OwnHerds::shares_so_far`] was asked about.
+    /// One that can't be told now stays as it was.
+    fn ask_of_each(&self) {
+        let (url, herds) = {
+            let asked = self.asked.lock().unwrap();
+            let herds: Vec<String> = asked.herds.keys().cloned().collect();
+            (asked.url.clone(), herds)
+        };
+        for herd in herds {
+            let Ok(shared) = self.shares(&herd) else {
+                continue;
+            };
+            let mut asked = self.asked.lock().unwrap();
+            if asked.url == url {
+                asked.herds.insert(herd, shared);
+            }
         }
     }
 
@@ -613,6 +678,41 @@ mod tests {
             // Kept for the next times.
             remote.stop();
         }
+    }
+
+    #[test]
+    fn on_the_old_form_what_is_shared_so_far_never_waits_for_an_authority_that_hangs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let config = pairing_in("client.json", &url);
+        let old_form = format!("[authority]\nurl = \"{url}\"\n");
+        std::fs::write(config.path().join("config.toml"), old_form).unwrap();
+        let own = Arc::new(OwnHerds::new(config.path().into(), "desk".into()));
+
+        let start = Instant::now();
+        assert!(!own.shares_so_far("alpha"));
+        // Asked meanwhile, and never answered.
+        let _asking = listener.accept().unwrap();
+        assert!(!own.shares_so_far("alpha") && !own.shares_so_far("beta"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn on_the_old_form_what_is_shared_so_far_becomes_what_the_authority_says() {
+        let config = TempDir::new().unwrap();
+        let people = crate::test_fakes::cloud_people();
+        let _remote = crate::test_fakes::RemoteAuthority::hosting(config.path(), people, "p-dana");
+        let log = serve::joined(config.path()).unwrap().log;
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        log.append("alpha", "desk-adopt-1", defined).unwrap();
+        let own = Arc::new(OwnHerds::new(config.path().into(), "desk".into()));
+
+        let start = Instant::now();
+        while !own.shares_so_far("alpha") {
+            assert!(start.elapsed() < Duration::from_secs(20), "never told");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!own.shares_so_far("beta"));
     }
 
     #[test]
