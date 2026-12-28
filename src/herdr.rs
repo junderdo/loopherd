@@ -499,6 +499,45 @@ pub fn wait_for_shell_prompt(
     Ok(())
 }
 
+const SESSION_POLL: Duration = Duration::from_millis(200);
+/// How long a ready agent's session gets to show in herdr, within its start timeout.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// herdr can call an agent ready a moment before Claude's SessionStart hook
+/// has told it the agent's session id, so poll for it a while, until
+/// `deadline` at most. Without herdr's Claude integration it never comes, and
+/// a failed read must not fail a start whose agent is ready, so either gives
+/// the agent as last read and why it has no session.
+pub fn wait_for_session(
+    herdr: &dyn Herdr,
+    name: &str,
+    mut agent: Agent,
+    deadline: Instant,
+) -> (Agent, Option<String>) {
+    let limit = deadline
+        .saturating_duration_since(Instant::now())
+        .min(SESSION_TIMEOUT);
+    let until = Instant::now() + limit;
+    while agent.session_id.is_none() {
+        if Instant::now() >= until {
+            let why = format!(
+                "herdr reported no session within {}s",
+                limit.as_millis().div_ceil(1000)
+            );
+            return (agent, Some(why));
+        }
+        std::thread::sleep(SESSION_POLL);
+        match herdr.agent(name) {
+            Ok(read) => agent = read,
+            Err(e) => {
+                let why = format!("could not read its session from herdr: {e:#}");
+                return (agent, Some(why));
+            }
+        }
+    }
+    (agent, None)
+}
+
 /// How long herdr gets to answer a socket request.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
