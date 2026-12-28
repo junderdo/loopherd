@@ -6196,6 +6196,9 @@ struct Conversion<'a> {
     /// The herds the authority lists that are neither defined here nor the
     /// named device's to remove, which are asked about only once.
     others: (String, BTreeSet<String>),
+    /// The herds whose removal this began to publish. Whether it landed may be
+    /// unknown, so it is finished even if a herd is made under the name.
+    removing: BTreeSet<String>,
 }
 
 /// Converts `config.toml`'s `[authority] url`, trying again until that works,
@@ -6210,6 +6213,7 @@ fn convert_until_done(paths: &Paths, url: &str, stop: &AtomicBool) -> Result<()>
         hosting: hosting.clone(),
         warned: None,
         others: Default::default(),
+        removing: BTreeSet::new(),
     };
     // Until the next try is due, or something else is to be done first.
     let wait = |over: &AtomicBool| {
@@ -6347,6 +6351,16 @@ impl Conversion<'_> {
         if let Err(e) = self.publish_removals(&pairing, &removed) {
             return not(e);
         }
+        // Telling the authority may take long, and a listed herd outlives its file.
+        let gone = self.paths.definitions.names().map(|defined| {
+            let mut published = published.iter();
+            published.find(|herd| !defined.contains(herd)).cloned()
+        });
+        match gone {
+            Ok(None) => {}
+            Ok(Some(herd)) => return not(anyhow!("{herd} is gone here since it was looked up")),
+            Err(e) => return not(e),
+        }
         if let Err(e) = config::convert_hosted_authority(&config, url, &published) {
             return self.rewritten().unwrap_or_else(|| not(e));
         }
@@ -6387,12 +6401,18 @@ impl Conversion<'_> {
         for herd in &defined {
             match whose(herd)? {
                 requests::Whose::Own => {
-                    told.published.push(herd.clone());
+                    match self.removing.contains(herd) {
+                        true => told.removed.push(herd.clone()),
+                        false => told.published.push(herd.clone()),
+                    }
                     continue;
                 }
                 requests::Whose::Another(_) => grants.doubt(herd)?,
                 // A host before this kept the names of private herds too.
-                requests::Whose::Nobodys => grants.leave_out(herd)?,
+                requests::Whose::Nobodys => {
+                    self.hosting.forget(herd);
+                    grants.leave_out(herd)?;
+                }
             }
             told.private.push(herd.clone());
         }
@@ -6424,8 +6444,8 @@ impl Conversion<'_> {
     }
 
     /// Publishes that each of `herds`, published through `pairing` before, is
-    /// gone here. One defined again meanwhile is left as it is.
-    fn publish_removals(&self, pairing: &serve::Joined, herds: &[String]) -> Result<()> {
+    /// gone here. One defined again before its removal was begun is left as it is.
+    fn publish_removals(&mut self, pairing: &serve::Joined, herds: &[String]) -> Result<()> {
         if herds.is_empty() {
             return Ok(());
         }
@@ -6442,14 +6462,20 @@ impl Conversion<'_> {
                 .sharing(Some(sharing.clone()));
         let _held = sharing.publishing()?;
         let defined = self.paths.definitions.names()?;
-        for herd in herds.iter().filter(|herd| !defined.contains(herd)) {
+        for herd in herds {
+            if defined.contains(herd) && !self.removing.contains(herd) {
+                continue;
+            }
             let named = herds.join(", ");
+            // Before anything is sent: the first event removes it there, even if
+            // its answer or a later event is lost.
+            self.removing.insert(herd.clone());
+            self.hosting.forget(herd);
             // A herd made under its name is private, and holds none of its names.
             self.grants()?.leave_out(herd)?;
             mirror.publish_removed(herd, 1).with_context(|| {
                 format!("publish the removal of herds gone here ({named}), at {herd}")
             })?;
-            self.hosting.forget(herd);
             println!(
                 "published {herd}'s removal to {}, as it is gone here",
                 self.url
@@ -6466,7 +6492,8 @@ struct OnAuthority {
     published: Vec<String>,
     /// Defined here, and not.
     private: Vec<String>,
-    /// Published from here and not removed since, but defined here no more.
+    /// Published from here and not removed since, but defined here no more,
+    /// or only by a herd made since its removal was begun.
     removed: Vec<String>,
 }
 

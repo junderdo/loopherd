@@ -212,9 +212,13 @@ struct Hosted {
     /// The herds it lists, or why that can't be told, and whether it is that
     /// the authority can't be reached.
     listed: Result<Vec<String>, (String, bool)>,
-    /// Whose each listed herd asked about is.
-    whose: BTreeMap<String, Whose>,
+    /// Whose each listed herd asked about is, and its herd file then: with
+    /// another file it may be a new herd under a removed one's name.
+    whose: BTreeMap<String, (Stamp, Whose)>,
 }
+
+/// When a herd file was last written and its length, `None` without one.
+type Stamp = Option<(SystemTime, u64)>;
 
 impl Hosted {
     /// A herd starts being published from here only by a conversion.
@@ -311,6 +315,13 @@ impl OwnHerds {
         }
     }
 
+    fn stamp(&self, herd: &str) -> Stamp {
+        let stores = EmbeddedAuthority::new(&self.state, Some(&self.config));
+        let file = stores.herds().location(herd).ok()?;
+        let file = std::fs::metadata(file).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    }
+
     /// Whose `herd` is on the authority at `url`, on the old `[authority] url`.
     fn whose(&self, url: &str, herd: &str) -> Result<Whose> {
         let mut kept = self.hosted.lock().unwrap();
@@ -324,13 +335,17 @@ impl OwnHerds {
             },
         };
         let hosted = kept.insert(hosted);
+        let stamp = self.stamp(herd);
+        if (hosted.whose.get(herd)).is_some_and(|(asked_with, _)| *asked_with != stamp) {
+            hosted.whose.remove(herd);
+        }
         if let (Ok(listed), None) = (&hosted.listed, hosted.whose.get(herd)) {
             let whose = self.shared.read(herd, |on| {
                 let device = requests::Writer::Device(on.device.clone());
                 requests::whose(&device, &on.log, listed, herd)
             });
             match whose {
-                Ok(whose) => drop(hosted.whose.insert(herd.into(), whose)),
+                Ok(whose) => drop(hosted.whose.insert(herd.into(), (stamp, whose))),
                 // The next herd's read would fail too, and as slowly.
                 Err(e) if e.is::<Unreached>() => {
                     hosted.asked = Instant::now();
@@ -340,7 +355,9 @@ impl OwnHerds {
             }
         }
         match &hosted.listed {
-            Ok(_) => Ok(hosted.whose.get(herd).cloned().unwrap_or(Whose::Nobodys)),
+            Ok(_) => {
+                Ok((hosted.whose.get(herd)).map_or(Whose::Nobodys, |(_, whose)| whose.clone()))
+            }
             Err((why, true)) => Err(Unreached(why.clone()).into()),
             Err((why, false)) => bail!("{why}"),
         }
@@ -833,6 +850,29 @@ mod tests {
             // Kept for the next times.
             remote.stop();
         }
+    }
+
+    #[test]
+    fn on_the_old_form_a_herd_made_under_a_removed_ones_name_is_asked_about_anew() {
+        let config = TempDir::new().unwrap();
+        let people = crate::test_fakes::cloud_people();
+        let _remote = crate::test_fakes::RemoteAuthority::hosting(config.path(), people, "p-dana");
+        let log = serve::joined(config.path()).unwrap().log;
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        log.append("alpha", "desk-adopt-1", defined).unwrap();
+        let herds = config.path().join("herds");
+        std::fs::create_dir_all(&herds).unwrap();
+        let file = herds.join("alpha.toml");
+        std::fs::write(&file, "repo = \"/r\"\n").unwrap();
+        let own = OwnHerds::new(config.path().into(), config.path().into(), "desk".into());
+        assert!(own.shares("alpha").unwrap());
+
+        std::fs::remove_file(&file).unwrap();
+        log.append("alpha", "desk-sync-2", json!({"kind": "herd.removed"}))
+            .unwrap();
+        std::fs::write(&file, "repo = \"/secret-client\"\n").unwrap();
+
+        assert!(!own.shares("alpha").unwrap());
     }
 
     #[test]

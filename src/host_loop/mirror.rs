@@ -405,7 +405,8 @@ impl<'a> Mirror<'a> {
     }
 
     /// Brings shared herd `herd`'s log in step; `None` for one no longer
-    /// defined here, whose removal is the command's that removes it. Fails on
+    /// defined here, whose removal is the command's that removes it, or, on the
+    /// old `[authority] url`, for one its log says was removed. Fails on
     /// a herd another publishes, unless that one removed it.
     fn sync_shared(
         &self,
@@ -416,6 +417,14 @@ impl<'a> Mirror<'a> {
         pace: Pace,
     ) -> Result<Option<Synced>> {
         let (folded, head) = self.folded(herd)?;
+        // On the old form only a herd its log still holds is published, and one
+        // made under a removed one's name is another.
+        if let Some(hosting) = self.sharing.as_ref().and_then(|s| s.hosted.as_ref())
+            && folded["herd"].is_null()
+        {
+            hosting.forget(herd);
+            return Ok(None);
+        }
         if let Some(publisher) = self.published_elsewhere(herd, &folded)? {
             return Err(anyhow!(
                 "{publisher} publishes a herd of that name, so this machine's isn't published; \
@@ -1966,6 +1975,11 @@ mod tests {
         let config = laptop.dir.path().join("config.toml");
         let old_form = format!("[authority]\nurl = \"{URL}\"\n");
         std::fs::write(&config, &old_form).unwrap();
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        laptop
+            .log
+            .append("alpha", "laptop-adopt-1", defined)
+            .unwrap();
         let mirror = laptop.mirror_of(&laptop.log, Some(&["alpha"]));
         let pass = mirror.pass(None);
         assert_eq!((pass.over, pass.published.len()), (false, 1));
@@ -1979,6 +1993,28 @@ mod tests {
         laptop.share("alpha = true");
         assert!(mirror.pass(None).over);
         assert_eq!(laptop.log.herds().unwrap(), ["alpha"]);
+    }
+
+    #[test]
+    fn on_the_old_form_a_listed_herd_the_log_says_was_removed_is_taken_off_and_never_published() {
+        let laptop = Laptop::sharing("alpha = true");
+        let config = laptop.dir.path().join("config.toml");
+        std::fs::write(&config, format!("[authority]\nurl = \"{URL}\"\n")).unwrap();
+        for body in [
+            json!({"kind": "herd.defined", "definition": "", "prompts": {}}),
+            json!({"kind": "herd.removed"}),
+        ] {
+            let id = format!("laptop-{}", body["kind"]);
+            laptop.log.append("alpha", &id, body).unwrap();
+        }
+        let mirror = laptop.mirror_of(&laptop.log, Some(&["alpha"]));
+
+        let first = mirror.pass(None);
+        let second = mirror.pass(None);
+
+        assert_eq!((first.published, first.failed), (vec![], vec![]));
+        assert_eq!(second.shared, Some(BTreeSet::new()));
+        assert_eq!(events_in(&laptop.log).len(), 2);
     }
 
     #[test]

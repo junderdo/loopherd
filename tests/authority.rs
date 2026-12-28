@@ -1788,6 +1788,91 @@ fn a_herd_made_under_a_removed_published_ones_name_stays_private() {
     ran.unwrap();
 }
 
+/// Deletes published alpha's file by hand under a running host that can't
+/// convert, has `cut` break off the publishing of its removal, and makes a new
+/// alpha, `at_once` or after the host tried again. Nothing of the new one goes up.
+#[cfg(unix)]
+fn assert_stays_private_after(cut: std::sync::Arc<Cut>, at_once: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let url = relay_in_front_of(&desktop, &root, &url, Some(cut.clone()));
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let file = laptop.config().join("herds/alpha.toml");
+    let writable = |mode| {
+        std::fs::set_permissions(laptop.config(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o555);
+    if std::fs::File::create(laptop.config().join("probe")).is_ok() {
+        // root writes anywhere
+        writable(0o755);
+        return;
+    }
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_hosting, _) = hosting_until(&laptop, "publishing alpha on");
+        std::fs::remove_file(&file).unwrap();
+        let start = Instant::now();
+        while !cut.was_made() {
+            assert!(start.elapsed() < Duration::from_secs(30), "never cut");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !at_once {
+            std::thread::sleep(Duration::from_secs(12));
+        }
+        std::fs::write(&file, "repo = \"/secret-client\"\n").unwrap();
+        // Long enough for more passes and tries.
+        std::thread::sleep(Duration::from_secs(12));
+        let log = logged(&desktop, "alpha");
+        assert!(log.contains("herd.removed"), "{log}");
+        assert!(!log.contains("secret-client"), "{log}");
+
+        writable(0o755);
+        let said = host_saying(&laptop, "one by one");
+        assert!(said.contains("`loopherd herd share alpha`"), "{said}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!config_of(&laptop).contains("alpha = true"));
+        assert!(!logged(&desktop, "alpha").contains("secret-client"));
+    }));
+    writable(0o755);
+    ran.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_herd_made_at_once_after_a_removal_that_failed_midway_stays_private() {
+    assert_stays_private_after(Cut::new("ledger.member_removed", false), true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_herd_made_later_after_a_removal_that_failed_midway_stays_private() {
+    assert_stays_private_after(Cut::new("ledger.member_removed", false), false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_herd_made_at_once_after_a_removal_whose_first_answer_was_lost_stays_private() {
+    assert_stays_private_after(Cut::new("herd.removed", true), true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_herd_made_later_after_a_removal_whose_first_answer_was_lost_stays_private() {
+    assert_stays_private_after(Cut::new("herd.removed", true), false);
+}
+
+/// The host can't tell this from a lost answer, so it finishes the removal.
+#[cfg(unix)]
+#[test]
+fn a_herd_made_at_once_after_a_removal_that_never_landed_stays_private() {
+    assert_stays_private_after(Cut::new("herd.removed", false), true);
+}
+
 #[test]
 fn a_host_that_keeps_trying_converts_once_its_machine_is_paired_again_after_a_revoke() {
     let desktop = Machine::new();
@@ -2406,6 +2491,16 @@ fn certified_as(desktop: &Machine) -> std::sync::Arc<rustls::ServerConfig> {
 /// relay that hides that a machine serves it. Its certificate is `serve`'s,
 /// which `root` signed.
 fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
+    relay_in_front_of(desktop, root, url, None)
+}
+
+/// As [`cloud_in_front_of`], the relay going away as `cut` says.
+fn relay_in_front_of(
+    desktop: &Machine,
+    root: &TestRoot,
+    url: &str,
+    cut: Option<std::sync::Arc<Cut>>,
+) -> String {
     use rustls::pki_types::ServerName;
     use rustls::{ClientConnection, ServerConnection};
 
@@ -2417,16 +2512,21 @@ fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
     let served = listen_address(url).to_string();
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
+            if cut.as_ref().is_some_and(|cut| cut.is_away()) {
+                continue;
+            }
             let Ok(server) = TcpStream::connect(&served) else {
                 continue;
             };
             let name = ServerName::try_from("127.0.0.1").unwrap();
             let from_client = ServerConnection::new(shown.clone()).unwrap();
             let to_server = ClientConnection::new(trusting.clone(), name).unwrap();
+            let cut = cut.clone();
             std::thread::spawn(move || {
                 relay(
                     rustls::StreamOwned::new(from_client, client),
                     rustls::StreamOwned::new(to_server, server),
+                    cut.as_deref(),
                 )
             });
         }
@@ -2434,10 +2534,54 @@ fn cloud_in_front_of(desktop: &Machine, root: &TestRoot, url: &str) -> String {
     cloud
 }
 
-/// Passes bytes both ways until either side closes, hiding `serve`'s `self_hosted`.
+/// When a relay goes away, once and for a few seconds: at the first request that holds `at`.
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
+struct Cut {
+    at: &'static str,
+    /// Whether `serve` still gets that request, and only its answer is lost.
+    lands: bool,
+    since: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Cut {
+    #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
+    fn new(at: &'static str, lands: bool) -> std::sync::Arc<Cut> {
+        let since = std::sync::Mutex::default();
+        std::sync::Arc::new(Cut { at, lands, since })
+    }
+
+    fn was_made(&self) -> bool {
+        self.since.lock().unwrap().is_some()
+    }
+
+    fn is_away(&self) -> bool {
+        let since = self.since.lock().unwrap();
+        since.is_some_and(|since| since.elapsed() < Duration::from_secs(2))
+    }
+
+    /// Whether `asked`, a connection's requests so far, holds the one to go away at.
+    fn is_at(&self, asked: &[u8]) -> bool {
+        // A client XORs what it sends over a WebSocket with four bytes, over and over.
+        let masked = |sent: &[u8]| {
+            let mask: Vec<u8> = (sent.iter().zip(self.at.bytes()))
+                .map(|(sent, plain)| sent ^ plain)
+                .collect();
+            mask.windows(5).all(|w| w[0] == w[4])
+        };
+        !self.was_made() && asked.windows(self.at.len()).any(masked)
+    }
+
+    fn make(&self) -> std::io::Result<()> {
+        *self.since.lock().unwrap() = Some(Instant::now());
+        Err(std::io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+/// Passes bytes both ways until either side closes or `cut` says, hiding `serve`'s `self_hosted`.
 fn relay(
     mut client: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     mut server: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    cut: Option<&Cut>,
 ) -> std::io::Result<()> {
     use std::io::{ErrorKind, Read, Write};
 
@@ -2455,13 +2599,28 @@ fn relay(
     server.sock.set_read_timeout(poll)?;
     let mut buffer = vec![0; 64 * 1024];
     let mut unmarking = Unmarking::default();
+    let mut asked = vec![];
+    let mut losing = None;
     loop {
         match waiting(client.read(&mut buffer))? {
             Some(0) => return Ok(()),
-            Some(read) => server.write_all(&buffer[..read])?,
+            Some(read) => {
+                if let Some(cut) = cut {
+                    asked.extend_from_slice(&buffer[..read]);
+                    if losing.is_none() && cut.is_at(&asked) {
+                        if !cut.lands {
+                            return cut.make();
+                        }
+                        losing = Some(cut);
+                    }
+                }
+                server.write_all(&buffer[..read])?
+            }
             None => {}
         }
         match waiting(server.read(&mut buffer)) {
+            // Answered, so the request landed.
+            Ok(Some(_)) if let Some(cut) = losing => return cut.make(),
             Ok(Some(read)) if read > 0 => client.write_all(&unmarking.pass(&buffer[..read]))?,
             // An idle server may have ended its reply, so the client gets what is held.
             Ok(None) => client.write_all(&unmarking.rest())?,

@@ -1054,8 +1054,10 @@ authority counts only once it has held still for two seconds. Until then:
   herd while the authority can't say which those are. Run them after the
   conversion, which keeps the herd shared.
 - If you delete a published herd's file by hand, the host publishes the removal
-  at its next try. A file you put back under that name before then counts as
-  the same herd, edited, and stays published.
+  at its next try. A file you put back under that name before that try counts as
+  the same herd, edited, and stays published. Once the host has begun to
+  publish the removal, it finishes it, even after a failure, and a file you make
+  under that name is a new herd and private.
 - `herd share` refuses.
 
 ### What the host does

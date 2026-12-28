@@ -65,8 +65,8 @@ impl Hosting {
         *self.published.lock().unwrap() = published;
     }
 
-    /// Takes off `herd`, whose removal is published, so that one made under
-    /// its name later is private.
+    /// Takes off `herd`, whose removal is about to be published or already is,
+    /// so that one made under its name is private.
     pub fn forget(&self, herd: &str) {
         self.published.lock().unwrap().remove(herd);
     }
