@@ -166,6 +166,7 @@ impl Laptop {
             url: "https://cloud.example:443".into(),
             key: [3; 32],
             device: "laptop".into(),
+            hosted: None,
         };
         let requests = Requests::new(Writer::Device("laptop".into()), Some(home.join("places")))
             .sharing(Some(sharing));
@@ -371,6 +372,39 @@ fn an_answer_about_a_shared_herd_is_the_same_whatever_a_private_one_is_called() 
         }
     }
     assert!(told.is_empty(), "{}", told.join("\n"));
+}
+
+#[test]
+fn on_the_old_form_an_answer_cuts_what_it_would_with_the_published_herds_listed() {
+    let listed = Laptop::new(TOPSECRET).answers(&each_verb());
+    let mut laptop = Laptop::new(TOPSECRET);
+    let home = laptop.home();
+    let old_form = "host = \"laptop\"\n[authority]\nurl = \"https://cloud.example:443\"\n";
+    std::fs::write(home.join("config.toml"), old_form).unwrap();
+    let sharing = Sharing {
+        config_dir: home.clone(),
+        state: home.clone(),
+        url: "https://cloud.example:443".into(),
+        key: [3; 32],
+        device: "laptop".into(),
+        hosted: Some(Arc::new(crate::share::Hosting::new(
+            home.join("config.toml"),
+            "https://cloud.example:443".into(),
+            ["alpha", "delta"].map(String::from).into(),
+        ))),
+    };
+    laptop.requests = Requests::new(Writer::Device("laptop".into()), Some(home.join("places")))
+        .sharing(Some(sharing));
+
+    let answers = laptop.answers(&each_verb());
+
+    assert_eq!(answers, listed);
+    let said = format!("{answers:?}");
+    assert!(said.contains("[private]"), "{said}");
+    assert!(
+        !said.contains("topsecret") && !said.contains("my-1"),
+        "{said}"
+    );
 }
 
 #[test]

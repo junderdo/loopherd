@@ -26,7 +26,7 @@ use crate::herd_log::HerdLog;
 use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
-use crate::share::{Hosted, Sharing};
+use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
 use mirror::{Mirror, Pass, Published, PushedAgents};
 use outbox::Outbox;
@@ -52,12 +52,9 @@ pub struct HostLoop<'a> {
     pub places: Option<PathBuf>,
     pub request_poll: Duration,
     /// The herds this machine shares, the only ones answered and published;
-    /// `None` for `serve` and for a machine hosting every herd of its own.
-    /// The loop ends once it shares none.
+    /// `None` for `serve`. The loop ends once it shares none, or once
+    /// [`Sharing::over`].
     pub sharing: Option<Sharing>,
-    /// Set on a machine hosting every herd of its own by `config.toml`'s old
-    /// form. The loop ends once the file no longer has it.
-    pub hosted: Option<Hosted>,
 }
 
 impl HostLoop<'_> {
@@ -68,12 +65,10 @@ impl HostLoop<'_> {
     pub fn run(&self, stop: Arc<AtomicBool>) {
         let mut requests = Requests::new(self.label.clone(), self.places.clone())
             .stopping(stop.clone())
-            .sharing(self.sharing.clone())
-            .hosted(self.hosted.clone());
+            .sharing(self.sharing.clone());
         let (log, desk, poll) = (self.log, &self.desk, self.request_poll);
         let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone())
-            .sharing(self.sharing.clone())
-            .hosted(self.hosted.clone());
+            .sharing(self.sharing.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
         let passed = |pass: Pass| {
@@ -452,7 +447,6 @@ mod tests {
             places: None,
             request_poll: Duration::from_millis(10),
             sharing: None,
-            hosted: None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -501,7 +495,6 @@ mod tests {
             places: None,
             request_poll: Duration::from_millis(10),
             sharing: None,
-            hosted: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let (ended, received) = std::sync::mpsc::channel();

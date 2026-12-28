@@ -413,7 +413,8 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   as the herd's entry, the host leaves out members retired before it, with
   their mailboxes and marks, and gate runs that ended before it. It appends
   a pause before the members. `herd remove` and `herd rename` append the old
-  name's `herd.removed`.
+  name's `herd.removed`. So does the rewrite of an old `[authority] url`, for
+  each herd the host published last that is gone from its machine.
 - **Whose herds.** A writer publishes the herds defined on its machine, and
   every other herd with a log, so a herd removed there is published as
   removed, except another writer's. A herd is the writer's whose `adopt-<n>`

@@ -383,6 +383,61 @@ fn a_host_of_every_herd_here_feeds_too_while_the_remote_authority_is_down() {
     fed_both(&desk, &out, NO_HOST);
 }
 
+/// A machine on the old form, whose authority at `url` can't tell which herds it publishes.
+fn on_the_old_form(url: &str) -> Machine {
+    let desk = Machine::new(&format!("host = \"desk\"\n[authority]\nurl = {url:?}\n"));
+    desk.pair("client.json", url);
+    desk
+}
+
+#[test]
+fn on_the_old_form_an_authority_that_cant_tell_whose_a_herd_is_leaves_feed_to_a_full_record() {
+    let url = hangs_up();
+    let desk = on_the_old_form(&url);
+    let _host = hosting(&desk, "keeps [authority] url");
+
+    let no_entry = desk.feed();
+    let unsure = json!({"url": url, "herds": {"alpha": {}}, "unsure": ["alpha"]});
+    fs::write(
+        desk.state().join("authority/grants.json"),
+        unsure.to_string(),
+    )
+    .unwrap();
+    let unsure = desk.feed();
+    desk.granted(&url, json!({"alpha": {}}));
+    let config = desk.config().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, "not toml").unwrap();
+    let unreadable = desk.feed();
+    fs::write(&config, text).unwrap();
+    assert!(desk.members().is_empty());
+    let full = desk.feed();
+
+    stopped_for_want_of_a_record(&no_entry);
+    stopped_for_want_of_a_record(&unsure);
+    assert_eq!(unreadable.status.code(), Some(1), "{unreadable:?}");
+    let said = format!("{unreadable:?}");
+    assert!(said.contains("config.toml"), "{said}");
+    let warning = "warning: names were checked on this machine, as the authority couldn't be asked";
+    fed_both(&desk, &full, warning);
+}
+
+#[test]
+fn on_the_old_form_a_feed_beside_an_older_loopherd_host_starts_nobody() {
+    let url = hangs_up();
+    let desk = on_the_old_form(&url);
+    desk.granted(&url, json!({"alpha": {}}));
+    let _host = hosting(&desk, "keeps [authority] url");
+    // One from before D510 wrote none on the old form.
+    fs::remove_file(desk.state().join("authority/host.json")).unwrap();
+
+    let out = desk.feed();
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(lines(&out)[0].contains("is an older one"), "{out:?}");
+    assert!(desk.members().is_empty());
+}
+
 /// Whether `out` is a feed that stopped as nothing here says which names are granted.
 fn stopped_for_want_of_a_record(out: &Output) {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -427,10 +482,15 @@ fn a_shared_herds_feed_beside_an_older_loopherd_host_starts_nobody() {
 
 /// Whether `out` is a feed that stopped at its first reserve, starting nobody.
 fn refused_to_feed(machine: &Machine, out: &Output) {
+    refused_to_feed_saying(machine, out, "reach");
+}
+
+/// [`refused_to_feed`], for the reason that starts with `why` and the authority's URL.
+fn refused_to_feed_saying(machine: &Machine, out: &Output, why: &str) {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let said = lines(out);
     assert!(
-        said[0].starts_with("error: 1: reserve pr-1: reach https://")
+        said[0].starts_with(&format!("error: 1: reserve pr-1: {why} https://"))
             && said[0].ends_with("check the authority is up; stopping"),
         "{said:?}"
     );

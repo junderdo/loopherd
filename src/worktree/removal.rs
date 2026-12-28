@@ -42,7 +42,10 @@ pub(super) fn remove(
                 Some(wait) => std::thread::sleep(*wait),
                 None => return Err(Held(held(path, &e)).into()),
             },
-            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("remove {}", crate::private_names::path(path)));
+            }
         }
     }
     Ok(aside::delete(path, &moved, &BACKOFF, delete, |e| {
@@ -90,7 +93,7 @@ fn unwritable_root(path: &Path, e: &std::io::Error) -> String {
     let root = path.parent().unwrap_or(path);
     format!(
         "{e}: no folder can be made in {} to move the clone aside before deleting it",
-        root.display()
+        crate::private_names::path(root)
     )
 }
 

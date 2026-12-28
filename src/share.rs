@@ -3,14 +3,16 @@
 
 pub mod command;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::config::{AuthoritySetting, Share};
+use crate::joined::Place;
 use crate::lock::Lock;
 use crate::report::Marks;
 
@@ -25,23 +27,91 @@ pub struct Sharing {
     pub key: [u8; 32],
     /// The device this machine publishes as there.
     pub device: String,
+    /// While `config.toml` has the old `[authority] url`, what stands for the
+    /// list it lacks.
+    pub hosted: Option<Arc<Hosting>>,
+}
+
+/// A `config.toml` with the old `[authority] url`, and the herds published
+/// from here already: they alone are shared, whole, until it is converted
+/// (D508 item 14).
+pub struct Hosting {
+    config: PathBuf,
+    url: String,
+    published: Mutex<BTreeSet<String>>,
+    /// The file's text while it neither hosts nor joins, and since when.
+    neither: Mutex<Option<(String, Instant)>>,
+}
+
+impl Hosting {
+    /// How long a file that names no authority holds still before it counts as
+    /// written so, not as caught while someone rewrites it.
+    const HELD_STILL: Duration = Duration::from_secs(2);
+
+    pub fn new(config: PathBuf, url: String, published: BTreeSet<String>) -> Hosting {
+        Hosting {
+            config,
+            url,
+            published: Mutex::new(published),
+            neither: Mutex::default(),
+        }
+    }
+
+    pub fn published(&self) -> BTreeSet<String> {
+        self.published.lock().unwrap().clone()
+    }
+
+    pub fn publish_only(&self, published: BTreeSet<String>) {
+        *self.published.lock().unwrap() = published;
+    }
+
+    /// Takes off `herd`, whose removal is about to be published or already is,
+    /// so that one made under its name is private.
+    pub fn forget(&self, herd: &str) {
+        self.published.lock().unwrap().remove(herd);
+    }
+
+    /// Whether the file has another form for good: it joins an authority, or
+    /// has held still without hosting on this one. Asked again and again.
+    pub fn over(&self) -> bool {
+        let mut neither = self.neither.lock().unwrap();
+        let text = std::fs::read_to_string(&self.config).unwrap_or_default();
+        match crate::config::read(&self.config).map(|file| file.authority) {
+            Ok(Some(AuthoritySetting::Joined(_))) => return true,
+            Ok(Some(AuthoritySetting::Hosts(url))) if url == self.url => *neither = None,
+            Err(_) => *neither = None,
+            Ok(_) => match &*neither {
+                Some((seen, since)) if *seen == text => {
+                    return since.elapsed() >= Hosting::HELD_STILL;
+                }
+                _ => *neither = Some((text, Instant::now())),
+            },
+        }
+        false
+    }
 }
 
 impl Sharing {
-    /// `[shared]` as it is now. Fails, so that nothing is published, while
-    /// `config.toml` can't be read or names another authority, and once this
-    /// machine is paired as another device.
+    /// `[shared]` as it is now, or what stands for it on the old form. Fails,
+    /// so that nothing is published, while `config.toml` can't be read, names
+    /// another authority or has the other form, and once this machine is
+    /// paired as another device.
     pub fn now(&self) -> Result<BTreeMap<String, Share>> {
         let config = self.config_dir.join("config.toml");
         let file = crate::config::read(&config)?;
-        match file.authority {
-            Some(AuthoritySetting::Joined(url)) if url == self.url => {}
-            _ => bail!(
+        let shares = match (file.authority, &self.hosted) {
+            (Some(AuthoritySetting::Joined(url)), None) if url == self.url => file.shared,
+            (Some(AuthoritySetting::Hosts(url)), Some(hosting)) if url == self.url => {
+                let published = hosting.published().into_iter();
+                published.map(|herd| (herd, Share::Whole)).collect()
+            }
+            (_, Some(_)) => bail!("{} no longer hosts on {}", config.display(), self.url),
+            (_, None) => bail!(
                 "{} no longer joins {}; restart `loopherd host`",
                 config.display(),
                 self.url
             ),
-        }
+        };
         if let Some(device) = crate::serve::paired_device(&self.config_dir)
             && device != self.device
         {
@@ -50,7 +120,21 @@ impl Sharing {
                 self.device
             );
         }
-        Ok(file.shared)
+        Ok(shares)
+    }
+
+    /// Whether what this was read from is gone, by [`Hosting::over`].
+    pub fn over(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|hosting| hosting.over())
+    }
+
+    /// This machine's place on that authority, every herd here private but these.
+    pub fn place(&self) -> Place {
+        let place = Place::of(&self.state, &self.config_dir, Some(&self.key));
+        match &self.hosted {
+            Some(hosting) => place.hosting(hosting.published()),
+            None => place,
+        }
     }
 
     /// Fails unless `herd` is shared now, read again so that a herd taken off
@@ -70,31 +154,6 @@ impl Sharing {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
-    }
-}
-
-/// A machine still on `[authority] url`, which publishes every herd here to
-/// that authority until `config.toml` says otherwise (D508 item 14).
-#[derive(Clone)]
-pub struct Hosted {
-    pub config_dir: PathBuf,
-    pub url: String,
-}
-
-impl Hosted {
-    /// Whether `config.toml` still says so. Fails while it can't be read, when
-    /// nothing is published.
-    pub fn now(&self) -> Result<bool> {
-        let hosted = crate::config::hosted_authority(&self.config_dir.join("config.toml"))?;
-        Ok(hosted.as_deref() == Some(&*self.url))
-    }
-
-    /// Fails unless [`Hosted::now`].
-    pub fn check(&self) -> Result<()> {
-        match self.now()? {
-            true => Ok(()),
-            false => bail!("config.toml no longer publishes every herd to {}", self.url),
-        }
     }
 }
 
@@ -123,6 +182,15 @@ impl HostFile {
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
+    }
+
+    /// Says what the same host shares through now, with no moment in between
+    /// when it says nothing.
+    pub fn rewrite(self, sharing: &Sharing) -> Result<HostFile> {
+        let written = HostFile::write(sharing)?;
+        // Dropped, it would remove what was just written.
+        std::mem::forget(self);
+        Ok(written)
     }
 }
 
