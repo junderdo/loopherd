@@ -79,7 +79,7 @@ impl Herds for FileHerds {
         let files = herd_files(self.dir()?)?;
         let stems = files.iter().filter_map(|f| f.file_stem());
         let names = stems.map(|s| s.to_string_lossy().into_owned());
-        let own = |herd: &String| self.place.as_ref().is_none_or(|p| p.is_private(herd));
+        let own = |herd: &String| self.place.as_ref().is_none_or(|p| p.is_own(herd));
         Ok(names.filter(own).collect())
     }
 
@@ -348,6 +348,13 @@ impl Herds for FileHerds {
             moved: vec![],
             _locks: [_all, _prompts, _file],
         }))
+    }
+
+    fn unfinished_rename(&self, old: &str) -> Result<Option<String>> {
+        let begun = Unfinished::read(self.dir()?)?;
+        Ok(begun
+            .filter(|begun| begun.old == old)
+            .map(|begun| begun.new))
     }
 }
 

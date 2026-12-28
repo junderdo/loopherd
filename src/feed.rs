@@ -1,5 +1,6 @@
 //! `loopherd feed`: fill a herd's free slots from its queue's source (D14).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -10,20 +11,23 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::ShepherdRecord;
 use crate::away::{Away, Wait, waiting_line};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
-use crate::herd::{AddRequest, Paths, Planned, Queue, holds_slot, lead_switches, members, queue};
+use crate::herd::{
+    AddRequest, BadParam, Paths, Planned, Queue, holds_slot, lead_switches, members, queue,
+};
 use crate::herdr::Herdr;
 use crate::host_loop::requests::{Done, Request, Unanswered};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
 use crate::lfs_lock::{LockServers, Taking, Wanted};
 
+use crate::private_names;
 use crate::process::{Procs, live};
 use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
 use crate::shell::{posix, posix_path, run_tree_within, snippet};
-use crate::spawn::{BLOCKED_EXIT, SpawnRequest, validate_name};
+use crate::spawn::{BLOCKED_EXIT, Checkout, SpawnRequest, validate_name};
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
-use crate::worktree::same_dir;
+use crate::worktree::{same_dir, worktree_path};
 
 /// Feed's exit code when every error was a malformed source line.
 pub const LINE_ERRORS_EXIT: i32 = 4;
@@ -208,7 +212,8 @@ pub fn feed(
     }
     let (output, notes) = run_source(&queue, req.command_timeout).context("source")?;
     if req.dry_run {
-        lines.extend(notes.lines().map(|note| format!("source: {note}")));
+        lines
+            .extend((notes.lines()).map(|note| format!("source: {}", private_names::quoted(note))));
     }
     let reaped = reap(herdr, ledger, paths, &queue, req, &mut lines, unsent)?;
     let mut errors = reaped.errors;
@@ -235,10 +240,12 @@ pub fn feed(
         if task.is_empty() || task.starts_with('#') {
             continue;
         }
+        // The source's own words, but for the lines below that need them as they are.
+        let shown = private_names::quoted(task);
         let (template, params) = match task_params(&queue, task) {
             Ok(p) => p,
             Err(e) => {
-                lines.push(format!("error: {task}: {e:#}"));
+                lines.push(format!("error: {shown}: {e:#}"));
                 errors += 1;
                 line_errors += 1;
                 continue;
@@ -258,17 +265,18 @@ pub fn feed(
         ) {
             Ok(r) => r,
             Err(e) => {
-                lines.push(format!("error: {task}: {e:#}"));
+                lines.push(format!("error: {shown}: {e:#}"));
                 errors += 1;
                 continue;
             }
         };
         let name = spawn_req.name.clone();
         if !taken.insert(name.clone()) {
-            lines.push(format!("skipped: exists {name}"));
+            lines.push(format!("skipped: exists {}", private_names::member(&name)));
             skipped += 1;
             continue;
         }
+        private_names::own_member(&name);
         if free == 0 {
             lines.push(format!("skipped: no slot {name}"));
             skipped += 1;
@@ -291,15 +299,16 @@ pub fn feed(
                     None => Ok(()),
                 });
             if let Err(e) = refusal {
-                lines.push(format!("error: {task}: {e:#}"));
+                lines.push(format!("error: {shown}: {e:#}"));
                 errors += 1;
                 continue;
             }
         }
         if let Some((worktree, user)) = worktree_in_use(&*ledger, &spawn_req, &reaped.retiring)? {
             lines.push(format!(
-                "skipped: {name}'s worktree {} is in use by {user}",
-                worktree.display()
+                "skipped: {name}'s worktree {} is in use by {}",
+                private_names::path(&worktree),
+                private_names::member(&user)
             ));
             skipped += 1;
             continue;
@@ -312,7 +321,7 @@ pub fn feed(
             }
             Ok(None) => {}
             Err(e) => {
-                lines.push(format!("error: {task}: lock waits: {e:#}"));
+                lines.push(format!("error: {shown}: lock waits: {e:#}"));
                 errors += 1;
                 continue;
             }
@@ -320,12 +329,12 @@ pub fn feed(
         let wanted = match wanted_locks(&queue, req, template, &card_params, &name) {
             Ok(Ok(wanted)) => wanted,
             Ok(Err(why)) => {
-                lines.push(format!("warning: {task}: {why}; skipped"));
+                lines.push(format!("warning: {shown}: {why}; skipped"));
                 skipped += 1;
                 continue;
             }
             Err(e) => {
-                lines.push(format!("error: {task}: locks: {e:#}"));
+                lines.push(format!("error: {shown}: locks: {e:#}"));
                 errors += 1;
                 continue;
             }
@@ -347,12 +356,12 @@ pub fn feed(
                     added += 1;
                 }
                 Ok(Some(why)) => {
-                    lines.push(format!("would not start: {task}: {why}"));
+                    lines.push(format!("would not start: {shown}: {why}"));
                     errors += 1;
                     free += 1;
                 }
                 Err(e) => {
-                    lines.push(format!("error: {task}: {e:#}; stopping"));
+                    lines.push(format!("error: {shown}: {e:#}; stopping"));
                     errors += 1;
                     code = 1;
                     break;
@@ -369,13 +378,14 @@ pub fn feed(
             match answer {
                 Ok((Reserved::Granted, _)) => {}
                 Ok((Reserved::HeldBy(host), _)) => {
+                    private_names::public(&host);
                     lines.push(format!("skipped {name}: reserved by {host}"));
                     skipped += 1;
                     free += 1;
                     continue;
                 }
                 Err(e) => {
-                    lines.push(format!("error: {task}: reserve {name}: {e:#}; stopping"));
+                    lines.push(format!("error: {shown}: reserve {name}: {e:#}; stopping"));
                     errors += 1;
                     code = 1;
                     break;
@@ -400,7 +410,7 @@ pub fn feed(
                 continue;
             }
             Err(e) => {
-                lines.push(take_failed(task, &e));
+                lines.push(take_failed(&shown, &e));
                 errors += 1;
                 free += 1;
                 continue;
@@ -451,12 +461,14 @@ pub fn feed(
                     .is_some()
                     || e.downcast_ref::<crate::trust::Untrusted>().is_some() =>
             {
-                lines.push(format!("not started: {task}: {}", e.root_cause()));
+                let why = shown_why(&spawn_req, &e.root_cause().to_string());
+                lines.push(format!("not started: {shown}: {why}"));
                 errors += 1;
                 free += 1;
             }
             Err(e) => {
-                lines.push(format!("error: {task}: {e:#}; stopping"));
+                let why = shown_why(&spawn_req, &format!("{e:#}"));
+                lines.push(format!("error: {shown}: {why}; stopping"));
                 errors += 1;
                 code = 1;
                 break;
@@ -698,7 +710,12 @@ fn wanted_locks(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let command = card.render(names, params, &req.herd, name)?;
-    let (text, _) = run_in_repo(&command, &queue.repo, req.command_timeout)?;
+    // The params are the source's own words.
+    let params: Vec<String> = (params.iter())
+        .map(|param| private_names::quoted(param).into_owned())
+        .collect();
+    let shown = card.render(names, &params, &req.herd, name)?;
+    let (text, _) = run_shown_as(&shown, &command, &queue.repo, req.command_timeout)?;
     match crate::lfs_lock::wanted_in(&text, &queue.repo) {
         Ok(Wanted::Nothing) => Ok(Ok(vec![])),
         Ok(Wanted::Paths(paths)) => Ok(Ok(paths)),
@@ -1666,8 +1683,9 @@ fn interrupted(
     unsent: &mut Unsent,
 ) -> Result<()> {
     let name = &member.name;
+    let shown = private_names::member(name);
     if req.dry_run {
-        lines.push(format!("would note after_merge {name}: interrupted"));
+        lines.push(format!("would note after_merge {shown}: interrupted"));
         return Ok(());
     }
     let pending = Some(AfterMerge::Pending { owner });
@@ -1683,7 +1701,7 @@ fn interrupted(
         })
         .context("ledger")?;
     if claimed {
-        lines.push(format!("after_merge {name}: interrupted"));
+        lines.push(format!("after_merge {shown}: interrupted"));
         let text = format!(
             "after_merge interrupted: {why}; check what ran and finish its commands by hand"
         );
@@ -1718,8 +1736,8 @@ pub fn abandon(
     };
     for member in &members {
         if let Err(e) = interrupted(ledger, req, member, req.owner, why, &mut lines, unsent) {
-            let name = &member.name;
-            lines.push(format!("warning: {name}: {e:#}; after_merge left pending"));
+            let (name, why) = failed_for(&member.name, &e);
+            lines.push(format!("warning: {name}: {why}; after_merge left pending"));
         }
     }
     unsent
@@ -1773,8 +1791,20 @@ fn note(
     }
     let entry = Entry::new(SystemTime::now(), Body::Note { text: text.into() });
     if let Err(e) = req.mailboxes.append(name, &entry) {
-        lines.push(format!("warning: note to {name}'s mailbox: {e:#}"));
+        let (name, why) = failed_for(name, &e);
+        lines.push(format!("warning: note to {name}'s mailbox: {why}"));
     }
+}
+
+/// `name` and `e`, a failure to write what is kept of that member, as a line
+/// shows them. An answer leaves `e` out for a private one, whose name it may hold.
+fn failed_for<'a>(name: &'a str, e: &anyhow::Error) -> (Cow<'a, str>, String) {
+    let shown = private_names::member(name);
+    let why = match shown == name {
+        true => format!("{e:#}"),
+        false => "it failed".into(),
+    };
+    (shown, why)
 }
 
 /// after_merge work `feed` recorded under its lock, for [`run_after_merge`].
@@ -2007,7 +2037,7 @@ fn failure(output: &Output) -> String {
     };
     match String::from_utf8_lossy(&output.stderr).trim() {
         "" => status,
-        stderr => format!("{status}: {stderr}"),
+        stderr => format!("{status}: {}", private_names::quoted(stderr)),
     }
 }
 
@@ -2021,7 +2051,8 @@ fn task_params<'q>(queue: &'q Queue, task: &str) -> Result<(&'q str, Vec<String>
         queue.templates.get_key_value(word).with_context(|| {
             let known: Vec<&str> = queue.templates.keys().map(String::as_str).collect();
             format!(
-                "the queue has no template {word} (it has: {})",
+                "the queue has no template {} (it has: {})",
+                private_names::quoted(word),
                 known.join(", ")
             )
         })?
@@ -2071,9 +2102,32 @@ fn task_request(
             sandbox,
             requester: None,
         },
-    )?;
-    validate_name(&request.name).context(BadName)?;
+    )
+    .map_err(|e| match e.downcast::<BadParam>() {
+        // The value is the source's own word, not one a sender typed.
+        Ok(mut bad) => {
+            bad.value = private_names::quoted(&bad.value).into_owned();
+            bad.into()
+        }
+        Err(e) => e,
+    })?;
+    // A name with a cut in it is as bad, and what's said of it holds no private one.
+    validate_name(&request.name)
+        .or_else(|_| validate_name(&private_names::quoted(&request.name)))
+        .context(BadName)?;
     Ok(request)
+}
+
+/// `why` `request` can't start, with the worktree its task's words name as an answer may show it.
+fn shown_why(request: &SpawnRequest, why: &str) -> String {
+    let (Some(Checkout::Branch(slug)) | Some(Checkout::Detached(slug))) = &request.worktree else {
+        return why.into();
+    };
+    let worktree = worktree_path(&request.repo, slug);
+    why.replace(
+        &worktree.display().to_string(),
+        &private_names::path(&worktree),
+    )
 }
 
 /// Marks the error for a task whose member name breaks the name rule.
@@ -2098,20 +2152,30 @@ pub(crate) fn run_in_repo(
     repo: &Path,
     timeout: Duration,
 ) -> Result<(String, String)> {
+    run_shown_as(command, command, repo, timeout)
+}
+
+/// [`run_in_repo`], whose failure names `command` as `shown`.
+fn run_shown_as(
+    shown: &str,
+    command: &str,
+    repo: &Path,
+    timeout: Duration,
+) -> Result<(String, String)> {
     let output = snippet(command)
         .and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout))
         .with_context(|| format!("run in {}", repo.display()))?
         .with_context(|| {
             format!(
-                "{command:?} timed out after {}",
+                "{shown:?} timed out after {}",
                 humantime::format_duration(timeout)
             )
         })?;
     if !output.status.success() {
-        let failed = format!("{command:?} failed ({})", output.status);
+        let failed = format!("{shown:?} failed ({})", output.status);
         match String::from_utf8_lossy(&output.stderr).trim() {
             "" => bail!(failed),
-            stderr => bail!("{failed}: {stderr}"),
+            stderr => bail!("{failed}: {}", private_names::quoted(stderr)),
         }
     }
     Ok((
@@ -2226,7 +2290,6 @@ mod tests {
     use crate::lfs_lock::LockServer;
     use crate::lfs_lock::fake::{FakeLfs, FakeUser};
     use crate::process::FakeProcs;
-    use crate::spawn::Checkout;
 
     /// The process each test feed runs as, live in [`LIVE`].
     const OWNER: Process = Process { pid: 7, start: 70 };
@@ -7908,6 +7971,85 @@ mod tests {
             "after_merge zpr-1: not run: `scripts/install` needs the install switch, off in prs's [lead]"
         );
         assert_eq!(setup.read("log"), None);
+    }
+
+    /// What [`feed`] and [`abandon`] say while they make an answer, before
+    /// [`told`](private_names::Answer::told) looks it over. `topsecret` is a
+    /// private herd and `zpr-one` its member.
+    #[test]
+    fn a_feeds_own_lines_mark_each_private_name_they_hold() {
+        let setup = Setup::with_template("cat tasks", 9, "branch = \"{number}\"\n");
+        setup.tasks("one\nx\n");
+        let repo = setup.repo.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        crate::lfs_lock::fake::commit_files(&repo, &[("tasks", "one\nx\n")]);
+        let herd = setup.config.path().join("herds/prs.toml");
+        let own = setup.repo.path().display().to_string();
+        let text = fs::read_to_string(&herd).unwrap();
+        let text = text.replace(&own, &repo.display().to_string());
+        fs::write(&herd, text).unwrap();
+        let theirs = setup.repo.path().join("topsecret/x");
+        let add = ["worktree", "add", "--quiet", "-b", "x"];
+        let at = theirs.to_str().unwrap();
+        crate::worktree::testing::git(&repo, &[&add[..], &[at]].concat()).unwrap();
+
+        // No mailbox can be written under a file.
+        fs::write(setup.config.path().join("reports"), "").unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(machine.path(), "topsecret", "zpr-one", "");
+        let private = AgentRecord {
+            repo: repo.clone(),
+            worktree: Some(theirs),
+            after_merge: Some(AfterMerge::Pending { owner: OWNER }),
+            ..member("zpr-one", Some("topsecret"), false)
+        };
+        let mut ledger = ledger(&[private]);
+        let dry = setup.request(true, None);
+        let live = setup.request(false, None);
+        let unsent = &mut Unsent::default();
+
+        let said = private_names::answering(&answer, || {
+            let mut said = setup.feed(&herdr(), &mut ledger, true).unwrap().lines;
+            said.extend(abandon(&mut ledger, &dry, "boom", unsent));
+            let mut stuck = crate::ledger::NoUpdate(ledger.clone());
+            said.extend(abandon(&mut stuck, &live, "boom", unsent));
+            said.extend(abandon(&mut ledger, &live, "boom", unsent));
+            said
+        });
+
+        let shown = setup.repo.path().join("[private]/x");
+        assert_eq!(said[0], "skipped: exists [private]");
+        assert_eq!(
+            said[1],
+            format!(
+                "skipped: zpr-x's worktree {} is in use by [private]",
+                shown.display()
+            )
+        );
+        assert_eq!(said[3], "would note after_merge [private]: interrupted");
+        assert_eq!(
+            said[4..],
+            [
+                "warning: [private]: it failed; after_merge left pending",
+                "after_merge [private]: interrupted",
+                "warning: note to [private]'s mailbox: it failed",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_names_the_host_that_reserved_a_name_whatever_a_private_herd_is_called() {
+        let setup = Setup::new("echo 1", 1);
+        let machine = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(machine.path(), "tower-2", "bobby", "");
+        let authority = Reservations::holding(&[("zpr-1", "tower-2")]);
+
+        let fed = private_names::answering(&answer, || {
+            setup.feed_reserving(&herdr(), &mut ledger(&[]), false, &authority)
+        });
+
+        let said = answer.told(&fed.lines[0]);
+        assert_eq!(said, "skipped zpr-1: reserved by tower-2");
     }
 
     #[test]

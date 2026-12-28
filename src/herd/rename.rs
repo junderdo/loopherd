@@ -22,7 +22,8 @@ type Undo<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
 /// changing nothing, while any member is not retired or may still be open,
 /// as [`super::remove`] does, or when `new` can't name the herd or already
 /// names one; a failure partway undoes what was done, and a rerun finishes
-/// one interrupted partway. Never touches
+/// one interrupted partway. Runs `moving` once nothing is left to refuse,
+/// before the first file moves. Never touches
 /// worktrees, branches, tabs or a task tracker.
 pub fn rename(
     paths: &Paths,
@@ -31,6 +32,7 @@ pub fn rename(
     stores: &dyn Authority,
     old: &str,
     new: &str,
+    moving: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<String>> {
     if !herd_log::is_name(new) {
         bail!("refused: {new:?} is not a herd name");
@@ -75,6 +77,9 @@ pub fn rename(
                 handoffs.rename(from, to, Step::Check)?;
             }
             gates.rename(old, new, Step::Check)?;
+        }
+        moving()?;
+        if !resumed {
             begun = true;
             renaming.begin()?;
         }
@@ -331,6 +336,7 @@ mod tests {
                 &stores,
                 old,
                 new,
+                &|| Ok(()),
             )
         }
 
@@ -686,7 +692,16 @@ mod tests {
         let entries = stores.ledger().entries().unwrap();
         let mut ledger = FailsToSave(crate::ledger::MemLedger(entries, vec![]));
         let paths = Paths::under(s.dir.path());
-        let err = rename(&paths, &s.herdr, &mut ledger, &stores, "old", "new").unwrap_err();
+        let err = rename(
+            &paths,
+            &s.herdr,
+            &mut ledger,
+            &stores,
+            "old",
+            "new",
+            &|| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(format!("{err:#}"), "nothing was renamed: ledger: disk full");
     }
 
@@ -832,7 +847,15 @@ mod tests {
             let (stores, mut ledger) = (interrupted(), interrupted());
             let paths = Paths::under(self.dir.path());
             let run = std::panic::AssertUnwindSafe(|| {
-                rename(&paths, &self.herdr, &mut ledger, &stores, "old", "new")
+                rename(
+                    &paths,
+                    &self.herdr,
+                    &mut ledger,
+                    &stores,
+                    "old",
+                    "new",
+                    &|| Ok(()),
+                )
             });
             assert!(std::panic::catch_unwind(run).is_err(), "{at:?}");
         }
@@ -892,7 +915,16 @@ mod tests {
         let mut ledger = FailsToSave(crate::ledger::MemLedger(entries, vec![]));
         let paths = Paths::under(s.dir.path());
 
-        let err = rename(&paths, &s.herdr, &mut ledger, &stores, "old", "new").unwrap_err();
+        let err = rename(
+            &paths,
+            &s.herdr,
+            &mut ledger,
+            &stores,
+            "old",
+            "new",
+            &|| Ok(()),
+        )
+        .unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),

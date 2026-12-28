@@ -29,7 +29,8 @@ pub struct Malformed {
 
 impl std::fmt::Display for Malformed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "malformed locks line: {}", self.line)
+        let line = crate::private_names::quoted(&self.line);
+        write!(f, "malformed locks line: {line}")
     }
 }
 
@@ -82,7 +83,7 @@ impl std::fmt::Display for Unlockable {
         write!(
             f,
             "{} names no path .gitattributes marks lockable",
-            self.entry
+            crate::private_names::quoted(&self.entry)
         )
     }
 }
@@ -675,7 +676,8 @@ pub struct Refusal {
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{} is held by {}", self.path, self.holder)?;
+        let holder = crate::private_names::holder(&self.holder);
+        write!(f, "{} is held by {holder}", self.path)?;
         if !self.since.is_empty() {
             write!(f, " since {}", self.since)?;
         }
@@ -844,7 +846,10 @@ fn maybe_granted(server: &dyn LockServer, path: &str, lock: &ServerLock) -> Opti
     let owner = match server.ours() {
         Ok(ours) if ours.iter().any(|l| l.id == lock.id) => "this git user's".to_string(),
         Ok(_) => return None,
-        Err(e) => format!("{}'s, perhaps this git user's ({e:#})", lock.owner),
+        Err(e) => format!(
+            "{}'s, perhaps this git user's ({e:#})",
+            crate::private_names::quoted(&lock.owner)
+        ),
     };
     Some(format!(
         "{path} now has lock {id}, {owner}, with no ledger entry: unless another machine \
@@ -1740,6 +1745,27 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + NOW
+    }
+
+    #[test]
+    fn a_lock_whose_owner_cant_be_checked_names_nothing_private_in_an_answer() {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+        let server = FakeLfs::new("https://git.example/app");
+        server.fail_ours();
+        let lock = ServerLock {
+            id: "L1".into(),
+            path: "a".into(),
+            owner: "machine".into(),
+            locked_at: String::new(),
+        };
+
+        let said = crate::private_names::answering(&answer, || {
+            maybe_granted(&server.as_user("me"), "a", &lock).unwrap()
+        });
+
+        let owner = "a now has lock L1, [private]'s, perhaps this git user's";
+        assert!(said.starts_with(owner), "{said}");
     }
 
     #[test]

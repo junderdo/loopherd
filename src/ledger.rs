@@ -574,8 +574,8 @@ pub enum Only {
 impl Only {
     fn gives(&self, record: &AgentRecord) -> bool {
         match self {
-            Only::Private(place) => place.is_private_member(record),
-            Only::Followed(place) => !place.is_private_member(record),
+            Only::Private(place) => place.is_own_member(record),
+            Only::Followed(place) => !place.is_own_member(record),
         }
     }
 }
@@ -633,7 +633,7 @@ impl FileLedger {
         let (Some(place), Some(held)) = (place, entries.get(name)) else {
             return Ok(());
         };
-        let private = |herd: Option<&str>| herd.is_none_or(|herd| place.is_private(herd));
+        let private = |herd: Option<&str>| herd.is_none_or(|herd| place.is_own(herd));
         let mut runs = held.earlier.iter().chain([held]);
         let Some(run) = runs.find(|r| private(r.herd.as_deref()) != private(herd)) else {
             return Ok(());

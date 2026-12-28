@@ -247,7 +247,8 @@ opens only `/v1/phone/`, is refused as on every other path.
 - An authority without the path answers 404 `not_found`, and the host uses
   its own `devices.json`, as before this path existed.
 
-A host on a remote authority (`[authority] url`) resolves a herd's `keeper`
+A host on a remote authority (one with herds in `[shared]`, or an older
+`[authority] url`) resolves a herd's `keeper`
 and `{requested_by}` from this list, and counts its people for `doctor`. It
 reads the list when a command needs it, at most once per command, watch or
 request, waiting at most 5 s to connect to each address and 5 s for each
@@ -404,6 +405,15 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
 - **A host on a remote authority** (D334): `loopherd host` does the same as
   a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
   device name it paired as.
+- **Shared herds** (D508). A host on a remote authority publishes, and runs
+  requests for, only the herds defined there that `config.toml`'s `[shared]`
+  lists, read again on each pass. It appends nothing to any other log, not even
+  one it published before: no event, no `herd.removed`, no `request.done`.
+  Requests a log already held when its herd was listed never run. With a time
+  as the herd's entry, the host leaves out members retired before it, with
+  their mailboxes and marks, and gate runs that ended before it. It appends
+  a pause before the members. `herd remove` and `herd rename` append the old
+  name's `herd.removed`.
 - **Whose herds.** A writer publishes the herds defined on its machine, and
   every other herd with a log, so a herd removed there is published as
   removed, except another writer's. A herd is the writer's whose `adopt-<n>`
@@ -623,8 +633,8 @@ request's `actor.device`, so a device reserves only for itself.
   earlier of its own clock and the authority's `now`, and leaves one whose
   `at` is ahead of that (D483).
 - **Feed.** On a herd with an authority (`config.toml`'s `authority` set,
-  and not `"embedded"`, and the herd not one of a joined machine's own, which
-  are private and reserve nothing, D508), feed reserves each name once its slot and lock
+  and not `"embedded"`, and the herd not a private one, which reserves
+  nothing, D508), feed reserves each name once its slot and lock
   checks pass and before it takes the card's Git LFS locks. The herd's
   host reserves through its loopback device, and a host on a remote
   authority through its pairing. A refused name is `skipped <name>:

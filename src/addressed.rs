@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::away::{Away, HostedHerd, Unreached, Wait, wait_body};
 use crate::broker::{Clearing, ELSEWHERE_WAIT, Elsewhere, Unrecorded};
+use crate::config::AuthoritySetting;
 use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
@@ -168,6 +169,88 @@ impl Elsewhere for Addressed {
         let pairing = (self.pairing)()?;
         clear_in(&pairing.log, &pairing.device, member, (self.clock)())
             .with_context(|| format!("clear it in {}; {}", pairing.url, self.unreached))
+    }
+}
+
+/// How a machine with herds of its own reaches the authority it publishes
+/// some to: only for a herd it shares when asked, by `config.toml` as it is
+/// then, since a broker runs on while its herd is shared. A private herd
+/// reaches none, not even by name (D508).
+pub struct OwnHerds {
+    config: PathBuf,
+    shared: Addressed,
+}
+
+impl OwnHerds {
+    pub fn new(config: PathBuf, label: String) -> Self {
+        let shared = Addressed::paired(config.clone(), label);
+        OwnHerds { config, shared }
+    }
+
+    /// Whether this machine publishes `herd`.
+    pub fn shares(config: &Path, herd: &str) -> Result<bool> {
+        let file = crate::config::read(&config.join("config.toml"))?;
+        Ok(match file.authority {
+            Some(AuthoritySetting::Hosts(_)) => true,
+            Some(AuthoritySetting::Joined(_)) => file.shared.contains_key(herd),
+            _ => false,
+        })
+    }
+
+    fn reaches(&self, herd: &str) -> Result<bool> {
+        OwnHerds::shares(&self.config, herd)
+    }
+}
+
+impl Elsewhere for OwnHerds {
+    fn label(&self) -> &str {
+        self.shared.label()
+    }
+
+    fn serves(&self) -> bool {
+        false
+    }
+
+    fn send(&self, herd: &str, host: &str, request: &Request, wait: Duration) -> Result<Done> {
+        match self.reaches(herd)? {
+            true => self.shared.send(herd, host, request, wait),
+            false => bail!("herd {herd} is private to this machine, so {host} can't be reached"),
+        }
+    }
+
+    fn away(&self, herd: &str) -> Result<Away> {
+        match self.reaches(herd)? {
+            true => self.shared.away(herd),
+            false => Ok(Away::default()),
+        }
+    }
+
+    fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+        match self.reaches(herd)? {
+            true => self.shared.set_waiting(herd, member, wait),
+            false => Ok(()),
+        }
+    }
+
+    /// Asked for by name alone, which only a machine that shares a herd sends.
+    fn clear_reservations(&self, member: &str) -> Result<Vec<Unrecorded>> {
+        match crate::config::publishing_authority(&self.config.join("config.toml"))? {
+            Some(_) => self.shared.clear_reservations(member),
+            None => Ok(vec![]),
+        }
+    }
+}
+
+impl Reserve for OwnHerds {
+    fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
+        let shared = self
+            .reaches(herd)
+            .context("feed can't tell where to reserve names")?;
+        match shared {
+            true => self.shared.reserve(herd, member, card),
+            // Nobody else starts its members.
+            false => Ok((Reserved::Granted, CheckedBy::Authority)),
+        }
     }
 }
 

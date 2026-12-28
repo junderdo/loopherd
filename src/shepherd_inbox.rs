@@ -36,13 +36,34 @@ pub type Connect = dyn Fn() -> Result<Connection> + Send + Sync;
 
 type Waiting = Mutex<BTreeMap<String, Vec<Message>>>;
 
+/// Whether a herd's log is asked for at an authority.
+pub type Asks = dyn Fn(&str) -> bool + Send + Sync;
+
+/// Where messages are claimed, and for which herds.
+#[derive(Clone)]
+pub struct Route {
+    pub connect: Arc<Connect>,
+    /// Where each shepherd's claims not printed yet are kept, a folder for each authority.
+    pub dir: PathBuf,
+    /// The others aren't asked for, not even by name.
+    pub asks: Arc<Asks>,
+}
+
+/// Where to claim now; `None` while that can't be told.
+type Routes = dyn Fn() -> Result<Option<Route>> + Send;
+
 pub struct Inbox {
-    connect: Arc<Connect>,
-    /// Where each shepherd's claims not printed yet are kept.
-    dir: PathBuf,
+    /// Asked at each claim, as a machine may share its first herd while its watch runs.
+    route: Box<Routes>,
+    at: RefCell<Option<Desk>>,
+}
+
+/// What an inbox holds of one authority's messages.
+struct Desk {
+    route: Route,
     waiting: Arc<Waiting>,
-    followed: RefCell<BTreeSet<String>>,
-    claims: RefCell<Option<Claims>>,
+    followed: BTreeSet<String>,
+    claims: Option<Claims>,
 }
 
 /// One shepherd's claims on this machine.
@@ -103,12 +124,17 @@ impl Printed {
 
 impl Inbox {
     pub fn new(connect: Arc<Connect>, dir: PathBuf) -> Self {
+        let asks: Arc<Asks> = Arc::new(|_: &str| true);
+        let route = Route { connect, dir, asks };
+        Inbox::routed(move || Ok(Some(route.clone())))
+    }
+
+    /// An inbox that goes where `route` says when it claims, and claims
+    /// nothing while that is nowhere.
+    pub fn routed(route: impl Fn() -> Result<Option<Route>> + Send + 'static) -> Self {
         Inbox {
-            connect,
-            dir,
-            waiting: Arc::default(),
-            followed: RefCell::default(),
-            claims: RefCell::default(),
+            route: Box::new(route),
+            at: RefCell::default(),
         }
     }
 
@@ -116,30 +142,60 @@ impl Inbox {
     /// `None` when nothing new was granted. A message still unanswered is
     /// asked about again on a later call.
     pub fn claim(&self, shepherd: &str, herds: &[String]) -> Result<Option<Claimed>> {
-        for herd in herds {
+        let Some(route) = (self.route)()? else {
+            return Ok(None);
+        };
+        let mut at = self.at.borrow_mut();
+        // Dropping the desk before ends its follows, so none goes on at the new authority.
+        let kept = at.take().filter(|desk| desk.route.dir == route.dir);
+        let desk = at.insert(match kept {
+            Some(desk) => Desk { route, ..desk },
+            None => Desk::new(route),
+        });
+        desk.claim(shepherd, herds)
+    }
+}
+
+impl Desk {
+    fn new(route: Route) -> Desk {
+        Desk {
+            route,
+            waiting: Arc::default(),
+            followed: BTreeSet::new(),
+            claims: None,
+        }
+    }
+
+    fn claim(&mut self, shepherd: &str, herds: &[String]) -> Result<Option<Claimed>> {
+        let asks = self.route.asks.clone();
+        let herds: Vec<String> = herds.iter().filter(|h| asks(h)).cloned().collect();
+        for herd in &herds {
             self.follow(herd);
         }
-        let mut claims = self.claims.borrow_mut();
-        if claims.is_none() {
+        if self.claims.is_none() {
             // Most machines serve no authority, so nothing is written until there is something to claim.
-            let left = claims_file(&self.dir, shepherd).exists();
+            let left = claims_file(&self.route.dir, shepherd).exists();
             if !left && self.waiting.lock().unwrap().values().all(Vec::is_empty) {
                 return Ok(None);
             }
-            *claims = Claims::open(&self.dir, shepherd)?;
+            self.claims = Claims::open(&self.route.dir, shepherd)?;
         }
-        let Some(claims) = claims.as_mut() else {
+        let Some(claims) = &self.claims else {
             return Ok(None);
         };
-        let new = self.unclaimed(claims, herds);
+        let new = self.unclaimed(claims, &herds);
         let due = claims.next_try.is_none_or(|at| Instant::now() >= at);
-        let unanswered = (claims.unprinted.lock().unwrap().iter()).any(|c| !c.granted);
+        let unanswered =
+            (claims.unprinted.lock().unwrap().iter()).any(|c| !c.granted && asks(&c.herd));
         if new.is_empty() && !(due && unanswered) {
             return Ok(None);
         }
-        let connection = (self.connect)()?;
+        let connection = (self.route.connect)()?;
+        let Some(claims) = &mut self.claims else {
+            return Ok(None);
+        };
         claims.add(new, &connection.device)?;
-        claims.ask(&connection, herds)
+        claims.ask(&connection, &herds, &*asks)
     }
 
     fn unclaimed(&self, claims: &Claims, herds: &[String]) -> Vec<(String, Message)> {
@@ -164,16 +220,20 @@ impl Inbox {
     }
 
     /// Keeps `herd`'s waiting messages up to date from its own thread, since a follow blocks.
-    fn follow(&self, herd: &str) {
-        if !self.followed.borrow_mut().insert(herd.to_string()) {
+    fn follow(&mut self, herd: &str) {
+        if !self.followed.insert(herd.to_string()) {
             return;
         }
-        let (connect, herd) = (self.connect.clone(), herd.to_string());
+        let Route { connect, asks, .. } = self.route.clone();
+        let herd = herd.to_string();
         let waiting = Arc::downgrade(&self.waiting);
         std::thread::spawn(move || {
             while waiting.strong_count() > 0 {
-                // No authority up to follow is the usual state of a machine that serves none.
-                let _ = follow_once(&connect, &herd, &waiting);
+                // It may have been taken off the shared herds since the last connection.
+                if asks(&herd) {
+                    // No authority up to follow is the usual state of a machine that serves none.
+                    let _ = follow_once(&connect, &herd, &waiting);
+                }
                 std::thread::sleep(RECONNECT);
             }
         });
@@ -253,13 +313,20 @@ impl Claims {
     /// Asks for each claim not granted yet, returning the ones granted now in
     /// the order they were sent, each after what came before it in the thread
     /// of `herds`, the shepherd's. A claim that can't be settled ends the
-    /// round, which waits out only one answer, and goes last in the next.
-    fn ask(&mut self, connection: &Connection, herds: &[String]) -> Result<Option<Claimed>> {
+    /// round, which waits out only one answer, and goes last in the next. One
+    /// of a herd `asks` leaves out stays as it is.
+    fn ask(
+        &mut self,
+        connection: &Connection,
+        herds: &[String],
+        asks: &Asks,
+    ) -> Result<Option<Claimed>> {
         let mut granted = vec![];
         let mut dropped = vec![];
         let mut unsettled = None;
         let mut unprinted = self.unprinted.lock().unwrap();
-        for claim in unprinted.iter_mut().filter(|c| !c.granted) {
+        let asked = |c: &&mut Claim| !c.granted && asks(&c.herd);
+        for claim in unprinted.iter_mut().filter(asked) {
             let request = Request::ShepherdClaim {
                 message: claim.message.seq,
                 shepherd: self.shepherd.clone(),
@@ -698,6 +765,59 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_running_when_the_first_herd_is_shared_asks_the_authority_for_that_one_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let served = Served::new();
+        let seq = served.sent("alpha", "feed it");
+        let asked: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+        let shared = Arc::new(AtomicBool::new(false));
+        let Route { connect, dir, .. } = (served.inbox("desk").route)().unwrap().unwrap();
+        let (table, told) = (shared.clone(), asked.clone());
+        let inbox = Inbox::routed(move || {
+            let to_serve = !table.load(Ordering::SeqCst);
+            let (connect, told) = (connect.clone(), told.clone());
+            let connect = move || {
+                anyhow::ensure!(!to_serve, "no serve runs here");
+                let connection = connect()?;
+                let (inner, told) = (connection.log, told.clone());
+                // Leaked, as a test's log outlives the threads that follow it.
+                let inner: &'static Arc<dyn HerdLog> = Box::leak(Box::new(inner));
+                let log = crate::test_fakes::ToldLog {
+                    inner: &**inner,
+                    appended: Box::new(|_, _| {}),
+                    asked: Box::new(move |herd| told.lock().unwrap().extend([herd.to_string()])),
+                };
+                Ok(Connection {
+                    log: Arc::new(log),
+                    ..connection
+                })
+            };
+            Ok(Some(Route {
+                connect: Arc::new(connect),
+                dir: dir.join(if to_serve { "own" } else { "remote" }),
+                asks: Arc::new(move |herd: &str| to_serve || herd == "alpha"),
+            }))
+        });
+        let herds = ["alpha", "delta"];
+        assert_eq!(
+            claimed(&inbox, "shepherd", &herds, true),
+            Vec::<String>::new()
+        );
+
+        shared.store(true, Ordering::SeqCst);
+        let lines = served.answering(|| claimed_until(&inbox, &herds, |lines| !lines.is_empty()));
+
+        assert_eq!(lines, [line("alpha", seq, "feed it")]);
+        // Past when a follow begun before the share would connect again.
+        std::thread::sleep(RECONNECT + Duration::from_millis(500));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            BTreeSet::from(["alpha".to_string()])
+        );
+    }
+
+    #[test]
     fn a_second_watch_of_one_shepherd_on_a_machine_claims_nothing_while_the_first_runs() {
         let served = Served::new();
         served.sent("alpha", "feed it");
@@ -728,6 +848,11 @@ mod tests {
         assert!(!served.dir.path().join("claims").exists());
     }
 
+    /// Where `inbox` keeps the default shepherd's claims.
+    fn kept_in(inbox: &Inbox) -> PathBuf {
+        claims_file(&(inbox.route)().unwrap().unwrap().dir, "shepherd")
+    }
+
     /// Keeps a claim of `alpha`'s `message` as `device`'s watch does once it
     /// has sent it, unanswered; returns its request's `seq`.
     fn sent_unheard(served: &Served, device: &str, message: u64) -> u64 {
@@ -740,17 +865,14 @@ mod tests {
             granted: false,
             printed: false,
         };
-        std::fs::create_dir_all(&inbox.dir).unwrap();
-        store(
-            &claims_file(&inbox.dir, "shepherd"),
-            std::slice::from_ref(&claim),
-        )
-        .unwrap();
+        let Route { connect, dir, .. } = (inbox.route)().unwrap().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        store(&claims_file(&dir, "shepherd"), std::slice::from_ref(&claim)).unwrap();
         let request = Request::ShepherdClaim {
             message,
             shepherd: "shepherd".into(),
         };
-        let log = (inbox.connect)().unwrap().log;
+        let log = connect().unwrap().log;
         log.append("alpha", &claim.write_id, request.body())
             .unwrap();
         served.log.snapshot("alpha").unwrap().cursor
@@ -793,7 +915,7 @@ mod tests {
     /// What `device`'s next watch prints of `alpha` until it keeps no claim.
     fn settled(served: &Served, device: &str) -> Vec<String> {
         let inbox = served.inbox(device);
-        let file = claims_file(&inbox.dir, "shepherd");
+        let file = kept_in(&inbox);
         let kept = || std::fs::read_to_string(&file).unwrap();
         let lines = claimed_until(&inbox, &["alpha"], |_| kept() == "[]");
         assert_eq!(kept(), "[]", "a claim is still kept");
@@ -870,7 +992,7 @@ mod tests {
         let herds = ["alpha".to_string(), "omega".to_string()];
         let until = Instant::now() + Duration::from_secs(20);
         let kept = || -> Vec<Claim> {
-            let text = std::fs::read_to_string(claims_file(&desk.dir, "shepherd"));
+            let text = std::fs::read_to_string(kept_in(&desk));
             text.map_or(vec![], |text| serde_json::from_str(&text).unwrap())
         };
         let sent_anew = || kept().into_iter().find(|c| !c.earlier.is_empty());
@@ -907,7 +1029,7 @@ mod tests {
         let seq = served.sent("alpha", "feed it");
         let request = sent_unheard(&served, "desk", seq);
         answered_and_compacted(&served, request);
-        let file = claims_file(&served.inbox("desk").dir, "shepherd");
+        let file = kept_in(&served.inbox("desk"));
         let kept = std::fs::read_to_string(&file).unwrap();
         let mut kept: Vec<Claim> = serde_json::from_str(&kept).unwrap();
         kept[0].earlier = vec![request];

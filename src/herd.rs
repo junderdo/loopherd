@@ -1029,6 +1029,27 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     Ok(planned.asked_by(&asker))
 }
 
+/// A param's value that a name, branch or worktree can't hold.
+#[derive(Debug)]
+pub struct BadParam {
+    template: String,
+    key: String,
+    pub value: String,
+}
+
+impl std::fmt::Display for BadParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "template {}: param {} is {:?}; a param in a name, branch or worktree \
+             must match [A-Za-z0-9][A-Za-z0-9._-]* without \"..\"",
+            self.template, self.key, self.value
+        )
+    }
+}
+
+impl std::error::Error for BadParam {}
+
 /// What `req` would spawn, from the named herd file alone.
 pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
     let herd = load(paths, &req.herd).context("herd")?;
@@ -1066,11 +1087,11 @@ pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
                 .flatten()
                 .any(|pattern| pattern.uses(key));
         if reaches_a_path && !is_plain_word(value) {
-            bail!(
-                "template {}: param {key} is {value:?}; a param in a name, branch or worktree \
-                 must match [A-Za-z0-9][A-Za-z0-9._-]* without \"..\"",
-                req.template
-            );
+            bail!(BadParam {
+                template: req.template.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            });
         }
     }
     let mut values: HashMap<&str, &str> = params
@@ -1349,16 +1370,26 @@ pub fn repo(paths: &Paths, herd: &str) -> Result<PathBuf> {
 /// its worktrees.
 pub fn local_repos(paths: &Paths) -> Vec<PathBuf> {
     let local = crate::config::read(&config_file(paths)).unwrap_or_default();
-    let with_worktrees = |repo: &String| {
-        let repo = expand_home(repo, &paths.home);
-        let beside = crate::worktree::worktree_path(&repo, "x");
-        beside
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .chain([repo])
-    };
-    local.repos.values().flat_map(with_worktrees).collect()
+    let repos = local.repos.values();
+    repos.flat_map(|repo| with_worktrees(repo, paths)).collect()
+}
+
+/// The repo each herd `place` says is shared names in its herd file, which
+/// goes up whole, with the folder of its worktrees.
+pub fn published_repos(paths: &Paths, place: &crate::joined::Place) -> Vec<PathBuf> {
+    let shared = (place.own_herds().into_iter()).filter(|herd| place.shares(herd));
+    shared
+        .filter_map(|herd| load_unchecked(paths, &herd).ok())
+        .flat_map(|file| with_worktrees(&file.repo, paths))
+        .collect()
+}
+
+/// `repo` with a leading `~` expanded, and the folder of its worktrees.
+fn with_worktrees(repo: &str, paths: &Paths) -> Vec<PathBuf> {
+    let repo = expand_home(repo, &paths.home);
+    let beside = crate::worktree::worktree_path(&repo, "x");
+    let worktrees = beside.parent().map(Path::to_path_buf);
+    worktrees.into_iter().chain([repo]).collect()
 }
 
 /// `herd`'s repo on this machine: `[repos] <herd>` in `config.toml`, else
@@ -2491,17 +2522,20 @@ fn load(paths: &Paths, herd: &str) -> Result<HerdFile> {
 }
 
 /// Writes a new herd as [`Herds::create`] does, refusing a second default on
-/// its repo (D280).
+/// its repo (D280). Runs `writing` once nothing is left to refuse, before the
+/// first write.
 pub fn create(
     paths: &Paths,
     herd: &str,
     definition: &str,
     prompts: &[(&Path, &str)],
+    writing: &dyn Fn() -> Result<()>,
 ) -> Result<Created> {
     let file: HerdFile =
         toml::from_str(definition).with_context(|| shown(&*paths.definitions, herd))?;
     paths.definitions.create(herd, definition, prompts, &|| {
-        one_default(paths, herd, &file)
+        one_default(paths, herd, &file)?;
+        writing()
     })
 }
 
@@ -5859,7 +5893,10 @@ args = ["--model", "opus"]
             let start = std::sync::Barrier::new(2);
             let create_default = |herd: &str| {
                 start.wait();
-                create(&paths, herd, &herd_on("/r", "default = true"), &[]).map(|_| ())
+                create(&paths, herd, &herd_on("/r", "default = true"), &[], &|| {
+                    Ok(())
+                })
+                .map(|_| ())
             };
 
             let (a, b) = std::thread::scope(|threads| {
@@ -5895,12 +5932,23 @@ args = ["--model", "opus"]
             "b",
             &herd_on("/r", "default = true"),
             &[(prompt, "lead\n")],
+            &|| Ok(()),
         );
 
         assert!(refused.is_err());
         assert!(!paths.definitions.has_prompt(prompt));
-        create(&paths, "b", &herd_on("/r", "default = false"), &[]).unwrap();
-        create(&paths, "c", &herd_on("/other", "default = true"), &[]).unwrap();
+        create(&paths, "b", &herd_on("/r", "default = false"), &[], &|| {
+            Ok(())
+        })
+        .unwrap();
+        create(
+            &paths,
+            "c",
+            &herd_on("/other", "default = true"),
+            &[],
+            &|| Ok(()),
+        )
+        .unwrap();
     }
 
     #[test]

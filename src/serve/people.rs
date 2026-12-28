@@ -33,9 +33,9 @@ struct Kept {
     you: Option<String>,
 }
 
-/// The people of the remote authority `config_dir`'s `[authority] url` names:
-/// as it lists them now, else as last read. `None` on a machine with no such
-/// URL, when the authority has no such list, or when it can't be read and
+/// The people of the remote authority `config_dir`'s machine publishes herds
+/// to: as it lists them now, else as last read. `None` on a machine that
+/// publishes none, when the authority has no such list, or when it can't be read and
 /// never was.
 pub fn remote_people(config_dir: &Path) -> Option<RemotePeople> {
     hosted_people(config_dir).ok()
@@ -44,10 +44,16 @@ pub fn remote_people(config_dir: &Path) -> Option<RemotePeople> {
 /// As [`remote_people`], failing with why there are none to give.
 pub fn hosted_people(config_dir: &Path) -> Result<RemotePeople> {
     let config = config_dir.join("config.toml");
-    let url = crate::config::hosted_authority(&config)?
-        .context("this machine hosts its herds on no remote authority")?;
+    let url = crate::config::publishing_authority(&config)?
+        .context("this machine publishes its herds to no remote authority")?;
+    people_of(config_dir, &url)
+}
+
+/// The people the authority at `url`, which this machine is paired with, lists
+/// now, else as last read; fails with why there are none to give.
+pub fn people_of(config_dir: &Path, url: &str) -> Result<RemotePeople> {
     let earlier = kept(config_dir).filter(|kept| kept.url == url);
-    let (now, unread) = match read(config_dir, &url) {
+    let (now, unread) = match read(config_dir, url) {
         Ok(None) => bail!("{url} has no list of its people"),
         Ok(Some(now)) => {
             if earlier.as_ref() != Some(&now)

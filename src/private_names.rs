@@ -35,14 +35,19 @@ thread_local! {
 pub struct Answer {
     authority: EmbeddedAuthority,
     place: Place,
-    /// This machine's state and config folders, whose layout is no secret.
-    folders: [PathBuf; 2],
+    /// Folders whose names are no secret: this machine's state and config
+    /// folders, and the repos its shared herds' files name.
+    folders: Vec<PathBuf>,
     /// Paths of its own that its messages name with no mark: the herds' repos
     /// here and Claude's folders.
     own: Vec<PathBuf>,
     /// What the request's sender typed: a name in it stays, as cutting it
     /// would tell the sender that it is a private one.
     typed: Vec<String>,
+    /// What [`public`] was given.
+    public: RefCell<Vec<String>>,
+    /// The names [`own_member`] was given.
+    own_members: RefCell<BTreeSet<String>>,
 }
 
 /// The names an answer may not hold, and the paths that tell where they stand.
@@ -56,22 +61,27 @@ struct Names {
     files: BTreeSet<PathBuf>,
     /// Folders whose names the herd's readers know, or are loopherd's own.
     public: Vec<PathBuf>,
+    /// Names the readers know from elsewhere, so only a mark saying whose
+    /// one is cuts it, not a path or another program's words that hold it.
+    known: BTreeSet<String>,
 }
 
 impl Answer {
     pub fn new(
         authority: &EmbeddedAuthority,
         place: &Place,
-        folders: [&Path; 2],
+        folders: Vec<PathBuf>,
         own: Vec<PathBuf>,
         typed: Vec<String>,
     ) -> Self {
         Answer {
             authority: authority.clone(),
             place: place.clone(),
-            folders: folders.map(Path::to_path_buf),
+            folders,
             own,
             typed,
+            public: RefCell::default(),
+            own_members: RefCell::default(),
         }
     }
 
@@ -81,7 +91,7 @@ impl Answer {
         let entries = self.authority.with_own_members().ledger().entries().ok()?;
         let mut names = Names {
             herds: self.place.private_herds().into_iter().collect(),
-            public: self.folders.to_vec(),
+            public: self.folders.clone(),
             ..Names::default()
         };
         let mut followed = vec![];
@@ -120,6 +130,10 @@ impl Answer {
         let unasked = |name: &String| !self.typed.iter().any(|typed| holds(typed, name));
         names.members.retain(unasked);
         names.herds.retain(unasked);
+        names.known = self.known();
+        let own = self.own_members.borrow();
+        names.members.retain(|name| !own.contains(name));
+        names.known.extend(own.iter().cloned());
         Some(names)
     }
 
@@ -127,6 +141,10 @@ impl Answer {
     /// path that is a private member's worktree, a private herd's file or one
     /// of this machine's own, and each [`coined`] one cut wherever it stands,
     /// whoever's message it is in.
+    ///
+    /// A coined name stays where the herd's readers have it from elsewhere:
+    /// one a herd they follow, its member or a host has too, or one in what
+    /// [`public`] was given.
     pub fn told(&self, said: &str) -> String {
         let Some(names) = self.names() else {
             return "what this machine said is left out, as it can't read its ledger to tell \
@@ -140,13 +158,40 @@ impl Answer {
             let cut = names.path(path).display().to_string();
             replaced(&said, &path.display().to_string(), &cut)
         });
-        names.cut(&said, names.all().filter(|name| coined(name)))
+        let public = self.public.borrow();
+        let secret = |name: &&String| coined(name) && !public.iter().any(|text| holds(text, name));
+        names.cut(&said, names.all().filter(secret))
+    }
+
+    /// The names of the herds that aren't private, their members and the hosts.
+    fn known(&self) -> BTreeSet<String> {
+        let own = self.authority.with_own_members();
+        let mut known: BTreeSet<String> = self.place.followed_herds().into_iter().collect();
+        known.extend(self.place.own_herds());
+        known.retain(|herd| !self.place.is_private(herd));
+        known.extend(own.ledger().host().map(str::to_string));
+        // Another machine's record shows over this one's of the same name.
+        for ledger in [self.authority.ledger(), own.ledger()] {
+            for record in ledger.entries().unwrap_or_default().into_values() {
+                if !self.place.is_private_member(&record) {
+                    known.extend(
+                        [record.name]
+                            .into_iter()
+                            .chain(record.herd)
+                            .chain(record.host),
+                    );
+                }
+            }
+        }
+        known
     }
 }
 
 impl Names {
+    /// Every private name but the known ones.
     fn all(&self) -> impl Iterator<Item = &String> {
-        self.members.union(&self.herds)
+        let names = self.members.union(&self.herds);
+        names.filter(|name| !self.known.contains(*name))
     }
 
     /// `path` with each private name in a folder's or file's name cut, but
@@ -213,6 +258,45 @@ fn shown<'a>(given: &'a str, cut: impl FnOnce(&Names) -> Option<String>) -> Cow<
 /// Whether an answer to another machine is in the making.
 pub fn is_answering() -> bool {
     ANSWERING.with_borrow(Option::is_some)
+}
+
+/// Tells the answer in the making that `text` is no secret, being the
+/// herd's own or in its log, so a coined name in it stays wherever no mark cuts it.
+pub fn public(text: &str) {
+    ANSWERING.with_borrow(|answering| {
+        if let Some(answer) = answering {
+            answer.public.borrow_mut().push(text.to_string());
+        }
+    });
+}
+
+/// Tells the answer in the making that `name` is the member of the request's
+/// herd it is about, whoever had that name here before.
+pub fn own_member(name: &str) {
+    ANSWERING.with_borrow(|answering| {
+        if let Some(answer) = answering {
+            answer.own_members.borrow_mut().insert(name.to_string());
+        }
+    });
+}
+
+/// Who holds a lock: `<herd>/<member>` as loopherd records it, else the name
+/// another program gave.
+pub fn holder(holder: &str) -> Cow<'_, str> {
+    let Some(answer) = ANSWERING.with_borrow(Clone::clone) else {
+        return holder.into();
+    };
+    match holder.split_once('/') {
+        // A private herd's member may have left the ledger, so its herd tells.
+        Some((herd, _)) if crate::herd_log::is_name(herd) => match answer.place.is_private(herd) {
+            true => CUT.into(),
+            false => {
+                public(holder);
+                holder.into()
+            }
+        },
+        _ => quoted(holder),
+    }
 }
 
 /// The name of a member other than the one a message is about.
@@ -356,7 +440,7 @@ pub(crate) mod tests {
         Rc::new(Answer::new(
             &authority,
             &place,
-            [&state, &config],
+            vec![state.clone(), config.clone()],
             own,
             typed,
         ))
@@ -527,6 +611,45 @@ pub(crate) mod tests {
             answer.told("this machine's name: lh-2111 in pane w9:p9, not lh-21110"),
             "this machine's name: [private] in pane w9:p9, not lh-21110"
         );
+    }
+
+    #[test]
+    fn a_finished_answer_keeps_what_its_readers_know_from_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let mut answer = answer(root.path(), "pr-9", "alpha-2", "");
+        let place = answer.place.clone();
+        let synced = json!({"cursor": 1, "state": {"herd": {"definition": ""}, "ledger": {}}});
+        let synced = serde_json::from_value(synced).unwrap();
+
+        // pr-9 is alpha's member too.
+        assert_eq!(answer.told("pr-9 and alpha-2"), "pr-9 and [private]");
+        assert_eq!(
+            answering(&answer, || herd("pr-9").into_owned()),
+            "[private]"
+        );
+        place.save("alpha-2", &synced).unwrap();
+        assert_eq!(answer.told("pr-9 and alpha-2"), "pr-9 and alpha-2");
+
+        answer = super::tests::answer(root.path(), "lh-7", "lh-8", "");
+        let said = answering(&answer, || {
+            public("see lh-7");
+            format!("lh-7 and lh-8, in {}", herd("lh-7"))
+        });
+        assert_eq!(answer.told(&said), "lh-7 and [private], in [private]");
+    }
+
+    #[test]
+    fn a_locks_holder_is_cut_by_its_herd_even_once_it_left_the_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = answer_of_machine(root.path(), "");
+
+        let said = answering(&answer, || {
+            ["machine/left", "gone/left", "alpha/pr-9", "machine user"]
+                .map(|by| holder(by).into_owned())
+        });
+
+        assert_eq!(said, [CUT, CUT, "alpha/pr-9", "[private] user"]);
+        assert_eq!(holder("machine/left"), "machine/left");
     }
 
     #[test]

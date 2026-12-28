@@ -163,6 +163,12 @@ pub trait Herds: Send + Sync {
     fn renaming(&self, old: &str, _new: &str, _home: &Path) -> Result<Box<dyn Renaming + '_>> {
         anyhow::bail!("this store can't rename {old}")
     }
+
+    /// The name an interrupted rename was giving `old`, while running that
+    /// rename again still has work to do here.
+    fn unfinished_rename(&self, _old: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A herd's rename as [`Herds::renaming`] readied it, holding the
@@ -621,7 +627,7 @@ impl EmbeddedAuthority {
     }
 
     /// This machine's stores giving only its own herds and their members, as
-    /// [`crate::joined::Place::is_private`] tells them, for a listing.
+    /// [`crate::joined::Place::is_own`] tells them, for a listing.
     pub fn private_only(&self, place: &crate::joined::Place) -> Self {
         let herds = match &self.config {
             Some(config) => Arc::new(FileHerds::private(config, place.clone())),
@@ -2994,6 +3000,9 @@ fn c() {}
         ("main.rs", "reserver"),
         // A host loop's place in each remote herd log, kept under this host's state dir.
         ("main.rs", "host_places"),
+        ("main.rs", "run_host"),
+        ("main.rs", "sharing_of"),
+        ("share.rs", "publishing"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
         // Which herds this host follows, by the folds under its state dir, for a join.
@@ -3041,6 +3050,8 @@ fn c() {}
         ("doctor.rs", "state_checks"),
         ("main.rs", "run_herd"),
         ("main.rs", "run_view"),
+        // The note of a shared herd's rename this host began and didn't finish.
+        ("main.rs", "unlist_undefined"),
         // The broker's restart claims and the request dirs its lead's
         // sandboxed process opens.
         ("broker.rs", "carry_out"),
@@ -3068,7 +3079,7 @@ fn c() {}
         // The clones this host's `.claude.json` was told to trust.
         ("trust.rs", "of"),
         ("herd.rs", "locks"),
-        // Compared with the paths an answer names, whose shared folders are no secret.
+        // Compared with the paths an answer names, whose folders are no secret.
         ("host_loop/requests.rs", "naming_nothing_private"),
     ];
 
@@ -3591,12 +3602,14 @@ unsafe impl Portrait for Paths {
     ];
 
     /// Modules that may name herd paths: the embedded herd definitions, and the
-    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files.
+    /// authority's wire, whose `/v1/herds` routes and `"herds"` keys aren't files,
+    /// and files that are only tests.
     const HERD_PATH_MODULES: &[&str] = &[
         "herd/files.rs",
         "serve.rs",
         "serve/phone.rs",
         "serve/phone/tests.rs",
+        "host_loop/shared_answers.rs",
     ];
 
     #[test]

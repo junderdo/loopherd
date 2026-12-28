@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::herd::Paths;
 use crate::lock::{BRIEF, Lock};
+use crate::private_names;
 use crate::replace;
 
 /// How many times [`Trust::grant`] writes the entry before giving up on a
@@ -633,11 +634,13 @@ fn lock(config: &Path) -> Result<Lock> {
 }
 
 fn lock_file(file: &Path) -> Result<Lock> {
+    let shown = private_names::path(file);
     if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create {}", private_names::path(dir)))?;
     }
-    let opened = crate::lock::open(file).with_context(|| format!("open {}", file.display()))?;
-    Lock::wait(opened, BRIEF).with_context(|| format!("lock {}", file.display()))
+    let opened = crate::lock::open(file).with_context(|| format!("open {shown}"))?;
+    Lock::wait(opened, BRIEF).with_context(|| format!("lock {shown}"))
 }
 
 /// The trust dialog's yes option in each wording Claude Code 2.1 has shown
@@ -844,37 +847,38 @@ fn object_at<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value> {
 }
 
 fn read_json(file: &Path) -> Result<Option<Value>> {
+    let shown = private_names::path(file);
     match std::fs::read_to_string(file) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
-            .with_context(|| format!("parse {}", file.display())),
+            .with_context(|| format!("parse {shown}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+        Err(e) => Err(e).with_context(|| format!("read {shown}")),
     }
 }
 
 /// Writes `value` to a temp file beside `file`, with `file`'s permissions,
 /// then renames it over `file`, so no reader sees it half written.
 fn write_json(file: &Path, value: &Value) -> Result<()> {
+    let shown = private_names::path(file);
     // A symlinked file, as from a dotfiles repo, is written through, not replaced.
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let dir = target
         .parent()
-        .with_context(|| format!("{} has no parent", file.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        .with_context(|| format!("{shown} has no parent"))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", private_names::path(dir)))?;
     let temp = tempfile::Builder::new()
         .prefix(".loopherd-")
         .tempfile_in(dir)
-        .with_context(|| format!("write beside {}", file.display()))?;
+        .with_context(|| format!("write beside {shown}"))?;
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    std::fs::write(temp.path(), text).with_context(|| format!("write {}", file.display()))?;
+    std::fs::write(temp.path(), text).with_context(|| format!("write {shown}"))?;
     if let Ok(meta) = std::fs::metadata(&target) {
         std::fs::set_permissions(temp.path(), meta.permissions())
-            .with_context(|| format!("copy {}'s permissions", file.display()))?;
+            .with_context(|| format!("copy {shown}'s permissions"))?;
     }
-    replace::persist(temp.into_temp_path(), &target)
-        .with_context(|| format!("replace {}", file.display()))
+    replace::persist(temp.into_temp_path(), &target).with_context(|| format!("replace {shown}"))
 }
 
 #[cfg(all(test, unix))]
@@ -892,6 +896,36 @@ mod tests {
 
     fn config(root: &Path) -> Value {
         read_json(&Paths::under(root).claude_json).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_answer_names_no_private_folder_a_claude_config_is_in() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let dir = root.path().join("topsecret");
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join(".claude.json");
+        std::fs::write(&config, "not json").unwrap();
+        // Neither can be written: one's folder is a file, the other is a folder.
+        let (beside, folder) = (config.join("x/y.json"), dir.join("z.json"));
+        std::fs::create_dir(&folder).unwrap();
+
+        let said = private_names::answering(&answer, || {
+            let failed = [
+                read_json(&config).map(drop),
+                read_json(&folder).map(drop),
+                write_json(&beside, &Value::Null),
+                write_json(&folder, &Value::Null),
+                lock_file(&beside).map(drop),
+                lock_file(&folder).map(drop),
+            ];
+            failed.map(|failed| format!("{:#}", failed.unwrap_err()))
+        });
+
+        for said in said {
+            assert!(said.contains("/[private]/"), "{said}");
+            assert!(!said.contains("topsecret"), "{said}");
+        }
     }
 
     #[test]
