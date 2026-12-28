@@ -506,7 +506,7 @@ fn wait_teeing_stderr(
     let (chunks, received) = mpsc::channel();
     let (to_echo, echoing) = mpsc::channel();
     let (echo_open, echo_done) = mpsc::channel::<()>();
-    std::thread::spawn(move || read_chunks(stderr, &[chunks, to_echo]));
+    std::thread::spawn(move || read_chunks(stderr, &chunks, &to_echo));
     // Its own thread, so a blocked `echo` can't hold up the reading.
     std::thread::spawn(move || {
         let _open = echo_open;
@@ -526,16 +526,17 @@ fn wait_teeing_stderr(
 
 const STDERR_AFTER_EXIT: Duration = Duration::from_secs(1);
 
-/// Sends each piece of `from` to every one of `to` as it arrives, until none listens.
-fn read_chunks(mut from: impl Read, to: &[mpsc::Sender<Vec<u8>>]) {
+/// Sends each piece of `from` to `capture` and `echo` as it arrives. Once `capture`
+/// hangs up, it echoes nothing more but reads on, as closing the pipe would fail
+/// the writes of a process still holding it.
+fn read_chunks(mut from: impl Read, capture: &mpsc::Sender<Vec<u8>>, echo: &mpsc::Sender<Vec<u8>>) {
     let mut buf = [0; 4096];
     loop {
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let sent = to.iter().filter(|to| to.send(buf[..n].to_vec()).is_ok());
-                if sent.count() == 0 {
-                    break;
+                if capture.send(buf[..n].to_vec()).is_ok() {
+                    let _ = echo.send(buf[..n].to_vec());
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -744,6 +745,24 @@ mod tests {
         assert_eq!(said, "refused twice");
     }
 
+    /// A stderr that takes `delay` over each write, then sends on what it got.
+    struct Slow {
+        delay: Duration,
+        echoed: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            let _ = self.echoed.send(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn waiting_on_the_installer_echoes_all_it_said_before_returning() {
         let mut child = Command::new("sh")
@@ -751,14 +770,40 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let echoed = tempfile::NamedTempFile::new().unwrap();
+        let (echoed, echoes) = mpsc::channel();
+        // Slow enough that returning without waiting for the echo always misses the end.
+        let delay = Duration::from_millis(200);
 
-        wait_teeing_stderr(&mut child, echoed.reopen().unwrap()).unwrap();
+        wait_teeing_stderr(&mut child, Slow { delay, echoed }).unwrap();
 
-        assert_eq!(
-            std::fs::read_to_string(echoed.path()).unwrap(),
-            "refused twice"
-        );
+        let echoed: Vec<u8> = echoes.try_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&echoed), "refused twice");
+    }
+
+    #[test]
+    fn waiting_on_the_installer_echoes_nothing_a_process_it_left_says_after_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let returned = dir.path().join("returned");
+        // The process left behind waits for `returned`, giving up after about 20 s.
+        let script = "printf installed >&2
+            { for _ in $(seq 400); do [ -e \"$0\" ] && break; sleep 0.05; done
+              for n in 1 2 3; do printf $n >&2; sleep 0.1; done; } >/dev/null &";
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .arg(&returned)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (echoed, echoes) = mpsc::channel();
+        let delay = Duration::ZERO;
+
+        let (_, said) = wait_teeing_stderr(&mut child, Slow { delay, echoed }).unwrap();
+        std::fs::write(&returned, "").unwrap();
+
+        // Ends when the echo thread does, once the process left behind has exited.
+        let echoed: Vec<u8> = echoes.iter().flatten().collect();
+        assert_eq!(said, "installed");
+        assert_eq!(String::from_utf8_lossy(&echoed), "installed");
     }
 
     #[test]
