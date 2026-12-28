@@ -9,23 +9,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use brokers::Broker;
+use fakes::HERDR;
 use serde_json::{Value, json};
-
-const HERDR: &str = r#"#!/bin/sh
-case "$1 $2" in
-  "status server") echo '{"status": "running", "socket": "/run/desk/herdr.sock"}' ;;
-  "agent list") echo '{"result": {"agents": []}}' ;;
-  "pane list") echo '{"result": {"panes": []}}' ;;
-  "tab list") echo '{"result": {"tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ws"}]}}' ;;
-  "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
-  "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
-  "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
-  "pane read") echo '$' ;;
-  "agent start") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": null}}}' ;;
-  "agent get") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s1"}}}}' ;;
-  *) echo '{"result": {}}' ;;
-esac
-"#;
 
 const NO_AGENTS: &str = r#"{"result": {"agents": []}}"#;
 
@@ -253,8 +238,129 @@ fn a_joined_machines_lead_feeds_nothing_while_the_authority_is_down() {
     refused_to_feed(&laptop, &out);
 }
 
+const NO_HOST: &str = "warning: names were checked on this machine, as no `loopherd host` runs \
+                       here; start it to publish them";
+
+/// A machine that joined the authority at `url` and shares herd `alpha` there.
+fn sharing_alpha(url: &str) -> Machine {
+    let config = format!("authority = {url:?}\nhost = \"desk\"\n[shared]\nalpha = true\n");
+    let desk = Machine::new(&config);
+    desk.pair("client.json", url);
+    desk
+}
+
+/// `loopherd host` on `machine`, once it said `line`.
+fn hosting(machine: &Machine, line: &str) -> Served {
+    let mut host = Served(
+        machine
+            .loopherd()
+            .arg("host")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = std::io::BufReader::new(host.0.stderr.take().unwrap());
+    let (said, saying) = std::sync::mpsc::channel();
+    // Read to its end, so a full pipe never holds the host up.
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stderr).map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if saying.recv_timeout(left).unwrap().contains(line) {
+            return host;
+        }
+    }
+}
+
+fn fed_both(machine: &Machine, out: &Output, warning: &str) {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = lines(out);
+    assert!(said[0].starts_with(warning), "{said:?}");
+    let summary = "alpha: 0 retired, 2 added, 0 skipped, 0 errors";
+    assert_eq!(said[1..], ["added pr-1", "added pr-2", summary], "{out:?}");
+    let members = machine.members();
+    let members: Vec<&String> = members.iter().filter(|m| m.starts_with("pr-")).collect();
+    assert_eq!(members, ["pr-1", "pr-2"]);
+}
+
 #[test]
-fn a_host_on_a_remote_authority_that_is_down_feeds_nothing() {
+fn a_shared_herds_feed_starts_workers_here_with_no_loopherd_host_and_no_authority() {
+    let desk = sharing_alpha(DROPS);
+    let started = Instant::now();
+
+    let out = desk.feed();
+
+    fed_both(&desk, &out, NO_HOST);
+    assert!(started.elapsed() < Duration::from_secs(60), "{started:?}");
+}
+
+#[test]
+fn a_shared_herds_feed_starts_workers_here_while_loopherd_host_cant_reach_the_authority() {
+    let url = hangs_up();
+    let desk = sharing_alpha(&url);
+    let _host = hosting(&desk, "sharing herds of this machine's");
+
+    let out = desk.feed();
+
+    let cant = format!(
+        "warning: names were checked on this machine, as the authority couldn't be asked: \
+         reach {url}: "
+    );
+    fed_both(&desk, &out, &cant);
+}
+
+#[test]
+fn a_shared_herds_lead_feeds_through_its_broker_with_the_authority_down() {
+    let desk = sharing_alpha(&hangs_up());
+
+    let out = desk.feed_as_lead("lead-alpha", Value::Null);
+
+    fed_both(&desk, &out, NO_HOST);
+}
+
+#[test]
+fn a_shared_herds_feed_skips_a_name_loopherd_host_granted_another_machine() {
+    let url = hangs_up();
+    let desk = sharing_alpha(&url);
+    let granted = json!({"url": url, "herds": {"alpha": {"pr-1": {
+        "card": "1", "host": "laptop", "at": "2026-12-01T10:00:00Z",
+    }}}});
+    fs::create_dir_all(desk.state().join("authority")).unwrap();
+    fs::write(
+        desk.state().join("authority/grants.json"),
+        granted.to_string(),
+    )
+    .unwrap();
+
+    let out = desk.feed();
+
+    let said = lines(&out);
+    assert!(
+        said[1].starts_with("skipped pr-1: reserved by laptop since 2026-12-01T10:00:00Z"),
+        "{said:?}"
+    );
+    assert_eq!(desk.members(), ["pr-2"]);
+}
+
+#[test]
+fn a_private_herds_feed_warns_of_nothing_while_the_authority_is_down() {
+    let desk = sharing_alpha(&hangs_up());
+    let config = fs::read_to_string(desk.config().join("config.toml")).unwrap();
+    let other = config.replace("alpha = true", "other = true");
+    fs::write(desk.config().join("config.toml"), other).unwrap();
+
+    let out = desk.feed();
+
+    assert_eq!(lines(&out)[0], "added pr-1", "{out:?}");
+}
+
+#[test]
+fn a_host_of_every_herd_here_feeds_too_while_the_remote_authority_is_down() {
     let url = hangs_up();
     let config = format!("host = \"desk\"\n[authority]\nurl = {url:?}\n");
     let desk = Machine::new(&config);
@@ -262,7 +368,7 @@ fn a_host_on_a_remote_authority_that_is_down_feeds_nothing() {
 
     let out = desk.feed();
 
-    refused_to_feed(&desk, &out);
+    fed_both(&desk, &out, NO_HOST);
 }
 
 /// Whether `out` is a feed that stopped at its first reserve, starting nobody.

@@ -107,6 +107,9 @@ struct Told {
     pid: u32,
     url: String,
     device: String,
+    /// Whether it records each name it grants here, which one before D510 doesn't say.
+    #[serde(default)]
+    records_grants: bool,
 }
 
 impl HostFile {
@@ -116,6 +119,7 @@ impl HostFile {
             pid: std::process::id(),
             url: sharing.url.clone(),
             device: sharing.device.clone(),
+            records_grants: true,
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
@@ -148,6 +152,7 @@ pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
     let shares = told.is_some_and(|told| {
         told.url == sharing.url
             && told.device == sharing.device
+            && told.records_grants
             && holder.is_none_or(|pid| pid == told.pid)
     });
     if !shares {

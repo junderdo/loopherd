@@ -502,6 +502,32 @@ fn an_answer_keeps_a_name_its_readers_know_from_elsewhere_whatever_a_private_her
     assert!(full.contains("skipped: no slot pr-36"), "{full}");
 }
 
+/// A grant kept here that no log has: its holder is named, whatever a private herd is called.
+#[test]
+fn an_answer_names_who_holds_a_name_granted_on_this_machine() {
+    for herd in ["topsecret", "tower-2", "laptop"] {
+        let mut laptop = Laptop::new(Private { herd, ..TOPSECRET });
+        let grants = crate::grants::Grants::new(&laptop.home(), "https://cloud.example:443");
+        let stores = laptop.stores();
+        for (member, asks) in [
+            ("pr-60", crate::grants::Asks::ThisFeed("laptop")),
+            ("pr-36", crate::grants::Asks::ThisFeed("tower-2")),
+        ] {
+            let now = SystemTime::now();
+            let taken = grants.take(stores.ledger(), "delta", member, "60", asks, now);
+            assert!(taken.unwrap().is_ok());
+        }
+
+        let refused = laptop.answer(json!({"verb": "reserve", "member": "pr-60", "card": "60"}));
+        let fed = laptop.answer(feed(false));
+
+        assert_eq!(refused, (2, "refused: pr-60 is reserved by laptop".into()));
+        let skipped = "skipped pr-36: reserved by tower-2";
+        assert!(fed.1.contains(skipped), "{}", fed.1);
+        assert!(!fed.1.contains("topsecret"), "{}", fed.1);
+    }
+}
+
 #[test]
 fn a_shepherds_answers_keep_its_name_its_keepers_and_the_host_that_read_it() {
     for herd in ["shepherd-ops-2", "olive-3", "phone-3"] {

@@ -480,8 +480,7 @@ fn say_what_goes_up(
         out,
         "Handoff files, pane contents, transcripts, config.toml, sandbox/ and credentials never \
          go up. Nothing is scanned for secrets or masked.\n\
-         No command undoes this yet. Feeding {herd} will need {url} reachable and `loopherd \
-         host` running here."
+         No command undoes this yet."
     )?;
     Ok(())
 }
@@ -730,10 +729,10 @@ mod tests {
                 "Handoff files, pane contents, transcripts, config.toml, sandbox/ and credentials never go up",
                 "Nothing is scanned for secrets or masked",
                 "No command undoes this yet",
-                "Feeding alpha will need https://cloud.example:443 reachable and `loopherd host` running",
             ] {
                 assert!(said.contains(what), "{what:?} isn't in {said}");
             }
+            assert!(!said.contains("Feeding"), "{said}");
             assert_eq!(desk.config_text(), CONFIG);
             assert!(desk.log.herds().unwrap().is_empty());
             assert_eq!(*desk.asked.lock().unwrap(), [""; 0], "its name was sent");

@@ -1,16 +1,20 @@
 //! The requests this machine addresses to another that hosts a member,
 //! through the authority it serves or joined (D367).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
+use crate::authority::{Authority, EmbeddedAuthority};
 use crate::away::{Away, HostedHerd, Unreached, Wait, wait_body};
 use crate::broker::{Clearing, ELSEWHERE_WAIT, Elsewhere, Unrecorded};
 use crate::config::AuthoritySetting;
 use crate::feed::{CheckedBy, Reserve, Reserved};
+use crate::grants::{Asks, Grants};
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, WriteIds};
@@ -178,13 +182,25 @@ impl Elsewhere for Addressed {
 /// reaches none, not even by name (D508).
 pub struct OwnHerds {
     config: PathBuf,
+    state: PathBuf,
     shared: Addressed,
+    /// Why the authority couldn't be asked, and when, so a feed of many names
+    /// doesn't wait it out for each.
+    down: Mutex<Option<(Instant, String)>>,
 }
 
+/// How long names are checked here before an authority that was down is asked again.
+const DOWN_FOR: Duration = Duration::from_secs(60);
+
 impl OwnHerds {
-    pub fn new(config: PathBuf, label: String) -> Self {
+    pub fn new(config: PathBuf, state: PathBuf, label: String) -> Self {
         let shared = Addressed::paired(config.clone(), label);
-        OwnHerds { config, shared }
+        OwnHerds {
+            config,
+            state,
+            shared,
+            down: Mutex::default(),
+        }
     }
 
     /// Whether this machine publishes `herd`.
@@ -235,21 +251,104 @@ impl Elsewhere for OwnHerds {
     /// Asked for by name alone, which only a machine that shares a herd sends.
     fn clear_reservations(&self, member: &str) -> Result<Vec<Unrecorded>> {
         match crate::config::publishing_authority(&self.config.join("config.toml"))? {
-            Some(_) => self.shared.clear_reservations(member),
+            Some(url) => {
+                let mut found = self.shared.clear_reservations(member)?;
+                let left = (found.iter())
+                    .filter(|r| r.clearing != Clearing::Cleared)
+                    .map(|r| r.herd.as_str());
+                let left: BTreeSet<&str> = left.collect();
+                let kept = Grants::new(&self.state, &url);
+                // One its herd's log no longer has, too, as of a herd renamed since.
+                for (herd, host) in kept.forget(member, &left, (self.shared.clock)())? {
+                    if !found.iter().any(|r| r.herd == herd) {
+                        found.push(Unrecorded {
+                            host,
+                            clearing: Clearing::Cleared,
+                            herd,
+                        });
+                    }
+                }
+                Ok(found)
+            }
             None => Ok(vec![]),
         }
     }
 }
 
 impl Reserve for OwnHerds {
+    /// Through the authority, so that `loopherd host` grants the name. While
+    /// either is down, this machine checks its own records: no other grants
+    /// names in the herds it publishes (D508 item 16).
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
-        let shared = self
-            .reaches(herd)
+        let file = crate::config::read(&self.config.join("config.toml"))
             .context("feed can't tell where to reserve names")?;
-        match shared {
-            true => self.shared.reserve(herd, member, card),
+        let url = match file.authority {
+            Some(AuthoritySetting::Hosts(url)) => url,
+            Some(AuthoritySetting::Joined(url)) if file.shared.contains_key(herd) => url,
             // Nobody else starts its members.
-            false => Ok((Reserved::Granted, CheckedBy::Authority)),
+            _ => return Ok((Reserved::Granted, CheckedBy::Authority)),
+        };
+        let why = match self.known_down()? {
+            Some(why) => why,
+            None => match self.through_authority(herd, member, card)? {
+                Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
+                Err(why) => {
+                    *self.down.lock().unwrap() = Some((Instant::now(), why.clone()));
+                    why
+                }
+            },
+        };
+        let stores = EmbeddedAuthority::new(&self.state, Some(&self.config));
+        let asks = Asks::ThisFeed(self.shared.label());
+        let taken = Grants::new(&self.state, &url).take(
+            stores.ledger(),
+            herd,
+            member,
+            card,
+            asks,
+            SystemTime::now(),
+        )?;
+        let reserved = taken.map_or_else(Reserved::HeldBy, |_| Reserved::Granted);
+        Ok((reserved, CheckedBy::Here(why)))
+    }
+}
+
+impl OwnHerds {
+    /// Why asking the authority is no use now, if that is known already.
+    fn known_down(&self) -> Result<Option<String>> {
+        if !crate::host_loop::host_running(&self.state)? {
+            return Ok(Some(
+                "no `loopherd host` runs here; start it to publish them".into(),
+            ));
+        }
+        let down = self.down.lock().unwrap();
+        let lately = down.as_ref().filter(|(at, _)| at.elapsed() < DOWN_FOR);
+        Ok(lately.map(|(_, why)| why.clone()))
+    }
+
+    /// `loopherd host`'s answer, or why none came. Fails when it refuses for
+    /// another reason than a holder.
+    fn through_authority(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+    ) -> Result<Result<Reserved, String>> {
+        let unasked = |e: anyhow::Error| format!("the authority couldn't be asked: {e:#}");
+        match self.reaches(herd) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Ok(Reserved::Granted)),
+            Err(e) => {
+                // An unreadable `config.toml` says nothing of who else may start the member.
+                crate::config::read(&self.config.join("config.toml"))
+                    .context("feed can't tell where to reserve names")?;
+                return Ok(Err(unasked(e)));
+            }
+        }
+        match self.shared.send_reserve(herd, member, card) {
+            Err(e) => Ok(Err(unasked(e))),
+            Ok(done) if done.unreached => Ok(Err(unasked(anyhow!(done.message)))),
+            Ok(done) => reserved_as(member, &done).map(Ok),
         }
     }
 }
@@ -320,7 +419,7 @@ impl Reserve for Addressed {
             let reserved = self.reserve_in(&log, herd, member, card)?;
             return Ok((reserved, CheckedBy::OwnLog));
         }
-        let reserved = self.ask_to_reserve(herd, member, card)?;
+        let reserved = reserved_as(member, &self.send_reserve(herd, member, card)?)?;
         Ok((reserved, CheckedBy::Authority))
     }
 }
@@ -346,19 +445,23 @@ impl Addressed {
         Ok(Reserved::Granted)
     }
 
-    fn ask_to_reserve(&self, herd: &str, member: &str, card: &str) -> Result<Reserved> {
+    fn send_reserve(&self, herd: &str, member: &str, card: &str) -> Result<Done> {
         let request = Request::Reserve {
             member: member.into(),
             card: card.into(),
         };
-        let done = self.request(herd, None, &request, ELSEWHERE_WAIT)?;
-        if done.code == 0 {
-            return Ok(Reserved::Granted);
-        }
-        match requests::holder_named(member, &done.message) {
-            Some(host) => Ok(Reserved::HeldBy(host)),
-            None => bail!("{}", done.message),
-        }
+        self.request(herd, None, &request, ELSEWHERE_WAIT)
+    }
+}
+
+/// What `done` answers to a request to reserve `member`.
+fn reserved_as(member: &str, done: &Done) -> Result<Reserved> {
+    if done.code == 0 {
+        return Ok(Reserved::Granted);
+    }
+    match requests::holder_named(member, &done.message) {
+        Some(host) => Ok(Reserved::HeldBy(host)),
+        None => bail!("{}", done.message),
     }
 }
 

@@ -1,7 +1,7 @@
 //! The `request` events the host loop runs, and the `request.done` it answers each with (D277).
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +17,7 @@ use crate::authority::{Authority, EmbeddedAuthority};
 use crate::broker::{self, LiveSession, SpawnWaiter};
 use crate::config::Share;
 use crate::feed::{CheckedBy, ForLead, Reserved};
+use crate::grants::{Asks, Grants};
 use crate::herd::Paths;
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError};
 use crate::herdr::Herdr;
@@ -756,6 +757,8 @@ pub struct Requests {
     hosted: Option<Hosted>,
     /// What `[shared]` held for each herd as of `read`.
     shared: BTreeMap<String, Share>,
+    /// The herds whose reservations, as of `read`, [`Grants`] holds as their logs do.
+    settled: BTreeSet<String>,
 }
 
 /// An event to log, kept as first made so sending it again repeats nothing.
@@ -849,6 +852,7 @@ impl Requests {
             sharing: None,
             hosted: None,
             shared: BTreeMap::new(),
+            settled: BTreeSet::new(),
         }
     }
 
@@ -1059,6 +1063,7 @@ impl Requests {
             .clone();
         self.read_new(log, herd, label.as_deref())?;
         let mut dropped = self.send_unsent(log, desk, herd)?;
+        dropped.extend(self.settle(log, desk, herd)?);
         // Again before each, as the one before may have run for long.
         while !self.stop.load(Ordering::SeqCst)
             && self.answers_for(herd)
@@ -1110,6 +1115,26 @@ impl Requests {
         Ok(dropped)
     }
 
+    /// Brings this machine's record of the names granted in `herd` in step
+    /// with its log, and publishes those its feed took by itself. Returns why
+    /// each the authority refused was dropped.
+    fn settle(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        // What this runner granted and couldn't log yet isn't in the log.
+        let unlogged = self.unlogged.get(herd).is_some_and(|u| !u.is_empty());
+        if !self.unaddressed || unlogged || !self.answers_for(herd) {
+            return Ok(vec![]);
+        }
+        let Some(grants) = Grants::of(desk.paths)? else {
+            return Ok(vec![]);
+        };
+        if self.settled.contains(herd) && !grants.has_unpublished(herd)? {
+            return Ok(vec![]);
+        }
+        let dropped = grants.settle(log, herd, desk.authority.ledger(), &self.writer)?;
+        self.settled.insert(herd.into());
+        Ok(dropped)
+    }
+
     /// Reads `herd`'s new events, keeping as waiting each request this runner
     /// runs: one addressed to `label`, or to no host when it runs those. An
     /// answer of this writer's own ends the wait, as does, for a request
@@ -1118,10 +1143,20 @@ impl Requests {
     fn read_new(&mut self, log: &dyn HerdLog, herd: &str, label: Option<&str>) -> Result<()> {
         let cursor = self.read.get(herd).copied().unwrap_or(0);
         let events = match log.read_after(herd, cursor) {
-            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                self.settled.remove(herd);
+                log.read_after(herd, compacted)
+            }
             read => read,
         }
         .map_err(|e| anyhow!(e))?;
+        let reserves = |event: &Event| {
+            let kind = event.body["kind"].as_str().unwrap_or_default();
+            kind.starts_with("reservation") || kind.starts_with("ledger.")
+        };
+        if events.iter().any(reserves) {
+            self.settled.remove(herd);
+        }
         let waiting = self.waiting.entry(herd.into()).or_default();
         let unsent = self.unsent.entry(herd.into()).or_default();
         let publisher = (self.publisher.entry(herd.into())).or_insert(Writer::Authority);
@@ -1177,9 +1212,6 @@ impl Requests {
         unsent: &mut BTreeMap<u64, Value>,
         unlogged: &mut BTreeMap<u64, Unlogged>,
     ) -> Result<Vec<String>> {
-        let may_yet_land = |e: &LogError| {
-            may_not_have_landed(e) || e.turned_away() || matches!(e, LogError::RateLimited { .. })
-        };
         let mut dropped = vec![];
         while let Some(mut first) = unsent.first_entry() {
             if !self.answers_for(herd) {
@@ -1666,6 +1698,13 @@ fn append_retrying(log: &dyn HerdLog, herd: &str, write_id: &str, body: Value) -
     }
 }
 
+/// Whether a write that failed with `error` may land when sent again.
+pub(crate) fn may_yet_land(error: &LogError) -> bool {
+    may_not_have_landed(error)
+        || error.turned_away()
+        || matches!(error, LogError::RateLimited { .. })
+}
+
 /// A failure after which the write may or may not be in the log; a refusal is neither.
 pub(super) fn may_not_have_landed(error: &LogError) -> bool {
     match error {
@@ -1847,7 +1886,7 @@ impl Desk<'_> {
                 self.op(&op, Some(actor.requester), Some(&arbiter), &mut kept)
             }
             Request::Reserve { member, card } => self
-                .reserve(log, &member, &card, &actor, &mut kept)
+                .reserve(log, herd, &member, &card, &actor, &mut kept)
                 .map(|(code, event)| {
                     logged = event;
                     code
@@ -2382,6 +2421,7 @@ impl Desk<'_> {
     fn reserve(
         &self,
         log: &dyn HerdLog,
+        herd: &str,
         member: &str,
         card: &str,
         actor: &Actor,
@@ -2397,13 +2437,27 @@ impl Desk<'_> {
             return Ok((REFUSED, None));
         }
         let now = SystemTime::now();
-        if let Some(holder) = self.holder(log, member, Some(device), now)? {
-            private_names::public(&holder);
-            kept.0.push(reserved_by(member, &holder));
-            return Ok((REFUSED, None));
-        }
+        let taken = match (
+            self.holder(log, member, Some(device), now)?,
+            Grants::of(self.paths)?,
+        ) {
+            (Some(holder), _) => Err(holder),
+            // On disk here before it is answered, for this machine's own feed.
+            (None, Some(grants)) => {
+                let asks = Asks::Device(device);
+                grants.take(self.authority.ledger(), herd, member, card, asks, now)?
+            }
+            (None, None) => Ok(humantime::format_rfc3339_seconds(now).to_string()),
+        };
+        let at = match taken {
+            Ok(at) => at,
+            Err(holder) => {
+                private_names::public(&holder);
+                kept.0.push(reserved_by(member, &holder));
+                return Ok((REFUSED, None));
+            }
+        };
         kept.0.push(format!("reserved {member} for {device}"));
-        let at = humantime::format_rfc3339_seconds(now).to_string();
         let body = json!({"kind": "reservation", "member": member, "card": card, "host": device, "at": at});
         Ok((
             0,
@@ -2646,7 +2700,11 @@ impl Desk<'_> {
                 return Ok(Some(reserved.holder()));
             }
         }
-        Ok(None)
+        // What this machine's feed took by itself may not be in a log yet.
+        match Grants::of(self.paths)? {
+            Some(grants) => grants.holder(ledger, member, now, &holds),
+            None => Ok(None),
+        }
     }
 
     fn op(
@@ -2716,7 +2774,7 @@ pub(crate) fn holder_named(member: &str, message: &str) -> Option<String> {
 }
 
 /// Reserves for a feed this runner runs, which no reserve request can
-/// interleave with, so it logs none: the member's record holds its name once
+/// interleave with, and no other feed of this herd here, so it logs none: the member's record holds its name once
 /// it starts. This machine's own label's reservations hold too, as another of
 /// its feeds may be starting that name.
 struct Arbiter<'a> {
@@ -6951,6 +7009,282 @@ mod tests {
 
         assert!(matches!(on_laptop, Reserved::HeldBy(by) if by.starts_with("laptop since ")));
         assert_eq!(on_desk, Reserved::Granted);
+    }
+
+    /// `host` as laptop, sharing `alpha`, whose log it publishes; with its requests runner.
+    fn sharing_alpha(host: &Host) -> Requests {
+        with_people(host);
+        let shares = sharing(host, "alpha = true");
+        published(host, "alpha", "laptop-adopt-1");
+        let mut requests = sharing_requests(host, &shares);
+        host.pass(&mut requests);
+        requests
+    }
+
+    /// What the laptop's own feed gets for `member`, with no `loopherd host` holding its lock.
+    fn feed_takes(host: &Host, member: &str) -> Reserved {
+        let state = host.state().to_path_buf();
+        let own = crate::addressed::OwnHerds::new(state.clone(), state, "laptop".into());
+        let (reserved, by) = crate::feed::Reserve::reserve(&own, "alpha", member, "7").unwrap();
+        assert!(matches!(by, CheckedBy::Here(_)), "{by:?}");
+        reserved
+    }
+
+    /// The bodies of `kind` in `alpha`'s log.
+    fn logged(host: &Host, kind: &str) -> Vec<Value> {
+        let events = host.log.read_after("alpha", 0).unwrap().into_iter();
+        let bodies = events.map(|e| e.body);
+        bodies.filter(|b| b["kind"] == kind).collect()
+    }
+
+    fn started(host: &Host, member: &str) -> crate::ledger::AgentRecord {
+        let mut record = self::member(member, "alpha");
+        record.created = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let mut stores = EmbeddedAuthority::at(host.state());
+        stores.ledger_mut().record(record.clone()).unwrap();
+        record
+    }
+
+    /// A log that notes whether each grant was in `file` when its reservation
+    /// was logged, and runs `during` in the first read of a herd's state.
+    struct Watching<'a> {
+        log: &'a InProcessLog,
+        file: PathBuf,
+        during: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+        kept: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl HerdLog for Watching<'_> {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            if body["kind"] == "reservation" {
+                let kept = std::fs::read_to_string(&self.file).unwrap_or_default();
+                let member = body["member"].as_str().unwrap();
+                self.kept.lock().unwrap().push(kept.contains(member));
+            }
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            let snapshot = self.log.snapshot(herd);
+            if let Some(during) = self.during.lock().unwrap().take() {
+                during();
+            }
+            snapshot
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn a_name_this_feed_takes_while_the_host_checks_it_for_another_machine_isnt_granted_there() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        let took = std::sync::Mutex::new(None);
+        let log = Watching {
+            log: &host.log,
+            file: PathBuf::new(),
+            during: std::sync::Mutex::new(Some(Box::new(|| {
+                *took.lock().unwrap() = Some(feed_takes(&host, "pr-7"));
+            }))),
+            kept: Default::default(),
+        };
+
+        let failed = requests.pass(&log, &host.desk());
+
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(*took.lock().unwrap(), Some(Reserved::Granted));
+        assert_eq!(
+            done_of(&host, "alpha"),
+            (2, "refused: pr-7 is reserved by laptop".into())
+        );
+    }
+
+    #[test]
+    fn a_grant_in_a_shared_herd_is_kept_here_before_it_is_logged_and_this_feed_skips_the_name() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        let log = Watching {
+            log: &host.log,
+            file: host.state().join("authority/grants.json"),
+            during: Default::default(),
+            kept: Default::default(),
+        };
+
+        let failed = requests.pass(&log, &host.desk());
+
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(*log.kept.lock().unwrap(), [true]);
+        assert_eq!(done_of(&host, "alpha").1, "reserved pr-7 for phone");
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::HeldBy("phone".into()));
+        assert_eq!(feed_takes(&host, "pr-8"), Reserved::Granted);
+    }
+
+    #[test]
+    fn a_name_raced_for_by_this_feed_and_another_machine_goes_to_one_of_them() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        let names: Vec<String> = (1..=20).map(|n| format!("pr-{n}")).collect();
+
+        for name in &names {
+            host.send("alpha", &format!("phone-{name}"), reserve(name, "phone"));
+        }
+        let (state, begin) = (host.state().to_path_buf(), std::sync::Barrier::new(2));
+        let here: Vec<bool> = std::thread::scope(|scope| {
+            let feeding = scope.spawn(|| {
+                let own =
+                    crate::addressed::OwnHerds::new(state.clone(), state.clone(), "laptop".into());
+                begin.wait();
+                // From the other end, so the two meet partway.
+                let took = names.iter().rev().map(|name| {
+                    let (got, _) = crate::feed::Reserve::reserve(&own, "alpha", name, "7").unwrap();
+                    got == Reserved::Granted
+                });
+                let mut took: Vec<bool> = took.collect();
+                took.reverse();
+                took
+            });
+            begin.wait();
+            host.pass(&mut requests);
+            feeding.join().unwrap()
+        });
+
+        let answers = host.dones("alpha").into_iter();
+        let there: Vec<bool> = answers.map(|(_, body)| body["code"] == 0).collect();
+        assert_eq!(there.len(), names.len());
+        for (_, body) in host.dones("alpha") {
+            let said = body["message"].as_str().unwrap();
+            let answered = said.starts_with("reserved ") || said.ends_with("reserved by laptop");
+            assert!(answered, "{said}");
+        }
+        for ((name, here), there) in names.iter().zip(here).zip(there) {
+            assert!(here != there, "{name}: here {here}, there {there}");
+        }
+    }
+
+    #[test]
+    fn a_name_this_feed_took_by_itself_is_published_once_and_refused_to_another_machine() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+
+        host.pass(&mut requests);
+        host.pass(&mut requests);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.pass(&mut requests);
+
+        let reservations = logged(&host, "reservation");
+        assert_eq!(reservations.len(), 1, "{reservations:?}");
+        assert_eq!(reservations[0]["host"], "laptop");
+        assert_eq!(
+            done_of(&host, "alpha"),
+            (2, "refused: pr-7 is reserved by laptop".into())
+        );
+    }
+
+    #[test]
+    fn a_name_this_feed_took_whose_publishing_failed_is_published_by_the_next_pass() {
+        let down = || LogError::Transport("down".into());
+        for ack_lost in [false, true] {
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            feed_takes(&host, "pr-7");
+            let cloud = Flaky::over(&host);
+            match ack_lost {
+                true => cloud.unheard.lock().unwrap().push("reservation"),
+                false => cloud.away.lock().unwrap().push(("reservation", down())),
+            }
+
+            let failed = requests.pass(&cloud, &host.desk());
+            host.pass(&mut requests);
+
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            let why = "publish pr-7's reservation";
+            assert!(failed[0].contains(why), "{failed:?}");
+            assert_eq!(logged(&host, "reservation").len(), 1, "{ack_lost}");
+        }
+    }
+
+    #[test]
+    fn a_name_this_feed_took_whose_member_started_is_left_to_its_record() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        feed_takes(&host, "pr-7");
+        started(&host, "pr-7");
+
+        host.pass(&mut requests);
+
+        assert_eq!(logged(&host, "reservation"), [Value::Null; 0]);
+        let mut stores = EmbeddedAuthority::at(host.state());
+        let release = &mut |record: &mut crate::ledger::AgentRecord| {
+            record.retired = true;
+            record.released_at = Some("2026-12-28T00:00:00Z".into());
+            Ok(())
+        };
+        stores.ledger_mut().update("pr-7", release).unwrap();
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.pass(&mut requests);
+        assert_eq!(done_of(&host, "alpha").0, 0, "{:?}", host.dones("alpha"));
+    }
+
+    #[test]
+    fn a_reservation_published_after_its_members_record_is_ended() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let record = started(&host, "pr-7");
+        let set = json!({"kind": "ledger.member_set", "member": "pr-7", "record": record});
+        host.send("alpha", "laptop-sync-2", set);
+        let late = json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop", "at": at});
+        host.send("alpha", "laptop-taken-pr-7", late);
+
+        host.pass(&mut requests);
+
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["reservations"], json!({}));
+    }
+
+    #[test]
+    fn a_grant_ended_in_the_log_by_another_machine_holds_nothing_here() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.pass(&mut requests);
+        host.pass(&mut requests);
+        let state = host.log.snapshot("alpha").unwrap().state;
+        let cleared = crate::herd_state::reservation_cleared(&state, "pr-7");
+        host.send("alpha", "phone-2", cleared);
+
+        host.pass(&mut requests);
+
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+    }
+
+    #[test]
+    fn a_feed_this_runner_runs_skips_a_name_another_feed_here_just_took_by_itself() {
+        let host = Host::new();
+        let _requests = sharing_alpha(&host);
+        feed_takes(&host, "pr-7");
+        let desk = host.desk();
+        let arbiter = Arbiter {
+            desk: &desk,
+            log: &*host.log,
+        };
+
+        let (held, _) = crate::feed::Reserve::reserve(&arbiter, "alpha", "pr-7", "7").unwrap();
+
+        assert_eq!(held, Reserved::HeldBy("laptop".into()));
     }
 
     #[test]

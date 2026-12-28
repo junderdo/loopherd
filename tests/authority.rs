@@ -2142,6 +2142,63 @@ fn on_a_cloud_authority_a_joined_machine_adds_to_and_feeds_a_herd_a_device_publi
     }
 }
 
+#[test]
+fn a_shared_herds_feed_goes_on_while_the_authority_is_down_and_is_published_once_it_is_back() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    let repo = tempfile::tempdir().unwrap();
+    let repo = repo.path().display().to_string().replace('\\', "/");
+    let queue = |source: &str| {
+        let herd = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = {source:?}\nmax = 9\n\
+             [worker]\nsandbox = \"off\"\n"
+        );
+        std::fs::write(laptop.config().join("herds/alpha.toml"), herd).unwrap();
+    };
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    queue("echo 1");
+    fakes::executable(&laptop.bin().join("herdr"), fakes::HERDR);
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    join_from(&other, &desktop, &url);
+    once_connected(&other, &["resume", "alpha"]);
+    let grants = laptop.state().join("authority/grants.json");
+    let feed = |starts: &str| {
+        let (out, err, code) = laptop.run_loopherd(&["feed", "alpha"], "");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains(&format!("added {starts}\n")), "{out}{err}");
+        out
+    };
+
+    let with_it = feed("pr-1");
+    drop(served);
+    queue("echo 2");
+    let without = feed("pr-2");
+    let kept = read_json(&grants);
+    let (_served, _) = serve_on(&desktop, listen_address(&url));
+
+    let warning = "names were checked on this machine";
+    assert!(!with_it.contains(warning), "{with_it}");
+    assert_eq!(without.matches(warning).count(), 1, "{without}");
+    assert_eq!(
+        kept["herds"]["alpha"]["pr-2"]["unpublished"], true,
+        "{kept}"
+    );
+    let start = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap();
+        let published = |line: &str| line.contains("ledger.member_set") && line.contains("pr-2");
+        let kept = read_json(&grants);
+        if log.lines().any(published) && kept["herds"]["alpha"]["pr-2"].is_null() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "{kept}\n{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn listen_address(url: &str) -> &str {
     url.strip_prefix("https://").unwrap()
 }

@@ -1,6 +1,24 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// A herdr that starts any agent it is asked to, in workspace `ws`, and lists none.
+#[allow(dead_code)]
+pub const HERDR: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "status server") echo '{"status": "running", "socket": "/run/desk/herdr.sock"}' ;;
+  "agent list") echo '{"result": {"agents": []}}' ;;
+  "pane list") echo '{"result": {"panes": []}}' ;;
+  "tab list") echo '{"result": {"tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ws"}]}}' ;;
+  "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
+  "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
+  "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
+  "pane read") echo '$' ;;
+  "agent start") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": null}}}' ;;
+  "agent get") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s1"}}}}' ;;
+  *) echo '{"result": {}}' ;;
+esac
+"#;
+
 /// Writes `contents`, a `#!/bin/sh` script, as a fake binary at `path`. On
 /// Windows the script goes to `path` and a launcher beside it, `path` plus
 /// `.exe`, runs it through Git Bash, so `Command::new("<name>")` finds it
