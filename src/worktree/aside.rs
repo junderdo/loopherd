@@ -95,8 +95,8 @@ pub(super) fn delete(
             None => {
                 return Some(format!(
                     "{} was moved to {} to remove, which is left ({}); delete it by hand",
-                    path.display(),
-                    aside.display(),
+                    crate::private_names::path(path),
+                    crate::private_names::path(aside),
                     why(&e)
                 ));
             }

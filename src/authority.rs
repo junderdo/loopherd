@@ -3005,6 +3005,7 @@ fn c() {}
         ("share.rs", "publishing"),
         // The names granted in the herds this host publishes (D510).
         ("grants.rs", "of"),
+        ("main.rs", "refuse_before_conversion"),
         // A joined machine's fold, outbox and host lock, kept under this host's state dir.
         ("main.rs", "run_members_host"),
         // Which herds this host follows, by the folds under its state dir, for a join.

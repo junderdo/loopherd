@@ -2980,6 +2980,58 @@ mod tests {
     }
 
     #[test]
+    fn a_new_clone_that_cant_be_deleted_is_named_whole_here_and_cut_in_an_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let machine = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(machine.path(), "topsecret", "bobby", "");
+        let repo = crate::worktree::testing::repo_with_origin(machine.path());
+        let folder = machine.path().join("topsecret");
+        std::fs::create_dir(&folder).unwrap();
+        let dir = folder.join("pr");
+        let git = |at: &Path, args: &[&str]| crate::worktree::testing::git_in(at, args);
+        let origin = machine.path().join("origin.git");
+        let main = repo.canonicalize().unwrap();
+        let clone = || {
+            let (from, to) = (origin.to_str().unwrap(), dir.to_str().unwrap());
+            git(&repo, &["clone", "--quiet", from, to]);
+            let mark = ["config", "loopherd.checkout", main.to_str().unwrap()];
+            git(&dir, &mark);
+            assert!(crate::worktree::is_clone(&repo, &dir).unwrap());
+        };
+        let writable = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        clone();
+        writable(0o555);
+        if std::fs::File::create(folder.join("probe")).is_ok() {
+            // root writes anywhere
+            return;
+        }
+        let remove = || {
+            let (dir, branch) = (dir.clone(), None);
+            format!("{:#}", Fresh { dir, branch }.remove(&repo).unwrap_err())
+        };
+
+        let answered = private_names::answering(&answer, remove);
+        // The first try emptied it.
+        writable(0o755);
+        std::fs::remove_dir(&dir).unwrap();
+        clone();
+        writable(0o555);
+        let here = remove();
+        writable(0o755);
+
+        let said = |path: &Path| {
+            let path = path.display();
+            format!("its new worktree {path} is left: remove {path}: Permission denied")
+        };
+        let cut = machine.path().join("[private]/pr");
+        assert!(answered.starts_with(&said(&cut)), "{answered}");
+        assert!(!answered.contains("topsecret"), "{answered}");
+        assert!(here.starts_with(&said(&dir)), "{here}");
+    }
+
+    #[test]
     fn prefer_starts_a_worker_whose_worktree_is_in_claudes_temp_dir_sandboxed_with_a_warning() {
         let h = with_fake_claude_tmp(herd("sandbox = \"prefer\""));
         let worktree = fake_claude_tmp().join("repo-worktrees/feat-x");

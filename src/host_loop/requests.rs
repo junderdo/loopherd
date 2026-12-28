@@ -30,7 +30,7 @@ use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
 use crate::serve::{Person, Role, Trust};
-use crate::share::{Hosted, Sharing};
+use crate::share::Sharing;
 use crate::shepherd_mail::{self, State};
 
 /// The exit code of a request refused without running anything.
@@ -753,8 +753,6 @@ pub struct Requests {
     followed: Option<crate::joined::Place>,
     /// The herds this machine shares, the only ones whose requests run; `None` runs every one's.
     sharing: Option<Sharing>,
-    /// What lets every herd's requests run, where `config.toml` does.
-    hosted: Option<Hosted>,
     /// What `[shared]` held for each herd as of `read`.
     shared: BTreeMap<String, Share>,
     /// The herds whose reservations, as of `read`, [`Grants`] holds as their logs do.
@@ -850,7 +848,6 @@ impl Requests {
             unlogged: BTreeMap::new(),
             followed: None,
             sharing: None,
-            hosted: None,
             shared: BTreeMap::new(),
             settled: BTreeSet::new(),
         }
@@ -861,22 +858,16 @@ impl Requests {
         Requests { sharing, ..self }
     }
 
-    /// Runs requests only while `hosted` says so.
-    pub(super) fn hosted(self, hosted: Option<Hosted>) -> Self {
-        Requests { hosted, ..self }
-    }
-
     /// Whether `herd`'s requests still run and get answers here, by
     /// `config.toml` read again; the publisher says why when it can't be read.
     fn answers_for(&self, herd: &str) -> bool {
-        match (&self.sharing, &self.hosted) {
-            (Some(sharing), _) => {
+        match &self.sharing {
+            Some(sharing) => {
                 let shares = sharing.now().unwrap_or_default();
                 let share = shares.get(herd);
                 share.is_some() && share == self.shared.get(herd)
             }
-            (None, Some(hosted)) => hosted.now().unwrap_or(false),
-            (None, None) => true,
+            None => true,
         }
     }
 
@@ -908,9 +899,6 @@ impl Requests {
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
         if let Some(sharing) = self.sharing.clone() {
             return self.pass_shared(log, desk, &sharing);
-        }
-        if (self.hosted.as_ref()).is_some_and(|hosted| !hosted.now().unwrap_or(false)) {
-            return vec![];
         }
         let herds = match log.herds() {
             Ok(herds) => herds,
@@ -995,11 +983,7 @@ impl Requests {
             Ok(herds) => herds,
             Err(e) => return vec![format!("the logs: {e}")],
         };
-        self.followed = Some(crate::joined::Place::of(
-            &sharing.state,
-            &sharing.config_dir,
-            Some(&sharing.key),
-        ));
+        self.followed = Some(sharing.place());
         let stop = self.stop.clone();
         let shared = listed.iter().filter(|herd| defined.contains(herd));
         for herd in shared.take_while(|_| !stop.load(Ordering::SeqCst)) {
@@ -1597,6 +1581,42 @@ pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
 /// The last writer whose published events `herd`'s log holds, `None` when it holds none.
 pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
     last_publisher_through(log, herd, u64::MAX)
+}
+
+/// Whose a herd of some name is on an authority, to a writer that has one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Whose {
+    /// The writer publishes it already.
+    Own,
+    /// Another writer, the one named, does.
+    Another(String),
+    /// Nobody does, or it was removed since, as a herd made under its name
+    /// then is another.
+    Nobodys,
+}
+
+/// Whose `herd` is to `writer` on an authority that lists the herds `listed`
+/// (D508 item 14). Asks about none by name that isn't listed.
+pub fn whose(
+    writer: &Writer,
+    log: &dyn HerdLog,
+    listed: &[String],
+    herd: &str,
+) -> Result<Whose, LogError> {
+    if !listed.iter().any(|name| name == herd) {
+        return Ok(Whose::Nobodys);
+    }
+    let Some(publisher) = last_publisher(log, herd)? else {
+        return Ok(Whose::Nobodys);
+    };
+    if log.snapshot(herd)?.state["herd"].is_null() {
+        return Ok(Whose::Nobodys);
+    }
+    Ok(match publisher {
+        publisher if publisher == *writer => Whose::Own,
+        Writer::Device(device) => Whose::Another(device),
+        Writer::Authority => Whose::Another("the authority itself".into()),
+    })
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -3092,6 +3112,7 @@ mod tests {
             url: url.into(),
             key: [0; 32],
             device: "laptop".into(),
+            hosted: None,
         }
     }
 
@@ -3201,16 +3222,26 @@ mod tests {
     }
 
     #[test]
-    fn a_host_of_every_herd_runs_no_request_once_its_config_says_otherwise() {
+    fn on_the_old_form_only_a_published_herds_requests_run_and_only_while_it_lasts() {
         let host = Host::new();
-        let shares = sharing(&host, "alpha = true");
-        let laptop = Writer::Device("laptop".into());
-        let mut requests = Requests::new(laptop, None).hosted(Some(Hosted {
-            config_dir: shares.config_dir.clone(),
-            url: shares.url.clone(),
-        }));
-        published(&host, "beta", "laptop-adopt-1");
-        host.send("beta", "phone-1", pause_request());
+        let shares = sharing(&host, "alpha = true\nbeta = true");
+        let config = shares.config_dir.join("config.toml");
+        let hosting =
+            crate::share::Hosting::new(config, shares.url.clone(), ["beta".to_string()].into());
+        let shares = Sharing {
+            hosted: Some(Arc::new(hosting)),
+            ..shares
+        };
+        let mut requests = sharing_requests(&host, &shares);
+        let places = host.dir.path().join("places");
+        std::fs::create_dir_all(&places).unwrap();
+        for herd in ["alpha", "beta"] {
+            published(&host, herd, "laptop-adopt-1");
+            // As a host that published every herd kept it.
+            let place = r#"{"cursor": 1, "unsent": {}}"#;
+            std::fs::write(places.join(format!("{herd}.json")), place).unwrap();
+            host.send(herd, "phone-1", pause_request());
+        }
         host.pass(&mut requests);
         assert_eq!(host.dones("beta"), []);
 
@@ -3218,6 +3249,7 @@ mod tests {
         std::fs::write(host.dir.path().join("config.toml"), hosted).unwrap();
         host.pass(&mut requests);
         assert_eq!(host.dones("beta").len(), 1);
+        assert_eq!(host.dones("alpha"), []);
     }
 
     #[test]
@@ -5984,6 +6016,19 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_removed_since_its_writer_published_it_is_published_by_nobody() {
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let laptop = Writer::Device("laptop".into());
+        let listed = ["gamma".to_string()];
+        publishes(&log, "laptop-adopt-1");
+        assert_eq!(whose(&laptop, &log, &listed, "gamma").unwrap(), Whose::Own);
+        let removed = json!({"kind": "herd.removed"});
+        log.append("gamma", "laptop-sync-2", removed).unwrap();
+        let now = whose(&laptop, &log, &listed, "gamma").unwrap();
+        assert_eq!(now, Whose::Nobodys);
+    }
+
+    #[test]
     fn a_writer_hears_of_its_herd_taken_over_and_rereads_anothers_only_once_it_defines_it() {
         let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
         let desktop = Writer::Device("desktop".into());
@@ -7263,9 +7308,15 @@ mod tests {
         std::fs::write(host.state().join("config.toml"), config).unwrap();
         published(&host, "alpha", "laptop-adopt-1");
         let laptop = Writer::Device("laptop".into());
-        let mut requests = Requests::new(laptop, None).hosted(Some(Hosted {
-            config_dir: host.state().to_path_buf(),
+        let config = host.state().join("config.toml");
+        let hosting = crate::share::Hosting::new(config, url.into(), ["alpha".to_string()].into());
+        let mut requests = Requests::new(laptop, None).sharing(Some(Sharing {
+            config_dir: host.state().into(),
+            state: host.state().into(),
             url: url.into(),
+            key: [0; 32],
+            device: "laptop".into(),
+            hosted: Some(Arc::new(hosting)),
         }));
         assert_feed_stops(&host);
         host.pass(&mut requests);

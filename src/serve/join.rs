@@ -268,12 +268,20 @@ pub const PAIR_AGAIN: &str = "pair again with the `loopherd authority join` comm
                               the host's `loopherd authority pair` prints";
 
 /// This machine's pairing with the authority it joined, as [`join`] kept it.
+#[derive(Clone)]
 pub struct Joined {
     pub url: String,
     pub device: String,
     /// Tells this authority apart from others joined before: its pin, or the SHA-256 of its URL when it has none.
     pub key: [u8; 32],
     pub log: RemoteLog,
+}
+
+impl Joined {
+    /// Whether this is `other`, not one made by pairing anew, even as the same device.
+    pub fn is(&self, other: &Joined) -> bool {
+        self.device == other.device && self.log.is_paired_as(&other.log)
+    }
 }
 
 /// What `client.json` keeps, which every member may read; `local.json` holds its token too.

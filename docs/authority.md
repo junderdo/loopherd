@@ -1027,14 +1027,39 @@ requests sent to it get no answer.
 
 ### A host set up before herds were shared one by one
 
-An older `join --host` wrote `[authority] url`, which published every herd on
-the machine. The first `loopherd host` after the update rewrites it and
+An older `join --host` wrote `[authority] url`, and `loopherd host` then
+published each herd on the machine. After the update it rewrites that form and
 prints what it wrote: `authority = "<url>"`, `follow = []`, and in `[shared]`
 each herd here that this machine already publishes, as `true`. A herd it
 never published becomes private, and is named with the command that shares it.
-When it can't reach the authority or write `config.toml`, it changes nothing,
-publishes every herd as before, and tries again at its next start. If you
-rewrite `config.toml` yourself meanwhile, it goes by the new form at once.
+
+A herd it published whose herd file is gone here is removed on the authority
+first, and named.
+
+When it can't reach the authority, publish such a removal or write
+`config.toml`, it leaves `config.toml` as it is and warns, again only when the
+cause changes. While it runs it tries again every few seconds, so no restart is
+needed, not even after you pair the machine again. If you rewrite `config.toml`
+yourself meanwhile, it goes by the new form at once; a file that names no
+authority counts only once it has held still for two seconds. Until then:
+
+- It publishes, and runs requests for, only the herds here that the authority
+  lists, this machine published last and nobody removed since. Any other is
+  private, whenever you made it and whatever its name, and its feed reserves
+  no names on the authority.
+- While the authority can't say which herds those are, feed goes on only in a
+  herd whose grants this machine has a full record of, as a shared herd's does
+  ("Feeding a shared herd" above). Any other stops, a private one too.
+- `herd remove` and `herd rename` refuse a herd published from here, and any
+  herd while the authority can't say which those are. Run them after the
+  conversion, which keeps the herd shared.
+- If you delete a published herd's file by hand, the host publishes the removal
+  at its next try. A file you put back under that name before that try counts as
+  the same herd, edited, and stays published. Once the host has begun to
+  publish the removal, it finishes it, even after a failure, and a file you make
+  under that name is a new herd and private. Only a host restarted before any of
+  the removal reached the authority forgets that it had begun.
+- `herd share` refuses.
 
 ### What the host does
 

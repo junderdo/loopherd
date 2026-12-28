@@ -142,6 +142,11 @@ impl RemoteLog {
         })
     }
 
+    /// Whether `other` reaches the same authority with the same token.
+    pub(super) fn is_paired_as(&self, other: &RemoteLog) -> bool {
+        self.pairing == other.pairing
+    }
+
     /// Has a suspended account wait `suspended_wait`, not [`turned_away::SUSPENDED_WAIT`], before it asks again.
     #[cfg(test)]
     pub fn asking_again_after(self, suspended_wait: Duration) -> Self {
