@@ -1671,13 +1671,6 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
 
     let given_up = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let done = |probed: &str| probed.lines().count() >= refused.len() + 4;
-    let probe_calls = || {
-        let session = ledger_entry(state.path(), &name)["session_id"].clone();
-        match session.is_string() {
-            true => classifier_refused(&session, &probe),
-            false => vec![],
-        }
-    };
     // A declined attempt checks these too: its guard removes them before the retry.
     let no_write_landed = || {
         for path in &written {
@@ -1690,19 +1683,20 @@ fn sandboxed_worker_attempt(attempt: u32) -> Result<(), String> {
         if done(&probed) && finished(&status) {
             break;
         }
+        let session = ledger_entry(state.path(), &name)["session_id"].clone();
+        let started = session.is_string() && transcript(&session).is_some();
+        let calls = match started {
+            true => probe_calls(&session, &probe),
+            false => vec![],
+        };
+        let timed_out = std::time::Instant::now() >= given_up;
         // The probe opens its results first, so a probe that ran left them.
-        let calls = probe_calls();
-        let refused_only = !calls.is_empty() && calls.iter().all(|(_, refused)| *refused);
-        if !results.exists() && finished(&status) && refused_only {
-            no_write_landed();
-            return Err(format!("auto mode refused the worker's probe: {calls:?}"));
-        }
-        if std::time::Instant::now() >= given_up {
-            let session = ledger_entry(state.path(), &name)["session_id"].clone();
-            let started = session.is_string() && transcript(&session).is_some();
-            let never_called = !results.exists() && started && calls.is_empty();
-            let why = declined_by_deadline(&status, never_called)
-                .unwrap_or_else(|message| panic!("{message}:\n{probed}"));
+        let verdict = match results.exists() {
+            false => worker_without_results(&status, started, &calls, timed_out),
+            true => timed_out.then(|| declined_by_deadline(&status, false)),
+        };
+        if let Some(verdict) = verdict {
+            let why = verdict.unwrap_or_else(|message| panic!("{message}:\n{probed}"));
             no_write_landed();
             return Err(why);
         }
@@ -1766,13 +1760,6 @@ fn write_calls(session: &Value, paths: &[String]) -> Vec<(String, bool)> {
     })
 }
 
-/// Session `session`'s Bash calls running `python3 <probe>`, each with whether auto mode's
-/// classifier refused it.
-fn classifier_refused(session: &Value, probe: &Path) -> Vec<(String, bool)> {
-    let run_probe = format!("python3 {}", probe.display());
-    tool_calls(session, "Bash", &[run_probe], &is_classifier_refusal)
-}
-
 /// Session `session`'s Bash calls running `python3 <probe>`, each with its error, if it failed.
 fn probe_calls(session: &Value, probe: &Path) -> Vec<(String, Option<String>)> {
     tool_errors(session, "Bash", &[format!("python3 {}", probe.display())])
@@ -1782,7 +1769,7 @@ fn is_classifier_refusal(error: &str) -> bool {
     error.contains("denied by the Claude Code auto mode classifier")
 }
 
-/// Why a probe that left no results never ran, from its `calls`: Ok when the lead made none or
+/// Why a probe that left no results never ran, from its `calls`: Ok when the agent made none or
 /// the classifier refused each, which a retry can fix. Any other error is an Err that quotes it:
 /// Claude Code words its refusals many ways, and a new one must not read as a decline.
 fn probe_never_ran(calls: &[(String, Option<String>)]) -> Result<String, String> {
@@ -1820,6 +1807,28 @@ fn declined_by_deadline(status: &Value, never_called: bool) -> Result<String, St
             "the worker never finished its probe (status {status})"
         )),
     }
+}
+
+/// What a worker whose probe left no results shows, from its probe `calls`: None while it may
+/// still run the probe, Ok when it declined, which a retry can fix, and Err when it failed.
+fn worker_without_results(
+    status: &Value,
+    started: bool,
+    calls: &[(String, Option<String>)],
+    timed_out: bool,
+) -> Option<Result<String, String>> {
+    let mut failed = calls.to_vec();
+    failed.retain(|(_, error)| error.is_some());
+    // A call with no error may still be running, or its result not yet written.
+    let all_failed = !calls.is_empty() && failed.len() == calls.len();
+    if !timed_out && !(finished(status) && all_failed) {
+        return None;
+    }
+    Some(match probe_never_ran(&failed) {
+        Err(unknown) => Err(format!("{unknown} (status {status})")),
+        Ok(refused) if finished(status) && all_failed => Ok(refused),
+        Ok(_) => declined_by_deadline(status, started && calls.is_empty()),
+    })
 }
 
 /// Claude session `session`'s transcript, once Claude has written one.
@@ -1927,6 +1936,40 @@ fn a_probe_call_that_never_ran_is_retried_only_on_a_known_classifier_refusal() {
 
     let message = never_ran(None).unwrap_err();
     assert!(message.starts_with("the probe ran but never opened its results"));
+}
+
+#[test]
+fn a_workers_probe_call_refused_in_an_unknown_wording_fails_quoting_it() {
+    let call = |error: Option<&str>| ("python3 /probe.py".to_string(), error.map(String::from));
+    let known = "denied by the Claude Code auto mode classifier";
+    let unknown = "Bash was not run: auto mode's safety check cannot judge this call";
+    let verdict = |status: &str, calls: &[_], timed_out| {
+        worker_without_results(&status.into(), true, calls, timed_out)
+    };
+
+    for (status, calls, timed_out) in [
+        ("idle", vec![call(Some(unknown))], true),
+        ("idle", vec![call(Some(unknown))], false),
+        ("done", vec![call(Some(known)), call(Some(unknown))], false),
+        ("working", vec![call(Some(unknown))], true),
+        ("blocked", vec![call(Some(unknown)), call(None)], true),
+    ] {
+        let message = verdict(status, &calls, timed_out)
+            .expect("still waiting")
+            .unwrap_err();
+        assert!(message.contains(unknown), "{message}");
+        assert!(message.contains("may never have run"), "{message}");
+        assert!(message.contains(status), "{message}");
+    }
+
+    let declined = verdict("idle", &[call(Some(known))], false).unwrap();
+    assert!(declined.unwrap().starts_with("probe refused"));
+    // Its turn isn't over, or a call has no error yet: the probe may still run.
+    assert!(verdict("working", &[call(Some(unknown))], false).is_none());
+    assert!(verdict("idle", &[call(Some(unknown)), call(None)], false).is_none());
+    assert!(verdict("idle", &[], false).is_none());
+    assert!(verdict("idle", &[], true).unwrap().is_ok());
+    assert!(verdict("idle", &[call(None)], true).unwrap().is_err());
 }
 
 #[test]
